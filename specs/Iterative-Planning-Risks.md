@@ -1,18 +1,22 @@
 # Iterative Planning — Risk Register
 
-This document enumerates the risks the iterative-planning implementation
-must address as it lands across IP-M1 through IP-M14, and records the
-specific mitigation each milestone owns. Risks listed here are those
-that the design must answer for; routine engineering risks (build
+This document enumerates the risks the iterative-planning design must
+answer for, and records the mitigation each part of it owns. Risks
+listed here are those of the design; routine engineering risks (build
 failures, dependency churn, CI flakiness) are out of scope.
 
-Each entry names the risk, describes the failure mode, lists the
-mitigation, and points at the milestone that owns the mitigation. The
-companion documents are
-[`Iterative-Planning.milestones.org`](../milestones/Iterative-Planning.milestones.org)
-(the milestone plan),
+`ah plan new` is a prompt generator driving a single agent invocation
+([`Iterative-Planning.md`](Iterative-Planning.md) § "Loop Driver
+dispatch"), so its mitigations are owned by the outer-agent prompt,
+[`ah-lib/workflows/iterative-planning/outer-agent.md`](../ah-lib/workflows/iterative-planning/outer-agent.md),
+and enforced by the agent following it. `ah plan refine` runs the shared
+agentic campaign runtime, which owns the mitigations a bounded,
+resumable run needs. Each entry names the risk, describes the failure
+mode, lists the mitigation, and points at its owner. The companion
+documents are [`Iterative-Planning.md`](Iterative-Planning.md) (the
+user-facing contract),
 [`Iterative-Planning-Decisions.md`](Iterative-Planning-Decisions.md)
-(the design decisions this risk register assumes), and
+(the design decisions this register assumes), and
 [`../ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md)
 (the design rationale behind the mitigations).
 
@@ -20,24 +24,22 @@ companion documents are
 
 **Failure mode.** A structural or technical reviewer reports a finding
 that cites a line, symbol, or file that does not exist — or cites a
-real location but misreads what is at it. If the orchestrator
+real location but misreads what is at it. If the planning agent
 propagates the finding verbatim, the resulting "fix" introduces a
 defect (incorrect line number, wrong symbol name, fabricated rule
 quotation) into the milestone file, and a downstream implementer reads
 the milestone, follows the citation, and finds either nothing or
 something different.
 
-**Mitigation.** **Trust-but-verify** discipline implemented in IP-M9.
-The Loop Driver exposes a `verify_claim(citation)` primitive that the
-orchestrator calls before propagating any load-bearing factual claim
-from a reviewer report. The orchestrator compares the reviewer's
-quoted content against the actual file content at the cited location
-and records its decision (accepted / rejected with reasoning) in the
-iteration log. Rejected findings appear in the log alongside the
-ground-truth evidence so a future reviewer sees the reasoning instead
+**Mitigation.** **Trust-but-verify.** Before applying a technical
+finding, the agent reads the cited location with its own Read tool and
+compares it with the reviewer's quote; a finding the ground truth does
+not support is not applied, and the disagreement and its evidence go
+into the iteration log, so a later reviewer sees the reasoning instead
 of re-litigating it.
 
-**Owner.** IP-M9 (Fix application with trust-but-verify discipline).
+**Owner.** The outer-agent prompt: principle 4 ("Trust but verify")
+and Phase D, step 3.
 
 ## R2. Planner overconfidence
 
@@ -49,109 +51,95 @@ result is a draft that reads fluently but cites stale facts the
 reviewers must then catch — or fail to catch, leaving the milestone
 file to mislead an implementer weeks later.
 
-**Mitigation.** Three layers, each owned by a separate milestone:
-**discovery-first** (IP-M6 dispatches a discovery sub-agent before
-the draft, producing an inventory the drafter is instructed to draw
-from); **parallel review** (IP-M7 dispatches a structural and a
-technical reviewer on every iteration, so a fabricated claim has two
-adversarial readers to clear); **trust-but-verify** (IP-M9 forces the
-orchestrator to confirm reviewer claims against ground truth before
-acting on them — which also catches the case where the reviewer
-misses a planner hallucination but a re-read of the cited content
-exposes it). The combination is intentional: any one of the three by
-itself is insufficient, but together they catch the vast majority of
-overconfidence-driven defects.
+**Mitigation.** Three layers: **discovery-first** (Phase A always runs
+and produces a written inventory the draft must draw from);
+**parallel review** (Phase C dispatches a structural and a technical
+reviewer on every iteration, independently, so a fabricated claim has
+two adversarial readers to clear); **trust-but-verify** (R1, which also
+catches the case where the reviewer misses a planner hallucination but
+a re-read of the cited content exposes it). Any one of the three by
+itself is insufficient; together they catch most overconfidence-driven
+defects.
 
-**Owner.** IP-M6 (discovery dispatch), IP-M7 (parallel review
-dispatch), IP-M9 (trust-but-verify).
+**Owner.** The outer-agent prompt: Phases A, B and C, and principle 4.
 
 ## R3. Loop non-termination
 
-**Failure mode.** The iterative loop fails to converge: reviewers
-keep finding the same class of issue iteration after iteration, the
-orchestrator keeps applying fixes, and the session burns sub-agent
-dispatches without producing a clean milestone file. Without a stop
-condition, the loop runs until manual intervention or a global
-timeout, at which point the user has paid for dozens of iterations
-and may not have a usable artifact.
+**Failure mode.** The review loop fails to converge: reviewers keep
+finding the same class of issue iteration after iteration, the agent
+keeps applying fixes, and the session burns sub-agent dispatches
+without producing a clean milestone file.
 
-**Mitigation.** **Three explicit stop conditions** implemented in
-IP-M8: (1) **Clean** — both reviewers report `CLEAN` on the same
-iteration; the loop exits with code 0. (2) **Cap** — the iteration
-counter reaches `--max-iterations` (default 5 in `auto` mode); the
-loop exits with code 2, appending unresolved findings as a "Known
-issues" section to the milestone file. (3) **Repeated finding** —
-the same identity-hashed finding appears two iterations in a row
-from the same reviewer; the loop records the contested decision and
-exits with code 2. The orchestrator additionally runs a final
-review-only pass after the last fix (unless `--no-final-review` is
-given) so the loop never terminates on an unverified post-fix state.
+**Mitigation.** **Stop conditions in the prompt**, and **a count when
+the user wants a bound.** Under `--iterations auto` the agent stops
+when both reviewers report no findings, when the same unresolved
+finding comes back two iterations in a row (it records its decision on
+it as a known issue), or when it judges that another round would not
+improve the file; `auto` has no iteration cap by decision
+([`Iterative-Planning.md`](Iterative-Planning.md) § "Flags"). A user who
+needs a hard bound passes `--iterations N` (exactly N review-and-fix
+cycles) or runs `ah plan refine --rounds N`. In every mode the agent
+runs a final review-only pass after the last fix unless
+`--no-final-review` is given (Phase E), and whatever is still
+unresolved is appended to the milestone file's "Known issues" section.
+Non-convergence is therefore visible in the file and the session's
+summary; it is not an exit code (`ah plan`'s exit codes cover input,
+dispatch and output-path errors only).
 
-**Owner.** IP-M8 (Stop conditions + final review pass).
+**Owner.** The outer-agent prompt: principle 6 ("Stop when reviewers
+agree, or when further review won't help") and Phase E; the
+`--iterations` and `--no-final-review` flags of `ah plan`; the campaign
+runtime's round cap for `ah plan refine`.
 
-## R4. Iteration-log race conditions
+## R4. Losing the iteration record to a crash
 
-**Failure mode.** The iteration log is written incrementally as the
-loop progresses. A crash, a kill -9, or a host shutdown mid-write
-can leave the log file truncated or corrupted, losing the audit
-trail of every prior iteration in the session. Resume becomes
-impossible; post-mortem analysis loses its primary evidence.
+**Failure mode.** A crash, a kill, or a host shutdown mid-session loses
+the account of how the plan got to its current state: which findings
+were applied, which were rejected and why.
 
-**Mitigation.** **Atomic write** via a temp-file + rename pattern,
-owned by IP-M10. Every iteration-log append is staged into a temp
-file in the same directory as the log, the temp file is fsynced,
-and the temp file is renamed onto the final log path. Because
-rename is atomic on local filesystems (POSIX guarantee on the same
-filesystem; equivalent guarantees on Windows via `MoveFileExW` with
-the replace-existing flag), a crash mid-write leaves the previous
-log file untouched — the new partial content is not visible on the
-final path. The verification test
-`test_iteration_log_atomic_write` exercises this by simulating a
-kill between temp-write and rename and confirming the existing log
-is unchanged.
+**Mitigation.** The milestone file is the durable artifact: the agent
+edits it in place, so a crash leaves the last applied state on disk.
+The iteration log is the agent's own journal, written next to the file
+at the session's end (`<output>.iteration-log.md`); a session that dies
+before then has no log, and is re-run. A plan that needs a record which
+survives a crash is driven with `ah plan refine`, whose campaign ledger
+is durable and resumable.
 
-**Owner.** IP-M10 (Iteration log + Known issues persistence).
+**Owner.** The outer-agent prompt ("Iteration log"); the campaign
+runtime's ledger for `ah plan refine`.
 
 ## R5. Sub-agent dispatch failure handling
 
-**Failure mode.** A sub-session creation request fails: the LLM
-provider returns a 5xx, the REST backend rejects the sub-session
-shape, the network drops, or the provider's auth token expires
-mid-session. If the orchestrator treats every sub-agent failure the
-same way, two bad outcomes are possible: a transient discovery
-failure aborts the whole session unnecessarily (the user has to
-restart from scratch), or a fatal review failure is silently
-swallowed and the loop continues against incomplete review state.
+**Failure mode.** A reviewer or discovery sub-agent fails: the LLM
+provider returns a 5xx, the network drops, or the provider's auth token
+expires mid-session. If every failure is treated the same way, two bad
+outcomes are possible: a transient review failure aborts the whole
+session unnecessarily, or a failed review is silently skipped and the
+file is reported clean on incomplete review state.
 
-**Mitigation.** **Phase-aware failure semantics** implemented in
-IP-M6. Sub-session failures during **critical phases** (discovery,
-draft) fail the whole task with exit code 3; the partial milestone
-file is retained so the user can inspect what was produced, but the
-session does not continue against incomplete ground truth. Failures
-during a **single review iteration** are reported on the event
-stream but do not fail the task — the orchestrator decides whether
-to retry the failed review, continue with the surviving reviewer's
-report, or exit. The distinction is documented in IP-M6's
-`test_loop_driver_critical_phase_failure_fails_task` verification
-test. The exit-code mapping (`3` for sub-agent dispatch failure) is
-locked at the spec level in
-[`Iterative-Planning.md`](Iterative-Planning.md) under "Exit codes",
-so all three frontends (CLI, TUI, WebUI) report consistently.
+**Mitigation.** A failure to start the planning task itself (the
+provider is unreachable, or the daemon rejects the task request) makes
+`ah plan` exit with code `3` ([`Iterative-Planning.md`](Iterative-Planning.md)
+§ "Exit codes"). A sub-agent failure inside the session is the agent's
+to handle: it retries the dispatch, or continues with the surviving
+reviewer's report, and records the failure in the iteration log. A
+review round with a failed reviewer is never counted as a clean round,
+and a plan whose discovery or draft could not complete is not reported
+as done.
 
-**Owner.** IP-M6 (Loop-Driver iterative-planning mode dispatcher).
+**Owner.** `ah plan`'s exit codes; the outer-agent prompt (Phases A–E
+and the iteration log).
 
 ## Cross-references
 
-- [`Iterative-Planning.milestones.org`](../milestones/Iterative-Planning.milestones.org)
-  — the milestone plan whose IP-M6, IP-M8, IP-M9, and IP-M10
-  milestones own the mitigations listed here
-- [`Iterative-Planning-Decisions.md`](Iterative-Planning-Decisions.md)
-  — the design decisions these mitigations assume (notably D1 on
-  mode placement, D3 on log persistence, and D7 on the
-  `taskExecutor.mode` shape)
 - [`Iterative-Planning.md`](Iterative-Planning.md) — the user-facing
-  spec where the exit-code mapping and `--no-final-review` flag are
-  documented
+  contract: flags, exit codes, and the dispatch of `new` and `refine`
+- [`ah-lib/workflows/iterative-planning/outer-agent.md`](../ah-lib/workflows/iterative-planning/outer-agent.md)
+  — the prompt that owns most mitigations listed here
+- [`Iterative-Planning-Decisions.md`](Iterative-Planning-Decisions.md)
+  — the design decisions these mitigations assume
+- [`Iterative-Planning.milestones.org`](../milestones/Iterative-Planning.milestones.org)
+  — the milestone plan
 - [`../ah-lib/guides/Iterative-Planning-Pattern.md`](../ah-lib/guides/Iterative-Planning-Pattern.md)
   — the design rationale behind discovery-first, two-reviewer
   parallel review, and trust-but-verify

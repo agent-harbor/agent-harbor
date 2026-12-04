@@ -20,7 +20,7 @@ FST-B-39..56, the top bar's TOP-60..63) were kept; only their craft changed.
   [WebUI-Design-Brief.md](../WebUI-Design-Brief.md) and the surface brief, with a
   required light-theme regression check; implementers in their own git
   worktrees, merged into `ux-home` one at a time, normal hooks.
-- Exit: >= 8/10 with only minor notes in both themes, at most 4 rounds per group.
+- Exit: the surface brief's own exit criteria (its §9: the hard gates, then >= 8/10 with only minor notes in both themes), at most 4 rounds per group.
 
 ## Ratings (1-10)
 
@@ -38,7 +38,7 @@ FST-B-39..56, the top bar's TOP-60..63) were kept; only their craft changed.
 | states-status-bar        | 5.5       | 7           | 8           | —         | —                      | exited R2                                        |
 | feedback                 | 4         | 6           | 7           | 7.5       | 8                      | exited R4                                        |
 | states-feedback          | 4         | 7           | 7           | 8         | 8.5                    |                                                  |
-| center-views             | 5         | 7           | 7           | 8         | —                      | exited R3                                        |
+| center-views             | 5         | 7           | 7           | 8         | —                      | open: hard gate VIEW-27 unmet (Open items)       |
 | components               | 4 (4/5)   | 7           | 8           | —         | 8 (final)              |                                                  |
 | themes                   | 4         | 7           | 7           | 8         | 9 (final)              |                                                  |
 | states-task-details      | 5 (5/5)   | —           | —           | —         | 8 (final)              | fixed through other groups                       |
@@ -183,6 +183,9 @@ send-and-stay shortcut are specified by the composer work that builds them.
   stories. Still open: Storybook has no `platform-contract/admin` alias, so
   the admin route stories show the open-source "available on Agent Harbor
   Cloud" stub (unchanged by this work).
+- center-views has not exited: its hard gate VIEW-27 needs a reference
+  fixture whose Turn tab has content; the recorded fixtures show no parsed
+  request or response there.
 - Verify later: the re-skipped e2e ModelsDropdown block in
   `tom-select-components.spec.ts` and the rewritten
   `model-selection-task-payload.spec.ts` (not yet run against mock_server).

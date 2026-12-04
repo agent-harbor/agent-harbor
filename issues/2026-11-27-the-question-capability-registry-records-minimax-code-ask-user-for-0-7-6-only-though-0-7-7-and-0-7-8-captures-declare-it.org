@@ -1,0 +1,80 @@
+#+TITLE: The question-capability registry records MiniMax Code's ask_user for 0.7.6 only, though the 0.7.7 and 0.7.8 captures declare it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor @ 353143be85
+  :area: =crates/ah-scenario-format/src/agent_question/capabilities.rs= (the MiniMax Code =REGISTRY= entries), =crates/llm-api-proxy/tests/capability_registry_fixtures.rs=
+  :END:
+
+* Observed
+
+  On a clean detached worktree of =agents= at =353143be85= (no local change),
+  nixos-ci-bare-002, both registry fixture tests fail:
+
+  #+begin_example
+  FAIL llm-api-proxy::capability_registry_fixtures test_capability_registry_matches_captured_fixtures
+    REGISTRY DRIFT: registry claims MiniMax Code (0.7.7) has NO genuine question tool,
+    but the captured fixture at .../agent-requests/minimax-code/0.7.7 declares `ask_user`.
+  FAIL llm-api-proxy::capability_registry_fixtures test_capability_registry_matches_captured_fixtures_full_supported_set
+    REGISTRY DRIFT (MiniMax Code, 0.7.7): registry claims NO tool but the fixture at
+    .../agent-requests/minimax-code/0.7.7 declares `ask_user`
+  #+end_example
+
+  =agent-requests/minimax-code/0.7.8/tools.json= declares =ask_user= too.
+
+* Expected
+
+  The registry records the question tool each captured version declares.
+  =specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md= (the
+  version-aware capability descriptor, one =REGISTRY= entry per version scope,
+  checked against the captures by
+  =test_capability_registry_matches_captured_fixtures_full_supported_set=) and
+  =specs/3rd-Party-Agents/MiniMax-Code.md= (captured fixtures under
+  =agent-requests/minimax-code/<version>/tools.json= per tested version; 0.7.7
+  rewrote =ask_user='s description and left its schema unchanged) both put
+  0.7.7 and 0.7.8 in the =ask_user= descriptor's scope.
+
+* Evidence
+
+  - =just test-rust-package-focused llm-api-proxy -E
+    'test(=test_capability_registry_matches_captured_fixtures) |
+    test(=test_capability_registry_matches_captured_fixtures_full_supported_set)'=
+    in the clean worktree: exit 100, the output above.
+  - The registry's =ask_user= entry for =QuestionAgent::MinimaxCode= is scoped
+    =VersionScope::Exact(&["0.7.6"])=; every other MiniMax Code version falls
+    through to the =VersionScope::Any= entry, whose =question_tool= is =None=.
+  - =60f3d45b45= (=build(nix): package minimax-code with a rolling version
+    window (M21)=) added =agent-requests/minimax-code/0.7.7/tools.json= and
+    =0.7.8/tools.json= and did not touch the registry.
+  - Comparing the =ask_user= definitions of the 0.7.6 and 0.7.7 captures: the
+    =input_schema= is identical; the description gains one bullet ("Do not ask
+    a choice that a dedicated user-action card already collects ...").
+  - 2026-11-28, reproduced at =88f0755d7a= (=fm2=, a merge of
+    =origin/agents= that changes neither file): =just test-rust-package
+    llm-api-proxy= inside the dev shell fails both tests with the same
+    =REGISTRY DRIFT= message for MiniMax Code 0.7.7. The =Exact(&["0.7.6"])=
+    scope dates from =57fbc6bebb= (2026-11-25, =feat(question): MiniMax
+    Code's ask_user in the question-automation model (MiniMax Code M12)=);
+    =60f3d45b45= followed on 2026-11-26. The rule the tests enforce is also
+    stated in =specs/Agent-Question-Automation.md= § "Fixture-Grounded
+    Capability Registry & Validity (no substitution)" (the test's =@spec=):
+    the registry names a question tool for a version if and only if that
+    version's canonical capture declares it.
+
+* Suggested direction
+
+  Add 0.7.7 and 0.7.8 to the =ask_user= entry's scope, since the schema the
+  descriptor records is unchanged. The scope then has to follow each capture
+  the rolling window adds; a range scope would avoid that but would also cover
+  versions nobody captured, which the registry's fixture grounding avoids.
+
+* Related
+
+  - =milestones/2026-11-23-MiniMax-Code-Integration.milestones.org= (the M21
+    rolling window that added the captures).
+  - =milestones/Agent-Question-Automation.milestones.org= (the registry and its
+    fixture tests).
+  - =specs/Agent-Question-Automation.md= § "Fixture-Grounded Capability
+    Registry & Validity (no substitution)".

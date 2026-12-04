@@ -72,7 +72,8 @@ jobs:
           scripts/run-test-suite.sh cargo test -p llm-api-proxy \
             --test capability_registry_fixtures
           scripts/run-test-suite.sh cargo test -p ah-scenario-format \
-            --test agent_question_tui --test capability_model_cm1
+            --test agent_question_tui --test capability_model_cm1 \
+            --test screen_facts_m16
           scripts/run-test-suite.sh cargo test -p ah-scenario-format \
             --lib agent_question::upkeep
 

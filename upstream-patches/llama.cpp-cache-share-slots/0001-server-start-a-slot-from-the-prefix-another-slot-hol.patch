@@ -1,0 +1,368 @@
+From 3f262e192059e88a98d2a0f62450a814983bbc6e Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@agent-harbor.com>
+Date: Sun, 29 Nov 2026 15:23:52 +0200
+Subject: [PATCH] server : start a slot from the prefix another slot holds
+ (--cache-share-slots)
+
+With a unified KV cache, all slots draw their cells from one pool. When
+several requests share a long prefix (a system prompt, a document, the
+fork points of an agent's conversations), each slot still computes
+that prefix itself, unless it happens to be the slot's own previous
+prompt, and holds its own copy of the cells.
+
+Add `--cache-share-slots` (default off). Before a slot processes a new
+prompt, the server looks for another slot whose cells cover a longer
+prefix of it than the slot's own, and starts the slot from that prefix
+with seq_cp. The cells are shared between the sequences, not copied,
+so the prefix is neither recomputed nor duplicated; each slot then
+diverges on cells of its own.
+
+- only cells already in memory are shared (bounded by the other slot's
+  seq_pos_max), so a busy slot can share what it has computed so far;
+- cells made with another lora config, or with an alora invocation,
+  are not shared;
+- a child task keeps receiving its parent's shared prompt as before;
+- it needs --kv-unified and is refused, with a warning that names the
+  reason, for multimodal, SWA, recurrent/hybrid and speculative setups,
+  where positions, the cells of the prefix or the draft's state would
+  need more than a prefix copy.
+
+Nothing changes without --cache-share-slots.
+
+Tests: tools/server/tests/unit/test_cache_share_slots.py. Without this
+change, three of its six tests fail; the other three (the source slot
+keeps its prompt, off by default, refused without --kv-unified) pass
+either way.
+
+Signed-off-by: Zahary Karadjov <zahary@agent-harbor.com>
+---
+ common/arg.cpp                                |   9 ++
+ common/common.h                               |   1 +
+ tools/server/README.md                        |   1 +
+ tools/server/server-context.cpp               |  88 ++++++++++++
+ .../tests/unit/test_cache_share_slots.py      | 127 ++++++++++++++++++
+ tools/server/tests/utils.py                   |   3 +
+ 6 files changed, 229 insertions(+)
+ create mode 100644 tools/server/tests/unit/test_cache_share_slots.py
+
+diff --git a/common/arg.cpp b/common/arg.cpp
+index c322b5c0f..fa19ab8c6 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1720,6 +1720,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_idle_slots = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--cache-share-slots"},
++        {"--no-cache-share-slots"},
++        "start a new prompt from the longest prefix another slot holds, sharing its KV cells instead of recomputing them "
++        "(default: disabled, requires kv-unified; not with multimodal, SWA, recurrent/hybrid or draft models)",
++        [](common_params & params, bool value) {
++            params.cache_share_slots = value;
++        }
++    ).set_env("LLAMA_ARG_CACHE_SHARE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"--context-shift"},
+         {"--no-context-shift"},
+diff --git a/common/common.h b/common/common.h
+index 22724e817..86cf275ee 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -658,6 +658,7 @@ struct common_params {
+     int32_t n_cache_reuse       = 0;     // min chunk size to reuse from the cache via KV shifting
+     bool    cache_prompt        = true;  // whether to enable prompt caching
+     bool    cache_idle_slots    = true;  // save and clear idle slots upon starting a new task
++    bool    cache_share_slots   = false; // start a slot from the longest prefix another slot holds (requires kv_unified)
+     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
+     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
+     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+diff --git a/tools/server/README.md b/tools/server/README.md
+index 62cc57551..2a225bde2 100644
+--- a/tools/server/README.md
++++ b/tools/server/README.md
+@@ -169,6 +169,7 @@ For the full list of features, please refer to [server's changelog](https://gith
+ | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
+ | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
+ | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
++| `--cache-share-slots, --no-cache-share-slots` | start a new prompt from the longest prefix another slot holds, sharing its KV cells instead of recomputing them (default: disabled, requires kv-unified; not with multimodal, SWA, recurrent/hybrid or draft models)<br/>(env: LLAMA_ARG_CACHE_SHARE_SLOTS) |
+ | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
+ | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
+ | `-sp, --special` | special tokens output enabled (default: false) |
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a9040260c..9f706c8c6 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1122,6 +1122,9 @@ private:
+     // n_swa for server_prompt::get_reuse(): 0 with a recurrent state, which holds one position only
+     int32_t n_swa_reuse;
+ 
++    // --cache-share-slots, after the checks in load_model() that it can be used
++    bool share_slots = false;
++
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
+@@ -1461,6 +1464,26 @@ private:
+         // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
+         n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
+ 
++        // sharing copies a prefix of cells between sequences: it needs one cell pool, positions equal to the
++        // token index (text only), every cell of the prefix still present (no SWA) and partial copies of the
++        // state (no recurrent state); a draft model would need its own cells and speculative state copied too
++        if (params_base.cache_share_slots) {
++            const char * reason =
++                !params_base.kv_unified                                               ? "it requires --kv-unified" :
++                mctx != nullptr                                                       ? "it is not supported with multimodal" :
++                n_swa > 0                                                             ? "it is not supported with SWA" :
++                llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? "it is not supported with recurrent or hybrid models" :
++                ctx_dft != nullptr || spec                                            ? "it is not supported with speculative decoding" :
++                nullptr;
++
++            if (reason) {
++                SRV_WRN("--cache-share-slots is disabled: %s\n", reason);
++            } else {
++                share_slots = true;
++                SRV_INF("%s", "slots start from the longest prefix another slot holds (--cache-share-slots)\n");
++            }
++        }
++
+         // Necessary similarity of prompt for slot selection
+         slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
+ 
+@@ -1878,6 +1901,66 @@ private:
+         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+     }
+ 
++    // --cache-share-slots: when another slot holds a longer prefix of `tokens` than `slot` does, start `slot`
++    // from it: seq_cp shares the cells of the prefix in the unified KV cache, nothing is recomputed or duplicated
++    // only cells already in memory are shared, so tokens of the other slot that are still in the batch are not
++    // returns the number of tokens shared, 0 if none
++    size_t share_prefix_from_other_slot(server_slot & slot, const server_tokens & tokens) {
++        if (!share_slots || slot.alora_invocation_start > 0) {
++            return 0;
++        }
++
++        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
++
++        const size_t n_own = slot.prompt.tokens.get_common_prefix(tokens);
++
++        const server_slot * best   = nullptr;
++        size_t              n_best = n_own;
++
++        for (const auto & other : slots) {
++            if (other.id == slot.id || other.prompt.tokens.empty()) {
++                continue;
++            }
++
++            // cells computed with another lora config cannot be used
++            if (!are_lora_equal(other.prompt.lora, slot.lora)) {
++                continue;
++            }
++
++            const llama_pos pos_min = llama_memory_seq_pos_min(mem_tgt, other.id);
++            const llama_pos pos_max = llama_memory_seq_pos_max(mem_tgt, other.id);
++            if (pos_min != 0 || pos_max < 0) {
++                continue;
++            }
++
++            const size_t n = std::min<size_t>(other.prompt.tokens.get_common_prefix(tokens), (size_t) pos_max + 1);
++            if (n > n_best) {
++                best   = &other;
++                n_best = n;
++            }
++        }
++
++        if (best == nullptr) {
++            return 0;
++        }
++
++        SLT_INF(slot, "sharing a prefix of %zu tokens from slot %d (own prefix: %zu tokens)\n", n_best, best->id, n_own);
++
++        slot.mem.seq_rm(slot.id, -1, -1);
++        slot.mem.seq_cp(best->id, slot.id, 0, (llama_pos) n_best);
++
++        slot.prompt.tokens = best->prompt.tokens.clone();
++        slot.prompt.tokens.keep_first(n_best);
++        slot.prompt.lora = best->prompt.lora;
++
++        // the checkpoints of the slot's own prompt do not describe the shared cells
++        slot.prompt.checkpoints.clear();
++
++        SLT_DBG(slot, "%s", "__TEST_TAG_SLOT_PREFIX_SHARED__\n");
++
++        return n_best;
++    }
++
+     // return true if at least one slot has been cleared
+     // TODO: improve logic
+     //       - smarter decision which slot to clear (LRU or longest prompt?)
+@@ -4083,6 +4166,11 @@ private:
+                             }
+ 
+                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
++                                // a child continues from its parent's shared prompt, which is copied to it
++                                if (slot.task->n_tokens_shared == 0) {
++                                    share_prefix_from_other_slot(slot, input_tokens);
++                                }
++
+                                 // reuse any previously computed tokens that are common with the new prompt
+                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+ 
+diff --git a/tools/server/tests/unit/test_cache_share_slots.py b/tools/server/tests/unit/test_cache_share_slots.py
+new file mode 100644
+index 000000000..fa3d231a7
+--- /dev/null
++++ b/tools/server/tests/unit/test_cache_share_slots.py
+@@ -0,0 +1,127 @@
++import os
++import tempfile
++import threading
++import time
++import pytest
++from utils import *
++
++# --cache-share-slots: with a unified KV cache, a slot starts a new prompt from the longest prefix
++# another slot holds, sharing those cells (seq_cp) instead of recomputing them.
++# The RAM prompt cache is off (--cache-ram 0), so any reuse across slots comes from sharing.
++
++server = ServerPreset.tinyllama2()
++
++
++class LogReader:
++    def __init__(self, path):
++        self.path = path
++        self.pos = 0
++
++    def drain(self):
++        with open(self.path) as f:
++            f.seek(self.pos)
++            content = f.read()
++            self.pos = f.tell()
++        return content
++
++
++@pytest.fixture(autouse=True)
++def create_server():
++    global server
++    server = ServerPreset.tinyllama2()
++    server.n_slots = 2
++    server.n_ctx = 2048
++    server.n_predict = 8
++    server.temperature = 0.0
++    server.kv_unified = True
++    server.cache_ram = 0
++    server.cache_share_slots = True
++    server.debug = True
++    fd, server.log_path = tempfile.mkstemp(suffix='.log')
++    os.close(fd)
++    yield
++
++
++PREFIX = "Once upon a time " + " ".join(f"the little cat number {j} went to the market" for j in range(24))
++
++
++def complete(prompt, id_slot, **extra):
++    res = server.make_request("POST", "/completion", data={
++        "prompt": prompt, "cache_prompt": True, "id_slot": id_slot, **extra,
++    })
++    assert res.status_code == 200, res.body
++    return res.body
++
++
++def test_a_slot_starts_from_the_prefix_another_slot_holds():
++    global server
++    server.start()
++    log = LogReader(server.log_path)
++    first = complete(PREFIX, 0)
++    log.drain()
++    second = complete(PREFIX + " and then the dog came", 1)
++    assert "__TEST_TAG_SLOT_PREFIX_SHARED__" in log.drain()
++    assert second["timings"]["cache_n"] >= first["timings"]["prompt_n"] - 1
++
++
++def test_the_shared_prefix_gives_the_same_output_as_recomputing_it():
++    global server
++    server.start()
++    prompt = PREFIX + " and then the dog came"
++    complete(PREFIX, 0)
++    shared = complete(prompt, 1)
++    assert shared["timings"]["cache_n"] > 0
++    fresh = complete(prompt, 0, cache_prompt=False)
++    assert fresh["timings"]["cache_n"] == 0
++    assert shared["content"] == fresh["content"]
++
++
++def test_the_other_slot_keeps_its_prompt():
++    global server
++    server.start()
++    complete(PREFIX + " and the bird sang", 0)
++    complete(PREFIX + " and then the dog came", 1)
++    # slot 0 still holds its whole prompt: the share copied cells, it did not move them
++    again = complete(PREFIX + " and the bird sang", 0)
++    assert again["timings"]["prompt_n"] <= 2
++
++
++def test_a_busy_slot_shares_what_it_has_computed():
++    global server
++    server.n_predict = 1500
++    server.start()
++    log = LogReader(server.log_path)
++    results = {}
++
++    def long_generation():
++        results["long"] = complete(PREFIX, 0, n_predict=1500, ignore_eos=True)
++
++    t = threading.Thread(target=long_generation)
++    t.start()
++    time.sleep(0.5)
++    second = complete(PREFIX + " and then the dog came", 1, n_predict=4)
++    busy = t.is_alive()
++    t.join()
++    assert busy, "the long generation finished before the second request, the test did not overlap them"
++    assert "__TEST_TAG_SLOT_PREFIX_SHARED__" in log.drain()
++    assert second["timings"]["cache_n"] >= results["long"]["timings"]["prompt_n"] - 1
++
++
++def test_disabled_by_default():
++    global server
++    server.cache_share_slots = False
++    server.start()
++    complete(PREFIX, 0)
++    second = complete(PREFIX + " and then the dog came", 1)
++    assert second["timings"]["cache_n"] == 0
++
++
++def test_without_a_unified_kv_cache_it_is_disabled():
++    global server
++    server.kv_unified = False
++    server.start()
++    log = LogReader(server.log_path)
++    complete(PREFIX, 0)
++    second = complete(PREFIX + " and then the dog came", 1)
++    assert "--cache-share-slots is disabled: it requires --kv-unified" in log.drain()
++    assert second["timings"]["cache_n"] == 0
+diff --git a/tools/server/tests/utils.py b/tools/server/tests/utils.py
+index 607ba5275..72d10e9a3 100644
+--- a/tools/server/tests/utils.py
++++ b/tools/server/tests/utils.py
+@@ -128,6 +128,7 @@ class ServerProcess:
+     cache_ram: int | None = None
+     override_kv: str | None = None
+     no_cache_idle_slots: bool = False
++    cache_share_slots: bool = False
+     log_path: str | None = None
+     ui_mcp_proxy: bool = False
+     ui_mcp_proxy_allow_private_urls: bool = False
+@@ -314,6 +315,8 @@ class ServerProcess:
+             server_args.extend(["--override-kv", self.override_kv])
+         if self.no_cache_idle_slots:
+             server_args.append("--no-cache-idle-slots")
++        if self.cache_share_slots:
++            server_args.append("--cache-share-slots")
+         if self.ui_mcp_proxy:
+             server_args.append("--ui-mcp-proxy")
+         if self.ui_mcp_proxy_allow_private_urls:
+-- 
+2.54.0
+

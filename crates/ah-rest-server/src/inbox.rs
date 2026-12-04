@@ -815,6 +815,9 @@ pub struct InboxTracker {
     /// The drift repair and completeness count, refreshed off the request
     /// path (HHP-M3, [`crate::inbox_upkeep`]).
     upkeep: Arc<crate::inbox_upkeep::InboxUpkeep>,
+    /// The inbox cursors' moves, announced on the inbox streams of each
+    /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
+    cursor_moves: crate::inbox_cursors::CursorMoves,
 }
 
 /// A session's budget trip as the store published it.
@@ -946,6 +949,12 @@ impl InboxTracker {
     /// readers when it changes what a session waits on.
     pub fn change_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.changed)
+    }
+
+    /// The inbox cursors' moves (FES-M13): the cursor routes publish each
+    /// move, and every inbox stream follows its caller's.
+    pub fn cursor_moves(&self) -> &crate::inbox_cursors::CursorMoves {
+        &self.cursor_moves
     }
 
     /// Read each session's wait from its persisted row from now on
@@ -1166,6 +1175,7 @@ pub async fn inbox_for(
         degraded: Vec::new(),
         backfill,
         unknown,
+        cursor: None,
     })
 }
 
@@ -1533,11 +1543,16 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             });
             continue;
         }
-        // The session's `manager` block only when the read already holds it:
-        // a polled read never queries the sessions for it (HHP-M3). A
-        // scheduler on another server reads the block from the session's
-        // own server when it evaluates the item (FM25).
-        let manager = session.manager.clone();
+        // The session's `manager` block, when the read already holds it or
+        // the roster of active sessions does (kept current by the writes
+        // that keep its row current, `crate::roster::manager_of`): a polled
+        // read never queries the sessions for it (HHP-M3). A scheduler on
+        // another server reads the block from the session's own server when
+        // it evaluates the item (FM25).
+        let manager = session.manager.clone().or_else(|| {
+            let topics = state.session_store.active_sessions()?;
+            crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
+        });
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),
@@ -2394,6 +2409,7 @@ pub(crate) fn merge_fleet_inboxes(
         // is its own, and its items are listed as it serves them.
         backfill: local.backfill,
         unknown: local.unknown,
+        cursor: None,
     }
 }
 

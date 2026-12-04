@@ -223,6 +223,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::SessionWrite(r) => r.request_id,
                 ControlResponse::MintBrowserSession(r) => r.request_id,
                 ControlResponse::Dashboard(r) => r.request_id,
+                ControlResponse::LaunchSupervisedSession(r) => r.request_id,
                 // A dashboard push goes to a registration connection, which
                 // this client never makes.
                 ControlResponse::DashboardPush(_) => return,

@@ -1,0 +1,59 @@
+#+TITLE: An interactive launch with no initial prompt of an agent without a system-prompt channel receives none of its session prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor @ cab603f9a6 (harness-messages, HMSG3 working tree)
+  :area: crates/ah-cli/src/agent/start.rs, crates/ah-prompt-assembly/src/snapshot.rs, crates/ah-domain-types/src/agent.rs
+  :END:
+
+* Observed
+
+  Inferred from source, not reproduced with a real agent. Only Claude Code has a
+  system-prompt channel Agent Harbor delivers on
+  (=AgentSoftware::supports_append_system_prompt= and
+  =supports_replace_system_prompt= answer =true= for =Claude= alone), so every
+  other agent's session prompt has the delivery =assembly=: the system text rides
+  in front of the first user turn (=PromptSnapshot::compose_first_turn_for=). An
+  interactive TUI launch started with no =--prompt= (=ah codex=, =ah gemini=, with
+  nothing to do yet) has no first user turn at launch, and the one place that
+  carries the text to a later turn, =AgentStartArgs::role_preamble_for_first_follow_up=,
+  is read only by the direct ACP session loop. The operator's first message is
+  typed into the agent's PTY by the recorder, which never sees the preamble. So
+  such a session receives neither the =ah-lib= base prompt, a =--role= prompt, nor
+  the notification section of its tier.
+
+  Codex reads =developer_instructions= (=-c developer_instructions=…=), which the
+  Codex adapter already passes whenever =AgentLaunchConfig::system_prompt= is set
+  (the sub-session reporting fragment uses it), but assembly never selects that
+  channel for Codex.
+
+* Expected
+
+  [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]]
+  ANC-AREQ4: every session Agent Harbor launches, with or without =--role=,
+  receives an =ah-lib= system prompt with the notification section of its tier.
+  [[file:../specs/Enabled-Practices.md][Enabled-Practices.md]] § "Prompt assembly":
+  missing instructions fail a launch rather than being silently dropped.
+
+* Evidence
+
+  - =crates/ah-domain-types/src/agent.rs=: =supports_append_system_prompt= /
+    =supports_replace_system_prompt= match =AgentSoftware::Claude= only.
+  - =crates/ah-cli/src/agent/start.rs= =build_agent_config=: with =assembly= and
+    no =self.prompt= nothing is delivered at launch.
+  - =role_preamble_for_first_follow_up= has one caller, the direct ACP session
+    loop (=run_acp_with_socket_forwarding=).
+  - The HMSG3 cells for Codex (=test_session_prompt_of_a_native_hook_launch_explains_the_hook_block=,
+    =test_session_prompt_of_a_steered_launch_explains_the_typed_elements= in
+    =tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs=)
+    pass an initial prompt for this reason.
+
+* Suggested direction
+
+  Either deliver on the system-prompt channels the other adapters have (Codex's
+  =developer_instructions=, and whatever each other agent offers), which is a
+  change to =specs/Configuration.md= § "System Prompt Modes & Delivery Channels",
+  or carry the text with the first input the recorder types into such a
+  session. Either needs a human decision.

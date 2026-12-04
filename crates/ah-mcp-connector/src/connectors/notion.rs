@@ -14,15 +14,22 @@
 //! rendered by the pure [`blocks_markdown`]. Property values are flattened
 //! by the pure [`property_value`].
 //!
-//! **One-way.** The catalog's write capability ("propose page updates or
-//! database row mutations synchronized from committed workspace specs")
-//! names no approval category of its own: the catalog's column offers
-//! `legal.approve` / `publication.approve` for the whole legal, ops and
-//! knowledge group, and a write-gated rule takes exactly one. Until a
-//! category is decided (it is the question of operator decision O) the
-//! tools ([`UNCLASSIFIED_WRITE_TOOLS`]) are in no manifest tier, this handler
-//! lists them in no mode and no function sends one. The manifest fixes
-//! `--mode read-only`.
+//! **Write tools** (`specs/Department-SaaS-Connectors.md` § Legal and
+//! knowledge connector handlers, "The write-gated mode" and "Write tools";
+//! M6, approval pending). In `write-gated` mode the handler also lists
+//! [`WRITE_TOOLS`], after the read tier: setting a page's property values
+//! ([`update_page_properties`]) and adding a row to a database
+//! ([`create_database_row`]). Both are held by the Connector Tool Gateway as
+//! `knowledge.write` proposals (bundle `publication.approve`), and the
+//! handler runs one only as the execution of an approved proposal
+//! ([`crate::approved`]); any other call of one is the not-executed tool
+//! error and sends nothing. In `read-only` mode they are not listed, so a call
+//! of one is an unknown tool. The executor runs them with the
+//! `notion-write-token` integration (update and insert content), injected
+//! into the same [`CREDENTIAL_ENV`] the session's read-only integration
+//! uses. Notion takes no idempotency key, so the proposal id is only
+//! returned with the result. A page's content (its blocks) is not offered
+//! as a write, and `notion.pages.archive` stays forbidden.
 //!
 //! The server writes no file: the skill has the agent save the mirror under
 //! the connector's `artifact_inbox_dir`.
@@ -37,8 +44,9 @@ use serde_json::{Map, Value, json};
 
 use super::markdown::{self, Style};
 use super::support::{
-    Args, BearerCredential, JsonApi, array, id_schema, instant_schema, limit_schema, list_output,
-    object_schema, query, rfc3339_utc, text, text_schema, tool,
+    Args, BearerCredential, JsonApi, array, check_idempotency_key, id_schema, instant_schema,
+    limit_schema, list_output, object_schema, query, rfc3339_utc, text, text_schema, tool,
+    write_output, write_tool_not_executed_here,
 };
 use crate::handler::{
     AccessMode, ConnectorHandler, ToolCall, ToolDefinition, ToolError, ToolOutput,
@@ -73,10 +81,43 @@ pub const READ_TOOLS: &[&str] = &[
     "notion.databases.query",
 ];
 
-/// The write tools the catalog describes but whose approval category no
-/// spec states: in no tier, never listed or executed until it is decided.
-pub const UNCLASSIFIED_WRITE_TOOLS: &[&str] =
-    &["notion.pages.update", "notion.databases.create_row"];
+/// The write tools, listed in `write-gated` mode only and run only as an
+/// approved execution, in the order the manifest's write tier names them.
+pub const WRITE_TOOLS: &[&str] = &["notion.pages.update", "notion.databases.create_row"];
+
+/// The write tools a second identical request leaves as the first did: a
+/// `PATCH` that sets the given property values. The manifest's rule declares
+/// it `idempotent = true`; a row creation is not (a resend adds a row).
+pub const IDEMPOTENT_WRITE_TOOLS: &[&str] = &["notion.pages.update"];
+
+/// The property value types a write may set: the one key of each value
+/// object of API version [`NOTION_VERSION`]
+/// (<https://developers.notion.com/reference/page-property-values>). Every
+/// other type is computed by Notion (`formula`, `rollup`, the created and
+/// edited times and people, `unique_id`, `button`), holds uploaded files
+/// whose URLs Notion signs (`files`), or is a wiki page's verification, and
+/// is refused before anything is sent.
+pub const WRITABLE_PROPERTY_TYPES: &[&str] = &[
+    "title",
+    "rich_text",
+    "number",
+    "select",
+    "multi_select",
+    "status",
+    "date",
+    "checkbox",
+    "url",
+    "email",
+    "phone_number",
+    "people",
+    "relation",
+];
+
+/// The most property values one write sets.
+pub const MAX_WRITE_PROPERTIES: usize = 100;
+
+/// The longest property name or id a write accepts, in characters.
+pub const MAX_PROPERTY_KEY_CHARS: usize = 200;
 
 /// The most blocks one mirror reads; beyond them the result says
 /// `blocks_truncated`.
@@ -91,14 +132,14 @@ const PAGE_SIZE: u32 = 100;
 
 /// The `notion` connector handler.
 pub struct NotionConnector {
+    mode: AccessMode,
     api: JsonApi,
 }
 
 impl NotionConnector {
-    /// A handler over `api`. The access mode does not change what it lists:
-    /// it has no write tool.
-    pub fn new(_mode: AccessMode, api: JsonApi) -> Self {
-        Self { api }
+    /// A handler over `api`; `write-gated` mode also lists [`WRITE_TOOLS`].
+    pub fn new(mode: AccessMode, api: JsonApi) -> Self {
+        Self { mode, api }
     }
 }
 
@@ -121,6 +162,23 @@ fn cursor_schema() -> Value {
     id_schema("The previous page's page.next_cursor.")
 }
 
+/// The schema of a write's `properties` ([`writable_properties`]).
+fn properties_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Property values by property name or id, each a Notion property value object (API version 2022-06-28) with exactly one key naming its type, e.g. {\"Status\": {\"status\": {\"name\": \"Active\"}}}.",
+        "minProperties": 1,
+        "maxProperties": MAX_WRITE_PROPERTIES,
+        "propertyNames": {"minLength": 1, "maxLength": MAX_PROPERTY_KEY_CHARS},
+        "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "propertyNames": {"enum": WRITABLE_PROPERTY_TYPES},
+        },
+    })
+}
+
 #[async_trait]
 impl ConnectorHandler for NotionConnector {
     fn connector(&self) -> &str {
@@ -128,7 +186,7 @@ impl ConnectorHandler for NotionConnector {
     }
 
     fn tools(&self) -> Vec<ToolDefinition> {
-        vec![
+        let mut tools = vec![
             tool(
                 "notion.search",
                 "Pages and databases shared with the integration whose title matches, most recently edited first.",
@@ -165,7 +223,34 @@ impl ConnectorHandler for NotionConnector {
                     &["database_id"],
                 ),
             ),
-        ]
+        ];
+        if self.mode == AccessMode::WriteGated {
+            tools.extend([
+                tool(
+                    "notion.pages.update",
+                    "Set property values of one page (a database row's fields). Never its content, archive state, icon or cover. Write-gated: held as a knowledge.write proposal for publication.approve.",
+                    object_schema(
+                        json!({
+                            "page_id": id_schema("The page."),
+                            "properties": properties_schema(),
+                        }),
+                        &["page_id", "properties"],
+                    ),
+                ),
+                tool(
+                    "notion.databases.create_row",
+                    "Add one row (a page) to a database with the given property values, which must include its title property. Write-gated: held as a knowledge.write proposal for publication.approve.",
+                    object_schema(
+                        json!({
+                            "database_id": id_schema("The database."),
+                            "properties": properties_schema(),
+                        }),
+                        &["database_id", "properties"],
+                    ),
+                ),
+            ]);
+        }
+        tools
     }
 
     async fn call_tool(&self, call: ToolCall) -> Result<ToolOutput, ToolError> {
@@ -175,6 +260,12 @@ impl ConnectorHandler for NotionConnector {
             "notion.pages.get" => page_get(&self.api, arguments).await,
             "notion.pages.markdown" => page_markdown(&self.api, arguments).await,
             "notion.databases.query" => database_query(&self.api, arguments).await,
+            // Only an approved proposal's execution runs a write; any other
+            // call of one sends nothing (`crate::approved`).
+            name if WRITE_TOOLS.contains(&name) => match call.approved_execution.as_deref() {
+                Some(key) => write(&self.api, name, arguments, key).await,
+                None => Err(write_tool_not_executed_here(name)),
+            },
             other => Err(ToolError::failed(format!(
                 "the notion connector has no tool {other}"
             ))),
@@ -328,16 +419,7 @@ pub fn property_value(property: &Value) -> Value {
 /// property flattened by [`property_value`].
 /// <https://developers.notion.com/reference/page>
 fn page_record(page: &Value) -> Value {
-    let properties: Map<String, Value> = page
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| {
-            properties
-                .iter()
-                .map(|(name, value)| (name.clone(), property_value(value)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let properties = flattened_properties(page);
     let title = page
         .get("properties")
         .and_then(Value::as_object)
@@ -360,6 +442,19 @@ fn page_record(page: &Value) -> Value {
         "archived": page.get("archived").and_then(Value::as_bool).unwrap_or(false),
         "properties": properties,
     })
+}
+
+/// Every property of a page, flattened by [`property_value`].
+fn flattened_properties(page: &Value) -> Map<String, Value> {
+    page.get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| {
+            properties
+                .iter()
+                .map(|(name, value)| (name.clone(), property_value(value)))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `{type, id}` of an object's parent (`workspace` has no id).
@@ -584,6 +679,135 @@ async fn database_query(
         records,
         cursor_page(&answer),
     ))
+}
+
+/// The `properties` argument of a write, checked against the rule of
+/// `notion.pages.update` (`specs/Department-SaaS-Connectors.md` § Legal and
+/// knowledge connector handlers, "Write tools"): an object of 1 to
+/// [`MAX_WRITE_PROPERTIES`] entries, each keyed by a property name or id of 1
+/// to [`MAX_PROPERTY_KEY_CHARS`] characters that is not blank, each value a
+/// property value object with exactly one key, one of
+/// [`WRITABLE_PROPERTY_TYPES`]. What is inside that key is returned as given:
+/// Notion validates it, and a refusal is a provider error. Pure.
+pub fn writable_properties(arguments: &Map<String, Value>) -> Result<Value, ToolError> {
+    let invalid = |message: String| ToolError::InvalidArguments(message);
+    let properties = match arguments.get("properties") {
+        None | Some(Value::Null) => return Err(invalid("`properties` is required".into())),
+        Some(Value::Object(properties)) => properties,
+        Some(_) => return Err(invalid("`properties` must be an object".into())),
+    };
+    if properties.is_empty() || properties.len() > MAX_WRITE_PROPERTIES {
+        return Err(invalid(format!(
+            "`properties` must hold from 1 to {MAX_WRITE_PROPERTIES} property values"
+        )));
+    }
+    for (key, value) in properties {
+        let length = key.chars().count();
+        if length == 0 || length > MAX_PROPERTY_KEY_CHARS || key.trim().is_empty() {
+            return Err(invalid(format!(
+                "each `properties` key must be a property name or id of 1 to \
+                 {MAX_PROPERTY_KEY_CHARS} characters, not blank"
+            )));
+        }
+        let kind = match value {
+            Value::Object(object) if object.len() == 1 => object.keys().next().map(String::as_str),
+            _ => None,
+        };
+        match kind {
+            Some(kind) if WRITABLE_PROPERTY_TYPES.contains(&kind) => {}
+            Some(kind) => {
+                return Err(invalid(format!(
+                    "property {key:?}: a write cannot set a `{kind}` value (writable types: {})",
+                    WRITABLE_PROPERTY_TYPES.join(", ")
+                )));
+            }
+            None => {
+                return Err(invalid(format!(
+                    "property {key:?} must be a property value object with exactly one key, its \
+                     type (one of {})",
+                    WRITABLE_PROPERTY_TYPES.join(", ")
+                )));
+            }
+        }
+    }
+    Ok(Value::Object(properties.clone()))
+}
+
+/// The result of a Notion write: the page it set or created, as
+/// `{source, kind, source_id, url, last_edited_at, properties}` with the
+/// properties flattened as `notion.pages.get` flattens them. Notion takes no
+/// idempotency key, so the key is returned and nothing deduplicates it.
+fn written_page(page: Value, idempotency_key: &str) -> ToolOutput {
+    let record = json!({
+        "source": "notion",
+        "kind": "page",
+        "source_id": text(&page, "/id"),
+        "url": text(&page, "/url"),
+        "last_edited_at": text(&page, "/last_edited_time"),
+        "properties": flattened_properties(&page),
+    });
+    write_output(CONNECTOR, "page", record, page, idempotency_key, false)
+}
+
+/// `notion.pages.update`: `PATCH /v1/pages/{page_id}` with the body
+/// `{"properties": …}` and nothing else, so it never archives, trashes or
+/// restyles the page and changes no block
+/// (<https://developers.notion.com/reference/patch-page>). Idempotent: a
+/// second send sets the same values again.
+pub async fn update_page_properties(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let args = Args::new(arguments, &["page_id", "properties"])?;
+    let page = args.req_id("page_id")?;
+    let properties = writable_properties(arguments)?;
+    let answer = api
+        .send_json(
+            Method::PATCH,
+            &format!("/v1/pages/{page}"),
+            &json!({"properties": properties}),
+        )
+        .await?;
+    Ok(written_page(answer, idempotency_key))
+}
+
+/// `notion.databases.create_row`: `POST /v1/pages` with the database parent
+/// of API version [`NOTION_VERSION`] and the properties, never `children`,
+/// `icon`, `cover` or a template
+/// (<https://developers.notion.com/reference/post-page>). A database with
+/// more than one data source refuses this request under that version, which
+/// is a provider error. Not idempotent: a second send adds a second row.
+pub async fn create_database_row(
+    api: &JsonApi,
+    arguments: &Map<String, Value>,
+    idempotency_key: &str,
+) -> Result<ToolOutput, ToolError> {
+    check_idempotency_key(idempotency_key)?;
+    let args = Args::new(arguments, &["database_id", "properties"])?;
+    let database = args.req_id("database_id")?;
+    let properties = writable_properties(arguments)?;
+    let body = json!({"parent": {"database_id": database}, "properties": properties});
+    let answer = api.send_json(Method::POST, "/v1/pages", &body).await?;
+    Ok(written_page(answer, idempotency_key))
+}
+
+/// Run write tool `name` as an approved proposal's execution, under its
+/// idempotency key `key` (the proposal id, [`crate::approved`]). Only
+/// [`ConnectorHandler::call_tool`] calls this, and only for a call the server
+/// marked as the approved execution.
+async fn write(
+    api: &JsonApi,
+    name: &str,
+    arguments: &Map<String, Value>,
+    key: &str,
+) -> Result<ToolOutput, ToolError> {
+    match name {
+        "notion.pages.update" => update_page_properties(api, arguments, key).await,
+        "notion.databases.create_row" => create_database_row(api, arguments, key).await,
+        other => Err(write_tool_not_executed_here(other)),
+    }
 }
 
 /// A block tree (Notion block objects, each with its nested blocks under

@@ -1,7 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 use ah_domain_types::ExperimentalFeature;
@@ -20,6 +19,7 @@ pub mod accounts;
 pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
+pub mod agent_config_consent;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
 pub mod areq_ledger_settings;
@@ -81,8 +81,8 @@ pub mod enroll;
 pub mod exec_cmd;
 pub mod execution_profile_cmd;
 pub mod executor;
-pub mod extras;
-pub mod extras_resolve;
+pub mod extensions;
+pub mod extensions_resolve;
 pub mod feedback_cmd;
 pub mod fleet;
 pub mod foreign_helper_cmd;
@@ -119,6 +119,7 @@ pub mod milestone;
 pub(crate) mod mount_info;
 /// The session-scoped drain endpoint a sandboxed notification hook drains through.
 pub mod notification_drain;
+pub mod notify_cmd;
 pub mod onboard;
 pub mod open;
 pub mod origin_front_end;
@@ -141,7 +142,7 @@ pub mod rest_branch_cmd;
 pub mod rest_cli;
 pub mod resume_launch;
 pub mod review;
-pub mod role_extras;
+pub mod role_extensions;
 pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
@@ -174,9 +175,12 @@ pub mod session_migrate_cmd;
 pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_responsibility_cmd;
 pub mod session_resume_archived;
 pub mod session_run;
 pub mod session_search_cmd;
+pub mod session_search_query;
+pub mod session_seed;
 pub mod session_settle;
 pub mod session_traffic;
 pub mod session_watch;
@@ -188,6 +192,7 @@ pub mod spec_authoritative;
 pub mod ssh;
 pub mod starting_points;
 pub mod sub_session_reporting;
+pub mod supervised_cli_launch;
 /// Parent-only messaging over the supervisor capability.
 pub mod supervisor_message;
 pub mod supervisor_notify;
@@ -569,14 +574,11 @@ pub enum Commands {
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
     ///
-    /// `5ff13de22` rebranded the subsystem from "extras" to "extensions" —
-    /// the crate, the `[extensions]` config table and the
-    /// `$AH_HOME/extensions/` store all moved — and `specs/CLI/extensions.md`
-    /// documents the commands under the new name. The command keeps `extras`
-    /// as a visible alias so the older spelling, which appears in scripts and
-    /// in the `ah extras add` end-to-end tests, keeps working.
-    #[command(name = "extensions", visible_alias = "extras")]
-    Extras(extras::ExtrasArgs),
+    /// "Extras" is the old name of the subsystem; `specs/CLI/extensions.md`
+    /// documents the commands under this one, and no `extras` alias is kept
+    /// (operator decision, 2026-11-27).
+    #[command(name = "extensions")]
+    Extensions(extensions::ExtensionsArgs),
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
@@ -677,6 +679,12 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Notifications published from outside any session: show, acknowledge, source tokens
+    ///
+    /// `specs/Notification-Routing.md` § Publish from outside the substrate
+    /// is the reference. `ah notify show` only reads; `--ack` (or `ah notify
+    /// ack`) acknowledges what it printed.
+    Notify(notify_cmd::NotifyArgs),
     /// Claude Code for web cloud sessions: list, status, log and send
     ///
     /// Reads and drives the sessions of a claude.ai account through the
@@ -1157,7 +1165,7 @@ impl Cli {
             Some(Commands::Accounts(_)) => {}
             Some(Commands::AccountLimits(_)) => {}
             Some(Commands::Policy(_)) => {}
-            Some(Commands::Extras(_)) => {}
+            Some(Commands::Extensions(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
@@ -1187,6 +1195,7 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Notify(_)) => {}
             Some(Commands::Cloud { .. }) => {}
             Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}

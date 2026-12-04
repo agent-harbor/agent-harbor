@@ -179,6 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+            FollowerUpdate::Intent(intent) => session.apply_viewer_intent(intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -282,6 +283,9 @@ fn build_viewer_session(
     // SVSB-AREQ1, SVSB-AREQ5).
     session.set_status_row_agent(status_row_facts.agent_software);
     session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
+    // A built-in indicator the agent already shows on its own screen is
+    // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+    session.set_agent_screen_facts(status_row_facts.agent_screen_facts);
     // For structured-only ACP sessions (no native view), name the bridged ACP
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
@@ -1535,6 +1539,10 @@ fn run_agent_activity_loop_sync(
                             &mut agent_grid_resizes,
                             &chan::never(),
                         );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
+                        session.apply_viewer_intent(intent);
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {

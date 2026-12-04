@@ -473,19 +473,26 @@ impl ChatMatrixAdapter for IrcMatrixAdapter {
                 .await;
             alice.write_line(&format!("JOIN {}", shared.channel_name)).await;
 
-            // Wait for `353 NAMES` listing the bot — up to 8s.  This
-            // proves the supervisor's worker has JOINed.
+            // Wait up to 8s for proof that the supervisor's worker has
+            // JOINed: the `353 NAMES` reply to alice's JOIN lists the bot
+            // when the bot joined first, and the bot's own `JOIN` reaches
+            // alice when it joins after her (the server sends NAMES once,
+            // at alice's join, so waiting for it alone races the bot).
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            let bot_join_prefix = format!(":{bot_nick}!");
             let mut saw_bot = false;
             while std::time::Instant::now() < deadline {
                 let Some(line) = alice.read_line().await else {
                     continue;
                 };
                 respond_ping_if_any(&line, &mut alice.writer).await;
-                if line.contains(" 353 ")
+                let names_list_the_bot = line.contains(" 353 ")
                     && line.contains(&shared.channel_name)
-                    && line.contains(&bot_nick)
-                {
+                    && line.contains(&bot_nick);
+                let bot_joined = line.starts_with(&bot_join_prefix)
+                    && line.contains(" JOIN ")
+                    && line.contains(&shared.channel_name);
+                if names_list_the_bot || bot_joined {
                     saw_bot = true;
                     break;
                 }

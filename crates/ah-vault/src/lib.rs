@@ -43,6 +43,7 @@ pub mod error;
 pub mod hex;
 pub mod keystore_prompt;
 pub mod object;
+pub mod passphrase_change;
 pub mod paths;
 pub mod provenance;
 pub mod recovery;
@@ -60,8 +61,9 @@ pub use device::{
     identity_signed_all, new_enrollment_request, sign_device_invite, verify_device_invite,
 };
 pub use environment::{
-    VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV, passphrase_from_environment,
-    passphrase_or_reason, require_passphrase_from_environment,
+    EnvironmentPassphraseSource, VAULT_PASSPHRASE_ENV, VAULT_PASSPHRASE_FILE_ENV,
+    passphrase_from_environment, passphrase_from_environment_with_source, passphrase_or_reason,
+    require_passphrase_from_environment,
 };
 pub use error::{Result, VaultError};
 pub use object::{
@@ -70,6 +72,10 @@ pub use object::{
     credential_object_id, credential_status_object_id, handover_account_object_id,
     handover_object_id, handover_target, object_id, payment_method_object_id, projection_object_id,
     secret_id, session_credential_object_id, svc_object_id, svc_secret_id, validate_object_id,
+};
+pub use passphrase_change::{
+    ChangeFailed, ChangeLock, ChangeStage, Committed, Recovery, StagedItem,
+    recover_interrupted_change,
 };
 pub use paths::VaultPaths;
 pub use provenance::{RefresherDesignation, SharedProvenance};
@@ -98,7 +104,8 @@ pub use unlock::{
     REENROLL_REMEDY, RealCapabilityProbe, RegisteredCredential, RpId, TpmBackend, UnlockConfig,
     UnlockMethod, VAULT_RP_ID, WEB_APPLICATION_HOSTS, WebOriginDeviceSecretSource,
     WrappedUnlockEntry, deliver_unlocked_key, ensure_keystore_installed, install_native_keystore,
-    os_keychain_available, passkey_prf_disposition, release_local_device_secret, tpm_available,
+    os_keychain_available, os_keyring_refusal, os_keyring_refusal_with, passkey_prf_disposition,
+    release_local_device_secret, tpm_available,
 };
 pub use vault::{LocalObject, Vault};
 
@@ -445,6 +452,57 @@ mod tests {
         v.lock();
         let err = v.open_service_credential("figma-pat", "figma").expect_err("locked refuses");
         assert!(matches!(err, VaultError::Locked));
+    }
+
+    /// The `aws-provisioner` kind (AWC-AREQ2): both spellings parse, its secret
+    /// is for the minting process alone, and the readers that serve injectors
+    /// and brokers never return it, while a credential of another kind with
+    /// the same name still is returned.
+    #[test]
+    fn aws_provisioner_kind_is_not_injectable_and_is_skipped_by_secret_readers() {
+        assert_eq!(
+            ServiceCredentialKind::AwsProvisioner.as_str(),
+            "aws_provisioner"
+        );
+        assert_eq!(
+            ServiceCredentialKind::parse("aws-provisioner"),
+            Some(ServiceCredentialKind::AwsProvisioner)
+        );
+        assert_eq!(
+            ServiceCredentialKind::parse("aws_provisioner"),
+            Some(ServiceCredentialKind::AwsProvisioner)
+        );
+        assert!(!ServiceCredentialKind::AwsProvisioner.is_injectable());
+        assert!(ServiceCredentialKind::BearerToken.is_injectable());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut v = Vault::open(dir.path().join("credentials"));
+        v.create("aws-kind-test-passphrase").expect("create vault");
+        let aws = serde_json::json!({
+            "name": "shared-name", "service": "aws",
+            "kind": ServiceCredentialKind::AwsProvisioner.as_str(),
+            "secret": "AWS-SECRET-HALF",
+        });
+        let other = serde_json::json!({
+            "name": "shared-name", "service": "figma",
+            "kind": ServiceCredentialKind::BearerToken.as_str(),
+            "secret": "FIGMA-TOKEN",
+        });
+        v.seal_service_credential("shared-name", "aws", aws.to_string().as_bytes())
+            .unwrap();
+        v.seal_service_credential("shared-name", "figma", other.to_string().as_bytes())
+            .unwrap();
+        let secrets: Vec<String> = v
+            .service_secrets_named("shared-name")
+            .unwrap()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            secrets,
+            vec!["FIGMA-TOKEN".to_string()],
+            "the AWS secret is never returned"
+        );
     }
 
     /// Recursively snapshot a directory tree as a sorted (relative-path, bytes)

@@ -292,19 +292,37 @@ impl Agent {
 
     /// The gateway for the session `session`.
     async fn start_for(env: &Env, server: &str, session: &str) -> Self {
+        Self::start_with(env, server, session, &[], None).await
+    }
+
+    /// The gateway for the session `session`, with `flags` before the `--`
+    /// and, when `grant` is set, the third-party grant marker
+    /// (`AH_THIRD_PARTY_GRANT`) set to it in the gateway's environment. Without
+    /// `grant` the marker is removed, so the test's own environment cannot
+    /// decide the class.
+    async fn start_with(
+        env: &Env,
+        server: &str,
+        session: &str,
+        flags: &[&str],
+        grant: Option<&str>,
+    ) -> Self {
         let stderr = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&env.gateway_stderr)
             .expect("open the gateway's stderr file");
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+        command
             .args([
                 "extensions",
                 "connector-gateway",
                 "--extension",
                 "stripe-finance",
             ])
-            .args(["--session", session, "--server", server, "--"])
+            .args(["--session", session, "--server", server])
+            .args(flags)
+            .arg("--")
             .arg(env.scripts.path().join("stub-mcp.sh"))
             .env("HOME", &env.home)
             .env("AH_HOME", &env.home)
@@ -316,6 +334,11 @@ impl Agent {
             .env("STUB_TOOLS", STUB_LISTED_TOOLS.join(","))
             // The call log goes to the session's directory under `$AH_HOME`.
             .env_remove("AH_SESSION_STATE_DIR")
+            .env_remove("AH_THIRD_PARTY_GRANT");
+        if let Some(grant) = grant {
+            command.env("AH_THIRD_PARTY_GRANT", grant);
+        }
+        let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(stderr)
@@ -816,7 +839,11 @@ async fn e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed() {
     assert_eq!(record["session"], "session-e2e");
     assert_eq!(record["extension"], "stripe-finance");
     assert_eq!(record["tool"], "stripe.balance.get");
-    assert_eq!(record["capability"], "payments.read");
+    // Its tool capability (Department SaaS Connectors § "Capability sets").
+    assert_eq!(
+        record["capability"],
+        "payments.read.stripe_finance.stripe_balance_get"
+    );
     assert_eq!(record["tier"], "read_only");
     assert_eq!(record["context"], "session");
     assert_eq!(record["effect"], "unattended");
@@ -841,6 +868,115 @@ async fn e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed() {
     assert_eq!(calls.len(), 1, "only the unattended read ran: {calls:?}");
 
     harness.shutdown();
+}
+
+/// M8 slice C, through the `ah` binary and the real server: under a
+/// third-party grant a connector tool call is held or refused, never run
+/// unattended (platform Third-Party-Web-Integration.md § "Department SaaS
+/// connector hosts through the out-of-uid broker", rule 10;
+/// `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
+/// connector hosts (M8)", item 7). Under the `standard` preset:
+///
+/// - with the grant marker in the gateway's environment, a read
+///   (`unattended` by the preset) is refused naming the rule, and a write is
+///   held as a proposal by the server; neither reaches the connector's server;
+/// - with the launcher's `--session-trust-class third-party-no-store` and no
+///   marker, the read is refused the same way;
+/// - control: the same read in a trusted-local session runs.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/Department-SaaS-Connectors.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn e2e_a_third_party_grant_refuses_connector_reads_and_holds_writes() {
+    let env = env("e2e_a_third_party_grant_refuses_connector_reads_and_holds_writes");
+    // The in-process server reads the Extension store from `$AH_HOME`.
+    let previous = std::env::var_os("AH_HOME");
+    unsafe { std::env::set_var("AH_HOME", &env.home) };
+    let harness = start_server(&env).await;
+    let server = harness.rest_url.clone();
+    let mut session =
+        ah_local_db::SessionRecord::new("session-e2e", "running", "2026-11-29T00:00:00Z");
+    session.workspace_path = Some(env.workspace.path().to_string_lossy().into_owned());
+    ah_local_db::SessionStore::for_database(&harness.db, &ah_local_db::TenantContext::default())
+        .insert(&session)
+        .await
+        .expect("session row");
+
+    let refused_by_rule_10 = |answer: &Value| {
+        answer["result"]["isError"] == true
+            && answer["result"]["content"][0]["text"].as_str().is_some_and(|text| {
+                text.contains("not executed")
+                    && text.contains("third-party grant")
+                    && text.contains("rule 10")
+            })
+    };
+
+    // The grant marker in the gateway's environment.
+    let mut granted = Agent::start_with(&env, &server, "session-e2e", &[], Some("1")).await;
+    let read = granted.call(1, "stripe.balance.get", json!({})).await;
+    assert!(refused_by_rule_10(&read), "{read}");
+    let held = granted
+        .call(
+            2,
+            "stripe.refunds.create",
+            json!({ "amount_usd": 40, "charge": "ch_grant" }),
+        )
+        .await;
+    assert_eq!(held["result"]["isError"], false, "{held}");
+    assert_eq!(
+        held["result"]["structuredContent"]["status"], "proposal_queued",
+        "{held}"
+    );
+    granted.finish().await;
+
+    // The launcher's flag, with no marker.
+    let mut flagged = Agent::start_with(
+        &env,
+        &server,
+        "session-e2e",
+        &["--session-trust-class", "third-party-no-store"],
+        None,
+    )
+    .await;
+    let read = flagged.call(3, "stripe.invoices.list", json!({ "limit": 1 })).await;
+    assert!(refused_by_rule_10(&read), "{read}");
+    flagged.finish().await;
+
+    let calls: Vec<Value> = received_by_the_server(&env)
+        .into_iter()
+        .filter(|message| message["method"] == "tools/call")
+        .collect();
+    assert!(
+        calls.is_empty(),
+        "no call under the grant reached the connector's server: {calls:?}"
+    );
+
+    // Control: a trusted-local session's read runs.
+    let mut trusted = Agent::start_with(&env, &server, "session-e2e", &[], None).await;
+    let read = trusted.call(4, "stripe.balance.get", json!({})).await;
+    assert_eq!(
+        read["result"]["content"][0]["text"], "the real server ran it",
+        "{read}"
+    );
+    trusted.finish().await;
+    let calls: Vec<Value> = received_by_the_server(&env)
+        .into_iter()
+        .filter(|message| message["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1, "only the trusted-local read ran: {calls:?}");
+    assert_eq!(calls[0]["params"]["name"], "stripe.balance.get");
+    assert!(
+        env.connector.calls().is_empty(),
+        "nothing reached the connector's endpoint"
+    );
+
+    harness.shutdown();
+    match previous {
+        Some(previous) => unsafe { std::env::set_var("AH_HOME", previous) },
+        None => unsafe { std::env::remove_var("AH_HOME") },
+    }
 }
 
 /// A gateway for a connector that is not installed refuses to start rather than

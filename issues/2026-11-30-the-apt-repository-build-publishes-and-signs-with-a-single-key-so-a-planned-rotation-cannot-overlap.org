@@ -1,0 +1,60 @@
+#+TITLE: The APT repository build publishes and signs with a single key, so a planned key rotation cannot overlap
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: scripts/build-apt-repo.sh, .github/workflows/release.yml (build-and-upload-repos)
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =build-apt-repo.sh= regenerates =gpg-key.asc= on every build from one
+  key (=gpg --armor --export "${GPG_KEY_ID}"=), so a hand-made
+  concatenation of two keys is overwritten at the next release, and the
+  repository is signed by that single =GPG_KEY_ID=. Installed clients hold
+  only the keyring the installer wrote once.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-linux-package-signing.md= § "Key
+  Rotation" › "Planned Rotation": releases sign the metadata with both
+  keys and =gpg-key.asc= carries both during the overlap; installed
+  clients are brought to trust the new key over the old-key channel before
+  releases switch to the new key alone. How clients receive it is an open
+  operator question (keyring package, installer refresh, or maintainer
+  scripts).
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =9649e8029= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'gpg --armor --export\|clearsign\|--local-user\|-u "' -- scripts/build-apt-repo.sh | head
+  scripts/build-apt-repo.sh:304:  gpg --armor --export "${GPG_KEY_ID}" >"${OUTPUT_DIR}/gpg-key.asc"
+  #+end_example
+
+* Related
+
+  - The fingerprint record filed with this one (=2026-11-30-the-installer-and-the-served-yum-repo-file-trust-...=).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, beside the repository build scripts' tests: with two
+  signing keys configured, the built =InRelease= verifies with =gpgv= against
+  a keyring holding only the old key and against one holding only the new
+  key, and =gpg-key.asc= contains both. The client-delivery half waits on
+  the operator's choice of mechanism.

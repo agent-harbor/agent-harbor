@@ -10,15 +10,16 @@ deployment.
 
 ## 1. Assets
 
-| Asset                                                                                               | Value to an attacker                                                                         | Lifetime / revocation                                                 |
-| --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover    | ~1 year; revocable in the provider account                            |
-| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                       | Rotating, or (Google) until revoked or unused for 6 months; revocable |
-| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                            | Until removed from the account                                        |
-| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                    | Until rotated                                                         |
-| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                              | Per device                                                            |
-| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors | Until rotated on the server                                           |
-| A REST task's own LLM API key (`llmProvider.apiKey`)                                                | Inference on the provider account the task named                                             | The session's lifetime (control 14)                                   |
+| Asset                                                                                               | Value to an attacker                                                                                                           | Lifetime / revocation                                                 |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| Long-lived issued tokens (e.g. Claude setup-tokens, scope `user:inference`)                         | Free inference on the user's subscriptions; exhausting usage limits. Not account takeover                                      | ~1 year; revocable in the provider account                            |
+| OAuth logins (rotating: Codex/ChatGPT, Claude Code, `grok login`; non-rotating: Gemini/Google, agy) | Session-level access to provider features the CLI uses                                                                         | Rotating, or (Google) until revoked or unused for 6 months; revocable |
+| Hard credentials (TOTP seeds, soft-passkeys)                                                        | **Account takeover** together with a password, or alone (passkey)                                                              | Until removed from the account                                        |
+| Vault passphrase                                                                                    | With the device's `umk.json`, decrypts every vault object                                                                      | Until rotated                                                         |
+| `vault/umk.json` on each enrolled device (2SKD Secret Key + wrapped UMK + device keys)              | With the passphrase, everything; without it, nothing (Argon2id)                                                                | Per device                                                            |
+| Server API key (OSS)                                                                                | Read, overwrite or delete **ciphertext** on the relay (rollback, deletion); enroll executors                                   | Until rotated on the server                                           |
+| A REST task's own LLM API key (`llmProvider.apiKey`)                                                | Inference on the provider account the task named                                                                               | The session's lifetime (control 14)                                   |
+| An AWS provisioner credential (an IAM user's access key, or a Roles Anywhere certificate and key)   | Can only ask for sessions of the provisioner role, and (static key) rotate itself; the role is bounded by the account contract | Until rotated (control 16); revocable in IAM                          |
 
 Hard credentials raise the stakes from inference abuse to losing accounts:
 controls that are optional for issued tokens are required before the product
@@ -64,8 +65,8 @@ can read every file the user can, regardless of disk encryption.
   the Screen Recording permission, and on Wayland a portal consent, which
   malware can obtain by social engineering. Anything Agent Harbor displays is
   therefore extractable. Defense is not secrecy of the display but cost:
-  display charged to read budgets, per-item short-lived unmasking with its own
-  budget, audit of reveals and clipboard copies, and capture exclusion of
+  display charged to read budgets, masking lifted only for the life of a
+  step-up grant, audit of clipboard copies, and capture exclusion of
   secret-revealing windows as friction
   ([Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)).
 
@@ -126,10 +127,10 @@ rotating it everywhere.
     reaches no other route and no other session, and copying its token
     elsewhere is worth at most an hour of that (T4, T6, T7).
 11. **Display is disclosure.** The UIs charge displayed content to the read
-    budget, reveal secrets one at a time with a short timeout and a separate
-    unmask budget, audit reveals and clipboard copies, and exclude
-    secret-revealing windows from screen capture where the OS supports it
-    (T4c). The screen activity archive excludes Agent Harbor windows by default
+    budget, show secrets unmasked only while a step-up grant lives, audit
+    clipboard copies, and exclude secret-revealing windows from screen capture
+    where the OS supports it (T4c;
+    [Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)). The screen activity archive excludes Agent Harbor windows by default
     so it cannot carry their content past these controls.
 12. **Device enrollment through a relay that cannot approve.** A device joins the
     vault only when an already-enrolled device wraps the vault key to it after the
@@ -191,3 +192,37 @@ rotating it everywhere.
     too. The residual exposure is the key in the
     agent's environment for the run, as for every released token (T4b-4)
     ([Session-Lifecycle.md](Session-Lifecycle.md) § Resume / Continuation).
+
+15. **No child inherits Agent Harbor's own secrets.** A process that `ah` starts
+    for an agent, a browser, a tool or a plugin inherits no `AH_*` variable
+    whose name holds a secret word (`ah_proc_contain::server_secrets`), and
+    none of the other names that list keeps. This holds for every launch: one
+    a server or daemon makes, and a foreground `ah agent start` or `ah <agent>`
+    run from a shell that exported `AH_VAULT_PASSPHRASE` or
+    `AH_VAULT_PASSPHRASE_FILE` for unattended unlock. `ah` itself still reads
+    them; a launch that needs a value is handed it on a one-shot descriptor
+    ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) § What a server-launched `ah`
+    receives) (T4b-4, T5).
+
+16. **Credential isolation for the AWS provisioner.** The long-lived material of
+    an `aws-provisioner` credential (a static access key, or a Roles Anywhere
+    certificate's private key) exists only in the vault and, for the duration
+    of one minting, in the memory of the process that mints a session
+    ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md),
+    AWC-AREQ2). It is sealed like every vault object (control 1) and:
+    - is signed with in-process, never handed to a child process, an
+      environment variable or a file: a launch's `RunInstances` and every
+      later call are signed with a one-hour STS session that is named after
+      the launch and narrowed by a session policy to the launch's own run
+      tag, so a stolen session token touches no other run's resources (T4b-4);
+    - never reaches user-data, a guest, a log line, the session's files or
+      Terraform state: the Extras injector and the endpoint brokers refuse the
+      kind, and a launch's output is scanned for the key and its secret half
+      in the tests that guard this control;
+    - belongs to an IAM user (or certificate role) that can only assume the
+      provisioner role and rotate its own key, so what a thief of the vault
+      entry gains is bounded by the provisioner role, the permission boundary
+      and the budget guard of the contract, and ends when the key is rotated
+      (`ah credentials aws rotate`, or at mint time once the key is older than
+      `credential.rotate_after_days`: the replacement is verified and stored
+      before the old key is deleted, and a failed rotation keeps the old key).

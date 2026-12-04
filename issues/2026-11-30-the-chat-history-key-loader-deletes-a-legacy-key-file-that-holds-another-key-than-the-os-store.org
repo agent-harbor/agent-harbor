@@ -1,0 +1,95 @@
+#+TITLE: The chat-history key loader deletes a legacy key file that holds another key than the OS store
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4852c9358
+  :area: crates/ah-local-db/src/chat_history_keys.rs (ChatHistoryKeyLoader::retire_key_file, the store-holds-a-key branch of load_or_provision); specs/Encrypted-Chat-History-Database.md § 2.2 Key storage
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the chat-history-encrypted-store cluster, batch d015), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md= § 2.2, "macOS and Windows keep
+  the key in the OS store only", as amended by =5d9acf24f= on branch
+  =spec-review-d015=:
+
+  #+begin_quote
+  When the store already holds a key
+  the store's key is used, and the file is deleted only when it holds that
+  same key. A file that holds a different key is kept and the load warns
+  that two keys exist: the file may be the only key of a restored state
+  directory, so only the operator removes it.
+  #+end_quote
+
+  The Linux bullet says the same ("a file holding another key is kept, as
+  on macOS and Windows").
+
+  When the OS store answers with a key, =load_or_provision= calls
+  =retire_key_file(&key)=. That function compares the file's key with the
+  store's, logs "the chat history key file held a different key than the OS
+  store; the OS store's key is authoritative" when they differ, and then
+  calls =std::fs::remove_file= in either case. A state directory restored
+  with its own valid key file onto a machine whose store holds another key
+  loses that file at the first load, and the restored history can no
+  longer be opened.
+
+* Expected
+
+  The amended § 2.2 quoted above: the store's key is used, and a key file
+  that holds a different key is kept, with the warning.
+
+* Evidence
+
+  Measured by reading the code at agent-harbor =4852c9358=
+  (=origin/agents=, 2026-11-30).
+
+  #+begin_example
+  $ sed -n 828,840p crates/ah-local-db/src/chat_history_keys.rs
+          let differs =
+              matches!(read_key_file(path), Ok(Some(ref k)) if k.as_bytes() != confirmed.as_bytes());
+          if differs {
+              tracing::warn!(
+                  path = %path.display(),
+                  "the chat history key file held a different key than the OS store; the OS store's \
+                   key is authoritative"
+              );
+          }
+          match std::fs::remove_file(path) {
+              Ok(()) => tracing::info!(
+                  path = %path.display(),
+                  "removed the chat history key file: the key is held by the OS store"
+  #+end_example
+
+  Before the amendment § 2.2 said "When the store already holds a key the
+  file is deleted (the store's key is authoritative)", which the code
+  follows; the text was the defect. An independent reader (a fresh
+  sub-agent given only the claim and the repository) upheld the claim and
+  found the same code.
+
+  Searched =issues/= (live and history) for =retire_key_file= and "different
+  key": no record of this defect. Related:
+  =2026-10-22-chat-history-provisions-a-new-master-key-for-a-store-sealed-under-another-and-reports-it-empty.org=
+  (a key-check value would tell which key opens a store; it does not cover
+  the deletion).
+
+* Related
+
+  - [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] § 2.2 Key storage.
+  - =issues/2026-10-22-chat-history-provisions-a-new-master-key-for-a-store-sealed-under-another-and-reports-it-empty.org=.
+
+* Confirmation
+
+  Demonstrated by the code reading under * Evidence. The regression test is
+  =chat_history_keys::tests::a_key_file_holding_another_key_than_the_store_is_kept=
+  in =crates/ah-local-db/src/chat_history_keys.rs=, kept on the branch
+  =provisional/chat-history-key-file-holding-another-key-is-kept= (one
+  commit on =agents=; Rust has no expected-failure marker). For macOS,
+  Windows and Linux it seeds the key file with key K1 and the mock OS store
+  with K2, loads, and asserts that K2 is returned and that the file still
+  holds K1; its control loads with a file holding K2 and asserts the file
+  is deleted. The fix flips it: bring the commit onto the fix and it
+  passes. Run: =just test-rust-package-focused ah-local-db a_key_file_holding_another_key_than_the_store_is_kept=.

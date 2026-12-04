@@ -1824,7 +1824,7 @@ impl SandboxRunArgs {
         // -- ah agent start`) whose `$AH_HOME` this sandbox makes read-only:
         // write the built-in Extensions' on-disk copies from this side first
         // (`specs/Extensions.md` § "Built-in Extensions").
-        crate::extras_resolve::prewarm_builtin_extensions();
+        crate::extensions_resolve::prewarm_builtin_extensions();
 
         let SandboxRunArgs {
             sandbox_type,
@@ -3285,10 +3285,8 @@ impl SandboxRunArgs {
                     // SSH keys and config
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".ssh").to_string_lossy().to_string());
-                    // macOS keychain
-                    launcher_config = launcher_config.deny_read(
-                        home_path.join("Library/Keychains").to_string_lossy().to_string(),
-                    );
+                    // The Keychains are denied by `configure_macos_launcher`
+                    // for every profile (SDS-AREQ16).
                     // GPG keys
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".gnupg").to_string_lossy().to_string());
@@ -4268,6 +4266,19 @@ impl SandboxRunArgs {
                      isolation mechanism)"
                 );
             }
+
+            // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+            // § "Who loads the daemon key"): a process in the sandbox never
+            // tries to load the daemon key itself. Set last, so nothing
+            // pushed above (or inherited into `env_vars` from the caller)
+            // can unset it, mirroring the Linux setup helper's placement.
+            env_vars.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case(ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV)
+            });
+            env_vars.push((
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV.to_string(),
+                ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
+            ));
 
             let launch_outcome = if let Some(ref overlay) = winfsp_overlay_map {
                 ah_sandbox_windows::run_in_job_object_with_dlls_and_winfsp_overlay(
@@ -6032,6 +6043,41 @@ fn running_daemon_rest_port() -> Option<u16> {
     pid.rest.map(|rest| rest.port).filter(|port| *port != 0)
 }
 
+/// The Keychains directories of the user this process runs as, as Seatbelt
+/// must name them ([`seatbelt_path_forms`]): the account's home from the
+/// password database, and `HOME` when that is another directory.
+///
+/// The account's home comes first because the Keychain belongs to the
+/// account, not to `HOME`: `ah agent start` may run with an isolated `HOME`
+/// (its tests do), and a deny of that `HOME`'s Keychains would leave the
+/// real ones readable. `HOME`'s is kept as well, since the Keychain client
+/// resolves `~/Library/Keychains` through it.
+#[cfg(target_os = "macos")]
+pub(crate) fn user_keychain_directories() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    match nix::unistd::User::from_uid(nix::unistd::getuid()) {
+        Ok(Some(user)) if user.dir.is_absolute() => homes.push(user.dir),
+        other => tracing::warn!(
+            result = ?other.map(|user| user.map(|user| user.dir)),
+            "no home for this account in the password database; the sandbox denies only HOME's Keychains"
+        ),
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if home.is_absolute() && !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for home in homes {
+        for form in seatbelt_path_forms(&home.join("Library").join("Keychains")) {
+            if !out.contains(&form) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
 /// Configure a macOS launcher with standard sandbox rules.
 ///
 /// # Arguments
@@ -6157,6 +6203,17 @@ pub fn configure_macos_launcher(
         // sandboxed workload legitimately writes there — the agent's managed
         // HOME, the session's capture output — is granted by its exact path
         // by the arm that launches it.
+    }
+
+    // The user's Keychains (SDS-AREQ16, `specs/Sensitive-Data-Sources.md`):
+    // the daemon key and the other Agent Harbor secrets are items of the
+    // file-based login Keychain, which a workload could otherwise read
+    // through `security` or `ah` itself under the `allow_read("/")` above
+    // (measured 2026-12-01: an `ah agent start` workload with the network
+    // allowed read a throw-away item). Denying the directory refuses the
+    // Keychain client the file, whichever Mach services the profile allows.
+    for keychains in user_keychain_directories() {
+        config = config.deny_read(keychains.to_string_lossy().into_owned());
     }
 
     // Add Nix store allowance if it exists (needed for dev environments)
@@ -7253,6 +7310,8 @@ fn external_pty_relay_recorder_config(
         // A relay serves no agent upgrade: it has no runner to fence.
         input_gate: None,
         handover: None,
+        // A relay spawns no agent, so there is no session cgroup to join.
+        session_cgroup_join: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -11557,6 +11616,72 @@ mod tests {
                 "the abandoned stand-in still forwarded SIGHUP to its command \
                  (waitpid={waited}, status={status:#x})"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod user_keychains {
+        //! SDS-AREQ16 (`specs/Sensitive-Data-Sources.md`): no macOS sandbox
+        //! profile lets a workload reach the user's Keychains, where the
+        //! daemon key lives. The kernel-enforced measurement is the ignored
+        //! `a_keychain_item_is_out_of_a_sandboxed_workloads_reach` in
+        //! `tests/macos_sandbox_agent_harbor_state.rs`; this checks the
+        //! profile both launchers build from, without touching a Keychain.
+        use super::*;
+        use crate::test_env::{EnvSnapshot, TestUserProfile};
+
+        /// `configure_macos_launcher` denies reading the Keychains directory
+        /// of the account the process runs as (from the password database)
+        /// and of `HOME` when that is another directory, as `ah agent start`
+        /// runs with an isolated `HOME` in tests and could with one in use.
+        ///
+        /// Ablation: drop the Keychain denial from `configure_macos_launcher`
+        /// and neither directory is denied.
+        ///
+        /// @tag sandbox
+        /// @tag sds3
+        /// @tag security
+        /// @spec specs/Sensitive-Data-Sources.md
+        #[test]
+        #[serial_test::serial(env)]
+        fn every_macos_profile_denies_the_users_keychains() {
+            let _env = EnvSnapshot::take();
+            let _profile = TestUserProfile::enter();
+            let isolated = tempfile::tempdir().expect("isolated home");
+            let isolated = isolated.path().canonicalize().expect("canonical home");
+            std::env::set_var("HOME", &isolated);
+            let account_home = nix::unistd::User::from_uid(nix::unistd::getuid())
+                .expect("password database")
+                .expect("an entry for this account")
+                .dir;
+            assert_ne!(
+                account_home, isolated,
+                "the isolated HOME must differ from the account's"
+            );
+
+            let config = configure_macos_launcher(
+                vec!["/usr/bin/true".to_owned()],
+                true,
+                None,
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                &[],
+                &[],
+                &[],
+            );
+            for home in [&account_home, &isolated] {
+                let keychains = home.join("Library").join("Keychains");
+                for form in seatbelt_path_forms(&keychains) {
+                    let form = form.to_string_lossy().into_owned();
+                    assert!(
+                        config.deny_read.contains(&form),
+                        "{form} is not denied; the profile denies {:#?}",
+                        config.deny_read
+                    );
+                }
+            }
         }
     }
 

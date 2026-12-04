@@ -29,6 +29,13 @@
   kept. The spec should state what happens to a withdrawn message, and the
   user should be able to remove history they did not mean to keep.
 
+* Evidence
+
+  Added 2026-11-30: the record was filed from a code reading of
+  =crates/ah-local-db/src/history/adapter_store.rs= (=merge=), as
+  =:observed_in:= says; nothing was run. The addendum below adds a check
+  of the specifications at agent-harbor =a667d8cb1e=.
+
 * Suggested direction
 
   Decide the policy in the spec first (mirror platform deletions where the
@@ -38,3 +45,41 @@
   message replaces its stored copy rather than vanishing from the page only,
   and give the user an =ah history forget= (a conversation, a partition, an
   account) that deletes the rows and their blind-index tokens.
+
+* Related
+
+  - [[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § "What SDS9 does not do" (added 2026-11-30).
+
+* Addendum 2026-11-30: removing an account and retention are unspecified too
+
+  A spec-review campaign (deep-think review of the sensitive-data-protection
+  cluster, batch d057) found the same gap from the account side, and an
+  independent reader confirmed it at agent-harbor =a667d8cb1e=.
+  =specs/Sensitive-Data-Sources.md= § "What SDS9 does not do" now records the
+  deletion gap ("A deleted message stays: the merge only adds and replaces,
+  no adapter reports a deletion, and the store has no way to forget a
+  conversation"), and links this record. Neither that spec, nor
+  =specs/Encrypted-Chat-History-Database.md=, nor
+  =docs/guides/connecting-communication-history.md= says what removing a
+  history account does to its partition (rows, attachment text, blind-index
+  tokens, sync cursors), and nothing states a retention period per source or
+  account, or what a store snapshot or backup keeps after a purge. The
+  =ah history forget= proposed above would cover the account case if it is
+  specified to delete every one of those, cursors included, so an
+  incremental sync after a re-add starts clean rather than resuming. Not
+  traced: whether removing an entry from the history-account configuration
+  already deletes its partition's rows.
+
+* Addendum 2026-11-30: removing an account deletes nothing (traced)
+
+  A second spec-review batch (d080, deep-think review of the user guides)
+  raised the account side again, and an independent reader traced the open
+  question above at agent-harbor =957d8bd22=: nothing deletes a partition's
+  rows when its account leaves =[history-accounts]=. In
+  =crates/ah-local-db/src/history/adapter_store.rs= the only =DELETE= is
+  =DELETE FROM history_blind_index WHERE conversation_id = ?=, run while a
+  conversation is re-written; there is no delete of =history_conversations=
+  and no =forget= or purge command. A session granted the source therefore
+  keeps reading the removed account's history.
+  =docs/guides/connecting-communication-history.md= § Limitations now says so.
+

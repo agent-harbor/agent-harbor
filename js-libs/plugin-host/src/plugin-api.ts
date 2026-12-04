@@ -157,6 +157,212 @@ export interface SessionsApi {
 }
 
 /**
+ * One relation `ctx.repositories.query` asks for between two revisions of the
+ * repository (protocol 1.7, `repositories.read`). Each revision is a branch of
+ * the remote, as the model names it, or a full commit id (40 or 64
+ * hexadecimal digits); anything else answers unknown.
+ */
+export type RepositoryRelationQuery =
+  /** How far `a` and `b` have diverged (`git rev-list --left-right --count a...b`). */
+  | { kind: 'ahead-behind'; a: string; b: string }
+  /** Whether `commit` is reachable from `tip` (a commit contains itself). */
+  | { kind: 'contains'; tip: string; commit: string };
+
+/**
+ * One answered relation, echoing what was asked. `known` is false when the
+ * remote's model or mirror does not hold one of the revisions: unknown, which
+ * is neither an error nor "no".
+ */
+export interface RepositoryRelationAnswer {
+  kind: string;
+  a?: string;
+  b?: string;
+  tip?: string;
+  commit?: string;
+  known: boolean;
+  /** `ahead-behind`, when known: the commits reachable from `a` and not `b`. */
+  ahead?: number;
+  /** `ahead-behind`, when known: the commits reachable from `b` and not `a`. */
+  behind?: number;
+  /** `contains`, when known. */
+  contains?: boolean;
+}
+
+/**
+ * One remote of a repository as `repositories.read` shows it: the repository
+ * state fetcher's model of it, never its mirror's content.
+ */
+export interface PluginRepositoryRemote {
+  /** The state of its last round (`pending`, `ok`, `auth_required`, `not_found`, `unreachable`, `timed_out`, `offline`, `error`). */
+  state: string;
+  /** The last failure's reason, with user info removed. */
+  error?: string;
+  defaultBranch?: string;
+  defaultTip?: string;
+  /** When a round last succeeded (RFC 3339): "this state was true at". */
+  confirmedAt?: string;
+  /** Branch name → tip, at most 1000 by name. */
+  branches: Record<string, string>;
+  /** Whether the remote has more branches than `branches` carries. */
+  branchesTruncated?: boolean;
+  /** The relations asked, in order. */
+  relations?: RepositoryRelationAnswer[];
+}
+
+/** What `ctx.repositories.query` answers about one repository. */
+export interface RepositoryState {
+  /** The canonical `host/path` form of the URL asked. */
+  canonical: string;
+  /**
+   * Whether any of `remotes` has been fetched successfully: `false` is "not
+   * fetched yet", never an empty repository.
+   */
+  fetched: boolean;
+  /** The tenant's remotes of that form. */
+  remotes: PluginRepositoryRemote[];
+}
+
+/** What a plugin asks `ctx.repositories.query` for besides the URL. */
+export interface RepositoriesQuery {
+  /** At most 64 relations, answered in each remote. */
+  relations?: RepositoryRelationQuery[];
+  /**
+   * Protocol 1.8: list only the branches whose names start with this (at most
+   * 255 bytes); the relations still resolve against every branch.
+   */
+  branchPrefix?: string;
+}
+
+/**
+ * The heads `ctx.repositories.compare` compares with the base (protocol 1.8):
+ * exactly one of a list of revisions (at most 64; each a branch of the remote
+ * or a full commit id) and a branch prefix (the matching branches, at most
+ * 1000 by name).
+ */
+export type RepositoryCompareHeads = { heads: string[] } | { branchPrefix: string };
+
+/**
+ * One head compared with the base. `known` is false when the model or the
+ * mirror does not hold the head or the base: unknown, neither an error nor
+ * "equal".
+ */
+export interface RepositoryCompareHead {
+  /** The head as asked, or the matching branch's name. */
+  head: string;
+  known: boolean;
+  /** When known: the commits the head has and the base lacks. */
+  ahead?: number;
+  /** When known: the commits the base has and the head lacks. */
+  behind?: number;
+  /** When known: the head tip's committer date (strict ISO 8601). */
+  committedAt?: string;
+}
+
+/** One remote of a compared repository. */
+export interface RepositoryCompareRemote {
+  /** The commit the base resolved to; absent when the model does not name it. */
+  baseTip?: string;
+  /** The heads in the order asked (by name for a prefix). */
+  heads: RepositoryCompareHead[];
+  /** A prefix matched more than 1000 branches; `heads` holds the first by name. */
+  truncated?: boolean;
+}
+
+/** What `ctx.repositories.compare` answers (protocol 1.8). */
+export interface RepositoryComparison {
+  /** The canonical `host/path` form of the URL asked. */
+  canonical: string;
+  /** Whether any remote has been fetched successfully (`false`: not fetched yet). */
+  fetched: boolean;
+  /** The tenant's remotes of that form. */
+  remotes: RepositoryCompareRemote[];
+}
+
+/** One branch a round created (no `old`), moved, or deleted (no `new`). */
+export interface RepositoryChangedBranch {
+  name: string;
+  old?: string;
+  new?: string;
+}
+
+/**
+ * A `repositories/changed` notice (protocol 1.8): a repository this plugin
+ * holds interest in changed for this worker's tenant. A hint to read again,
+ * never the state itself; notices are not durable, so a plugin reads when it
+ * starts and whenever it suspects it missed one.
+ */
+export interface RepositoryChangeNotice {
+  /** The canonical form the interest names. */
+  canonical: string;
+  /** The remote's model generation after the change. */
+  generation: number;
+  /** The branches created, moved or deleted, by name. */
+  branches?: RepositoryChangedBranch[];
+  /** Whether the default branch or its tip changed. */
+  defaultChanged?: boolean;
+  /** The remote's new state, when only its state changed. */
+  state?: string;
+}
+
+/**
+ * Why a repositories read was refused or failed: `not-granted`, `shared-tier`,
+ * `invalid` (not a forge URL, over 2048 bytes, more than 64 relations or a
+ * malformed one), `unavailable` (no repository state fetcher runs, or no
+ * answer in time) or `failed`; an interest registration also `not-named`
+ * (the options do not name the repository) or `limit` (200 already held for
+ * the tenant). A later minor may add codes.
+ */
+export type RepositoriesErrorCode =
+  | 'not-named'
+  | 'limit'
+  | 'not-granted'
+  | 'shared-tier'
+  | 'invalid'
+  | 'unavailable'
+  | 'failed'
+  | (string & {});
+
+/** The `repositories.read` capability's API (protocol 1.7; compare and onChanged 1.8). */
+export interface RepositoriesApi {
+  /**
+   * The Git-visible state of the repository `url` names (any spelling Git
+   * accepts; the core canonicalizes it), from the repository state fetcher's
+   * model of the tenant this worker runs for. Rejects with an `Error` whose
+   * `code` is a {@link RepositoriesErrorCode} when the plugin was not granted
+   * `repositories.read` (its manifest must declare
+   * `"capabilities": { "repositories": ["read"] }`), runs in the shared tier,
+   * the query is invalid or the read fails. Read-only.
+   */
+  query(url: string, query?: RepositoriesQuery): Promise<RepositoryState>;
+  /**
+   * Register interest in the repository `url` names, so the repository state
+   * fetcher keeps it in its set and fetches it. Accepted only for a
+   * repository this plugin's current options for the tenant name in a field
+   * whose schema carries `"format": "repository-url"`, and for at most 200
+   * per plugin per tenant; rejects with `code` `not-named` or `limit`
+   * otherwise (or a {@link RepositoriesErrorCode}). The interest is renewed
+   * while the options name the repository and released when they stop.
+   * Resolves with the canonical form it is held for.
+   */
+  registerInterest(url: string): Promise<{ canonical: string }>;
+  /**
+   * Protocol 1.8: compare `base` with each head (a list, or the branches a
+   * prefix matches), per remote: the commits each head has that the base
+   * lacks, the reverse, and its tip's committer date. Revisions resolve as a
+   * relation's do. Rejects with `code` `invalid` for both or neither of
+   * `heads` and `branchPrefix`, more than 64 heads or a prefix over 255
+   * bytes, and with the codes of {@link query} otherwise.
+   */
+  compare(url: string, base: string, heads: RepositoryCompareHeads): Promise<RepositoryComparison>;
+  /**
+   * Protocol 1.8: call `handler` with each `repositories/changed` notice for a
+   * repository this plugin holds interest in for this worker's tenant. Never
+   * called for a plugin without the grant or in the shared tier.
+   */
+  onChanged(handler: (notice: RepositoryChangeNotice) => void | Promise<void>): void;
+}
+
+/**
  * Why an intent was refused (protocol 1.5, specs/Intents.md § Capabilities,
  * "Using"); a later minor may add codes, which a plugin treats as `refused`.
  */
@@ -261,7 +467,11 @@ export interface PluginContext {
   listProviders(iface: string, repo?: RepoRef): Promise<ProviderRef[]>;
   /**
    * (Consumer) Invoke a provider method through the host broker over a real
-   * `service/invoke` → `service/result` round-trip. Never peer-to-peer.
+   * `service/invoke` → `service/result` round-trip. Never peer-to-peer. The
+   * provider may be the core (protocol 1.6, `core:github`). A failed call
+   * rejects with an `Error` whose `code`, when the broker or provider gave one,
+   * says why (`not-found`, `rate-limited`, `unauthorized`, `unavailable`,
+   * `not-granted`, `unsupported`, `invalid`, `failed`, ...).
    */
   invokeService(iface: string, provider: string, method: string, args: unknown): Promise<unknown>;
   /**
@@ -295,6 +505,13 @@ export interface PluginContext {
    * refused.
    */
   readonly sessions: SessionsApi;
+  /**
+   * Read-only, Git-visible state of the tenant's repositories (protocol 1.7,
+   * the `repositories.read` capability). Every call round-trips to the core
+   * through the host; a plugin not granted the capability, or a shared-tier
+   * worker, is refused.
+   */
+  readonly repositories: RepositoriesApi;
   /**
    * The intents layer (protocol 1.5): run an `agent-harbor://` intent with
    * this plugin's Extension as the origin. The core checks the grant.
@@ -399,6 +616,18 @@ export type WorkerToHost =
   | { type: 'providerEvent'; subId: string; event: unknown }
   // Protocol 1.3 — ask for the tenant's sessions (`sessions.read`):
   | { type: 'sessionsQuery'; reqId: string; query: SessionsQuery }
+  // Protocol 1.7 — ask about one repository (`repositories.read`):
+  | { type: 'repositoriesQuery'; reqId: string; url: string; query: RepositoriesQuery }
+  | { type: 'repositoriesRegister'; reqId: string; url: string }
+  // Protocol 1.8 — compare a base with many heads:
+  | {
+      type: 'repositoriesCompare';
+      reqId: string;
+      url: string;
+      base: string;
+      heads?: string[];
+      branchPrefix?: string;
+    }
   // Protocol 1.5 — run an intent with the plugin's Extension as the origin:
   | { type: 'intentRun'; reqId: string; url: string; viewer?: string };
 
@@ -411,7 +640,15 @@ export type HostToWorker =
   | { type: 'optionsChanged'; options: PluginOptionValues }
   // X5:
   | { type: 'providersList'; queryId: string; providers: ProviderRef[] }
-  | { type: 'serviceResponse'; callId: string; ok: boolean; value?: unknown; error?: string }
+  | {
+      type: 'serviceResponse';
+      callId: string;
+      ok: boolean;
+      value?: unknown;
+      error?: string;
+      /** Why the call failed (protocol 1.6 codes: `not-found`, `rate-limited`, …). */
+      code?: string;
+    }
   // (provider) a brokered service/invoke to answer:
   | { type: 'serviceInvoke'; requestId: string; interface: string; method: string; args: unknown }
   // F3 — live forge/CI event subscriptions:
@@ -433,6 +670,35 @@ export type HostToWorker =
       sessions?: PluginSession[];
       error?: string;
       code?: SessionsErrorCode;
+    }
+  // Protocol 1.7 — the answer to a `repositoriesQuery`:
+  | {
+      type: 'repositoriesResult';
+      reqId: string;
+      ok: boolean;
+      state?: RepositoryState;
+      error?: string;
+      code?: RepositoriesErrorCode;
+    }
+  // Protocol 1.8 — the answer to a `repositoriesCompare`:
+  | {
+      type: 'repositoriesCompared';
+      reqId: string;
+      ok: boolean;
+      comparison?: RepositoryComparison;
+      error?: string;
+      code?: RepositoriesErrorCode;
+    }
+  // Protocol 1.8 — a change notice for a repository the plugin holds interest in:
+  | { type: 'repositoriesChanged'; notice: RepositoryChangeNotice }
+  // Protocol 1.7 — the answer to a `repositoriesRegister`:
+  | {
+      type: 'repositoriesRegistered';
+      reqId: string;
+      ok: boolean;
+      canonical?: string;
+      error?: string;
+      code?: RepositoriesErrorCode;
     }
   // Protocol 1.5 — the answer to an `intentRun`:
   | { type: 'intentResult'; reqId: string; ok: boolean; error?: string; code?: IntentsErrorCode };

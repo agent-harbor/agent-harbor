@@ -324,6 +324,7 @@ impl MockServerDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -379,6 +380,7 @@ impl MockServerDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
@@ -513,6 +515,9 @@ impl MockServerDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),
@@ -935,8 +940,8 @@ impl SessionStore for ScenarioSessionStore {
                 };
 
                 let internal_session = InternalSession {
-                    extras_request: crate::models::StoredExtrasRequest::from_task_request(
-                        request.extras.as_ref(),
+                    extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+                        request.extensions.as_ref(),
                     ),
                     manager_request: None,
                     provisioned_workspace_cleanup: None,
@@ -1103,7 +1108,7 @@ impl SessionStore for ScenarioSessionStore {
 
         if let Some(status) = &filters.status {
             items.retain(|session| {
-                session.status.to_string().to_lowercase() == status.to_lowercase()
+                ah_rest_api_contract::session_status_filter_matches(status, &session.status)
             });
         }
 
@@ -1346,7 +1351,7 @@ impl ScenarioSessionStore {
             ScenarioSessionWithBroadcaster {
                 session: ScenarioSession {
                     internal: InternalSession {
-                        extras_request: None,
+                        extensions_request: None,
                         manager_request: None,
                         provisioned_workspace_cleanup: None,
                         session: created.clone(),
@@ -2498,6 +2503,7 @@ impl RealAgentDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             badge_service_pool: None,
+            voice_rings: crate::voice_engine::VoiceCalls::new(&config.voice_call),
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2553,6 +2559,7 @@ impl RealAgentDependencies {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             proxy_usage: Default::default(),
+            plan_worth: Default::default(),
             watch_limits: Default::default(),
             context_asks: Default::default(),
             account_switches: Default::default(),
@@ -2687,6 +2694,9 @@ impl RealAgentDependencies {
             // the `None` store above.  Resolver-dependent tests use the
             // default deps path.
             notification_resolver: None,
+            notification_webpush: None,
+            notification_screens: Default::default(),
+            notification_screen_hub: Default::default(),
             notification_awaiters: std::sync::Arc::new(
                 ah_notification_routing::PendingAwaitRegistry::new(),
             ),

@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Pure presentational renderer for the Marketplace browse catalog. Given the
- * already-fetched published-Extra summaries plus a search `query`, it renders
- * one card per matching Extra with a "declared capabilities" review panel
+ * already-fetched published-Extension summaries plus a search `query`, it renders
+ * one card per matching Extension with a "declared capabilities" review panel
  * surfacing the audit surface a reviewer inspects BEFORE install: the MCP hosts
- * the Extra reaches, the credentials it requires (with their capability scopes),
+ * the Extension reaches, the credentials it requires (with their capability scopes),
  * and the plugins it installs.
  *
  * This component is intentionally free of data-fetching and browser-only APIs so
@@ -16,21 +16,21 @@
  */
 
 import * as React from 'react';
-import type { MarketplaceExtraSummary } from './types';
+import type { MarketplaceExtensionSummary } from './types';
 
 export interface MarketplaceCatalogProps {
-  /** The published-Extra summaries fetched from the browse endpoint. */
-  extras: MarketplaceExtraSummary[];
+  /** The published-Extension summaries fetched from the browse endpoint. */
+  extensions: MarketplaceExtensionSummary[];
   /** The active search term (matched against name + description). */
   query?: string;
 }
 
-/** Case-insensitive match of an Extra against a search term. */
-function matchesQuery(extra: MarketplaceExtraSummary, needle: string): boolean {
+/** Case-insensitive match of an Extension against a search term. */
+function matchesQuery(extension: MarketplaceExtensionSummary, needle: string): boolean {
   if (needle.length === 0) {
     return true;
   }
-  const haystack = `${extra.name} ${extra.description}`.toLowerCase();
+  const haystack = `${extension.name} ${extension.description}`.toLowerCase();
   return haystack.includes(needle);
 }
 
@@ -55,12 +55,12 @@ function Badge({
   );
 }
 
-/** The declared-capability / credential-scope review panel for one Extra. */
-function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
-  const mcpServers = extra.mcpServers ?? [];
-  const credentials = extra.credentials ?? [];
-  const plugins = extra.plugins ?? [];
-  const skills = extra.skills ?? [];
+/** The declared-capability / credential-scope review panel for one Extension. */
+function CapabilityReview({ extension }: { extension: MarketplaceExtensionSummary }) {
+  const mcpServers = extension.mcpServers ?? [];
+  const credentials = extension.credentials ?? [];
+  const plugins = extension.plugins ?? [];
+  const skills = extension.skills ?? [];
   const hasCapabilities = mcpServers.length > 0 || credentials.length > 0 || plugins.length > 0;
 
   return (
@@ -69,7 +69,7 @@ function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
 
       {!hasCapabilities && (
         <p className="text-sm text-gray-400" data-no-capabilities>
-          No MCP servers, credentials, or plugins — this Extra ships skills only.
+          No MCP servers, credentials, or plugins — this Extension ships skills only.
         </p>
       )}
 
@@ -150,31 +150,31 @@ function CapabilityReview({ extra }: { extra: MarketplaceExtraSummary }) {
   );
 }
 
-/** One Extra card: identity + versions + publisher + capability review. */
-function ExtraCard({ extra }: { extra: MarketplaceExtraSummary }) {
-  const versions = extra.versions ?? [];
+/** One Extension card: identity + versions + publisher + capability review. */
+function ExtensionCard({ extension }: { extension: MarketplaceExtensionSummary }) {
+  const versions = extension.versions ?? [];
   return (
     <article
       className="rounded-xl border border-white/10 bg-white/[0.02] p-5"
-      data-extra-name={extra.name}
-      data-privileged={extra.privileged ? 'true' : 'false'}
+      data-extension-name={extension.name}
+      data-privileged={extension.privileged ? 'true' : 'false'}
     >
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-lg font-semibold text-white">{extra.name}</h3>
-          <p className="mt-1 text-sm text-gray-400">{extra.description}</p>
+          <h3 className="text-lg font-semibold text-white">{extension.name}</h3>
+          <p className="mt-1 text-sm text-gray-400">{extension.description}</p>
         </div>
         <div className="flex flex-col items-end gap-1">
-          <Badge>v{extra.latestVersion}</Badge>
-          {extra.privileged && <Badge tone="warn">privileged</Badge>}
+          <Badge>v{extension.latestVersion}</Badge>
+          {extension.privileged && <Badge tone="warn">privileged</Badge>}
         </div>
       </header>
 
       <dl className="mt-3 grid grid-cols-1 gap-1 text-sm sm:grid-cols-2">
         <div className="flex gap-2">
           <dt className="text-gray-500">Publisher</dt>
-          <dd className="text-gray-300" data-publisher={extra.publisherId}>
-            {extra.publisherId || 'unknown'}
+          <dd className="text-gray-300" data-publisher={extension.publisherId}>
+            {extension.publisherId || 'unknown'}
           </dd>
         </div>
         <div className="flex gap-2">
@@ -183,29 +183,29 @@ function ExtraCard({ extra }: { extra: MarketplaceExtraSummary }) {
         </div>
       </dl>
 
-      <CapabilityReview extra={extra} />
+      <CapabilityReview extension={extension} />
     </article>
   );
 }
 
-export default function MarketplaceCatalog({ extras, query = '' }: MarketplaceCatalogProps) {
+export default function MarketplaceCatalog({ extensions, query = '' }: MarketplaceCatalogProps) {
   const needle = query.trim().toLowerCase();
-  const visible = extras.filter(extra => matchesQuery(extra, needle));
+  const visible = extensions.filter(extension => matchesQuery(extension, needle));
 
   if (visible.length === 0) {
     return (
       <p className="text-gray-400" data-empty-catalog>
-        {extras.length === 0
-          ? 'No Extras are published in this registry yet.'
-          : `No Extras match “${query}”.`}
+        {extensions.length === 0
+          ? 'No Extensions are published in this registry yet.'
+          : `No Extensions match “${query}”.`}
       </p>
     );
   }
 
   return (
     <div className="grid grid-cols-1 gap-4" data-catalog data-catalog-count={visible.length}>
-      {visible.map(extra => (
-        <ExtraCard key={extra.name} extra={extra} />
+      {visible.map(extension => (
+        <ExtensionCard key={extension.name} extension={extension} />
       ))}
     </div>
   );

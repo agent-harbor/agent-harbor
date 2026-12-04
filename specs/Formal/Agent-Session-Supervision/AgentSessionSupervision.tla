@@ -457,6 +457,10 @@ Launch(obligation, execution, assignment) ==
     /\ obligations[obligation].leaseOwner # None
     /\ obligations[obligation].leaseOwner \in nodesUp
     /\ AuthoritativeExecutions(obligation) = {}
+    \* §4 step 6: a replacement launches only after every earlier execution of
+    \* the obligation is stopped and confirmed gone, not merely made
+    \* non-authoritative by a newer epoch.
+    /\ ExtantExecutions(obligation) = {}
     /\ executionState[execution] = "absent"
     /\ assignments[assignment].state = "adopted"
     /\ assignments[assignment].obligation = obligation
@@ -1144,6 +1148,10 @@ NoPrematureRelease ==
 AtMostOneAuthoritativeExecution ==
     \A obligation \in Obligations :
       Cardinality(AuthoritativeExecutions(obligation)) <= 1
+
+NoReplacementWhilePriorExecutionRuns ==
+    \A obligation \in Obligations :
+      Cardinality(RunningExecutions(obligation)) <= 1
 
 NoUnauthorizedOutputAccepted == ~unauthorizedOutputAccepted
 

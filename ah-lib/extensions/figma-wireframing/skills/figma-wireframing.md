@@ -51,7 +51,9 @@
 bearer_token`; the `figma-wireframing` Extension injects it at launch as
   the `FIGMA_API_KEY` env var — never a plaintext value in the repo.
 - **Framelink read MCP** (optional, lowest-friction read):
-  `npx -y figma-developer-mcp --stdio` with `FIGMA_API_KEY` in env.
+  `npx -y figma-developer-mcp@<version> --stdio` with `FIGMA_API_KEY` in env.
+  Pin a version the operator has reviewed: whatever package `npx` runs reads
+  the PAT from its environment.
 - **REST render:** the agent calls `GET /v1/images/:file_key?ids=…`
   with the PAT (via Bash/curl or WebFetch) to get frame PNGs for review.
 
@@ -84,7 +86,9 @@ agent both edits and _sees_ first-class screenshots — versus the
 multi-hop render round-trip. **Pragmatic hybrid (default recommendation
 when speed matters):** iterate the wireframe in HTML/CSS+tokens, then do
 a one-shot import into editable Figma layers via
-**`@builder.io/html-to-figma`** (OSS) or **html.to.design**. Reserve
+**`@builder.io/html-to-figma`** (OSS, runs locally) or **html.to.design**
+(a third-party plugin: give it only pages the operator has cleared to leave
+the workspace). Reserve
 pure Figma-native write for when edits must land back in a shared file,
 operate on existing components/variants, or Figma itself is the
 deliverable. (Since Figma is the chosen system of record, expect to end
@@ -92,7 +96,7 @@ in Figma either way — the question is only where the _iteration_ happens.)
 
 ## 4. The wireframing workflow (per product)
 
-1. **Source the copy.** Prepared copy in Figma wins (e.g. CodeTracer):
+1. **Source the copy.** Prepared copy in Figma wins (e.g. CodeTracer), within the guardrails of § 5:
    pull it via the official read tools / Framelink. Otherwise derive from
    `Marketing/Website-IA.md` + `Product-One-Pagers.md` — never invent claims.
 2. **Map page → frame.** One frame per Website-IA page, in
@@ -113,13 +117,17 @@ in Figma either way — the question is only where the _iteration_ happens.)
 ## 5. Guardrails
 
 - The wireframe **arranges approved copy; it writes no new claim** (Claims
-  firewall). Prepared Figma copy wins over re-derivation.
+  firewall). Prepared Figma copy wins over re-derivation, but not over the
+  approved sources: a prepared claim that `Marketing/Website-IA.md` no longer
+  supports, or that Do-Not-Say forbids, takes the approved wording and is
+  flagged in the review.
 - One primary conversion per frame; segment per Website-IA; never delete a
   sibling page's load-bearing fact.
 - Render via REST `/images`, not the bridge exporter. Cache PNGs (30-day
   URL expiry); honor rate limits.
 - Community bridges move fast and break — pin versions; note grab's socket
-  is unauthenticated (issue #163) — don't point it at sensitive files.
+  is unauthenticated (issue #163) — use a bridge only on files the operator
+  has cleared for it, never on unreleased or private work.
 
 ## 6. Per-product starting point
 

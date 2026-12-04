@@ -43,3 +43,50 @@
     a record of the queue's own lease. =land-status= keeps only the current
     lease, so the time the old heartbeat went stale is not recoverable
     from this checkout.
+
+* Recurrence (2026-11-28)
+
+  - =just land-status= at 2026-11-28T14:00Z: the lease names gate host
+    nixos-ci-bare-004 (pid 1652419), =running since 2026-11-27T20:19:56Z=,
+    heartbeat 1058 min old (=STALE=), depth 34 ready candidates measured at
+    2026-11-27T20:20:06Z. The last landing is =vuc-plan-d2@8d1ee6326d93= as
+    =a3e76ee6a60b= at 2026-11-27T13:07:28Z. The heartbeat stopped about ten
+    seconds after the service last started, so nothing has landed for
+    about 25 hours.
+  - The gate host is up but does not serve a session: from
+    nixos-ci-bare-001 at 2026-11-28T14:02Z, =ssh nixos-ci-bare-004= reaches
+    publickey authentication and then prints nothing for 90 s, even for
+    =echo=; the journal could not be read. This is not the ten-hour
+    unreachable host above: the host answers, so a pusher sees no
+    connection error anywhere.
+  - =minimax-impl= pushed =27d01c9eab= at 2026-11-28T13:27Z. The push
+    succeeded, and its pre-push hooks passed, including
+    =a registered branch lands through the landing queue=, while the
+    lease was already STALE. Nothing on the push path said so, which is
+    the first Expected item above.
+  - Not investigated further and not signalled, as in the first outage.
+
+* Again on 2026-11-27/28, and no alert (note of 2026-11-28)
+
+  - The gate host, =nixos-ci-bare-004=, wedged again: ssh hangs before
+    authentication (campaign manager's report). =land_queue.py status= at
+    2026-11-28T10:27Z: service =running since 2026-11-27T20:19:56Z=,
+    =heartbeat 847 min ago: STALE, the queue may be down=, depth 34 ready
+    candidates (measured 2026-11-27T20:20:06Z). Last landing:
+    =vuc-plan-d2@8d1ee6326d93= as =a3e76ee6a60b= at 2026-11-27T13:07:28Z.
+  - Pushes of registered branches kept succeeding and enqueuing in silence.
+    Session-migration pushed =9791b1d12dd= and =576e0053433= during the
+    outage, and nothing on the push path said the lease was stale.
+  - Nothing raised an alert. The stale heartbeat showed only to whoever ran
+    =land-status=: session-migration saw it that way, and its campaign
+    manager reported the outage to agent-upgrades and main-manager by
+    hand.
+  - =agents-landing-queue.md= §3.3 has the watchdog restart the service on
+    a stale heartbeat, and a standby instance take over a stale lease. A
+    wedged host defeats the watchdog, and no standby instance is deployed,
+    so the queue's one host is a single point of failure.
+
+  Expected, in addition to the above: a stale heartbeat (older than the
+  longest step timeout plus a margin) raises an alert to the queue's owner
+  and to main-manager, and a standby gate host takes the lease, as the
+  policy already describes.

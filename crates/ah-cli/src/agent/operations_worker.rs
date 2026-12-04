@@ -587,6 +587,9 @@ struct PreparedCreate {
     tags: BTreeMap<String, String>,
     token: String,
     region: Option<String>,
+    /// The session the lease names; an AWS launch's STS session is named
+    /// after it ([`aws_adapter_for_launch`]).
+    session_id: Option<String>,
 }
 
 /// Check a claimed create against its lease and gather its provider call's
@@ -698,6 +701,7 @@ async fn prepare_create(
         tags,
         token,
         region: lease.region.clone(),
+        session_id: lease.session_id.clone(),
     })
 }
 
@@ -713,6 +717,7 @@ impl PreparedCreate {
             tags,
             token,
             region,
+            session_id,
         } = self;
         tokio::task::spawn_blocking(move || {
             let opts = VmCreateOptions {
@@ -729,15 +734,21 @@ impl PreparedCreate {
             // by the session image lookup (CVA-AREQ3); every other adapter
             // creates as it always has.
             let created = match adapter.as_aws_ec2() {
-                Some(aws) => create_aws_session(
-                    aws,
-                    region.as_deref(),
-                    &lease_id,
-                    opts,
-                    &payload,
-                    &tags,
-                    &token,
-                ),
+                // The daemon shares one adapter between launches; this
+                // launch mints its own session, named after its session and
+                // narrowed to its run (AWC-AREQ2).
+                Some(aws) => aws_adapter_for_launch(aws, &lease_id, session_id.as_deref())
+                    .and_then(|launch| {
+                        create_aws_session(
+                            launch.as_ref().unwrap_or(aws),
+                            region.as_deref(),
+                            &lease_id,
+                            opts,
+                            &payload,
+                            &tags,
+                            &token,
+                        )
+                    }),
                 None => adapter.create_vm_with_idempotency(&opts, &payload, &tags, &token),
             };
             match created {
@@ -867,7 +878,19 @@ async fn process_delete(
     }
     let adapter_for_blocking = adapter.clone();
     let vm_for_blocking = vm_id.clone();
+    let lease_for_blocking = lease_id.clone();
+    let session_id = lease.session_id.clone();
     let confirmed = tokio::task::spawn_blocking(move || -> Result<bool, VmError> {
+        // An AWS teardown is part of its launch: it runs under the launch's
+        // own session, narrowed to the launch's run (AWC-AREQ2).
+        let aws_launch = match adapter_for_blocking.as_aws_ec2() {
+            Some(aws) => aws_adapter_for_launch(aws, &lease_for_blocking, session_id.as_deref())?,
+            None => None,
+        };
+        let adapter_for_blocking: &dyn CloudOrchestrator = match &aws_launch {
+            Some(aws) => aws,
+            None => adapter_for_blocking.as_ref(),
+        };
         match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
             Ok(()) | Err(VmError::NotFound(_)) => {}
             Err(VmError::StateUnknown(m)) => return Err(VmError::StateUnknown(m)),
@@ -965,6 +988,30 @@ fn plain_base_ssh_port() -> u16 {
         .and_then(|port| port.trim().parse().ok())
         .filter(|port| *port != 0)
         .unwrap_or(22)
+}
+
+/// The shared AWS adapter narrowed to one launch
+/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::for_launch`]): the run id is the
+/// launch's instance lease id, stable across a retried create, and the STS
+/// session is named after the session the lease records
+/// (`specs/Cloud-VM-AWS-Account-Contract.md`, "The minted session").
+/// `None` when the adapter mints no session (the legacy credential chain):
+/// the shared adapter is then used as it is. Either way the launch's log
+/// names the resolved credential source, `legacy-ambient (not
+/// contract-conformant)` for a host with no `[cloud.aws.credential]` table
+/// and no vault credential.
+pub(crate) fn aws_adapter_for_launch(
+    aws: &ah_cloud_vm::aws::AwsEc2Orchestrator,
+    lease_id: &str,
+    session_id: Option<&str>,
+) -> Result<Option<ah_cloud_vm::aws::AwsEc2Orchestrator>, VmError> {
+    aws.log_credential_source(Some(lease_id));
+    if !aws.mints_sessions() {
+        return Ok(None);
+    }
+    let context = ah_cloud_vm::aws_session::AwsSessionContext::for_launch(lease_id, session_id)
+        .map_err(|e| VmError::OperationFailed(format!("aws launch context: {e}")))?;
+    aws.for_launch(context).map(Some)
 }
 
 /// Create an AWS session's instance (CVA-AREQ3; `specs/Cloud-VM-Adapters.md`
@@ -1135,7 +1182,15 @@ pub fn spawn_operations_worker(
 
 #[cfg(test)]
 mod tests {
-    use super::vm_name_for_lease;
+    //! Mocks: `aws_adapter_for_launch_names_and_narrows_the_session_by_the_lease`
+    //! answers STS and EC2 from `ah_cloud_vm::mock_http` endpoints, because
+    //! AWS has no local mode for either (AWC-AREQ10); the endpoints only
+    //! record and answer, and the adapter, the minter and the session policy
+    //! are the production code. The STS signing and the session's narrowing
+    //! are verified against stricter recording endpoints in
+    //! `crates/ah-cloud-vm/tests/aws_awp1_resolver.rs`.
+
+    use super::{aws_adapter_for_launch, vm_name_for_lease};
     use ah_local_db::{DesiredState, InstanceLease, LeaseKind, LeaseState};
 
     fn lease(session_id: Option<&str>, attributes: Option<&str>) -> InstanceLease {
@@ -1233,5 +1288,114 @@ mod tests {
             renewal_permit(&budget, wait).await,
             Ok(RenewalPermit::Share(_))
         ));
+    }
+
+    /// The operations worker narrows the daemon's shared AWS adapter to each
+    /// launch: the STS session is named after the lease's session and its
+    /// policy narrows to the lease id as the run, while an adapter on the
+    /// legacy chain is used as it is. A lease with no session names the
+    /// session after the lease.
+    #[test]
+    fn aws_adapter_for_launch_names_and_narrows_the_session_by_the_lease() {
+        use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+        use ah_cloud_vm::aws_session::{
+            AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+        };
+        use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+        use ah_vm::VmOrchestrator;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let token_file = temp.path().join("oidc-token");
+        std::fs::write(&token_file, "worker-oidc-token").unwrap();
+        let sts = MockServer::start();
+        sts.route(Method::Post, "/", |req| {
+            let n = req.body.len();
+            CannedResponse::ok_xml(format!(
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+                 <Credentials><AccessKeyId>ASIAWORKER{n:010}</AccessKeyId>\
+                 <SecretAccessKey>worker-session-secret</SecretAccessKey>\
+                 <SessionToken>worker-session-token</SessionToken>\
+                 <Expiration>{}</Expiration></Credentials>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ))
+        });
+        let ec2 = MockServer::start();
+        ec2.route(Method::Post, "/", |_| {
+            CannedResponse::ok_xml(
+                "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
+            )
+        });
+        let shared = AwsEc2Orchestrator::from_session_credentials(
+            AwsEnvironment {
+                endpoint_sts: Some(sts.base_url.clone()),
+                region: Some("us-east-1".to_string()),
+                ..AwsEnvironment::default()
+            },
+            AwsEc2Config {
+                endpoint_override: Some(ec2.base_url.clone()),
+                credential: AwsCredentialConfig {
+                    selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
+                    role_arn: Some("arn:aws:iam::123456789012:role/ah-provisioner".to_string()),
+                    web_identity: WebIdentityConfig {
+                        token_file: Some(token_file),
+                        role_arn: None,
+                    },
+                    ..AwsCredentialConfig::default()
+                },
+                ..AwsEc2Config::default()
+            },
+            None,
+        )
+        .expect("the shared adapter");
+        // The launch log names the configured source.
+        assert_eq!(
+            shared.credential_source().map(|s| s.label()),
+            Some("web-identity")
+        );
+
+        for (lease_id, session_id, name) in [
+            ("lease-jti-one", Some("vm-session-one"), "ah-vm-session-one"),
+            ("lease-jti-two", None, "ah-lease-jti-two"),
+        ] {
+            let before = sts.captured().len();
+            let launch = aws_adapter_for_launch(&shared, lease_id, session_id)
+                .expect("the launch context is valid")
+                .expect("a minting adapter is narrowed to the launch");
+            let probe = launch.get_vm(&"i-0worker".to_string());
+            assert!(
+                !probe.as_ref().is_err_and(|e| e.to_string().contains("aws creds")),
+                "{probe:?}"
+            );
+            let captured = sts.captured();
+            assert_eq!(captured.len(), before + 1, "one session for this launch");
+            let form: std::collections::BTreeMap<String, String> =
+                url::form_urlencoded::parse(&captured[before].body).into_owned().collect();
+            assert_eq!(form.get("RoleSessionName").map(String::as_str), Some(name));
+            let policy: serde_json::Value =
+                serde_json::from_str(form.get("Policy").expect("a session policy")).unwrap();
+            assert_eq!(
+                policy["Statement"][0]["Condition"]["StringEquals"]["aws:RequestTag/ah:run"],
+                lease_id,
+                "narrowed to the lease's run"
+            );
+        }
+
+        // An adapter that mints no session (fixed credentials, as the legacy
+        // chain's) has nothing to narrow, and is used as it is.
+        let legacy = AwsEc2Orchestrator::new(
+            ah_cloud_vm::aws::AwsCredentials {
+                access_key_id: "AKIAWORKERLEGACY0001".to_string(),
+                secret_access_key: "worker-legacy-secret".to_string(),
+                session_token: None,
+                region: "us-east-1".to_string(),
+                expiration: None,
+            },
+            AwsEc2Config::default(),
+        )
+        .unwrap();
+        assert!(!legacy.mints_sessions());
+        assert!(aws_adapter_for_launch(&legacy, "lease-jti-one", None).unwrap().is_none());
     }
 }

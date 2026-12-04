@@ -7,8 +7,11 @@
 //! A follower names the last event it holds (`Last-Event-ID`, `?after=`,
 //! `?from=`), an opaque [`EventId`]. The stream subscribes to the session's
 //! topic before it reads anything, then sends, each once and in order:
-//! 1. the events older than the topic's ring after the cursor, from one read
-//!    of the session's history (only when the ring does not cover the cursor);
+//! 1. the events older than the topic's ring after the cursor, from the
+//!    session's history in pages of [`HISTORY_PAGE`] events, each read when
+//!    the follower has taken the one before (only when the ring does not
+//!    cover the cursor; a follow from the start replays the whole session
+//!    this way, HHP-M6);
 //! 2. the ring's events after the cursor;
 //! 3. live events as they are published.
 //!
@@ -44,47 +47,289 @@ use ah_rest_api_contract::SessionEvent;
 use ah_rest_api_contract::redaction::RedactionPolicy;
 
 use crate::active_session::{
-    ActiveSession, Delivery, EncodedEvent, EventId, HistoryOnlyReason, Numbering, Subscription,
+    ActiveSession, Delivery, EncodedEvent, EventId, EventSeq, HistoryOnlyReason, Numbering,
+    Subscription,
 };
 use crate::state::AppState;
 use futures::future::BoxFuture;
 
-/// Reads a session's whole history with each event's id, in id order, for a
-/// topic numbered as given (production: [`state_history`]); a test passes its
-/// own.
+/// The events a catch-up reads from history in one read (HHP-M6): a page.
+/// A follower's first frame costs one page, however long the gap.
+pub(crate) const HISTORY_PAGE: usize = 256;
+
+/// What one history read asks for: the events with `after < id <= through`
+/// (no bound for a `None`), the first `limit` of them. `high_water` is the
+/// topic's latest seq, which a store-numbered source checks its recording
+/// against ([`gap_source_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HistoryRange {
+    pub after: Option<EventId>,
+    pub through: Option<EventId>,
+    pub limit: usize,
+    pub high_water: Option<EventSeq>,
+}
+
+/// One page of a session's history: events in id order, and whether more
+/// of the asked range follow them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HistoryPage {
+    pub events: Vec<(EventId, SessionEvent)>,
+    pub more: bool,
+}
+
+/// The page `range` of `history` (every event with its id, in id order).
+pub(crate) fn page_of(history: &[(EventId, SessionEvent)], range: HistoryRange) -> HistoryPage {
+    let start = history.partition_point(|(id, _)| range.after.is_some_and(|after| *id <= after));
+    let mut page = HistoryPage::default();
+    for (id, event) in &history[start..] {
+        if range.through.is_some_and(|through| *id > through) {
+            break;
+        }
+        if page.events.len() == range.limit {
+            page.more = true;
+            break;
+        }
+        page.events.push((*id, event.clone()));
+    }
+    page
+}
+
+/// Reads a page of a session's history with each event's id, in id order,
+/// for a topic numbered as given (production: [`state_history`]); a test
+/// passes its own.
 /// `None` when the history cannot be numbered like the topic: a
 /// store-numbered session whose recording holds uploads the store did not
 /// number (their positions in the merged history are not append order).
 pub(crate) type HistoryReader = Arc<
-    dyn Fn(String, Numbering) -> BoxFuture<'static, Option<Vec<(EventId, SessionEvent)>>>
+    dyn Fn(String, Numbering, HistoryRange) -> BoxFuture<'static, Option<HistoryPage>>
         + Send
         + Sync,
 >;
 
-/// The production [`HistoryReader`] of `state`: a store-numbered session's
-/// events at their positions (its `session_events.seq`); a producer-numbered
-/// session's by [`producer_history`].
+/// A session's whole history with each event's id, in id order, shared.
+type NumberedHistory = Arc<Vec<(EventId, SessionEvent)>>;
+
+/// The production [`HistoryReader`] of `state` (one per stream): a
+/// store-numbered session's events at their positions (its
+/// `session_events.seq`); a producer-numbered session's by
+/// [`producer_history`]. A gap's source is chosen at its first page
+/// ([`store_gap_source`]):
+/// - a store-numbered gap whose recording holds exactly the store's events
+///   is read a page at a time on the store's key;
+/// - one whose recording holds uploads the store did not number cannot be
+///   numbered: `None`, and the topic serves its followers from history;
+/// - otherwise (a producer-numbered gap, or a store gap whose recording is
+///   not known to match), the whole history is read once and the gap's
+///   pages are served from it.
+///
+/// The next gap (after a lag) chooses again.
 fn state_history(state: &AppState) -> HistoryReader {
     let state = state.clone();
-    Arc::new(move |session_id: String, numbering: Numbering| {
-        let state = state.clone();
-        Box::pin(async move {
-            match numbering {
-                Numbering::Store => {
-                    let LoadedSessionEvents {
-                        events,
-                        store_event_count,
-                        ..
-                    } = load_session_events_with_ahr(&state, &session_id).await;
-                    // Uploads the store did not number interleave with its
-                    // own events by time: positions are no stable ids.
-                    (events.len() <= store_event_count)
-                        .then(|| (1..).map(EventId::from).zip(events).collect())
+    let paging: Arc<tokio::sync::Mutex<Option<GapPaging>>> = Arc::default();
+    Arc::new(
+        move |session_id: String, numbering: Numbering, range: HistoryRange| {
+            let state = state.clone();
+            let paging = Arc::clone(&paging);
+            Box::pin(async move {
+                let mut held = paging.lock().await;
+                if held.is_none() {
+                    let source = match numbering {
+                        Numbering::Store => {
+                            store_gap_source(&state, &session_id, range.high_water).await
+                        }
+                        Numbering::Producer => GapSource::Whole,
+                    };
+                    *held = Some(match source {
+                        GapSource::Ranged => GapPaging::Ranged,
+                        GapSource::Unnumbered => return None,
+                        GapSource::Whole => GapPaging::Whole(Arc::new(
+                            whole_history(&state, &session_id, numbering).await?,
+                        )),
+                    });
                 }
-                Numbering::Producer => Some(producer_history(&state, &session_id).await),
-            }
-        })
-    })
+                let ranged = matches!(held.as_ref(), Some(GapPaging::Ranged));
+                let page = if ranged {
+                    match ranged_page(&state, &session_id, range).await {
+                        Some(page) => page,
+                        // The key read failed: read the gap whole instead.
+                        None => {
+                            let whole =
+                                Arc::new(whole_history(&state, &session_id, numbering).await?);
+                            let page = page_of(&whole, range);
+                            *held = Some(GapPaging::Whole(whole));
+                            page
+                        }
+                    }
+                } else {
+                    match held.as_ref() {
+                        Some(GapPaging::Whole(whole)) => page_of(whole, range),
+                        _ => HistoryPage::default(),
+                    }
+                };
+                if !page.more {
+                    *held = None;
+                }
+                Some(page)
+            })
+        },
+    )
+}
+
+/// How a gap is being paged ([`state_history`]).
+enum GapPaging {
+    /// A page at a time, from the store's key.
+    Ranged,
+    /// From the whole history, read once for the gap.
+    Whole(NumberedHistory),
+}
+
+/// Where a store-numbered gap is read from ([`gap_source_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapSource {
+    /// Its pages, from the store's key.
+    Ranged,
+    /// Nowhere: the recording holds uploads the store did not number.
+    Unnumbered,
+    /// The whole history, once.
+    Whole,
+}
+
+/// What a store-numbered gap's source is decided from ([`gap_source_of`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GapEvidence {
+    /// The store keeps every event's payload under its seq.
+    pub pages: bool,
+    /// The topic's latest seq.
+    pub high_water: Option<EventSeq>,
+    /// The recording's length now, if it is known and exists.
+    pub recording_len: Option<u64>,
+    /// The recording summary's `(recording_len, agent_event_count)`, if a
+    /// row exists.
+    pub folded: Option<(u64, u64)>,
+}
+
+/// The source of a store-numbered gap (HHP-M6, agreed with hub-perf-ingest).
+/// The hub mirrors each store event into the session's recording once, so
+/// a current summary counting exactly the topic's high-water seq of agent
+/// events means the recording holds the store's events and nothing else,
+/// and the store's key serves the gap. More means uploads the store did not
+/// number (the merged history cannot be numbered like the topic). Fewer (a
+/// mirror write that failed leaves a hole), a summary behind the file, or
+/// anything unknown reads the whole history once, as before.
+pub(crate) fn gap_source_of(evidence: GapEvidence) -> GapSource {
+    let (Some(high_water), Some(len), Some((folded_len, count))) =
+        (evidence.high_water, evidence.recording_len, evidence.folded)
+    else {
+        return GapSource::Whole;
+    };
+    if !evidence.pages || folded_len != len {
+        return GapSource::Whole;
+    }
+    match count.cmp(&high_water) {
+        std::cmp::Ordering::Equal => GapSource::Ranged,
+        std::cmp::Ordering::Greater => GapSource::Unnumbered,
+        std::cmp::Ordering::Less => GapSource::Whole,
+    }
+}
+
+/// [`gap_source_of`] for `session_id` now: the store's policy, the topic's
+/// high-water seq, the recording's length (one stat, from the recorder
+/// table last walked) and its summary row (one indexed read on the read
+/// pool). Counted by source (`ah_hub_history_gap_sources_total`).
+async fn store_gap_source(
+    state: &AppState,
+    session_id: &str,
+    high_water: Option<EventSeq>,
+) -> GapSource {
+    let mut evidence = GapEvidence {
+        pages: state.session_store.pages_store_events(),
+        high_water,
+        ..GapEvidence::default()
+    };
+    if evidence.pages && high_water.is_some() {
+        if let Some(path) = super::sessions::last_known_ahr_events_path(state, session_id) {
+            evidence.recording_len = tokio::fs::metadata(&path).await.ok().map(|meta| meta.len());
+        }
+        if evidence.recording_len.is_some() {
+            evidence.folded =
+                ah_local_db::RecordingSummaries::get(state.db.read_pool(), session_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|row| {
+                        Some((
+                            u64::try_from(row.recording_len).ok()?,
+                            u64::try_from(row.agent_event_count).ok()?,
+                        ))
+                    });
+        }
+    }
+    let source = gap_source_of(evidence);
+    let label = match source {
+        GapSource::Ranged => "ranged",
+        GapSource::Unnumbered => "unnumbered",
+        GapSource::Whole => "unknown",
+    };
+    ah_hub_metrics::hub().history_gap_sources_total.with(&[label]).inc();
+    source
+}
+
+/// One page of a store-numbered gap from the store's key; `None` when the
+/// read failed.
+async fn ranged_page(
+    state: &AppState,
+    session_id: &str,
+    range: HistoryRange,
+) -> Option<HistoryPage> {
+    let seq = |id: EventId| i64::try_from(id.seq).ok();
+    let after = range.after.map_or(Some(0), seq)?;
+    let through = match range.through {
+        Some(through) => Some(seq(through)?),
+        None => None,
+    };
+    let rows = match state
+        .session_store
+        .get_session_events_between(session_id, after, through, Some(range.limit + 1))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                session_id,
+                "reading a history gap on the store's key: {error}"
+            );
+            return None;
+        }
+    };
+    let more = rows.len() > range.limit;
+    let events = rows
+        .into_iter()
+        .take(range.limit)
+        .filter_map(|(seq, event)| Some((EventId::from(u64::try_from(seq).ok()?), event)))
+        .collect();
+    Some(HistoryPage { events, more })
+}
+
+/// A session's whole history numbered as its topic numbers it ([`state_history`]).
+async fn whole_history(
+    state: &AppState,
+    session_id: &str,
+    numbering: Numbering,
+) -> Option<Vec<(EventId, SessionEvent)>> {
+    match numbering {
+        Numbering::Store => {
+            let LoadedSessionEvents {
+                events,
+                store_event_count,
+                ..
+            } = load_session_events_with_ahr(state, session_id).await;
+            // Uploads the store did not number interleave with its
+            // own events by time: positions are no stable ids.
+            (events.len() <= store_event_count)
+                .then(|| (1..).map(EventId::from).zip(events).collect())
+        }
+        Numbering::Producer => Some(producer_history(state, session_id).await),
+    }
 }
 
 /// Where the legacy stream serves a topic's event: `(session, numbering,
@@ -389,15 +634,26 @@ fn lagged_frame(after: Option<EventId>) -> Frame {
     }
 }
 
-/// A subscription and the frames to send before its live events: the
-/// history gap (read once) and the ring's backlog, all after `after`.
+/// A subscription and the frames to send before its live events: the first
+/// page of the history gap, and the rest of the gap to page through before
+/// the ring's backlog, or the backlog itself when there is no gap.
 struct CaughtUp {
     subscription: Subscription,
     frames: VecDeque<Frame>,
+    paging: Option<Paging>,
 }
 
-/// Subscribe to `topic` after `after` and read what the ring does not
-/// cover. `None` when the topic serves its followers from history only.
+/// A history gap being paged through ([`next_page`]): the last id read, the
+/// gap's end, and the ring's backlog, sent after the gap's last page.
+struct Paging {
+    after: Option<EventId>,
+    through: Option<EventId>,
+    backlog: Vec<Arc<EncodedEvent>>,
+}
+
+/// Subscribe to `topic` after `after` and read the first page of what the
+/// ring does not cover. `None` when the topic serves its followers from
+/// history only.
 async fn catch_up(
     history: &HistoryReader,
     topic: &ActiveSession,
@@ -416,41 +672,104 @@ async fn catch_up(
         subscription = topic.subscribe(None);
     }
     let after = subscription.history.map_or(after, |gap| gap.after);
+    let backlog = std::mem::take(&mut subscription.backlog);
     let mut frames = VecDeque::new();
-    if let Some(gap) = subscription.history {
+    let mut paging = None;
+    match subscription.history {
         // The history read gives each event the id the topic gives it, so the
         // handover to the ring has no gap and no duplicate.
-        let numbering = topic.numbering().unwrap_or(Numbering::Store);
-        let Some(events) = history(topic.id().to_string(), numbering).await else {
-            topic.serve_from_history(HistoryOnlyReason::SourceChanged);
-            return None;
-        };
-        let mut last = None;
-        for (id, event) in events {
-            if after.is_some_and(|after| id <= after) {
-                continue;
-            }
-            if gap.through.is_some_and(|through| id > through) {
-                break;
-            }
-            last = Some(id);
-            if cursor.keeps(&event) {
-                frames.push_back(frame(id, encode(&event, policy)));
+        Some(gap) => {
+            paging = Some(Paging {
+                after,
+                through: gap.through,
+                backlog,
+            });
+            let read = next_page(
+                history,
+                topic,
+                cursor,
+                policy,
+                &mut subscription,
+                &mut paging,
+                &mut frames,
+            )
+            .await;
+            if !read {
+                return None;
             }
         }
-        if let Some(read) = gap.through.or(last) {
-            subscription.mark_delivered(read);
-        }
-    }
-    for event in std::mem::take(&mut subscription.backlog) {
-        if cursor.keeps(event.event()) {
-            frames.push_back(published_frame(&event, policy));
-        }
+        None => push_backlog(&mut frames, backlog, cursor, policy),
     }
     Some(CaughtUp {
         subscription,
         frames,
+        paging,
     })
+}
+
+fn push_backlog(
+    frames: &mut VecDeque<Frame>,
+    backlog: Vec<Arc<EncodedEvent>>,
+    cursor: &StreamCursor,
+    policy: RedactionPolicy,
+) {
+    for event in backlog {
+        if cursor.keeps(event.event()) {
+            frames.push_back(published_frame(&event, policy));
+        }
+    }
+}
+
+/// Read the next page of `paging`'s gap into `frames`, each event marked
+/// delivered as it is passed (so a lag resumes after it). After the gap's
+/// last page come the ring's backlog and the end of paging. `false` when the
+/// history can no longer be numbered like the topic (which then serves its
+/// followers from history only).
+async fn next_page(
+    history: &HistoryReader,
+    topic: &ActiveSession,
+    cursor: &StreamCursor,
+    policy: RedactionPolicy,
+    subscription: &mut Subscription,
+    paging: &mut Option<Paging>,
+    frames: &mut VecDeque<Frame>,
+) -> bool {
+    let Some(gap) = paging.as_mut() else {
+        return true;
+    };
+    let numbering = topic.numbering().unwrap_or(Numbering::Store);
+    let range = HistoryRange {
+        after: gap.after,
+        through: gap.through,
+        limit: HISTORY_PAGE,
+        high_water: topic.last_seq(),
+    };
+    let Some(page) = history(topic.id().to_string(), numbering, range).await else {
+        topic.serve_from_history(HistoryOnlyReason::SourceChanged);
+        return false;
+    };
+    let last_page = !page.more || page.events.is_empty();
+    for (id, event) in page.events {
+        if gap.after.is_some_and(|after| id <= after)
+            || gap.through.is_some_and(|through| id > through)
+        {
+            continue;
+        }
+        gap.after = Some(id);
+        subscription.mark_delivered(id);
+        if cursor.keeps(&event) {
+            frames.push_back(frame(id, encode(&event, policy)));
+        }
+    }
+    if last_page {
+        if let Some(gap) = paging.take() {
+            if let Some(through) = gap.through {
+                subscription.mark_delivered(through);
+            }
+            push_backlog(frames, gap.backlog, cursor, policy);
+        }
+    }
+    true
 }
 
 /// A follow in progress: the frames due before the next live event, and the
@@ -463,6 +782,8 @@ struct Follow {
     policy: RedactionPolicy,
     subscription: Option<Subscription>,
     frames: VecDeque<Frame>,
+    /// The history gap still to page through, before the live events.
+    paging: Option<Paging>,
 }
 
 impl Follow {
@@ -472,6 +793,28 @@ impl Follow {
         loop {
             if let Some(frame) = self.frames.pop_front() {
                 return Some(frame);
+            }
+            if self.paging.is_some() {
+                let subscription = self.subscription.as_mut()?;
+                let read = next_page(
+                    &self.history,
+                    &self.topic,
+                    &self.cursor,
+                    self.policy,
+                    subscription,
+                    &mut self.paging,
+                    &mut self.frames,
+                )
+                .await;
+                if !read {
+                    // Not servable from the topic any more, mid-gap: end as
+                    // an unresumable lag does, after the last id passed.
+                    let after = subscription.last_id();
+                    self.paging = None;
+                    self.frames.push_back(lagged_frame(after));
+                    self.end_after_lag(after).await;
+                }
+                continue;
             }
             match self.subscription.as_mut()?.recv().await? {
                 Delivery::Event(event) => {
@@ -495,55 +838,50 @@ impl Follow {
                         Some(CaughtUp {
                             subscription,
                             frames,
+                            paging,
                         }) => {
                             self.subscription = Some(subscription);
                             self.frames.extend(frames);
+                            self.paging = paging;
                         }
-                        // Not servable from the topic any more: end after the
-                        // `lagged` frame, which names the legacy stream's
-                        // position of the last event passed as its SSE id, so
-                        // the reconnect resumes there with no gap and no repeat.
-                        None => {
-                            self.subscription = None;
-                            if let (Some(after), Some(numbering)) = (after, self.topic.numbering())
-                            {
-                                let legacy =
-                                    (self.positions)(self.topic.id().to_string(), numbering, after)
-                                        .await;
-                                if let Some(Frame::Lagged { legacy: slot, .. }) =
-                                    self.frames.back_mut()
-                                {
-                                    *slot = legacy;
-                                }
-                            }
-                        }
+                        None => self.end_after_lag(after).await,
                     }
                 }
             }
         }
     }
+
+    /// Not servable from the topic any more: end after the `lagged` frame
+    /// last queued, which names the legacy stream's position of the last
+    /// event passed (`after`) as its SSE id, so the reconnect resumes there
+    /// with no gap and no repeat.
+    async fn end_after_lag(&mut self, after: Option<EventId>) {
+        self.subscription = None;
+        if let (Some(after), Some(numbering)) = (after, self.topic.numbering()) {
+            let legacy = (self.positions)(self.topic.id().to_string(), numbering, after).await;
+            if let Some(Frame::Lagged { legacy: slot, .. }) = self.frames.back_mut() {
+                *slot = legacy;
+            }
+        }
+    }
 }
 
-/// The streams a follower of a topic merges: its timeline, and its
-/// session's cache-warmth changes (HHP-M4 F7: from the topic, not from the
-/// tracker's channel every stream would otherwise filter).
-pub(crate) struct TopicStreams {
-    pub timeline: SessionSseStream,
-    pub warmth: SessionSseStream,
-}
-
-/// The session's event stream served from its topic: catch-up then live,
-/// every frame with its id, a `lagged` frame and a resume when the follower
-/// falls behind. `None` when the session has no topic this module can serve
-/// from; the caller then uses its legacy stream.
-pub(crate) async fn topic_event_stream(
+/// The session's timeline served from its topic: catch-up then live, every
+/// frame with its id, a `lagged` frame and a resume when the follower falls
+/// behind. `None` when the topic cannot serve this follower (it serves its
+/// followers from history only, or its history cannot be numbered like the
+/// topic); the caller then serves the legacy stream.
+///
+/// The catch-up may read the session's whole history (a producer-numbered
+/// topic has no ranged read), so the caller awaits this inside the response
+/// stream, never before it answers (M2f: a recorder's stream stalled behind
+/// that read).
+pub(crate) async fn follow_session_topic(
     state: &AppState,
-    session_id: &str,
+    topic: Arc<ActiveSession>,
     cursor: StreamCursor,
     policy: RedactionPolicy,
-) -> Option<TopicStreams> {
-    let topic = state.session_store.follower_topic(session_id).await?;
-    let warmth = warmth_stream(&topic);
+) -> Option<SessionSseStream> {
     let frames = follow_topic(
         topic,
         state_history(state),
@@ -552,10 +890,13 @@ pub(crate) async fn topic_event_stream(
         policy,
     )
     .await?;
-    Some(TopicStreams {
-        timeline: Box::pin(frames.map(Frame::into_event)),
-        warmth,
-    })
+    Some(Box::pin(frames.map(Frame::into_event)))
+}
+
+/// The `cache_warmth` frames of `topic` (HHP-M4 F7: from the topic, not from
+/// the tracker's channel every stream would otherwise filter).
+pub(crate) fn topic_warmth(topic: &ActiveSession) -> SessionSseStream {
+    warmth_stream(topic)
 }
 
 /// The `cache_warmth` frames of `topic`: every later change of its
@@ -594,6 +935,7 @@ pub(crate) async fn follow_topic(
     let CaughtUp {
         subscription,
         frames,
+        paging,
     } = Box::pin(catch_up(&history, &topic, cursor.after, &cursor, policy)).await?;
     tracing::debug!(
         session_id = %session_id,
@@ -609,6 +951,7 @@ pub(crate) async fn follow_topic(
         policy,
         subscription: Some(subscription),
         frames,
+        paging,
     };
     Some(Box::pin(stream::unfold(follow, |mut follow| async move {
         let frame = follow.next().await?;

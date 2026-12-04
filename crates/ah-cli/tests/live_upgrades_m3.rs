@@ -52,6 +52,14 @@ use foreground_launch::{
 
 const SUITE: &str = "live-upgrades-m3";
 
+/// The palette row of the switch to the AH TUI, which the attached viewer's
+/// palette lists like the in-process one: its operation's description
+/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ4), taken from the operation
+/// so the tests follow its name.
+fn switch_name() -> &'static str {
+    ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi.english_description()
+}
+
 /// Closing the pane of a foreground launch leaves the agent running, and an
 /// attach from a new pane repaints the screen the agent had (LU-AREQ2, OD-1).
 #[test]
@@ -411,8 +419,7 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     let opened = wait_for(Duration::from_secs(20), || {
-        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
-            .contains("Switch between native and Agent Activity UI")
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("screen after Ctrl+^ ?:\n{screen}"));
@@ -425,8 +432,7 @@ fn palette_takes_the_keys_while_open_and_returns_them_on_close() {
     tmux_out(&keep, &["send-keys", "-t", &attach, "z", "z"]);
     tmux_out(&keep, &["send-keys", "-t", &attach, "Escape"]);
     let closed = wait_for(Duration::from_secs(20), || {
-        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
-            .contains("Switch between native and Agent Activity UI")
+        !tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
     });
     assert!(
         closed,
@@ -720,8 +726,7 @@ fn attach_palette_lists_the_in_process_entries_and_filters() {
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     let opened = wait_for(Duration::from_secs(20), || {
-        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
-            .contains("Switch between native and Agent Activity UI")
+        tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("palette:\n{screen}"));
@@ -730,22 +735,26 @@ fn attach_palette_lists_the_in_process_entries_and_filters() {
         "the palette must open (see {})",
         log.path().display()
     );
-    for name in [
-        "Close session, return to dashboard",
-        "Switch between native and Agent Activity UI",
-    ] {
+    for name in ["Close session, return to dashboard", switch_name()] {
         assert!(
             screen.contains(name),
             "the palette must list {name:?} (see {})",
             log.path().display()
         );
     }
+    // The attached viewer switches on leader `t` (or `F4`), not on the live
+    // recorder's `Tab` (`specs/TUI-Keyboard-Shortcuts.md`), and its palette
+    // names the keys it reads.
+    assert!(
+        screen.contains("Ctrl+6 t") && !screen.contains("Ctrl+6 Tab"),
+        "the palette must name the attach switch as Ctrl+6 t (see {})",
+        log.path().display()
+    );
 
     tmux_out(&keep, &["send-keys", "-t", &attach, "c", "l", "o", "s"]);
     let narrowed = wait_for(Duration::from_secs(20), || {
         let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
-        screen.contains("Close session, return to dashboard")
-            && !screen.contains("Switch between native and Agent Activity UI")
+        screen.contains("Close session, return to dashboard") && !screen.contains(switch_name())
     });
     let screen = tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]);
     log.note(&format!("palette after typing \"clos\":\n{screen}"));
@@ -978,8 +987,7 @@ fn agent_output_does_not_draw_over_the_open_palette() {
     tmux_out(&keep, &["send-keys", "-t", &attach, "C-^", "?"]);
     assert!(
         wait_for(Duration::from_secs(20), || {
-            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach])
-                .contains("Switch between native and Agent Activity UI")
+            tmux_out(&keep, &["capture-pane", "-p", "-t", &attach]).contains(switch_name())
         }),
         "the palette must open (see {})",
         log.path().display()

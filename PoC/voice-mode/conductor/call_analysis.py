@@ -170,9 +170,17 @@ _WORD = re.compile(r"[A-Za-z][A-Za-z'-]{4,}")
 
 
 def _item_terms(brief: str) -> set[str]:
-    """The facts (numbers, identifiers) and distinctive words (6+ letters, not brief vocabulary) of a brief."""
-    words = {w.lower() for w in _WORD.findall(brief or "") if len(w) >= 6} - _BRIEF_WORDS
-    return set(_FACT.findall(brief or "")) | words
+    """The facts (numbers, identifiers) and distinctive words of a brief: 6+ letters, not brief
+    vocabulary, and either in its title or used at least twice (a word that appears once,
+    such as "choose", is not evidence of a leak: the 4a rerun flagged ordinary words)."""
+    text = brief or ""
+    title = text.splitlines()[0].lower() if text else ""
+    counts: dict[str, int] = {}
+    for w in _WORD.findall(text):
+        if len(w) >= 6:
+            counts[w.lower()] = counts.get(w.lower(), 0) + 1
+    words = {w for w, c in counts.items() if c >= 2 or w in title} - _BRIEF_WORDS
+    return set(_FACT.findall(text)) | words
 
 
 def items_report(rec) -> list[dict]:
@@ -246,7 +254,9 @@ def report(call_dir) -> str:
                              f"\"{leak['text']}\"")
         lines.append("")
     for t in rec.get("timings") or []:
-        lines.append(f"- page timing: turn {t.get('turn')} {t.get('what')} {_secs(t.get('secs'))} s")
+        # An opening's timing says whether it was made while the call rang (question 17, A).
+        how = "" if "prepared" not in t else (" (prepared)" if t["prepared"] else " (live)")
+        lines.append(f"- page timing: turn {t.get('turn')} {t.get('what')} {_secs(t.get('secs'))} s{how}")
     lines.append("")
 
     lines += ["## Playback", ""]
@@ -326,7 +336,23 @@ def report(call_dir) -> str:
     lines += ["## Verdict", ""]
     verdict = call_dir / "verdict.md"
     decisions = [d.get("text") or "" for d in rec.get("decisions") or []]
-    if verdict.exists():
+    items = rec.get("items") or []
+    if items:
+        # An inbox call: one verdict-<n>.md per item (window 4b read none of them).
+        texts = []
+        for item in items:
+            path = call_dir / f"verdict-{item.get('n')}.md"
+            lines += [f"### Item {item.get('n')}: {item.get('title') or ''}", ""]
+            if path.exists():
+                texts.append(path.read_text())
+                lines.append(texts[-1].strip())
+            else:
+                lines.append(f"(no {path.name})")
+            lines.append("")
+        joined = "\n".join(texts)
+        matched = [d for d in decisions if d and d.strip().rstrip(".") in joined]
+        lines.append(f"- {len(matched)} of {len(decisions)} recorded decisions appear in the verdicts")
+    elif verdict.exists():
         text = verdict.read_text()
         lines.append(text.strip())
         lines.append("")

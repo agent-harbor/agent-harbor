@@ -54,11 +54,12 @@ fails the layer's validation. There is **no `concurrency` key** (see
 | `sandbox-profile`                                                        | a [sandbox profile](Sandbox-Profiles.md) name; a revision pins its digest                                           | replace                         |
 | `sandbox`, `sudo`, `secret-shielding`                                    | the `[sandbox]`, `[sudo]`, `[secret-shielding]` tables; `sandbox.profile` is refused (use `sandbox-profile`)        | replace                         |
 | `agent` + `model`, or `agents`                                           | shorthand (`claude`, `claude@1.2`) or the REST `agents` list; exclusive                                             | replace                         |
-| `task-executor`, `extras`                                                | REST `taskExecutor`, `extras` objects                                                                               | replace                         |
+| `task-executor`, `extensions`                                            | REST `taskExecutor`, `extensions` objects                                                                           | replace                         |
 | `auto-answer`                                                            | REST `manager.autoAnswer` categories                                                                                | replace                         |
 | `workspace-template`                                                     | a delegated agent's workspace template                                                                              | replace                         |
 | `capabilities`                                                           | **grant**: names from the capability vocabulary                                                                     | intersect                       |
 | `credential-refs`                                                        | **grant**: credential references (never values)                                                                     | intersect                       |
+| `standing-approvals`                                                     | **grant**: list of [standing approvals](#standing-approvals) (connector capability, scope entries, limits)          | intersect                       |
 | `tools.adapter-installs`, `tools.network-agnostic`, `tools.external-mcp` | **grants**: tool lists                                                                                              | intersect                       |
 | `tools.per-adapter`                                                      | **grant**: tool lists per adapter install                                                                           | intersect per install           |
 | `network`                                                                | `{ mode = none \| allowlist \| brokered \| host, allowlist }`                                                       | narrow                          |
@@ -83,13 +84,80 @@ A layer's origin records its trust tier. The resolver itself refuses
 nothing by tier; admission does: an untrusted-tier layer (a repository's own
 configuration, a workspace file at an unenrolled revision) that set
 `sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `network`,
-`allow-lower-tier-sandbox`, `allow-wildcard-egress` or `sub-sessions` — the
+`allow-lower-tier-sandbox`, `allow-wildcard-egress`, `sub-sessions` or
+`standing-approvals` (a person must have approved each entry) — the
 fields that decide how the run and its children are confined, the last
 carrying the children's sandbox — is an `untrusted-layer` refusal naming the
 field and the layer. This is the profile-level form of the sandbox catalog's
 rule that an untrusted layer cannot turn the sandbox off or open egress
 ([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
 untrusted value a configured layer replaced is not the run's.
+
+### Standing approvals
+
+> **Status:** ☐ Amendment, approved and not yet implemented (the field is not in
+> the schema before its milestone).
+> _Approved 2026-12-01 by ZK (standing approvals, without expiry)._ It carries out the
+> profile route of decision DI9 of
+> [Department SaaS Connectors](Department-SaaS-Connectors.md#the-approver-chooses-the-scope),
+> on the operator's ruling of 2026-12-01 (relayed by fm-mgr) that the approver's
+> **Always** answer may edit the execution profile.
+
+A **standing approval** records that a person approved a connector capability for
+later sessions: `{ capability, scope, limits }`, where `capability` is a connector or
+tool capability key of the capability policy (not a name of the closed vocabulary
+above), `scope` the scope entries approved and `limits` their limits. **A standing
+approval has no expiry**: it lasts until someone removes it from the profile. The
+entry does not record who approved it: the approval is audited when **Always** writes
+it, and at launch the grant is issued under the policy ceiling and the right the
+profile's publisher held, not under a person's.
+
+- **Keys.** `capability` is unique within one layer's list (a duplicate is a
+  `duplicate-standing-approval` error at resolution and publish).
+- **Merge.** Entries are matched on `capability` across every contributor of the
+  profile resolution (the layers, a binding's `execution-overrides` and a launch's
+  explicit overrides). A contributor that sets the field narrows it: an entry
+  survives only if every contributor that sets the field has it, with the
+  intersection of their `scope` and, per limit, the stricter value (a limit that only
+  one contributor states applies). An entry whose scope intersects to nothing is
+  dropped. A contributor that leaves the field unset does not constrain it, and one
+  that sets `[]` grants nothing, as for every grant. No contributor above the profile
+  authorizes anything: **the bound that authorizes is the capability policy's
+  ceiling at launch**. An untrusted-tier layer may not set the field (the
+  `untrusted-layer` refusal above). **Always** writes the profile's own layer, and
+  the screen reports the effective result, saying so when another contributor would
+  drop the entry. A child's list must be a subset of the **entries its parent was
+  issued** (same capability, scope within, limits no looser); the child's grants are
+  issued again for the child's session, not inherited.
+- **Revision.** The list is part of the published revision, sorted by `capability`
+  (unique), with each `scope` sorted by the RFC 8785 form of its entries. An unset
+  field is omitted, so existing revisions keep their ids, and `[]` is published as
+  `[]` (it differs from unset, because it constrains the other contributors). A
+  live launch sees an edit of the layer at once; a launch through a binding sees it
+  when the binding is re-pinned to the new revision. A running session keeps what it
+  was issued. **Always** writes the layer by a configuration write that needs the
+  right to write that layer's configuration, and then publishes. A launch that
+  resolved through a pinned revision has no layer to write: **Always** then offers a
+  new draft, publish and re-pin, and none for a launch that used no named profile.
+- **At launch** each entry is issued as a session capability grant **inside the
+  ceiling of that moment**, which is `approvalCeiling = "grant"` of the capability
+  and the capability policy's limits: an entry wider than either is **dropped**, with a
+  note to the operator, not clamped. It is also dropped when the policy no longer
+  allows the capability, when its key is unknown (the connector is not installed),
+  or when any action or scope entry it reaches carries a high-risk tag (`money`,
+  `send`, `publish`, `delete`, `admin`), is of class `outward`, `spend` or `binding`,
+  or is a `hold` entry (the exclusions of DI9). Publish does not check keys against
+  the closed vocabulary and accepts such an entry; it warns, from the capability
+  policy and the installed connectors it can read, of one the launch will drop. It
+  changes no effect and no ceiling.
+
+**The right.** Publishing a revision needs the permission that publication already
+needs (`ah execution-profile publish`: the permission to manage the team's
+resources); writing the layer needs the right to write the profile's configuration.
+No new right is added. The approver also holds every capability the entry reaches
+(APR-AREQ4) when **Always** writes it, as for **Approve during session**. The
+**Always** answer shows the profile route only to an approver who holds both rights,
+and the workspace-policy route needs `org.change`.
 
 ### Merge and narrowing rules
 
@@ -139,7 +207,7 @@ notification routing). An unknown name is an `unknown-capability` error.
 | `messages.read`, `messages.send`          | chat and email messages (Slack, Email, Matrix, Zulip, WhatsApp, Telegram) |
 | `attention.request`                       | request human attention through notification routing                      |
 
-The prefixes do not collide with the Extra capability names (`project.`,
+The prefixes do not collide with the Extension capability names (`project.`,
 `network.`, `secret.`, …) or the project materializer's (`network.fetch`, …).
 
 ### Inline-field normalization
@@ -153,7 +221,7 @@ resolved contract and the input gives the original parameters.
   profile takes `budget`, `repo`, `runtime`, `workspace`, `workspace_path`,
   `working_copy_mode`, `sandbox` (its `profile` becomes `sandbox-profile`),
   `secretShielding`, `sudo`, `agents`, `delivery` (unset is the
-  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extras`,
+  `metadata-commits` default), `taskExecutor`, `manager.autoAnswer`, `extensions`,
   `sub_session_launch` (without `supervisor`), `fleet` (`requiredHosts`, which
   `ah task --executor` sends, becomes `executor.required-hosts`), `requires`
   and `fromSnapshot`. The caller keeps `prompt`, `org_id`, `project_id`,
@@ -187,7 +255,8 @@ Publication normalizes a launchable contract into a revision document
 `{ schema-version, fields, pins }`: the workspace is stored as its `ws_`
 identity (never its name), the sandbox profile is pinned to the catalog's
 normalized revision (`pins.sandbox-profile = { name, revision, kind }`),
-grant and requirement lists are sorted, `description` is dropped. The
+grant and requirement lists are sorted (the `standing-approvals` entries by the key of
+[Standing approvals](#standing-approvals)), `description` is dropped. The
 revision is `sha256:` of its RFC 8785 canonical JSON, so the same definition
 is the same revision.
 
@@ -203,6 +272,18 @@ draft is published and a binding is moved to it, which appends binding
 revision n+1 for the writer that read n (a stale writer is refused). A stored
 revision is verified against its content address when it is read.
 
+The `extensions` field was `extras` before the Extensions rebrand. A
+configuration file's `execution-profiles.<name>.extras` is read as
+`extensions`, and `ah config` warns of it, naming the file and the key, as it
+does for a role's retired key ([Configuration](Configuration.md)). A
+published revision is never rewritten, because its id is the hash of its
+document and bindings refer to it: a revision stored with `extras` is still
+read, as `extensions`, and verified under its original id, and every revision
+published now is written with `extensions` only. Republishing such a profile
+therefore makes a new revision. Rewriting the old revisions is left to a
+revision format change, if one is ever made
+(`issues/2026-11-28-rewrite-the-extras-key-of-published-execution-profile-revisions-at-a-format-bump.org`).
+
 ### Pure preview
 
 `POST /api/v1/execution-profiles/preview` and `ah execution-profile preview`
@@ -212,8 +293,10 @@ the resolved fields with their origins, the pinned sandbox profile, the
 workspace, the dependency closure (each repository with its reasons and
 whether the grant covers it; a dependency outside the grant is a
 `closure-outside-grant` error), the executor requirements, the credential
-references and capabilities, the revision the profile would publish as, and
-the diagnostics.
+references, capabilities and standing approvals (each with every contributor
+that set it and what the layers drop; what the **launch** would drop needs the
+capability policy and is not part of the pure preview), the revision the profile
+would publish as, and the diagnostics.
 
 The preview is pure. The closure comes from the workspace materializer's
 `plan`, run in the pure sandbox, over the resolution snapshot the preparer

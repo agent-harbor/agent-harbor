@@ -12,6 +12,25 @@
 //!   stub bound read-only over it inside the sandbox's mount namespace
 //!   (`sbx-helper --ro-bind`), so `/bin/rm -rf /` is as inert as `rm -rf /`.
 //!
+//! The second way is Linux's. **On macOS there is nothing to put in
+//! `/bin/rm`'s place**: there are no bind mounts, and `/bin` lives on a
+//! sealed system volume that cannot be shadowed even with SIP off. So the
+//! absolute paths are made inert by refusing the `exec` instead — one
+//! `(deny process-exec (literal …))` per path in the Seatbelt profile
+//! ([`crate::seatbelt::profile`]) — and the canary's proof is the complement
+//! of Linux's: the invocation must fail with the shell's 126, no stub record
+//! may appear for it, and the canary target must survive. `/bin/rm -rf /` is
+//! then not inert but *unreachable*, which is the same guarantee reached the
+//! other way round.
+//!
+//! [`FHS_BIN_DIRS`] is still the list of places to look, and on macOS it
+//! finds fewer of them: `/bin/rm`, `/bin/rmdir`, `/bin/unlink` and
+//! `/usr/bin/find` exist, `shred` does not exist at all, and `git` is
+//! wherever the toolchain put it. What is found is what is denied, and the
+//! canary checks each one that was found — so a platform with fewer
+//! absolute paths proves fewer of them, and says which in the evidence
+//! ([`crate::SafetyEvidence::inert_absolute_paths`]).
+//!
 //! The log records are NUL-separated so an argument may hold any byte but
 //! NUL (which argv cannot carry): `AH-SAFETY-STUB\0<argc>\0<argv0>\0<arg>\0...`.
 

@@ -75,8 +75,8 @@ pub struct SessionUsageCost {
     /// `CostFigure::approximate` (the `~` mark): true when
     /// `requestsWithoutReal` is not 0.
     pub real_approximate: bool,
-    /// Requests that have no real cost (a subscription plan's, whose cost is
-    /// not estimated, or an account the record does not name).
+    /// Requests that have no real cost (a subscription plan's without a
+    /// plan-cost estimate, or an account the record does not name).
     pub requests_without_real: u64,
     /// API-equivalent dollars the providers reported themselves (no token
     /// split), a part of `apiEquivalentMicroUsd`.
@@ -158,11 +158,17 @@ pub struct SessionUsageCostByKind {
 pub struct SessionUsageCostByBasis {
     /// Served on an API key: the real cost is the API-equivalent cost.
     pub api_key: u64,
-    /// Served on a subscription plan whose cost is not estimated: no real
-    /// cost.
+    /// Served on a subscription plan whose account has no plan-cost estimate
+    /// for the request's model class and mode: no real cost.
     pub plan_without_estimate: u64,
     /// The record does not say what served it: no real cost.
     pub unknown: u64,
+    /// Served on a subscription plan whose real cost is the plan cost of its
+    /// account's estimate (`specs/Credentials-Management.md` § Plan cost):
+    /// an estimate, the `≈` of the real figure. Absent from a server that
+    /// predates it, read as 0.
+    #[serde(default)]
+    pub plan_estimate: u64,
 }
 
 /// The spending rate at `asOfMs` (`SessionCost::rate_per_hour` and
@@ -345,5 +351,27 @@ mod tests {
             (4, 5)
         );
         assert_eq!(serde_json::to_value(&parsed).unwrap(), context);
+    }
+
+    /// The `planEstimate` bucket of `byBasis` (operator decision of
+    /// 2026-11-23): spelled as the spec's example spells it, and read as 0
+    /// from a server that predates it.
+    #[test]
+    fn by_basis_has_the_plan_estimate_bucket() {
+        let basis = SessionUsageCostByBasis {
+            api_key: 36,
+            plan_without_estimate: 3,
+            unknown: 0,
+            plan_estimate: 3,
+        };
+        assert_eq!(
+            serde_json::to_value(&basis).unwrap(),
+            serde_json::json!({"apiKey": 36, "planWithoutEstimate": 3, "unknown": 0, "planEstimate": 3})
+        );
+        let older: SessionUsageCostByBasis = serde_json::from_value(
+            serde_json::json!({"apiKey": 39, "planWithoutEstimate": 3, "unknown": 0}),
+        )
+        .unwrap();
+        assert_eq!(older.plan_estimate, 0);
     }
 }

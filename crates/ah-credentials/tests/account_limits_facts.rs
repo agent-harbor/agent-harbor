@@ -23,7 +23,7 @@ use ah_account_limits::{
     VerifyResultFact,
 };
 use ah_credentials::account_limits::{
-    BrowserSessionMetadata, CredentialMetadata, derive_credential_facts,
+    BrowserSessionMetadata, CredentialMetadata, account_plan_tier, derive_credential_facts,
     derive_registry_credential_facts, read_credential_metadata, read_factor_metadata, same_facts,
 };
 use ah_credentials::config::CredentialsConfig;
@@ -519,4 +519,74 @@ async fn credential_facts_follow_a_rewritten_credential() {
     assert_eq!(before[0].access_expires_at_ms, ms(first_expiry));
     assert_eq!(after[0].access_expires_at_ms, ms(second_expiry));
     assert!(!same_facts(&before[0], &after[0]));
+}
+
+/// The plan tier the remote proxy labels an account's token counter with
+/// (milestone M6c, `account_plan_tier`): the registry telemetry's first, as
+/// the credential facts take it, else the stored credential's; none for a
+/// sealed or missing credential without one; an error, not "none", for a
+/// credential file that cannot be read, so the proxy keeps the plan it knew.
+#[tokio::test]
+async fn test_account_plan_tier_takes_the_telemetry_then_the_stored_credential() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = config(temp.path());
+    let claude_payload = || {
+        json!({"claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-m6c-invented-access",
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x"
+        }})
+    };
+    let mut recorded = fixture(
+        "plan-recorded",
+        AgentSoftware::Claude,
+        Some(claude_payload()),
+    );
+    recorded.account.telemetry.plan_tier = Some("pro".to_string());
+    let stored = fixture("plan-stored", AgentSoftware::Claude, Some(claude_payload()));
+    let mut sealed = fixture("plan-sealed", AgentSoftware::Claude, Some(claude_payload()));
+    sealed.account.encrypted = true;
+    let missing = fixture("plan-missing", AgentSoftware::Claude, None);
+    let unreadable = fixture(
+        "plan-unreadable",
+        AgentSoftware::Claude,
+        Some(claude_payload()),
+    );
+    let fixtures = [recorded, stored, sealed, missing, unreadable];
+    write_fixtures(&config, &fixtures).await;
+    // A credential file this process may not read: an I/O error, as a
+    // permission or a failing disk gives.
+    let unreadable_path = ah_credentials::storage::credential_file_path(
+        &config,
+        &fixtures[4].account.name,
+        &fixtures[4].account.agent,
+        fixtures[4].account.encrypted,
+    )
+    .expect("credential path");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&unreadable_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+    }
+    // Vacuity guard: the file really is unreadable here (not when run as root).
+    let denied = std::fs::read(&unreadable_path).is_err();
+    let mut tiers = Vec::new();
+    for fixture in &fixtures[..4] {
+        tiers.push(account_plan_tier(&config, &fixture.account).await.expect("readable"));
+    }
+    assert_eq!(
+        tiers,
+        [
+            Some("pro".to_string()),
+            Some("max_20x".to_string()),
+            None,
+            None
+        ]
+    );
+    if denied {
+        assert!(
+            account_plan_tier(&config, &fixtures[4].account).await.is_err(),
+            "an unreadable credential file is an error, not an account without a tier"
+        );
+    }
 }

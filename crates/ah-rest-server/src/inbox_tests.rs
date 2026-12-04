@@ -1192,6 +1192,7 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 
@@ -2231,6 +2232,77 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
         .collect::<Vec<_>>();
     expected.sort();
     assert_eq!(listed, expected);
+}
+
+/// PIN 25.3 (rolled back 2026-11-30): the wait-state backfill is paced like
+/// the recordings' backfill, and takes the active sessions first. On the
+/// first start of a hub whose sessions have no rows yet (~29.5k on
+/// production), an unpaced backfill replayed every history back to back.
+///
+/// A running session older than eight ended ones is in the first pass: the
+/// rows the inbox and the cards need are built first. And the pass rests
+/// after every session it reads.
+///
+/// Revert checks: order the first pick by `started_at` alone (the
+/// `missing_or_stale` query only) and the running session waits behind the
+/// eight newer ended ones; drop the rest and `rested` is 0.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    let session = |id: &'static str, status: &'static str, minute: usize| async move {
+        sqlx::query("INSERT INTO sessions (id, org_id, status, started_at) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(ah_local_db::DEFAULT_TENANT_ID)
+            .bind(status)
+            .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+            .execute(pool)
+            .await
+            .expect("insert a session");
+    };
+    // The oldest session is the running one; ten newer ones ended.
+    session("paced-running", "running", 0).await;
+    store_event(&unhooked, "paced-running", parked(1)).await;
+    const ENDED: [&str; 10] = [
+        "paced-ended-0",
+        "paced-ended-1",
+        "paced-ended-2",
+        "paced-ended-3",
+        "paced-ended-4",
+        "paced-ended-5",
+        "paced-ended-6",
+        "paced-ended-7",
+        "paced-ended-8",
+        "paced-ended-9",
+    ];
+    for (index, id) in ENDED.into_iter().enumerate() {
+        session(id, "completed", 10 + index).await;
+        store_event(&unhooked, id, parked(1)).await;
+    }
+
+    let mut skipped = std::collections::HashSet::new();
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a pass");
+    assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH, "{first:?}");
+    assert!(
+        wait_row(&state, "paced-running").await.is_some(),
+        "the active session is in the first pass, though it is the oldest"
+    );
+    assert_eq!(
+        first.rested,
+        first.built + first.overtaken + first.unreadable,
+        "a rest after every session read: {first:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

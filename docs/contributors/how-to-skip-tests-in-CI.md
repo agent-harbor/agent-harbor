@@ -9,7 +9,9 @@ Some tests require resources that are not available in CI (e.g., FUSE filesystem
 hardware, GUI access). Rather than silently skipping these tests or using `#[ignore]`, we use
 the `ci-skip-tracker` crate to:
 
-1. Check if running in CI (via the `CI` environment variable)
+1. Check if running on a CI runner (via the `GITHUB_ACTIONS` environment variable; `CI` does
+   not count, because a package setup hook exports `CI=1` into every dev shell, see
+   [Cargo-Target-Disk-Policy.md](Cargo-Target-Disk-Policy.md) § 6)
 2. Record skipped tests with reasons to a tracking directory
 3. Post a summary of skipped tests as a PR comment
 
@@ -116,7 +118,7 @@ skip_in_ci!("TODO: fix this test");  // Use #[ignore] for broken tests instead
 
 When a test is skipped in CI:
 
-1. The macro checks if `CI` environment variable is set
+1. The macro checks if the `GITHUB_ACTIONS` environment variable is set
 2. If yes, it logs a warning via `tracing`
 3. Records the test name and reason to `.ci-skipped-tests/<PID>.txt`
 4. Returns early from the test function
@@ -198,13 +200,13 @@ fn test_macos_only() {
 
 ## Local Development
 
-When running tests locally (without `CI` set), the `skip_in_ci!` macros do nothing and tests
+When running tests locally, in the dev shell or outside it, the `skip_in_ci!` macros do nothing and tests
 run normally. This ensures you get full test coverage during local development.
 
 To test the CI-skip behavior locally:
 
 ```bash
-CI=true just test-rust-single test_name
+GITHUB_ACTIONS=true just test-rust-single test_name
 ```
 
 ## Directory Structure

@@ -149,6 +149,39 @@ pub fn org_of_tenant(tenant: &str) -> &str {
     }
 }
 
+/// The plugin tenant of an organization, the inverse of [`org_of_tenant`]:
+/// the organization itself, except tenant zero, which is the single-tenant
+/// default tenant `t1`. A core-initiated line (a `repositories/changed`
+/// notice) is tagged with it.
+pub fn tenant_of_org(org: &str) -> &str {
+    if org == ah_local_db::DEFAULT_TENANT_ID {
+        DEFAULT_TENANT
+    } else {
+        org
+    }
+}
+
+/// The plugins of a tenant's `hello` whose manifest's `capabilities` grant
+/// what `declares` asks for ([`CapabilityGrants::from_manifest`]): the plugins
+/// that tenant has enabled and that declared the capability. A plugin absent
+/// from the `hello` (not enabled for that tenant) is never among them.
+pub fn plugins_declaring(
+    hello: &HelloParams,
+    declares: impl Fn(&CapabilityGrants) -> bool,
+) -> BTreeSet<String> {
+    hello
+        .plugins
+        .iter()
+        .filter(|manifest| {
+            manifest
+                .extra
+                .get("capabilities")
+                .is_some_and(|caps| declares(&CapabilityGrants::from_manifest(caps)))
+        })
+        .map(|manifest| manifest.id.clone())
+        .collect()
+}
+
 /// The plugins granted `sessions.read` per tenant, as one host generation's
 /// `hello` lines declared them. The supervisor's stdout pump keeps one per
 /// child, so a reload (an enablement change) starts from the new `hello`s.
@@ -162,17 +195,7 @@ impl SessionsGrants {
     /// `capabilities.sessions: ["read"]` are granted for it (a later `hello`
     /// for the same tenant replaces the earlier one).
     pub fn record_hello(&mut self, tenant: &str, hello: &HelloParams) {
-        let granted = hello
-            .plugins
-            .iter()
-            .filter(|manifest| {
-                manifest
-                    .extra
-                    .get("capabilities")
-                    .is_some_and(|caps| CapabilityGrants::from_manifest(caps).sessions_read)
-            })
-            .map(|manifest| manifest.id.clone())
-            .collect();
+        let granted = plugins_declaring(hello, |grants| grants.sessions_read);
         self.granted.insert(tenant.to_string(), granted);
     }
 

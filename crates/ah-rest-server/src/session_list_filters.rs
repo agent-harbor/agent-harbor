@@ -39,6 +39,12 @@ pub fn parse_handle_filter(value: &str) -> Result<SessionHandleFilter, String> {
             qualifier: None,
             name: name.as_str().to_string(),
         }),
+        // A responsibility names a session through a binding, not a handle
+        // a list can be filtered by (SH-AREQ9).
+        SessionRef::Responsibility { .. } => Err(format!(
+            "handle `{value}` is a responsibility, not a handle: resolve it with \
+             `ah session show {value}`"
+        )),
         SessionRef::NotAHandle => match SessionName::parse(value) {
             Ok(name) => Ok(SessionHandleFilter {
                 qualifier: None,
@@ -68,6 +74,13 @@ pub fn parse_manager_filter(value: &str) -> Result<String, String> {
 /// Refuse a list request whose `handle` or `manager` cannot match any name,
 /// rather than answering an empty list for a typo.
 pub fn validate(filters: &FilterQuery) -> Result<(), ServerError> {
+    // One status or several separated by commas; a status this build does
+    // not know is refused, never answered with an empty list (FES-AREQ9:
+    // `status=running,queued` answered `total` 0 on a fleet of 25,000).
+    if let Some(status) = filters.status.as_deref() {
+        ah_rest_api_contract::parse_session_status_filter(status)
+            .map_err(ServerError::BadRequest)?;
+    }
     if let Some(handle) = filters.handle.as_deref() {
         parse_handle_filter(handle).map_err(ServerError::BadRequest)?;
     }
@@ -153,6 +166,38 @@ pub fn passes_identity_filters(session: &Session, filters: &FilterQuery) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FES-AREQ9: `status` takes one status or several separated by
+    /// commas; a value that is not a status, or an empty entry, is a `400`
+    /// naming it rather than an empty list.
+    ///
+    /// @tag front-end-surfaces
+    /// @spec specs/REST-Service/API.md#list-sessions
+    #[test]
+    fn a_status_filter_takes_a_list_and_refuses_an_unknown_status() {
+        for accepted in ["running", "running,queued", " running , paused_by_budget "] {
+            let filters = FilterQuery {
+                status: Some(accepted.to_string()),
+                ..FilterQuery::default()
+            };
+            assert!(validate(&filters).is_ok(), "{accepted:?} refused");
+        }
+        for refused in ["active", "running,bogus", "running,", ""] {
+            let filters = FilterQuery {
+                status: Some(refused.to_string()),
+                ..FilterQuery::default()
+            };
+            match validate(&filters) {
+                Err(ServerError::BadRequest(message)) => {
+                    assert!(
+                        message.contains("unknown session status"),
+                        "{refused:?}: {message}"
+                    );
+                }
+                other => panic!("{refused:?} was not refused with 400: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn a_handle_filter_reads_full_short_and_bare_names() {

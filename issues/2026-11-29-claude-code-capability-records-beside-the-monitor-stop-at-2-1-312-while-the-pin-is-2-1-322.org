@@ -1,0 +1,73 @@
+#+TITLE: Claude Code capability records beside the Monitor stop at 2.1.312 while the dev shell pins 2.1.322
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e4c
+  :area: crates/ah-agents/src/notification_capability/capability.rs, crates/ah-agent-activity/src/declaration.rs, crates/ah-session-supervision/src/inventory.rs, crates/ah-recovery-capability/src/registry.rs, specs/Agent-Anti-Halting.md
+  :END:
+
+* Observed
+
+  The dev shell has pinned Claude Code 2.1.322 since =cffd334524=
+  (=nix/agent-versions.nix= =claude-code-default=), and the fleet runs it. HMSG6
+  of =milestones/harness-messages.milestones.org= re-verified the =Monitor=
+  stream-watching tool for it, but other version-pinned Claude Code records in
+  the tree still end at 2.1.312:
+
+  - =VERIFIED_TUI_INJECTION= (=crates/ah-agents/src/notification_capability/capability.rs=):
+    =claude_code= next-turn TUI injection =first: "2.1.140"=, =last: "2.1.312"=
+    (specs/Agent-Notification-Channel.md § "TUI injection" table:
+    =2.1.140..=2.1.312=).
+  - The background-launch wording: specs/Agent-Anti-Halting.md reads Claude
+    Code's "Output is being written to:" only for a command whose =AI_AGENT= tag
+    reports 2.1.140–2.1.312.
+  - The live-upgrade declaration (=crates/ah-agent-activity/src/declaration.rs=):
+    =tested_versions: &["2.1.312"]=.
+  - The recovery inventory (=crates/ah-session-supervision/src/inventory.rs=):
+    =claude/native_cli@2.1.312..=2.1.312=. The recovery registry
+    (=crates/ah-recovery-capability/src/registry.rs=) has a 2.1.322 entry
+    (=claude_native_2_1_322=), but its live-upgrade fields and wake evidence
+    are undeclared there ("not measured on this version"), measured on 2.1.312
+    only.
+
+  Each record degrades a version outside its range by design. For TUI
+  injection a test of the record shows it: an unproxied Claude Code session
+  above 2.1.312 gets no delivery tier at all (=NotificationTier::None=), so its
+  events reach the agent by no path; no session was run to watch it. For the other records the lesser behaviour is inferred
+  from their range checks and was not watched in a session.
+
+* Expected
+
+  specs/Agent-Capability-Model.md ACM-AREQ1: a release in use never drops to
+  lesser support unreported; each new release is tested against the records and
+  adapted, or reported.
+
+* Evidence
+
+  - =just test-rust-package-focused ah-agents -E 'binary_id(=ah-agents) &
+    test(/notification_capability::capability::/)'= on the HMSG6 working tree
+    (2026-11-29, exit 0) passes
+    =tui_injection_is_the_tier_only_where_nothing_else_reaches_the_agent=,
+    which asserts that Claude Code 2.1.313 unproxied has the tier
+    =NotificationTier::None=; 2.1.322 is in the same position against
+    =last: "2.1.312"=.
+  - =git grep -n '2\.1\.312' -- crates/ah-agent-activity/src/declaration.rs
+    crates/ah-session-supervision/src/inventory.rs
+    crates/ah-recovery-capability/src/registry.rs specs/Agent-Anti-Halting.md=
+    lists the other ranges quoted above.
+
+* Suggested direction
+
+  Re-verify each record against 2.1.322 and the newest release (2.1.332 on
+  2026-11-29) with the verification that set its range, as HMSG6 did for the
+  =Monitor=. The upkeep process HMSG8 plans should cover every such record, so
+  that a pin move fails a check until each record names the new version or
+  reports why not.
+
+* Related
+
+  - =milestones/harness-messages.milestones.org= HMSG6 (the =Monitor= record),
+    HMSG8 (the release upkeep plan).
+  - specs/Agent-Capability-Model.md ACM-AREQ1.

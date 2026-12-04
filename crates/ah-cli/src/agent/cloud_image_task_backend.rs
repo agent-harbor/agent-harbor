@@ -143,7 +143,7 @@ async fn guest_credentials(
              are never sent to it (CVA-AREQ2)"
         )
     };
-    if parent.extras_request.is_some() {
+    if parent.extensions_request.is_some() {
         return Err(refuse(
             "the task requests Extras, which a cloud VM image launch does not carry".to_string(),
         ));

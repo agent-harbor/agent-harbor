@@ -139,6 +139,23 @@ COMMON OPTIONS
                            here, and arguments after `--` are refused.
                            `--api-base-url` wins when both are given. `ah
                            session new` takes the same flag.
+  --label <k=v>           Label the task the launch creates; repeatable. Needs a
+                           server (`--server`, `--api-base-url` or
+                           `AH_API_BASE_URL`): the labels ride the task request,
+                           and a launch on this machine, which records none, is
+                           REFUSED rather than silently dropping them. A value
+                           without `=` is refused before anything is sent. A
+                           Manager marks a worker it starts for a conversation
+                           with `--label ah.conversation=<id>`
+                           (Manager-Agent.md FM-AREQ52). The key is non-empty
+                           without whitespace, and a key given two values is
+                           refused. Keys in the namespaces the server owns
+                           (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+                           `agentHarbor*`) are refused before anything is sent
+                           (the server refuses `ah.workspace.*`, `ah.launch.*`
+                           and unknown `agentHarbor*` keys itself); use the flag
+                           that means them (`--executor`, `--role`). `ah session
+                           new` takes the same flag.
   --executor <ID>         Run on this executor (as `ah executor list` names it)
   --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
                            repeatable; needs a server
@@ -152,7 +169,7 @@ COMMON OPTIONS
                            default; nothing derives one.
   --auto-answer <SET>     The session's consent to the Manager: which waiting
                            items (`questions`, `permissions`, `feedback`,
-                           `product-decisions`, `all`, `none`; plus
+                           `product-decisions`, `continue`, `all`, `none`; plus
                            `safety-prompts`, which `all` does not cover) a
                            Manager may answer on the operator's behalf while
                            the session stays open. Precedence: the flag >

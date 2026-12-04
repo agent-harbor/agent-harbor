@@ -1,0 +1,120 @@
+#+TITLE: repo-stats never shows a re-requested pull request as waiting for review, because providers report only the first request
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ a667d8cb1e
+  :area: js-libs/plugin-host/tests/fixtures/plugins-live-x9c, js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats, specs/Forge-CI-Provider-Contracts.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the communication-channels cluster, batch d057), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Forge-CI-Provider-Contracts.md=, at =a667d8cb1e=, before the
+  change that accompanies this record:
+
+  - =forge.provider@1= § "Data types": =PullRequest= carried
+    "=reviewRequestedAt?: Iso8601; // first review request — anchors the
+    "waiting for review" series=" and "=firstReviewAt?: Iso8601; // first
+    human review — closes the waiting span=". =Review= was ={ prNumber;
+    reviewer; decision; submittedAt }=, with "review latency = submittedAt −
+    reviewRequestedAt".
+  - § "Sufficiency: repo-stats metrics ← contract" said "Every =repo-stats=
+    panel metric derives from the contract above" and derived the waiting
+    series from "=PullRequest.reviewRequestedAt= → =firstReviewAt= spans".
+
+  The contract therefore had no way to report a second request. The code
+  follows it. The GitHub and GitLab normalizers set only the first request
+  and the first review, and the reference =repo-stats= consumer flags a pull
+  request as waiting only while it has a first request and no first review
+  (=if (pr.reviewRequestedAt && !pr.firstReviewAt)=). A pull request that
+  was reviewed, changed, and re-requested is never shown waiting again, and
+  per-review latency is measured from the pull request's first request, so
+  a reviewer added three days later is charged three days.
+
+  The CI half of the same table derived job time from =durationMs=, which
+  =CiRun= does not guarantee; =repo-stats= skips a job without a numeric
+  =durationMs= instead of deriving it from =startedAt= / =completedAt=.
+
+* Expected
+
+  =specs/Forge-CI-Provider-Contracts.md= (changed with this record):
+  =PullRequest.reviewRequests= lists every request, oldest first, and
+  =Review.requestedAt= names the request a review answers (=forge.provider=
+  1.2, present iff =capabilities.reviewRequests=). The waiting series has
+  one span per request, from its =requestedAt= to the requested reviewer's
+  next human review; a re-request after a review opens a new span. Latency
+  is =submittedAt − requestedAt=. A run's or job's duration is
+  =durationMs=, or =completedAt − startedAt= when that is absent; one
+  without =completedAt= is left out.
+
+* Evidence
+
+  Demonstrated by a search over the code at agent-harbor =a667d8cb1e=
+  (branch =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -E "reviewRequests\b|requestedAt" -- js-libs/plugin-host/tests/fixtures/plugins-live-x9c js-libs/plugin-host/tests/fixtures/plugins-live-x5 crates/ah-plugin-protocol | grep -v reviewRequestedAt
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/forge-ci-model.schema.json:90:      "required": ["reviews", "reviewRequests", "events", "mergedBy", "lineStats"],
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/forge-ci-model.schema.json:93:        "reviewRequests": { "type": "boolean" },
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/github/index.mjs:25:  reviewRequests: true,
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/gitlab/index.mjs:23:  reviewRequests: true,
+  $ git grep -n "reviewRequestedAt\|firstReviewAt" -- js-libs/plugin-host/tests/fixtures/plugins-live-x9c/github/normalize.mjs js-libs/plugin-host/tests/fixtures/plugins-live-x9c/gitlab/normalize.mjs
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/github/normalize.mjs:102:  if (reqAt) pr.reviewRequestedAt = reqAt;
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/github/normalize.mjs:104:  if (firstAt) pr.firstReviewAt = firstAt;
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/gitlab/normalize.mjs:108:  if (request) mr.reviewRequestedAt = request.created_at;
+  js-libs/plugin-host/tests/fixtures/plugins-live-x9c/gitlab/normalize.mjs:109:  if (approval) mr.firstReviewAt = approval.created_at;
+  $ git grep -n "reviewRequestedAt\|durationMs" -- js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/index.mjs
+  js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/index.mjs:36:        if (pr.reviewRequestedAt && !pr.firstReviewAt) {
+  js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/index.mjs:66:      if (typeof j.durationMs === 'number') {
+  js-libs/plugin-host/tests/fixtures/plugins-live-x5/repo-stats/index.mjs:69:        acc.sum += j.durationMs;
+  #+end_example
+
+  No normalizer and no consumer reads or writes =reviewRequests= or
+  =Review.requestedAt=; only the capability flag of that name exists.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the review half with corrections: the latency harm is
+  that every review is measured from the pull request's first request, and
+  the CI half is narrower than claimed, because a completed run's duration
+  can be derived from =startedAt= / =completedAt=; the gap was that the
+  contract did not say whether to derive it or leave the run out. Decision 1
+  of the spec's § "Open questions" leaves the waiting computation to the
+  consumer; only the live =pr.review_requested= event carried a per-reviewer
+  time, so the poll path, which Decision 2 makes primary, could not rebuild
+  later waiting periods.
+
+  Searched =issues/= at =a667d8cb1e= (live records, and the names of the 544
+  records deleted from it) for =reviewRequestedAt=, =firstReviewAt=,
+  =re-request=, =review cycle=, =repo-stats= and =Forge-CI-Provider=: no
+  record of this. =milestones/Plugin-Framework.milestones.org= (X5, X9c)
+  builds the normalizers to the first-request model and plans nothing more.
+
+* Suggested direction
+
+  GitHub's timeline (already read for =reviewRequestedAt=) carries every
+  =review_requested= event, and GitLab's reviewer notes carry each request;
+  emit them as =reviewRequests= and attach =requestedAt= to each review.
+  Extend the shared schema and the goldens with a re-requested pull request,
+  and have =repo-stats= compute waiting spans per request.
+
+* Related
+
+  - [[file:../specs/Forge-CI-Provider-Contracts.md][Forge-CI-Provider-Contracts.md]] § "Data types", § "Sufficiency: repo-stats metrics ← contract".
+  - [[file:../milestones/Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]] X5, X9c.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. A test is owed with the
+  fix: in =js-libs/plugin-host/tests/x9c-live-providers.test.ts=, a recorded
+  GitHub timeline with a request, a review, and a second request of the
+  same reviewer normalizes to two =reviewRequests= entries, and =repo-stats=
+  given that model reports the pull request as waiting. The control is the
+  same pull request without the second request, which is not waiting. A
+  job without =durationMs= and with both timestamps counts toward the
+  average. No expected-failure test was added: this host has no Node
+  toolchain outside the repository's dev shell, which cannot start without
+  its sibling checkout. vitest's =test.fails= is the marker to use.
