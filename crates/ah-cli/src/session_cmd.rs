@@ -6726,6 +6726,42 @@ fn listed_session_id(id: &str, listed: &[&str]) -> String {
 /// that the turn ended, so it reads `awaiting input (estimated)`. The label
 /// is an implementation detail: it stays on `--json` and on `show`'s
 /// secondary `signal:` line, and this is the only place that interprets it.
+/// A session's `manager` block in words, for `ah session show` and the inbox
+/// rows: the categories the Manager may answer, then the timing and the
+/// question automation when they are not the defaults (`elapsed`,
+/// `manager`). An empty set is "no explicit set" (the engine's default
+/// applies, `ManagerRequest::effective_auto_answer`), not "none"; a set of
+/// only `none` grants nothing, so the Manager drafts only.
+pub(crate) fn format_manager_consent(manager: &ah_rest_api_contract::ManagerRequest) -> String {
+    use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
+    let granted: Vec<String> = manager
+        .auto_answer
+        .iter()
+        .filter(|category| **category != AutoAnswerCategory::None)
+        .map(ToString::to_string)
+        .collect();
+    let mut out = if manager.auto_answer.is_empty() {
+        "the engine's default set (no explicit auto-answer set)".to_string()
+    } else if granted.is_empty() {
+        "drafts only (consents to nothing)".to_string()
+    } else {
+        format!("may answer {}", granted.join(", "))
+    };
+    let mut details = Vec::new();
+    if let Some(timing) = manager.auto_answer_timing.filter(|t| *t != AutoAnswerTiming::default()) {
+        details.push(format!("timing: {timing}"));
+    }
+    if let Some(mode) =
+        manager.question_automation.filter(|m| *m != QuestionAutomationMode::default())
+    {
+        details.push(format!("question automation: {mode}"));
+    }
+    if !details.is_empty() {
+        out.push_str(&format!(" ({})", details.join("; ")));
+    }
+    out
+}
+
 fn format_awaiting_input(session: &Session) -> Option<&'static str> {
     if !session.activity.awaiting_input {
         return None;
@@ -6804,6 +6840,10 @@ fn format_session_detail_with(
     // under the phrase, never as the state itself.
     if let Some(phrase) = format_awaiting_input(session) {
         out.push_str(&format!("Input:     {phrase}\n"));
+    }
+    // The session's consent to the Manager (FM-AREQ8; `Session.manager`).
+    if let Some(consent) = session.manager.as_ref().map(format_manager_consent) {
+        out.push_str(&format!("Manager:   {consent}\n"));
     }
     if let Some(source) = &session.activity.awaiting_input_source {
         out.push_str(&format!(
@@ -7788,6 +7828,81 @@ pub(crate) mod tests {
         );
         // A session no other machine registered has no origin.
         assert_eq!(format_session_origin(None), "");
+    }
+
+    /// G4 of the Bridge Manager step-0 smoke (2026-12-04): the operator
+    /// could not tell which sessions consented to the Manager. `ah session
+    /// show` prints the session's `manager` block (`Session.manager`, FM25
+    /// S2) as a `Manager:` line: the categories the Manager may answer, then
+    /// the timing and the question automation when they are not the
+    /// defaults; an empty set as the engine's default set (an empty
+    /// `autoAnswer` means "no explicit set", `ManagerRequest` docs). A
+    /// session without a block shows no line, since an absent block is also
+    /// what an older server sends. The JSON keeps the block as stored.
+    ///
+    /// Fails if the line is missing, misstates the categories, timing or
+    /// mode, shows for a session without a block, or if `--json`'s value
+    /// (the serialized view) loses `manager`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn show_prints_the_sessions_consent_to_the_manager() {
+        use ah_domain_types::{AutoAnswerCategory, AutoAnswerTiming, QuestionAutomationMode};
+        use ah_rest_api_contract::ManagerRequest;
+
+        let mut session = sample_session();
+        let detail = format_session_detail(&session);
+        assert!(
+            !detail.contains("Manager:"),
+            "a session without a manager block shows no Manager line:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![AutoAnswerCategory::Questions],
+            ..ManagerRequest::default()
+        });
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains("Manager:   may answer questions\n"),
+            "consent to questions, default timing:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![
+                AutoAnswerCategory::Questions,
+                AutoAnswerCategory::Permissions,
+            ],
+            question_automation: Some(QuestionAutomationMode::OracleConsensus),
+            auto_answer_timing: Some(AutoAnswerTiming::Earliest),
+        });
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains(
+                "Manager:   may answer questions, permissions (timing: earliest; question \
+                 automation: oracle-consensus)\n"
+            ),
+            "consent with a timing and a question automation:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest::default());
+        let detail = format_session_detail(&session);
+        assert!(
+            detail.contains("Manager:   the engine's default set (no explicit auto-answer set)\n"),
+            "an empty set:\n{detail}"
+        );
+
+        session.manager = Some(ManagerRequest {
+            auto_answer: vec![AutoAnswerCategory::Questions],
+            auto_answer_timing: Some(AutoAnswerTiming::Earliest),
+            ..ManagerRequest::default()
+        });
+        // `--json` serializes the server's `SessionView`, which flattens the
+        // session into its own object.
+        let value = serde_json::to_value(&session).expect("serialize the session");
+        assert_eq!(
+            value.get("manager"),
+            Some(&serde_json::json!({"autoAnswer": ["questions"], "autoAnswerTiming": "earliest"})),
+            "--json keeps the manager block as stored: {value}"
+        );
     }
 
     /// A session another machine registered with the server (its working
