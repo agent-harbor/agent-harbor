@@ -1293,8 +1293,9 @@ sub-session's `requires`, preferring the executor the task already runs on:
 the workspace it inherits is a path on that executor. It never runs on the
 hosted server. A fleet with nothing connected refuses the same way, with
 `executor.connected` as the unmet name. A placed sub-session's outcome ends
-its own session, never its task: the task is final once all of its
-sessions are. The hosted task graph is refused with `501` for now: the graph
+its own session, never its task; when the task ends is
+[Hosted-Tenant-Isolation.md §Execution, finalization and recovery](Hosted-Tenant-Isolation.md#execution-finalization-and-recovery).
+The hosted task graph is refused with `501` for now: the graph
 document is task state the server kept at the task's workspace path, which in
 a hosted deployment is on the executor; a node would be placed exactly like
 a sub-session
