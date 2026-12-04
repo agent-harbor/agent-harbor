@@ -30,7 +30,11 @@ newer than the host's glibc fails at start:
   `libagentharborfs_interpose_shim.so` is preloaded into the host's own processes,
   so it must use their C library, and `agentharborfs-daemon` is shipped the same
   way. Their interpreter is set to the system loader and their RPATH removed. They
-  are the objects the glibc floor governs.
+  are the objects the glibc floor governs: the Metacraft
+  [Linux binary compatibility floor](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/linux-binary-compatibility.md),
+  glibc 2.31. They are linked against the Nix package set's glibc today, so they
+  need glibc 2.39; [Packaging M32](../milestones/Packaging.plan.org) builds them
+  against a sysroot at the floor and adds the release checks.
 
 ## Checking a build by hand
 
