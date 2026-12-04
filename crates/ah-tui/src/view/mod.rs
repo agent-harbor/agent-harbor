@@ -117,6 +117,7 @@ pub mod header; // Header rendering components
 pub mod hit_test;
 pub mod inbox_popup;
 pub mod launch_options_modal; // Launch options modal rendering components
+pub mod link_confirmation; // The confirmation of a popup link from the OS (M9i)
 pub mod modals; // Modal rendering components
 pub mod picker; // The picker: one renderer for every single-choice selection dialog
 pub mod plugin_feed; // Experimental Plugin Framework (X8b): live TUI panel/slot feed from the running host

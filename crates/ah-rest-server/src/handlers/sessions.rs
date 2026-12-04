@@ -11836,6 +11836,23 @@ async fn delete_held_session(
         origin => origin,
     };
 
+    // A session's stored usage records go with it (LRC-AREQ7, "A retention
+    // bound"). A failed delete is logged; the retention sweep removes them
+    // later.
+    if deleted.is_ok() && state.config.llm_proxy_persist_usage {
+        if let Err(error) = ah_local_db::ProxyUsageRecordStore::new(state.db.pool())
+            .delete_session(tenant_ctx.org_id().as_str(), session_id)
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "deleting a deleted session's stored usage records failed; the retention \
+                 sweep removes them"
+            );
+        }
+    }
+
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
     crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
@@ -14994,7 +15011,8 @@ fn proxy_usage_sse_frames(
     Box::pin(
         state
             .proxy_usage
-            .stream(
+            .stream_with_stored(
+                crate::proxy_usage::stored_usage_pool(state),
                 tenant_ctx.org_id().as_str(),
                 session_id,
                 pinned,

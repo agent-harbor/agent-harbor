@@ -681,17 +681,13 @@ _Implementation status (completed in commit 825ef947):_
 
 _Known implementation gaps in `AcpAgentSession`:_
 
-1. **Incomplete ACP → SessionEvent translation** (`acp_session.rs:775-792`)
-   - Currently only extracts `thought` field from `session/update` messages
-   - All other message types produce only `RawAcpMessage` events
-   - Missing translations: tool calls, tool results, errors, status changes, etc.
-   - The `ah-acp-bridge` crate has `session_event_to_notification()` (SessionEvent → ACP) but the reverse direction needs implementation
-   - Consider adding `acp_notification_to_session_event()` to `ah-acp-bridge` and calling it from `AcpAgentSession`
-
-2. **Hardcoded exit code and output stats** (`acp_session.rs:707-714`)
-   - `SandboxCommandCompleted` always reports `exit_code: Some(0)` and zero output stats
-   - `TerminalCommandExecutor` doesn't expose exit codes from `PassthroughRecorder`
-   - Need to propagate actual exit status from `PassthroughRecorder::run()` result
+1. **Output stats and signal of a sandboxed command** (`AcpAgentSession`, the
+   `SandboxCommandCompleted` emission)
+   - The exit code is the executor's (`get_exit_status`); the output stats are
+     zeros when `TerminalCommandExecutor::get_output_stats` has none, and
+     `signal` is always `None`
+   - A statistic or signal the executor did not observe is to be reported
+     absent, never as zero
 
 ### Phase 4: Integrate Access Point (partially completed in commit 825ef947)
 
@@ -789,11 +785,9 @@ This section consolidates all known implementation gaps for easy tracking:
 
 ### High Priority (Core Functionality)
 
-| Gap                                       | Location                 | Description                                                                                                                                            |
-| ----------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Incomplete ACP → SessionEvent translation | `acp_session.rs:775-792` | Only extracts `thought` from `session/update`; all other message types produce `RawAcpMessage`. Need to implement full translation in `ah-acp-bridge`. |
-| Hardcoded exit code                       | `acp_session.rs:707-708` | `SandboxCommandCompleted` always reports `exit_code: Some(0)`. Need to propagate from `PassthroughRecorder::run()`.                                    |
-| Hardcoded output stats                    | `acp_session.rs:709-714` | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros. `TerminalCommandExecutor` needs to expose this data.                                        |
+| Gap                         | Location                                     | Description                                                                                                                                                                                       |
+| --------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Zero-defaulted output stats | `acp_session.rs` (`SandboxCommandCompleted`) | Output stats (stdout_bytes, stderr_bytes, etc.) are zeros when `TerminalCommandExecutor::get_output_stats` has none, and `signal` is always `None`; an unobserved value is to be reported absent. |
 
 ### Migration Work
 

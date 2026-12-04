@@ -3072,6 +3072,14 @@
       host sends every record once more, a no-op under newest-wins), and a batch the hub refuses for good
       settles the bindings it carried. =specs/REST-Service/API.md= § Account Limits: the same rules in short.
       =specs/Remote-LLM-Proxy.md= (=account_bindings_total=): =account-bindings.json= is now uploaded to the hub.
+    - 2026-12-04 (=selmetrics3@selection-and-accounts=): since LSM8-D14 the sender is the remote proxy's
+      limit outbox (=remote::limit_outbox::LimitObservationOutbox= with the store as its =binding_store=), so
+      =tests/remote_binding_upload.rs= now drives that outbox on tokio's paused clock; the
+      =IngestBufferSink::with_binding_store= path named in (3) above is removed. The properties are the same
+      (a failure that may pass is now resent by the outbox's retry rather than the next flush), plus one:
+      more than a batch against a hub older than EWS10 still goes once per flush
+      (=more_than_a_batch_for_an_older_hub_goes_once_per_flush=). Closes
+      =issues/2026-12-03-the-ingest-buffers-binding-upload-has-no-production-caller-after-lsm8-d14.org=.
     - Found on the way: =crates/ah-local-db/tests/migration_back_dated_allowance.rs= built its "older" database
       with every migration after the spend ledger, so any newer migration made the upgrade see
       =20261120000500= as back-dated; fixed in the test harness (the older build now also drops the later

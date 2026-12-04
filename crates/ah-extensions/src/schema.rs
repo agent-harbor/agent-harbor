@@ -286,6 +286,18 @@ pub struct Credential {
 
     /// Where the resolved secret is materialized into the agent sandbox.
     pub inject_as: InjectTarget,
+
+    /// How the placeholder travels on the wire for a gated executor
+    /// (`bearer`, `basic` or `header:<name>`); required on every credential of
+    /// a `gated-executor` Extension and refused elsewhere
+    /// (`specs/Department-SaaS-Connectors.md`, "The manifest", rule 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<crate::gate::CredentialAuth>,
+
+    /// The key shape the placeholder imitates, with exactly one `{ref}`
+    /// (`key_prefix_{ref}`), for a client that validates a prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_shape: Option<String>,
 }
 
 impl Credential {
@@ -567,6 +579,7 @@ pub const REGISTERED_CATEGORIES: &[&str] = &[
     WORKSPACE_TEMPLATE_CATEGORY,
     SAAS_CONNECTOR_CATEGORY,
     DEPARTMENT_PRESET_CATEGORY,
+    crate::gate::GATED_EXECUTOR_CATEGORY,
 ];
 
 /// The category of a Workspace Template Extension
@@ -1932,6 +1945,36 @@ pub struct ExtensionManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_adapters: Vec<TriggerAdapterSpec>,
 
+    /// `gate_schema` — the revision of the `gate_*` tables below
+    /// (`specs/Department-SaaS-Connectors.md`, Drop-In Gated Executors). Present
+    /// if and only if `categories` contains `gated-executor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_schema: Option<u32>,
+
+    /// `[[gate_routes]]` — HTTP requests mapped to connector operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_routes: Vec<crate::gate::GateRoute>,
+
+    /// `[[gate_graphql]]` — GraphQL endpoints and their root-field maps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_graphql: Vec<crate::gate::GateGraphql>,
+
+    /// `[[gate_batches]]` — endpoints that carry several operations in one request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_batches: Vec<crate::gate::GateBatch>,
+
+    /// `[[gate_clis]]` — command-line tools dropped in as proxied clients or shims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_clis: Vec<crate::gate::GateCli>,
+
+    /// `[[gate_commands]]` — command lines of a shimmed CLI mapped to operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_commands: Vec<crate::gate::GateCommand>,
+
+    /// `[[gate_mcp_tools]]` — a wrapped upstream MCP server's tools mapped to operations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gate_mcp_tools: Vec<crate::gate::GateMcpTool>,
+
     /// `[[site_packs]]` — packaged knowledge of web sites: run-scripts plus the
     /// descriptor of SITE-AREQ1 (`specs/Extensions.md` § "Site packs",
     /// [`crate::site_pack`]). Code-bearing: a pack's scripts run in a
@@ -2222,6 +2265,7 @@ impl ExtensionManifest {
         crate::owned_parts::validate_schedule_parts(self)?;
         self.validate_workspace_template()?;
         self.validate_saas_connector()?;
+        self.validate_gate()?;
         if let Some(readme) = &self.readme {
             validate_relative_payload_path("readme", readme)?;
         }

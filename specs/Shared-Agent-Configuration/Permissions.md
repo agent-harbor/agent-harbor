@@ -68,6 +68,10 @@ but not off (its `false` over an inherited `true` is ignored and reported).
 
 ## Native forms
 
+This table is the design and a dated snapshot of the
+[configuration facet](README.md#capability-facets-and-the-launch-report) of
+the Agent Capability Model, which holds the per-version record.
+
 | Agent           | Rules                                                                                                                      | Modes (`ask`/`accept-edits`/`plan`/`auto`/`never-ask`)                                           |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | Claude Code     | `permissions.{allow,ask,deny}` in `--settings` (`Bash(...)`, `Read(...)`, `mcp__s__t`)                                     | `default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions`                                        |

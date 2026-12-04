@@ -4750,6 +4750,8 @@ them identically:
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
+  Limited per host: 120 requests a minute per `session_import` token's executor (in its organization); for every other credential, which only a single-user server accepts, 120 a minute per device that the `X-AH-Device-Id` header names (the caller's device id, 64 lowercase hex digits, the same value as the body's `device_id`), and 600 a minute for all of the tenant's devices together. A request without the header counts in one "unknown device" bucket, which admits the backstop's 600 a minute (so hosts on an older `ah`, which sends no header, are not held to one device's limit), and also in the 600; a header that is not a device id is `400`. On a multi-tenant server such a credential is `403` before the header is validated or any limit counts it, so a malformed header there is `403`, not `400`. The header is trusted: it protects the server from a looping host, not a hostile one. Past a limit the server answers `429 Too Many Requests` with `Retry-After` (whole seconds until a request is admitted again) before it reads the body or the database. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Request limits of the import routes", has the decisions, the buckets and the client's pacing.
+
 - `POST /api/v1/sessions/import/held`
 
   Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
@@ -4786,6 +4788,8 @@ them identically:
   ```
 
   Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
+
+  Limited as the registration is, in buckets of its own: 12 requests a minute per token's executor or per device (`X-AH-Device-Id`), 60 a minute for the unknown device (without the header), and 60 a minute for all of a tenant's devices together; past that, `429 Too Many Requests` with `Retry-After`, before the body or the database is read. The recording `append` and `finalize` routes are not limited this way. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Request limits of the import routes".
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
@@ -5778,6 +5782,29 @@ and the gate never reached anyone. From now on:
   client answers the agent's request with the option the answer names.
   An answer that names no option leaves the gate held.
 
+_Proposed amendment 2026-12-04 (Note 939, a provisional manager decision under
+ACI-AREQ4): the held gates reach every ACP launch the server makes._ A
+session the server launches is driven by the launcher itself
+(`ah agent start`, which forwards to the task manager), not by
+`ah tui acp-client`, and that launcher opened no turn-control link, so its
+gates were still approved. From now on:
+
+- **Both clients.** Every ACP client a launch runs opens the turn-control
+  link: `ah tui acp-client`, and the launcher that drives the agent itself.
+  It is opened before the session starts, because the first prompt goes
+  out then.
+- **Confirmed links.** The link is open only once the task manager echoes
+  the registration (`RegisterTurnControl` with the same session id). A task
+  manager that predates the link reads the frame and says nothing; a client
+  that held gates there would never see them answered. Without the echo
+  within 5 seconds the client approves the gates itself, as before, and
+  warns that it does (`ah tui acp-client` records the warning in the
+  session's events too).
+- **Not yet:** an interrupt through the launcher that drives the agent
+  itself sends the agent `session/cancel`, but that launcher still reports
+  the cancelled turn's end as `cancelled`, not as `paused`
+  (§ Interrupt the Current Turn).
+
 _Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
 session-driving findings): one answer payload._ This route answered a
 feedback request (a numeric `{requestId}`) with the task route's keys,
@@ -6139,7 +6166,9 @@ The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#ac
 
 The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
 
-**Hosted deployments.** A hosted task's context files are in its workspace on its executor, and every route below reads, writes and stats them there, with the same listing, ETags and preconditions. A registered path (`taskContextFiles`) is checked lexically at task creation against the task's `workspace_path` (absolute, below `<workspace>/.ah/`, no `.` or `..` component), never resolved on the server; the executor confines it below the workspace again. An executor that is not connected answers `503 {"code": "executor_unavailable"}`.
+**Where a context file may be.** On every deployment a registered path (`taskContextFiles`) is absolute and below the task's `<workspace>/.ah/`, with no `.` or `..` component, and `.ah/` itself is not a symbolic link. Task creation refuses any other path with `400`, and the routes below check it again, with symbolic links resolved, before they read, write or stat it, so a registered entry whose target has left `.ah/` is not served. Possession of a task id never reaches a file outside its workspace's `.ah/`.
+
+**Hosted deployments.** A hosted task's context files are in its workspace on its executor, and every route below reads, writes and stats them there, with the same listing, ETags and preconditions. The server checks a registered path lexically at task creation and never resolves it; the executor applies the check above, symbolic links resolved, below the workspace. An executor that is not connected answers `503 {"code": "executor_unavailable"}`.
 
 - `GET /api/v1/tasks/{id}/context-files` → list registered + auto-discovered entries with filesystem metadata populated.
 
@@ -6930,7 +6959,7 @@ this list only names them, so that a client can find them here.
 - `GET /api/v1/voice/notes/{noteId}/audio` — the note's audio, while it is kept.
 - `DELETE /api/v1/voice/notes/{noteId}` — delete a note and its audio.
 - `POST /api/v1/voice/notes/distil` — `{ note_ids? }`, distil the unreviewed (or the named) notes; returns `202 { request_id }` ([Voice Dictation Intents](../Voice-Dictation-Intents.md#distilling-notes)).
-- `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); ☐ proposed, approval pending, 2026-11-27).
+- `POST /api/v1/voice/notes/proposals` — the Manager hands over the proposals of a distil request: `{ request_id, proposals: [{ intent, note_ids, rationale }] }` ([Manager-Agent.md → Distilling voice notes](../Manager-Agent.md#distilling-voice-notes); approved 2026-12-04 by ZK).
 - `GET /api/v1/voice/notes/proposals`, `POST /api/v1/voice/notes/proposals/{proposalId}/accept`, `POST /api/v1/voice/notes/proposals/{proposalId}/drop`, `PATCH /api/v1/voice/notes/proposals/{proposalId}` — review the proposals; accept returns the committed id as [What OK Commits](../Voice-Dictation-Intents.md#what-ok-commits) says.
 
 _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
@@ -10182,9 +10211,13 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   answers `429` with `Retry-After` when its writer is saturated and it does not
   try. A busy hub never answers a final `4xx`. After a restart, the session's
   stored rows are served on `GET /api/v1/sessions/{ah_session_id}/events`,
-  ordered by capture session and `seq`, before the live records. A row is
-  deleted `llm-proxy.usage-retention-days` days after it was written (default
-  30), and with its session. With the setting off, nothing is stored and a
+  ordered by capture session and `seq`, before the live records; a record the
+  rows carried is not sent again from the live channel. A row is deleted
+  `llm-proxy.usage-retention-days` days after it was written (default 30), by
+  a sweep the hub runs at start and hourly, and at once with its session when
+  the session is deleted through `DELETE /api/v1/sessions/{id}`. The `503` and
+  `429` answers carry `Retry-After: 1` and `retryAfterSeconds` in the problem
+  body; at most four posts commit at once. With the setting off, nothing is stored and a
   restart loses the records no reader has taken; the reader sees a `seq` gap.
 
   **The hub answers in time.** The proxy gives a post 10 seconds

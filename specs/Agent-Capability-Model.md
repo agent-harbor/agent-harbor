@@ -1,7 +1,7 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-12-02
+last_updated: 2026-12-04
 ---
 
 # Agent Capability Model
@@ -273,6 +273,61 @@ in. The facts are named as the status-row widgets that show them:
   workflow runs it on the new release's capture; the test suite runs it on
   every checked-in capture with a known version.
 
+<a id="configuration-facet"></a>
+
+## Configuration Facet
+
+Serves: [SAC-AREQ5](Shared-Agent-Configuration/README.md#sac-areq5-which-configuration-values-work-in-which-agent-version-is-recorded-in-the-agent-capability-model).
+
+The **configuration facet** records, per `(agent, version-scope)`, which
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) values the
+agent hosts and in which native form. Like the screen-facts facet it is a
+facet of the agent, not of a mode.
+
+- **Shape.** One entry per concept key of that suite, shared (`commands`,
+  `agent-sandbox`, `compaction.threshold`, …) or agent-specific
+  (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
+  - `support`: `supported`, `partial` with what is lost, `unsupported` with
+    the reason, or `unverified`;
+  - `native_form`: where and how the value is delivered (a settings path, a
+    flag, a file), with the value mapping where it is not the identity (an
+    effort level, an inverted boolean, a unit conversion);
+  - `features`: for a concept with sub-features, each one's support (a command
+    template's `positional` or `shell` placeholders, a hook's events, a
+    sandbox's `network` field);
+  - `basis`: `measured` with the version and the test, or `documented` with
+    the source and the date;
+  - for the Cursor CLI, `known_paths`: the native paths its settings schema
+    accepts, which the native pass-through is limited to.
+- **Version scopes.** As the question registry's: `Any`, `Exact([…])`,
+  `From`, `Except([…])`; `Exact` wins over `From`. A version no entry covers
+  answers **no record**, which the readers treat as `unverified` for every key,
+  and the upkeep check reports a release in use with no record.
+- **Readers.** The Shared Agent Configuration translator (whether and how to
+  deliver each value), the launch report, `ah agent-config preview` and
+  `ah <agent> --show-agent-config`. They read support from this facet and
+  from nothing else; no launcher keeps its own support table. The
+  native-forms tables in `specs/Shared-Agent-Configuration/` are the design
+  and a dated snapshot of it.
+- **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
+  ☐ planned, beside `screen_facts.rs`), each citing the measurement or
+  document it rests on.
+- **The upkeep check.** Step (b) of the
+  [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
+  the new release through Agent Harbor with one value of each concept the
+  facet marks `supported` or `partial`, against the replay provider, and checks
+  the effect: the expanded command in the model request, the written setting
+  read back by the agent's own validator where it has one
+  (`codex doctor`, `grok inspect`, `kimi doctor config`,
+  `opencode debug config`), the hook's side effect. A value recorded
+  supported whose effect is missing, or a value recorded unsupported that the
+  release now accepts (its validator stops reporting the key unknown), is a
+  facet-diff line (`codex 0.170.0: agent-config.agent-sandbox.network
+allow-list, recorded: partial, observed: supported`). The proposed
+  adaptation of step (c) updates the facet; ZCode entries are checked from its
+  documentation and source only, since running `zcode` opens its desktop
+  application.
+
 <a id="mode-events"></a>
 
 ## Scenario Mode-Transition Events (agent-restriction metadata)
@@ -421,6 +476,10 @@ breakages / behavior changes:
   [Status-Row Facts on the Agent's Screen](#screen-facts)) — the release's screen after
   one turn against the replay provider, matched by the facet's recognizers against the
   record.
+- the **configuration-facet check** (SAC-AREQ5,
+  [Configuration Facet](#configuration-facet)) — each Shared Agent Configuration
+  value the facet records as delivered, launched against the new release and
+  observed in effect.
 
 The output is a **diff signal**: which capability facets changed (a tool renamed or
 dropped, a new mode/slash command, a plan-gating change, a transport regression, a

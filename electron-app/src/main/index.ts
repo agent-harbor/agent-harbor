@@ -67,7 +67,8 @@ import {
 // import { checkAndActivateFskitExtension } from './fskit-extension';
 // import { checkAndPromptForDaemonInstall } from './daemon-installer';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
-import { createApplicationMenu } from './menu';
+import { createApplicationMenu, type ApplicationMenuActions } from './menu';
+import { startWindowsUpdater, type WindowsUpdater } from './windows-updater';
 import { readSourceRevision } from './app-version';
 import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window';
 import { readWebuiMotion } from './ui-motion';
@@ -338,6 +339,12 @@ if (!isAutomationMode) {
 
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
+
+/** The installed Windows app's updater; `null` elsewhere (windows-updater.ts). */
+let windowsUpdater: WindowsUpdater | null = null;
+
+/** The electron-store key of the last update result shown (its `finishedAt`). */
+const LAST_UPDATE_RESULT_KEY = 'windowsUpdater.lastResultShown';
 // The tray icon, its activity feed and the tray channel's feedback
 // announcements belong to the resident Tier-1 launcher (`ah-background`), which
 // this app starts (see `ensureBackgroundProcessRunning`); a second tray here would put
@@ -1415,13 +1422,30 @@ app.whenReady().then(async () => {
       appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
     });
 
-    // Create application menu
-    createApplicationMenu({
+    // Create application menu. The Windows updater's item lives in its Help
+    // menu, so the menu is rebuilt whenever that item changes.
+    const menuActions: ApplicationMenuActions = {
       openAccountLimits: () => openAccountLimits(),
       openHealth: () => openHealthWindow(),
       showBackgroundProcessStatus: backgroundProcessStatus
         ? () => void backgroundProcessStatus.showDialog()
         : undefined,
+      updateMenuItem: () => windowsUpdater?.menuItem() ?? null,
+    };
+    createApplicationMenu(menuActions);
+    // Updates of the installed Windows app (specs/Packaging.md § "Windows
+    // Updates"); `null` everywhere else.
+    windowsUpdater = startWindowsUpdater({
+      app,
+      dialog,
+      getWindow: () => mainWindow,
+      notify: showNotification,
+      ahBinary: getAhBinaryPath(),
+      memory: {
+        get: () => (store?.get(LAST_UPDATE_RESULT_KEY) as string | undefined) ?? null,
+        set: finishedAt => store?.set(LAST_UPDATE_RESULT_KEY, finishedAt),
+      },
+      onChange: () => createApplicationMenu(menuActions),
     });
     // Turning account limits notifications on or off, or pinning an account,
     // through the app takes effect at once.
@@ -1540,6 +1564,7 @@ app.on('window-all-closed', () => {
 // Clean up resources before quitting
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
+  windowsUpdater?.stop();
   launcherFeedbackFeed?.stop();
   inboxNotifier?.stop();
   accountLimitsFeed?.stop();

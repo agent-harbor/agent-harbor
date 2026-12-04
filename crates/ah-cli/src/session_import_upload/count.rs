@@ -15,7 +15,8 @@
 //! 2. asks the server, through `POST /api/v1/sessions/import/held`, which of
 //!    the sessions the import would upload (`unchanged` or `would-upload`) it
 //!    holds under this host's origin node, in batches of at most
-//!    [`ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS`] keys;
+//!    [`ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS`] keys, waiting
+//!    out the server's `429` answers ([`super::pacing`]);
 //! 3. sorts each into one of four categories ([`Category`]): held as it is
 //!    now, held but older, registered with its upload unfinished, or missing;
 //! 4. reports, besides, the import's own local markers: sessions whose
@@ -46,6 +47,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde::Serialize;
 
+use super::pacing::paced;
 use super::state::{FileState, ImportState, StateKey};
 use super::{SessionAction, SessionResult, UploadArgs, credentials, run_upload};
 use crate::rest_cli::{print_json, write_stdout};
@@ -322,13 +324,18 @@ async fn lookup(
     };
     for batch in batches {
         let asked = batch.len();
-        let response = client
-            .session_import_held(&SessionImportHeldRequest {
-                device_id: device_id.clone(),
-                sessions: batch,
-            })
-            .await
-            .map_err(|error| anyhow!("the server did not answer the held lookup: {error}"))?;
+        let request = SessionImportHeldRequest {
+            device_id: device_id.clone(),
+            sessions: batch,
+        };
+        // The server admits 12 lookups a minute per credential; a `429` is
+        // waited out and the batch asked again (§3 "Request limits of the
+        // import routes").
+        let response = paced("held lookup", || {
+            client.session_import_held_with_retry_after(&request)
+        })
+        .await
+        .map_err(|error| anyhow!("the server did not answer the held lookup: {error}"))?;
         held.requests += 1;
         if response.sessions.len() != asked {
             bail!(

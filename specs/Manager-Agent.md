@@ -747,9 +747,11 @@ the branch becomes active or lands. `agent-harbor`'s own AREQs are read like
 any other repository's.
 
 An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository. A proposed card
-takes the next free number of its namespace on the branch it is written to;
-when two branches propose the same number, the one that lands second is
-renumbered at its merge, as any colliding AREQ number is.
+takes the next free number of its namespace across every branch the ledger
+reads, its pending writes included. Two different cards with one id on two
+branches are a collision: the ledger lists both, flagged, and an approval of
+either waits until the one that lands second is renumbered at its merge.
+☐ Not implemented: [the ledger merges two cards that share an id](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 
 ### FM-AREQ42: The AREQ lifecycle
 
@@ -826,8 +828,11 @@ target with the `:landing_branch:` property of its `* Document` heading
 ([Milestones-Files.md → `* Document` properties](Milestones-Files.md));
 without one it lands on its repository's agentic mainline. A branch is
 **active** while at least one milestones file declares it and has a milestone
-that is not completed, or while a live session works on it; in a multi-repo
-workspace the same branch name across repositories is one active branch.
+that is not completed, while a live session works on it, or while it holds an
+approved AREQ card that its repository's agentic mainline does not, until it
+lands or the operator withdraws the card; in a multi-repo workspace the same
+branch name across repositories is one active branch.
+☐ Not implemented: [a branch whose plans are complete leaves the scan set before it lands](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 `repro branch` is one way to create one; any VCS branch of that name serves.
 The ledger groups by active branch where it grouped by initiative.
 
@@ -1995,6 +2000,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   bootstrap's `toolu_agentharbor_monitor_`, which the fold removes. Seed turns are
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
+
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
@@ -4446,8 +4454,8 @@ the user's consent and safety boundaries.
 
 ### Distilling voice notes
 
-☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
-2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+_Approved 2026-12-04 by ZK (drafted by mobile-pwa@voice-mgr at fm-mgr's request, 2026-11-27;
+relayed by voice-mgr; the rough-note mode itself was approved 2026-11-27 by ZK)_: how the
 Manager turns rough notes into task proposals
 ([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
 

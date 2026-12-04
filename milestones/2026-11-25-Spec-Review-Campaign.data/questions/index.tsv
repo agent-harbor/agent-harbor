@@ -420,17 +420,17 @@ Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through
 Q-1020	runquota	inbox ed029/N2	(from Q-670): does "never a host lease" cover a stale or unsupported parent?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	answered	needs-operator	2026-12-03	2026-12-04
 Q-1022	reprobuild-pm	inbox ed031/N1	(from Q-968): How does the operator acknowledge the new plan id when the remote Anywhere apply stops after bootstrap?	answered	needs-operator	2026-12-03	2026-12-03
-Q-1023	reprobuild-pm	inbox ed032/N-503a	Secrets on argv (`@FILE:`) under the trust-profile rule	open	needs-operator		
-Q-1024	reprobuild-pm	inbox ed032/N-503b	Attestation provisioning: broker signature vs authenticated HPKE (rb-b8 F0)	open	needs-operator		
-Q-1025	codetracer-trace-format-spec	inbox re034/new:1	Trace-filter composition of value policies (codetracer-trace-format-spec)	open	needs-operator		
-Q-1026	codetracer-trace-format-spec	inbox re034/new:2	Trace-filter classifier signature (codetracer-trace-format-spec + codetracer-pm)	open	needs-operator		
-Q-1027	codetracer-trace-format-spec	inbox re034/new:3	Stack projection when a scope is skipped (codetracer-trace-format-spec)	open	needs-operator		
-Q-1028	codetracer-pm	inbox re034/new:4	JS recorder return and unwind events (codetracer-pm)	open	needs-operator		
-Q-1029	codetracer-pm	inbox re034/new:5	Shell wire-protocol producer ids (codetracer-pm)	open	needs-operator		
-Q-1030	codetracer-pm	inbox re034/new:6	Shell recording session end and drain policy (codetracer-pm)	open	needs-operator		
-Q-1031	agent-harbor	inbox re034/new:7	Five-hour admission across the reset (agent-harbor)	open	needs-operator		
-Q-1032	agent-harbor	inbox re034/new:8	Policy-class plans over shared accounts (agent-harbor)	open	needs-operator		
-Q-1033	agent-harbor	inbox re034/new:9	Scope of `os=` / `role:` recipient selectors (agent-harbor ah-lib)	open	needs-operator		
+Q-1023	reprobuild-pm	inbox ed032/N-503a	Secrets on argv (`@FILE:`) under the trust-profile rule	answered	needs-operator	2026-12-04	2026-12-04
+Q-1024	reprobuild-pm	inbox ed032/N-503b	Attestation provisioning: broker signature vs authenticated HPKE (rb-b8 F0)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1025	codetracer-trace-format-spec	inbox re034/new:1	Trace-filter composition of value policies (codetracer-trace-format-spec)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1026	codetracer-trace-format-spec	inbox re034/new:2	Trace-filter classifier signature (codetracer-trace-format-spec + codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1027	codetracer-trace-format-spec	inbox re034/new:3	Stack projection when a scope is skipped (codetracer-trace-format-spec)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1028	codetracer-pm	inbox re034/new:4	JS recorder return and unwind events (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1029	codetracer-pm	inbox re034/new:5	Shell wire-protocol producer ids (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1030	codetracer-pm	inbox re034/new:6	Shell recording session end and drain policy (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1031	agent-harbor	inbox re034/new:7	Five-hour admission across the reset (agent-harbor)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1032	agent-harbor	inbox re034/new:8	Policy-class plans over shared accounts (agent-harbor)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1033	agent-harbor	inbox re034/new:9	Scope of `os=` / `role:` recipient selectors (agent-harbor ah-lib)	answered	needs-operator	2026-12-04	2026-12-04
 Q-1034	platform	inbox re036/new:1	Homeostate dispatch: reconcile a lost response by `Idempotency-Key`, or keep `response_lost` final?	open	needs-operator		
 Q-1035	agent-harbor	inbox re037/new:1	Does an `Acknowledge` response answer a notification that requires a response?	open	needs-operator		
 Q-1036	agent-harbor	inbox re038/new:1	agent-harbor: where does PgBouncer get its SCRAM verifiers, and how does the `agent_harbor` role get a password? (batch d018, F19, cluster `cov-agent-harbor-doc	open	needs-operator		
