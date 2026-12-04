@@ -5,7 +5,7 @@
   :next_steps: SBP-M3 is implemented and reviewed; every verification but the sandbox_path_classes regression guard passes. Two things close it (ah milestone complete SBP-M3): a human approves its six Spec Changes entries (all written during implementation; the ah ssh / ah winrm default profile is an open conflict with SSH-Remote-Sessions §1.3, and the default profile of a surface launching through ah-core is a recorded spec gap), and sandbox_path_classes passes against this checkout's test snapshots daemon (start it with just start-ah-fs-snapshots-daemon, which needs sudo; it is not running on nixos-ci-bare-002). Then SBP-M4 (Linux admission and lowering beside sandbox-core, replacing SBP-M3's lower_to_sandbox_config bridge and its sandbox_field_not_enforced refusals), SBP-M5, SBP-M6, SBP-M8 and SBP-M11 can start. Open follow-ups: hand the spec file to the launchers' own re-executions, show it in ah session show, carry it on server-routed tasks, forward a REST task's sandbox.limits (issue 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox.org).
   :last_updated: 2026-11-29
   :current_milestone: SBP-M3
-  :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2); every launching command (ah sandbox, ah agent start, the direct launchers, ah task create, ah ssh/winrm) shares one selection and override flag set, defaults to the local profile, reduces through the resolver and prints the spec with --print-sandbox-spec, and ah-core hands the parent's spec to the agent with --resolved-sandbox-spec (SBP-M3, partially completed: its spec changes await approval and its path-class regression guard awaits this checkout's test snapshots daemon). Backend admission (SBP-M4..M6) next.
+  :executive_summary: SandboxSpec domain type with RFC 8785 digest and dependency-boundary test (SBP-M1); keyed profile catalog, built-ins and resolve_sandbox_spec through the policy floor (SBP-M2); every launching command (ah sandbox, ah agent start, the direct launchers, ah task create, ah ssh/winrm) shares one selection and override flag set, defaults to the local profile, reduces through the resolver and prints the spec with --print-sandbox-spec, and ah-core hands the parent's spec to the agent with --resolved-sandbox-spec (SBP-M3, partially completed: its path-class regression guard awaits this checkout's test snapshots daemon). Backend admission (SBP-M4..M6) next.
   :status: active
   :END:
 
@@ -326,7 +326,7 @@
       written during implementation; the five in *** Spec Changes were approved on
       2026-12-01 together with decisions A and B (see the 2026-12-02 note), and
       the two amendments those decisions added (REST-Service/API.md,
-      OpenTelemetry-Observability-Export.md) await approval. The package runs found
+      OpenTelemetry-Observability-Export.md) were approved on 2026-12-02. The package runs found
       more callers that relied on =ah agent start='s old unsandboxed default and now
       say =--no-sandbox=: the REST server's Manager ACP host launch
       (=manager_acp_launch.rs=, whose design note says "no sandbox"), and the tests
@@ -366,6 +366,23 @@
       =sandbox_path_classes= regression guard passes on a rerun with this
       checkout's snapshots daemon started (which needs sudo; see *** Verification).
 
+    - Review (2026-12-02): decision A's reading is confirmed by the operator:
+      =disabled= is the =ah ssh= / =ah winrm= default only when nothing selects
+      a profile; a configured =sandbox.profile= or =AH_SANDBOX_PROFILE= still
+      selects. Aligning =operation_execution= (=sandbox_spec=, which still runs
+      a program unsandboxed for a task with no =sandbox= and sandboxed for one
+      naming =disabled=) with decision B moved to SBP-M4. The REST-Service/API.md
+      and OpenTelemetry-Observability-Export.md amendments are approved, and
+      the operator added one rule (2026-12-02): a REST =sandbox= naming
+      =disabled= together with any other key, or beside a top-level =sudo=, is
+      refused with =400= naming the conflicting keys, on =POST /api/v1/tasks= and =POST /api/v1/sessions=
+      (=handlers::tasks::refuse_posture_with_disabled_sandbox=, reading the
+      request as sent, before a top-level =sudo= or the host defaults are folded
+      in); before, those keys were dropped. Tests:
+      =crates/ah-rest-server/tests/disabled_sandbox_posture_refusals.rs= over
+      HTTP and =a_disabled_sandbox_with_posture_keys_is_refused_naming_them=.
+      _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
+
 *** Spec Changes
     - spec: specs/CLI/sandbox.md
       sections: Sandbox Profile Selection and Shared Flags; Execution Mode & Security; Daemon Sandbox Jobs; Environment Variables; Exit Codes; Examples
@@ -399,14 +416,14 @@
       approval: editorial
     - spec: specs/REST-Service/API.md
       sections: Create Task (sandbox)
-      summary: A task with no sandbox runs its agents under the launcher's default profile, local, instead of unsandboxed; sandbox.profile = "disabled" is the explicit request for no sandbox (the launcher gets --no-sandbox alone); another profile name is not forwarded yet. Follows decision B (2026-12-01).
-      commits: the commit that implements decisions A and B of SBP-M3
-      approval: pending
+      summary: A task with no sandbox runs its agents under the launcher's default profile, local, instead of unsandboxed; sandbox.profile = "disabled" is the explicit request for no sandbox (the launcher gets --no-sandbox alone); another profile name is not forwarded yet. Follows decision B (2026-12-01). A sandbox naming "disabled" together with any other key, or beside a top-level sudo, is refused with 400 naming the conflicting keys, on POST /api/v1/tasks and POST /api/v1/sessions; such keys were silently dropped before (decided 2026-12-02).
+      commits: the commit that implements decisions A and B of SBP-M3; the commit that refuses posture keys beside a disabled sandbox
+      approval: _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
     - spec: specs/OpenTelemetry-Observability-Export.md
       sections: the REST executor's session context (AH_TELEMETRY_SESSION)
       summary: ah.sandbox_type is the host's local sandbox unless the task asked for none (sandbox.profile = "disabled"), which is unrestricted; it was unrestricted for every task with no sandbox. Follows decision B (2026-12-01).
       commits: the commit that implements decisions A and B of SBP-M3
-      approval: pending
+      approval: _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
 
 *** Verification
     - test_name: agent_start_takes_its_configured_limits
@@ -471,6 +488,12 @@
       =ah sandbox= path) moves from =ah-cli= into a library beside sandbox-core.
     - [ ] Each Linux cell of the capability matrix is measured end to end, and
       Sandbox-Spec's table is updated with ✓ or "refused".
+    - [ ] =ah-rest-server='s =operation_execution::sandbox_spec= follows SBP-M3
+      decision B: a task with no =sandbox= runs its operation programs under
+      =local=, and one naming =sandbox.profile = "disabled"= runs them
+      unsandboxed (today it is the reverse of both). Moved here from SBP-M3
+      (2026-12-02).
+      _Approved 2026-12-02 by ZK (align operation_execution with the agent's sandbox in SBP-M4?)._
 
 *** Verification
     - test_name: e2e_linux_local_spec_fields_enforced_inside_sandbox
@@ -620,6 +643,10 @@
     - [ ] The TUI settings dialog's agent =sandbox-profile= setting (today =local= /
       =remote=) becomes a profile picker over the catalog. The =remote= meaning
       moves to its own setting.
+    - [ ] The TUI sandbox picker defaults to =local=, matching the default of
+      every launching command and SBP-M3 decision B (a REST task that names no
+      sandbox runs under =local=); =disabled= is chosen explicitly.
+      _Approved 2026-12-02 by ZK (should the TUI picker default to local?)._
     - [ ] Profile editors (TUI, WebUI) that show provenance, pins, the target layer
       and the blast radius before saving; "customize" on a consumer offers the
       three actions and never writes the shared profile implicitly.
