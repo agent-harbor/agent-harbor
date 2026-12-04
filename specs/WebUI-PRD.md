@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP collaprsed -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX WNOTES INBP collaprsed -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -1195,6 +1195,40 @@ somehow" (operator, 2026-12-03). Design brief: INBP-13.
 - One peek is open at a time. It reads the session's events only when opened;
   a closed card reads nothing. It follows `ui.motion`.
 - **Open session** still opens the task page.
+
+<a id="wnotes-areq1-the-notes-page-lists-the-rough-notes"></a>
+
+### WNOTES-AREQ1: The Notes page lists the rough notes `[status:proposed]`
+
+_Approved 2026-12-04 by ZK (mobile-pwa, WNOTES-AREQ1)._ It details the
+Notes page that [Communication-Channels.md → Rough Notes](Communication-Channels.md#rough-notes)
+names (approved 2026-11-27), over the notes routes of
+[API.md](REST-Service/API.md) (`GET /api/v1/voice/notes`, its audio and
+`DELETE`).
+
+- **Where.** `/notes`, with "Record a note" opening `/notes/new`
+  ([Phone-PWA.md § Voice Notes on the Phone](Phone-PWA.md#voice-notes-on-the-phone)).
+- **Which notes.** Unreviewed by default; a choice of Unreviewed, Reviewed and
+  All, kept in the URL (`?status=`). Oldest first, as the route returns them.
+- **Each note** shows when it was captured (relative, the exact time on
+  hover and to screen readers), the surface it came from, the page that was in
+  focus as a link when there was one, and the transcript. A note whose
+  transcription failed says "Couldn't transcribe this note" with the reason. A
+  note with secrets removed says how many ("1 secret removed"). While its audio
+  is kept, a Play control plays it from the audio route; once
+  `retention_days` have removed it, the note says "Audio no longer kept".
+- **Delete**, on each note, asks once ("Delete this note and its audio?") and
+  removes it from the list; a failure says so on that note and keeps it.
+- **Nothing yet.** With no notes in the choice: "No unreviewed notes" (or
+  "No notes"), and "Record a note".
+- **Distil** is not on this page until the Manager's distil step exists
+  ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
+- On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- _Observed by:_ the page ViewModel's tests (the choice, the states, delete
+  and its failure, over a stand-in notes API); Storybook stories of a list,
+  an empty list, a failed transcription, a deleted audio and a phone width;
+  and Playwright on the Pixel 7 profile against a real hub, where a note
+  captured at `/notes/new` is listed with its transcript and then deleted.
 
 #### Human Feedback System
 
@@ -3694,13 +3728,22 @@ shell's bottom band (above the status bar; above the session's running-items
 line where a page shows one,
 [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 with the call's title, its state, the microphone state, the time
-since the answer, **Hang up** and a control that reopens the panel. The status
-bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
+since the answer, **Hang up** and a control that reopens the panel. On a touch
+device, while a call is live, the call bar stays above the on-screen keyboard
+in a compact form, as the rest of the band hides: the call state, the
+microphone state as a mute toggle ("Mic on" or "Muted"), the control that
+reopens the panel, and **Hang up** last, apart from the toggle so a missed tap
+cannot end the call. It sits on the keyboard's top edge and the page scrolls
+the field being typed into clear of it
+([WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone)). The status bar
+stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
 
 _WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
 (call-surfaces q6)._
+_WCALL-AREQ4's compact call bar above the on-screen keyboard, its microphone state a mute
+toggle: approved 2026-12-03 by ZK (call-surfaces q7)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 

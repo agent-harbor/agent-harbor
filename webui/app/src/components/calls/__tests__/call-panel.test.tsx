@@ -12,6 +12,7 @@
  * the stream itself is call.test.ts's and the hub's.
  */
 
+import { createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 
@@ -139,6 +140,68 @@ describe('CallBar', { timeout: 20_000 }, () => {
     expect(screen.getByTestId('call-bar-elapsed').textContent).toBe('4:07');
     fireEvent.click(screen.getByTestId('call-bar-open'));
     expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  function mountBar(microphone: CallMicrophoneState = 'live') {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, {
+      callId: 'call-1',
+      title: 'The fes-m13 landing failed twice',
+      answeredAt: STORY_ANSWERED_AT,
+    });
+    const onToggleMute = vi.fn();
+    const [mic, setMic] = createSignal<CallMicrophoneState>(microphone);
+    render(() => (
+      <CallBar vm={vm} microphone={mic()} onOpen={() => {}} onToggleMute={onToggleMute} />
+    ));
+    return { call, onToggleMute, setMic };
+  }
+
+  it('wcall_areq4_the_bar_says_while_its_call_is_live', async () => {
+    const { call } = mountBar();
+    // The phone's band keeps a live call's bar above the keyboard (WUI-PHONE-AREQ1).
+    expect(screen.getByTestId('call-bar').hasAttribute('data-call-live')).toBe(true);
+    call.emit({ event: 'ended', reason: 'user_requested' });
+    await waitFor(() =>
+      expect(screen.getByTestId('call-bar').hasAttribute('data-call-live')).toBe(false),
+    );
+  });
+
+  it('wcall_areq4_the_compact_bar_makes_the_microphone_state_a_mute_toggle', () => {
+    const { onToggleMute, setMic } = mountBar();
+    const toggle = screen.getByTestId('call-bar-mute');
+    expect(toggle.textContent).toBe('Mic on');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(toggle.getAttribute('aria-label')).toBe('Mute the microphone');
+    fireEvent.click(toggle);
+    expect(onToggleMute).toHaveBeenCalledTimes(1);
+    setMic('muted');
+    expect(toggle.textContent).toBe('Muted');
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('wcall_areq4_the_compact_form_is_state_microphone_open_and_hang_up_last', () => {
+    mountBar();
+    const bar = screen.getByTestId('call-bar');
+    // The full bar's parts and the compact bar's are marked for the band's
+    // keyboard placement to choose; the compact one keeps this order, Hang up
+    // last and apart from the toggle.
+    const compact = [...bar.children]
+      .filter(el => !el.hasAttribute('data-call-bar-full'))
+      .map(el => el.getAttribute('data-testid'));
+    expect(compact).toEqual(['call-bar-state', 'call-bar-mute', 'call-bar-open', 'call-hang-up']);
+    const full = [...bar.querySelectorAll('[data-call-bar-full]')].map(el => el.textContent);
+    expect(full).toEqual(['The fes-m13 landing failed twice', 'Microphone on', '4:07']);
+    // Outside the keyboard placement the toggle isn't drawn: the full bar keeps
+    // the approved indicator.
+    expect(screen.getByTestId('call-bar-mute').hasAttribute('data-call-bar-compact')).toBe(true);
+  });
+
+  it('wcall_areq4_without_media_the_bar_has_no_mute_toggle', () => {
+    const call = createStandInCall();
+    const vm = createCallVM(call.services, { callId: 'call-1', title: 'A call' });
+    render(() => <CallBar vm={vm} microphone="unavailable" onOpen={() => {}} />);
+    expect(screen.queryByTestId('call-bar-mute')).toBeNull();
   });
 });
 

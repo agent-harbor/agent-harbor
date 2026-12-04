@@ -427,7 +427,13 @@ authoritative or still-live state lives there. Concretely, for the native
 - The **live terminal** rides the low-latency passthrough follower
   ([`ah_passthrough_protocol`](../crates/ah-passthrough-protocol/src/lib.rs)):
   `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
-  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
+  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path,
+  for a follower who may see the session without redaction (the owner, an `org_members`
+  grantee). A grantee whose view is externally redacted never receives `PtyData`
+  or backlog bytes ([Access Control](#baseline-enforced-by-the-oss-server)): the
+  server feeds the passthrough into its own terminal state and sends that
+  grantee the grid, rows and deltas, through the same authorize-and-redact step
+  as an external seek.
 - The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
   carries no `Snapshot` frames and a follower may not hold history back to a given
   moment. The follower lists moments and seeks to one through the existing
@@ -477,7 +483,12 @@ driver at any time.
 ### Owner authority
 
 The **Owner** always outranks collaborators. The owner can pause driving (downgrade
-a link to view), remove an individual driver, or revoke the link. A collaborator's
+a link to view), remove an individual driver, or revoke the link. Removing a person
+is durable and covers the whole session: the session's roster records the person,
+by the identity their join carried, as removed, and every link of the session
+refuses them, at join and on every request, with `participant_removed` until the
+owner re-admits them. Revoking a link and removing a person are separate: the
+link stays valid for everyone else. A collaborator's
 drive grant is bounded by the owner's own access — it can never exceed what the
 owner may do to the session, and it ends when the owner's access ends.
 
@@ -508,12 +519,19 @@ rather than adding a parallel one:
 2. An approver resolves it: **Approve** → deliver verbatim; **Edit & approve** →
    deliver the edited text; **Dismiss** → record the rejection (with an optional
    reason returned to the suggester). Batch approve/dismiss is available when
-   proposals pile up.
+   proposals pile up. A proposal takes exactly one decision: the first to commit
+   moves it from pending to approved or dismissed, and a later decision on it is
+   refused as a conflict (`409`) naming the decision that won.
 3. On approval, the message is delivered through
    [`Session::deliver`](Session-Lifecycle.md#unified-delivery) with **nested
    attribution** that preserves the originator and names the approver — e.g.
    `[from: Carol (suggested), approved by Alice]` — so the agent and the audit log
-   both see who proposed it and who let it through.
+   both see who proposed it and who let it through. The decision (its approver,
+   the text approved, verbatim or edited) and the message's entry in the
+   session's durable inbox are committed in one transaction, with the
+   suggestion's id as the inbox entry's idempotency key: a crash leaves either
+   an undecided proposal or an approved message that will be delivered, never
+   one without the other, and a retried approval delivers nothing twice.
 
 ### Approval as a trust gate
 
@@ -659,7 +677,8 @@ top.
   grantee's open event streams and command channels at once with a reason
   (`share_revoked`, `share_expired`, `participant_removed`,
   `share_downgraded`, `session_ended`). A downgraded or ended grantee may
-  reconnect, and is then served at the new mode; a draft in a composer the
+  reconnect, and is then served at the new mode; a removed participant may
+  not ([Owner authority](#owner-authority)); a draft in a composer the
   new mode no longer allows stays in the viewer's browser and is not sent.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /

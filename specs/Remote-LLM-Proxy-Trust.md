@@ -120,7 +120,10 @@ device accepts the CA when, beyond the fingerprint check:
 
 _Rationale._ The name constraint protects devices against a **leaked CA
 key**: whoever holds it can impersonate exactly the permitted names to the
-agents that trust the CA. The proxy's own public names are names of the
+agents that trust the CA. It does so only where the agent's verifier applies
+a trust anchor's name constraints, which RFC 5280 leaves optional, so every
+verifier an agent checks the CA with is held to it by the out-of-scope test
+([Remote-LLM-Proxy.md § Key Integration Tests](Remote-LLM-Proxy.md#key-integration-tests)). The proxy's own public names are names of the
 proxy, which a leaked key can already impersonate under the URL host; adding
 the proxy's other names adds no host outside the operator's own service. The
 names a device accepts are the ones the server reports for the proxy (and
