@@ -1632,3 +1632,43 @@ fn claude_2_1_322_permission_prompt() {
     assert_eq!(labels, ["Yes", "No"]);
     assert_eq!(recognized.focused_index(), Some(0));
 }
+
+/// GitHub Copilot CLI 1.0.40's folder-trust dialog (`copilot_1_0_40_folder_trust`,
+/// captured with `tmux capture-pane` in a folder Copilot had not seen) asks
+/// whether to trust the working folder before any operation is pending. It is a
+/// dialog, not a permission gate: a gate is an approval the agent waits on before
+/// it runs an operation (`specs/Agent-Question-Automation.md` § "Answering a
+/// permission gate"), and answering a gate needs the `permissions` category.
+/// The operator's prompt-parity requirement (2026-12-03) asks that the browser
+/// recreate every dialog the terminal shows, so its three options are read as the
+/// agent words them, not as a bare Yes/No.
+#[test]
+fn test_copilot_folder_trust_dialog_is_not_a_permission_gate() {
+    let parser = golden_parser("copilot_1_0_40_folder_trust");
+    let recognized = recognize(QuestionAgent::Copilot, parser.screen())
+        .expect("the folder-trust dialog waits on the operator and must be recognized");
+    assert_eq!(recognized.prompt, "Do you trust the files in this folder?");
+    assert!(
+        !recognized.gate,
+        "a folder-trust dialog is not a permission gate"
+    );
+    match &recognized.kind {
+        RecognizedKind::Choice {
+            options,
+            multi_select,
+        } => {
+            assert!(!multi_select);
+            let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Yes",
+                    "Yes, and remember this folder for future sessions",
+                    "No (Esc)"
+                ]
+            );
+            assert_eq!(recognized.focused_index(), Some(0));
+        }
+        other => panic!("expected the dialog's three options, got {other:?}"),
+    }
+}
