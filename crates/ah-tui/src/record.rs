@@ -1998,6 +1998,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             ah_version: None,
             passthrough: false,
             cmd: None,
@@ -5174,6 +5175,14 @@ pub struct RecordArgs {
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
 
+    /// The launch's stop-signal handling, to take over once this recorder's
+    /// own is installed ([`StopSignalHandover`]); set in process, never a
+    /// flag. A recorded foreground launch handles stop signals from before it
+    /// registers its row, so a signal before the recorder handles them
+    /// settles the row instead of leaving it `running` (G5).
+    #[arg(skip)]
+    pub stop_signal_handover: StopSignalHandover,
+
     /// The version line of the `ah` binary that runs this recorder, as
     /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
     /// `long_version_string`): the live viewer's leader-mode row and its
@@ -6265,6 +6274,8 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod stop_signal_handover;
+pub use self::stop_signal_handover::StopSignalHandover;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
@@ -9230,6 +9241,11 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // This backend runs only on Windows (`recording_backend` in ah-cli),
+    // where a launch has no stop-signal handling to hand over; release it
+    // anyway, so a launch's handling never outlives the start of its
+    // recorder on any backend.
+    args.stop_signal_handover.release().await;
     let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -13650,6 +13666,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // This recorder handles the stop signals from here on: take them over
+    // from the launch, which handled them from before it registered the
+    // session row (G5). Released only now, so no stop signal in between has
+    // its default action and leaves the row `running`.
+    args.stop_signal_handover.release().await;
     // The old runner's request to stand down (`SIGUSR1`): only a runner that
     // adopted a session reads it, so a plain runner keeps the default
     // disposition.
