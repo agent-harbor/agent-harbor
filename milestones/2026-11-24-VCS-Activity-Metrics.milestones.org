@@ -444,3 +444,29 @@
       summary: As implemented in VAM-M6 (amended in VAM-M6, _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._). (1) The documentation class comes after vendored, generated and lockfile and before the exact names and extensions: a documentation path that is also vendored, generated or a lock file keeps that class, so file_type!~"generated|vendored|lockfile" excludes exactly what it excluded before; Linguist applies its three attributes independently (each only removes a file from the language statistics, docs/overrides.md) and orders nothing, so the order is the label's. (2) Only a set linguist-documentation marks a path: the map adopts none of Linguist's built-in documentation paths (docs/, README, ...), which -linguist-documentation exists to undo in Linguist, because the decision names only the paths .gitattributes marks; so unset, false and unspecified mark nothing and have nothing to undo. (3) The version bumped is FILE_TYPE_MAP_VERSION (1 to 2, file_type_map="2"), by § File types' own rule, not COUNTING_RULES_VERSION as the milestone's deliverable says; counting_rules stays 2. Also recorded, as the decision's literal reading rather than an amendment: .snap is any file so named, and names are compared lowercased as before. The Q2 entry now says implemented.
       commits: e47fe37a82 (feat(vcs-activity): snapshot and designer files, documentation class (VAM-M6))
       approval: _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._
+
+** VAM-M7: Only the commit's .gitattributes classify a path
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M6
+   :complexity: small
+   :END:
+
+   VAM-AREQ2 promises identical values from any two machines that mirror the
+   same remotes. Today =check-attr= also reads the user's global
+   =core.attributesFile= and the system attributes file, so a global
+   =linguist-*= entry changes one machine's classification
+   (specs/VCS-Activity-Metrics.md § Generated, vendored and lock files).
+
+*** Deliverables
+    - [ ] =attributes_of= runs =check-attr= with =-c core.attributesFile=/dev/null= and =GIT_ATTR_NOSYSTEM=1=. =MirrorReader::bytes= takes the command name as its first argument and runs Git with nothing before it, so the reader gains a way to pass the pinning configuration and environment for =check-attr= (its refused options stay refused).
+
+*** Verification
+    - test_name: vam_global_attributes_do_not_change_classification
+      file: crates/ah-vcs-activity/tests/file_types.rs
+      description: A mirror whose commit has no =linguist-*= attributes for =gen.rs=, read with =HOME= and =XDG_CONFIG_HOME= pointing at a global Git config whose =core.attributesFile= marks =gen.rs linguist-generated=, and with a system attributes file that marks it vendored where the test can set one; =gen.rs= keeps its extension's class. Control: the same commit with =gen.rs linguist-generated= in its own =.gitattributes= counts it =generated=. Measured by hand 2026-12-01 (git 2.54.0): a global file sets the attribute, and =-c core.attributesFile=/dev/null= unsets it.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-vcs-activity/src/engine.rs= (=attributes_of=).
+    - =crates/ah-repository-fetcher/src/reader.rs= (=MirrorReader::bytes=, =READ_ONLY_COMMANDS=, =REFUSED_OPTIONS=).
