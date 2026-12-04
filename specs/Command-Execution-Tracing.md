@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-11-24
 ---
 
-<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact putenv clearenv replacee replacees execl execle execlp fexecve wordexp spawni WRDE NOCMD addchdir addfchdir zmodload toybox ISFIFO pipefs vmsplice PIPESTATUS ahsbx -->
 
 # Command Execution Tracing Design Rationale
 
@@ -337,6 +337,16 @@ A process can be given two copies of the shim: two files of one build (cargo's `
 > rq-reform-mgr). Proposed 2026-12-01, following the operator's decision of
 > the same day on coordinating Agent Harbor's shim with a build tool's
 > filesystem monitor.
+>
+> Amended 2026-12-04 by rq-ahsbx during implementation: a launch that
+> withholds the blessing marks the child, and the shim does not restore a
+> blessing into a marked child; a socket not yet bound, in a directory the
+> launching account owns, counts as served by that account; a daemon started
+> from a session is marked withheld, while the shim still restores the trace
+> socket and the shim into it; whitespace in a path is refused; the shim
+> restores a blessing only when it names the socket the process inherited and
+> the child is given the libraries. The list of launchers follows the
+> implementation. Reported to the operator.
 
 **Why Agent Harbor sets a reprobuild variable.** Agent Harbor requires no
 particular build system or development tool. It does know the quirks of
@@ -385,33 +395,65 @@ REPRO_MONITOR_BLESSED_DAEMON=endpoint=unix:<AH_CMDTRACE_SOCKET's absolute path>;
   that maps user namespaces, the socket's owner and the server's credentials
   map to the command's own uid inside the namespace. The monitor checks both
   at connect time against the command's `getuid()`. A launch whose socket is
-  served by another account does not set the variable.
-- **What Agent Harbor guarantees:** no path in the value contains `;` or
-  `=`, and there are no patterns. A launch whose paths would break this does
+  served by another account does not set the variable. Agent Harbor checks
+  this where it decides the value: the socket must be a socket, not a
+  symbolic link to one, owned by the launching account. A socket not yet
+  bound counts as served by that account when its directory is a directory
+  that account owns, since only that account can bind there.
+- **What Agent Harbor guarantees:** no path in the value contains `;`, `=`
+  or whitespace (glibc's loader splits a preload value on spaces as well as
+  colons, so such a path is not the file preloaded), and there are no
+  patterns. A launch whose paths would break this does
   not set the variable, and logs why. It never sets a malformed value.
 - **The monitor's side:** the grammar's other rules, and the checks the
   monitor makes at connect time, are the monitor's own specification.
   Examples are refusing an unknown key or a second endpoint, and checking the
   socket's owner and the peer's credentials.
 
-**One function builds the value.** It is
-`ah_command_trace_proto::monitor_blessing::value(endpoint, clients)`. It is
-called wherever the shim's environment is assembled, so the value is never
-spelled by hand. Those places are:
+**One function builds the value, and one decides it.**
+`ah_command_trace_proto::monitor_blessing::value(endpoint, clients)` spells
+the value. `monitor_blessing::decide` decides it from a launch's final
+environment: its `AH_CMDTRACE_SOCKET`, and every Agent Harbor library its
+final preload names, inherited ones included (recognised by file name, plus
+the libraries the launcher put there itself). Every place that rewrites the
+preload variable or the trace socket calls it, so the value is never spelled
+by hand and never describes another launch's preload. Those places are:
 
-- the recorder's PTY spawn;
-- the command-trace bridge of the ACP agents;
-- the REST executor;
-- the in-VM local services;
-- `ah tui record`;
-- the sandbox launcher.
+- the recorder's PTY spawn, and the recorder's composed environment
+  (`compose_recorder_env`), which the in-VM local services use;
+- the command-trace bridge of the ACP agents, and `ah tui record`, which is
+  also how the REST executor's launches are blessed: the executor passes its
+  socket to the recorder it starts, which relays to it and gives the agent
+  its own;
+- an agent's launch and exec, including `ah agent start` inside a recorder,
+  the PTY agent runner and the remote LLM proxy's launch;
+- the sandbox launcher, and its setup helper, which starts without the
+  AgentHarborFS interpose shim;
+- `llm-api-proxy`'s shim injection;
+- the remote session daemon's routed commands;
+- `ah branch exec` and the AgentHarborFS interpose mode.
+
+A launch that cannot be blessed (no trace socket, a socket not served by the
+launching account, a path the value cannot carry, more than three clients)
+gets no value. When it preloads an Agent Harbor library, it also sets
+`AH_CMDTRACE_MONITOR_BLESSING_WITHHELD=1`, which marks the blessing withheld
+on purpose (`monitor_blessing::WITHHELD_ENV`); a launch that sets a blessing
+removes the marker.
 
 **Propagation.** The variable propagates like the shim.
 
-- It is a session variable (`ah_core::session_shim_environment`), so a daemon
-  started from a session does not inherit it.
-- The shim declares it **overridable** in `latched_env` (§ 8). A child whose
-  caller removed or emptied it gets the value back, as it gets the shim back.
+- It is a session variable (`ah_core::session_shim_environment`): a daemon
+  started from a session is spawned without it and marked withheld. An `ah`
+  running under the session's shim still has the shim restore the trace
+  socket and the shim into that daemon (§ 8), but not the blessing.
+- The shim declares it **overridable** in `latched_env` (§ 8), following the
+  trace socket. A child whose caller removed or emptied it gets the value
+  back, as it gets the shim back, but only when all of these hold: the value
+  names the socket the process inherited (a blessing of another socket is
+  passed on as the caller leaves it, never restored); that socket was present
+  when the shim loaded; the child's socket is still that one; the child is
+  given the libraries (the shim's strip path restores no blessing); and the
+  child is not marked withheld.
   The operator's approval did not answer this point explicitly. This
   re-injection is rq-reform-mgr's reading of the stance that the sandbox does
   not interfere with the build tool, and it awaits the operator's
@@ -450,7 +492,20 @@ variable. The monitor decides whether to honour it, and it fails closed:
   `sh -c 'env -i sh -c "printenv REPRO_MONITOR_BLESSED_DAEMON"'` prints the
   launch's value, on Linux and macOS;
 - `session_shim_environment` tests: a daemon spawned from a session does not
-  carry the variable.
+  carry the variable and is marked withheld;
+- `monitor_blessing::tests::decide_blesses_an_own_socket_and_every_agent_harbor_library_preloaded`,
+  `…::decide_withholds_an_endpoint_not_served_by_this_account`,
+  `…::decide_without_a_library_or_a_socket`, `…::apply_to_env_list_sets_or_marks`,
+  `…::names_endpoint_compares_the_endpoint_only`,
+  `…::a_path_with_whitespace_sets_no_value`;
+- `latched_env::tests::a_follower_whose_anchor_was_absent_at_load_is_not_restored`,
+  `…::a_follower_is_not_restored_where_the_launcher_withheld_it`,
+  `…::the_strip_path_restores_no_follower`;
+- e2e `a_withheld_blessing_stays_withdrawn_in_children` and
+  `a_blessing_of_another_socket_is_not_restored`, against the real shim and
+  trace server;
+- the sandbox launcher's, the setup helper's and the interpose mode's
+  blessing tests.
 
 ## Goals
 
