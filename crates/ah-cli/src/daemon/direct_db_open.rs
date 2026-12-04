@@ -46,6 +46,25 @@ pub(crate) fn direct_daemon_db_open_refusal(what: &str, kind: DirectDbOpen) -> O
     )
 }
 
+/// Whether an optional `what` skips its direct open of the daemon's database:
+/// a [`DirectDbOpen::Primary`] refusal, logged as a warning. The callers are
+/// the launch's best-effort opens (notification queue, account affinity,
+/// prompt snapshot, the monitor's write probe), which already degrade when
+/// the database cannot be opened.
+pub(crate) fn skip_direct_daemon_db_open(what: &str) -> bool {
+    match direct_daemon_db_open_refusal(what, DirectDbOpen::Primary) {
+        Some(refusal) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "direct_db_open",
+                "{refusal}; going on without it"
+            );
+            true
+        }
+        None => false,
+    }
+}
+
 /// [`direct_daemon_db_open_refusal`] for the daemon of `pid_file` and the
 /// [`DIRECT_DB_OPEN_ENV`] value `setting`.
 pub(crate) fn direct_daemon_db_open_refusal_at(
@@ -170,5 +189,153 @@ mod tests {
         .expect("a primary path is refused with AH_DAEMON_DB_DIRECT_OPEN=refuse");
         assert!(refusal.contains(DIRECT_DB_OPEN_ENV), "{refusal}");
         drop(lock);
+    }
+}
+
+/// A daemon that holds its instance lock beside a WAL `daemon.sqlite`, with
+/// `AH_DAEMON_DB_DIRECT_OPEN=refuse` set, and a watch that reports whether a
+/// path opened the database. A WAL database removes its `-shm` and `-wal`
+/// when its last connection closes, so the watch observes the opens as they
+/// happen (inotify on the directory) instead of looking for files afterwards.
+/// The fixture sets process environment variables, so its tests run
+/// `#[serial_test::serial(env)]`.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_support {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const ENV: [&str; 3] = [
+        "AH_DAEMON_PID_FILE",
+        "AH_DAEMON_DB_PATH",
+        super::DIRECT_DB_OPEN_ENV,
+    ];
+
+    pub(crate) struct RefusingDaemon {
+        _dir: tempfile::TempDir,
+        pub(crate) database: PathBuf,
+        _lock: ah_server::pidfile::DaemonInstanceLock,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        inotify: libc::c_int,
+    }
+
+    impl RefusingDaemon {
+        pub(crate) async fn start() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let database = dir.path().join("daemon.sqlite");
+            let pid_file = dir.path().join("server.pid");
+            // A migrated WAL database, as the daemon leaves it.
+            let db = ah_local_db::Database::open_sqlite_path(&database, &Default::default())
+                .await
+                .expect("create the daemon database");
+            db.close().await;
+            crate::daemon::write_pid_file_atomic(
+                &pid_file,
+                &crate::daemon::DaemonPidFile {
+                    pid: std::process::id(),
+                    version: "test".to_string(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    control_sock: dir.path().join("daemon.sock"),
+                    ..Default::default()
+                },
+            )
+            .expect("write PID file");
+            let lock = ah_server::pidfile::acquire_instance_lock(
+                &pid_file,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .expect("take the instance lock")
+            .expect("no other holder");
+            let saved = ENV.iter().map(|name| (*name, std::env::var_os(name))).collect();
+            // SAFETY: the tests that use this fixture run serially over `env`.
+            unsafe {
+                std::env::set_var("AH_DAEMON_PID_FILE", &pid_file);
+                std::env::set_var("AH_DAEMON_DB_PATH", &database);
+                std::env::set_var(super::DIRECT_DB_OPEN_ENV, "refuse");
+            }
+            // SAFETY: plain inotify syscalls on a descriptor this fixture owns.
+            let inotify = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(
+                inotify >= 0,
+                "inotify_init1: {}",
+                std::io::Error::last_os_error()
+            );
+            let dir_c = CString::new(dir.path().as_os_str().as_bytes()).expect("dir path");
+            let watch = unsafe {
+                libc::inotify_add_watch(inotify, dir_c.as_ptr(), libc::IN_OPEN | libc::IN_CREATE)
+            };
+            assert!(
+                watch >= 0,
+                "inotify_add_watch: {}",
+                std::io::Error::last_os_error()
+            );
+            Self {
+                _dir: dir,
+                database,
+                _lock: lock,
+                saved,
+                inotify,
+            }
+        }
+
+        /// The names of the `daemon.sqlite*` files opened or created since the
+        /// last call (the fixture's own setup is drained by `start`).
+        pub(crate) fn database_opens(&self) -> Vec<String> {
+            let mut names = Vec::new();
+            let mut buffer = [0_u8; 8192];
+            loop {
+                // SAFETY: reading inotify events into a local buffer.
+                let read =
+                    unsafe { libc::read(self.inotify, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read <= 0 {
+                    break;
+                }
+                let mut offset = 0;
+                while offset < read as usize {
+                    // SAFETY: the kernel writes whole `inotify_event` records.
+                    let event =
+                        unsafe { &*(buffer.as_ptr().add(offset) as *const libc::inotify_event) };
+                    let name_start = offset + std::mem::size_of::<libc::inotify_event>();
+                    let name = &buffer[name_start..name_start + event.len as usize];
+                    let name = String::from_utf8_lossy(name).trim_end_matches('\0').to_string();
+                    if name.starts_with("daemon.sqlite") {
+                        names.push(name);
+                    }
+                    offset = name_start + event.len as usize;
+                }
+            }
+            names
+        }
+
+        pub(crate) fn assert_untouched(&self, path: &str) {
+            let opens = self.database_opens();
+            assert!(
+                opens.is_empty(),
+                "{path} opened the daemon's database while a daemon runs and \
+                 AH_DAEMON_DB_DIRECT_OPEN=refuse is set: {opens:?}"
+            );
+        }
+
+        pub(crate) fn database(&self) -> &Path {
+            &self.database
+        }
+    }
+
+    impl Drop for RefusingDaemon {
+        fn drop(&mut self) {
+            // SAFETY: closing the descriptor this fixture opened; the env
+            // restore runs under the same serial(env) guard as `start`.
+            unsafe {
+                libc::close(self.inotify);
+                for (name, value) in &self.saved {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
     }
 }

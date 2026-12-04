@@ -544,6 +544,15 @@ impl ProgressChannel {
             );
             return None;
         }
+        // Under `AH_DAEMON_DB_DIRECT_OPEN=refuse` the run publishes nothing:
+        // the writes go through the daemon, but the retraction lookup, the
+        // feed and a write the daemon declined would still open the file
+        // directly (`crate::daemon::direct_db_open`).
+        if crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+            "publishing this run's notifications (the queue and the workspace feed)",
+        ) {
+            return None;
+        }
         let url = format!("sqlite:{}", database.display());
         let store = match NotificationStore::lazy_at_url(&url) {
             Ok(store) => store,
@@ -1325,6 +1334,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, a run publishes no progress notifications instead of
+    /// opening the daemon's database for the queue pool and the feed (which
+    /// ends a recording of that daemon). The channel is optional for the run.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_a_running_daemons_database_opens_no_progress_channel() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let channel = ProgressChannel::open(
+            daemon.database(),
+            ah_local_db::DEFAULT_TENANT_ID,
+            "recipient-session",
+        )
+        .await;
+        daemon.assert_untouched("ProgressChannel::open");
+        assert!(channel.is_none(), "the run publishes no notifications");
+    }
 
     #[test]
     #[serial_test::parallel(env)]
