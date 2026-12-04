@@ -732,7 +732,13 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
   - the security-critical `[agent-config]` values — `agent-config.hooks`,
     `agent-config.permissions` (`allow`, `ask`, `deny`, `approval-mode`,
     `strict`), `agent-config.env`, `agent-config.mcp-servers.<name>.command` and
-    `.url`, and `agent-config.commands.<name>.prompt` when it uses `!{…}`. A
+    `.url`, `agent-config.commands.<name>.prompt` when it uses `!{…}`,
+    `agent-config.agent-sandbox` (monotonic), `agent-config.lsp.servers.<name>`,
+    `agent-config.{shell,tool-environment,additional-directories,dangerous-command-guard}`,
+    the agent-specific keys
+    [Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md) marks SC,
+    every `agent-config.agents.<agent>.native` leaf, and each of these in its
+    per-agent form `agent-config.agents.<agent>.<key>`. A
     repository or workspace layer may add `deny` and `ask` rules, choose a
     stricter mode and turn `strict` on freely; its other values of these keys
     need the user's consent, recorded in the store `branch.post-create` uses,
@@ -2130,7 +2136,14 @@ Agent Harbor launches share: slash commands, instructions and scoped rules,
 skills, MCP servers, subagents, lifecycle hooks, permission rules and the
 approval mode, model and reasoning effort, the session environment, context
 exclusion, telemetry, auto-memory, commit attribution and terminal
-presentation. At launch the effective values are translated into each agent's
+presentation, the agent's own sandbox, language servers, and the session
+behaviour and tool settings two or more agents share. Every shared key also has
+a per-agent form under `agent-config.agents.<agent>`, which beats the shared
+value for that agent; a concept of one agent only, and any native setting, is
+set there too
+([Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md)). Which
+value works in which agent version is the configuration facet of the
+[Agent Capability Model](Agent-Capability-Model.md#configuration-facet). At launch the effective values are translated into each agent's
 native form. The design, every key and its merge rule are in
 [Shared Agent Configuration](Shared-Agent-Configuration/README.md) (concept
 index there); this section does not restate them.
@@ -2155,7 +2168,10 @@ prompt = "Review $file for correctness bugs. Focus on: $focus."
   names its key, and the layer is reported as
   [a layer that does not load](#a-layer-that-does-not-load).
 - **Security.** Hooks, permissions, `env`, an MCP server's `command` and `url`,
-  and a command template using `!{…}` are security-critical (listed
+  a command template using `!{…}`, the agent's own sandbox, language servers,
+  `shell`, `tool-environment`, `additional-directories`,
+  `dangerous-command-guard`, the agent-specific keys marked SC and every
+  `native` leaf are security-critical, in shared and per-agent form (listed
   [below](#security-critical-keys-and-the-monotonic-policy-floor)). A
   repository or workspace layer's value of one needs the user's consent, as a
   [`branch.post-create`](#branch-section) hook does
