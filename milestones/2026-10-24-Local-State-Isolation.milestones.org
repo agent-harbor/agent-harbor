@@ -535,6 +535,7 @@
     - [ ] Never in production (DBISO-AREQ21). Nothing of it exists at =ec95903a28b=: =ah-migrate= reads no deployment environment and resets any retired or pre-genesis database it meets, and the range check has no production list.
       - =ah-migrate= (=crates/ah-migrate/src/lib.rs=): =AH_DEPLOYMENT_ENVIRONMENT= required (=development= or =production=, no default; a missing or unknown value stops before connecting), recorded in =ah_deployment_environment= on the first run, a recorded =production= never lowered, and =run --phase full-current= refusing to retire a database or drop a pre-genesis one when the declared or recorded environment is =production=, with no override. The hosted NixOS module and the =ah-migrate= one-shot unit set the variable for every deployment.
       - =crates/ah-local-db/migrations/production_geneses.toml= and its registration condition in =scripts/hooks/check-migrations-append-only.py= (commit hook and range check).
+      - Released local stores (operator, 2026-12-03): the commit the lineage's first production release ships from lists the SQLite root's genesis in =production_geneses.toml= beside the PostgreSQL one, so from that release on no flatten retires it and every =daemon.sqlite= and =state.db= of the lineage moves only by forward migrations. The release procedure (=Versioning-Strategy.md=, release tagging) checks that both roots are listed before it tags a production release. The range check's refusal of a listed SQLite genesis has its expected-failure test below.
       - PostgreSQL forward path: before this milestone's flatten commit, the operator states whether a hosted deployment is production. If one is, its PostgreSQL genesis is listed in =production_geneses.toml= in that commit, the =postgres= root is not flattened, and its schema follows by forward migrations under the rules of =Database-Promotion-Gates.md=; only the SQLite root is flattened. If none is, the flatten covers both roots, and the first production deployment's genesis is listed before that deployment is created.
     - [ ] Landed on =agents= in one push with DBISO-M3 and DBISO-M4.
     - [ ] Process step (operator or the stabilising agent): fleets move to the first post-flatten pin of the =ah-release= output, all images of a fleet together.
@@ -562,6 +563,10 @@
     - test_name: test_range_refuses_flatten_of_a_genesis_production_runs
       file: scripts/test_check_migrations_append_only.py
       description: =dev= lists the PostgreSQL genesis in =production_geneses.toml=; a registered flatten of it is refused, naming the file and the version. Committed as an expected failure (=unittest.expectedFailure=, which reports an unexpected pass): remove the marker with the fix. Control: =test_range_accepts_flatten_of_a_genesis_no_production_runs= (another genesis listed; the flatten registers)
+      status: expected failure (fails today: the range check accepts the flatten)
+    - test_name: test_range_refuses_flatten_of_a_sqlite_genesis_a_production_release_shipped
+      file: scripts/test_check_migrations_append_only.py
+      description: =dev= lists the SQLite root's genesis in =production_geneses.toml=, as the first production release does; a registered flatten of it is refused, naming the file and the version. Committed as an expected failure; remove the marker with the fix. Control: =test_range_accepts_flatten_of_a_genesis_no_production_runs=
       status: expected failure (fails today: the range check accepts the flatten)
     - test_name: ah_migrate_refuses_to_reset_a_production_database
       file: crates/ah-migrate/tests/ (with the ephemeral PostgreSQL of the existing migrator tests)
