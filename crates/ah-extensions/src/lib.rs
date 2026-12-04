@@ -42,6 +42,7 @@ pub mod enablement;
 pub mod entitlement;
 pub mod floor;
 pub mod fragment;
+pub mod gate;
 pub mod gateway_launch;
 pub mod grants;
 pub mod install;
