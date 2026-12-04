@@ -572,6 +572,36 @@ impl From<SwitchOsError> for ServerError {
     }
 }
 
+/// The account handoff of `session_id` (`RAR4`): its durable account
+/// affinity in `tenant` (account and provider, the effective allowed providers
+/// and accounts, the history-exposed repositories and the governing data
+/// sources), read from its session row. A session without a durable row (a
+/// locally launched one) has an empty handoff.
+///
+/// This is the one place a handoff is built from a session's record: the
+/// migration plans its target account from it
+/// (`specs/Session-Leadership-Migration.md` § Migration Flow, step 6), and
+/// `GET /api/v1/sessions/{id}/account-handoff` serves it to a seed whose
+/// parent is on this server (`specs/Persistent-Agents.md` § Seeding a session,
+/// "A seeded parent's history exposure"), so both hand over the same set.
+///
+/// # Errors
+///
+/// [`SwitchOsError::Record`] when the session row cannot be read.
+pub async fn recorded_account_handoff(
+    pool: &AnyPool,
+    tenant: &TenantContext,
+    session_id: &str,
+) -> Result<SwitchOsAccountHandoff, SwitchOsError> {
+    let store = ah_local_db::SessionStore::new(pool, tenant);
+    let affinity = store
+        .account_affinity(session_id)
+        .await
+        .map_err(|e| SwitchOsError::Record(e.to_string()))?
+        .unwrap_or_default();
+    Ok(SwitchOsAccountHandoff::from_affinity(&affinity))
+}
+
 /// The server-side switch-os handoff orchestrator (M1).
 ///
 /// Holds the durable-lease store pool, the session store, the pluggable
@@ -771,19 +801,13 @@ impl SwitchOsOrchestrator {
         })
     }
 
-    /// The session's durable account affinity as a handoff (`RAR4`). A
-    /// session without a durable row (a locally launched one) has none.
+    /// The session's durable account affinity as a handoff (`RAR4`), as
+    /// [`recorded_account_handoff`] builds it.
     async fn recorded_handoff(
         &self,
         session_id: &str,
     ) -> Result<SwitchOsAccountHandoff, SwitchOsError> {
-        let store = ah_local_db::SessionStore::new(&self.pool, &self.tenant);
-        let affinity = store
-            .account_affinity(session_id)
-            .await
-            .map_err(|e| SwitchOsError::Record(e.to_string()))?
-            .unwrap_or_default();
-        Ok(SwitchOsAccountHandoff::from_affinity(&affinity))
+        recorded_account_handoff(&self.pool, &self.tenant, session_id).await
     }
 
     /// Plan the target's account before confirmation (`RAR4`).
