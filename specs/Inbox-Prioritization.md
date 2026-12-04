@@ -818,8 +818,9 @@ the operator is typing, never moves for a change the operator did not cause
 inbox.
 
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
-under the header while the operator arrived through Next, with the position
-("2 of 5").
+in the status bar
+([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
+while the operator arrived through Next, with the position ("2 of 5").
 
 ## CLI and Streaming
 

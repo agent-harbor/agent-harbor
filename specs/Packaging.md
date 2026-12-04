@@ -2204,7 +2204,7 @@ with bundled libs) or musl static binaries. These declare system dependencies li
   the AI tools have no channel
   ([Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)).
 - Pro: uses standard system package conventions and the distribution's shared libraries
-- Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
+- Con: portable variants need a glibc at the floor of [§ Supported Linux systems](#supported-linux-systems) or newer; musl static works everywhere
 - Size (v0.6.17, `.deb`): `agent-harbor` 359 MB, 1.14 GB installed;
   `agent-harbor-ai-tools` 221 MB, 0.81 GB installed; `agent-harbor-fs` 4.9 MB, 16 MB
   installed. With the BPP-M2p size follow-ups below (one copy of the CLI, a stripped `ah`,
@@ -2299,8 +2299,9 @@ repackages the x86_64 tarball and installs `oq`, `ah-mcp-connector`,
 #### 4. Musl Static Binaries
 
 Fully static binaries linked against [musl libc](https://musl.libc.org/). Zero external
-dependencies — works on _any_ Linux including Alpine (musl-based) and older distributions
-(Ubuntu 20.04, Debian 11, CentOS 7) where glibc is too old for the portable approach.
+dependencies — works on _any_ Linux including Alpine (musl-based) and distributions
+older than the glibc floor of [§ Supported Linux systems](#supported-linux-systems)
+(RHEL 8, CentOS 7).
 
 Built via `pkgsStatic` in Nix with `CARGO_BUILD_TARGET` set to the musl target of the
 package's architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`).
@@ -2309,11 +2310,11 @@ package's architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-mu
 
 The portable tarball runs on x86_64 and aarch64 Linux, the musl static tarball on x86_64.
 The static musl executables have no C library requirement. The glibc-linked objects of the
-portable tarball ([§ 3](#3-portable-tarballs)) require glibc 2.31 or newer (Ubuntu
-20.04, Debian 11, RHEL 9 and their successors).
-
-> **Decision Needed:** the glibc floor. 2.31 is proposed; RHEL 8 (glibc 2.28) is then
-> served by the musl static tarball only.
+portable tarball ([§ 3](#3-portable-tarballs)) require the glibc of the
+[Linux binary compatibility floor](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/linux-binary-compatibility.md),
+which every Linux binary the organisation distributes follows. A system older than the
+floor (RHEL 8, for example) takes the musl static tarball, which carries `ah`, `oq` and
+`ah-mcp-connector` and no AgentHarborFS.
 
 ### Why Self-Contained Packages
 
