@@ -18751,6 +18751,11 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
+
         if let Err(error) = session.start().await {
             session.detach_sinks();
             drop(session);
@@ -19032,6 +19037,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -19040,6 +19048,8 @@ impl AgentStartArgs {
                 }
             }
         };
+
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
