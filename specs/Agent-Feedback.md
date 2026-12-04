@@ -1080,9 +1080,11 @@ FeedbackExploration
 → 200 FeedbackResponse   (the request, carrying the stored exploration)
 ```
 
-Only an `options` request can be explored: its options are the candidate
-answers, which is what makes "the answer excludes this direction" decidable.
-Every write is checked before it is stored:
+Only an `options` request with top-level `options` can be explored: its
+options are the candidate answers, which is what makes "the answer excludes
+this direction" decidable. A request that asks `questions` cannot be explored,
+because it has no top-level options to explore; every write of an exploration
+for it is refused (`400`). Every write is checked before it is stored:
 
 - **Against the request** (`400`). Every explored answer is one of the request's
   options, answer and session ids are distinct, an `exploring` or `kept` answer
@@ -1245,8 +1247,12 @@ so a live session with no registered structured-prompt consumer still receives
 the answer over the PTY that wraps its TUI, and the row reaches `answered` in
 the same transaction. The answer therefore arrives twice by design when the
 agent is both blocked on the row _and_ reachable on a transport: once as the
-row it is polling, and once as input in its session. Nothing requires the agent
-to consume the transport copy.
+row it is polling, and once as input in its session. The row is the answer
+the agent acts on. The session copy is a notice of that same answer, not a
+new instruction: it is framed as the answer to the request, naming the
+request's `feedbackId` and its question, so an agent that has already acted
+on the row recognises it and does nothing more. Nothing requires the agent to
+consume the session copy.
 
 ### 4. Read the response
 
