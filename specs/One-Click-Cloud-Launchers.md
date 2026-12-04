@@ -210,7 +210,11 @@ third combination: **the single-owner hub's own database, on PostgreSQL.**
   database (the executor lease, presence and gateway stores, the shard coordinator, the command
   worker, the reconcilers, the pre-warm pool), and the fleet QUIC service's durable state
   (`executor_gateways`, `issued_svids`, which share `--db-path`'s file on the SQLite hub). Each
-  opens the same database. With the mode selected, `--db-path` therefore no longer names a
+  opens the same database. So do the writes the host's wrappers and proxy send the daemon (the
+  session registry, the account-limit observations, the session-account ledger): the daemon
+  performs them there, and no writer falls back to a `daemon.sqlite` that no longer holds them
+  ([`Auto-Daemonization.md`](Auto-Daemonization.md) § "Work that runs once per host"; amended
+  2026-12-04 for FHA-M4). With the mode selected, `--db-path` therefore no longer names a
   database; it only locates the directory of the files below, and `--db-url` (the shared
   fleet-gateway database of a different deployment) is refused beside it.
 - **What stays on the volume.** The files beside the database (`webui-password.json`, the passkey

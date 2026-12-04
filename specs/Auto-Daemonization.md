@@ -3095,6 +3095,25 @@ under load. The tables read as follows:
   plan's RA-M7b entry
   (`milestones/2026-11-25-Single-Instance-Work.milestones.org`) names that
   residual and what closes it.
+- **On a hub whose state is in PostgreSQL, the file is not written at all**
+  (amended 2026-12-04 for FHA-M4, following from FHA-AREQ3 (operator,
+  2026-12-01): the hub holds no state outside its database). There the daemon
+  performs these writes on the hub's database, where the REST server keeps the
+  same tables: the session registry's, the proxy's account-limit observations
+  and its session-account ledger. `daemon.sqlite` holds none of them, and
+  nothing creates it, not to write, not to migrate, not to read.
+  - A writer that finds no daemon answering, or an older daemon that declines,
+    reads the queue-location marker
+    ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The
+    queue-location marker"). On such a hub, or when the marker cannot be used,
+    it never opens the file. It retries with backoff (1 s, doubling to 30 s)
+    for up to 60 s per write, says why once, then reports the write failed.
+  - The retry never lengthens a launch: the agent starts, and its session row
+    arrives late, or the write fails with a warning.
+  - The retry never stalls the proxy's requests: its writes are already off
+    the request path, and it says why once per process, not once per request.
+  - The daemon on such a hub answers a version-skew decline as a failure, so
+    no writer is told to write the file itself.
 
 The milestones' own readings are in their entries in the plan: RA-M2 and
 RA-M8 for launches, RA-M6 (a liveness check, 29.5 ms to 16 µs on a host with
