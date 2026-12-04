@@ -1667,6 +1667,28 @@
     - [ ] Write the two tests above first; the first is expected to fail on
       today's code if a handler accepts the join-time descriptor.
 
+** M19: An externally redacted follower's live terminal is the redacted grid
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M13
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Following a Session", §"Baseline (enforced by the OSS server)"]]
+   :END:
+
+*** Goal
+    A grantee whose view is externally redacted follows the live terminal as
+    grid rows and deltas the server renders and redacts, never as =PtyData= or
+    backlog bytes. M12's native follower bridges decoded =PtyData= into the TUI
+    for every follower, and M4/M13 redact only the SSE stream and the seek grid.
+
+*** Deliverables
+    - [ ] The shared-session follower route chooses by the grantee's redaction: followers seen without redaction keep =PtyData=; a redacted follower gets grid snapshots and deltas rendered server-side from the passthrough and passed through the authorize-and-redact step.
+    - [ ] No route serves =PtyData= or backlog bytes to a grantee whose view is externally redacted.
+
+*** Verification
+    - test_name: an_external_follower_never_receives_raw_pty_bytes
+      description: A session prints a value matching the redaction policy; an =anyone_with_link= view follower attached to it receives grid frames with the value redacted and no =PtyData= frame. Control: the owner's follower on the same session receives the value in =PtyData=.
+      status: pending
+
 * References
   - [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant Sessions]]
   - [[file:../specs/Session-Sharing.md][Session Sharing]]

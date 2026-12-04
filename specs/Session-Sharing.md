@@ -425,7 +425,13 @@ authoritative or still-live state lives there. Concretely, for the native
 - The **live terminal** rides the low-latency passthrough follower
   ([`ah_passthrough_protocol`](../crates/ah-passthrough-protocol/src/lib.rs)):
   `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
-  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
+  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path,
+  for a follower who may see the session without redaction (the owner, an `org_members`
+  grantee). A grantee whose view is externally redacted never receives `PtyData`
+  or backlog bytes ([Access Control](#baseline-enforced-by-the-oss-server)): the
+  server feeds the passthrough into its own terminal state and sends that
+  grantee the grid, rows and deltas, through the same authorize-and-redact step
+  as an external seek.
 - The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
   carries no `Snapshot` frames and a follower may not hold history back to a given
   moment. The follower lists moments and seeks to one through the existing
