@@ -1224,11 +1224,25 @@ names (approved 2026-11-27), over the notes routes of
 - **Distil** is not on this page until the Manager's distil step exists
   ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
 - On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- **A browse page.** _☐ Proposed 2026-12-04 (ux-home's review of the Notes
+  page), approval pending._ `/notes` is drawn in the shell that the inbox page
+  and the workspace index share (WINBOX-AREQ1, WSIX-AREQ4): the task page's
+  top bar with the sidebars' toggles and the search box, the left sidebar,
+  and the status bar. The notes are that shell's card list in the centre
+  column, below the status choice and "Record a note": one Tab stop; `j` and
+  `k` move between notes, Enter moves into the focused note's controls, and
+  Escape clears the focus. A note is drawn on the shared card surface, not in
+  a box of its own, and shows the first three lines of its transcript. The
+  right sidebar ("Contents") shows the focused note in full: its whole
+  transcript, its lines, its audio and Delete. `?note=<id>` focuses a note.
+  Below the narrow breakpoint the sidebars give way as on every page.
 - _Observed by:_ the page ViewModel's tests (the choice, the states, delete
-  and its failure, over a stand-in notes API); Storybook stories of a list,
-  an empty list, a failed transcription, a deleted audio and a phone width;
-  and Playwright on the Pixel 7 profile against a real hub, where a note
-  captured at `/notes/new` is listed with its transcript and then deleted.
+  and its failure, the focus and its keys, over a stand-in notes API);
+  Storybook stories of a list, a focused note, an empty list, a failed
+  transcription, a deleted audio and a phone width, in the
+  `states-notes-page` and `phone` review groups; and Playwright on the Pixel 7
+  profile against a real hub, where a note captured at `/notes/new` is listed
+  with its transcript and then deleted.
 
 #### Human Feedback System
 
