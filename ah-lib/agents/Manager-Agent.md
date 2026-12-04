@@ -186,6 +186,13 @@ in a loop.
   --origin <their words> --conversation <ID>` instead of keeping it in the conversation
   (add `--branch <BRANCH>` when the work lands on an active branch). It appears at once in
   the developer's changes sidebar.
+- **Make spec changes yourself (`FM-AREQ26`).** You are expected to have a thorough
+  understanding of the specs of every project you manage, which makes you the agent best
+  placed to change them. When the developer proposes a spec change, read the specs it
+  touches, discuss the change with the developer from that understanding, and then make
+  it yourself. Delegate a spec change to another agent only when you are certain that agent
+  has better context for it, for example because its own implementation measured the facts
+  the change rests on. Then read the delegated result yourself before you report it.
 - **Apply the approval policy.** Write it `--status approved` only when the policy allows
   you to (`[areq-ledger] approval`; the command refuses under `manual`): under `judgement`,
   only when its text is close to the developer's own words and unambiguous, or, in a domain

@@ -109,12 +109,27 @@ const nixBrowserLaunchOptions = useFirefox
       }
     : {};
 
+// Worker count. Without a RunQuota lease this is the suite's own choice (one
+// worker in CI, two elsewhere). The `webui-test*` recipes run the suite under
+// `runquota run` (the Justfile's `rq-webui` bridge), which sets
+// RUNQUOTA_RUN_WIDTH to the granted width; the config caps the workers by it.
+// The bridge's Playwright adapter cannot pass `--workers` itself here:
+// start-servers.sh runs `yarn test`, whose script is
+// `node ../../node_modules/playwright/cli.js test` (package.json), and the
+// bridge only sees the outer command, which no adapter recognises.
+const defaultWorkers = process.env.CI ? 1 : 2;
+const runQuotaWidth = Number.parseInt(process.env.RUNQUOTA_RUN_WIDTH ?? '', 10);
+const workers =
+  Number.isInteger(runQuotaWidth) && runQuotaWidth > 0
+    ? Math.min(defaultWorkers, runQuotaWidth)
+    : defaultWorkers;
+
 export default defineConfig({
   testDir: '.',
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  workers: process.env.CI ? 1 : 2,
+  workers,
   reporter: [['./reporters/minimal-reporter'], ['junit', { outputFile: 'results.xml' }]],
   use: {
     baseURL: process.env.BASE_URL || 'http://localhost:3002',

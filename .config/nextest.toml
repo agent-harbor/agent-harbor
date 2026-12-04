@@ -5,7 +5,8 @@ experimental = ["setup-scripts"]
 
 # ── Resource guard ────────────────────────────────────────────────────────
 # Fail early if tests are launched without the run-test-suite.sh wrapper,
-# which sets up cgroup memory limits and worktree-specific tmux sockets.
+# which sets up worktree-specific tmux sockets and runs the tests under the
+# host's RunQuota lease.
 # To bypass (e.g. quick single-package iteration), set AH_TEST_RESOURCE_GUARD=1.
 [scripts.setup.resource-guard]
 command = ['bash', 'scripts/check-test-resource-guard.sh']

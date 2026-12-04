@@ -103,6 +103,20 @@ pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
         .unwrap_or(DEFAULT_STATUS_ROW_INSET)
 }
 
+/// The status-row facts `agent`'s own screen shows at `version`, from the
+/// capability model's record (`specs/Agent-Capability-Model.md` ACM-AREQ2):
+/// the widgets the native views hide (SVSB-AREQ16). Empty for an unknown
+/// agent, an agent with no record, or a version no record covers: with no
+/// record, nothing is hidden.
+pub fn agent_screen_facts(
+    agent: Option<AgentSoftware>,
+    version: Option<&str>,
+) -> &'static [ah_scenario_format::agent_question::ScreenFact] {
+    agent
+        .and_then(|agent| ah_scenario_format::agent_question::screen_facts(agent, version))
+        .unwrap_or_default()
+}
+
 /// Threshold-based color for the `N% ctx` figure, shared with the context
 /// breakdown's occupancy row:
 /// - `< 80%` → normal text; `80–94%` → warning; `>= 95%` → error.
