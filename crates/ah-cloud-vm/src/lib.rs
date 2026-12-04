@@ -65,6 +65,7 @@ pub mod aws_query;
 pub mod aws_roles_anywhere;
 pub mod aws_rotation;
 pub mod aws_session;
+pub mod aws_tags;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;
