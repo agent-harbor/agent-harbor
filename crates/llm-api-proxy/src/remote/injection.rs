@@ -3304,8 +3304,8 @@ impl RemoteAccounts {
     /// it as that account's latest binding in the proxy's store
     /// (`ah_credentials::account_bindings`), where `ah credentials status` on
     /// this host reads whether the weekly reset ordering decided it, and from
-    /// which the limit reporter uploads it to the hub (milestone EWS10,
-    /// `crate::account_limits::IngestBufferSink::with_binding_store`). A store
+    /// which the limit outbox uploads it to the hub (milestone EWS10,
+    /// `crate::remote::limit_outbox::LimitObservationOutbox`). A store
     /// that cannot be written is logged and never affects the session.
     pub(crate) async fn record_binding(
         &self,
