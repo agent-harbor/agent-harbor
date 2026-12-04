@@ -288,8 +288,9 @@ implementation) and taking the chip fill off the counters:
 [▾ AG workspace ◎ 809 ▤ 430] › title (pie) (priority) … agents | share IDE
 ```
 
-- **TOP-60 Counters in the crumb.** The selected workspace's live issues and
-  outstanding AREQs ([Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
+- **TOP-60 Counters in the crumb.** The crumb's workspace's live issues and
+  outstanding AREQs (the selected workspace, or the page's own on a workspace's
+  index pages: [Workspace-Index.md → WSIX-AREQ8](../../Workspace-Index.md#wsix-areq8-the-breadcrumbs-workspace-item-shows-the-selected-workspaces-counters-statusapproved))
   sit after the workspace name (its ▾ leads the label, TOP-65) on every page whose switcher can
   load the counts (the shell pages' crumb and the secondary pages' `Navbar`),
   drawn by the switcher's own `WorkspaceIndexCounters` (glyphs, tabular mono
