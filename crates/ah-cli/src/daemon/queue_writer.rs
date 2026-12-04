@@ -529,6 +529,38 @@ pub(crate) mod test_support {
             Ok(self.writer.perform_within_budget(&payload, self.peer).await)
         }
     }
+
+    /// A forwarder that passes everything to `inner` and remembers how many
+    /// events each read's answer carried.
+    #[derive(Debug)]
+    pub(crate) struct CountingReads<F> {
+        pub(crate) inner: F,
+        pub(crate) events_per_read: std::sync::Mutex<Vec<usize>>,
+    }
+
+    impl<F> CountingReads<F> {
+        pub(crate) fn of(inner: F) -> Self {
+            Self {
+                inner,
+                events_per_read: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn events_per_read(&self) -> Vec<usize> {
+            self.events_per_read.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl<F: QueueWriteForwarder> QueueWriteForwarder for CountingReads<F> {
+        async fn forward(&self, write: QueueWrite) -> Result<QueueWriteReply, ForwardUnavailable> {
+            let reply = self.inner.forward(write).await;
+            if let Ok(QueueWriteReply::Read { events, .. }) = &reply {
+                self.events_per_read.lock().expect("lock").push(events.len());
+            }
+            reply
+        }
+    }
 }
 
 /// A hub whose queue is in PostgreSQL never sends a viewer back to the per-host

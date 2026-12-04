@@ -21,6 +21,15 @@
 //! a new entry starts at the counter's current value, which at worst wakes a
 //! waiter once for nothing.
 //!
+//! **Across a restart.** A reader keeps the version it last saw when the
+//! daemon restarts, so a new daemon's versions must not repeat the old one's.
+//! Waits compare versions by order, so the counter starts at the microseconds
+//! since the epoch when the process made its signals ([`QueueSignals::new`]):
+//! a later start begins above every version an earlier one handed out, unless
+//! it handed out more than a million a second. For a clock that stepped back,
+//! a version above the counter can only come from an earlier process, so a
+//! wait from one is answered "changed" at once and the reader reads.
+//!
 //! **Bounded.** An entry exists only while something waits on its session:
 //! a signal to a session nobody waits on leaves no entry, the last waiter
 //! leaving removes it ([`QueueSignals::prune`], at every signal and every
@@ -52,7 +61,7 @@ use tokio::sync::watch;
 type SessionKey = (String, String);
 
 /// The per-session change signals of one process.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct QueueSignals {
     /// The last version handed out, process-wide.
     counter: AtomicU64,
@@ -69,11 +78,39 @@ pub struct WaitOutcome {
     pub version: u64,
 }
 
+impl Default for QueueSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl QueueSignals {
+    /// Signals whose counter starts at the microseconds since the epoch now
+    /// (module docs, "Across a restart").
+    #[must_use]
+    pub fn new() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_micros()).unwrap_or(u64::MAX / 2)
+            });
+        Self::starting_at(now)
+    }
+
+    /// Signals whose counter starts at `version` (tests: a process whose
+    /// clock stepped back, or one that counts from 0).
+    #[must_use]
+    pub fn starting_at(version: u64) -> Self {
+        Self {
+            counter: AtomicU64::new(version),
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// The signals of this process: the one [`signal`] stamps.
     pub fn global() -> &'static QueueSignals {
         static GLOBAL: OnceLock<QueueSignals> = OnceLock::new();
-        GLOBAL.get_or_init(QueueSignals::default)
+        GLOBAL.get_or_init(QueueSignals::new)
     }
 
     /// The session's queue changed: wake whoever waits on it. Called after
@@ -122,7 +159,9 @@ impl QueueSignals {
     }
 
     /// Wait until the session's version is newer than `after`, or `max`
-    /// passes. Returns at once when it already is.
+    /// passes. Returns at once when it already is, and when `after` is newer
+    /// than any version this process handed out: it came from an earlier
+    /// process (module docs, "Across a restart"), and the waiter must read.
     pub async fn wait(
         &self,
         org_id: &str,
@@ -130,6 +169,13 @@ impl QueueSignals {
         after: u64,
         max: Duration,
     ) -> WaitOutcome {
+        let now = self.counter.load(Ordering::SeqCst);
+        if after > now {
+            return WaitOutcome {
+                changed: true,
+                version: now,
+            };
+        }
         let mut receiver = self.subscribe(org_id, session_id);
         let current = *receiver.borrow_and_update();
         if current > after {
@@ -453,17 +499,12 @@ mod tests {
     /// whether or not anything else kept the session's entry meanwhile.
     #[tokio::test(start_paused = true)]
     async fn a_change_between_the_read_and_the_wait_is_not_missed() {
-        let signals = std::sync::Arc::new(QueueSignals::default());
+        let signals = std::sync::Arc::new(QueueSignals::starting_at(0));
         for kept_by_another_waiter in [false, true] {
             let session = format!("s-{kept_by_another_waiter}");
             // Another reader of the session, waiting throughout, keeps its
             // entry in the map; without it the entry goes between waits.
-            let other = kept_by_another_waiter.then(|| {
-                let signals = std::sync::Arc::clone(&signals);
-                let session = session.clone();
-                tokio::spawn(async move { signals.wait("o", &session, u64::MAX, LONG).await })
-            });
-            tokio::task::yield_now().await;
+            let other = kept_by_another_waiter.then(|| signals.subscribe("o", &session));
             // The reader waits and is woken by a first write.
             let waiter = tokio::spawn({
                 let signals = std::sync::Arc::clone(&signals);
@@ -483,8 +524,8 @@ mod tests {
             assert!(next.changed && next.version > woken.version, "{next:?}");
             assert_eq!(started.elapsed(), Duration::ZERO, "answered at once");
             if let Some(other) = other {
-                signals.session_ended("o", &session);
-                other.await.expect("join");
+                drop(other);
+                signals.prune("o", &session);
             }
         }
     }
@@ -493,7 +534,7 @@ mod tests {
     /// during the wait ends it at once; versions only grow.
     #[tokio::test(start_paused = true)]
     async fn a_wait_ends_on_a_signal_or_its_bound() {
-        let signals = std::sync::Arc::new(QueueSignals::default());
+        let signals = std::sync::Arc::new(QueueSignals::starting_at(0));
         let started = tokio::time::Instant::now();
         let idle = signals.wait("o", "s", 0, Duration::from_secs(8)).await;
         assert_eq!(
@@ -533,7 +574,7 @@ mod tests {
     /// the reader's next wait, from the version it had, returns at once.
     #[tokio::test(start_paused = true)]
     async fn an_end_between_waits_is_not_missed() {
-        let signals = std::sync::Arc::new(QueueSignals::default());
+        let signals = std::sync::Arc::new(QueueSignals::starting_at(0));
         let waiter = tokio::spawn({
             let signals = std::sync::Arc::clone(&signals);
             async move { signals.wait("o", "s", 0, LONG).await }
@@ -554,7 +595,7 @@ mod tests {
     /// ended session's entry is removed while it is waited on, waking it.
     #[tokio::test(start_paused = true)]
     async fn the_map_stays_bounded() {
-        let signals = std::sync::Arc::new(QueueSignals::default());
+        let signals = std::sync::Arc::new(QueueSignals::starting_at(0));
         for n in 0..1000 {
             signals.signal("o", &format!("s{n}"));
         }
@@ -567,9 +608,8 @@ mod tests {
         let waiters: Vec<_> = (0..50)
             .map(|n| {
                 let signals = std::sync::Arc::clone(&signals);
-                tokio::spawn(
-                    async move { signals.wait("o", &format!("s{n}"), u64::MAX, LONG).await },
-                )
+                let after = signals.current_version();
+                tokio::spawn(async move { signals.wait("o", &format!("s{n}"), after, LONG).await })
             })
             .collect();
         tokio::task::yield_now().await;
@@ -586,7 +626,14 @@ mod tests {
         assert_eq!(signals.entries(), 0, "ended sessions leave no entry");
 
         // A wait answered by its bound removes its entry too.
-        signals.wait("o", "s", u64::MAX, Duration::from_millis(10)).await;
+        signals
+            .wait(
+                "o",
+                "s",
+                signals.current_version(),
+                Duration::from_millis(10),
+            )
+            .await;
         assert_eq!(signals.entries(), 0);
     }
 }

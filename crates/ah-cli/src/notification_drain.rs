@@ -421,7 +421,9 @@ pub struct NotificationDrainScope {
     /// The change signals of the process that writes the session's queue,
     /// when this endpoint runs in it ([`Self::with_change_signals`]): then a
     /// monitor's wait is held here. A launcher's endpoint has none (the
-    /// daemon writes the queue) and refuses a wait, so its monitor polls.
+    /// daemon writes the queue): on a hub whose queue is in PostgreSQL it
+    /// holds the wait at the daemon as a forwarded read, and otherwise it
+    /// refuses a wait, so its monitor polls.
     signals: Option<&'static ah_notification_routing::queue_signal::QueueSignals>,
     /// The store's pool, kept between requests by an endpoint with change
     /// signals. That endpoint runs in the process that writes the database,
@@ -556,14 +558,22 @@ impl NotificationDrainScope {
             let answered = async {
                 let (queue, target, pool) = self.queue().await?;
                 let presence = self.presence(pool);
+                let daemon = self.queue_through_daemon().then(|| self.daemon_route());
+                let waits = match (self.signals, &daemon) {
+                    (Some(signals), _) => session_reader::ChangeWaits::Signals(signals),
+                    // A hub whose queue is in PostgreSQL: the wait is held at
+                    // the daemon, which sees every write to it.
+                    (None, Some(daemon)) => session_reader::ChangeWaits::Daemon(daemon.as_ref()),
+                    // A launcher does not see the daemon's writes to its
+                    // file: a monitor's wait is refused here, and it polls.
+                    (None, None) => session_reader::ChangeWaits::Refused,
+                };
                 session_reader::answer(
                     &session_reader::ScopedSessionQueue {
                         queue: &queue,
                         presence: &presence,
                         target: &target,
-                        // A launcher does not see the daemon's writes: a
-                        // monitor's wait is refused here, and it polls.
-                        signals: self.signals,
+                        waits,
                     },
                     stateless,
                     phase,
@@ -681,7 +691,8 @@ impl NotificationDrainScope {
             forwarder.as_ref(),
             &self.org_id,
             &self.session_id,
-            ah_notification_routing::NO_EVENT_SEEN,
+            // Past every event: the answer is the lifecycle, and no page.
+            ah_notification_routing::EventId::MAX,
             None,
             std::time::Duration::ZERO,
         )
@@ -1698,15 +1709,23 @@ mod tests {
 mod postgres_hub_endpoint_tests {
     use super::*;
     use crate::daemon::queue_writer::DaemonQueueWriter;
-    use crate::daemon::queue_writer::test_support::InProcess;
+    use crate::daemon::queue_writer::test_support::{CountingReads, InProcess};
     use ah_notification_routing::{
         AdmissionAllowlist, AdmissionClass, EventSeverity, NewEvent, NotificationStore,
     };
+    use std::time::Duration;
     const ORG: &str = crate::daemon::queue_writer::test_support::DEFAULT_ORG;
     const SESSION: &str = "ses_endpoint";
 
-    #[tokio::test]
-    async fn a_launcher_endpoint_on_a_postgres_hub_serves_from_the_daemon() {
+    /// A hub with `SESSION` running and three events in its queue: the hub
+    /// writer, the appending queue, and a state directory holding the hub's
+    /// marker beside the daemon database path.
+    async fn hub() -> (
+        Arc<DaemonQueueWriter>,
+        AgentEventQueue,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
         let hub = crate::daemon::queue_writer::test_support::postgres_hub_with_session(
             SESSION, "running",
         )
@@ -1723,7 +1742,6 @@ mod postgres_hub_endpoint_tests {
         ah_notification_routing::queue_location::write_postgres(&daemon_db, "hub-test")
             .expect("the hub's marker");
         let writer = DaemonQueueWriter::for_hub(&daemon_db, store.queue_pool(), feed);
-
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(
             ah_notification_routing::session_finished_kind(),
@@ -1731,20 +1749,118 @@ mod postgres_hub_endpoint_tests {
         );
         let queue = AgentEventQueue::new(store.queue_pool(), allowlist);
         for n in 0..3 {
-            queue
-                .append(
-                    ORG,
-                    SESSION,
-                    NewEvent::substrate(
-                        ah_notification_routing::session_finished_kind(),
-                        EventSeverity::Info,
-                        "executor:test",
-                        format!("e{n}"),
-                    ),
-                )
-                .await
-                .expect("append");
+            append(&queue, &format!("e{n}")).await;
         }
+        (writer, queue, dir, daemon_db)
+    }
+
+    async fn append(queue: &AgentEventQueue, summary: &str) -> u64 {
+        queue
+            .append(
+                ORG,
+                SESSION,
+                NewEvent::substrate(
+                    ah_notification_routing::session_finished_kind(),
+                    EventSeverity::Info,
+                    "executor:test",
+                    summary.to_string(),
+                ),
+            )
+            .await
+            .expect("append")
+            .id
+    }
+
+    /// The session's own monitor's endpoint, bound by a launcher on the hub.
+    fn monitor_endpoint(
+        daemon_db: &std::path::Path,
+        forwarder: Arc<dyn ah_notification_routing::QueueWriteForwarder>,
+    ) -> NotificationDrainScope {
+        NotificationDrainScope::new(SESSION, ORG, daemon_db, DrainReader::Monitor)
+            .with_daemon_forwarder(forwarder)
+    }
+
+    /// The endpoint resolves its session through the daemon without reading
+    /// the session's events (ra-cli-start's review of the readers, item 2):
+    /// every forwarded read it makes for a heartbeat carries none.
+    #[tokio::test]
+    async fn a_launcher_endpoint_resolves_its_session_without_reading_events() {
+        let (writer, _queue, _dir, daemon_db) = hub().await;
+        let counting = Arc::new(CountingReads::of(InProcess::of(writer, &daemon_db)));
+        let endpoint = monitor_endpoint(&daemon_db, Arc::clone(&counting) as _);
+        let answer = endpoint.answer(r#"{"protocol":1,"op":"heartbeat","through":3}"#).await;
+        assert_eq!(answer, DrainResponse::Acknowledged);
+        let reads = counting.events_per_read();
+        assert!(
+            !reads.is_empty() && reads.iter().all(|events| *events == 0),
+            "the session holds three events; the reads carried {reads:?}"
+        );
+    }
+
+    /// A sandboxed monitor's wait at its launcher's endpoint on the hub is
+    /// held at the daemon (ra-cli-start's review of the readers, item 3): an
+    /// idle session holds it to its bound, answered unchanged, with no event
+    /// read, and a write ends it at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_monitor_wait_at_a_launcher_endpoint_on_a_postgres_hub_is_held() {
+        let (writer, queue, _dir, daemon_db) = hub().await;
+        let counting = Arc::new(CountingReads::of(InProcess::of(writer, &daemon_db)));
+        let endpoint = monitor_endpoint(&daemon_db, Arc::clone(&counting) as _);
+        let wait = |version: u64, max: Duration| {
+            serde_json::to_string(&DrainRequest::wait(3, version, max)).expect("encode")
+        };
+
+        // The version the monitor starts from is older than the daemon's.
+        let version = match endpoint.answer(&wait(0, Duration::from_secs(8))).await {
+            DrainResponse::Waited {
+                changed: true,
+                version,
+            } => version,
+            other => panic!("a wait from an old version is answered changed: {other:?}"),
+        };
+
+        // Idle: held to its bound, unchanged.
+        let started = std::time::Instant::now();
+        let idle = endpoint.answer(&wait(version, Duration::from_secs(3))).await;
+        assert_eq!(
+            idle,
+            DrainResponse::Waited {
+                changed: false,
+                version
+            },
+            "an idle wait is held and answered unchanged"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "held {:?}",
+            started.elapsed()
+        );
+        assert_eq!(endpoint.queue_reads(), 0, "the monitor read nothing");
+
+        // A write ends a held wait at once.
+        let woken = std::time::Instant::now();
+        let writing = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            append(&queue, "wake").await
+        });
+        let answer = endpoint.answer(&wait(version, Duration::from_secs(8))).await;
+        writing.await.expect("join");
+        assert!(
+            matches!(answer, DrainResponse::Waited { changed: true, .. }),
+            "{answer:?}"
+        );
+        assert!(
+            woken.elapsed() < Duration::from_secs(3),
+            "woken after {:?}",
+            woken.elapsed()
+        );
+        let reads = counting.events_per_read();
+        assert!(reads.iter().all(|events| *events == 0), "{reads:?}");
+    }
+
+    #[tokio::test]
+    async fn a_launcher_endpoint_on_a_postgres_hub_serves_from_the_daemon() {
+        let (writer, _queue, dir, daemon_db) = hub().await;
 
         // An injection reader peeks through the daemon. First: a peek
         // consumes nothing, and `tui-inject` skips what the hook delivered

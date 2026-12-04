@@ -302,20 +302,9 @@ impl AgentMonitorArgs {
         }
 
         // On a hub whose queue is in PostgreSQL the daemon database holds none
-        // of it: read through the daemon, never the file. A marker that cannot
-        // be read fails closed the same way (`queue_location`).
-        match ah_notification_routing::queue_location::read(&database) {
-            Ok(ah_notification_routing::queue_location::QueueLocation::DaemonFile) => {}
-            location => {
-                if let Err(unreadable) = &location {
-                    warn!(
-                        component = "ah-cli",
-                        operation = "agent_monitor",
-                        "{unreadable}"
-                    );
-                }
-                return self.run_through_daemon(&database, &session_id, &authenticated_org).await;
-            }
+        // of it: read through the daemon, never the file.
+        if monitor_route(&database) == MonitorRoute::Daemon {
+            return self.run_through_daemon(&database, &session_id, &authenticated_org).await;
         }
 
         let pool = open_session_pool(&database).await?;
@@ -1365,6 +1354,41 @@ pub async fn stream_events_with_presence<W: Write>(
     .await
 }
 
+/// How an unsandboxed monitor reaches its queue when it has no launch
+/// endpoint ([`monitor_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorRoute {
+    /// The daemon database: a host whose queue is in its SQLite file.
+    File,
+    /// The daemon ([`AgentMonitorArgs::run_through_daemon`]): a hub whose queue
+    /// is in PostgreSQL, where the file holds none of it.
+    Daemon,
+}
+
+/// The route of a monitor of the daemon whose database is `database`, by its
+/// queue-location marker (`ah_notification_routing::queue_location`): the
+/// file only when there is cleanly no marker; the daemon when the marker says
+/// PostgreSQL, and when it cannot be read (fail closed, said once in the log).
+/// `run` takes exactly this decision before it opens the file.
+fn monitor_route(database: &Path) -> MonitorRoute {
+    match ah_notification_routing::queue_location::read(database) {
+        Ok(ah_notification_routing::queue_location::QueueLocation::DaemonFile) => {
+            MonitorRoute::File
+        }
+        Ok(ah_notification_routing::queue_location::QueueLocation::Postgres { .. }) => {
+            MonitorRoute::Daemon
+        }
+        Err(unreadable) => {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                "{unreadable}"
+            );
+            MonitorRoute::Daemon
+        }
+    }
+}
+
 /// Where a monitor reads its session's lifecycle and events.
 enum QueueSource<'a> {
     /// The daemon database, directly.
@@ -1442,7 +1466,11 @@ impl DaemonReadState {
     }
 
     /// No daemon answered: say so once per outage, and how long to wait.
+    /// The version goes: the daemon that answers next may be a new one, whose
+    /// versions mean nothing beside the old one's, so its first answer is a
+    /// full read.
     fn unavailable(&mut self, session_id: &str) -> Duration {
+        self.version = None;
         if !self.warned {
             warn!(
                 component = "ah-cli",
@@ -1625,7 +1653,8 @@ async fn resolve_through_daemon(
             forwarder,
             org_id,
             session_id,
-            NO_EVENT_SEEN,
+            // Past every event: the answer is the lifecycle, and no page.
+            ah_notification_routing::EventId::MAX,
             None,
             Duration::ZERO,
         )
@@ -4275,7 +4304,7 @@ mod postgres_hub_monitor_tests {
     use super::*;
     use crate::daemon::queue_writer::DaemonQueueWriter;
     use crate::daemon::queue_writer::test_support::{
-        DEFAULT_ORG, InProcess, postgres_hub_with_session,
+        CountingReads, DEFAULT_ORG, InProcess, postgres_hub_with_session,
     };
     use ah_notification_routing::{
         AdmissionClass, EventSeverity, ForwardUnavailable, NewEvent, NotificationStore, QueueWrite,
@@ -4377,6 +4406,76 @@ mod postgres_hub_monitor_tests {
             std::fs::read_dir(dir.path()).expect("list").count(),
             1,
             "only the marker"
+        );
+    }
+
+    /// Resolving the session asks the daemon for its lifecycle and reads none
+    /// of its events (ra-cli-start's review of the readers, item 2): the
+    /// stream that follows reads them.
+    #[tokio::test]
+    async fn resolving_through_the_daemon_reads_no_events() {
+        let (writer, _dir, database) = hub("running").await;
+        let counting = CountingReads::of(InProcess::of(writer, &database));
+        let target = resolve_through_daemon(&counting, ORG, FOLLOWED).await.expect("resolve");
+        assert_eq!(target.lifecycle, SessionLifecycle::Live);
+        assert_eq!(
+            counting.events_per_read(),
+            vec![0],
+            "the session holds two events"
+        );
+    }
+
+    /// A daemon that stops answering takes its version with it: the next
+    /// request, to whichever daemon answers, is a full read.
+    #[test]
+    fn an_outage_forgets_the_daemons_version() {
+        let mut state = DaemonReadState::new();
+        state.answered(None, 42);
+        assert_eq!(state.since(), Some(42));
+        state.unavailable(FOLLOWED);
+        assert_eq!(
+            state.since(),
+            None,
+            "the first request after an outage is a full read"
+        );
+    }
+
+    /// The monitor's choice of route follows the queue-location marker beside
+    /// the daemon database (`monitor_route`, which `run` takes before it opens
+    /// the file): the daemon when the marker says PostgreSQL (or cannot be
+    /// read), the file when there is none, including once a start on SQLite
+    /// has removed it.
+    #[test]
+    fn the_monitor_reads_through_the_daemon_exactly_when_the_marker_says_postgres() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        assert_eq!(
+            monitor_route(&database),
+            MonitorRoute::File,
+            "no marker: the file"
+        );
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("marker");
+        assert_eq!(
+            monitor_route(&database),
+            MonitorRoute::Daemon,
+            "a PostgreSQL hub"
+        );
+        ah_notification_routing::queue_location::remove(&database).expect("removed");
+        assert_eq!(
+            monitor_route(&database),
+            MonitorRoute::File,
+            "back on SQLite: the file"
+        );
+        std::fs::write(
+            ah_notification_routing::queue_location::marker_path(&database),
+            "garbage",
+        )
+        .expect("write");
+        assert_eq!(
+            monitor_route(&database),
+            MonitorRoute::Daemon,
+            "unreadable: fail closed"
         );
     }
 

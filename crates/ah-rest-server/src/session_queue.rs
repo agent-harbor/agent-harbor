@@ -162,7 +162,9 @@ pub async fn answer(
             target: &target,
             // The daemon writes the session's queue (RA-M7a): a monitor's
             // wait is held on this process's change signals.
-            signals: Some(ah_notification_routing::queue_signal::QueueSignals::global()),
+            waits: ah_notification_routing::session_reader::ChangeWaits::Signals(
+                ah_notification_routing::queue_signal::QueueSignals::global(),
+            ),
         },
         reader_kind,
         phase,

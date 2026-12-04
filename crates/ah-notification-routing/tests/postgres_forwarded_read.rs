@@ -11,6 +11,13 @@
 //!   and the newest id.
 //! * `a_forwarded_peek_answers_what_the_queue_peek_answers`: `peek` is
 //!   exactly `peek_for_reader_above`, and consumes nothing.
+//! * `a_version_from_before_a_daemon_restart_is_answered_with_data` and
+//!   `a_version_above_a_restarted_daemons_counter_is_answered_with_data`
+//!   (ra-cli-start's review of the readers, ruled by hub-ha): a reader keeps
+//!   the version it last saw across a daemon restart, and its first request
+//!   to the new daemon is answered with the events written since, not after
+//!   the held wait, whether the new daemon's counter has caught up with the
+//!   old one's or (a clock that stepped back) starts below it.
 //! * `an_idle_long_poll_reads_nothing_and_a_write_wakes_it` (ra-cli-start's
 //!   condition, RA-M7a): an idle reader that sends the version it last saw
 //!   costs no queue reads over a minute of held waits (only its session
@@ -219,6 +226,104 @@ async fn a_forwarded_peek_answers_what_the_queue_peek_answers() {
         reader.reader_position(ORG, LIVE, "proxy-inject").await.expect("position"),
         0
     );
+    log.record("result=ok");
+}
+
+/// A held read from `since` on the daemon whose signals are `signals`: what
+/// came back, and how long it took.
+async fn first_request_after_restart(
+    reader: &AgentEventQueue,
+    signals: &QueueSignals,
+    since: u64,
+) -> (Vec<u64>, bool, Duration) {
+    let started = Instant::now();
+    let reply = execute_queue_read(
+        reader,
+        signals,
+        ORG,
+        LIVE,
+        0,
+        Some(since),
+        Duration::from_secs(30),
+    )
+    .await;
+    let took = started.elapsed();
+    match reply {
+        QueueWriteReply::Read {
+            events, unchanged, ..
+        } => (
+            events.iter().map(|event| event.id).collect(),
+            unchanged,
+            took,
+        ),
+        other => panic!("a read answers Read, not {other:?}"),
+    }
+}
+
+/// The version a reader last saw from the daemon whose signals are
+/// `signals`, after that daemon handed out `signalled` versions.
+async fn version_seen(reader: &AgentEventQueue, signals: &QueueSignals, signalled: u32) -> u64 {
+    for n in 0..signalled {
+        signals.signal(ORG, &format!("ses_elsewhere_{n}"));
+    }
+    match execute_queue_read(reader, signals, ORG, LIVE, 0, None, Duration::ZERO).await {
+        QueueWriteReply::Read { version, .. } => version,
+        other => panic!("a read answers Read, not {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_version_from_before_a_daemon_restart_is_answered_with_data() {
+    let mut log = TestLog::new("pg-forwarded-read-restart");
+    let (_url, store, queue) = hub().await;
+    let reader = reader(&store);
+    // The old daemon handed out three versions; the reader saw the last.
+    let since = version_seen(&reader, &QueueSignals::new(), 3).await;
+    // The daemon restarts, a moment later, and hands out as many before the
+    // reader's next request; meanwhile the session gained an event.
+    std::thread::sleep(Duration::from_millis(5));
+    let restarted = QueueSignals::new();
+    for n in 0..3 {
+        restarted.signal(ORG, &format!("ses_elsewhere_{n}"));
+    }
+    let written = queue
+        .append(ORG, LIVE, event("session.finished", "while restarting"))
+        .await
+        .expect("append")
+        .id;
+    let (ids, unchanged, took) = first_request_after_restart(&reader, &restarted, since).await;
+    log.record(format!("answered after {took:?}"));
+    assert_eq!(
+        (ids, unchanged),
+        (vec![written], false),
+        "the first request after the restart returns the event (after {took:?})"
+    );
+    assert!(took < Duration::from_secs(2), "answered in {took:?}");
+    log.record("result=ok");
+}
+
+#[tokio::test]
+async fn a_version_above_a_restarted_daemons_counter_is_answered_with_data() {
+    let mut log = TestLog::new("pg-forwarded-read-clock-back");
+    let (_url, store, queue) = hub().await;
+    let reader = reader(&store);
+    let since = version_seen(&reader, &QueueSignals::new(), 3).await;
+    // The new daemon's clock stepped back: its counter starts below the
+    // version the reader holds.
+    let restarted = QueueSignals::starting_at(since.saturating_sub(1_000_000));
+    let written = queue
+        .append(ORG, LIVE, event("session.finished", "after the step back"))
+        .await
+        .expect("append")
+        .id;
+    let (ids, unchanged, took) = first_request_after_restart(&reader, &restarted, since).await;
+    log.record(format!("answered after {took:?}"));
+    assert_eq!(
+        (ids, unchanged),
+        (vec![written], false),
+        "the first request reads (after {took:?})"
+    );
+    assert!(took < Duration::from_secs(2), "answered in {took:?}");
     log.record("result=ok");
 }
 

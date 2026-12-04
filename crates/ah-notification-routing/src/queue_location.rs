@@ -30,14 +30,15 @@
 //!
 //! ## What a reader concludes
 //!
-//! Only a clean "no such file" means the SQLite fallback
-//! ([`QueueLocation::DaemonFile`]). A marker that says `postgresql` means the
-//! queue is in PostgreSQL ([`QueueLocation::Postgres`]). Anything else (a
-//! permission error, a marker that does not parse, a directory a sandboxed
-//! reader cannot see) is a [`MarkerUnreadable`] error, and the reader fails
-//! closed: no fallback, retry, and say why once. Failing closed costs a SQLite
-//! host nothing: a reader that cannot see the directory could not open the
-//! database there either.
+//! Only "no such file" in a state directory the reader can see means the
+//! SQLite fallback ([`QueueLocation::DaemonFile`]). A marker that says
+//! `postgresql` means the queue is in PostgreSQL ([`QueueLocation::Postgres`]).
+//! Anything else (a permission error, a marker that does not parse, a state
+//! directory that is not there, as in a sandbox that does not bind it) is a
+//! [`MarkerUnreadable`] error, and the reader fails closed: no fallback,
+//! retry, and say why once. Failing closed costs a SQLite host nothing: a
+//! reader that cannot see the directory could not open the database there
+//! either.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -87,14 +88,34 @@ pub fn marker_path(database: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
-/// [`MarkerUnreadable`] for any outcome but a clean "no such file" or a marker
-/// that says `postgresql`.
+/// [`MarkerUnreadable`] for any outcome but "no such file" in a state
+/// directory that is there, or a marker that says `postgresql`.
 pub fn read(database: &Path) -> Result<QueueLocation, MarkerUnreadable> {
     let path = marker_path(database);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(QueueLocation::DaemonFile);
+            // "No marker" only where the state directory itself is seen: a
+            // directory that is not there (a sandbox that does not bind it)
+            // says nothing about where the queue is.
+            let directory = match path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+                _ => PathBuf::from("."),
+            };
+            return match std::fs::metadata(&directory) {
+                Ok(metadata) if metadata.is_dir() => Ok(QueueLocation::DaemonFile),
+                Ok(_) => Err(MarkerUnreadable {
+                    path,
+                    reason: format!("{} is not a directory", directory.display()),
+                }),
+                Err(error) => Err(MarkerUnreadable {
+                    path,
+                    reason: format!(
+                        "the state directory {} is not visible here: {error}",
+                        directory.display()
+                    ),
+                }),
+            };
         }
         Err(error) => {
             return Err(MarkerUnreadable {
@@ -119,6 +140,9 @@ pub fn read(database: &Path) -> Result<QueueLocation, MarkerUnreadable> {
 /// is in PostgreSQL for the deployment `deployment_id`. Written atomically: a
 /// temporary file in the same directory, renamed over the marker, so a reader
 /// never sees a partial marker (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html>).
+/// The temporary file is this write's own, created exclusively (`O_CREAT |
+/// O_EXCL`, so never a link followed or a file another writer made) with mode
+/// 0600 on Unix, as `ah-vault` writes its files.
 ///
 /// # Errors
 ///
@@ -131,21 +155,52 @@ pub fn write_postgres(database: &Path, deployment_id: &str) -> std::io::Result<(
         ));
     }
     let path = marker_path(database);
-    // In the marker's own directory, so the rename never crosses a file
-    // system; named by this process, so two starts racing on one directory
-    // do not write one temporary file.
-    let temporary =
-        path.with_file_name(format!("{QUEUE_LOCATION_FILE}.{}.tmp", std::process::id()));
+    let (temporary, mut file) = create_private_temporary(&path)?;
     let written = (|| {
-        let mut file = std::fs::File::create(&temporary)?;
         writeln!(file, "{POSTGRESQL} {deployment_id}")?;
         file.sync_all()?;
+        drop(file);
         std::fs::rename(&temporary, &path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     written
+}
+
+/// A temporary sibling of `path` that only this write uses, in the marker's
+/// own directory so the rename never crosses a file system: named by the
+/// process, the time and a count, created exclusively with mode 0600 on Unix.
+/// A name that exists already (left by a crash) is skipped for the next.
+fn create_private_temporary(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut last_error = None;
+    for _ in 0..16 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(
+            ".{QUEUE_LOCATION_FILE}.{}.{nanos}.{n}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
 }
 
 /// Remove the marker beside the daemon database at `database`, if there is
@@ -262,6 +317,45 @@ mod tests {
                 "a marker the reader cannot reach is not 'no marker'"
             );
         }
+    }
+
+    /// A state directory that is not there (a sandbox that does not bind
+    /// it) is not "no marker": the reader cannot tell where the queue is.
+    /// Nor is a "directory" that is a file.
+    #[test]
+    fn a_state_directory_that_is_not_there_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unbound = dir.path().join("state").join("daemon.sqlite");
+        let outcome = read(&unbound);
+        assert!(
+            outcome.is_err(),
+            "an unseen state directory read as {outcome:?}"
+        );
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "").expect("write");
+        assert!(read(&file.join("daemon.sqlite")).is_err());
+        // Seen, and empty: the daemon file.
+        std::fs::create_dir(dir.path().join("state")).expect("mkdir");
+        assert_eq!(read(&unbound).expect("read"), QueueLocation::DaemonFile);
+    }
+
+    /// The marker is written owner-only, through a temporary file of the
+    /// write's own that is never a link followed.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_is_written_owner_only_through_a_temporary_of_its_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = database(&dir);
+        // A link where the old fixed temporary name was: never followed.
+        let target = dir.path().join("elsewhere");
+        let planted = marker_path(&db)
+            .with_file_name(format!("{QUEUE_LOCATION_FILE}.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&target, &planted).expect("symlink");
+        write_postgres(&db, "hub-1").expect("write");
+        assert!(!target.exists(), "the write followed a planted link");
+        let mode = std::fs::metadata(marker_path(&db)).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
     }
 
     #[test]

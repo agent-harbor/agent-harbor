@@ -1231,7 +1231,7 @@ async fn a_foreign_queue_write_wakes_its_sessions_waiters() {
     let mut log = TestLog::new("agent-queue-foreign-writes");
     let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
     let pool = harness.store.pool().clone();
-    let signals = Arc::new(QueueSignals::default());
+    let signals = Arc::new(QueueSignals::starting_at(0));
     let mut foreign = ForeignQueueWrites::default();
     let earlier = harness
         .queue

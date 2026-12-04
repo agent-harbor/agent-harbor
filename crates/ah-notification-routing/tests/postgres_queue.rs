@@ -269,7 +269,7 @@ async fn a_write_by_another_replica_wakes_this_ones_waiters() {
     let url = pg::fresh_database("nrq").await;
     let here = hub_store(&url).await;
     let there = hub_store(&url).await;
-    let signals = Arc::new(QueueSignals::default());
+    let signals = Arc::new(QueueSignals::starting_at(0));
     let mut foreign = ForeignQueueWrites::default();
     let pool = here.queue_pool();
     assert_eq!(

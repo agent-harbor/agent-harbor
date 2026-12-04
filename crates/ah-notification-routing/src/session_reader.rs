@@ -247,10 +247,26 @@ pub struct ScopedSessionQueue<'a> {
     pub presence: &'a MonitorPresence,
     /// The session, as its record spells it, in its own organization.
     pub target: &'a ResolvedAgentSession,
-    /// The change signals of the process that writes the session's queue
-    /// (`queue_signal`): the daemon's. `None` for a host that does not see
-    /// the writes (a launcher's endpoint), which refuses a wait.
-    pub signals: Option<&'a crate::queue_signal::QueueSignals>,
+    /// Where the host holds a reader's wait.
+    pub waits: ChangeWaits<'a>,
+}
+
+/// Where a host holds a reader's wait ([`ReaderPhase::Wait`],
+/// [`ReaderPhase::Watch`]) until the session's queue changes.
+#[derive(Clone, Copy)]
+pub enum ChangeWaits<'a> {
+    /// On the change signals of the process that writes the session's queue
+    /// (`queue_signal`): the daemon's.
+    Signals(&'a crate::queue_signal::QueueSignals),
+    /// At the daemon that writes it, as a held forwarded read naming the
+    /// version the reader saw (`specs/Agent-Notification-Channel.md` § "The
+    /// forwarded read"): a launcher's endpoint on a hub whose queue is in
+    /// PostgreSQL, which reaches that queue only through the daemon.
+    Daemon(&'a dyn crate::QueueWriteForwarder),
+    /// Nowhere: the host does not see the writes (a launcher's endpoint on a
+    /// host whose queue is in the daemon's SQLite file), so it refuses a wait
+    /// and the reader polls.
+    Refused,
 }
 
 /// Answer one validated phase for `reader` against `scoped`.
@@ -352,7 +368,7 @@ pub async fn answer(
         ) => {
             // Refused before anything is recorded, so a monitor that falls
             // back to polling keeps its own heartbeat.
-            let signals = signals_of(scoped)?;
+            waits_of(scoped)?;
             // An ended session is a change the queue signals do not carry
             // (its status is written outside the queue): answered at once,
             // so the monitor reads the end within one wait, and nothing is
@@ -372,15 +388,15 @@ pub async fn answer(
                     .await
                     .map_err(|error| format!("the heartbeat could not be recorded: {error}"))?;
             }
-            Ok(hold(signals, target, after, max).await)
+            hold(scoped.waits, target, after, max).await
         }
         // A waiter's wait: the same hold, recording nothing (RA-M7a, 3a).
         (StatelessReader::Waiter { .. }, ReaderPhase::Watch { after, max }) => {
-            let signals = signals_of(scoped)?;
+            waits_of(scoped)?;
             if target.lifecycle.has_ended() {
                 return Ok(ended(after));
             }
-            Ok(hold(signals, target, after, max).await)
+            hold(scoped.waits, target, after, max).await
         }
         (StatelessReader::Monitor, ReaderPhase::Withdraw) => {
             scoped
@@ -399,14 +415,15 @@ pub async fn answer(
 /// record is what a monitor's own heartbeat wrote at that interval, so the
 /// presence row is no fresher or staler than before, and a lapse still shows
 /// within the presence's lifetime. Entries older than that lifetime go.
-/// The host's change signals, or why it cannot hold a wait.
-fn signals_of<'a>(
-    scoped: &ScopedSessionQueue<'a>,
-) -> Result<&'a crate::queue_signal::QueueSignals, String> {
-    scoped.signals.ok_or_else(|| {
-        "this endpoint does not see the session's writes, so it cannot wait; poll instead"
-            .to_string()
-    })
+/// Whether the host can hold a wait, or why not.
+fn waits_of(scoped: &ScopedSessionQueue<'_>) -> Result<(), String> {
+    match scoped.waits {
+        ChangeWaits::Refused => Err(
+            "this endpoint does not see the session's writes, so it cannot wait; poll instead"
+                .to_string(),
+        ),
+        ChangeWaits::Signals(_) | ChangeWaits::Daemon(_) => Ok(()),
+    }
 }
 
 /// A wait's answer for an ended session: changed, so the reader reads now.
@@ -419,16 +436,48 @@ fn ended(after: u64) -> DrainResponse {
 
 /// Hold a wait on the session's queue until it changes past `after` or
 /// `max` passes.
+///
+/// # Errors
+///
+/// Through the daemon: why it could not be asked, or that none answers.
 async fn hold(
-    signals: &crate::queue_signal::QueueSignals,
+    waits: ChangeWaits<'_>,
     target: &ResolvedAgentSession,
     after: u64,
     max: std::time::Duration,
-) -> DrainResponse {
-    let outcome = signals.wait(&target.org_id, &target.session_id, after, max).await;
-    DrainResponse::Waited {
-        changed: outcome.changed,
-        version: outcome.version,
+) -> Result<DrainResponse, String> {
+    match waits {
+        ChangeWaits::Signals(signals) => {
+            let outcome = signals.wait(&target.org_id, &target.session_id, after, max).await;
+            Ok(DrainResponse::Waited {
+                changed: outcome.changed,
+                version: outcome.version,
+            })
+        }
+        ChangeWaits::Daemon(forwarder) => {
+            // Past every event: a change ends the hold and the reader reads
+            // it with its own request, as after a held wait on signals.
+            let answer = crate::forward_read(
+                forwarder,
+                &target.org_id,
+                &target.session_id,
+                crate::EventId::MAX,
+                Some(after),
+                max,
+            )
+            .await
+            .map_err(|error| format!("the daemon could not hold the wait: {error}"))?
+            .ok_or_else(|| {
+                "the daemon does not answer, and this hub keeps the notification queue in \
+                 PostgreSQL; retry"
+                    .to_string()
+            })?;
+            Ok(DrainResponse::Waited {
+                changed: !answer.unchanged,
+                version: answer.version,
+            })
+        }
+        ChangeWaits::Refused => Err("this endpoint cannot wait; poll instead".to_string()),
     }
 }
 

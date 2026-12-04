@@ -1791,7 +1791,14 @@ database route reads them, the lifecycle first.
   changes, and in full once per the monitor's wait backstop at most
   (`WAIT_BACKSTOP`, 90 s, the one value a local monitor's held waits use),
   against a change the signals do not carry. At most 4 waits per peer process are held at once; a fifth is
-  answered at once.
+  answered at once. A version never repeats across a daemon restart: versions
+  are compared by order, and a daemon's count starts at the microseconds since
+  the epoch at its start. A version above the daemon's count can only come from
+  an earlier daemon (a clock that stepped back), and is answered as a change, so
+  the reader reads. A reader that finds no daemon forgets the version it held.
+  A launcher's monitor endpoint on such a hub holds its monitor's wait the
+  same way: as a `read` past the newest event, sending the version the
+  monitor saw, so a sandboxed monitor there is idle while its queue is.
 - _Version skew._ An older daemon answers `unsupported`. On a SQLite host the
   reader then reads the file, as before. On a hub whose queue is in
   PostgreSQL (by its queue-location marker) it retries and says why once, and
@@ -1924,15 +1931,16 @@ hard-coded default), so a test daemon or a daemon of another root is read
 correctly.
 
 - At every start, a daemon whose queue is in PostgreSQL writes the marker
-  atomically (a temporary file renamed over it): `postgresql` and the hub's
-  deployment id. A daemon whose queue is in its SQLite file removes any marker
+  atomically (a temporary file of that write's own, created exclusively with
+  mode 0600, renamed over it): `postgresql` and the hub's deployment id. A daemon whose queue is in its SQLite file removes any marker
   at start, so a host moved back to SQLite is not misread.
 - Readers (`ah agent monitor`, the hooks, the drain endpoints) read it only
   when no daemon answers. A marker that says `postgresql` means: retry with
-  backoff and say so once, never the file. Only a clean "no such file" means
-  the file fallback above. Any other outcome (a permission error, a marker
-  that does not parse, a sandboxed reader that cannot see the directory) fails
-  closed: no fallback, retry, and say why once.
+  backoff and say so once, never the file. Only "no such file" in a state
+  directory the reader can see means the file fallback above. Any other
+  outcome (a permission error, a marker that does not parse, a state directory
+  that is not there, as in a sandbox that does not bind it) fails closed: no
+  fallback, retry, and say why once.
 - The marker outlives the daemon, which is when readers need it, and it
   reaches readers the daemon did not launch (a hook, a hand-run monitor). It is
   a hint derived from the daemon's configuration and rewritten at each start,
