@@ -208,8 +208,8 @@ subscription_accounting = "both"
 subscription_window_max_percent = 90
 
 # Seconds a session paused by budget keeps its idle agent process before the
-# process is retired; the session stays paused and an approval resumes it on
-# a fresh process. 0 retires it at once. Default 5400 (90 minutes).
+# process is retired; the session stays paused, and an approval or its release
+# when no cap blocks resumes it on a fresh process. 0 retires it at once. Default 5400 (90 minutes).
 paused_process_retire_after_secs = 5400
 
 # Seconds a trip page of a workspace's spend circuit breaker waits for an
@@ -471,6 +471,10 @@ transactions):
    Before opening or forwarding an upstream LLM request for `(session_id, task_id,
 role, team_id, org_id)`:
    - Look up the cached/shared `SpendSnapshot` for the session's hierarchy.
+     The task's own ceiling, the `budget` of
+     [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
+     is one of the applicable scopes, with the task's committed spend in that
+     ceiling's unit.
    - If the session is already in `SessionStatus::PausedByBudget` or any applicable
      scope's `effective_spent >= effective_hard_limit`:
      - Do **not** forward the request upstream.
@@ -1137,7 +1141,8 @@ resumed before expiry`). - One-click action buttons: **Approve +$10**, **Approve
    session's `pause`, the `campaignId`, the `pausedSessions` (earliest first) and
    `cacheExpiresInSecs`: the seconds from `generatedAt` to the cache deadline,
    absent when the cache is not warm or expiring. Only an approval
-   (`BudgetOverrideApproved`), a resume, or a final status other than `stopped`
+   (`BudgetOverrideApproved`), a release when no cap blocks
+   (`BudgetConstraintExpired`), a resume, or a final status other than `stopped`
    and `interrupted` releases a budget pause. The tool calls of the in-flight
    turn and the recorder's published states do not release it.
 
@@ -1553,8 +1558,9 @@ own body, `{ "error": <code>, "detail", "nextApprover"?: { "role", "people" } }`
    approved top-up of the window, this one included. Its hard threshold is
    the policy's too. A policy edited since the trip is honoured, so the
    ceiling an approval checks and reports is the one the gates weigh. When
-   the policy no longer caps the window in the tripped unit, the base is the
-   ceiling the trip recorded, plus this top-up. An absolute (`set`) ceiling
+   the policy no longer caps the window in the tripped unit, there is
+   nothing to approve: the session is released automatically
+   (§ "Release when no cap blocks"). An absolute (`set`) ceiling
    is measured against the ceiling in force at the approval (the policy's
    cap plus the window's approved top-ups), not the trip's.
 3. _The effective ceiling._ No ceiling is stored as a number. Every
@@ -1792,11 +1798,31 @@ The proposed wire shape (pending, not built):
 
 None of this is a `409`: the approval's own checks are unchanged.
 
-A message delivered to a `paused_by_budget` session, a Manager decision for
-one, and a plain `POST /sessions/{id}/resume` are refused with
-`409 session_paused_by_budget`. The reply says that only an approval
-resumes the session, and how to approve. Releasing the pause another way
-would start a turn that the gate refuses again.
+#### Release when no cap blocks
+
+A `paused_by_budget` session resumes by itself once no cap blocks it. The
+server re-evaluates every current cap of each paused session, in the window
+instances of now, when a window the session was paused by rolls over (a
+`daily`, `weekly` or `monthly` window reaching its next UTC calendar
+instance) and when the session's effective policy changes. A session that no
+cap blocks (its tripped window has rolled over, or the policy no longer caps
+that window in the tripped unit) has its budget hold cleared: it leaves
+`paused_by_budget` in one conditional write and gets
+`SessionEvent::BudgetConstraintExpired`, naming the scope, window and unit
+that tripped, then `SessionResumed` (deliverer `system`). No
+`spend_budget_overrides` row is written and no approval authority is spent.
+The event releases its Smart Inbox item, the open page of the pause is
+retracted, and the session is woken as step 5 of the approval's resume
+describes (§ "Authority Check and Audit Trail"). Sessions paused on the same
+ceiling (the same `pause_key`) are released together. A session that one of
+its caps still blocks stays paused on that cap.
+☐ Not implemented: [M5](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
+
+While a cap still blocks, a message delivered to a `paused_by_budget`
+session, a Manager decision for one, and a plain `POST /sessions/{id}/resume`
+are refused with `409 session_paused_by_budget`. The reply names the cap that
+blocks and how to approve; only an approval resumes the session then, because
+a turn started another way would be refused by the gate again.
 
 ---
 

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::agent_selection::ManagerAgentChoice;
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::{AcpLaunchCommand, AgentSoftware, AgentUiStyle};
 use ah_local_db::{TeamContext, TenantContext, TenantId};
 use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
@@ -541,6 +542,12 @@ pub fn manager_task_request(
     // says this host is the one place it can run (`run_in_fixed_dir`: the
     // single-user server's own Manager with no `manager.executor`); on a
     // hub the path would pin it to the hub and defeat placement.
+    // A baseline launched from the command line (its launch configuration)
+    // is sandboxed as that configuration says, every fork of it included:
+    // the local sandbox with the network allowed unless it turns the
+    // sandbox off (operator ruling 2026-12-04). A task without `sandbox` runs
+    // unsandboxed, which is what the host's own Manager keeps doing.
+    let sandbox = feed_launch(&settings).and_then(|launch| launch.sandbox());
     let workdir = if feed_launch(&settings).is_some() {
         Some(launch_workdir(&settings).unwrap_or_else(|| fixed_workdir.to_string()))
     } else if run_in_fixed_dir && executor.is_none() {
@@ -566,6 +573,9 @@ pub fn manager_task_request(
         // (`specs/Session-Lifecycle.md` FES-AREQ10).
         "originFrontEnd": ah_domain_types::OriginFrontEnd::Manager.as_str(),
     });
+    if sandbox == Some(ManagerSandbox::LocalWithNetwork) {
+        request["sandbox"] = serde_json::json!({ "allow-network": true });
+    }
     if let Some(workdir) = workdir {
         request["workspace_path"] = workdir.into();
         request["working_copy_mode"] = "in_place".into();
@@ -1208,5 +1218,54 @@ mod tests {
             None
         );
         assert_eq!(launch_workdir(&serde_json::Map::new()), None);
+    }
+
+    /// A fork of a baseline launched from the command line is sandboxed as
+    /// its launch configuration says: by default the local sandbox with the
+    /// network allowed (operator ruling 2026-12-04), none when it says
+    /// `"none"`. A launch without a launch configuration (the host's own
+    /// Manager) asks for no sandbox, as before.
+    #[test]
+    fn a_launch_configuration_chooses_the_sandbox() {
+        let choice = ManagerAgentChoice {
+            agent: AgentSoftware::Claude,
+            model: None,
+        };
+        let request = |launch_config: Option<serde_json::Value>| {
+            let mut feed = serde_json::json!({
+                "conversation": "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f",
+                "launch": "fork",
+                "stateDir": "/state",
+            });
+            if let Some(config) = launch_config {
+                feed["launchConfig"] = config;
+            }
+            let mut settings = serde_json::Map::new();
+            settings.insert("managerFeed".to_string(), feed);
+            manager_task_request(
+                &choice,
+                FixedDir {
+                    path: "/var/lib/ah/manager-workdir",
+                    unpinned_runs_here: true,
+                },
+                None,
+                "evaluate".to_string(),
+                "evaluation",
+                settings,
+                None,
+            )
+        };
+        assert_eq!(
+            request(Some(serde_json::json!({ "workdir": "/home/op/dotfiles" })))["sandbox"],
+            serde_json::json!({ "allow-network": true })
+        );
+        assert!(
+            request(Some(
+                serde_json::json!({ "workdir": "/w", "sandbox": "none" })
+            ))
+            .get("sandbox")
+            .is_none()
+        );
+        assert!(request(None).get("sandbox").is_none());
     }
 }

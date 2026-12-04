@@ -244,6 +244,10 @@
       description: Each allowed transition succeeds and each other one is refused.
       status: pending
 
+    - test_name: test_an_action_with_its_own_verification_can_end_inconclusive
+      description: A remedy kind that defines its own verification (Remedies.md § Lifecycle, Verification) ends =done= then =inconclusive= when its verification cannot judge, and is offered again after its window; the generic supply rule does not mark it =verified=. Control: a kind with the generic rule ends =verified= on the supply move.
+      status: pending
+
     - test_name: test_near_limit_is_withheld_while_another_pool_has_a_remedy
       description: Operator binds =any= with high autonomy and a full load, and a macOS pool has a compute remedy open; the state is =remedies-left=, not =near-practical-limit=.
       status: pending
@@ -350,6 +354,7 @@
     - [ ] =fleet.away_spare= detection on the spare now (=S= and =I_away - W= without the peak cap), its clear reasons (=operator_returned=, =capacity_gone=, =disabled=; away work that fills the capacity does not clear it), restarts, and =GET /api/v1/fleet/away=.
     - [ ] Durable condition state: the open window's id and start, its starts and last clear, the morning report's issuance, and backlog-low's last start, last clear and re-arm, stored before the event that changes them and resumed after a restart.
     - [ ] =fleet.backlog_low= with its hysteresis and cooldown.
+    - [ ] The =operator.away_work= remedy's verification (Away-Hours.md § The remedy, Lifecycle): =verified= only when, in the span after =done=, presence is known, the away hours reach =min-away-hours= and both =share_<r>= fall below =clear-share=; a clear by the absolute =unused= test or with lapsed prerequisites ends it =inconclusive=, and it can be offered again after the next span.
     - [ ] Away work stops on =cleared=: every run started because the condition held (a binding's campaign or per-event run, a scheduled task or =schedule=-source binding gated on the away state) records its =away_window_id=, checks the window before each further item, starts none after =cleared= whatever the reason, and drains, pauses or continues by its =on-clear= (=drain= for a scheduled task) (Away-Hours.md § Stopping when the operator returns).
 
 *** Verification
@@ -364,6 +369,9 @@
       status: pending
     - test_name: test_scheduled_away_work_starts_nothing_after_the_operator_returns
       description: A scheduled task passes its first-step check in a window and starts one session per item from a queue of five; after the first, the operator returns (=operator_returned=). No further session starts, the running one drains. Control: a schedule with no away check runs all five. Same for a per-event binding's run.
+      status: pending
+    - test_name: test_fewer_away_hours_do_not_verify_an_away_work_remedy
+      description: After =done=, a span with half the away hours and the same unused share clears the condition by the absolute =unused= test; the remedy ends =inconclusive=, not =verified=. A span whose presence data lapsed ends it =inconclusive= too. Control: a span with the same away hours and both shares below =clear-share= ends it =verified=.
       status: pending
     - test_name: test_hub_restart_resumes_the_away_window
       description: A restart mid-window publishes no second =started=, keeps the window id and the start count, and one morning report follows the operator's return.

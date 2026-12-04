@@ -45,6 +45,7 @@ pub mod fragment;
 pub mod gate;
 pub mod gateway_launch;
 pub mod grants;
+pub mod handoff;
 pub mod install;
 pub mod intent_requests;
 pub mod manage;

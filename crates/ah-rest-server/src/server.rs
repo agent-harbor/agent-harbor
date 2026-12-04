@@ -9,6 +9,10 @@ use crate::config::AcpConfig;
 use crate::dependencies::DefaultServerDependencies;
 use crate::error::ServerResult;
 use crate::handlers;
+use crate::middleware::session_import_rate_limit::{
+    SessionImportRateLimiter, SessionImportRoute, SessionImportRouteLimit,
+    session_import_rate_limit,
+};
 use crate::middleware::{
     RateLimitState, TenantMiddlewareConfig, create_tenant_layer, rate_limit_middleware,
     tenant_middleware,
@@ -24,6 +28,7 @@ use axum::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::{
     compression::CompressionLayer,
@@ -120,6 +125,7 @@ mod task_names {
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
+    pub(super) const USAGE_RETENTION_SWEEP: &str = "remote-proxy usage retention sweep";
 }
 
 /// Start the budget-pause workers (`crate::budget_pause`, Spend
@@ -473,6 +479,16 @@ impl Server {
                 state.db.pool().clone(),
             ));
             dependency_tasks.push(task_names::USAGE_BINDING_WRITER, writer.abort_handle());
+            // LRC-AREQ7, "A retention bound": a hub that stores the proxy's
+            // usage records deletes each one its retention after it was
+            // written.
+            if config.llm_proxy_persist_usage {
+                let sweep = tokio::spawn(crate::proxy_usage::run_usage_retention_sweep(
+                    state.db.pool().clone(),
+                    config.llm_proxy_usage_retention_days,
+                ));
+                dependency_tasks.push(task_names::USAGE_RETENTION_SWEEP, sweep.abort_handle());
+            }
         }
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
@@ -1381,6 +1397,11 @@ impl Server {
         config: &ServerConfig,
         hosted_cell: Option<&ah_platform_api::hosted_cell::HostedCell>,
     ) -> (Router, AppState, AppState) {
+        // The per-credential limits of the two session-import routes, shared
+        // by their route layers.
+        let import_limiter = Arc::new(SessionImportRateLimiter::new(
+            config.session_import_rate_limit.clone(),
+        ));
         // API routes
         let api_routes = Router::new()
             // Health and status endpoints
@@ -2410,6 +2431,13 @@ impl Server {
                 post(handlers::inbox::claim_inbox_item)
                     .delete(handlers::inbox::release_inbox_item_claim),
             )
+            // POST /inbox/items/:itemId/stop-manager - the user stops the
+            // Manager's activity on a waiting item (specs/REST-Service/API.md
+            // § Stop the Manager's activity on an item; FM25 S7, B35)
+            .route(
+                "/inbox/items/:item_id/stop-manager",
+                post(handlers::inbox::stop_inbox_item_manager),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(
@@ -2758,15 +2786,35 @@ impl Server {
             )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
+            // Both import routes are limited per credential (§3 "Request
+            // limits of the import routes").
             .route(
                 "/sessions/import",
-                post(handlers::session_import::import_session),
+                post(handlers::session_import::import_session).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Register,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive §3 "Which of a host's sessions the server
             // holds" (HSS1) — read-only, bounded per request.
             .route(
                 "/sessions/import/held",
-                post(handlers::session_import::held_sessions),
+                post(handlers::session_import::held_sessions).layer(
+                    axum::middleware::from_fn_with_state(
+                        SessionImportRouteLimit {
+                            limiter: Arc::clone(&import_limiter),
+                            route: SessionImportRoute::Held,
+                            deployment_mode: config.deployment_mode,
+                        },
+                        session_import_rate_limit,
+                    ),
+                ),
             )
             // Fleet-Session-Archive FSA7 — register the continuation of a
             // session resumed from its archived recording; the recording

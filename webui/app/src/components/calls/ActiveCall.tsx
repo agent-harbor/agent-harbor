@@ -137,14 +137,24 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
           when={props.barMount?.()}
           fallback={
             <div class="fixed inset-x-0 bottom-0 z-40" data-testid="active-call-bar">
-              <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+              <CallBar
+                vm={vm}
+                microphone={microphone()}
+                onOpen={() => setCollapsed(false)}
+                onToggleMute={activation ? () => activation.toggle() : undefined}
+              />
             </div>
           }
         >
           {mount => (
             <Portal mount={mount()}>
               <div data-testid="active-call-bar">
-                <CallBar vm={vm} microphone={microphone()} onOpen={() => setCollapsed(false)} />
+                <CallBar
+                  vm={vm}
+                  microphone={microphone()}
+                  onOpen={() => setCollapsed(false)}
+                  onToggleMute={activation ? () => activation.toggle() : undefined}
+                />
               </div>
             </Portal>
           )}

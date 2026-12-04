@@ -955,7 +955,11 @@ executor. The executor's `ExecuteAgent` result ends the **session**
 sessions by the rule the local executor applies
 (`final_task_status_from_session_records`). A sub-session or
 task-bound `POST /api/v1/sessions` session that finishes while the task's own
-session still runs leaves the task running. A task already terminal (a user
+session still runs leaves the task running. A task whose sessions were all
+spawned through the SDK is not reconciled from them: the manager that drives it
+ends it (`ah exec` closes the task it opened on every path out), so a round
+whose sessions have all ended while the manager arranges the next ends neither
+the task nor its SDK credential. A task already terminal (a user
 cancelled it) keeps its status. A task-less session has nothing to reconcile.
 
 Jobs start only after the session's other records exist. For a task, that
