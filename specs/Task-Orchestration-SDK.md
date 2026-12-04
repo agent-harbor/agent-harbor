@@ -510,6 +510,10 @@ Snapshot, fleet, sandbox etc. are inherited from the source session.
 Backs the WebUI's click-to-branch and edit-to-branch features but
 also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
+Through the SDK it is a role-gated capability
+([Authentication and scope](#authentication-and-scope)): an
+implementer or reviewer session cannot branch itself or another session of
+its task.
 
 In a hosted deployment the inherited fleet is the source session's
 executor: that executor forks the snapshot it holds into the branch's
@@ -1005,6 +1009,9 @@ following orchestration capabilities unless the caller's role ∈
 `{manager, supervisor}`:
 
 - `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `branchSession` — a branch is a new execution in the task, so it is
+  gated exactly as `spawnSession` is, and the role the caller gives the
+  branch is checked as a spawned sub-session's role is;
 - `putGraph` — a graph is a spawn fan-out with a scheduler attached, so
   it is gated exactly as `spawnSession` is (`readGraph` remains
   available to sub-sessions, which need to see the plan they are in);
