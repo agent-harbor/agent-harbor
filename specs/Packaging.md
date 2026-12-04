@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl -->
+<!-- cspell:words LASTEXITCODE lsregister msiexec NAVIMATICS WDAC accesspointd dearmored espeak followerd GGML ggml gpasswd gpgcheck HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade SLES soname Zorin pullable NSPR ALSA Pango Xcomposite Xdamage Xext Xfixes Xrandr alsa MSIRESTARTMANAGERCONTROL UPGRADINGPRODUCTCODE osslsigncode csops tzdata Rekor libcudart libcublas libcublasLt libnvblas cccl libnvjpeg ctranslate cuSPARSELt cuobjdump nvdisasm ptxas NVTX NCCL torchvision -->
 
 ## Overview
 
@@ -5184,7 +5184,7 @@ bpp-question-2026-11-27-docker-server-images.md SI1).
   recipe. Until then it is built and tested but not published. The image
   keeps those libraries' license files and notices. The records so far
   ([Inference-Node.md](Inference-Node.md) § Packaging and build, IN-AREQ10):
-  - **Inference node `llm`: approved by Zahary Karadjov, 2026-11-29.** The
+  - **Inference node `llm`: approved 2026-11-29 by ZK.** The
     image carries only the shared CUDA runtime libraries that Attachment A of
     the CUDA Toolkit EULA lists as distributable: `libcudart`, `libcublas`
     and `libcublasLt` (`libnvblas` is also allowed). It holds, in
@@ -5195,9 +5195,20 @@ bpp-question-2026-11-27-docker-server-images.md SI1).
     is proven to refuse a fixture closure that holds `cuda_cccl`. The EULA's
     condition that the image not redistribute the SDK as a stand-alone
     product is accepted as a residual risk.
-  - **Inference node `voice` and `all`: not approved yet.** Each needs its
-    own check (the cuDNN Supplement per file, and PyTorch's `nvidia-*`
-    wheels) before it is pushed publicly.
+  - **Inference node `voice` and `all`: approved 2026-11-29 by ZK.** Every
+    NVIDIA file comes from PyTorch's `nvidia-*` wheels, from Triton, or from a
+    wheel that vendors one (`ctranslate2`'s cuDNN; `torchvision`'s `libcudart`
+    and `libnvjpeg`). The image keeps only the runtime shared libraries that
+    Attachment A lists, the cuDNN and cuSPARSELt shared libraries (their
+    supplements allow them), and NCCL and NVTX, which are open source. It
+    removes headers, static libraries, Triton's NVIDIA tools (`ptxas`,
+    `cuobjdump`, `nvdisasm`) and every library Attachment A does not list.
+    `/usr/share/licenses/nvidia/` holds each wheel's license text and a
+    CycloneDX SBOM with one entry per NVIDIA wheel and per vendored library.
+    A closure test refuses anything outside that list; it is proven against
+    the unstripped CUDA runtime wheel. Accepted: `torch.compile` and Triton
+    kernels cannot run in the image, and the SDK licenses' conditions are a
+    residual risk, as for `llm`.
   - The hub and LLM proxy images carry no NVIDIA code.
 - **User.** uid and gid 65532; no capability; works with a read-only root
   filesystem plus the `--tmpfs` mounts the role's docs declare.
