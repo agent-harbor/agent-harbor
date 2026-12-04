@@ -1602,7 +1602,7 @@
 
 ** M16: Widget priorities, redundant indicators, the account in the cost popup and the new default layout (SVSB-AREQ14 to SVSB-AREQ18, ACM-AREQ2)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9 M15b M7 M12c
    :executor: nixos-ci-bare-001
    :END:
