@@ -49,15 +49,17 @@
 
   - Session-Viewer-Status-Bar.md SVSB-AREQ14 (decision Q3) and § Segments,
     "New conversation".
-  - Status-row plan, milestone M16, deliverable 6 (the interim gate).
+  - Session-Viewer-Status-Bar.md SVSB-AREQ18; status-row plan, milestone M16,
+    deliverable 6 (the gate).
 
 * Notes
 
-  - M16 of the status-row plan withholds the widget, its follower and its
-    palette row where the command cannot act (no snapshots, or a tmux Agent
-    Harbor did not start) until the operator decides how New conversation works
-    in fleet sessions (DECISION NEEDED of 2026-12-02: Agent Harbor opens the
-    window in the operator's tmux; a new-conversation command the launching
-    front-end provides; or the gate alone).
+  - The operator decided on 2026-12-02 (Session-Viewer-Status-Bar.md
+    SVSB-AREQ18) that New conversation is offered only under Agent Harbor's
+    own multiplexer, with no integration with the operator's fleet tooling;
+    M16 of the status-row plan builds that gate, and withholds the command
+    while the session records no snapshots. What stays open here is that the
+    command launches an isolated task of a fixed agent (Codex) from a
+    snapshot instead of a new conversation of the session's agent.
   - The leader-mode row lists no =n= follower; Session-Viewer-Status-Bar.md
     § Leader mode does not name one either.

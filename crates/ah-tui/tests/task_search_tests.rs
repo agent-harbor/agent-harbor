@@ -46,6 +46,7 @@ fn make_task_card(
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {

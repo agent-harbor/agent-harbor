@@ -1,25 +1,32 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The status row's templates and drop order: `tui.status-bar.template`,
-//! the per-view `template-native-live`, `template-post-record` and
-//! `template-activity`, and `tui.status-bar.drop-order`
-//! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, § Configuration).
+//! The status row's templates: `tui.status-bar.template` and the per-view
+//! `template-native-live`, `template-post-record` and `template-activity`
+//! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8, SVSB-AREQ15,
+//! § Configuration).
 //!
 //! ```toml
 //! [tui.status-bar]
-//! template = "{halts} {cost} {cost-rate} {spacer} {context} {leader}"
+//! template = "{leader} {help:90} {spacer} {model} {cost:20} {context} {repo-stats.ci:10}"
 //! template-activity = "{cost} {spacer} {context} {switch}"
-//! drop-order = ["repo-stats.ci", "cost-rate", "runway", "changes", "halts", "cost", "context"]
 //! ```
 //!
 //! A template is widget names in braces, in order, separated by spaces. A
 //! name is one of the built-in widgets ([`BUILT_IN_WIDGETS`]), `spacer` (at
 //! most twice: the left, centre and right groups of SVSB-AREQ14), or a
-//! contributed widget `<plugin-id>.<widget-id>`. This module
-//! is the one grammar: `config-core` reports a template's faults through it
-//! when a configuration layer loads (so `ah config` names the key and its
-//! file), and the session viewer parses the same text through it.
+//! contributed widget `<plugin-id>.<widget-id>`. A widget may carry its
+//! priority after a colon, an integer from 0 to 99 (SVSB-AREQ15): when the
+//! row is too narrow the lowest priority gives up its space first, so a
+//! higher priority is kept longer; without one a widget has its
+//! [`default_priority`]. This module is the one grammar: `config-core`
+//! reports a template's faults through it when a configuration layer loads
+//! (so `ah config` names the key and its file), and the session viewer parses
+//! the same text through it.
+//!
+//! The priorities replaced the `tiers` and `drop-order` keys (the operator's
+//! decision of 2026-12-02); [`take_retired_keys`] turns either into a fault
+//! that names the replacement.
 //!
 //! Whether a contributed name belongs to an enabled Extension is not known to
 //! the configuration loader; the viewer checks it against the widgets its
@@ -64,38 +71,48 @@ pub const TEMPLATE_KEYS: &[&str] = &[
     "template-activity",
 ];
 
-/// The key of `[tui.status-bar]` that holds the drop order.
-pub const DROP_ORDER_KEY: &str = "drop-order";
+/// The keys of `[tui.status-bar]` the priorities replaced (SVSB-AREQ15).
+pub const RETIRED_KEYS: &[&str] = &["tiers", "drop-order"];
 
-/// The key of `[tui.status-bar]` that overrides the shortcut widgets' tiers
-/// (SVSB-AREQ14).
-pub const TIERS_KEY: &str = "tiers";
+/// The highest priority a template entry may carry; the lowest is 0.
+pub const MAX_PRIORITY: u8 = 99;
 
-/// The built-in shortcut widgets, the ones with a tier (SVSB-AREQ14): the
-/// global `inbox`, `next`, `new` and `help`, the contextual `tools`,
-/// `switch` and `leader`, and `acp`, which takes the switch's place.
-pub const SHORTCUT_WIDGETS: &[&str] = &[
-    "inbox", "next", "new", "help", "tools", "switch", "acp", "leader",
+/// The default priority of a contributed widget (SVSB § "When the row is
+/// too narrow"): below every built-in indicator, above every shortcut.
+pub const CONTRIBUTED_PRIORITY: u8 = 45;
+
+/// The default priorities of the built-in widgets, the table of SVSB § "When
+/// the row is too narrow". They reproduce the drop order the row had before
+/// SVSB-AREQ15: the contextual shortcuts, then the global ones, then the
+/// indicators, the inbox widgets last of all.
+const DEFAULT_PRIORITIES: &[(&str, u8)] = &[
+    ("leader", 5),
+    ("tools", 10),
+    ("new", 20),
+    ("acp", 30),
+    ("switch", 35),
+    ("help", 40),
+    ("cost-rate", 50),
+    ("runway", 55),
+    ("shared", 60),
+    ("changes", 65),
+    ("halts", 70),
+    ("model", 75),
+    ("cost", 80),
+    ("context", 85),
+    ("next", 90),
+    ("inbox", 95),
 ];
 
-/// The tiers a shortcut widget may have: 1 (dropped last) to 3 (dropped
-/// first).
-pub const TIERS: std::ops::RangeInclusive<u8> = 1..=3;
-
-/// The tier `tiers = { <name> = <tier> }` gives the widget `name`, when the
-/// entry is valid: `name` a built-in shortcut widget or a contributed one
-/// (which becomes a shortcut), `tier` 1 to 3.
-pub fn parse_tier_entry(name: &str, tier: i64) -> Result<u8, String> {
-    if !SHORTCUT_WIDGETS.contains(&name) && !is_contributed_name(name) {
-        return Err(format!(
-            "`{name}` is not a shortcut widget (one of {}, or a contributed widget)",
-            SHORTCUT_WIDGETS.join(", ")
-        ));
-    }
-    u8::try_from(tier)
-        .ok()
-        .filter(|tier| TIERS.contains(tier))
-        .ok_or_else(|| format!("the tier of `{name}` is {tier}, not 1, 2 or 3"))
+/// The priority a widget named `name` has when its template entry writes
+/// none: a built-in widget's from the table, a contributed widget's
+/// [`CONTRIBUTED_PRIORITY`]; `None` for `spacer` and an unknown name.
+pub fn default_priority(name: &str) -> Option<u8> {
+    DEFAULT_PRIORITIES
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, priority)| *priority)
+        .or_else(|| is_contributed_name(name).then_some(CONTRIBUTED_PRIORITY))
 }
 
 /// One entry of a parsed template.
@@ -107,6 +124,27 @@ pub enum TemplateEntry {
     Contributed(String),
     /// `{spacer}`.
     Spacer,
+}
+
+/// One entry of a parsed template with the priority it wrote, if any
+/// (SVSB-AREQ15).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateItem {
+    /// The widget, or `{spacer}`.
+    pub entry: TemplateEntry,
+    /// The priority after the colon; `None` when the entry writes none.
+    pub priority: Option<u8>,
+}
+
+impl TemplateItem {
+    /// The priority the widget has: the one written, else its default.
+    /// `None` for `{spacer}`.
+    pub fn effective_priority(&self) -> Option<u8> {
+        self.priority.or_else(|| match &self.entry {
+            TemplateEntry::Spacer => None,
+            entry => default_priority(entry.name()),
+        })
+    }
 }
 
 impl TemplateEntry {
@@ -134,6 +172,11 @@ pub enum TemplateError {
     UnknownWidget(String),
     /// A third `{spacer}`: a row has three groups at most.
     ThirdSpacer,
+    /// A priority that is not an integer from 0 to 99, as written
+    /// (`{cost:100}`).
+    BadPriority(String),
+    /// A priority on `{spacer}`, which takes no space to give up.
+    SpacerPriority,
 }
 
 impl fmt::Display for TemplateError {
@@ -144,6 +187,11 @@ impl fmt::Display for TemplateError {
             Self::EmptyName => f.write_str("an empty `{}` names no widget"),
             Self::UnknownWidget(name) => write!(f, "unknown widget `{{{name}}}`"),
             Self::ThirdSpacer => f.write_str("`{spacer}` appears more than twice"),
+            Self::BadPriority(entry) => write!(
+                f,
+                "the priority of `{entry}` is not an integer from 0 to {MAX_PRIORITY}"
+            ),
+            Self::SpacerPriority => f.write_str("`{spacer}` takes no priority"),
         }
     }
 }
@@ -191,14 +239,26 @@ fn entry_for(name: &str) -> Result<TemplateEntry, TemplateError> {
     Err(TemplateError::UnknownWidget(name.to_string()))
 }
 
-/// Parse a template: widget names in braces, in order, separated by
-/// whitespace. A widget named twice is kept once, at its first place
-/// (SVSB-AREQ8, § Configuration); a third `{spacer}`, text outside braces
-/// or an unknown name is an error. An empty template is valid (an empty row).
-/// One `{spacer}` gives the two-group layout, two the three groups of
-/// SVSB-AREQ14.
-pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
-    let mut entries: Vec<TemplateEntry> = Vec::new();
+/// Parse a priority written after a widget's name: ASCII digits only, 0 to
+/// [`MAX_PRIORITY`].
+fn parse_priority(text: &str) -> Option<u8> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u8>().ok().filter(|priority| *priority <= MAX_PRIORITY)
+}
+
+/// Parse a template with each entry's priority (SVSB-AREQ15): widget names in
+/// braces, in order, separated by whitespace, each optionally followed by a
+/// colon and its priority (`{cost:80}`; spaces around the name, the colon
+/// and the number are allowed). A widget named twice is kept once, at its
+/// first place with the priority written there (SVSB-AREQ8, § Configuration);
+/// a third `{spacer}`, a priority on `{spacer}`, a priority out of 0 to 99,
+/// text outside braces or an unknown name is an error. An empty template is
+/// valid (an empty row). One `{spacer}` gives the two-group layout, two the
+/// three groups of SVSB-AREQ14.
+pub fn parse_prioritized_template(text: &str) -> Result<Vec<TemplateItem>, TemplateError> {
+    let mut items: Vec<TemplateItem> = Vec::new();
     let mut rest = text.trim_start();
     while !rest.is_empty() {
         let Some(after_open) = rest.strip_prefix('{') else {
@@ -208,17 +268,31 @@ pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
         let Some(close) = after_open.find('}') else {
             return Err(TemplateError::UnclosedBrace);
         };
-        let name = after_open[..close].trim();
+        let inside = &after_open[..close];
+        let (name, priority) = match inside.split_once(':') {
+            None => (inside.trim(), None),
+            Some((name, priority)) => (name.trim(), Some(priority.trim())),
+        };
         let entry = entry_for(name)?;
+        let priority = match priority {
+            None => None,
+            Some(_) if entry == TemplateEntry::Spacer => {
+                return Err(TemplateError::SpacerPriority);
+            }
+            Some(written) => Some(
+                parse_priority(written)
+                    .ok_or_else(|| TemplateError::BadPriority(format!("{{{name}:{written}}}")))?,
+            ),
+        };
         if entry == TemplateEntry::Spacer {
-            if entries.iter().filter(|known| **known == TemplateEntry::Spacer).count()
+            if items.iter().filter(|known| known.entry == TemplateEntry::Spacer).count()
                 >= MAX_SPACERS
             {
                 return Err(TemplateError::ThirdSpacer);
             }
-            entries.push(entry);
-        } else if !entries.contains(&entry) {
-            entries.push(entry);
+            items.push(TemplateItem { entry, priority });
+        } else if !items.iter().any(|known| known.entry == entry) {
+            items.push(TemplateItem { entry, priority });
         }
         rest = &after_open[close + 1..];
         // Entries are separated by whitespace: `{a}{b}` or `{a}x` is text
@@ -232,23 +306,50 @@ pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
             }
         }
     }
-    Ok(entries)
+    Ok(items)
 }
 
-/// Parse one drop-order entry: a built-in widget or a contributed one, by
-/// name without braces. `spacer` takes no space to give up and is unknown
-/// here.
-pub fn parse_drop_order_name(name: &str) -> Result<TemplateEntry, TemplateError> {
-    match entry_for(name.trim())? {
-        TemplateEntry::Spacer => Err(TemplateError::UnknownWidget(SPACER.to_string())),
-        entry => Ok(entry),
-    }
+/// [`parse_prioritized_template`] without the priorities: the entries in
+/// order.
+pub fn parse_template(text: &str) -> Result<Vec<TemplateEntry>, TemplateError> {
+    parse_prioritized_template(text).map(|items| items.into_iter().map(|item| item.entry).collect())
 }
 
-/// The faults of the `[tui.status-bar]` template, tier and drop-order keys
-/// of one configuration layer `json`, as `(dotted key, problem)` pairs: each
-/// template that does not parse, each tier that names no shortcut widget or
-/// is not 1 to 3, and each drop-order entry that names no widget. Values of the wrong type are the schema's to report.
+/// The problem [`take_retired_keys`] reports for a retired `key`.
+fn retired_problem(key: &str) -> String {
+    format!(
+        "tui.status-bar.{key} is no longer read: give each widget a priority in the template \
+         instead, e.g. {{tools:10}} (a higher priority is kept longer)"
+    )
+}
+
+/// Remove the retired `tiers` and `drop-order` keys from the
+/// `[tui.status-bar]` table of one configuration layer `json`, returning a
+/// `(dotted key, problem)` fault for each, whatever its value
+/// (SVSB-AREQ15, § Configuration). The keys are removed so that the schema,
+/// which no longer knows them, does not report the same key again as an
+/// unexpected one: the fault that names the replacement is the one the user
+/// needs.
+pub fn take_retired_keys(json: &mut serde_json::Value) -> Vec<(String, String)> {
+    let Some(section) = json
+        .get_mut("tui")
+        .and_then(|tui| tui.get_mut("status-bar"))
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Vec::new();
+    };
+    RETIRED_KEYS
+        .iter()
+        .filter(|key| section.remove(**key).is_some())
+        .map(|key| (format!("tui.status-bar.{key}"), retired_problem(key)))
+        .collect()
+}
+
+/// The faults of the `[tui.status-bar]` template keys of one configuration
+/// layer `json`, as `(dotted key, problem)` pairs: each template that does not
+/// parse (an unknown name, a third `{spacer}`, text outside braces, a bad
+/// priority). Values of the wrong type are the schema's to report, and the
+/// retired keys [`take_retired_keys`]'s.
 ///
 /// The problem quotes the offending widget name: SVSB-AREQ8 requires the
 /// error to name it, and a widget name is not a secret.
@@ -260,43 +361,17 @@ pub fn layer_faults(json: &serde_json::Value) -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    let mut faults = Vec::new();
-    for key in TEMPLATE_KEYS {
-        if let Some(text) = section.get(*key).and_then(serde_json::Value::as_str) {
-            if let Err(error) = parse_template(text) {
-                faults.push((
-                    format!("tui.status-bar.{key}"),
-                    format!("the template is rejected: {error}"),
-                ));
-            }
-        }
-    }
-    if let Some(tiers) = section.get(TIERS_KEY).and_then(serde_json::Value::as_object) {
-        for (name, tier) in tiers {
-            // A tier of the wrong type is the schema's to report.
-            if let Some(tier) = tier.as_i64() {
-                if let Err(problem) = parse_tier_entry(name, tier) {
-                    faults.push((
-                        format!("tui.status-bar.{TIERS_KEY}.{name}"),
-                        format!("the tier is rejected: {problem}"),
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(names) = section.get(DROP_ORDER_KEY).and_then(serde_json::Value::as_array) {
-        for (index, name) in names.iter().enumerate() {
-            if let Some(name) = name.as_str() {
-                if let Err(error) = parse_drop_order_name(name) {
-                    faults.push((
-                        format!("tui.status-bar.{DROP_ORDER_KEY}.{index}"),
-                        format!("the drop order is rejected: {error}"),
-                    ));
-                }
-            }
-        }
-    }
-    faults
+    TEMPLATE_KEYS
+        .iter()
+        .filter_map(|key| {
+            let text = section.get(*key)?.as_str()?;
+            let error = parse_template(text).err()?;
+            Some((
+                format!("tui.status-bar.{key}"),
+                format!("the template is rejected: {error}"),
+            ))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -386,24 +461,116 @@ mod tests {
         }
     }
 
+    /// M16 (SVSB-AREQ15): a widget's priority after a colon.
     #[test]
-    fn a_tier_names_a_shortcut_widget_and_is_one_to_three() {
-        assert_eq!(parse_tier_entry("tools", 2), Ok(2));
-        assert_eq!(parse_tier_entry("repo-stats.ci", 3), Ok(3));
-        assert!(
-            parse_tier_entry("cost", 1).is_err(),
-            "an indicator has no tier"
-        );
-        assert!(parse_tier_entry("help", 0).is_err());
-        assert!(parse_tier_entry("help", 4).is_err());
-        let json = serde_json::json!({
-            "tui": { "status-bar": { "tiers": { "tools": 2, "context": 1, "next": 9 } } }
-        });
-        let keys: Vec<String> = layer_faults(&json).into_iter().map(|(key, _)| key).collect();
+    fn m16_priority_grammar() {
+        let item = |entry: TemplateEntry, priority: Option<u8>| TemplateItem { entry, priority };
         assert_eq!(
-            keys,
-            ["tui.status-bar.tiers.context", "tui.status-bar.tiers.next"]
+            parse_prioritized_template(
+                "{cost:80} { context : 7 } {repo-stats.ci:0} {spacer} {help} {cost:3}"
+            )
+            .unwrap(),
+            vec![
+                item(TemplateEntry::BuiltIn("cost"), Some(80)),
+                item(TemplateEntry::BuiltIn("context"), Some(7)),
+                item(
+                    TemplateEntry::Contributed("repo-stats.ci".to_string()),
+                    Some(0)
+                ),
+                item(TemplateEntry::Spacer, None),
+                item(TemplateEntry::BuiltIn("help"), None),
+            ],
+            "a widget named twice keeps its first priority"
         );
+        assert_eq!(
+            parse_prioritized_template("{inbox:99}").unwrap()[0].priority,
+            Some(99)
+        );
+        let bad = |text: &str| parse_prioritized_template(text).unwrap_err();
+        for (text, written) in [
+            ("{cost:100}", "{cost:100}"),
+            ("{cost:-1}", "{cost:-1}"),
+            ("{cost:x}", "{cost:x}"),
+            ("{cost:}", "{cost:}"),
+            ("{cost:+5}", "{cost:+5}"),
+            ("{cost:1:2}", "{cost:1:2}"),
+        ] {
+            assert_eq!(
+                bad(text),
+                TemplateError::BadPriority(written.to_string()),
+                "{text}"
+            );
+        }
+        assert_eq!(bad("{spacer:3}"), TemplateError::SpacerPriority);
+        assert_eq!(
+            bad("{cost:100}").to_string(),
+            "the priority of `{cost:100}` is not an integer from 0 to 99"
+        );
+        assert_eq!(
+            bad("{bogus:3}"),
+            TemplateError::UnknownWidget("bogus".to_string())
+        );
+    }
+
+    /// M16 (SVSB-AREQ15): the default priorities of § "When the row is too
+    /// narrow", and an entry's effective priority.
+    #[test]
+    fn m16_default_priorities() {
+        let order: Vec<&str> = {
+            let mut names: Vec<&str> = BUILT_IN_WIDGETS.to_vec();
+            names.sort_by_key(|name| default_priority(name).expect("every built-in has one"));
+            names
+        };
+        assert_eq!(
+            order,
+            [
+                "leader",
+                "tools",
+                "new",
+                "acp",
+                "switch",
+                "help",
+                "cost-rate",
+                "runway",
+                "shared",
+                "changes",
+                "halts",
+                "model",
+                "cost",
+                "context",
+                "next",
+                "inbox"
+            ]
+        );
+        assert_eq!(default_priority("ops.deploy"), Some(CONTRIBUTED_PRIORITY));
+        assert_eq!(default_priority("spacer"), None);
+        assert_eq!(default_priority("bogus"), None);
+        let items = parse_prioritized_template("{cost} {cost-rate:1} {spacer}").unwrap();
+        let effective: Vec<_> = items.iter().map(TemplateItem::effective_priority).collect();
+        assert_eq!(effective, [Some(80), Some(1), None]);
+    }
+
+    /// M16 (SVSB-AREQ15): the retired keys are taken out of the layer, each
+    /// with a fault naming the replacement, whatever their value.
+    #[test]
+    fn m16_retired_keys_are_taken_with_a_fault() {
+        let mut json = serde_json::json!({
+            "tui": { "status-bar": {
+                "template": "{cost} {spacer} {context}",
+                "tiers": { "tools": 2 },
+                "drop-order": "cost",
+            }}
+        });
+        let faults = take_retired_keys(&mut json);
+        let keys: Vec<&str> = faults.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["tui.status-bar.tiers", "tui.status-bar.drop-order"]);
+        assert!(faults.iter().all(|(_, problem)| problem.contains("a priority in the template")));
+        assert_eq!(
+            json,
+            serde_json::json!({ "tui": { "status-bar": { "template": "{cost} {spacer} {context}" } } })
+        );
+        assert!(take_retired_keys(&mut json).is_empty());
+        assert!(take_retired_keys(&mut serde_json::json!({ "tui": 3 })).is_empty());
     }
 
     #[test]
@@ -412,8 +579,8 @@ mod tests {
             "tui": { "status-bar": {
                 "template": "{halts} {nope}",
                 "template-activity": "{spacer} {spacer} {spacer}",
-                "template-post-record": "{halts} {spacer} {context}",
-                "drop-order": ["cost-rate", "spacer", "x.y", "zap"],
+                "template-post-record": "{halts:70} {spacer} {context}",
+                "template-native-live": "{halts:700}",
             }}
         });
         let faults = layer_faults(&json);
@@ -425,16 +592,14 @@ mod tests {
                     "the template is rejected: unknown widget `{nope}`".to_string()
                 ),
                 (
+                    "tui.status-bar.template-native-live".to_string(),
+                    "the template is rejected: the priority of `{halts:700}` is not an integer \
+                     from 0 to 99"
+                        .to_string()
+                ),
+                (
                     "tui.status-bar.template-activity".to_string(),
                     "the template is rejected: `{spacer}` appears more than twice".to_string()
-                ),
-                (
-                    "tui.status-bar.drop-order.1".to_string(),
-                    "the drop order is rejected: unknown widget `{spacer}`".to_string()
-                ),
-                (
-                    "tui.status-bar.drop-order.3".to_string(),
-                    "the drop order is rejected: unknown widget `{zap}`".to_string()
                 ),
             ]
         );

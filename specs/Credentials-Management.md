@@ -127,6 +127,43 @@ Credentials can be optionally encrypted at rest using AES-256-GCM:
 - **Key rotation**: Support for credential re-encryption with new keys
 - **Backup compatibility**: Encrypted files can be safely backed up and restored
 
+### Under a test run
+
+The OS keyring (the macOS login Keychain, the Windows Credential Manager, the
+Linux Secret Service) belongs to the user's session, and a test's temporary
+`HOME` or `AH_HOME` does not isolate it. A test that reads it takes the
+developer's own login; one that writes it leaves items behind in it. So, under
+a test run (`NEXTEST`, `AH_TEST_HARNESS` or a non-empty `AH_TEST_SUITE_RUN_ID`,
+the markers of `ah_domain_types::test_harness::under_test_run_with`), no Agent
+Harbor process touches the OS keyring:
+
+- Code that keeps a secret uses its file store under the test's `AH_HOME`
+  instead: the chat-history and daemon database keys their key file, the
+  Linux proxy CA its `ca-key.pem`, Extensions sessions their session file
+  store, Claude login rotation the credentials file.
+- Code that reads an agent's login from the keyring (Claude, Antigravity,
+  Cursor, Goose imports; a browser's Safe Storage password) finds nothing
+  there and falls through to the agent's credential files, as on a host with
+  no keyring.
+- Code that has no file store (enrolling the vault's OS-keychain unlock, the
+  macOS proxy CA key) fails, and the error says why: "refused under a test
+  run: the OS keyring is the developer's own".
+
+The refusal is decided in one place for each keyring backend: installing the
+process-wide native `keyring_core` store (`ah_vault::install_native_keystore`,
+which every vault, chat-history, proxy CA and Extensions use passes through),
+the agents' keyring reader (`ah_agents::os_keyring::SystemKeyring`), the proxy
+CA store factory (`ah_proxy_ca_custody::os_store`), and the few direct
+`security` and Secret Service reads. Two variables lift it, each only for the
+process that sets it:
+
+- `AH_TEST_OS_KEYRING=1`: a test that exercises a keyring backend itself.
+- `AH_TEST_ISOLATED_OS_STORE=1`: a harness that gave the process a private
+  store (a login Keychain in the test's own `HOME`, a Secret Service on a
+  private session bus), which is the test's own, not the developer's.
+
+No harness exports either variable to a whole suite.
+
 ## CLI Commands
 
 ### `ah credentials add <agent> [name]`

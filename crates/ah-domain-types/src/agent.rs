@@ -369,6 +369,20 @@ impl std::fmt::Display for AgentSoftwareParseError {
 impl std::error::Error for AgentSoftwareParseError {}
 
 impl AgentSoftware {
+    /// The keys that interrupt the agent's current turn in its own terminal
+    /// and keep it at its prompt ("Esc to interrupt"), which its recorder
+    /// types when the session is interrupted (`specs/REST-Service/API.md`
+    /// § Interrupt the Current Turn). `None` for an agent whose interrupt is
+    /// not known: it is not interrupted rather than sent a guess (Ctrl-C
+    /// ends some agents).
+    #[must_use]
+    pub fn interrupt_keys(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Claude | Self::Codex => Some(b"\x1b"),
+            _ => None,
+        }
+    }
+
     /// Get the CLI argument string for this agent software (lowercase)
     pub fn cli_arg(&self) -> &'static str {
         match self {
@@ -2770,6 +2784,26 @@ impl AgentCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only an agent whose interrupt is known gets keys: Escape for Claude
+    /// Code and Codex ("Esc to interrupt"); every other agent, the generic
+    /// ACP one included, gets none (`specs/REST-Service/API.md` § Interrupt
+    /// the Current Turn).
+    ///
+    /// @tag ah-domain-types agents
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[test]
+    fn only_agents_with_a_known_interrupt_have_interrupt_keys() {
+        assert_eq!(AgentSoftware::Claude.interrupt_keys(), Some(&b"\x1b"[..]));
+        assert_eq!(AgentSoftware::Codex.interrupt_keys(), Some(&b"\x1b"[..]));
+        for none in [
+            AgentSoftware::Acp,
+            AgentSoftware::Gemini,
+            AgentSoftware::Copilot,
+        ] {
+            assert_eq!(none.interrupt_keys(), None, "{none:?}");
+        }
+    }
 
     #[test]
     fn acp_launch_command_string_round_trips_all_argument_boundaries() {

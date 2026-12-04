@@ -40,6 +40,7 @@
 //! disk.
 
 pub mod declared;
+pub mod test_isolation;
 pub mod vault_join;
 
 use std::path::PathBuf;
@@ -458,6 +459,12 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
 
     let mut desired: Vec<(String, &SessionEntry)> = Vec::with_capacity(sessions.len());
     for session in sessions {
+        // A test run's daemon never enrolls with a server off this host
+        // (`test_isolation`), whatever session its store holds.
+        if let Some(refusal) = test_isolation::refusal_under_test(&session.server) {
+            warn!(component = "ah-fleet-reconcile", server = %session.server, "{refusal}");
+            continue;
+        }
         match derive_name_from_server(&session.server) {
             Ok(name) => desired.push((name, session)),
             Err(err) => {

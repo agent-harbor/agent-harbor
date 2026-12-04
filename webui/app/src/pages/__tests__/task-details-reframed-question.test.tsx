@@ -245,20 +245,17 @@ describe('a reframed question on the task page', () => {
     expect(screen.getByTestId('instructions-input').getAttribute('placeholder')).not.toBe(
       'Message the Manager',
     );
-    // The Manager's TUI and LLM views (the page reads only the focused
-    // session's terminal and traffic): a link to the fork's own task page,
-    // and none of another session's content.
+    // The Manager's TUI view is its own terminal, opened the first time the
+    // column shows it (task-details-per-session-viewers.test.tsx covers its
+    // LLM view and the one xterm and socket per session).
     fireEvent.click(manager());
-    for (const view of ['terminal', 'raw-llm'] as const) {
-      const host = transcript.querySelector<HTMLElement>(`[data-session-view="${view}"]`)!;
-      const link = within(host).getByTestId('open-session-page') as HTMLAnchorElement;
-      expect(link.tagName).toBe('A');
-      expect(link.getAttribute('href')).toBe(`/tasks/${STAND_IN_MANAGER_SESSION}`);
-      expect(link.textContent).toBe('Open the Manager');
-      expect(host.querySelector('[data-testid="terminal-panel"]')).toBeNull();
-      expect(host.querySelector('.xterm, [data-exchange-id]')).toBeNull();
-      expect(host.textContent).toBe('This view of the Manager is on its own page.Open the Manager');
-    }
+    expect(transcript.querySelector('[data-session-view="terminal"]')).toBeNull();
+    fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
+    const tui = await within(transcript).findByTestId('manager-view-terminal');
+    const panel = await within(tui).findByTestId('terminal-panel');
+    expect(panel.getAttribute('data-session-id')).toBe(STAND_IN_MANAGER_SESSION);
+    expect(within(tui).queryByTestId('open-session-page')).toBeNull();
+    fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     fireEvent.click(asker());
     // Switching back shows the same Manager viewer, not a new one.
     fireEvent.click(manager());
@@ -286,7 +283,17 @@ describe('a reframed question on the task page', () => {
     const fixture = reframedFixture();
     renderPage({ ...fixture, centerView: 'terminal' }, { openFeedbackId: REFRAMED });
     const slot = await screen.findByTestId('embedded-session-viewer-slot');
-    const panel = await screen.findByTestId('terminal-panel');
+    // The asker's terminal (the column shows the Manager's own beside it).
+    const askerPanel = () =>
+      document.querySelector<HTMLElement>(
+        `[data-testid="terminal-panel"][data-session-id="${fixture.session.id}"]`,
+      );
+    const panel = await waitFor(() => {
+      expect(askerPanel()).not.toBeNull();
+      return askerPanel()!;
+    });
+    // Both sessions' xterms exist before counting.
+    await waitFor(() => expect(terminals.created).toBe(2));
     const feed = screen.getByTestId('center-view-activity-host');
     // The form shows the asker: the column's viewer is in it, not a copy.
     await waitFor(() => expect(slot.contains(feed)).toBe(true));
@@ -317,7 +324,9 @@ describe('a reframed question on the task page', () => {
       await waitFor(() => expect(host.hasAttribute('inert')).toBe(false));
     }
     expect(slot.contains(panel)).toBe(true);
-    expect(document.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(1);
+    // One terminal per session: the asker's in the form, the Manager's in the column.
+    expect(document.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(2);
+    expect(slot.querySelectorAll('[data-testid="terminal-panel"]')).toHaveLength(1);
     expect(screen.getByTestId('center-view-activity-host')).toBe(feed);
     expect(terminals.created).toBe(created);
     // The form closes: the viewer goes back to the column, on the column's view.
@@ -326,7 +335,7 @@ describe('a reframed question on the task page', () => {
     await waitFor(() => expect(home.contains(panel)).toBe(true));
     expect(home.contains(feed)).toBe(true);
     expect(screen.getByTestId('center-view-terminal').hasAttribute('inert')).toBe(false);
-    expect(screen.getByTestId('terminal-panel')).toBe(panel);
+    expect(askerPanel()).toBe(panel);
     expect(terminals.created).toBe(created);
   });
 

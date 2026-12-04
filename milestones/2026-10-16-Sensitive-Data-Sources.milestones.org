@@ -2957,13 +2957,21 @@ and FSA8's import code are changed only after asking fsa-mgr.
 - [-] Remove =build_session_blind_index=, the HMAC blind-index tables
   (=chat_blind_index=, =history_blind_index=), the BM25-over-blind-index
   ranker and the encrypted FTS snapshot (=chat_fts_snapshots=), with a
-  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. Remaining: ranking from the index (the BM25 over decrypted candidates stays until then).
+  migration that drops them (SQLite; PostgreSQL: see the open question). — SQLite, 2026-12-02: no blind token, HMAC table or snapshot is written or read; the retired tables are dropped at open when under 64 MiB (=chat_history::retired_tables=), else by the offline step. 2026-12-03: chat-history search (=ChatSessionStore::search= and the structured search) ranks from the index (SDS-AREQ16); the BM25 over decrypted candidates remains only in the SDS8 store and the PostgreSQL chat store. Remaining: coding-session search onto the same ranking (SDS-AREQ16), after the operator's answer on the class weights and PostgreSQL.
 - [x] Search served from FTS5 inside the encrypted databases: the segment
   index, option (b) (=words= + =full-trigrams=) by default; the chat-history
   candidate rule no longer checks blind-index tokens. — 2026-12-02: =record_candidates= is the segment lookup alone.
 - [x] =ah chat-history search= moved onto the FTS5 store only. — It opens =history.sqlite= (=Fts5HistoryStore=); the SDS8 store answers only in-memory databases, by a bounded scan.
 - [x] The import path simplified: an imported or indexed session writes its
   payload and segments only, no blind tokens. — 2026-12-02: no tokens are computed for an imported or indexed session.
+- [-] One ranking for chat-history and coding-session search (SDS-AREQ16,
+  approved 2026-12-03): filters first on plaintext columns, every word
+  verified by the index, score = sum of the best FTS5 =bm25()= per word
+  (title 3, substring-only half), ties by recency then id, only the hits
+  returned decompressed; it replaces the session index's tiered
+  =index_rank=. — Chat history done 2026-12-03 (SQLite). Coding sessions:
+  asked fsa-mgr 2026-12-03 how the created-first preference and federated
+  tier are kept, and how PostgreSQL (no =bm25()=) scores.
 - [x] The supported query operators written into the spec for HSS (phrases,
   prefixes, substrings through trigrams, no regular expressions, typo
   tolerance only as suggestions with =vocabulary-trigrams=). Done in the spec
@@ -3018,3 +3026,35 @@ and FSA8's import code are changed only after asking fsa-mgr.
   file: crates/ah-local-db/tests/sds30_blind_index_dropped.rs
   description: Small retired tables are dropped; tables over the threshold are kept and reported with a size of at least the threshold.
   status: passing 2026-12-02 (Linux)
+- test_name: the_filters_apply_before_any_record_is_decompressed
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: A provider filter excludes a record whose payload frame cannot be decompressed, and the search succeeds without reading it.
+  status: passing 2026-12-03 (Linux)
+- test_name: only_the_returned_hits_are_decompressed
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: With limit 1, the title match is returned and the lower-ranked record, whose payload cannot be decompressed, is never read; the hit's turn and snippet hold the word.
+  status: passing 2026-12-03 (Linux)
+- test_name: a_record_missing_a_query_word_is_not_a_hit
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: Of two records, only the one holding both query words is a hit.
+  status: passing 2026-12-03 (Linux)
+- test_name: the_title_weighs_more_than_the_body
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: The same word in a title ranks above it in a body of a more recent record; both scores are positive.
+  status: passing 2026-12-03 (Linux)
+- test_name: a_substring_only_match_ranks_after_a_word_match
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: A record holding the word ranks above a more recent one holding it only inside a longer word, which is still a hit.
+  status: passing 2026-12-03 (Linux)
+- test_name: without_full_trigrams_a_substring_only_word_finds_nothing
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: With the words table only, a substring-only record is not found.
+  status: passing 2026-12-03 (Linux)
+- test_name: ties_go_to_the_most_recent_record_then_the_id
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: Equal records order by recency, then id, with equal scores.
+  status: passing 2026-12-03 (Linux)
+- test_name: the_structured_search_ranks_from_the_index_too
+  file: crates/ah-local-db/tests/sds30_ranking_from_index.rs
+  description: The structured search's provider filter excludes an unreadable record unread, and with limit 1 the lower-ranked unreadable record is never read.
+  status: passing 2026-12-03 (Linux)

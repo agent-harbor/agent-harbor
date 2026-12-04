@@ -4225,7 +4225,9 @@ async fn run_passthrough_usage_feed(
                 }
             } => match record {
                 Some(record) => {
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers": a hole in the remote
+                    // proxy's numbers is passed on as a gap marker first.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4275,7 +4277,8 @@ async fn run_passthrough_usage_feed(
             } => match record {
                 Some(record) => {
                     remote_quiet_since = tokio::time::Instant::now();
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers", as above.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4693,6 +4696,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -10603,10 +10611,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
-    let terminal_status = settle_terminal_status(
+    // A supervised session's exit 0 is published as a wait for the manager
+    // (Agent Session Supervision SS-15): the wait's events precede the status.
+    let terminal_end = settle_terminal_status(
         result.exit_status.code,
         result.exit_status.signaled,
         passthrough_stopped_because.get().copied(),
+        args.supervision.serves_supervised_launch(),
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
@@ -10615,11 +10626,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
-        let event = SessionEvent::status(
-            terminal_status,
-            chrono::Utc::now().timestamp_millis() as u64,
-        );
-        forwarder.send(event, "terminal status event").await;
+        for event in terminal_end.events(chrono::Utc::now().timestamp_millis() as u64) {
+            forwarder.send(event, "terminal status event").await;
+        }
     }
     if let Some(forwarder) = event_forwarder {
         forwarder.finish().await;
@@ -11832,6 +11841,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Inbound answers for a parked native-TUI question: a human's (M14) or the
     // Manager's, each tagged with who gave it.
     let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
+    // `InterruptTurn` from the task manager: type the agent's interrupt keys
+    // (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    let (tm_interrupt_tx, mut tm_interrupt_rx) = mpsc::unbounded_channel::<()>();
+    let interrupt_keys = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(|software| software.interrupt_keys());
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11973,6 +11990,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
                         answer: tm_answer_tx.clone(),
+                        interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
                 ))
@@ -13815,6 +13833,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // `recv_until_closed`.
     let mut tm_inject_open = true;
     let mut tm_answer_open = true;
+    let mut tm_interrupt_open = true;
     let mut tm_signal_open = true;
     let mut session_resize_open = true;
     let mut silence_event_open = true;
@@ -14620,6 +14639,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    // An interrupt of the agent's turn: its interrupt keys, typed as a
+                    // person's ("Esc to interrupt"). An agent with none is not sent a
+                    // guess; the task manager does not send one for it.
+                    interrupt = recv_until_closed(&mut tm_interrupt_rx, &mut tm_interrupt_open, "task manager interrupt") => {
+                        if interrupt.is_some() {
+                            match interrupt_keys {
+                                Some(keys) => {
+                                    debug!("interrupting the agent's turn with its interrupt keys");
+                                    write_operator_input(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        OperatorInputSource::Human,
+                                        keys,
+                                    );
+                                }
+                                None => {
+                                    warn!("an interrupt of the turn arrived for an agent with no known interrupt keys; nothing was typed");
+                                }
+                            }
+                        }
+                    }
                     // Stop/terminate signals coming from task manager (dashboard Stop button).
                     sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
                         if let Some(sig) = sig {
@@ -14858,7 +14899,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
-                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                // LRC-AREQ1, "Record numbers": a hole in the
+                                // remote proxy's numbers is written as a gap
+                                // marker first.
+                                for event in usage_feed.offer_remote(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                             }
@@ -15339,15 +15383,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                                 }
 
-                                let terminal_status = settle_terminal_status(code, signaled, recorder_stop, terminal_status_sink.as_ref());
+                                // A supervised session's exit 0 is published as a wait for
+                                // the manager (Agent Session Supervision SS-15): the wait's
+                                // events precede the status.
+                                let terminal_end = settle_terminal_status(code, signaled, recorder_stop, args.supervision.serves_supervised_launch(), terminal_status_sink.as_ref());
                                 // Send exit status event if SSE streaming is enabled
                                 if daemon_client.daemon.is_some() {
-                                    let status_event = SessionEvent::status(
-                                        terminal_status,
-                                        recorder_event_timestamp(),
-                                    );
-                                    if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
-                                        warn!("Failed to send exit status event: {}", e);
+                                    for status_event in terminal_end.events(recorder_event_timestamp()) {
+                                        if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
+                                            warn!("Failed to send exit status event: {}", e);
+                                        }
                                     }
                                 }
 
@@ -16282,7 +16327,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         )
         .await
         {
-            if let Some(event) = usage_feed.offer_proxy(record) {
+            for event in usage_feed.offer_remote(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
         }
@@ -18313,6 +18358,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()

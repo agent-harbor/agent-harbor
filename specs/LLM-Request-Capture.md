@@ -2674,7 +2674,16 @@ compaction delivers each record once, live.
     proxies that send it; both go in one pin. The previous rule keeps a proxy
     that reaches an older hub from losing records, at the cost of the numbers.
   - **The hub** stores and forwards `seq` with the record and keeps no other
-    state for it.
+    state for it. On its session event stream the record carries `seq` and the
+    capture session that scopes it (`captureSessionId`), both copied from the
+    post's item (what a proxy put in those fields of the record itself is
+    replaced). The two are keys of the record's JSON form only, like
+    `contextWindowTokens`: the record's SSZ layout is frozen
+    ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union),
+    rule 2), and no SSZ path needs them, because the reader of the
+    numbers is the recorder, which takes the hub's JSON stream and passes on
+    only records and `gap` markers. The recording, the daemon and the live
+    view see no numbers.
   - **The reader**, per capture session:
     - a `seq` past the next one expected is a hole: it records the missing
       range and marks the session's figures partial (`source: gap`) from the
@@ -2686,7 +2695,11 @@ compaction delivers each record once, live.
       record, counts it once by its request id, and marks the figures partial
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
-- **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
+- **Reconnecting to the hub's stream**: the hub decides that it does not
+  serve a session with at most one database read, so the refusals a
+  recorder's retries draw cost the hub little (M2f of the Status Row plan:
+  each refusal took four pooled connections, and on 2026-12-02 the fleet hub
+  answered about 1,270 slow ones an hour). The hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
   announces the capture session, and for a session it never serves. A stream
   it served ends when the hub restarts, or when a session with no row loses

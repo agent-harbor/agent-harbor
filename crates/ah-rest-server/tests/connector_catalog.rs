@@ -210,8 +210,8 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
         .expect("docusign-pandadoc-legal");
     let legal_policy = legal.connector_policy.as_ref().expect("policy");
     assert_eq!(legal_policy.department, "legal");
-    // The PandaDoc writes (M6 S2) route to `legal.approve`; the DocuSign
-    // writes are in no tier until their slice.
+    // The PandaDoc writes (M6 S2) and the DocuSign writes (M6 S3a) route to
+    // `legal.approve`.
     let legal_writes: Vec<(&str, &str)> = legal_policy
         .write_gated_tools
         .iter()
@@ -222,6 +222,8 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
         [
             ("pandadoc.documents.create_from_template", "legal.approve"),
             ("pandadoc.documents.send", "legal.approve"),
+            ("docusign.envelopes.create_draft", "legal.approve"),
+            ("docusign.envelopes.send", "legal.approve"),
         ]
     );
     assert_eq!(
@@ -234,6 +236,8 @@ async fn test_list_extensions_by_saas_connector_category_serves_the_builtin_conn
     assert_eq!(legal_mode.values, ["read-only", "write-gated"]);
     let legal_executor: Vec<&str> =
         legal.executor_credentials.iter().map(|c| c.name.as_str()).collect();
+    // `docusign-write-oauth` arrives with M6 S3b, not with the DocuSign
+    // writes of S3a.
     assert_eq!(legal_executor, ["pandadoc-write-oauth"]);
 
     // A connector with no write tier yet has a fixed mode.

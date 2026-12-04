@@ -839,7 +839,11 @@ async fn e2e_gateway_reads_the_session_policy_logs_reads_and_fails_closed() {
     assert_eq!(record["session"], "session-e2e");
     assert_eq!(record["extension"], "stripe-finance");
     assert_eq!(record["tool"], "stripe.balance.get");
-    assert_eq!(record["capability"], "payments.read");
+    // Its tool capability (Department SaaS Connectors § "Capability sets").
+    assert_eq!(
+        record["capability"],
+        "payments.read.stripe_finance.stripe_balance_get"
+    );
     assert_eq!(record["tier"], "read_only");
     assert_eq!(record["context"], "session");
     assert_eq!(record["effect"], "unattended");

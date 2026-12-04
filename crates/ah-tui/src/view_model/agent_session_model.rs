@@ -273,7 +273,7 @@ pub struct AgentSessionViewModel {
 
     /// The live recorder's relay notice, shown at the left of the footer while
     /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
     /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
@@ -506,7 +506,7 @@ impl AgentSessionViewModel {
     }
 
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// `template-activity`, `drop-order`; SVSB-AREQ8).
+    /// `template-activity`; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
