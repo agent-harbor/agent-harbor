@@ -397,9 +397,11 @@ transaction. Every team-management route therefore follows the same shape:
    removal, workspace move or enrollment revoke that matches no row answers
    **404**, never a silent 204 or 200. Creating a team is one
    `INSERT … ON CONFLICT (org_id, slug) DO NOTHING`, and a suppressed row is a 409.
-5. **Commit, then audit.** The transaction commits before the
-   `admin_audit_log` write. An early refusal drops the transaction, which rolls
-   it back.
+5. **Audit inside the transaction.** The `admin_audit_log` row is inserted
+   inside the transaction, so the change and its audit commit or roll back
+   together
+   ([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)).
+   An early refusal drops the transaction, which rolls it back.
 
 The workspace list and the workspace move (`GET /api/v1/orgs/:org_id/workspaces`,
 `PATCH …/workspaces/:workspace_id/team`) follow the same contract. The request
