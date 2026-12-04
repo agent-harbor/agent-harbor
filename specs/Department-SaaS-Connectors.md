@@ -2379,8 +2379,14 @@ These are recorded in the milestone file.
 > decisions (D1, X2, X3, D2 to D4 and D6 to D10 in M8; platform decisions 15
 > to 25), each approved 2026-11-29 by operator (relayed by fm-mgr) and marked
 > where it applies. Nothing here is built except the launch predicate of
-> item 6 (✓, M8 slice A, 2026-11-29) and the connector tool gateway's hold
-> of item 7 (✓, M8 slice C, 2026-11-29). The governing text is the platform's
+> item 6 (✓, M8 slice A, 2026-11-29), the connector tool gateway's hold
+> of item 7 (✓, M8 slice C, 2026-11-29), and, of item 8, the remote REST
+> hand-off and `ah agent start` against a server delivering the Extension
+> selection, capping the bundle at 1 MiB (D4), and refusing a session under
+> a third-party grant a remote REST target, with or without `--executor`
+> (D2) (✓, M8 slice B1, 2026-12-02); the hosted placement's delivery (D3) is not built, so a
+> start with `--executor` sends its selection to the server, whose hosted
+> placement still uses it only for the assembled prompt. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
 > approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
@@ -2527,6 +2533,12 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
    approved with this subsection). In that confinement the connector's server
    receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
+   ✓ The profile, its own conformance artifact and the router's rule are built
+   (M8 slice D, 2026-12-04): `ah_sandbox::grant_router::select_third_party_confinement`
+   selects `_v2` only for an approved call whose frozen binding list is not
+   empty, the gate matches `profile_name` exactly, and an approved call without
+   a passing `_v2` artifact is refused, never fallen back. ☐ No approved call
+   runs in a `_v2` confinement yet (slice I).
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service, and its approved calls
    are the only connector requests the session can cause. The REST server's
@@ -6971,7 +6983,9 @@ the built-ins) and the same expansion
    cross-service (item 7). Their calls reach a SaaS account only as approved
    calls, which bind the connector's credentials in that service (item 6;
    operator, 2026-11-28 (relayed by fm-mgr)). M8 also makes every hand-off that starts the session elsewhere
-   deliver the selection or refuse the task (item 8), so the selection is
+   deliver the selection or refuse the task (item 8; ✓ built for the remote
+   REST hand-off and `ah agent start` against a server, with D2 and D4 on
+   them, M8 slice B1; the hosted placement is not), so the selection is
    never dropped on the way, for a connector or any other Extension: a hosted
    placement sends it unresolved for the executor to resolve at
    `ExecuteAgent`, a delivered bundle is at most 1 MiB, and a session under a
