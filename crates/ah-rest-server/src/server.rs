@@ -2516,6 +2516,12 @@ impl Server {
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
             )
+            // Persistent-Agents.md § Seeding a session: a seed's read of its
+            // parent's account handoff, authorized as the AHR download is.
+            .route(
+                "/sessions/:id/account-handoff",
+                get(handlers::sessions::get_session_account_handoff),
+            )
             // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
             // into one session, or every candidate.
             .route(

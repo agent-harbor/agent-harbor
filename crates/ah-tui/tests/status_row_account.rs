@@ -1664,3 +1664,121 @@ async fn no_default_template_names_the_runway_and_a_template_that_omits_it_omits
         row_of(80, 2, "0 halts prevented", "0% ctx")
     );
 }
+
+// ---------------------------------------------------------------------------
+// The cost popup's account rows (M16, SVSB-AREQ17)
+// ---------------------------------------------------------------------------
+
+/// A figure as the cost popup draws it: its content is 52 columns wide (the
+/// popup's 56 less the border and the padding).
+fn cost_figure(label: &str, value: &str) -> String {
+    let used = label.chars().count() + value.chars().count();
+    format!("{label}{}{value}", " ".repeat(52 - used))
+}
+
+/// Open the cost popup as the operator does: the leader, then `$`.
+fn open_cost_popup(session: &mut SwitchableSession, agent: &mut Vec<u8>) {
+    press(session, leader(), agent);
+    press(session, key(KeyCode::Char('$')), agent);
+    assert!(session.cost_popup_open(), "leader $ opens the cost popup");
+}
+
+/// M16 (SVSB-AREQ17, the operator's decision of 2026-12-02): the runway
+/// leaves the default row, and the cost popup names the account in use, its
+/// limits and their resets in two rows right below its checkbox. With the
+/// default template (no runway), the viewer still reads the account's limits
+/// from the hub: `Account` reads the account that served the latest request
+/// with its plan, `Limits` the 5-hour and weekly windows with their use and
+/// reset. A click on `Account` opens the account popup in place of the cost
+/// popup. A limited window reads `limited` in the error color. Without a hub
+/// the `Account` row stands alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m16_cost_popup_names_the_account_its_limits_and_resets() {
+    let mut log = TestLog::new("m16_cost_popup_names_the_account_its_limits_and_resets");
+    let short = ah_account_limits_hub::dense::short_duration;
+    let (hub, addr) = start_hub().await;
+    hub.serve_limits(vec![Served::Binding.account("work-api")]);
+    hub.serve_picker(picker_accounts());
+    let mut session = live_session(Some(addr), StatusBarLayout::default());
+    let mut agent = Vec::new();
+    // The default row names no runway (SVSB-AREQ17).
+    let row = status_row(&mut session, 120, HEIGHT);
+    assert!(!row.contains('\u{27f3}'), "{row:?}");
+
+    open_cost_popup(&mut session, &mut agent);
+    let account_line = cost_figure("Account", "work-api \u{b7} max_20x");
+    let limits_line = cost_figure(
+        "Limits",
+        &format!(
+            "5h 62%, resets {} \u{b7} week 31%, resets {}",
+            short(160 * MINUTE_MS),
+            short(4560 * MINUTE_MS)
+        ),
+    );
+    let buffer = row_until_popup(&mut session, |lines| {
+        lines.iter().any(|line| *line == limits_line.trim_end())
+    })
+    .await;
+    let lines = body_lines(&session, &buffer);
+    log.line(format!("binding: {lines:#?}"));
+    assert!(lines[0].ends_with("] Show real cost"), "{lines:#?}");
+    assert_eq!(lines[1], account_line.trim_end());
+    assert_eq!(lines[2], limits_line.trim_end());
+
+    // A click on the Account row opens the account popup in its place.
+    let body = session
+        .status_popup()
+        .and_then(|popup| popup.layout())
+        .and_then(|layout| layout.body)
+        .expect("the cost popup's content box");
+    click(&mut session, body.x + 2, body.y + 1, &mut agent);
+    assert!(
+        session.account_popup_open(),
+        "the Account row opens the account popup"
+    );
+    assert!(!session.cost_popup_open());
+    press(&mut session, key(KeyCode::Esc), &mut agent);
+
+    // A limited window: `limited`, in the error color.
+    hub.serve_limits(vec![Served::Limited.account("work-api")]);
+    open_cost_popup(&mut session, &mut agent);
+    // Too wide for one row, each window takes its own.
+    let limited_line = cost_figure(
+        "Limits",
+        &format!("5h limited, resets {}", short(70 * MINUTE_MS)),
+    );
+    let weekly_line = cost_figure("", &format!("week 31%, resets {}", short(4560 * MINUTE_MS)));
+    let buffer = row_until_popup(&mut session, |lines| {
+        lines.iter().any(|line| *line == limited_line.trim_end())
+    })
+    .await;
+    let lines = body_lines(&session, &buffer);
+    log.line(format!("limited: {lines:#?}"));
+    assert_eq!(lines[2], limited_line.trim_end());
+    assert_eq!(lines[3], weekly_line.trim_end());
+    let body = session
+        .status_popup()
+        .and_then(|popup| popup.layout())
+        .and_then(|layout| layout.body)
+        .expect("the cost popup's content box");
+    let limits_row = body.y + 2;
+    let value_x = (body.x..body.x + body.width)
+        .find(|x| buffer[(*x, limits_row)].symbol() == "5")
+        .expect("the limits value");
+    assert_eq!(
+        buffer[(value_x, limits_row)].fg,
+        Theme::default().error,
+        "a limited window's value is in the error color"
+    );
+    press(&mut session, key(KeyCode::Esc), &mut agent);
+
+    // Without a hub the Account row stands alone, and it opens nothing.
+    let mut local = live_session(None, StatusBarLayout::default());
+    let mut local_agent = Vec::new();
+    open_cost_popup(&mut local, &mut local_agent);
+    let buffer = draw(&mut local, 120, TALL);
+    let lines = body_lines(&local, &buffer);
+    log.line(format!("no hub: {lines:#?}"));
+    assert_eq!(lines[1], cost_figure("Account", "work-api").trim_end());
+    assert!(!lines[2].starts_with("Limits"), "{lines:#?}");
+}

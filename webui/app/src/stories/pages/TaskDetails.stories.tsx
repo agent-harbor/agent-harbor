@@ -1232,6 +1232,42 @@ export const AccountSwitchRefused: Story = {
   },
 };
 
+/**
+ * The spending popup open over a session with an account (SVSB-AREQ17, WPAR-AREQ1): right
+ * below Show real cost, the account in use with its plan and its 5-hour and weekly limits with
+ * their resets; a click on the account opens the account popup in the spending popup's place.
+ */
+export const SpendPopupAccount: Story = {
+  tags: ['account'],
+  render: () =>
+    page(
+      withStandInAccount(
+        withSpendByModel(defaultTaskDetailsFixture(), []),
+        defaultStandInAccount(),
+      ),
+      {
+        taskListVisible: false,
+        filesVisible: false,
+        usagePopup: 'cost',
+      },
+    ),
+  play: async () => {
+    await expect(await screen.findByTestId('cost-popup', {}, SLOW)).toBeVisible();
+    const name = await screen.findByTestId('cost-popup-account-name', {}, SLOW);
+    await expect(name).toHaveTextContent('work-api · max_20x');
+    await waitFor(
+      () =>
+        expect(screen.getByTestId('cost-popup-limits').textContent).toMatch(
+          /^5h 62%, resets 2h\d+m\u00a0· week 31%, resets 3d4h$/,
+        ),
+      SLOW,
+    );
+    await userEvent.click(name);
+    await expect(await screen.findByTestId('account-popup', {}, SLOW)).toBeVisible();
+    await expect(screen.queryByTestId('cost-popup')).toBeNull();
+  },
+};
+
 // ---------------------------------------------------------------------------
 // A call ringing over the page (specs/WebUI-PRD.md § Incoming Calls,
 // WCALL-AREQ1): the shell's ring toast over the task page, from the calls
