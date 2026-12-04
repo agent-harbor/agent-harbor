@@ -29,17 +29,21 @@ answer back.
 ## Keys
 
 `[[agent-config.hooks]]` is an array of tables, merged by concatenation across
-layers (system first). Each entry:
+layers (system first). An `id` is unique within one layer; an entry whose `id`
+(explicit or default) is that of a lower layer's entry replaces it whole, in its
+place in the order, and an entry of only `id` and `enabled` is a toggle that
+removes (`false`) or restores (`true`) it. The default `id` is `h-` and the
+FNV-1a hash of the entry. Each entry:
 
-| Key                 | Type                                                                                          | Meaning                                                                                                                    |
-| ------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `id`                | string                                                                                        | Stable identifier, unique across the merged list (`ah config --explain` reports duplicates). Default: a hash of the entry. |
-| `event`             | neutral event name                                                                            | Required. See below.                                                                                                       |
-| `matcher`           | neutral tool name or glob over them                                                           | For tool events: which tools (`edit`, `shell`, `mcp:github:*`). Absent: every tool.                                        |
-| `command`           | array of strings (argv) or string (run by the [command execution shell](../Configuration.md)) | Required.                                                                                                                  |
-| `timeout-secs`      | integer, default `60`                                                                         |                                                                                                                            |
-| `on-failure`        | `allow` \| `block`, default `allow`                                                           | What a crash or timeout of the command means on a blocking event.                                                          |
-| `agents`, `enabled` | as for commands                                                                               |                                                                                                                            |
+| Key                 | Type                                                                                          | Meaning                                                                                                                                                                                                                         |
+| ------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                | string                                                                                        | Stable identifier, unique within a layer (a duplicate is a fault of the layer); a higher layer's entry with the same `id` replaces it. Default: a hash of the entry.                                                            |
+| `event`             | neutral event name                                                                            | Required. See below.                                                                                                                                                                                                            |
+| `matcher`           | neutral tool name or glob over them                                                           | For tool events only (`pre-tool-use`, `post-tool-use`, `post-tool-use-failure`, `permission-request`): which tools (`edit`, `shell`, `mcp:github:*`). A glob outside `mcp:` must match a neutral tool name. Absent: every tool. |
+| `command`           | array of strings (argv) or string (run by the [command execution shell](../Configuration.md)) | Required.                                                                                                                                                                                                                       |
+| `timeout-secs`      | integer, default `60`                                                                         |                                                                                                                                                                                                                                 |
+| `on-failure`        | `allow` \| `block`, default `allow`                                                           | What a crash or timeout of the command means on a blocking event.                                                                                                                                                               |
+| `agents`, `enabled` | as for commands                                                                               |                                                                                                                                                                                                                                 |
 
 ### Neutral events
 

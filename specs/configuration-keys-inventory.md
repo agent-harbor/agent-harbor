@@ -267,6 +267,59 @@ Precedence: for ordinary resolution the standard layer precedence applies (CLI/`
 
 **Subsystem Config Type**: `ExtensionsConfig` (with nested `ExtensionsTrustConfig`)
 
+### 4c-sac. Shared Agent Configuration (ah-config-types, config-core, ah-cli crates)
+
+**Primary Crates**: `ah-config-types` (`agent_config`: the per-layer schema, its validation and
+`resolve_agent_config`), `config-core` (loads and validates each layer, `Resolved::agent_config`),
+`ah-cli` (`agent_config_consent`: the consent store lookup and the `--explain-security` block)
+(SAC-M1)
+
+Every key is **task-scoped**. The section is merged by its own resolver, not the generic deep
+merge; every key, type and merge rule is specified in
+[Shared-Agent-Configuration/](Shared-Agent-Configuration/README.md), which this list indexes
+rather than restates:
+
+- `agent-config.commands.<name>.*` (`description`, `prompt`, `prompt-file`, `argument-hint`,
+  `arguments`, `model`, `subagent`, `agents`, `enabled`, `required`) - user-defined slash
+  commands; `prompt` is **security-critical** when it uses `!{…}`
+  - **Sources**: Shared-Agent-Configuration/Commands.md § Keys, § Template language
+- `agent-config.instructions.*` (`text`, `files`, `agents-md`, `inherit`) and
+  `agent-config.rules.<name>.*` (`text`, `file`, `apply`, `paths`, `description`, `agents`,
+  `enabled`, `required`)
+  - **Sources**: Shared-Agent-Configuration/Instructions-and-Rules.md § Keys
+- `agent-config.skills.<name>.*` (`path`, `enabled`, `required`) and
+  `agent-config.mcp-servers.<name>.*` (`type`, `url`, `command`, `args`, `env`, `headers`,
+  `enabled`, `required`); `command` and `url` are **security-critical**
+  - **Sources**: Shared-Agent-Configuration/README.md § Skills and MCP servers
+- `agent-config.subagents.<name>.*` (`description`, `prompt`, `prompt-file`, `tools`,
+  `disallowed-tools`, `read-only`, `model`, `effort`, `max-turns`, `skills`, `mcp-servers`,
+  `agents`, `enabled`, `required`)
+  - **Sources**: Shared-Agent-Configuration/Subagents.md § Keys
+- `[[agent-config.hooks]]` (`id`, `event`, `matcher`, `command`, `timeout-secs`, `on-failure`,
+  `agents`, `enabled`) - **security-critical**
+  - **Sources**: Shared-Agent-Configuration/Hooks.md § Keys
+- `agent-config.permissions.*` (`allow`, `ask`, `deny`, `approval-mode`, `strict`) -
+  **security-critical**, monotonic
+  - **Sources**: Shared-Agent-Configuration/Permissions.md § Keys, § Merge and trust
+- `agent-config.effort`, `agent-config.agents.<agent>.{model,effort}`,
+  `agent-config.model-tiers.<tier>.<agent>`, `agent-config.env.<NAME>` (**security-critical**),
+  `agent-config.context.{ignore,respect-gitignore}`, `agent-config.telemetry`,
+  `agent-config.auto-memory`, `agent-config.commit-attribution`,
+  `agent-config.ui.{theme,notifications,status-line}` (user layers only)
+  - **Sources**: Shared-Agent-Configuration/Session-Settings.md
+
+The security-critical classes are `ah_config_types::policy_floor::SecurityCriticalKey`'s
+`AgentConfig*` entries. A repository or workspace layer's value of one is withheld until the user
+consents (the `HookConsentStore` record `branch.post-create` uses), except `deny` and `ask` rules,
+a stricter `approval-mode` and `strict = true`, which apply at once; under a third-party grant such
+values are refused (`third_party_repo_agent_config_forbidden`, `third_party_repo_hook_forbidden`).
+
+- **CLI**: `ah config <key> --explain` (the layer of each item), `ah config --explain-security`
+  (each security-critical value and its consent state); ☐ `ah agent-config preview`,
+  `ah <agent> --show-agent-config` ([CLI/agent-config.md](CLI/agent-config.md), SAC-M2)
+
+**Subsystem Config Type**: `AgentConfigSection` (per layer) → `AgentConfigResolution` (effective)
+
 ### 4d. Project Materializers (ah-config-types, ah-project-materializer, ah-cli crates)
 
 **Primary Crates**: `ah-config-types`, `ah-project-materializer`, `ah-cli`
