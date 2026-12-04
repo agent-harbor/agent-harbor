@@ -312,17 +312,24 @@ Operator requirement (2026-11-30), verbatim: "schema flattens are acceptable
 only during development. Once we reach production, the practice should be
 outlawed."
 
-Stated as an outcome: a database of a production deployment keeps its
-lineage for as long as it exists. It reaches every later schema through
-forward migrations, and no build, tool, flag or variable resets it as
-`retired`. A deployment is production because its configuration declares it
-so, not because of what its database holds, and its database keeps that
-record. The flatten of DBISO-AREQ17 stays available only for lineages that no
-production deployment runs. Rationale: a flatten resets every database of the
-lineage it retires, and a production database holds live tenant data that a
-reset would leave only in a renamed copy. Observed: `ah-migrate` refuses to
-reset a database of a production deployment, with no override, and flatten
-registration refuses to retire a genesis a production deployment runs
+Stated as an outcome: a production database keeps its lineage for as long as
+it exists. It reaches every later schema through forward migrations, and no
+build, tool, flag or variable resets it as `retired`. Two kinds of database
+are production. A hosted deployment's database is production because the
+deployment's configuration declares it so, not because of what the database
+holds, and the database keeps that record. The local stores of a released
+build (`daemon.sqlite`, `state.db`) are production once a production release
+of their lineage has shipped, on every machine that runs one. The flatten of
+DBISO-AREQ17 stays available only until the first production release of its
+lineage ships. From then on the lineage's PostgreSQL and SQLite roots are both
+listed in `production_geneses.toml`, and every store of that lineage, hosted
+or on a user's machine, moves only by forward migrations. Rationale: a flatten
+resets every database of the lineage it retires; a production database holds
+live tenant data, and a released build's local stores hold the user's own
+history, which a reset would leave only in a quarantined copy. Observed:
+`ah-migrate` refuses to reset a database of a production deployment, with no
+override; flatten registration refuses to retire a listed genesis; and the
+commit a production release ships from lists the SQLite root's genesis
 (DBISO-M10).
 
 ### Retired areqs
