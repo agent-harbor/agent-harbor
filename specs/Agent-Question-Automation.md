@@ -522,6 +522,13 @@ timeline, measured from the moment it entered the inbox:
   with the draft injected as its recommendation; `--auto-answer` remains the hard
   gate, and a category outside it is never answered, whatever the timer says. The
   `continue` action stays always allowed, as `ConsentBoundary` already makes it.
+- **`auto` answers what the specs settle at once.** With `time-to-answer = auto`, a
+  draft whose confidence is `settled-by-spec`
+  ([Draft answer](Manager-Agent-Invocations.md#-draft-answer)), in a category `auto-answer` permits, is
+  sent as soon as it is prepared; every other draft waits as for `10m`.
+  `ConsentBoundary` stays the hard floor: `auto` shortens the wait, never what may be
+  answered. ☐ Not implemented: FM6 of
+  [the Fleet and Campaign Manager plan](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org).
 - **Timing modes compose.** `time-to-answer` is the `elapsed` arm of
   `--auto-answer-timing`. Under `cache-deadline` the answer fires at the cache
   deadline minus the fire margin instead, when that deadline applies; under
@@ -538,7 +545,7 @@ timeline, measured from the moment it entered the inbox:
 | ------------------------------- | ----------------------------------------------------------------- | ------------------------------ | -------------- |
 | `manager.auto-draft`            | `--auto-draft <comma-set>` / `AH_AUTO_DRAFT`                      | category set, as `auto-answer` | engine-derived |
 | `manager.time-to-prepare-draft` | `--time-to-prepare-draft <DURATION>` / `AH_TIME_TO_PREPARE_DRAFT` | duration or `off`              | `1m`           |
-| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration or `off`              | `10m`          |
+| `manager.time-to-answer`        | `--time-to-answer <DURATION>` / `AH_TIME_TO_ANSWER`               | duration, `off`, or `auto`     | `10m`          |
 
 All three are precedence-participating, with defaults applied after the layers merge,
 and are carried per task on `CreateTaskRequest` beside `autoAnswer`
