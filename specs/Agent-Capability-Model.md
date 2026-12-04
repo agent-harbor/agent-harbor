@@ -1,10 +1,55 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-07-06
+last_updated: 2026-12-02
 ---
 
 # Agent Capability Model
+
+## Authoritative Requirements
+
+Namespace `ACM`.
+
+### ACM-AREQ1: Every new upstream release of a supported agent is tested and adapted automatically `[status:approved]`
+
+With no person starting it, a maintenance process detects each new release of a
+supported agent as soon as it is published, runs it through Agent Harbor's
+real-agent tests, and proposes the adaptations it needs for full support (the
+capability records, fixtures and recognizers), or reports why it cannot be
+fully supported. A release in use never drops to lesser support (a lower
+notification tier, a refused feature) unreported.
+
+Rationale: support must not lag upstream releases; § "Automated
+Capability-Model Upkeep CI Workflow" is the design this makes mandatory.
+
+Observed when it holds: a release newer than every one the records cover gets a
+tracking record, a real-agent test run and either a proposed adaptation or a
+reported refusal, without a person starting them; a release in use outside the
+verified ranges is reported.
+
+<a id="acm-areq2"></a>
+
+### ACM-AREQ2: The model records which status-row facts an agent shows on its own screen `[status:approved]`
+
+Approved by the operator on 2026-12-02 (decision 2 of the status-row
+campaign). For each supported agent and version, the capability model records
+which of the facts Agent Harbor's session status row shows the agent already
+prints on its own screen: its model, the session's cost, the spending rate,
+the context occupancy and the account's limits or runway. The terminal
+session viewer hides a built-in widget whose fact the session's agent shows
+([Session-Viewer-Status-Bar.md → SVSB-AREQ16](Session-Viewer-Status-Bar.md#svsb-areq16))
+by asking this record, never by a case of its own for an agent. The upkeep
+workflow of ACM-AREQ1 checks the record for each new release. agy shows its
+model.
+
+Rationale: the row should not repeat what the agent's screen already says, and
+what an agent's screen says changes with its releases, which is what this model
+tracks.
+
+Observed when it holds: the record lists `model` for agy and nothing for Claude
+Code; an agy session's native view has no model widget while a Claude Code
+session's has one; a release whose screen gains or loses one of these facts
+gets a facet-diff line from the upkeep check.
 
 ## Summary
 
@@ -176,6 +221,55 @@ Claude Code — Permission modes; [4] Gemini CLI — Plan mode / configuration; 
 for the upkeep workflow to capture from a real captured version; the question-tool cells
 are grounded in the existing captured fixtures via the M9/M11 registry.
 
+<a id="screen-facts"></a>
+
+## Status-Row Facts on the Agent's Screen
+
+Serves: ACM-AREQ2.
+
+The **screen-facts facet** records, per `(agent, version-scope)`, which of
+Agent Harbor's status-row facts the agent's own TUI shows. It is a facet of the
+agent, not of a mode: the facts are in the agent's footer whatever mode it is
+in. The facts are named as the status-row widgets that show them:
+
+| Fact        | Widget it hides (SVSB-AREQ16) | Shown by the agent when its screen has                             |
+| ----------- | ----------------------------- | ------------------------------------------------------------------ |
+| `model`     | `{model}`                     | the model's name, as served to it                                  |
+| `cost`      | `{cost}`                      | the session's cost in money                                        |
+| `cost-rate` | `{cost-rate}`                 | the spending rate in money per unit of time                        |
+| `context`   | `{context}`                   | the context window's occupancy (or what is left of it), as a share |
+| `runway`    | `{runway}`                    | the account's limit use, its reset or the time left before a limit |
+
+- **Lookup.** `screen_facts(agent, version)` answers the set of facts the
+  record holds for that version, by the version-scope rules of the question
+  registry (`Exact` wins over `From`; `Any` matches every version). A version
+  no entry covers, and an unknown version under `From` entries only, answer
+  **no record**, distinct from an empty set: the viewer hides nothing for
+  either, and the upkeep check reports a release in use with no record.
+- **Records** (`crates/ah-scenario-format/src/agent_question/screen_facts.rs`,
+  ☐ planned, M16 of the status-row plan), each citing the captured screen it
+  rests on:
+  - agy (`AntiGravity`): `model`, from `1.3.5` (its footer ends in the model
+    name, right-aligned: `? for shortcuts … gpt-6-astra`,
+    `crates/ah-agent-activity/tests/fixtures/idle-prompts/agy-idle.screen`).
+    Decided by the operator on 2026-12-02.
+  - Claude Code: no fact, `Any` (its footer is the permission mode line:
+    `⏵⏵ auto mode on (shift+tab to cycle)`, `claude-after-turn.screen`).
+  - Every other agent has no record yet. Codex, opencode and grok captures
+    show a model (`mock-model default`, `Build · mock-model`,
+    `grok-4.7 · always-approve`); their records wait for the upkeep check to
+    pin the versions those captures came from.
+- **The upkeep check.** The facet's recognizers read a captured screen as
+  text: `model` matches when the model name the scenario's replay provider
+  served appears on the screen, `cost` and `cost-rate` when a money figure
+  (`$` and a number, `/h` or `/min` for a rate) does, `context` when a
+  percentage next to the word `context` does, and `runway` when a limit's use
+  or reset does. For each captured screen of a version, a fact recognized
+  but not recorded, or recorded but not recognized, is a facet-diff line
+  (`agy 1.6.0: screen shows model, recorded: none`). Step (b) of the upkeep
+  workflow runs it on the new release's capture; the test suite runs it on
+  every checked-in capture with a known version.
+
 <a id="mode-events"></a>
 
 ## Scenario Mode-Transition Events (agent-restriction metadata)
@@ -222,8 +316,9 @@ with the scenario format's `_meta` extensibility) in one of two forms:
 - **explicit list** — `agents: [codex]` (or `exceptAgents: [...]`): only the listed
   agents execute the event; others skip it.
 - **capability predicate** — `requiresMode: plan` (the default for `enterPlanMode`):
-  an agent executes the event **iff** the capability model says it has that mode with a
-  non-`none` entry mechanism for the `(agent, version)` under test. This is the
+  an agent executes the event **iff** the capability model says it has that mode for the
+  `(agent, version)` under test, whatever its entry mechanism (an unknown or `none`
+  entry then fails at playback step 4, it is not skipped). This is the
   preferred form because it stays correct as the model is updated — no hand-maintained
   agent list.
 
@@ -318,10 +413,15 @@ breakages / behavior changes:
   new build to detect prompt/rendering changes;
 - mode-entry smoke checks — assert each recorded mode's **entry mechanism** still drives
   the agent into that mode (slash command still exists, flag still parsed, set_mode id
-  still valid).
+  still valid);
+- the **screen-facts check** (ACM-AREQ2,
+  [Status-Row Facts on the Agent's Screen](#screen-facts)) — the release's screen after
+  one turn against the replay provider, matched by the facet's recognizers against the
+  record.
 
 The output is a **diff signal**: which capability facets changed (a tool renamed or
-dropped, a new mode/slash command, a plan-gating change, a transport regression).
+dropped, a new mode/slash command, a plan-gating change, a transport regression, a
+status-row fact the agent's screen gained or lost).
 
 ### (c) Launch a coding-agent session to propose the model update
 

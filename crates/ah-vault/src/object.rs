@@ -183,6 +183,15 @@ pub enum ServiceCredentialKind {
     /// Opaque provider-native bearer token (`bearer_token`); the Figma PAT is
     /// the motivating example.
     BearerToken,
+    /// The long-lived material of an AWS provisioner (`aws_provisioner`; spelt
+    /// `aws-provisioner` in the contract and the CLI, which
+    /// [`Self::parse`] accepts too): an IAM user's access key, or a Roles
+    /// Anywhere certificate and key, from which `ah` mints each launch's
+    /// short-lived STS session (`specs/Cloud-VM-AWS-Account-Contract.md`,
+    /// AWC-AREQ2). It is never injected into a sandbox or a guest: the Extras
+    /// injector and the endpoint brokers refuse it
+    /// ([`Self::is_injectable`]).
+    AwsProvisioner,
 }
 
 impl ServiceCredentialKind {
@@ -192,7 +201,15 @@ impl ServiceCredentialKind {
             Self::ApiKey => "api_key",
             Self::OauthSubscription => "oauth_subscription",
             Self::BearerToken => "bearer_token",
+            Self::AwsProvisioner => "aws_provisioner",
         }
+    }
+
+    /// Whether a secret of this kind may be released to a sandbox or guest
+    /// (an Extra's `inject_as`, the connector broker). Only the minting
+    /// process may read an AWS provisioner's secret.
+    pub fn is_injectable(&self) -> bool {
+        !matches!(self, Self::AwsProvisioner)
     }
 
     /// Parse a snake_case token into a kind. Returns `None` for any spelling
@@ -202,6 +219,7 @@ impl ServiceCredentialKind {
             "api_key" => Some(Self::ApiKey),
             "oauth_subscription" => Some(Self::OauthSubscription),
             "bearer_token" => Some(Self::BearerToken),
+            "aws_provisioner" | "aws-provisioner" => Some(Self::AwsProvisioner),
             _ => None,
         }
     }
@@ -325,6 +343,14 @@ pub struct ObjectState {
     pub version: u64,
     /// Key epoch (Team-Key / UMK rotation generation). Starts at 1.
     pub epoch: u64,
+    /// The version the platform last confirmed this copy at: set when a push
+    /// is stored or a pulled copy is installed, and left alone by local writes,
+    /// which bump `version`. While it equals `version` the copy is the
+    /// platform's and a sync pass does not push it. `None` for an object never
+    /// synced, and for every object of a ledger written before the field
+    /// existed (each is pushed once more).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_version: Option<u64>,
 }
 
 impl ObjectState {
@@ -332,7 +358,14 @@ impl ObjectState {
         Self {
             version: 1,
             epoch: 1,
+            synced_version: None,
         }
+    }
+
+    /// Whether this copy changed locally since the platform last confirmed it
+    /// (or was never confirmed): what a sync pass pushes.
+    pub fn changed_since_sync(&self) -> bool {
+        self.synced_version != Some(self.version)
     }
 }
 
@@ -392,8 +425,25 @@ impl SyncState {
         match self.objects.get_mut(object_id) {
             Some(state) => state.version = version,
             None => {
-                self.objects.insert(object_id.to_string(), ObjectState { version, epoch: 1 });
+                self.objects.insert(
+                    object_id.to_string(),
+                    ObjectState {
+                        version,
+                        epoch: 1,
+                        synced_version: None,
+                    },
+                );
             }
+        }
+    }
+
+    /// Record that the platform holds this copy of `object_id` at `version`
+    /// (a push it stored, or a pull installed): the version, and that the copy
+    /// is in step with the platform until a local write bumps the version.
+    pub fn mark_synced(&mut self, object_id: &str, version: u64) {
+        self.set_version(object_id, version);
+        if let Some(state) = self.objects.get_mut(object_id) {
+            state.synced_version = Some(version);
         }
     }
 }

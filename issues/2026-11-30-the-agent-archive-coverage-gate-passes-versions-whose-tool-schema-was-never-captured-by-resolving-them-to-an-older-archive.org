@@ -1,0 +1,97 @@
+#+TITLE: The agent-archive coverage gate passes versions whose tool schema was never captured, by resolving them to an older archive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ a667d8cb1e
+  :area: scripts/check-agent-archive-coverage.py, scripts/capture-agent-archives.sh, crates/llm-api-proxy/src/request_recorder.rs, agent-requests/, specs/Agent-Request-Fixtures.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the llm-request-capture-active-proxy cluster, batch d057), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Agent-Request-Fixtures.md= § "Change-point corpus model (rolling
+  window)", at =a667d8cb1e=, before the change that accompanies this
+  record: "A version WITHOUT its own archive resolves to the change-point
+  archive at the *latest archived version =<== it*", and the coverage gate
+  "enforces three change-point invariants": resolvability, no redundancy and
+  no junk. Nothing records whether a version was ever captured.
+
+  The gate passes at =a667d8cb1e= although =agent-requests/claude-code/=
+  holds archives for 2.1.140, 2.1.141 and 2.1.142 only, while
+  =nix/agent-versions.nix= lists 61 claude-code versions up to 2.1.322. The
+  other 58 resolve to 2.1.142, and no committed artifact shows that any of
+  them was captured, or that its schema equals 2.1.142's. The change-point
+  pass (=project_change_points= in =request_recorder.rs=) skips a version
+  that has no captured =request.json=, so a failed or skipped capture looks
+  exactly like "unchanged". =capture-agent-archives.sh= exits non-zero on a
+  failed capture, but that is printed to the operator and recorded nowhere.
+
+* Expected
+
+  =specs/Agent-Request-Fixtures.md= (changed with this record): every
+  capture run records per version, in the committed
+  =agent-requests/<agent>/observations.json=, the version, the binary
+  digest, the adapter and wire, the outcome and the canonical =tools.json=
+  digest. A version without a =captured= record is unknown, never
+  unchanged, and the gate's fourth check, *observed*, fails unless every
+  in-window version has a =captured= record whose digest equals the archive
+  it resolves to (=cursor= exempt).
+
+* Evidence
+
+  Measured at agent-harbor =a667d8cb1e= (branch =agents=), on Linux, in a
+  plain checkout; nothing was built.
+
+  #+begin_example
+  $ python3 -I scripts/check-agent-archive-coverage.py; echo rc=$?
+  exempt: cursor — client-side tool schema; no wire-logged OpenAI/Anthropic tools request. Agreement asserted via ScenarioExpectation + proxy→AHR broadcast (session_file_agreement_cursor), not a request archive.
+  ok
+  rc=0
+  $ ls agent-requests/claude-code
+  2.1.140
+  2.1.141
+  2.1.142
+  v0.16.1-acp
+  #+end_example
+
+  Counting the =claude-code= list of =nix/agent-versions.nix= gives 61
+  in-window versions, from 2.1.140 to 2.1.322. Whether the 58 later ones
+  really share 2.1.142's schema is unknown: that is the defect.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim as written, kind =design=, severity medium,
+  and ran the gate with the same result. It found that the agreement test
+  (=session_file_ahr_agreement.rs=) fails only when no archive resolves at
+  all, never when the resolved schema was not observed.
+
+  Searched =issues/= at =a667d8cb1e= (live records, and the names of the 544
+  records deleted from it) for =change-point=, =archive coverage=,
+  =agent-requests=, =tools.json= and =capture-agent-archives=: no record of
+  this. Related, not the same:
+  =2026-11-14-side-call-catalogue-covers-only-the-captured-versions.org=.
+
+* Suggested direction
+
+  Have =capture-agent-archives.sh= append an observation line per version
+  (outcome included) and commit the file with the archives; teach
+  =check-agent-archive-coverage.py= the *observed* check. Seeding the file
+  needs one capture run over the window.
+
+* Related
+
+  - [[file:../specs/Agent-Request-Fixtures.md][Agent-Request-Fixtures.md]] § "Change-point corpus model (rolling window)".
+  - [[file:2026-11-14-side-call-catalogue-covers-only-the-captured-versions.org]]
+
+* Confirmation
+
+  Demonstrated by the run under =* Evidence=. The regression test owed with
+  the fix is a unit test of =check-agent-archive-coverage.py= over a
+  fixture tree: a window of three versions with an archive for the first
+  and a =captured= record for the first two only fails the *observed* check
+  for the third; the control, with all three recorded =captured= and equal
+  digests, passes. No expected-failure test was added here: the check does
+  not exist yet, so a test would assert a function that is not there.

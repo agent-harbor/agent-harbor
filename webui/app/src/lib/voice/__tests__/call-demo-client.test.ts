@@ -119,6 +119,17 @@ describe('createCallDemoClient', () => {
     });
   });
 
+  it('stages with the cascade when no talker is named (the default after window 4b)', () => {
+    const t = setup();
+    t.client.stage({ kind: 'urgent' });
+    expect(t.socket.sentJson()).toContainEqual({
+      type: 'stage',
+      kind: 'urgent',
+      delay_s: 0,
+      talker: 'cascade',
+    });
+  });
+
   it('stages an inbox call with its arm, and a plain call without one', () => {
     const t = setup();
     t.client.stage({ kind: 'urgent', talker: 'cascade', arm: 'long' });

@@ -24,7 +24,10 @@ describe('Plugin Protocol conformance (T0)', () => {
 
 describe('Version negotiation', () => {
   it('negotiates a newer minor DOWN to the host minor', () => {
-    expect(negotiate('1.6')).toEqual({ agreed: true, major: 1, minor: 5, version: '1.5' });
+    expect(negotiate('1.9')).toEqual({ agreed: true, major: 1, minor: 8, version: '1.8' });
+    expect(negotiate('1.8')).toEqual({ agreed: true, major: 1, minor: 8, version: '1.8' });
+    expect(negotiate('1.7')).toEqual({ agreed: true, major: 1, minor: 7, version: '1.7' });
+    expect(negotiate('1.6')).toEqual({ agreed: true, major: 1, minor: 6, version: '1.6' });
     expect(negotiate('1.5')).toEqual({ agreed: true, major: 1, minor: 5, version: '1.5' });
     expect(negotiate('1.4')).toEqual({ agreed: true, major: 1, minor: 4, version: '1.4' });
     expect(negotiate('1.3')).toEqual({ agreed: true, major: 1, minor: 3, version: '1.3' });

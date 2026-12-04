@@ -201,6 +201,9 @@ export default defineConfig({
         '**/draft-validation-after-interaction.spec.ts',
         '**/complete-rest-m1-task-details.spec.ts',
         '**/history-sidebar-filters.spec.ts',
+        // HSS4 (specs/Hub-Synced-Session-Search.md): the top bar's search box on the
+        // dashboard and task details, with GET /api/v1/search/sessions stubbed.
+        '**/session-search-box.spec.ts',
         // WebUI-PRD § Home (WHOME-AREQ1..WHOME-AREQ4, FM18): the conversation page,
         // its tree, the full-screen dashboard and the Send to dialog.
         '**/home-conversation.spec.ts',

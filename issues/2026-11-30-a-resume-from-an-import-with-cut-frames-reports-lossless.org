@@ -1,0 +1,69 @@
+#+TITLE: A resume from an import with cut frames reports lossless
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ f3138169ef
+  :area: crates/ah-cli/src/session_file_cmd.rs (=AhrReadCoverage::lossless=), specs/Fleet-Session-Archive.md §5
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the session-import-search-archive cluster, batch d063), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Fleet-Session-Archive.md= at =f3138169ef=: § "Upload format" cuts
+  the longest strings of a record over 32 MiB, ends each with a note, and
+  marks the frame =ah_import.truncated= ={original_bytes, original_sha256,
+  fields}=; § 5 lists a resume's coverage and says "The import is lossless
+  only when nothing was left out." The coverage list did not name cut frames,
+  and the verdict does not count them, so a resume from a frame whose values
+  were cut reports lossless.
+
+* Expected
+
+  =specs/Fleet-Session-Archive.md= §5 (changed with this record): the
+  coverage names the frames whose values the upload cut, and the import is
+  lossless only when nothing was left out or cut.
+
+* Evidence
+
+  Demonstrated by a search of the code at =f3138169ef= (branch =agents=).
+  Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -A4 "fn lossless" f3138169ef -- crates/ah-cli/src/session_file_cmd.rs
+  crates/ah-cli/src/session_file_cmd.rs:1382:    pub fn lossless(&self) -> bool {
+  crates/ah-cli/src/session_file_cmd.rs-1383-        self.raw_native_records == 0
+  crates/ah-cli/src/session_file_cmd.rs-1384-            && self.not_imported.is_empty()
+  crates/ah-cli/src/session_file_cmd.rs-1385-            && self.writer_losses.is_empty()
+  $ git grep -c "ah_import.truncated\|TRUNCATED_FIELD\|truncated" f3138169ef -- crates/ah-cli/src/session_file_cmd.rs; echo "exit $?"
+  exit 1
+  #+end_example
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  repository) rejected the claim as written (the loss is recorded per frame,
+  and keeping =converter_version= at 1 is justified) and upheld only this
+  part. It reaches only records over 32 MiB, hence low.
+
+  Searched =issues/= at =f3138169ef= (live and deleted names) for
+  =lossless=, =truncated=, =coverage= and =import=: no record of this.
+
+* Suggested direction
+
+  Count frames carrying =ah_import.truncated= in =AhrReadCoverage= and
+  include the count in =lossless()= and in the coverage report.
+
+* Related
+
+  - [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] § 3 "Upload format", § 5 "Resume".
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. A test is owed with the
+  fix, beside the =session_file_cmd= coverage tests: an AHR whose one frame
+  carries =ah_import.truncated= reports one cut frame and =lossless() ==
+  false=. The control is the same AHR without the marker, which is lossless.
+  No expected-failure test was added: Rust has no such marker and this host
+  has no Rust toolchain outside the dev shell.

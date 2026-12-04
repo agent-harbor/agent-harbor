@@ -47,6 +47,7 @@ use ah_rest_server::handlers::capability_policy::{
     get_capability_policy, get_session_capability_policy, patch_capability_policy,
     put_capability_policy,
 };
+use ah_rest_server::handlers::connector_catalog::ServedCapabilityRegistry;
 use ah_rest_server::handlers::login::run_login_request_expiry_sweep_at;
 use ah_rest_server::handlers::session_capabilities::{
     create_capability_grants, list_capability_grants, revoke_capability_grant,
@@ -154,7 +155,7 @@ fn make_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -2568,7 +2569,8 @@ async fn captcha_cover_is_the_sessions_own_grant_for_the_site_with_no_window() {
         ])
         .await;
     let db = harness.state.db.as_ref();
-    let registry = harness.state.capability_registry.as_ref();
+    let current = harness.state.capability_registry.current();
+    let registry = current.as_ref();
     let tenant = harness.tenant.clone();
     let cover = |session: String, site: &'static str, attempt: &'static str| {
         let tenant = tenant.clone();
@@ -3674,13 +3676,13 @@ async fn org_set_history_keeps_earlier_versions() {
     }
 }
 
-/// `POST /api/v1/extras/publish` takes an Extension declaring site packs
+/// `POST /api/v1/extensions/publish` takes an Extension declaring site packs
 /// through the same gates: outward it is refused until reviewed and approved
 /// and the registry receives nothing; the generic publish never writes it.
 #[tokio::test]
 async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
-    use ah_rest_api_contract::PublishExtraRequest;
-    use ah_rest_server::handlers::extras::publish_extra;
+    use ah_rest_api_contract::PublishExtensionRequest;
+    use ah_rest_server::handlers::extensions::publish_extra;
     let mut log = FailureLog::new("approval-requests", "rest-publish-site-pack");
     let home = scratch_home();
     let workspace = tempfile::tempdir().unwrap();
@@ -3694,7 +3696,7 @@ async fn rest_publish_of_a_site_pack_waits_for_the_gates() {
         Extension(AuthenticatedTenantPrincipal::default()),
         Caller::Agent(AGENT_TASK).sdk(),
         State(harness.state.clone()),
-        Json(PublishExtraRequest {
+        Json(PublishExtensionRequest {
             path: src.display().to_string(),
             requester: "person-1".into(),
             org_internal: false,
@@ -4268,8 +4270,15 @@ async fn session_reads_its_effective_policy_with_its_agent_credential() {
         .find(|op| op["capability"] == "pay")
         .expect("pay");
     assert_eq!(pay["effect"], "approval");
-    // No budgets, grants, profiles, limits or audit entries.
-    let text = read.to_string();
+    // No budgets, grants, profiles, limits or audit entries. Capability names
+    // are left out of the text searched: a tool capability names its tool
+    // (`contracts.diff.docusign_pandadoc_legal.legal_clauses_diff` holds
+    // "uses"), which is not a field of the answer.
+    let mut scrubbed = read.clone();
+    for op in scrubbed["operations"].as_array_mut().expect("operations") {
+        op["capability"] = serde_json::Value::Null;
+    }
+    let text = scrubbed.to_string();
     for absent in [
         "audit", "uses", "profiles", "limits", "ceiling", "grant", "seller-a",
     ] {
@@ -4521,7 +4530,7 @@ async fn policy_write_refuses_limits_that_cannot_apply() {
     let mut harness = Harness::new().await;
     // A registry with one connector read capability, as Department SaaS
     // Connectors registers them.
-    harness.state.capability_registry = Arc::new(
+    harness.state.capability_registry = Arc::new(ServedCapabilityRegistry::fixed(
         ah_rest_api_contract::CapabilityRegistry::steps()
             .with([ah_rest_api_contract::RegistryEntry {
                 name: "cms.posts.read".to_string(),
@@ -4533,9 +4542,12 @@ async fn policy_write_refuses_limits_that_cannot_apply() {
                 limit_fields: Vec::new(),
                 tiers: vec!["read_only".to_string()],
                 has_trigger_operation: true,
+                level: None,
+                member_of: None,
+                members: Vec::new(),
             }])
             .expect("registry"),
-    );
+    ));
     let admin = Caller::Person("operator");
     harness.person_holds(&admin_grants());
     for (effects, names) in [
@@ -4887,13 +4899,35 @@ async fn standard_preset_keeps_todays_behaviour() {
     let harness = Harness::new().await;
     let summaries = harness.capabilities_of("default").await;
     log.record(format_args!("{summaries:?}"));
-    // The registry also holds the connector capabilities
-    // (`policy_routes_accept_connector_capability_keys` checks their
-    // effects); this test is about the step capabilities.
-    assert_eq!(
-        summaries.len(),
-        Capability::ALL.len() + ah_extensions::connector_capability::CONNECTOR_CAPABILITIES.len()
+    // The registry also holds the connector capabilities: every top-level
+    // one, and the connector and tool capabilities the served connectors
+    // derive beneath it (`policy_routes_accept_connector_capability_keys`
+    // checks their effects); this test is about the step capabilities.
+    // Derived independently of the server: the step capabilities with the
+    // sets of the connectors the served store lists, built here.
+    let served = ah_rest_server::handlers::connector_catalog::served_extension_store();
+    let connectors = served
+        .layered()
+        .list_by_category(ah_extensions::SAAS_CONNECTOR_CATEGORY)
+        .entries;
+    let expected = ah_extensions::connector_capability::capability_set_registry(
+        connectors.iter().map(|entry| &entry.manifest),
+    )
+    .expect("the registry of the served connectors");
+    assert_eq!(summaries.len(), expected.entries().count());
+    assert!(
+        summaries.len()
+            > Capability::ALL.len()
+                + ah_extensions::connector_capability::CONNECTOR_CAPABILITIES.len(),
+        "the connector and tool capabilities are listed too"
     );
+    for top in ah_extensions::connector_capability::CONNECTOR_CAPABILITIES {
+        assert!(
+            summaries.iter().any(|summary| summary.entry.name == top.name),
+            "{} is listed",
+            top.name
+        );
+    }
     let steps: Vec<_> = summaries
         .iter()
         .filter(|summary| Capability::ALL.iter().any(|step| step.name() == summary.entry.name))
@@ -5536,6 +5570,17 @@ async fn seed_org_configuration_cap(harness: &Harness, cap: serde_json::Value) {
         .expect("seed the org configuration");
 }
 
+/// The tool capability of a Xero read: `ledger.read`'s, for the built-in
+/// `xero-accounting` connector's `xero.invoices.list`
+/// (`specs/Department-SaaS-Connectors.md` § "Capability sets").
+const XERO_READ_CAP: &str = "ledger.read.xero_accounting.xero_invoices_list";
+/// Another Xero read, under the same connector capability.
+const XERO_CONNECTIONS_CAP: &str = "ledger.read.xero_accounting.xero_connections_list";
+/// The tool capability of a QuickBooks read (`write_gated`).
+const QUICKBOOKS_READ_CAP: &str = "ledger.read.quickbooks_accounting.quickbooks_accounts_list";
+/// The tool capability of a Stripe read of the built-in `stripe-finance`.
+const STRIPE_READ_CAP: &str = "payments.read.stripe_finance.stripe_balance_get";
+
 /// The session-context effect and source of `capability`'s operation in
 /// `tier` (`None` for a step capability) in a `GET /api/v1/capabilities`
 /// listing.
@@ -5568,15 +5613,16 @@ async fn the_org_configuration_cap_reads_connector_keys_and_fails_closed_on_an_u
     let harness = Harness::new().await;
 
     // A connector key: `ledger.read` is capped to a person, the other
-    // read-tier reads keep `standard`'s `unattended`.
+    // read-tier reads keep `standard`'s `unattended`. A call's capability is
+    // its tool capability, which a cap on its set caps.
     seed_org_configuration_cap(
         &harness,
         serde_json::json!({ "ledger.read": { "effect": "approval" } }),
     )
     .await;
     let summaries = harness.capabilities_of("default").await;
-    let ledger = listed_effect(&summaries, "ledger.read", Some("read_only"));
-    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    let ledger = listed_effect(&summaries, XERO_READ_CAP, Some("read_only"));
+    let payments = listed_effect(&summaries, STRIPE_READ_CAP, Some("read_only"));
     log.record(format_args!(
         "connector key: ledger.read {ledger:?}; payments.read {payments:?}"
     ));
@@ -5602,7 +5648,7 @@ async fn the_org_configuration_cap_reads_connector_keys_and_fails_closed_on_an_u
     )
     .await;
     let summaries = harness.capabilities_of("default").await;
-    let payments = listed_effect(&summaries, "payments.read", Some("read_only"));
+    let payments = listed_effect(&summaries, STRIPE_READ_CAP, Some("read_only"));
     log.record(format_args!("unknown key: payments.read {payments:?}"));
     assert_eq!(payments.effect, ah_rest_api_contract::Effect::Approval);
     assert_eq!(
@@ -5642,7 +5688,8 @@ async fn the_captcha_cover_resolves_under_the_servers_registry() {
         .await
         .expect("unattended captcha solves");
     let session = harness.session().await;
-    let registry = harness.state.capability_registry.as_ref();
+    let current = harness.state.capability_registry.current();
+    let registry = current.as_ref();
     let db = harness.state.db.as_ref();
 
     seed_org_configuration_cap(
@@ -5797,27 +5844,49 @@ async fn policy_routes_accept_connector_capability_keys() {
     // The server's registry holds them.
     for name in ["cms.draft.create", "ledger.read", "docs.suggest.legal"] {
         assert!(
-            harness.state.capability_registry.get(name).is_some(),
+            harness.state.capability_registry.current().get(name).is_some(),
             "{name}"
         );
     }
     let summaries = harness.capabilities_of(WORKSPACE_A).await;
-    let cms_read = summaries
+    // A set's tiers are the union of its members'; its calls' effects are on
+    // its tool capabilities, one row per tier each.
+    let ledger_read = summaries
         .iter()
-        .find(|summary| summary.entry.name == "cms.read")
-        .expect("cms.read is listed");
-    assert_eq!(cms_read.entry.tiers, ["read_only", "write_gated"]);
-    let tiers: Vec<(Option<&str>, ah_rest_api_contract::Effect)> = cms_read
-        .effects
+        .find(|summary| summary.entry.name == "ledger.read")
+        .expect("ledger.read is listed");
+    assert_eq!(ledger_read.entry.tiers, ["read_only", "write_gated"]);
+    let tiers: Vec<(&str, Option<&str>, ah_rest_api_contract::Effect)> = summaries
         .iter()
-        .map(|row| (row.tier.as_deref(), row.session.effect))
+        .filter(|summary| {
+            [XERO_READ_CAP, QUICKBOOKS_READ_CAP].contains(&summary.entry.name.as_str())
+        })
+        .flat_map(|summary| {
+            summary.effects.iter().map(|row| {
+                (
+                    summary.entry.name.as_str(),
+                    row.tier.as_deref(),
+                    row.session.effect,
+                )
+            })
+        })
         .collect();
-    log.record(format_args!("cms.read under standard: {tiers:?}"));
+    log.record(format_args!(
+        "ledger.read's reads under standard: {tiers:?}"
+    ));
     assert_eq!(
         tiers,
         [
-            (Some("read_only"), ah_rest_api_contract::Effect::Unattended),
-            (Some("write_gated"), ah_rest_api_contract::Effect::Approval),
+            (
+                QUICKBOOKS_READ_CAP,
+                Some("write_gated"),
+                ah_rest_api_contract::Effect::Approval
+            ),
+            (
+                XERO_READ_CAP,
+                Some("read_only"),
+                ah_rest_api_contract::Effect::Unattended
+            ),
         ]
     );
 
@@ -5852,7 +5921,9 @@ async fn policy_routes_accept_connector_capability_keys() {
         .expect("a connector key is accepted by PATCH");
 
     // A registry of the step capabilities alone refuses the same keys.
-    harness.state.capability_registry = Arc::new(ah_rest_api_contract::CapabilityRegistry::steps());
+    harness.state.capability_registry = Arc::new(ServedCapabilityRegistry::fixed(
+        ah_rest_api_contract::CapabilityRegistry::steps(),
+    ));
     for (key, why) in [
         ("cms.draft.create", "is not a capability of the registry"),
         ("family:ledger", "no capability is of family 'ledger'"),
@@ -5873,4 +5944,406 @@ async fn policy_routes_accept_connector_capability_keys() {
             "{key}: {refused:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Capability sets on the server (`specs/Department-SaaS-Connectors.md`
+// § "Capability sets: families, connectors and tools", slice 7b): the
+// registry the routes read holds every set, and a write settles `admitted`.
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/capabilities` lists `ledger.read` as a top-level capability
+/// whose members are its connector capabilities, each a connector-level
+/// capability that is a member of `ledger.read` and holds its tool
+/// capabilities, and each tool capability with its level, the set it is a
+/// member of and the effects of its calls. With `?workspace=`, a set's entry
+/// gives its exclusions and the members it has not admitted. The connectors
+/// are the built-in manifests the server's Extension store serves.
+#[tokio::test]
+async fn the_capability_listing_gives_each_set_its_level_and_members() {
+    use ah_rest_api_contract::CapabilityLevel;
+    let mut log = FailureLog::new("approval-requests", "capability-listing-sets");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let summaries = harness.capabilities_of("default").await;
+    let find = |name: &str| {
+        summaries
+            .iter()
+            .find(|summary| summary.entry.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .clone()
+    };
+    let top = find("ledger.read");
+    log.record(format_args!("ledger.read: {top:?}"));
+    assert_eq!(top.entry.level, Some(CapabilityLevel::Top));
+    assert_eq!(top.entry.member_of, None);
+    for member in [
+        "ledger.read.xero_accounting",
+        "ledger.read.quickbooks_accounting",
+    ] {
+        assert!(top.entry.members.iter().any(|m| m == member), "{member}");
+    }
+    assert!(
+        top.effects.is_empty(),
+        "a top-level capability has no call of its own"
+    );
+    let connector = find("ledger.read.xero_accounting");
+    assert_eq!(connector.entry.level, Some(CapabilityLevel::Connector));
+    assert_eq!(connector.entry.member_of.as_deref(), Some("ledger.read"));
+    assert!(
+        connector.entry.members.iter().any(|m| m == XERO_READ_CAP),
+        "{connector:?}"
+    );
+    let tool = find(XERO_READ_CAP);
+    assert_eq!(tool.entry.level, Some(CapabilityLevel::Tool));
+    assert_eq!(
+        tool.entry.member_of.as_deref(),
+        Some("ledger.read.xero_accounting")
+    );
+    assert_eq!(tool.entry.family, "ledger");
+    assert_eq!(
+        listed_effect(&summaries, XERO_READ_CAP, Some("read_only")).effect,
+        ah_rest_api_contract::Effect::Unattended
+    );
+    // The wire spelling is the contract's camelCase.
+    let wire = serde_json::to_value(&connector).expect("encode");
+    assert_eq!(wire["level"], "connector");
+    assert_eq!(wire["memberOf"], "ledger.read");
+
+    // A family entry that excludes QuickBooks and admits one Xero read, over
+    // a preset under which every step waits for a person.
+    harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "preset": "approve-all", "effects": { "ledger.read": {
+                "effect": "unattended",
+                "exclude": ["ledger.read.quickbooks_accounting"],
+                "admitted": [XERO_READ_CAP]
+            } } }),
+            None,
+        )
+        .await
+        .expect("a set entry");
+    let summaries = harness.capabilities_of("default").await;
+    let top = summaries
+        .iter()
+        .find(|summary| summary.entry.name == "ledger.read")
+        .expect("listed");
+    log.record(format_args!(
+        "with the entry: exclude {:?}, not admitted {:?}",
+        top.exclude, top.not_admitted
+    ));
+    assert_eq!(top.exclude, ["ledger.read.quickbooks_accounting"]);
+    assert!(top.not_admitted.iter().any(|m| m == XERO_CONNECTIONS_CAP));
+    assert!(!top.not_admitted.iter().any(|m| m == XERO_READ_CAP));
+    assert!(
+        !top.not_admitted
+            .iter()
+            .any(|m| m.starts_with("ledger.read.quickbooks_accounting")),
+        "an excluded member is not listed as not admitted"
+    );
+    // The admitted read follows the entry; another, not admitted, is not
+    // loosened by it and keeps the preset's `approval` (step 3 of "How a
+    // set's entry applies").
+    let admitted = listed_effect(&summaries, XERO_READ_CAP, Some("read_only"));
+    assert_eq!(admitted.effect, ah_rest_api_contract::Effect::Unattended);
+    assert_eq!(
+        admitted.source,
+        ah_rest_api_contract::EffectSource::Entry {
+            key: "ledger.read".into()
+        }
+    );
+    assert_eq!(
+        listed_effect(&summaries, XERO_CONNECTIONS_CAP, Some("read_only")).effect,
+        ah_rest_api_contract::Effect::Approval,
+        "a member not admitted is not loosened by its set's entry"
+    );
+}
+
+/// `admitted` of an entry keyed by a capability set
+/// (`specs/Department-SaaS-Connectors.md` § "Capability sets", "Admitted
+/// members"; APR-AREQ11): a write that creates the entry without naming it
+/// fills it with the set's operations' capabilities; one that names it
+/// `null` stores an empty list; a later write that does not name it keeps
+/// it, by `PATCH` and by `PUT` alike.
+#[tokio::test]
+async fn a_write_naming_admitted_null_admits_nothing_a_create_is_filled_and_a_later_write_keeps_it()
+{
+    let mut log = FailureLog::new("approval-requests", "admitted-on-write");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let registry = harness.state.capability_registry.current();
+    let all_reads: Vec<String> = registry.set_operations("ledger.read").into_iter().collect();
+    assert!(all_reads.iter().any(|op| op == XERO_READ_CAP));
+    let admitted = |policy: &CapabilityPolicy, key: &str| {
+        policy
+            .policy
+            .effects
+            .get(key)
+            .unwrap_or_else(|| panic!("{key}"))
+            .admitted
+            .clone()
+    };
+
+    let written = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": {
+                "ledger.read": { "effect": "unattended" },
+                "payments.refund": { "effect": "approval", "admitted": null },
+                "family:cms": { "effect": "approval" }
+            } }),
+            None,
+        )
+        .await
+        .expect("the entries");
+    log.record(format_args!("PUT: {:?}", written.policy.effects));
+    assert_eq!(admitted(&written, "ledger.read"), Some(all_reads.clone()));
+    assert_eq!(admitted(&written, "payments.refund"), Some(Vec::new()));
+    assert_eq!(
+        admitted(&written, "family:cms"),
+        None,
+        "a shorthand is no set and takes none"
+    );
+
+    let patched = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "ledger.read": { "effect": "approval" } } }),
+            Some(written.revision),
+        )
+        .await
+        .expect("a PATCH not naming admitted");
+    assert_eq!(admitted(&patched, "ledger.read"), Some(all_reads.clone()));
+
+    let patched = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "ledger.read": { "admitted": null } } }),
+            Some(patched.revision),
+        )
+        .await
+        .expect("a PATCH naming admitted null");
+    assert_eq!(admitted(&patched, "ledger.read"), Some(Vec::new()));
+
+    let put = harness
+        .put_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "ledger.read": { "effect": "unattended" } } }),
+            Some(patched.revision),
+        )
+        .await
+        .expect("a PUT not naming admitted");
+    log.record(format_args!("PUT again: {:?}", put.policy.effects));
+    assert_eq!(
+        admitted(&put, "ledger.read"),
+        Some(Vec::new()),
+        "a write that does not name admitted keeps it, and never refills it"
+    );
+    assert!(!put.policy.effects.contains_key("payments.refund"));
+}
+
+/// An entry kept for a connector that is no longer installed matches nothing
+/// and blocks no other write; a write that creates an entry for a connector
+/// or tool capability the registry does not hold is refused with `400`
+/// naming it (`specs/Department-SaaS-Connectors.md` § "Capability sets",
+/// "When the store changes"). The kept entry is the one a policy route left
+/// before the connector was removed, written here through the store: the
+/// server's registry is built from its Extension store at start, and the
+/// built-in connectors cannot be uninstalled from it.
+#[tokio::test]
+async fn an_entry_kept_for_an_uninstalled_connector_blocks_no_write_and_creating_one_is_refused() {
+    let mut log = FailureLog::new("approval-requests", "kept-uninstalled-entry");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let kept = "ledger.read.retired_ledger";
+    assert!(harness.state.capability_registry.current().get(kept).is_none());
+    let document = ah_rest_api_contract::CapabilityPolicyDocument {
+        scope: PolicyScope::Workspace,
+        workspace: None,
+        revision: 1,
+        policy: CapabilityPolicyBody {
+            effects: serde_json::from_value(serde_json::json!({
+                kept: { "effect": "denied", "admitted": [format!("{kept}.ledger_list")] }
+            }))
+            .expect("entries"),
+            ..Default::default()
+        },
+        uses: Default::default(),
+        audit: Vec::new(),
+        admitted_upgraded: true,
+    };
+    LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant)
+        .create_approval(&CreateApprovalRequestParams {
+            kind: RequestKind::CapabilityPolicy,
+            task_id: None,
+            session_id: None,
+            owner: Some("operator".to_string()),
+            approval: serde_json::to_value(&document).expect("a document"),
+            expires_at: None,
+        })
+        .await
+        .expect("the policy record");
+
+    let written = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "payments.read": { "effect": "approval" } } }),
+            Some(1),
+        )
+        .await
+        .expect("an unrelated write is not blocked by the kept entry");
+    log.record(format_args!("unrelated: {:?}", written.policy.effects));
+    assert!(
+        written.policy.effects.contains_key(kept),
+        "the kept entry stays"
+    );
+    assert!(written.policy.effects.contains_key("payments.read"));
+
+    let created = "ledger.read.retired_other";
+    let refused = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { created: { "effect": "denied" } } }),
+            Some(written.revision),
+        )
+        .await
+        .expect_err("creating an entry for an uninstalled connector is refused");
+    log.record(format_args!("created: {refused:?}"));
+    assert!(
+        matches!(refused, ServerError::BadRequest(ref message) if message.contains(created)),
+        "{refused:?}"
+    );
+}
+
+/// A write served on a policy the start's upgrade fill has not reached (it
+/// failed there) upgrades it first, in the same write: the entry written
+/// before `admitted` existed is filled, a system `policy_changed` entry
+/// audits the fill before the person's change, and the policy is stored
+/// with the marker, so a later start fills nothing and leaves what the
+/// person wrote as it is. The legacy record is written through the store,
+/// as a server before capability sets left it.
+#[tokio::test]
+async fn a_write_on_a_policy_the_upgrade_has_not_reached_upgrades_it_first() {
+    let mut log = FailureLog::new("approval-requests", "lazy-upgrade-on-write");
+    let harness = Harness::new().await;
+    let admin = Caller::Person("operator");
+    harness.person_holds(&admin_grants());
+    let legacy = ah_rest_api_contract::CapabilityPolicyDocument {
+        scope: PolicyScope::Workspace,
+        workspace: None,
+        revision: 1,
+        policy: CapabilityPolicyBody {
+            effects: serde_json::from_value(serde_json::json!({
+                "ledger.read": { "effect": "unattended" }
+            }))
+            .expect("entries"),
+            ..Default::default()
+        },
+        uses: Default::default(),
+        audit: Vec::new(),
+        admitted_upgraded: false,
+    };
+    LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant)
+        .create_approval(&CreateApprovalRequestParams {
+            kind: RequestKind::CapabilityPolicy,
+            task_id: None,
+            session_id: None,
+            owner: Some("operator".to_string()),
+            approval: serde_json::to_value(&legacy).expect("a document"),
+            expires_at: None,
+        })
+        .await
+        .expect("the legacy record");
+    let stored = || {
+        let harness = &harness;
+        async move {
+            LoginRequestStore::new(harness.state.db.as_ref(), &harness.tenant)
+                .list(&ah_local_db::LoginRequestFilter {
+                    kind: Some(RequestKind::CapabilityPolicy),
+                    ..Default::default()
+                })
+                .await
+                .expect("records")
+                .into_iter()
+                .filter_map(|row| row.approval)
+                .filter_map(|value| {
+                    serde_json::from_value::<ah_rest_api_contract::CapabilityPolicyDocument>(value)
+                        .ok()
+                })
+                .find(|document| document.scope == PolicyScope::Workspace)
+                .expect("the workspace policy")
+        }
+    };
+    let reads: Vec<String> = harness
+        .state
+        .capability_registry
+        .current()
+        .set_operations("ledger.read")
+        .into_iter()
+        .collect();
+
+    let written = harness
+        .patch_policy_in(
+            &admin,
+            "workspace",
+            None,
+            serde_json::json!({ "effects": { "payments.read": { "effect": "approval" } } }),
+            Some(1),
+        )
+        .await
+        .expect("a write on the unmarked policy");
+    log.record(format_args!("written: {:?}", written.policy.effects));
+    assert_eq!(written.revision, 2);
+    assert_eq!(
+        written.policy.effects["ledger.read"].admitted,
+        Some(reads.clone())
+    );
+    let document = stored().await;
+    assert!(document.admitted_upgraded, "the write stores the marker");
+    let kinds: Vec<_> =
+        document.audit.iter().map(|entry| (entry.event, entry.actor_kind)).collect();
+    log.record(format_args!("audit: {:?}", document.audit));
+    assert_eq!(
+        kinds,
+        [
+            (
+                ApprovalAuditEvent::PolicyChanged,
+                ah_rest_api_contract::ApprovalActorKind::System
+            ),
+            (
+                ApprovalAuditEvent::PolicyChanged,
+                ah_rest_api_contract::ApprovalActorKind::Person
+            ),
+        ]
+    );
+
+    let report = ah_rest_server::handlers::capability_policy::upgrade_admitted_at_start(
+        harness.state.db.as_ref(),
+        &harness.state.capability_registry.current(),
+    )
+    .await
+    .expect("a later start's scan");
+    assert_eq!(report.filled, 0);
+    let after = stored().await;
+    assert_eq!(after.revision, 2, "a later start changes nothing");
+    assert_eq!(after.audit.len(), 2);
+    assert_eq!(after.policy.effects, document.policy.effects);
 }

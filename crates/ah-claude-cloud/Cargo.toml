@@ -16,10 +16,24 @@ repository.workspace = true
 # refreshes a login (CLD-AREQ6, CLD-AREQ13).
 
 [dependencies]
+# The per-account records of the CLD-M3 launcher (preflight results, usage
+# readings) and the secret patterns their text is fitted against.
+ah-domain-types = { workspace = true }
+# Child processes (git, `claude` probes) are read through it, never std's
+# `Command::output` (clippy.toml, #681).
+ah-process-output = { workspace = true }
 # `created_at` / `last_event_at` are RFC 3339 strings; the registry stores ms.
 chrono = { workspace = true }
 # The default config dir is `~/.claude`.
 dirs = { workspace = true }
+# The launcher's slot and clone locks (`flock`; released when the process
+# ends, so a crashed launch frees its slot).
+fs2 = { workspace = true }
+# `getloadavg` and `killpg` for the launcher's host gate and pty run.
+libc = { workspace = true }
+# `claude --cloud` needs a pseudo-terminal; the version `ah-recorder` and
+# `ah-cli` already use.
+portable-pty = "0.8"
 # The cloud-session HTTPS calls (rustls, as every other API client here).
 reqwest = { workspace = true }
 serde = { workspace = true }

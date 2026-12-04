@@ -148,7 +148,13 @@ fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     vm.show_switch_affordance = true;
     // The switch is named by its post-leader key but left out of the row
     // (SVSB-AREQ4).
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("t"));
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(
+        ah_tui::live_keys::command_key_label(
+            &keymap,
+            ah_tui::settings::KeyboardOperation::ToggleAgentActivityUi,
+        )
+        .as_deref(),
+    );
     vm.switch_hidden_in_row = true;
     vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow::default());
@@ -176,9 +182,10 @@ fn narrow_live_recording() -> Buffer {
     render_sized(&mut vm, NARROW_WIDTH, NARROW_HEIGHT)
 }
 
-/// At 60 columns the row keeps the leader caption at its right edge in its
-/// compact form (LRK-AREQ5) while All shortcuts, a leader command, is shown;
-/// New conversation (tier 3) has dropped, and the health group takes its
+/// At 60 columns the row keeps the leader caption at its left edge in its
+/// compact form (LRK-AREQ5, SVSB-AREQ14) while All shortcuts, a leader
+/// command, is shown; New conversation (priority 20) has dropped, and the
+/// health group takes its
 /// compact labels instead of cutting a word
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow",
 /// SVSB-AREQ14).
@@ -187,12 +194,12 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "? All shortcuts 3 halts \u{2022} 5 changes Ctrl+6 \u{2026}",
+        words, "Ctrl+6 \u{2026} ? All shortcuts 3 halts \u{2022} 5 changes",
         "All shortcuts, compact health labels and the compact caption; no switch (SVSB-AREQ4)"
     );
     assert!(
-        row.ends_with("Ctrl+6 \u{2026}"),
-        "the leader caption stays docked at the right edge: {row:?}"
+        row.trim_start().starts_with("Ctrl+6 \u{2026}"),
+        "the leader caption leads the row (SVSB-AREQ14): {row:?}"
     );
 }
 

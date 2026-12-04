@@ -39,15 +39,15 @@ import type {
   DomainApprovalListResponse,
   ResolveDomainApprovalRequest,
   ResolveDomainApprovalResponse,
-  ExtraInfo,
-  ExtrasListResponse,
-  AddExtraRequest,
-  ExtrasMutationResponse,
-  ExtraOptionsResponse,
-  ExtraOptionsScope,
-  SetExtraOptionsRequest,
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionInfo,
+  ExtensionsListResponse,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
+  ExtensionOptionsResponse,
+  ExtensionOptionsScope,
+  SetExtensionOptionsRequest,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   MarketplaceBrowseResponse,
   ConfigReloadRequest,
   ConfigReloadResponse,
@@ -361,81 +361,83 @@ export interface ApiClient {
   ) => Effect.Effect<ResolveDomainApprovalResponse, Error>;
 
   /**
-   * Lists the effective default Extra set plus the installed store (EX5).
+   * Lists the effective default Extension set plus the installed store (EX5).
    *
-   * @returns Effect that yields the Extras list response
+   * @returns Effect that yields the Extensions list response
    */
-  readonly listExtras: () => Effect.Effect<ExtrasListResponse, Error>;
+  readonly listExtensions: () => Effect.Effect<ExtensionsListResponse, Error>;
 
   /**
-   * Gets an Extra's parsed manifest summary (capability audit surface).
+   * Gets an Extension's parsed manifest summary (capability audit surface).
    *
-   * @param name - The Extra name
-   * @returns Effect that yields the Extra info
+   * @param name - The Extension name
+   * @returns Effect that yields the Extension info
    */
-  readonly getExtra: (name: string) => Effect.Effect<ExtraInfo, Error>;
+  readonly getExtra: (name: string) => Effect.Effect<ExtensionInfo, Error>;
 
   /**
-   * Adds an Extra to the `[extensions] default` set at the chosen scope.
+   * Adds an Extension to the `[extensions] default` set at the chosen scope.
    *
-   * @param request - The Extra reference plus optional scope/source
+   * @param request - The Extension reference plus optional scope/source
    * @returns Effect that yields the mutation result
    */
-  readonly addExtra: (request: AddExtraRequest) => Effect.Effect<ExtrasMutationResponse, Error>;
+  readonly addExtra: (
+    request: AddExtensionRequest,
+  ) => Effect.Effect<ExtensionsMutationResponse, Error>;
 
   /**
-   * Removes an Extra from the `[extensions] default` set at the chosen scope.
+   * Removes an Extension from the `[extensions] default` set at the chosen scope.
    *
-   * @param name - The Extra name to remove
+   * @param name - The Extension name to remove
    * @param options - Optional scope and purge flag
    * @returns Effect that yields the mutation result
    */
   readonly removeExtra: (
     name: string,
     options?: { scope?: string; purge?: boolean },
-  ) => Effect.Effect<ExtrasMutationResponse, Error>;
+  ) => Effect.Effect<ExtensionsMutationResponse, Error>;
 
   /**
-   * Gets an Extra's `[[options]]` schema plus stored + resolved values (EX13).
+   * Gets an Extension's `[[options]]` schema plus stored + resolved values (EX13).
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @returns Effect that yields the options schema + values
    */
-  readonly getExtraOptions: (name: string) => Effect.Effect<ExtraOptionsResponse, Error>;
+  readonly getExtensionOptions: (name: string) => Effect.Effect<ExtensionOptionsResponse, Error>;
 
   /**
-   * Persists an Extra's option map at the chosen scope (EX13).
+   * Persists an Extension's option map at the chosen scope (EX13).
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @param request - The scope + option map
    * @returns Effect that yields the updated options view
    */
-  readonly setExtraOptions: (
+  readonly setExtensionOptions: (
     name: string,
-    request: SetExtraOptionsRequest,
-  ) => Effect.Effect<ExtraOptionsResponse, Error>;
+    request: SetExtensionOptionsRequest,
+  ) => Effect.Effect<ExtensionOptionsResponse, Error>;
 
   /**
-   * Reads a scope's enabled Extra set + the effective union (EX17).
+   * Reads a scope's enabled Extension set + the effective union (EX17).
    *
    * @param scope - The scope to read
    * @param options - The `workspaceId`/`repoId` selector when needed
    * @returns Effect that yields the scope set + effective union
    */
-  readonly getExtraDefaults: (
-    scope: ExtraOptionsScope,
+  readonly getExtensionDefaults: (
+    scope: ExtensionOptionsScope,
     options?: { workspaceId?: string; repoId?: number },
-  ) => Effect.Effect<ExtraDefaultsResponse, Error>;
+  ) => Effect.Effect<ExtensionDefaultsResponse, Error>;
 
   /**
-   * Edits a scope's enabled Extra set (add/remove with option overrides, EX17).
+   * Edits a scope's enabled Extension set (add/remove with option overrides, EX17).
    *
    * @param request - The scope + add/remove edit
    * @returns Effect that yields the updated scope set + effective union
    */
-  readonly setExtraDefaults: (
-    request: SetExtraDefaultsRequest,
-  ) => Effect.Effect<ExtraDefaultsResponse, Error>;
+  readonly setExtensionDefaults: (
+    request: SetExtensionDefaultsRequest,
+  ) => Effect.Effect<ExtensionDefaultsResponse, Error>;
 
   /**
    * Browses the offered Marketplace catalog (D10).
@@ -681,9 +683,9 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    listExtras: () =>
+    listExtensions: () =>
       Effect.tryPromise({
-        try: () => client.listExtras(),
+        try: () => client.listExtensions(),
         catch: error => error as Error,
       }),
 
@@ -693,7 +695,7 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    addExtra: (request: AddExtraRequest) =>
+    addExtra: (request: AddExtensionRequest) =>
       Effect.tryPromise({
         try: () => client.addExtra(request),
         catch: error => error as Error,
@@ -705,30 +707,30 @@ export function createApiClientService(client: RestApiClient) {
         catch: error => error as Error,
       }),
 
-    getExtraOptions: (name: string) =>
+    getExtensionOptions: (name: string) =>
       Effect.tryPromise({
-        try: () => client.getExtraOptions(name),
+        try: () => client.getExtensionOptions(name),
         catch: error => error as Error,
       }),
 
-    setExtraOptions: (name: string, request: SetExtraOptionsRequest) =>
+    setExtensionOptions: (name: string, request: SetExtensionOptionsRequest) =>
       Effect.tryPromise({
-        try: () => client.setExtraOptions(name, request),
+        try: () => client.setExtensionOptions(name, request),
         catch: error => error as Error,
       }),
 
-    getExtraDefaults: (
-      scope: ExtraOptionsScope,
+    getExtensionDefaults: (
+      scope: ExtensionOptionsScope,
       options?: { workspaceId?: string; repoId?: number },
     ) =>
       Effect.tryPromise({
-        try: () => client.getExtraDefaults(scope, options),
+        try: () => client.getExtensionDefaults(scope, options),
         catch: error => error as Error,
       }),
 
-    setExtraDefaults: (request: SetExtraDefaultsRequest) =>
+    setExtensionDefaults: (request: SetExtensionDefaultsRequest) =>
       Effect.tryPromise({
-        try: () => client.setExtraDefaults(request),
+        try: () => client.setExtensionDefaults(request),
         catch: error => error as Error,
       }),
 

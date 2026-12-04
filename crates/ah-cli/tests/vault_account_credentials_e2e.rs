@@ -5083,3 +5083,108 @@ async fn one_holder_per_member_invariant() {
     );
     assert_one_holder_per_member(&log, &fleet, &claims, &org, "claim pc-3").await;
 }
+
+/// `specs/Credential-Minting-and-Sync.md` § Deleting an account across
+/// devices, "A locked vault": a name removed while the vault was locked and
+/// then minted into **as an account the vault still lists** (decision Q85:
+/// the locked removal sealed no tombstone, so the account-model object is
+/// still active) drops its pending removal. This is the attach path
+/// (`store_in_existing`, `vault_accounts::store_attached`), not the new
+/// account path the tests of `credentials_pending_removal_readd.rs` take.
+/// Without the drop, the next unlocked pass would seal a deletion tombstone
+/// over the credential just minted (VP3 defect 1 of
+/// `milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mint_into_an_account_the_vault_lists_drops_its_pending_removal() {
+    let log = TestLog::new("a_mint_into_an_account_the_vault_lists_drops_its_pending_removal");
+    let fleet = Fleet::new().await;
+    let auth = fake_codex_auth::FakeCodexAuth::start("acct-readd", "user-readd").await;
+    store(
+        &fleet.a,
+        "work",
+        AgentSoftware::Codex,
+        &auth.new_login(),
+        Some(CredentialKind::RotatingToken),
+        None,
+    )
+    .await;
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    let ledger = fleet.a.credentials().join("pending-removals.json");
+    let pending_names = || -> Vec<String> {
+        let Ok(bytes) = std::fs::read(&ledger) else {
+            return Vec::new();
+        };
+        let entries: Vec<Value> = serde_json::from_slice(&bytes).expect("the ledger is JSON");
+        entries
+            .iter()
+            .map(|entry| format!("{}/{}", entry["account"]["name"], entry["account"]["agent"]))
+            .collect()
+    };
+
+    // The removal, with the vault locked: recorded as pending, no tombstone.
+    let locked = [("AH_VAULT_PASSPHRASE", "")];
+    let (ok, stdout, stderr) = fleet.a.ah_env(
+        &log,
+        &["credentials", "--json", "remove", "codex:work"],
+        &locked,
+    );
+    log.check(
+        ok,
+        format!("remove with the vault locked succeeds: {stderr}"),
+    );
+    let report: Value = serde_json::from_str(&stdout).expect("remove --json");
+    log.check(
+        report["vault_removal"] == "pending",
+        format!("the removal is pending: {report}"),
+    );
+    log.check(
+        pending_names() == vec!["\"work\"/\"Codex\"".to_string()],
+        format!("the ledger lists codex:work: {:?}", pending_names()),
+    );
+
+    // A sign-in to the same provider account (the simulated device-code
+    // flow), minted into the name with the vault unlocked: the vault still
+    // lists `work`, so the credential is attached to it.
+    let (ok, output) = device_code_sign_in(&log, &fleet.a, &auth.base_url, "work");
+    log.check(ok, format!("the mint succeeds: {output}"));
+    let registry = ah_credentials::storage::load_registry(&fleet.a.config())
+        .await
+        .expect("registry");
+    let account = registry
+        .find_account_by_name_and_agent("work", &AgentSoftware::Codex)
+        .expect("work is in the registry");
+    log.check(
+        account.credentials.iter().any(|credential| credential.key_path.is_some()),
+        format!(
+            "the mint was attached to the vault's account (a credential entry of this device): \
+             {:?}",
+            account.credentials
+        ),
+    );
+    log.check(
+        pending_names().is_empty() && !ledger.exists(),
+        format!(
+            "the re-added name's pending removal is dropped: {:?}",
+            pending_names()
+        ),
+    );
+
+    // The next unlocked sync seals no deletion tombstone over the minted
+    // credential: the account object stays an active account whose holder
+    // record names A (a held rotating login is itself a holder tombstone,
+    // `tombstone: true` with a `holder`; a deletion has `deleted_at` and no
+    // holder).
+    fleet.a.sync(&log, &fleet.relay, "sync");
+    let object: Value =
+        serde_json::from_slice(&fleet.opened_relay_objects()["acct_work_codex"]).expect("entry");
+    log.check(
+        object.get("deleted_at").is_none_or(Value::is_null)
+            && object["entry"]["state"] == "active"
+            && object["holder"]["device"] == fleet.a_device.as_str(),
+        format!("the account is not deleted, and A holds it: {object}"),
+    );
+    log.check(
+        fleet.a.key("work", "codex").is_some(),
+        "the minted credential's key file is kept",
+    );
+}

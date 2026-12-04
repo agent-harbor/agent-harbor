@@ -1,0 +1,51 @@
+#+TITLE: Fleet session imports fail by the thousand with transport errors and pool timeouts on the hub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: the fleet hub (macbook-2012) on pin 25.3 (=f7b0ea0c78=) after its 2026-12-01 hotfixes, and the hosts' hourly =ah session import --upload= (=ah= 0.6.17), read from the hosts' import logs (read-only)
+  :area: the hub's session-import routes under concurrent fleet backfill (=crates/ah-rest-server= =handlers/session_import.rs=, =handlers/recording.rs=, its database pool); the import client's handling of a transport failure (=crates/ah-cli/src/session_import_upload=)
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §3 "Bulk import" (limits, "Limits on the server (FSA13)"); FSA8, FSA13
+  :END:
+
+* Observed
+
+  The hourly imports that finished after the hub was back (its own host's
+  runs at 03:xx and 04:xx EET passed cleanly) still failed in bulk:
+
+  | host              | run ended (EET) | scope         | failed | main cause                                |
+  |-------------------+-----------------+---------------+--------+-------------------------------------------|
+  | nixos-ci-bare-003 | 05:56           | all sessions  |  1,053 | registration: "error sending request" (1,045) |
+  | nixos-ci-bare-004 | 05:56           | all sessions  |    173 | registration: "error sending request" (168)   |
+  | gpu-server-001    | 06:1x           | since 01:14Z  |     13 | registration: "error sending request" (12)    |
+
+  Among them, the hub also answered 500 "Database operation failed:
+  Database error: pool timed out while waiting for an open connection" and
+  SQLite "database is locked" (code 5): on m4 64 times, on
+  nixos-ci-bare-002 11 times, on nixos-ci-bare-004 once. The hub answered a
+  probe at 06:25 in 0.01 to 2.1 s. Runs on high-mem-server and arch, started
+  at 01:21 and 02:13, were still running at 06:25.
+
+  "error sending request" is the client's transport failure (no response),
+  not a refusal. The client does not retry it within a run: the session is
+  reported =failed= and retried at the next hourly run, which meets the same
+  load. (The spec's three tries for a transport failure apply to the import
+  token's control request only.)
+
+* Expected
+
+  §3 "Limits on the server (FSA13)": the server protects itself whatever
+  the hosts do, and a host's backfill completes. A fleet whose hosts import
+  at the configured limits (one upload at a time, 1 MiB/s each) should not
+  see most registrations of a run fail, nor the database pool time out.
+
+* Notes
+
+  Found during FSA8's fleet census (read-only). Which side changes is not
+  decided: the hub (what stalls or drops its connections and exhausts its
+  pool under the fleet's concurrent backfill; its owner, agent-upgrades,
+  holds its logs), the client (a bounded in-run retry of a transport failure
+  with backoff, which would add load to a stalled hub, so it needs the hub
+  side understood first), or the fleet's staging (fewer hosts importing at
+  once). FSA8's "nothing left to import" cannot pass while it lasts.

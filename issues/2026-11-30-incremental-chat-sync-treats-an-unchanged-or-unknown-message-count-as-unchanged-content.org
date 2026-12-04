@@ -1,0 +1,72 @@
+#+TITLE: Incremental chat sync treats an equal or unknown message count as unchanged content, so no existing chat is ever refreshed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 3019830c7
+  :area: scripts/chat-sync.ts, scripts/extractors, docs/Incremental-Sync-Guide.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d023), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  In =discoverChats= (=scripts/chat-sync.ts=, incremental branch), an
+  existing chat whose current or stored message count is =null= is counted
+  as unchanged and skipped ("Cannot determine if changed - skip"), and one
+  whose counts are equal is skipped too. No adapter under
+  =scripts/extractors/= sets =messageCount= or implements
+  =getQuickMetadata=, so the current count is always =null=: every existing
+  chat lands in the skip branch, and an incremental run never queues an
+  update while its summary reports the chats as unchanged. A regenerated
+  answer that keeps the count is missed even where a count exists.
+  =scripts/test-incremental-sync.ts= drives =addChatForUpdate= directly and
+  never the discovery decision.
+
+* Expected
+
+  =docs/Incremental-Sync-Guide.md= § Change Detection: an existing chat is
+  changed, incomplete, stale, unchanged or unknown; one last synced longer
+  ago than =--revalidate-after= (default 7 days) is re-downloaded unless
+  evidence shows a change sooner; a chat with no evidence is reported as
+  unknown, never as unchanged.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against =origin/agents= =3019830c7=.
+  Nothing ran. An independent reader upheld the finding as written. The
+  guide was corrected to the intended design in =b1415f10c= (branch
+  =campaign/spec-review-d023=).
+
+  #+begin_example
+  $ git show origin/agents:scripts/chat-sync.ts | sed -n 215,222p
+          if (currentCount === null || storedCount === null) {
+            // Cannot determine if changed - skip
+            // This happens if:
+            // - Service doesn't expose message count in UI
+            // - Adapter doesn't implement getQuickMetadata
+            // - Existing export is old format without messageCount
+            unchangedChats++;
+            continue;
+  $ for f in $(git ls-tree --name-only origin/agents scripts/extractors/ | grep '\.ts$'); do git show origin/agents:$f | grep -c "messageCount\|getQuickMetadata"; done | sort | uniq -c
+        7 0
+  #+end_example
+
+* Related
+
+  - =issues/2026-11-30-a-failed-research-extraction-is-never-retried-by-chat-sync.org=
+    (same discovery decision).
+  - =issues/2026-11-30-chat-export-resume-requeues-every-claim-in-tmp-so-a-live-workers-chat-is-handed-to-a-second-worker.org=.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix drives the discovery decision of =discoverChats= with a fake
+  adapter over a temporary Maildir, next to =scripts/test-incremental-sync.ts=:
+  (1) a stored chat synced 8 days ago, list gives no count → queued;
+  (2) synced 1 day ago, no count → not queued, reported as unknown, not
+  unchanged; (3) synced 8 days ago, equal count → queued; (4) count
+  differs → queued. Control: synced 1 day ago, equal count → skipped and
+  reported unchanged.

@@ -13,6 +13,7 @@ import { AppErrorBoundary } from './components/common/AppErrorBoundary';
 import { PlatformProvider } from './contexts/PlatformContext';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { apiClient } from './lib/api';
+import { startAppAttentionReporter } from './lib/attention-startup';
 import { createLiveThemePreferenceService } from './lib/theme-account-sync';
 import { createLiveMotionPreferenceServices } from './lib/motion-account-sync';
 import { SessionProvider } from './contexts/SessionContext';
@@ -45,13 +46,18 @@ export default function App() {
     if (typeof document !== 'undefined') {
       document.body.dataset['hydrated'] = 'true';
     }
+    // Client attention reports (UI-Introspection-and-Steering-Broker.md § Client Attention Reports).
+    void startAppAttentionReporter();
   });
 
   return (
     <MetaProvider>
       <Title>Agent Harbor</Title>
       <Meta name="description" content="Create and manage AI agent coding sessions" />
-      <Meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <Meta
+        name="viewport"
+        content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+      />
       {/*
         Outermost application boundary. It wraps the providers too, not just the
         router: a provider that reads the API during setup can throw as readily

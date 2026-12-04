@@ -414,6 +414,31 @@ impl ThisDevice {
         }
         Ok(DeviceKeypair { x25519, ed25519 })
     }
+
+    /// This device's record with its keypair re-wrapped from `current` to
+    /// `new` (the Root Unlock Keys of the current and the new passphrase,
+    /// [`crate::WrappedVault::with_new_passphrase`]). The id and the public
+    /// keys are kept. A `current` that does not open the keypair, or a
+    /// keypair that does not match the public keys, is an error and nothing
+    /// is produced.
+    pub fn with_new_root_unlock_key(
+        &self,
+        current: &RootUnlockKey,
+        new: &RootUnlockKey,
+    ) -> Result<Self> {
+        // Checks the version and that the keys match their public halves.
+        self.unlock(current)?;
+        let x25519_secret = unwrap_dek(current, &self.wrapped_x25519_secret)?;
+        let ed25519_seed = unwrap_dek(current, &self.wrapped_ed25519_seed)?;
+        Ok(Self {
+            version: self.version,
+            id: self.id.clone(),
+            x25519_public: self.x25519_public,
+            ed25519_public: self.ed25519_public,
+            wrapped_x25519_secret: wrap_dek(new, &x25519_secret)?,
+            wrapped_ed25519_seed: wrap_dek(new, &ed25519_seed)?,
+        })
+    }
 }
 
 /// A live (unwrapped) device keypair: the X25519 recipient key and the Ed25519

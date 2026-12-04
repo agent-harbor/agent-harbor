@@ -11,6 +11,7 @@
 import { ModelSwitchDialog } from '../../components/task-details/ModelSwitchDialog';
 import { formatAttachmentSize } from './composer-attachments';
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
+import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { answerOwnedQuestion, sessionClosedToAnswers } from '../../lib/answer-owned-question';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
 import {
@@ -34,11 +35,14 @@ import { OpenedFileReadonly } from '../../components/task-details/OpenedFileRead
 import { ChangesSidebar } from '../../components/changes-sidebar/ChangesSidebar';
 import { ChangedFilesPanel } from '../../components/changes-sidebar/ChangedFilesPanel';
 import { ActivityFeed, type ForkSlot } from '../../components/task-details/ActivityFeed';
+import { A } from '@solidjs/router';
 import { Relocatable } from './Relocatable';
-import { GuiStyleMenuButton } from '../../components/task-details/GuiStyleControl';
 import { StartingPointCard } from '@agent-harbor/webui-shared/components/task-details/cards/StartingPointCard';
 import { ContractionPanel } from '@agent-harbor/webui-shared/components/task-details/cards/ContractionPanel';
 import { TerminalPanel } from '../../components/task-details/TerminalPanel';
+import { SessionViewer, hiddenWhen } from '../../components/task-details/SessionViewer';
+import { EmbeddedSessionView } from '../../components/task-details/EmbeddedSessionView';
+import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { Switch } from '@agent-harbor/webui-shared/components/common/Switch';
 import { LlmTrafficPanel } from '../../components/llm-traffic/LlmTrafficPanel';
 import {
@@ -46,8 +50,6 @@ import {
   API_EQUIVALENT_TOOLTIP,
   withoutByModel,
 } from '@agent-harbor/webui-shared/viewmodel/status-chips-vm';
-import { questionForInboxItem } from '@agent-harbor/webui-shared/viewmodel/feedback-question-vm';
-import { useInbox } from '../../contexts/InboxContext';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { SessionBudgetPause } from '../../components/task-details/SessionBudgetPause';
 import {
@@ -55,17 +57,16 @@ import {
   createSessionPriority,
 } from '../../components/task-details/TaskPriorityLight';
 import { TaskProgressViewer } from '@agent-harbor/webui-shared/components/task-details/TaskProgressViewer';
-import {
-  PageTopBar,
-  TopBarSearch,
-} from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { PageTopBar } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import { SessionSearchBox } from '@agent-harbor/webui-shared/components/task-details/SessionSearchBox';
 import {
   PageStatusBar,
   StatusBarDivider,
 } from '@agent-harbor/webui-shared/components/task-details/PageStatusBar';
-import { LlmTrafficTab } from './LlmTrafficTab';
+import { SessionViewSwitch } from './SessionViewSwitch';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
 import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
+import { sessionNameTitle } from '@agent-harbor/webui-shared/lib/session-handle';
 import { StatusRowChips } from '@agent-harbor/webui-shared/components/task-details/StatusRowChips';
 import { barIconButtonClass } from '@agent-harbor/webui-shared/components/task-details/bar-icon-button';
 import { StatusBarInbox } from '../../components/common/InboxNavigation';
@@ -101,7 +102,8 @@ import {
   TaskDetailsShell,
   TaskDetailsSidebarToggleButton,
 } from '@agent-harbor/webui-shared/components/task-details/TaskDetailsShell';
-import { ConversationTurnCard } from '../../components/task-details/ConversationTurnCard';
+import { ConversationFeed } from '../../components/task-details/ConversationFeed';
+import type { ConversationTurnLike } from '../../lib/conversation-events';
 import { WorkspaceSidebar } from '../../components/sidebar/WorkspaceSidebar';
 import { SudoApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/SudoApprovalCard';
 import { DomainApprovalCard } from '@agent-harbor/webui-shared/components/task-details/cards/DomainApprovalCard';
@@ -113,27 +115,10 @@ import { forkDisplayTitle } from '../../viewmodel/fork-title';
 import { buildTaskDetailsSessionOptionLabel } from '../../viewmodel/task-details-route-breadcrumbs-vm';
 import type { ChatHistorySessionDetailDto } from './history-types';
 import type { TaskDetailsPageVM } from './task-details-page-vm';
+import type { SessionViewModel } from './session-view-models';
 import { modelLabel, modelTooltip } from '@agent-harbor/webui-shared/lib/model-display-name';
 
-/**
- * Whether a session is in a terminal state (Session-Sharing M7: a completed
- * session may only be shared View-only, with the run-ended note).
- */
-function isSessionCompleted(status: string | undefined): boolean {
-  return (
-    status === 'completed' ||
-    status === 'failed' ||
-    status === 'cancelled' ||
-    status === 'stopped' ||
-    status === 'interrupted' ||
-    status === 'finished' ||
-    status === 'reclaimed'
-  );
-}
-
 /** A tab of the centre's view switch: a segment of the shared segmented control. */
-const CENTER_TAB_CLASS = 'segmented-item';
-
 function ExportButton(props: {
   label: string;
   title: string;
@@ -148,7 +133,7 @@ function ExportButton(props: {
       disabled={props.disabled}
       type="button"
       title={props.title}
-      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-50"
+      class="inline-flex h-7 flex-none items-center gap-1 rounded-md px-2 text-xs text-secondary transition-colors duration-fast hover:bg-surface-hover hover:text-brand focus-ring disabled:cursor-not-allowed disabled:opacity-50"
       data-testid={props.testId}
     >
       <Show
@@ -247,7 +232,10 @@ function TaskDetailsNotFoundState(): JSX.Element {
   );
 }
 
-function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDto }): JSX.Element {
+function ChatConversationHistoryView(props: {
+  detail: ChatHistorySessionDetailDto;
+  turns: readonly ConversationTurnLike[];
+}): JSX.Element {
   const accountBadge = () => props.detail.accountEmail || props.detail.profileName || null;
 
   return (
@@ -306,42 +294,16 @@ function ChatConversationHistoryView(props: { detail: ChatHistorySessionDetailDt
         </div>
       </div>
 
-      <div class="min-h-0 flex-1 overflow-y-auto py-2" data-testid="chat-conversation-turns-list">
-        <For each={props.detail.turns}>
-          {(turn, index) => (
-            <ConversationTurnCard
-              index={index()}
-              speaker={turn.role}
-              role={turn.role}
-              mine={turn.role === 'user'}
-              content={turn.content}
-              model={turn.model}
-              timestamp={turn.timestamp}
-              citations={turn.citations}
-            />
-          )}
-        </For>
-        <Show when={props.detail.turns.length === 0}>
-          <div class="py-8 text-center text-xs text-muted">
-            No conversation turns recorded for this session.
-          </div>
-        </Show>
-      </div>
+      {/* The chat's turns drawn by the agent activity feed (activity-feed.md): one renderer. */}
+      <ConversationFeed
+        conversationId={props.detail.id}
+        turns={props.turns}
+        class="min-h-0 flex-1"
+      />
     </div>
   );
 }
 
-/**
- * A `ref` that keeps `inert` on the element while `hidden()` is true. Views that
- * stay mounted while another is shown (TDP-AREQ4, TDP-AREQ11) are removed from
- * the layout by their `hidden` class and from the tab order and the
- * accessibility tree by `inert`. Set as an attribute, which every browser
- * reflects to the `inert` property, so it also holds where the property is
- * missing.
- */
-function hiddenWhen(hidden: () => boolean): (element: HTMLElement) => void {
-  return element => createEffect(() => element.toggleAttribute('inert', hidden()));
-}
 export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   const {
     api,
@@ -354,6 +316,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filesListPinned,
     events,
     activeChatSession,
+    activeChatTurns,
     branchOptions,
     forkTitleName,
     capabilities,
@@ -362,6 +325,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     createTerminalSocket,
     rawLlm,
     rawLlmOpened,
+    sessionViews,
     showMomentIn,
     openInRawLlm,
     clientMounted,
@@ -391,8 +355,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleHealthChipActivate,
     handleLoadFullFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -403,7 +368,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleSessionSelection,
     handleStopFocusedSession,
     active,
-    handleSubmitPrompt,
     handleTimelineBranch,
     cancelPendingBranch,
     pendingForkCardId,
@@ -453,6 +417,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     openFeedbackId,
     focusedFeedbackRequests,
     feedbackRequestAsker,
+    stopManagerComposing,
+    reframed: reframedState,
+    submitComposer,
     showSnapshotBrowser,
     statusChips,
     contextBreakdown,
@@ -465,17 +432,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     taskDetailsLayout,
     taskDetailsResolving,
     taskId,
-    terminalEnded,
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
     setTerminalViewerSize,
     setPageRoot,
-    terminalReadOnly,
-    terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,
-    terminalWsUrl,
+    columnTerminalEnded,
     timelineFocusMoment,
     scrubMode,
     setScrubMode,
@@ -486,7 +450,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     timelineSeek,
     upgradeState,
     workspaceName,
-    workspacePath,
     branchName,
     branchCopy,
     copyBranchName,
@@ -628,21 +591,106 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     );
   };
 
-  // When the inbox's Prev or Next lands on one of this page's questions, its
-  // row opens and the strip pages to it (TDP-AREQ22). Once per item landed on:
-  // the questions may arrive after the page.
-  const inbox = useInbox();
-  let landedOn: string | null = null;
-  createEffect(() => {
-    const item = inbox?.current();
-    if (!item || !active() || !inbox?.arrivedByNavigation()) return;
-    if (landedOn === item.id) return;
-    const question = questionForInboxItem(item, focusedFeedbackRequests());
-    if (!question) return;
-    landedOn = item.id;
-    setOpenFeedbackId(question);
+  // A Manager's reframed question (TDP-AREQ26): the page VM's state; the View
+  // keeps only the DOM element its own session viewer moves into.
+  const [embeddedViewerSlot, setEmbeddedViewerSlot] = createSignal<HTMLElement>();
+  // The terminal's moment shown over the live one: a seek (TDP-AREQ7), or an
+  // async request's creation while the viewer is in its form.
+  const terminalMoment = () => reframedState.viewerTerminalMoment() ?? viewMoment();
+  // A session's terminal (TDP-AREQ11): its one xterm and socket, over its
+  // own model. Keyed by the model, then by its mode, so it is remounted only
+  // when the session ends while it is shown (the live socket is replaced by
+  // the recording playback) or the viewer switches to watching only (the
+  // socket is reopened as an observer); a session not on the page has none.
+  const terminalMode = (views: SessionViewModel) =>
+    views.terminalRecordingUrl()
+      ? 'recording'
+      : views.terminalReadOnly()
+        ? 'live-read-only'
+        : 'live';
+  // The terminal's props every session's terminal shares, read from its model
+  // (getters: the panel reads them reactively).
+  const sessionTerminalProps = (views: SessionViewModel) => ({
+    sessionId: views.sessionId,
+    get wsUrl() {
+      return views.terminalWsUrl();
+    },
+    get recordingUrl() {
+      return views.terminalRecordingUrl();
+    },
+    get readOnly() {
+      return views.terminalReadOnly();
+    },
+    ...(createTerminalEventSource ? { createEventSource: createTerminalEventSource } : {}),
+    ...(createTerminalSocket ? { createSocket: createTerminalSocket } : {}),
   });
-
+  // The strip above a terminal the operator watches only (its own session's
+  // choice, TDP-AREQ26), explaining why what they type is not sent.
+  const watchOnlyReason = (views: SessionViewModel) =>
+    views.watchOnly() && !views.terminalEnded()
+      ? { readOnlyReason: 'Watching only: what you type is not sent to the session.' }
+      : {};
+  // A session that is not on this page (an asker the page has no viewer of):
+  // a way to its own page, where it is (TDP-AREQ26).
+  // A real link (the router's `A`: a click routes in the page, and it opens
+  // in a new tab like any link) to the session's own task page, the route
+  // every session link here uses. It shows nothing of that session itself.
+  const openSessionNotice = (sessionId: string, name: string) => (
+    <div class="flex items-center gap-2 px-3 py-2 text-xs text-secondary">
+      <span>This view of {name} is on its own page.</span>
+      <A
+        href={`/tasks/${encodeURIComponent(sessionId)}`}
+        class="btn btn-secondary btn-sm"
+        data-testid="open-session-page"
+      >
+        Open {name}
+      </A>
+    </div>
+  );
+  // The asking session's view inside the reframed question's form. Built once
+  // per form (the caller does not track it): what it shows follows the
+  // question through its own reactive props, so a refresh of the question
+  // list never remounts the feed or the terminal's slot.
+  const embeddedSessionView = (reframed: () => FeedbackResponseItem) => {
+    const askerId = () => reframedState.askerId(reframed());
+    const label = () => reframedState.askerLabel(reframed());
+    return (
+      <EmbeddedSessionView
+        sessionLabel={label()}
+        view={reframedState.embeddedView()}
+        viewSwitch={
+          <SessionViewSwitch
+            view={reframedState.embeddedView()}
+            onView={reframedState.setEmbeddedView}
+            sessionId={askerId()}
+            loadLlmTrafficAvailability={loadLlmTrafficAvailability}
+            guiStyle={guiStyle}
+            label={`${label()}: view`}
+            testIdPrefix="embedded-session-view"
+          />
+        }
+        onShownChange={reframedState.setEmbeddedShown}
+        historyFrom={
+          reframedState.isAsync(reframed()) ? reframedState.askedAt(reframed()) : undefined
+        }
+        slot={setEmbeddedViewerSlot}
+        holdsViewer={reframedState.viewerInForm()}
+        elsewhere={
+          // The asker on this page: its viewer is in the column (the operator
+          // picked its transcript). An asker that is not on this page (the
+          // Manager's own page, say): a way to its own page.
+          <Show
+            when={reframedState.askerFocused(reframed())}
+            fallback={openSessionNotice(askerId(), label())}
+          >
+            <p class="m-0 px-3 py-2 text-xs text-secondary" data-testid="embedded-viewer-elsewhere">
+              {label()} is shown in the centre column.
+            </p>
+          </Show>
+        }
+      />
+    );
+  };
   // Choosing the Terminal view moves the focus into the terminal, whose own
   // input box takes the operator's typing (the operator, 2026-11-19).
   let terminalHost: HTMLDivElement | undefined;
@@ -700,6 +748,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The activity feed's verbosity (AFP-AREQ4): the user's setting
   // (`ui.activity.verbosity`); the knob's change holds for this session's view
   // until another session is shown, unless it is saved.
+  // The page's prompt-derived title; a fork's name is part of it (operator,
+  // 2026-11-21). The header shows it when the session holds no handle, and in
+  // the title's tooltip when it does (SH-AREQ6).
+  const promptTitle = () =>
+    forkDisplayTitle(
+      promptDisplayTitle(task()?.prompt, `Task ${focusedSessionId() ?? taskId()}`, 160),
+      forkTitleName(),
+    );
   const [savedVerbosity, setSavedVerbosity] = createSignal<Verbosity>(readVerbositySetting());
   const [verbosity, setVerbosity] = createSignal<Verbosity>(savedVerbosity());
   createEffect(on(focusedSessionId, () => setVerbosity(untrack(savedVerbosity)), { defer: true }));
@@ -729,80 +785,36 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
   // The centre's view switch (Rich Text | Terminal | LLM Traffic; the operator
   // renamed Activity to Rich Text, 2026-11-18; the id stays `activity`): the left
   // end of the instructions card's bottom row (the operator, 2026-11-19).
+  const guiStyle = {
+    get level() {
+      return verbosity();
+    },
+    get saved() {
+      return savedVerbosity();
+    },
+    onChange: setVerbosity,
+    onSave: () => {
+      saveVerbositySetting(verbosity());
+      setSavedVerbosity(verbosity());
+    },
+  };
   const viewSwitch = () => (
-    <div class="flex flex-none items-center gap-1" data-testid="center-view-switch">
-      <div class="segmented flex-none">
-        <div
-          class="flex items-stretch gap-0.5"
-          role="tablist"
-          aria-label="Center panel view"
-          data-testid="center-view-tabs"
-        >
-          {/* GUI and its GUI style (activity-feed-gui.md FST-B-25), `[[E] GUI]`:
-              the style box in front of "GUI" opens the style menu; "GUI"
-              itself switches views. */}
-          <span
-            class={`${CENTER_TAB_CLASS} gap-0 p-0`}
-            data-selected={centerView() === 'activity'}
-            role="presentation"
-          >
-            <GuiStyleMenuButton
-              level={verbosity()}
-              saved={savedVerbosity()}
-              onChange={setVerbosity}
-              onSave={() => {
-                saveVerbositySetting(verbosity());
-                setSavedVerbosity(verbosity());
-              }}
-              guiShown={centerView() === 'activity'}
-              onShowGui={() => switchCenterView('activity')}
-            />
-            <button
-              type="button"
-              role="tab"
-              aria-selected={centerView() === 'activity'}
-              data-testid="center-view-tab-activity"
-              title="GUI: the conversation and the agent's activity, rendered"
-              onClick={() => switchCenterView('activity')}
-              class="self-stretch py-0.5 pl-1 pr-2.5"
-            >
-              GUI
-            </button>
-          </span>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={centerView() === 'terminal'}
-            data-testid="center-view-tab-terminal"
-            title="TUI: the agent's own terminal interface"
-            onClick={() => switchCenterView('terminal')}
-            class={CENTER_TAB_CLASS}
-          >
-            TUI
-          </button>
-          {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray,
-              with the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
-          <Present when={focusedSessionId()}>
-            {sessionId => (
-              <LlmTrafficTab
-                sessionId={sessionId()}
-                loadAvailability={loadLlmTrafficAvailability}
-                selected={centerView() === 'raw-llm'}
-                onSelect={() => switchCenterView('raw-llm')}
-                class={CENTER_TAB_CLASS}
-              />
-            )}
-          </Present>
-        </div>
-      </div>
-    </div>
+    <SessionViewSwitch
+      view={centerView()}
+      onView={switchCenterView}
+      sessionId={focusedSessionId()}
+      loadLlmTrafficAvailability={loadLlmTrafficAvailability}
+      guiStyle={guiStyle}
+      label="Center panel view"
+      testIdPrefix="center-view"
+    />
   );
   // Watch only, in the Terminal view: in the place of the composer's buttons
   // at the right end of the instructions card's bottom row (the operator,
   // 2026-11-19: "The 'watch only' button can be placed in the place of the
   // instruction card buttons in TUI mode").
   const watchOnlyToggle = () => (
-    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+    <Show when={centerView() === 'terminal' && !columnTerminalEnded()}>
       {/* A state with its switch (CARD-25, VIEW-8): the label names the mode,
           the shared Switch shows whether it is on, and the strip above the
           terminal explains it while it is. */}
@@ -912,7 +924,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
       >
         <button
           type="button"
-          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-brand-primary"
+          class="inline-flex min-w-0 max-w-40 shrink items-center px-2 text-xs text-secondary transition-colors hover:bg-surface-hover hover:text-heading focus:outline-none focus-ring focus-visible:ring-inset "
           title={`Model: ${name()}${current() ? ` (${current()})` : ''}. Change the session's model`}
           aria-haspopup="dialog"
           aria-expanded={modelSwitch.open()}
@@ -1211,21 +1223,21 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               <div class="flex min-w-0 flex-1 items-center gap-1">
                 {/* Title › pie › priority (operator, 2026-11-24: "We can also
                     move the title before the progress bar circle and the
-                    priority setter"; TOP-63). */}
-                <div class="min-w-0">
+                    priority setter"; TOP-63). On a touch screen the title
+                    keeps its 44 px target, so it does not run under the pie
+                    and the priority (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="min-w-0 pointer-coarse:min-w-[var(--touch-target)]">
                   <SessionBreadcrumbs
                     sessionPath={[
                       {
                         id: focusedSessionId() ?? taskId() ?? 'task',
-                        // A fork's name is part of its title (operator, 2026-11-21).
-                        name: forkDisplayTitle(
-                          promptDisplayTitle(
-                            task()?.prompt,
-                            `Task ${focusedSessionId() ?? taskId()}`,
-                            160,
-                          ),
-                          forkTitleName(),
-                        ),
+                        // The focused session's full handle when it holds one
+                        // (SH-AREQ6; operator, 2026-11-30), with its prompt
+                        // title in the tooltip; otherwise that title.
+                        name: sessionNameTitle(focusedSessionHandle(), promptTitle(), 'full'),
+                        ...(sessionNameTitle(focusedSessionHandle(), '', 'full')
+                          ? { tooltip: promptTitle() }
+                          : {}),
                         isActive: true,
                       },
                     ]}
@@ -1242,7 +1254,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         type="button"
                         onClick={() => setShowTaskProgress(!showTaskProgress())}
                         aria-expanded={showTaskProgress()}
-                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60"
+                        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded transition-colors hover:bg-surface-hover focus-ring"
                         title={`${progress().text}${
                           progress().current ? ` · now ${progress().current}` : ''
                         } — milestones and sessions`}
@@ -1295,9 +1307,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 </Present>
                 {/* The live agents right of the title, before the divider (the
                     operator, 2026-11-19). */}
-                <Show when={managerFollowup.activeAgents().length > 0}>
+                <Show when={managerFollowup.activeAgents().length > 0 || reframedState.pair()}>
                   <ActiveAgentsPill
                     agents={managerFollowup.activeAgents()}
+                    pair={reframedState.pair()}
                     {...(managerFollowup.focusedAgentId()
                       ? { focusedAgentId: managerFollowup.focusedAgentId()! }
                       : {})}
@@ -1321,7 +1334,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       small
                       downloads={downloads()}
                       sessionId={focusedSessionId()!}
-                      sessionCompleted={isSessionCompleted(task()?.status)}
+                      // Session-Sharing M7: a completed session may only be
+                      // shared View-only, with the run-ended note.
+                      sessionCompleted={isTerminalStatus(task()?.status ?? '')}
                       policy={sharingPolicy()}
                       client={api}
                       branchShare={{
@@ -1351,16 +1366,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           }
           actions={
             <>
-              {/* The "Search specs, tasks, sessions…" box of the April design
-                  (⌘K / Ctrl+K); its completions drop down under it as the
-                  operator types (the operator, 2026-11-19). */}
-              <TopBarSearch
-                complete={searchCompletions}
-                onSelect={openSearchCompletion}
-                disabled={!workspacePath()}
-                bindShortcut={active()}
-                {...(workspacePath() ? {} : { title: 'No workspace path available' })}
-                testId="semantic-search-toggle"
+              {/* The top bar's search box (specs/Hub-Synced-Session-Search.md,
+                  HSS4): the hub's sessions and the workspace's documents, the
+                  `?` filter language, Ctrl/⌘+K and Ctrl/⌘+Shift+K; its hits
+                  drop down under it (the operator, 2026-11-19: no modal). */}
+              <SessionSearchBox
+                sources={searchSources()}
+                {...(searchValues ? { values: searchValues } : {})}
+                navigate={openSearchHit}
+                bindShortcuts={active()}
+                testId="session-search"
               />
             </>
           }
@@ -1435,7 +1450,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
           center={
             <Show
               when={!activeChatSession()}
-              fallback={<ChatConversationHistoryView detail={activeChatSession()!} />}
+              fallback={
+                <ChatConversationHistoryView
+                  detail={activeChatSession()!}
+                  turns={activeChatTurns()}
+                />
+              }
             >
               <>
                 <Present when={timelineSeek()}>
@@ -1455,6 +1475,12 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <OpenQuestions
                   questions={focusedFeedbackRequests()}
                   openId={openFeedbackId()}
+                  focusFormOf={reframedState.focusFormOf()}
+                  onFormFocused={reframedState.formFocusHandled}
+                  manager={reframedState.managerState}
+                  onStopComposing={item => void stopManagerComposing(item.id)}
+                  originalText={reframedState.originalText}
+                  sessionView={embeddedSessionView}
                   bottomEdge={centerDock}
                   onOpen={setOpenFeedbackId}
                   asker={feedbackRequestAsker}
@@ -1462,6 +1488,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   retrying={feedbackRetrying()}
                   onRetry={retryFeedbackRespond}
                   onRespond={handleFeedbackRespond}
+                  linkResolver={terminalLinkResolver}
+                  onOpenFileLink={handleOpenTerminalFileLink}
                 />
                 <Show
                   when={
@@ -1470,159 +1498,236 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     focusedSessionStatus() !== undefined
                   }
                 >
-                  {/* TDP-AREQ11: both views stay mounted; the other one is hidden and inert. */}
+                  {/* The Manager's transcript (TDP-AREQ26): the same session viewer,
+                      for the Manager's fork, shown while the pill's focus is on
+                      the Manager (while the form shows the asking session, or
+                      the operator's pick). It is mounted while the reframed
+                      question is shown and only hidden in between, so opening
+                      and closing the form never remounts it (TDP-AREQ11). */}
+                  <Show when={reframedState.managerSessionId()} keyed>
+                    {managerSessionId => (
+                      <div
+                        class="flex min-h-0 flex-1 flex-col"
+                        classList={{ hidden: !reframedState.managerTranscriptShown() }}
+                        ref={hiddenWhen(() => !reframedState.managerTranscriptShown())}
+                        aria-hidden={!reframedState.managerTranscriptShown() ? 'true' : undefined}
+                        data-testid="center-view-manager-transcript"
+                        data-session-id={managerSessionId}
+                      >
+                        <SessionViewer
+                          view={centerView()}
+                          testIdPrefix="manager-view"
+                          activity={
+                            <ActivityFeed
+                              agentName="Manager"
+                              sessionId={managerSessionId}
+                              subscribeToSessionEvents={events}
+                              sessionStatus={reframedState.sessionStatusOf(managerSessionId)}
+                              class="min-h-0 flex-1"
+                              onOpenFileLink={handleOpenFileLink}
+                              verbosity={verbosity()}
+                            />
+                          }
+                          // The Manager's own terminal and LLM traffic: its
+                          // session's models, opened the first time shown.
+                          terminalOpened={sessionViews(managerSessionId)?.terminalOpened() ?? false}
+                          terminal={
+                            <Show when={sessionViews(managerSessionId)} keyed>
+                              {views => (
+                                <Show when={terminalMode(views)} keyed>
+                                  <TerminalPanel
+                                    {...sessionTerminalProps(views)}
+                                    {...watchOnlyReason(views)}
+                                    // An active viewer (TSIZE) only while it is
+                                    // on screen: kept hidden while the column
+                                    // shows the asker or another view, it must
+                                    // not hold the PTY at its size.
+                                    inputEnabled={
+                                      active() &&
+                                      reframedState.managerTranscriptShown() &&
+                                      centerView() === 'terminal'
+                                    }
+                                    // The form beside it holds the focus.
+                                    autoFocus={false}
+                                    onOpenFileLink={handleOpenTerminalFileLink}
+                                    onOpenSession={handleOpenTerminalSession}
+                                  />
+                                </Show>
+                              )}
+                            </Show>
+                          }
+                          llmOpened={sessionViews(managerSessionId)?.llmOpened() ?? false}
+                          // No `onGui` / `onTui`: the panel then hides its
+                          // "show in GUI / TUI" actions. They seek the focused
+                          // session's timeline, which is the asker's, not the
+                          // Manager's.
+                          llm={
+                            <Present when={sessionViews(managerSessionId)}>
+                              {views => <LlmTrafficPanel vm={views().llm} />}
+                            </Present>
+                          }
+                        />
+                      </div>
+                    )}
+                  </Show>
+                  {/* The focused (asking) session's viewer. TDP-AREQ11: its views
+                      stay mounted; the other ones are hidden and inert. */}
                   <div
                     class="flex min-h-0 flex-1 flex-col"
-                    classList={{ hidden: centerView() !== 'activity' }}
-                    data-testid="center-view-activity-host"
-                    ref={hiddenWhen(() => centerView() !== 'activity')}
-                    aria-hidden={centerView() !== 'activity' ? 'true' : undefined}
+                    classList={{ hidden: reframedState.managerTranscriptShown() }}
+                    ref={hiddenWhen(reframedState.managerTranscriptShown)}
+                    aria-hidden={reframedState.managerTranscriptShown() ? 'true' : undefined}
+                    data-testid="center-session-viewer"
                   >
-                    <Show when={focusedSessionId()} keyed>
-                      {ownerSessionId => (
-                        <ActivityFeed
-                          agentName={agentName()}
-                          agentModel={agentModel()}
-                          sessionId={ownerSessionId}
-                          subscribeToSessionEvents={events}
-                          sessionStatus={focusedSessionStatus()!}
-                          initialEvents={initialActivityEvents}
-                          initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                          leading={
-                            <>
-                              <Present when={startingPointEvent()}>
-                                {event => <StartingPointCard event={event()} />}
-                              </Present>
-                              <Present when={contractionPanel()}>
-                                {panel => <ContractionPanel panel={panel()} />}
-                              </Present>
-                            </>
-                          }
-                          class="min-h-0 flex-1"
-                          onAnswerQuestion={answerOwnedQuestion(
-                            ownerSessionId,
-                            focusedSessionId,
-                            // Only `cancelled` and `reclaimed` close a
-                            // question; after any other final status it is
-                            // still answered here, and answering resumes the
-                            // session (NI-OD5, § A question outlives its
-                            // agent).
-                            () =>
-                              sessionClosedToAnswers(
-                                focusedSessionIsTerminal(),
-                                focusedSessionStatus(),
-                              ),
-                            answerQuestion,
-                          )}
-                          onHeroStop={handleStopFocusedSession}
-                          onSessionTerminal={() =>
-                            setStreamTerminalSessionId(focusedSessionId() ?? null)
-                          }
-                          onBranch={handleTimelineBranch}
-                          forkCardId={pendingForkCardId()}
-                          onForkSlot={setForkSlot}
-                          onOpenFileLink={handleOpenFileLink}
-                          onOpenInRawLlm={openInRawLlm}
-                          verbosity={verbosity()}
-                          focusTimestampMs={viewMoment()}
-                        />
-                      )}
-                    </Show>
-                  </div>
-                  {/* LLM (TDP-AREQ24): the session's LLM traffic, read the first
-                      time it is shown and then kept, hidden, like the terminal. */}
-                  <Show when={rawLlmOpened()}>
-                    <div
-                      class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
-                      classList={{ hidden: centerView() !== 'raw-llm' }}
-                      ref={hiddenWhen(() => centerView() !== 'raw-llm')}
-                      aria-hidden={centerView() !== 'raw-llm' ? 'true' : undefined}
-                      data-testid="center-view-raw-llm"
+                    {/* The asking session's viewer moves into a reframed
+                        question's form and back, never remounted (TDP-AREQ26). */}
+                    <Relocatable
+                      to={reframedState.viewerInForm() ? embeddedViewerSlot() : null}
+                      class="contents"
+                      nodeClass="flex min-h-0 flex-1 flex-col"
+                      testId="session-viewer-home"
                     >
-                      <LlmTrafficPanel
-                        vm={rawLlm}
-                        onGui={ms => showMomentIn('activity', ms)}
-                        onTui={ms => showMomentIn('terminal', ms)}
-                      />
-                    </div>
-                  </Show>
-                  <Show when={terminalOpened()}>
-                    <div
-                      class="relative min-h-0 min-w-0 flex-1 overflow-auto"
-                      classList={{ hidden: centerView() !== 'terminal' }}
-                      ref={element => {
-                        terminalHost = element;
-                        hiddenWhen(() => centerView() !== 'terminal')(element);
-                      }}
-                      aria-hidden={centerView() !== 'terminal' ? 'true' : undefined}
-                      data-testid="center-view-terminal"
-                      data-terminal-grid-cols={terminalGrid().cols}
-                      data-terminal-grid-rows={terminalGrid().rows}
-                      data-terminal-scroll={terminalViewLayout().scroll ? 'true' : 'false'}
-                      data-terminal-letterbox={terminalViewLayout().letterbox ? 'true' : 'false'}
-                    >
-                      {/* Remounted when the session ends while it is shown (the
-                        live socket is replaced by the recording playback) and
-                        when the viewer switches to watching only (the socket is
-                        reopened as an observer). */}
-                      <Show
-                        when={
-                          terminalRecordingUrl()
-                            ? 'recording'
-                            : terminalReadOnly()
-                              ? 'live-read-only'
-                              : 'live'
+                      <SessionViewer
+                        view={
+                          reframedState.viewerInForm() ? reframedState.embeddedView() : centerView()
                         }
-                        keyed
-                      >
-                        <TerminalPanel
-                          sessionId={focusedSessionId()!}
-                          wsUrl={terminalWsUrl()}
-                          recordingUrl={terminalRecordingUrl()}
-                          {...(createTerminalEventSource
-                            ? { createEventSource: createTerminalEventSource }
-                            : {})}
-                          {...(createTerminalSocket ? { createSocket: createTerminalSocket } : {})}
-                          readOnly={terminalReadOnly()}
-                          {...(terminalWatchOnly() && !terminalEnded()
-                            ? {
-                                readOnlyReason:
-                                  'Watching only: what you type is not sent to the session.',
-                              }
-                            : {})}
-                          initialCols={terminalGrid().cols}
-                          initialRows={terminalGrid().rows}
-                          onGrid={grid => setTerminalGrid(grid)}
-                          onViewerSize={setTerminalViewerSize}
-                          inputEnabled={active()}
-                          spans={terminalLinkSpans()}
-                          onOpenFileLink={handleOpenTerminalFileLink}
-                          linkResolver={terminalLinkResolver}
-                          onOpenSession={handleOpenTerminalSession}
-                          onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
-                          // Opens on the latest state, never a visible replay (TDP-AREQ7).
-                          loadLatest={() => {
-                            const client = terminalKeyframes();
-                            return client
-                              ? client.at(LATEST_MOMENT_MS)
-                              : Promise.reject(new Error('no keyframes'));
-                          }}
-                        />
-                      </Show>
-                      {/* TDP-AREQ7: the terminal at the strip's moment (a hover
-                          preview or a committed seek), over the live one. */}
-                      <Show when={viewMoment() !== undefined && terminalKeyframes()}>
-                        {client => (
-                          <TerminalSeekPreview
-                            atMs={viewMoment()!}
-                            load={ms => client().at(ms)}
-                            committed={timelineFocusMoment() !== undefined}
-                            onBackToLive={backToLive}
-                          />
-                        )}
-                      </Show>
-                    </div>
-                  </Show>
+                        size={reframedState.viewerInForm() ? 'embedded' : 'column'}
+                        hostRef={(kind, element) => {
+                          if (kind !== 'terminal') return;
+                          terminalHost = element;
+                          createEffect(() => {
+                            const layout = terminalViewLayout();
+                            element.setAttribute(
+                              'data-terminal-grid-cols',
+                              String(terminalGrid().cols),
+                            );
+                            element.setAttribute(
+                              'data-terminal-grid-rows',
+                              String(terminalGrid().rows),
+                            );
+                            element.setAttribute('data-terminal-scroll', String(layout.scroll));
+                            element.setAttribute(
+                              'data-terminal-letterbox',
+                              String(layout.letterbox),
+                            );
+                          });
+                        }}
+                        activity={
+                          <Show when={focusedSessionId()} keyed>
+                            {ownerSessionId => (
+                              <ActivityFeed
+                                agentName={agentName()}
+                                agentModel={agentModel()}
+                                sessionId={ownerSessionId}
+                                subscribeToSessionEvents={events}
+                                sessionStatus={focusedSessionStatus()!}
+                                initialEvents={initialActivityEvents}
+                                initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                                leading={
+                                  <>
+                                    <Present when={startingPointEvent()}>
+                                      {event => <StartingPointCard event={event()} />}
+                                    </Present>
+                                    <Present when={contractionPanel()}>
+                                      {panel => <ContractionPanel panel={panel()} />}
+                                    </Present>
+                                  </>
+                                }
+                                class="min-h-0 flex-1"
+                                onAnswerQuestion={answerOwnedQuestion(
+                                  ownerSessionId,
+                                  focusedSessionId,
+                                  // Only `cancelled` and `reclaimed` close a
+                                  // question; after any other final status it is
+                                  // still answered here, and answering resumes the
+                                  // session (NI-OD5, § A question outlives its
+                                  // agent).
+                                  () =>
+                                    sessionClosedToAnswers(
+                                      focusedSessionIsTerminal(),
+                                      focusedSessionStatus(),
+                                    ),
+                                  answerQuestion,
+                                )}
+                                onHeroStop={handleStopFocusedSession}
+                                onSessionTerminal={() =>
+                                  setStreamTerminalSessionId(focusedSessionId() ?? null)
+                                }
+                                onBranch={handleTimelineBranch}
+                                forkCardId={pendingForkCardId()}
+                                onForkSlot={setForkSlot}
+                                onOpenFileLink={handleOpenFileLink}
+                                onOpenInRawLlm={openInRawLlm}
+                                verbosity={verbosity()}
+                                focusTimestampMs={reframedState.viewerMoment() ?? viewMoment()}
+                              />
+                            )}
+                          </Show>
+                        }
+                        llmOpened={rawLlmOpened()}
+                        llm={
+                          <Present when={rawLlm()}>
+                            {vm => (
+                              <LlmTrafficPanel
+                                vm={vm()}
+                                onGui={ms => showMomentIn('activity', ms)}
+                                onTui={ms => showMomentIn('terminal', ms)}
+                              />
+                            )}
+                          </Present>
+                        }
+                        terminalOpened={terminalOpened()}
+                        terminal={
+                          <>
+                            <Show when={sessionViews(focusedSessionId())} keyed>
+                              {views => (
+                                <Show when={terminalMode(views)} keyed>
+                                  <TerminalPanel
+                                    {...sessionTerminalProps(views)}
+                                    {...watchOnlyReason(views)}
+                                    initialCols={terminalGrid().cols}
+                                    initialRows={terminalGrid().rows}
+                                    onGrid={grid => setTerminalGrid(grid)}
+                                    onViewerSize={setTerminalViewerSize}
+                                    inputEnabled={active()}
+                                    spans={terminalLinkSpans()}
+                                    onOpenFileLink={handleOpenTerminalFileLink}
+                                    linkResolver={terminalLinkResolver}
+                                    onOpenSession={handleOpenTerminalSession}
+                                    onRecordingWithoutTerminal={() =>
+                                      setRecordingHadNoTerminal(true)
+                                    }
+                                    // Opens on the latest state, never a visible replay (TDP-AREQ7).
+                                    loadLatest={() => {
+                                      const client = terminalKeyframes();
+                                      return client
+                                        ? client.at(LATEST_MOMENT_MS)
+                                        : Promise.reject(new Error('no keyframes'));
+                                    }}
+                                  />
+                                </Show>
+                              )}
+                            </Show>
+                            {/* TDP-AREQ7: the terminal at the strip's moment (a hover
+                                  preview or a committed seek), over the live one. */}
+                            <Show when={terminalMoment() !== undefined && terminalKeyframes()}>
+                              {client => (
+                                <TerminalSeekPreview
+                                  atMs={terminalMoment()!}
+                                  load={ms => client().at(ms)}
+                                  committed={
+                                    reframedState.viewerTerminalMoment() === undefined &&
+                                    timelineFocusMoment() !== undefined
+                                  }
+                                  onBackToLive={backToLive}
+                                />
+                              )}
+                            </Show>
+                          </>
+                        }
+                      />
+                    </Relocatable>
+                  </div>
                 </Show>
                 {/* The bottom dock (the request cards and the composer): an open
                     question's form drops down over the feed and stops above it. */}
@@ -1710,7 +1815,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     >
                       <InstructionsCard
                         flush
-                        onSubmit={text => void handleSubmitPrompt(text)}
+                        onSubmit={text => void submitComposer(text)}
                         {...(composerAutocomplete ? { autocomplete: composerAutocomplete } : {})}
                         onStop={() => void handleStopFocusedSession()}
                         isProcessing={false}
@@ -1721,7 +1826,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                         onRevealFork={() => inlineFork()?.reveal()}
                         {...(pendingBranchPoint() !== null
                           ? { placeholder: 'Continue from selected timeline moment...' }
-                          : {})}
+                          : reframedState.managerTranscriptShown()
+                            ? { placeholder: 'Message the Manager' }
+                            : {})}
                         submissionState={promptSubmissionState()}
                         showModelSelector={false}
                         collapsed={centerView() !== 'activity'}

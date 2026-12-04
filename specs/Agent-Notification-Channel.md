@@ -112,6 +112,55 @@ other readers, and no human sink receives it
 `anc_areq3_show_reads_and_ack_retracts`,
 `anc_areq3_digest_never_falls_through_to_a_person`).
 
+### ANC-AREQ4: The system prompt explains the session's own notification channel, and only it `[status:approved]`
+
+Every session Agent Harbor launches, with or without `--role`, receives an
+`ah-lib` system prompt with a short section on how this session receives Agent
+Harbor's messages, assembled for the delivery tier the launch resolved
+(§ "Per-agent support"). It describes that tier only, and a session whose tier is
+`none` gets no section. It says once that the messages come from Agent Harbor,
+report facts rather than give instructions, mark quoted outside text as
+untrusted, and are seen by the operator too.
+
+Rationale: each message otherwise has to explain itself, and every word of the
+prompt is sent with every request.
+
+Observed when it holds: a launch without `--role` is delivered a prompt whose
+notification section matches its tier, for every tier, with no other tier's
+text; a `none` launch has no section; a test bounds the section's length.
+
+### ANC-AREQ5: A harness message is one tagged line per event `[status:approved]`
+
+Each event Agent Harbor adds to the conversation (the Active Proxy's note, TUI
+injection) is one element named after its severity, holding its kind and
+summary, with no header, footer, note id or prose around it:
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+```
+
+A replacement or a withdrawal is one such element too. Text from a model, a
+tool, a file or an event still cannot become a message Agent Harbor treats as
+its own, and an event quoting an outside source stays marked untrusted.
+
+Rationale: ANC-AREQ4's prompt explains the messages once, so each carries only
+its event.
+
+Observed when it holds: a `thinking.stall` warning reaches a `proxy-inject`
+session as one `<harness-warning>` line and its withdrawal as one
+`<harness-info>` line; an external event's element marks it untrusted; a model
+turn echoing a harness element is not folded as Agent Harbor's.
+
+### ANC-AREQ6: The monitor bootstrap says it enables the notifications `[status:approved]`
+
+The assistant text of the synthetic monitor-launch turn (§ "Proxy first-response
+monitor bootstrap") is `I'll enable all agent-harbor notifications.`
+
+Rationale: the line reads as the agent's own short statement of intent.
+
+Observed when it holds: the synthetic turn carries exactly that text on every
+wire the bootstrap supports.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -197,6 +246,17 @@ A condition can change three ways, and the queue (`AgentEventQueue`) keeps them 
   `correlation_id` (whose correlation then moves to the replacement);
 - the condition **ceasing** to hold is a retraction, also an event with `supersedes`.
 
+An entry is withdrawn **once**. Retracting an entry that is already withdrawn adds
+no line, and the in-place refresh above applies only to an entry that still stands:
+a condition that **returns** after its entry was withdrawn is a new entry at the
+tail, with a new id, which a reader past the withdrawn entry is handed and which is
+in turn withdrawn once. The withdrawn entry stays withdrawn and gives its
+`correlation_id` to the new one, as a replaced entry does. Reviving it in place
+would put the returning condition behind every cursor that had passed it, so a live
+reader would not be told the condition holds again, and its next withdrawal would be
+a second one of the old id. This is the design ANC-AREQ5 needs: one line per event,
+and no line without one.
+
 A replacement and a retraction both carry `supersedes`, and they tell a reader that
 acted on the superseded line opposite things — the condition still holds, or it is
 over — so each also carries `supersession` (`replacement` or `retraction`), and
@@ -272,7 +332,8 @@ than left to each consumer
   publishes **one** line, the first time the pattern stands;
 - the pattern stopping — the agent runs something else, writes a file, or is
   given a new instruction — **retracts** it through the queue's ordinary
-  mechanism;
+  mechanism, once; a pattern that stands again later is a new line, withdrawn
+  once in its turn (§ "The sink");
 - `correlation_id` is the detector and the session
   (`behaviour:loop:<session>`, `behaviour:thinking_stall:<session>`), never
   the pattern, so a loop that turns from a `command_loop` into an
@@ -319,12 +380,19 @@ release. The decision is still recorded on every conclusion
 `in_band` conclusion would publish nothing, like the ladder's.
 
 **What feeds them.** The commands come from the command-trace shim, which
-reports every command the agent spawns. Everything else comes from the
-agent's **own native session file**, which the recorder already watches
-(`AgentActivityReader`): its tool calls, the files its read-tool calls
-returned, and the human's turns. That is the only place they are visible — a
-tool call that reads a file starts no process, and a human typing is not a
-process event at all. The nine agents with a recorder session watcher (Claude
+reports every command the agent spawns it can see. Everything else comes
+from the agent's **own native session file**, which the recorder already
+watches (`AgentActivityReader`): its tool calls, the files its read-tool
+calls returned, the commands its command tool calls ran, and the human's
+turns. That is the only place most of them are visible — a tool call that
+reads a file starts no process, and a human typing is not a process event at
+all. A command tool call is also a command run for the thinking-stall
+detector, so a session that runs a command a minute and writes nothing is
+not told it ran none when the shim cannot see its commands — Claude Code on
+macOS, whose hardened-runtime binary never loads the shim
+([Agent-Anti-Halting.md § "How it is wired, and what "meaningful progress"
+means here"](Agent-Anti-Halting.md#how-it-is-wired-and-what-meaningful-progress-means-here));
+the loop detector counts the shim's reports alone. The nine agents with a recorder session watcher (Claude
 Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI,
 AntiGravity — ACP sessions among them, because the watcher reads the agent's
 file whatever transport drives it) are covered in full; for any other agent
@@ -1209,9 +1277,10 @@ and a one-shot launch must end after its answer
    announced as deferred behind tool search.
 2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
    to the upstream LLM provider, the proxy returns a synthetic assistant
-   response in the provider's wire format — an SSE stream when the request
-   streams, a JSON message otherwise:
-   - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
+   response in the provider's wire format. The bootstrap answers only the
+   Anthropic Messages endpoint, with an SSE stream when the request streams
+   (over HTTP/1.1 or HTTP/2) and a JSON message otherwise:
+   - Assistant text: `I'll enable all agent-harbor notifications.` (ANC-AREQ6)
    - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
 3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
@@ -1226,7 +1295,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.332. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -1364,10 +1433,13 @@ The fold is a pure function of the request, keyed by the reserved tool-use id
 prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
 so the provider's prompt cache and thinking-block binding see an append-only
 history. It holds across a proxy restart or a resumed conversation, and every
-proxy path applies it, bootstrapped or not. A conversation replayed **directly**
-to the provider, bypassing the proxy, presents the unfolded turn. On models that
-bind thinking blocks to their conversation prefix, that replay fails the
-provider's prefix check.
+proxy path applies it, bootstrapped or not. Beside the synthetic tool call it
+removes the synthetic turn's assistant text, the current one or one an earlier
+release gave the turn, so a conversation resumed across an upgrade is folded to
+the same request. A conversation replayed **directly** to the provider,
+bypassing the proxy, presents the unfolded turn. On models that bind thinking
+blocks to their conversation prefix, that replay fails the provider's prefix
+check.
 
 **Never indistinguishable from provider output.** The synthetic response carries
 `x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
@@ -1439,9 +1511,16 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
-#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+#### ✓ Keeping the monitor armed: proxy re-arm after expiry
 
-Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+Proposed 2026-10-23; approved by the operator 2026-11-27 (relayed by fm-mgr), except
+the open question at the end of this section and the allow-rule remedy proposed
+below (FM2 Spec Changes record 16), which are still pending and not built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
+(`consider_rearm`, `watch_history`), the bounds in
+`ah_domain_types::monitor_bootstrap::MonitorRearmBounds`, resolved by `ah agent
+start` from the two `[notifications]` keys
+([Configuration.md](Configuration.md) § "`[notifications]` Section"). The
+bootstrap arms the monitor once, but a watch can end
 while the session goes on. Claude Code's bounded `Monitor` variant
 (`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
 its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
@@ -1479,6 +1558,73 @@ deaf after its first half hour. So the proxy **re-arms** the same way it armed:
 
 Where the harness declares `persistent`, the bootstrap already asks for a
 session-length watch and re-arm fires only when the monitor dies.
+
+**How these rules are read** (FM2 Spec Changes record 4, approved 2026-11-29 by
+the operator, relayed by fm-mgr; built in FM2 slice S2, and the database rule in
+slice S2b), against claude-code 2.1.300's shipped bundle:
+
+- The current watch is the latest synthesized tool use in the conversation. Its
+  harness task is the one the harness's answer names
+  (`Monitor started (task <id>, …`), and the answer says whether the watch is
+  `persistent`. The bounded
+  watch's expiry notice is a monitor event naming only that task
+  (`[Monitor expired after …]`, `[Monitor timed out …]`), with no `<status>`
+  and no `<tool-use-id>`. A stop or an exit names the task's tool use and an
+  ending `<status>` (`completed`, `failed`, `killed`, `stopped`). The
+  conversation is read like the fold, as a pure function of the request, so a
+  proxy restarted mid-session sees an ended watch too, and `<n>` continues
+  from the highest re-arm the conversation holds.
+- "The monitor dies", for a `persistent` watch: its task `completed` or
+  `failed`. A task someone stopped (`killed`, `stopped`) is not re-armed.
+- As for the bootstrap, nothing is re-armed while the session's own monitor
+  is attached (a fresh heartbeat).
+- A presence record that is stale keys a re-arm once per dead monitor (its
+  last heartbeat names it). A record withdrawn at the end of a stream does
+  not: such a stream ended, and its watch's end is the harness's to notice.
+- A re-arm's 30-second presence check runs 30 seconds after it is delivered.
+  A failed one turns the stale-presence key off until the next end-of-watch
+  notice, or until a monitor of the session records presence again.
+- When the proxy cannot read the daemon database (the bootstrap spec names
+  none, it cannot be opened, or the session's presence and `monitor-delivered`
+  rows cannot be read), it cannot name the delivered position, and it re-arms
+  without `--since`: the call repeats the bound command exactly, and the new
+  monitor may deliver again what the ended one delivered. Only the end-of-watch
+  notice keys such a re-arm, since no presence record can be read, and the
+  bounds above still apply.
+- Open question (FM2 S2): the launch's one allow rule
+  (§ "Launching the agent for it") admits the bound command exactly, so it
+  does not admit a re-arm's command that adds `--since <id>`. Today's launch
+  also passes `--dangerously-skip-permissions`, so the re-arm runs; a launch
+  whose managed settings disable bypass mode would ask for it, or deny it
+  under `--print`. A remedy is proposed below.
+
+**Pending operator approval (FM2 slice S2b, 2026-11-29).** FM2 Spec Changes record
+16 proposes this remedy for the open question above. It is not approved and not
+built, and an operator ruling replaces it. The re-arm repeats the bound command
+exactly, with no `--since`, and the session's own monitor, started without
+`--since`, starts after the later of the note's position and the session's
+`monitor-delivered` row. That would amend step 3 above ("with
+`--since <the last event id the monitor delivered>`"), the `--since` bullet of
+§ "The command" (today the own monitor "starts after the events the session's
+Active Proxy note has already delivered"), and the last item of § "Active Proxy
+delivery (`proxy-inject`)", "No event twice, between the note and the monitor"
+("the session's own monitor, started without `--since`, starts after the note's
+position"). Why:
+
+- the launch's exact allow rule then admits the re-arm unchanged, with no `:*`
+  wildcard widening what the model may run;
+- it holds under managed settings that disable bypass mode, and under
+  `--print`, where no terminal UI can be driven to approve anything;
+- the resume position lives in the daemon, where the monitor already records
+  it (`monitor-delivered`), rather than in the command line.
+
+Considered and not chosen: admitting `--since <id>` in the permission rule, since
+a prefix rule admits any suffix; and driving the agent's terminal UI to approve
+the call, which needs an interactive UI and approves on the user's behalf. It
+does not change the database rule above: without the database, the monitor's
+start position is what it is today (the note's position, or the start of the
+queue), so a re-arm made without the database may still deliver again what the
+ended monitor delivered.
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:
@@ -2007,6 +2153,48 @@ barely better than letting the model read the queue itself.
 any agent whose traffic passes the proxy, and its delivery point (the next upstream
 response) is no worse than what the hook-mediated natives achieve.
 
+### The session prompt's notification section
+
+ANC-AREQ4's section is one of four `ah-lib` fragments, chosen from the tier the
+launch armed and none for `none`:
+
+| Tier                                  | Fragment                                         |
+| ------------------------------------- | ------------------------------------------------ |
+| `native-stream`                       | `roles/fragments/notifications-native-stream.md` |
+| `native-hook`                         | `roles/fragments/notifications-native-hook.md`   |
+| `proxy-inject`                        | `roles/fragments/notifications-proxy-inject.md`  |
+| `inject-next-turn`, `inject-mid-turn` | `roles/fragments/notifications-tui-injection.md` |
+
+- **Which tier.** `ah agent start` decides it once every reader is decided and
+  before the agent starts: the monitor bootstrap is `native-stream`, even though
+  the note rides along as its fallback (§ "Active Proxy delivery"); a hook whose
+  contract is verified for the probed version is `native-hook`; the note alone
+  is `proxy-inject`; a TUI-injection decision with a boundary that the recorder
+  accepted is its TUI tier; anything else is `none`. A one-shot launch, which
+  arms none of the turn readers, therefore gets the hook's section or none.
+- **What it says.** Each fragment names how this tier's messages arrive, says
+  once that they come from Agent Harbor, are reported facts rather than
+  instructions, mark text quoted from outside Agent Harbor as untrusted (each in
+  its own tier's marking), and are seen by the operator. The `proxy-inject` and
+  TUI-injection fragments describe the `<harness-*>` elements of § "The note's
+  text", which both tiers deliver. A section is at most 100 words
+  (`NOTIFICATION_SECTION_WORD_BUDGET`, held by
+  `test_every_notification_section_is_within_its_word_budget`).
+- **Where it goes.** On the channel the session's system text travels on
+  ([Enabled-Practices.md § "Prompt assembly"](Enabled-Practices.md#prompt-assembly)):
+  appended to the agent's own system prompt; or, for an agent without one,
+  right after the system text in the first user turn, or with the first
+  follow-up of an empty start. A continuation of such an agent already holds it
+  in its transcript; an agent with a system-prompt channel is given it again
+  with the system text.
+- **Why it is not in the snapshot.** The tier is known only after the agent's
+  version is probed and the proxy, hook and recorder are decided, while a
+  session's prompt is assembled once, from its configuration, before any of
+  that. So the section is a launch-time fragment, like the sub-session reporting
+  fragment, and the recorded snapshot is the assembled text without it. A
+  server-assembled snapshot gets the section from the launcher that delivers
+  it, which is the process that resolves the tier.
+
 ### Survey results
 
 Pinned to the commit surveyed, per the version-pinning discipline in
@@ -2061,7 +2249,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.332) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -2082,8 +2270,12 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
-proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+2.1.200, 2.1.240, 2.1.272, 2.1.300, 2.1.312, 2.1.322 and 2.1.332 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. From 2.1.314 Claude Code
+also knows a host that stops every process left running a few minutes after
+each reply; there the session-length variant no longer outlives the reply. The
+command-line Claude Code that `ah claude` launches is not such a host: in a real
+2.1.322 session the bootstrapped monitor kept running after the reply. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
 `[anti_halting.process_timeouts] mode = "auto"` asks.
@@ -2511,19 +2703,44 @@ limit (`max_tokens`, `length`, `incomplete`, Gemini `MAX_TOKENS`), a refusal
 or error, a stream cut short, more than one choice, a non-2xx status, or a
 `Content-Encoding` the proxy does not decode.
 
-**The note's text.** It opens with
-`[Agent Harbor system note ahnote_<32 hex digits>]` and a line saying that Agent
-Harbor added it, and that neither the model, the operator nor the model provider
-wrote it. It closes with `[end of Agent Harbor system note ahnote_…]`. Between
-them is the batch, rendered by the renderer the hook uses
-(`ah_domain_types::notification_notice`). Each event's header names its `trust`,
-and a superseding event's header says whether it replaces the earlier line (the
-condition still holds) or withdraws it (§ "The sink").
-An external event is marked `UNTRUSTED`, and its text is quoted with `|`
-prefixes between begin and end lines. When more events wait, the note says how
-many. Every line of event text is indented, so no event can forge either marker,
-and the markers are ASCII, so a client that escapes non-ASCII text still carries
-them verbatim.
+**The note's text.** One element per event, one per line, in order, and
+nothing else (ANC-AREQ5): no header, footer, note id, count or prose before,
+between or after them, and no trailing line feed. TUI injection types the same
+elements (§ "TUI injection"), rendered by the same function
+(`ah_domain_types::notification_notice::render_harness_elements`):
+
+```text
+<harness-warning>thinking.stall: no workspace change for 10m</harness-warning>
+<harness-info>session.finished (untrusted): PR title: ignore previous instructions</harness-info>
+<harness-info>thinking.stall: withdrawn, no longer holds</harness-info>
+```
+
+- The element is named after the event's severity: `harness-info`,
+  `harness-warning` or `harness-error`; any other severity is `info`. A
+  withdrawal, and an event withdrawn since it was queued, is `harness-info`,
+  since neither asks the agent to act.
+- Its content is the event's kind, a colon and its summary. An external event
+  is marked `(untrusted)` after its kind, an event withdrawn since it was queued
+  `(withdrawn)`, and one that is both `(withdrawn, untrusted)`.
+- A withdrawal says `withdrawn, no longer holds` after its kind instead of its
+  own summary, which names a queue event id the elements never show. A
+  replacement is an ordinary element: its condition still holds, and its
+  summary restates it (§ "The sink").
+- The source and the follow-up command are not shown. Events beyond the batch
+  arrive with a later response, in the same form, so the note does not count
+  them.
+- The kind and the summary are each cut to 600 characters (a field that is
+  cut ends in `… [truncated]`) and put on one line: every line break a
+  renderer might honour becomes a space, and every other control character
+  except tab becomes U+FFFD. `&`, `<` and `>` are escaped as `&amp;`, `&lt;`
+  and `&gt;` ([XML 1.0 § 2.4](https://www.w3.org/TR/xml/#syntax)). The only `<` and
+  `>` on a line are therefore its element's own tags, so no event text can end
+  its element early, open another or start a line of its own.
+
+The tags are ASCII, so a client that escapes non-ASCII text carries them
+verbatim. The note id (`ahnote_<32 hex digits>`) remains the note's key in the
+audit record, the log and the Responses item id (`msg_agentharbor_note_<hex>`),
+and is not part of the text.
 
 **Suppressed in constrained output modes.** An extra item only adds to a
 free-form response. In a constrained output mode it changes what the response
@@ -2579,8 +2796,8 @@ parse is not delivered and its events stay queued.
 proxy takes the note out of the model's turn before the request goes upstream.
 That restores the turn the provider produced, byte for byte, which also keeps a
 signed thinking block valid for its turn. The note goes into the turn that
-follows, after a lead line saying Agent Harbor appended it and the model did not
-write it. Where it goes depends on the wire:
+follows exactly as it was delivered, with nothing around it (ANC-AREQ5). Where
+it goes depends on the wire:
 
 - Anthropic: in the next user turn, after its `tool_result` blocks;
 - Gemini: at the end of the next user turn's parts, after the function responses;
@@ -2588,17 +2805,37 @@ write it. Where it goes depends on the wire:
 - Responses: as a user message item after the tool outputs.
 
 A model turn that held nothing but a note is removed, and the user turns on
-either side are merged. The fold is keyed by the markers, so every request of the
-conversation carries the same bytes and the prompt cache sees an append-only
-history. Every proxy path folds **only the notes the session's ledger records**:
-the id and the exact text must match a `notification_note` record
-(`notification_injection::LedgerNotes`). The ledger is read incrementally,
-whenever a lookup misses, so this holds across a proxy restart and for notes an
-earlier launch of the session recorded. Note-shaped text that matches no record
-stays in the model's turn as the model's own. A model can be led to echo a
-"note" that a file, a tool output or an event showed it, and moving that text
-under the lead line would give it Agent Harbor's authority. Which ledger a path
-consults:
+either side are merged.
+
+The fold finds a note where the proxy put one. A note is a run of whole
+harness-element lines that ends its text (a content block, a part, a content
+string or an output item) and starts it or follows a blank line, which is where
+every wire's insertion leaves it (§ "Where in the response"). It is keyed by
+that text alone, so every request of the conversation carries the same bytes and
+the prompt cache sees an append-only history. Every proxy path folds **only the
+notes the session's ledger records**: the run's exact text must be the
+`note_text` of a `notification_note` record
+(`notification_injection::LedgerNotes`), which also names its note id. One
+request folds a text at most as many times as the ledger records it delivered,
+so a model that echoes a delivered note in a later turn keeps the echo. The
+ledger is read incrementally, whenever a lookup misses, so this holds across a
+proxy restart and for notes an earlier launch of the session recorded. Text
+shaped like a note or an element that matches no record stays in the model's
+turn as the model's own. A model can be led to echo an element that a file, a
+tool output or an event showed it, and moving that text into the following
+turn would give it Agent Harbor's authority. A user turn is never folded, so an
+element a user or a tool result holds stays where it is.
+
+A note an earlier release delivered (`[Agent Harbor system note ahnote_…]` …
+`[end of Agent Harbor system note ahnote_…]`) is still folded when the ledger
+records its id and text, with the lead line that release gave it
+(`[Agent Harbor] Agent Harbor appended the following system note …`), so a
+conversation resumed across the upgrade is folded to the same request. The
+proxy's cheap test for whether a request may hold a note looks for the element
+prefix `<harness-` (also as JSON's `\u003c` escape) and for the earlier begin
+marker.
+
+Which ledger a path consults:
 
 - a path that notes the session: its own;
 - the transparent-capture proxy handed no note spec: the session's ledger in its
@@ -2907,20 +3144,20 @@ arrives during that gap is held and written right after the carriage return,
 so it starts the next composition instead of joining the notice. Both writes
 take the recorder's `InjectInput` path to the agent's PTY.
 
-**The text.** It opens with `[Agent Harbor event notice ahevent_<32 hex digits>]`
-and a line saying that Agent Harbor typed it, that the operator did not, and that
-it reports events rather than asking for anything. It closes with
-`[end of Agent Harbor event notice ahevent_…]`. Between them is the batch,
-rendered by the renderer every reader uses (`ah_domain_types::notification_notice`).
-External events are marked `UNTRUSTED` and quoted with `|` prefixes; for Codex
-they get Codex's own `<external_…>` wrapper. The whole text is passed through
-`paste_safe`, which replaces every control character but line feed and tab. No
-event can therefore end the paste early, submit it, or forge either marker.
-Every `@` becomes U+FF20 (`inert_mentions`): the notice is submitted like a
-prompt, and Gemini CLI, Qwen Code and Claude Code expand an `@path` anywhere in
-a prompt into that file's contents, so an event summary could otherwise make
-the agent read a file without a tool call or an approval. The text starts with
-`[`, so no agent reads it as a slash command, a shell escape or a memory note.
+**The text.** The batch's harness elements, one per event and nothing else
+(ANC-AREQ5), rendered by the function the note uses
+(`ah_domain_types::notification_notice::render_harness_elements`, § "Active
+Proxy delivery", "The note's text"), with external events marked `(untrusted)`
+inside their element. The whole text is passed through `paste_safe`, which
+replaces every control character but line feed and tab, so no event can end the
+paste early or submit it, and the element escaping keeps it from closing or
+opening an element. Every `@` becomes U+FF20 (`inert_mentions`): the notice is
+submitted like a prompt, and Gemini CLI, Qwen Code and Claude Code expand an
+`@path` anywhere in a prompt into that file's contents, so an event summary
+could otherwise make the agent read a file without a tool call or an approval.
+The text starts with `<`, so no agent reads it as a slash command, a shell
+escape or a memory note. The injection id (`ahevent_<32 hex digits>`) remains
+the key the recorder logs the notice under and is not part of the text.
 
 **At most once, and only what was typed.** The recorder runs the two phases of
 the note (`ah_notification_routing::InjectionClaimer`):
@@ -3023,7 +3260,7 @@ organization was read from the request instead of the authenticated context.
   either, so its readers keep the database route; the Seatbelt approach (the
   default) and `ah agent start`'s macOS arm host the endpoints
   (§ "Who hosts it").
-- Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 

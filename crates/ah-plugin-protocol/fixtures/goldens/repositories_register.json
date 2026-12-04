@@ -1,0 +1,8 @@
+{
+  "method": "repositories/register",
+  "params": {
+    "requestId": "promotion-monitor:t1:5",
+    "plugin": "promotion-monitor",
+    "url": "https://github.com/metacraft-labs/nim-shm-queue"
+  }
+}

@@ -112,6 +112,17 @@ and `K = 32`.
 3. After both complete, vote bar appears
 4. User votes → reveal panel shows model names, providers, and ELO delta
 
+### When an answer does not complete
+
+Each side of a battle ends **completed**, **failed** (the provider returned an
+error, or the session or stream broke) or **timed out**; the user may also
+**cancel** a battle before both sides end. The vote bar needs both sides
+completed. A battle in which either side ends otherwise ends with no vote: the
+side that did not complete says why in its pane, nothing is revealed, no ELO
+changes, and the page offers **New battle** and, for a failure or a time-out,
+**Retry** (the same prompt as a new battle). This holds for coding tasks and for
+the Chat/Research Arena alike.
+
 ## Thinking Levels
 
 For Chat/Research Arena, users can control the reasoning depth:

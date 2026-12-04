@@ -726,11 +726,9 @@ impl AgentType {
             AgentType::ClaudeCode => true,
             AgentType::Goose => true,
             AgentType::Grok => true,
-            // The harness can launch `mcode`'s TUI (`build_agent_command`), but
-            // 0.7.6 aborts under the recorder before its first request
-            // (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org),
-            // so no native-TUI matrix drives it yet.
-            AgentType::MinimaxCode => false,
+            // Version-dependent on the host: see
+            // `native_tui_host_unavailable_reason`.
+            AgentType::MinimaxCode => true,
             AgentType::Gemini => true,
             AgentType::Qwen => true,
             AgentType::Copilot => true,
@@ -740,6 +738,40 @@ impl AgentType {
             AgentType::Zcode => true,
             AgentType::MockAgent => false, // MockAgent only works via ACP
         }
+    }
+
+    /// Why this host cannot drive the agent's native TUI under the recorder
+    /// although the harness supports it, or `None` when it can.
+    ///
+    /// Only MiniMax Code has such a case: 0.7.6 aborts in its `better-sqlite3`
+    /// teardown under the recorder before its first model request, every run,
+    /// while the window's 0.7.9 runs clean
+    /// (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-teardown-in-a-third-of-runs.org,
+    /// re-measured for MiniMax Code campaign M21). Native-TUI matrix entry
+    /// points record a tracked skip on it instead of failing on a known
+    /// upstream crash. The probe reads the `mcode` on PATH; an `mcode` whose
+    /// version cannot be read is not skipped, so the run reports what is
+    /// wrong with it. A launch pinned to an explicit build bypasses PATH and
+    /// is not covered by this check.
+    pub fn native_tui_host_unavailable_reason(&self) -> Option<String> {
+        if !self.supports_native_tui() {
+            return Some(format!("{self:?} does not support NativeTuiHarness"));
+        }
+        const MINIMAX_CODE_RECORDER_ABORT_VERSIONS: &[&str] = &["0.7.6"];
+        if *self != AgentType::MinimaxCode {
+            return None;
+        }
+        let program = which::which(self.binary_name()).ok()?;
+        let launch = crate::version_matrix::ResolvedAgentLaunch::native(program);
+        let version = crate::version_matrix::probe_launch_version(&launch)?;
+        MINIMAX_CODE_RECORDER_ABORT_VERSIONS.contains(&version.as_str()).then(|| {
+            format!(
+                "mcode {version} aborts in its better-sqlite3 teardown under the recorder before \
+                 its first model request (issues/2026-11-24-mcode-0-7-6-aborts-in-better-sqlite3-\
+                 teardown-in-a-third-of-runs.org); put a later window build (nix/agent-versions.nix \
+                 `minimax-code`) first on PATH"
+            )
+        })
     }
 
     /// Whether native execution must use the production recorder wrapper.

@@ -110,6 +110,17 @@ impl AgyLanguageServer {
             .map(str::to_string)
             .context("ForkConversation returned no newCascadeId")
     }
+
+    /// Delete `conversation` (a fork once its turn has been read), so a
+    /// long-lived agy does not keep every fork it made.
+    pub async fn delete_conversation(&self, conversation: &str) -> Result<()> {
+        self.call(
+            "DeleteCascadeTrajectory",
+            json!({"cascadeId": conversation}),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 /// The HTTP port in an agy log, from the line that names it (the HTTPS gRPC

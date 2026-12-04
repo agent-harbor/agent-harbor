@@ -64,3 +64,16 @@
   Until it is ported, a verified hosted delivery is answered 200 after the
   badge confirmation with nothing else processed, as the operator approved on
   2026-11-18.
+
+  Added 2026-11-30 (spec-review campaign, batch d015): a deep-think review of the communication-channels cluster (agent-harbor
+  =8b3c12e154=) raised the same gap; an independent check at =4852c9358=
+  found every exclusion of § Hosted storage of
+  =specs/External-Conversation-Routing.md= stated and matching the code.
+  One consequence this record does not name: nothing tells a hosted
+  organization that installs the GitHub or GitLab integration that its
+  conversations will not be served. The specification has no
+  per-deployment statement of the conversation features, and hosted
+  onboarding of a forge install is not refused, so the install succeeds,
+  every delivery is answered 200, and the workspace agent never sees an
+  event. Whichever way the scope decision above goes, the porting or a
+  refusal at install time (with a statement in § Hosted storage) closes it.

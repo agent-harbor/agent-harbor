@@ -60,9 +60,10 @@ portable-linux-evidence-gate-summary.json
 ```
 
 The summary records the gate run id, whether the nested proof was fresh or
-pre-existing evidence, the nested evidence directory, required artifacts,
-assertion checks, and any validation failures. Its `proofs` list holds one
-entry, `portable_tarball_upgrade`.
+pre-existing evidence, when the nested proof itself ran (taken from its own
+evidence, never from the gate run), the nested evidence directory, required
+artifacts, assertion checks, and any validation failures. Its `proofs` list
+holds one entry, `portable_tarball_upgrade`.
 
 ## Validation Rules
 

@@ -45,7 +45,11 @@ pub fn repo_name(url: &str) -> Option<String> {
     if name.is_empty() {
         return None;
     }
-    Some(if network { name.to_lowercase() } else { name.to_string() })
+    Some(if network {
+        name.to_lowercase()
+    } else {
+        name.to_string()
+    })
 }
 
 /// `url` without the user information of a network URL

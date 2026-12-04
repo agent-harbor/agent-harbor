@@ -60,7 +60,7 @@ import {
   surfaceHours,
 } from '@agent-harbor/webui-shared/lib/fleet-summary/operator-numbers';
 import type { FleetCpuView } from '@agent-harbor/webui-shared/lib/ui-settings';
-import { scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
+import { afterSizeSettles, scrollIntoView } from '@agent-harbor/webui-shared/lib/motion';
 import {
   CPU_TARGET,
   MAX_LENGTH,
@@ -130,7 +130,7 @@ function Chevron(props: { open: boolean; class?: string }): JSX.Element {
 
 /** A node's row: the hover fill closed; open, the selected fill with heading text. */
 function nodeRowClass(open: boolean): string {
-  return `rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+  return `rounded-md focus-ring ${
     open ? 'bg-surface-hover text-heading' : 'hover:bg-surface-hover'
   }`;
 }
@@ -1738,7 +1738,7 @@ function RemedyRow(props: {
     <li>
       <button
         type="button"
-        class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active disabled:cursor-default ${
+        class={`flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs focus-ring disabled:cursor-default ${
           props.first
             ? 'bg-brand-primary/15 font-medium text-heading hover:bg-brand-primary/25'
             : 'text-primary hover:bg-surface-hover'
@@ -2170,7 +2170,7 @@ function CpuViewPager(props: { vm: FleetPulseVM }): JSX.Element {
             aria-checked={props.vm.cpuView() === id}
             aria-label={label}
             title={label}
-            class="relative flex h-3 w-3 items-center justify-center rounded-full before:absolute before:-inset-1.5 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+            class="relative flex h-3 w-3 items-center justify-center rounded-full before:absolute before:-inset-1.5 before:content-[''] focus-ring"
             onClick={() => props.vm.setCpuView(id)}
             data-testid={`fleet-cpu-view-${id}`}
           >
@@ -2601,7 +2601,7 @@ function NodeToggle(props: {
       type="button"
       class={
         props.class ??
-        `inline-flex flex-none items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+        `inline-flex flex-none items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] focus-ring ${
           open()
             ? 'bg-surface-hover text-heading'
             : 'text-secondary hover:bg-surface-hover hover:text-heading'
@@ -2635,7 +2635,9 @@ function scrollParent(el: HTMLElement): HTMLElement | null {
  * already show; else the opener row scrolls to just below the trail, so
  * the scroll edge is always a row's boundary, never a line cut in half. The
  * trail's height is measured, after layout, whichever element holds the
- * focus and in every browser.
+ * focus and in every browser, and once the dialog's height has settled
+ * (its size animation, `animateSize`): the scroll reads the final geometry
+ * and follows the growth instead of racing it.
  */
 function revealBelowTrail(area: HTMLElement | undefined, row: HTMLElement | null): void {
   if (!area) return;
@@ -2652,8 +2654,7 @@ function revealBelowTrail(area: HTMLElement | undefined, row: HTMLElement | null
     target.style.scrollMarginTop = `${trail}px`;
     scrollIntoView(target, { block: 'start' });
   };
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
-  else queueMicrotask(run);
+  afterSizeSettles(area, run);
 }
 
 /** Moves the focus to node `id`'s button (after its area closed). */
@@ -2740,7 +2741,7 @@ function NodeArea(props: {
           </h4>
           <button
             type="button"
-            class="ml-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+            class="ml-auto rounded px-1.5 text-sm leading-none text-muted hover:text-heading focus-ring"
             aria-label={`Close ${props.title}`}
             onClick={() => closeAt(props.vm, props.level)}
             data-testid={`fleet-area-close-${props.id}`}
@@ -2765,7 +2766,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
       >
         <button
           type="button"
-          class="text-secondary hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+          class="text-secondary hover:text-heading focus-ring"
           onClick={() => closeAt(props.vm, 0)}
         >
           Fleet
@@ -2778,7 +2779,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
               </span>
               <button
                 type="button"
-                class={`focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+                class={`focus-ring ${
                   i() === props.vm.path().length - 1
                     ? 'font-semibold text-heading'
                     : 'text-secondary hover:text-heading'
@@ -2792,7 +2793,7 @@ function TreeTrail(props: { vm: FleetPulseVM }): JSX.Element {
         </For>
         <button
           type="button"
-          class="ml-auto text-secondary hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+          class="ml-auto text-secondary hover:text-heading focus-ring"
           onClick={() => closeAt(props.vm, 0)}
           data-testid="fleet-collapse-all"
         >
@@ -3471,7 +3472,7 @@ function Summary(props: { vm: FleetPulseVM }): JSX.Element {
               >
                 <button
                   type="button"
-                  class={`w-full rounded-md px-inset-card py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+                  class={`w-full rounded-md px-inset-card py-1.5 text-left focus-ring ${
                     open() === c.id
                       ? 'bg-surface-inset ring-1 ring-brand-primary'
                       : 'bg-surface-inset/60 hover:bg-surface-hover'
@@ -3533,7 +3534,7 @@ function RootNode(props: {
       {/* One boundary: the fill (the tiles' and the You numbers'), no hairline; the chevron at the right like every other node's. */}
       <button
         type="button"
-        class={`flex w-full items-center gap-2 px-inset-card py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active ${
+        class={`flex w-full items-center gap-2 px-inset-card py-2 text-left focus-ring ${
           open() ? 'rounded-t-lg bg-surface-hover' : 'rounded-lg hover:bg-surface-hover'
         }`}
         aria-expanded={open()}
@@ -3786,6 +3787,7 @@ export function FleetDialog(props: { vm: FleetPulseVM }): JSX.Element {
       onClose={() => vm.close()}
       closeOnEscape={false}
       size="md"
+      animateSize
       testId="fleet-dialog"
       bodyClass="px-5 py-4"
       panelAttrs={{ 'data-view': vm.view(), 'data-path': vm.path().join('/') }}

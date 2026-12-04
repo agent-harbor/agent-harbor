@@ -230,7 +230,8 @@ let
         limit_conn addr 10;
       ''}
 
-      # Health check endpoint (bypasses rate limiting)
+      # Proxy liveness only (bypasses rate limiting): answers 200 whatever
+      # the backends' state. Readiness is the REST server's /api/v1/readyz.
       location /healthz {
         access_log off;
         default_type text/plain;

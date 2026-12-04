@@ -45,7 +45,7 @@ or CLI spec changed in between.
   `prompt_file`, `trigger` and per-role `extensions`, and are parsed into
   `ReviewAgent` (`crates/ah-extensions/src/role.rs`). Today only their
   `extensions` are consumed, by the launcher's role-extras resolution
-  (`crates/ah-cli/src/role_extras.rs`). `ah review` does not read the other
+  (`crates/ah-cli/src/role_extensions.rs`). `ah review` does not read the other
   fields: it neither adds such a role to a run nor honours its `model`.
   In-place review runs reviewers one after another, so each sees earlier
   fixes. Isolated review runs them concurrently, capped by `--jobs`. There is
@@ -63,8 +63,8 @@ or CLI spec changed in between.
   of the long-horizon loop has the Manager Agent analyze reviewer reports and
   patches, merge them, verify the result and choose the next step. No validity
   verdict on an individual finding is recorded anywhere.
-- **The fleet is moving to Agent Harbor.** The dotfiles `ai --ah-lite`
-  launcher already runs agents through `ah`
+- **The fleet is moving to Agent Harbor.** The fleet's launcher
+  already runs agents through `ah`
   ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)
   describes how such a launch picks its account). Making it the default puts
   the operator's everyday agent sessions, and the `ah review` runs they start,

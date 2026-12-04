@@ -1,0 +1,794 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agent-harbor.dev/schemas/plugin-protocol.schema.json",
+  "title": "Agent Harbor Plugin Protocol",
+  "description": "Shared, versioned schema for the JSON-RPC-style Plugin Protocol spoken between the JavaScript Plugin Host and the Rust core. Producers (the host) and consumers (the core) both validate against this schema so a contract change fails loudly on both sides. Per AMPA manifest discipline, message params intentionally allow additional (unknown) properties so a plugin built against a newer minor keeps working: unknown fields are preserved, not rejected.",
+  "type": "object",
+  "required": ["method", "params"],
+  "properties": {
+    "id": {
+      "description": "Optional request id for request/response methods; absent for notifications.",
+      "type": ["string", "number", "null"]
+    },
+    "method": { "type": "string" },
+    "params": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "method": { "const": "hello" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/HelloParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panels/register" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelsRegisterParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/web/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelWebFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "panel/tui/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PanelTuiFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/open" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionOpenParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/event" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionEventParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/resize" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionResizeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "contribution/close" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ContributionCloseParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/subscribe" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSubscribeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "data/sample" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/DataSampleParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/append" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesAppendParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "timeseries/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/TimeseriesQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxUpsertParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "inbox/retract" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/InboxRetractParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "activity/item" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ActivityItemParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "slot/frame" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotFrameParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "slot/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotUpsertParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "plugin/options" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/PluginOptionsParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "sessions/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "sessions/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SessionsResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "intent/run" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentRunParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "intent/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/IntentResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "service/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/ServiceResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/query" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesQueryParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesResultParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/register" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesRegisterParams" } } }
+    },
+    {
+      "if": { "properties": { "method": { "const": "repositories/register-result" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/RepositoriesRegisterResultParams" } } }
+    }
+  ],
+  "$defs": {
+    "HelloParams": {
+      "type": "object",
+      "description": "Host -> Core handshake. Negotiates the protocol version and announces the loaded plugins.",
+      "required": ["protocol", "plugins"],
+      "properties": {
+        "protocol": {
+          "description": "Protocol version the peer speaks, as a semver-ish string (e.g. \"1\" or \"1.3\"). The receiver negotiates down to the highest common minor.",
+          "type": "string"
+        },
+        "plugins": { "type": "array", "items": { "$ref": "#/$defs/PluginManifest" } }
+      }
+    },
+    "PluginManifest": {
+      "type": "object",
+      "description": "The static manifest for one loaded plugin. additionalProperties is true so newer-minor manifest fields survive round-trips unmodified. Contributions (under `contributes`) and services (under `provides`/`consumes`) may each carry an optional `scope` (see TenancyScope) selecting the shared or tenant execution tier; absent means `tenant`.",
+      "required": ["id", "version"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "string" },
+        "experimental": { "type": "boolean" },
+        "surfaces": { "type": "array", "items": { "type": "string", "enum": ["web", "tui"] } },
+        "contributes": {
+          "type": "object",
+          "properties": {
+            "slots": {
+              "description": "Protocol 1.1: the slots the plugin fills, each naming the host location it targets. Untyped beyond its entries' fields, as 1.0 left contributes free-form.",
+              "items": { "$ref": "#/$defs/SlotContribution" }
+            }
+          }
+        },
+        "consumes": { "type": "array" },
+        "provides": { "type": "array" },
+        "options": {
+          "description": "Protocol 1.2: the plugin's settings (specs/Plugin-Framework.md, Plugin Options), each declared with the fields of an Extension's [[options]]. The host passes the resolved values to the plugin as ctx.options.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/PluginOption" }
+        },
+        "capabilities": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "PanelContribution": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "minSize": { "$ref": "#/$defs/Size" },
+        "scope": { "$ref": "#/$defs/TenancyScope" },
+        "span": { "$ref": "#/$defs/PanelSpan" }
+      },
+      "additionalProperties": true
+    },
+    "TenancyScope": {
+      "description": "The tenancy tier a contribution or service runs in (X9b, additive & optional; default \"tenant\"). \"tenant\": work touches tenant secrets/data/config, runs per-tenant with a tenant CallContext, and its state is tenant-namespaced. \"shared\": tenant-agnostic work that runs once in a shared execution with no tenant context and whose output is reusable across every tenant. Any manifest contribution or provides/consumes entry may carry this optional field.",
+      "type": "string",
+      "enum": ["shared", "tenant"],
+      "default": "tenant"
+    },
+    "Size": {
+      "type": "object",
+      "required": ["w", "h"],
+      "properties": {
+        "w": { "type": "integer", "minimum": 0 },
+        "h": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "PanelsRegisterParams": {
+      "type": "object",
+      "description": "A loaded plugin registers one panel contribution.",
+      "required": ["pluginId", "panel"],
+      "properties": {
+        "pluginId": { "type": "string" },
+        "panel": { "$ref": "#/$defs/PanelContribution" }
+      },
+      "additionalProperties": true
+    },
+    "PanelWebFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a static or streamed HTML fragment for a contribution box on the WebUI.",
+      "required": ["contributionId", "html"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "html": { "type": "string" },
+        "morph": { "type": "string", "enum": ["outer", "inner"] },
+        "span": { "$ref": "#/$defs/PanelSpan" }
+      },
+      "additionalProperties": true
+    },
+    "PanelSpan": {
+      "description": "Panel placement hint (protocol 1.2, optional). On a panel declaration (contributes.panels[] or panels/register) and on that panel's panel/web/frame, which the host copies it into: \"row\" asks the WebUI Analytics screen for the whole row of its plugin-panel grid; the TUI ignores it. Any other value, including a non-string, is ignored by consumers and never rejected, so this definition places no constraint on the value and a later minor can add values."
+    },
+    "PanelTuiFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: an ANSI terminal frame (or an equivalent structured cell buffer) for a contribution box on the TUI.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "ansi": { "type": "string" },
+        "cells": { "type": "array" },
+        "cursor": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionOpenParams": {
+      "type": "object",
+      "description": "Core -> Host: open a contribution into a host-allocated box. Protocol 1.4: a session viewer that shows a status row widget (a session-viewer.status-bar slot) opens it with its viewer id, the viewed session's id (session) and the view (view), when it starts showing the widget and again whenever either changes; the host delivers it to the plugin's tenant-tier worker as a contribution event of type open.",
+      "required": ["contributionId", "surface", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "viewer": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" },
+        "scope": { "type": "string" },
+        "timeRange": { "type": "string" },
+        "theme": { "type": "string" },
+        "session": { "type": "string" },
+        "view": { "type": "string", "enum": ["native-live", "post-record", "activity"] }
+      },
+      "additionalProperties": true
+    },
+    "EventPayload": {
+      "type": "object",
+      "description": "A typed interaction the container forwards to a panel.",
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["action", "input", "key", "scope", "timeRange", "theme"]
+        },
+        "name": { "type": "string" },
+        "value": {}
+      },
+      "additionalProperties": true
+    },
+    "ContributionEventParams": {
+      "type": "object",
+      "description": "Core -> Host: an interaction (action/input/key/scope/timeRange/theme) routed to a contribution.",
+      "required": ["contributionId", "surface", "event"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "surface": { "type": "string", "enum": ["web", "tui"] },
+        "event": { "$ref": "#/$defs/EventPayload" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionResizeParams": {
+      "type": "object",
+      "description": "Core -> Host: the host-allocated box changed size.",
+      "required": ["contributionId", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "ContributionCloseParams": {
+      "type": "object",
+      "description": "Core -> Host: the contribution box was removed. Protocol 1.4: with viewer, that session viewer stopped showing the status row widget; the plugin no longer addresses content to it.",
+      "required": ["contributionId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "DataSubscribeParams": {
+      "type": "object",
+      "description": "Host -> Core: subscribe to streamed analytics metric samples for a contribution, scoped to the container's current scope + time range. Resolved against the viewer's tenant.",
+      "required": ["contributionId", "scope", "metrics"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: a one-shot scoped rollup read (counters + samples) confined to the viewer's tenant.",
+      "required": ["scope", "metrics"],
+      "properties": {
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "metrics": { "type": "array", "items": { "type": "string" } },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "DataSamplePoint": {
+      "type": "object",
+      "required": ["metric", "bucket", "timestamp", "value"],
+      "properties": {
+        "metric": { "type": "string" },
+        "bucket": { "type": "string" },
+        "timestamp": { "type": "integer", "minimum": 0 },
+        "value": { "type": "number" }
+      },
+      "additionalProperties": true
+    },
+    "DataSampleParams": {
+      "type": "object",
+      "description": "Core -> Host: streamed metric samples for a subscription, confined to the viewer's tenant and the subscribed scope + range.",
+      "required": ["contributionId", "scope", "samples"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/DataSamplePoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesPoint": {
+      "type": "object",
+      "required": ["value", "ts"],
+      "properties": {
+        "labels": { "type": "object" },
+        "value": { "type": "number" },
+        "unit": { "type": "string" },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesAppendParams": {
+      "type": "object",
+      "description": "Host -> Core: append points to a plugin-namespaced series (isolated per plugin + tenant).",
+      "required": ["series", "points"],
+      "properties": {
+        "series": { "type": "string" },
+        "points": { "type": "array", "items": { "$ref": "#/$defs/TimeseriesPoint" } }
+      },
+      "additionalProperties": true
+    },
+    "TimeseriesQueryParams": {
+      "type": "object",
+      "description": "Host -> Core: query a plugin-namespaced series rolled up to the requested scope over a time range.",
+      "required": ["series", "scope"],
+      "properties": {
+        "series": { "type": "string" },
+        "scope": { "type": "string", "enum": ["session", "project", "global"] },
+        "id": { "type": "string" },
+        "from": { "type": "integer", "minimum": 0 },
+        "to": { "type": "integer", "minimum": 0 },
+        "rollup": { "type": "string", "enum": ["sum", "avg", "raw"] }
+      },
+      "additionalProperties": true
+    },
+    "ItemLink": {
+      "type": "object",
+      "description": "A deep-link target carried by an inbox or activity item.",
+      "required": ["label", "href"],
+      "properties": {
+        "label": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "InboxAction": {
+      "type": "object",
+      "description": "One typed, actionable button on an inbox-item. The kind is drawn from the closed X3 vocabulary.",
+      "required": ["id", "label", "kind"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "kind": { "type": "string", "enum": ["open", "approve", "snooze", "dismiss"] },
+        "href": { "type": "string" },
+        "confirm": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "InboxItem": {
+      "type": "object",
+      "description": "An actionable dashboard Input-Required inbox item upserted by an inbox-item contribution (OSS tier).",
+      "required": ["id", "kind", "title", "urgency", "state", "ts"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "urgency": { "type": "string", "enum": ["low", "normal", "high", "critical"] },
+        "actions": { "type": "array", "items": { "$ref": "#/$defs/InboxAction" } },
+        "state": { "type": "string", "enum": ["pending", "done", "dismissed"] },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "ts": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "InboxUpsertParams": {
+      "type": "object",
+      "description": "Host -> Core: upsert one actionable item into the dashboard inbox. Attribution is carried by contributionId.",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/InboxItem" }
+      },
+      "additionalProperties": true
+    },
+    "InboxRetractParams": {
+      "type": "object",
+      "description": "Host -> Core: retract a previously-upserted inbox item.",
+      "required": ["contributionId", "itemId"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "itemId": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityFrame": {
+      "type": "object",
+      "description": "An optional size-limited per-item frame on an activity-feed item (host-sanitized).",
+      "properties": {
+        "web": { "type": "string" },
+        "tui": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItem": {
+      "type": "object",
+      "description": "An informational per-user activity item (commercial tier). The host owns ordering and sanitization.",
+      "required": ["kind", "sortKey", "ts", "title"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string" },
+        "sortKey": { "type": "integer" },
+        "ts": { "type": "integer", "minimum": 0 },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "links": { "type": "array", "items": { "$ref": "#/$defs/ItemLink" } },
+        "frame": { "$ref": "#/$defs/ActivityFrame" }
+      },
+      "additionalProperties": true
+    },
+    "ActivityItemParams": {
+      "type": "object",
+      "description": "Host -> Core: contribute one informational activity item into the per-user activity feed (commercial tier).",
+      "required": ["contributionId", "item"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "item": { "$ref": "#/$defs/ActivityItem" }
+      },
+      "additionalProperties": true
+    },
+    "SlotFrameParams": {
+      "type": "object",
+      "description": "Host -> Core: a tiny typed widget/frame for a host-managed inline location. The host clamps to the location's size limit.",
+      "required": ["contributionId", "location", "box"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "location": { "type": "string", "enum": ["status-bar", "task-card-badge", "indicator"] },
+        "web": { "type": "string" },
+        "tui": { "type": "string" },
+        "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "SlotContribution": {
+      "description": "Protocol 1.1: one slot a plugin contributes (contributes.slots[]). location names the host-managed location; for session-viewer.status-bar the slot is a status row widget a template names <plugin-id>.<id>, and its content arrives as slot/upsert. No field is required: a 1.0 manifest's slots carried no location and must stay valid (V1 Contract Freeze: a minor adds no required field); a slot without an id or a location targets no location.",
+      "properties": {
+        "id": { "type": "string" },
+        "location": { "type": "string" },
+        "scope": { "$ref": "#/$defs/TenancyScope" }
+      },
+      "additionalProperties": true
+    },
+    "SlotForm": {
+      "type": "object",
+      "description": "Protocol 1.1: one form of a slot/upsert widget: a short text and an optional theme role. Unknown roles are drawn as text.",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "style": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SlotAction": {
+      "type": "object",
+      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`. From protocol 1.5, intent sends the agent-harbor:// intent `url` (at most 2048 bytes) with the plugin's Extension as its origin (specs/Intents.md).",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["panel", "command", "link", "intent"] },
+        "panel": { "type": "string" },
+        "command": { "type": "string" },
+        "href": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Host -> Core: a plugin's ctx.intents.run(url) asks the intents layer (specs/Intents.md) to run the agent-harbor:// intent url, with the plugin's Extension as its origin. The envelope's routing tag names the tenant; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the intent/result reply. viewer, when present, names the session viewer the plugin acts for (one it was told of in contribution/open), so a grant scoped to the viewed session can be checked. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "viewer": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentRunError": {
+      "type": "object",
+      "description": "Protocol 1.5: why an intent/run was refused or failed. code is not-granted, invalid, unavailable or refused; a later minor may add codes, which a reader treats as refused, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "IntentResultParams": {
+      "type": "object",
+      "description": "Protocol 1.5, Core -> Host: the answer to one intent/run, echoing its requestId and plugin. ok is true when the intent ran; otherwise error says why.",
+      "required": ["requestId", "plugin", "ok"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "ok": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/IntentRunError" }
+      },
+      "additionalProperties": true
+    },
+    "SlotUpsertParams": {
+      "type": "object",
+      "description": "Protocol 1.1, Host -> Core: a slot's typed content for a host location that fits and degrades it like its own widgets (session-viewer.status-bar): its forms widest first, whether it is shown, and its action. contributionId is <plugin-id>:<slot-id>. The host sanitizes the text and drops a plugin's updates beyond 4 per second.",
+      "required": ["contributionId", "visible", "forms"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "visible": { "type": "boolean" },
+        "forms": { "type": "array", "items": { "$ref": "#/$defs/SlotForm" } },
+        "action": { "$ref": "#/$defs/SlotAction" }
+      },
+      "additionalProperties": true
+    },
+    "PluginOption": {
+      "type": "object",
+      "description": "Protocol 1.2: one declared plugin option. type is string, bool, int, enum, duration or json (secret-ref is refused at install: a plugin reads credentials through the secrets capability); enum lists an enum option's values; schema is a json option's JSON Schema (draft 2020-12); default is a valid value of the type. Install-time validation, not this schema, enforces those rules, so a later minor can add a type without making this schema reject it. Values are configured as extensions.<name>.options.<key>.",
+      "properties": {
+        "key": { "type": "string" },
+        "type": { "type": "string" },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "default": {},
+        "enum": { "type": "array", "items": { "type": "string" } },
+        "required": { "type": "boolean" },
+        "schema": {}
+      },
+      "additionalProperties": true
+    },
+    "PluginOptionsParams": {
+      "type": "object",
+      "description": "Protocol 1.2, Core -> Host: the configured option values of one plugin for one tenant changed after a configuration reload. options holds the values of extensions.<name>.options.<key> for that tenant (an empty object when none is set); the host checks them against the plugin's declared options, fills in defaults and calls the plugin's onOptionsChanged handler without restarting its worker. A host of an older minor drops it as an unknown method.",
+      "required": ["plugin", "tenant", "options"],
+      "properties": {
+        "plugin": { "type": "string" },
+        "tenant": { "type": "string" },
+        "options": { "type": "object" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsQueryParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Host -> Core: a plugin granted the sessions.read capability (its manifest's capabilities.sessions contains \"read\") asks for the sessions of the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the sessions/result reply. status, when present, keeps only the sessions in that status (a session status word). Read-only: no write method exists and no session content is returned. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "PluginSession": {
+      "type": "object",
+      "description": "Protocol 1.3: one session as sessions.read shows it: its full id, the operator's one-line description, its status word, whether it awaits input, when its record last changed (RFC 3339) and the host its workspace runs on. Never its prompt, events, logs or other content.",
+      "required": ["id", "status", "awaitingInput", "updatedAt"],
+      "properties": {
+        "id": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string" },
+        "awaitingInput": { "type": "boolean" },
+        "updatedAt": { "type": "string" },
+        "host": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsQueryError": {
+      "type": "object",
+      "description": "Protocol 1.3: why a sessions/query was refused or failed. code is not-granted, shared-tier, invalid, unavailable or failed; a later minor may add codes, which a reader treats as failed, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SessionsResultParams": {
+      "type": "object",
+      "description": "Protocol 1.3, Core -> Host: the answer to one sessions/query, echoing its requestId and plugin. Exactly one of sessions (the tenant's matching sessions, most recently updated first, at most 1000, truncated set when more matched) and error is set.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "sessions": { "type": "array", "items": { "$ref": "#/$defs/PluginSession" } },
+        "truncated": { "type": "boolean" },
+        "error": { "$ref": "#/$defs/SessionsQueryError" }
+      },
+      "additionalProperties": true
+    },
+    "ServiceInvokeParams": {
+      "type": "object",
+      "description": "Broker -> provider: a host-brokered cross-plugin service call. The interface is the negotiated name@major.minor. Since 1.6 it also travels Host -> Core, tagged with the consumer tenant, when the provider is a core provider. additionalProperties is true so a newer-minor peer's unknown fields are preserved, not rejected.",
+      "required": ["requestId", "interface", "method", "args"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "interface": { "type": "string" },
+        "method": { "type": "string" },
+        "args": {},
+        "plugin": {
+          "type": "string",
+          "description": "Protocol 1.6: the calling consumer plugin, set when the host sends the call to the core (the provider is a core provider)."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Protocol 1.6: the provider called, set when the host sends the call to the core (a core provider id such as core:github)."
+        }
+      },
+      "additionalProperties": true
+    },
+    "ServiceResultParams": {
+      "type": "object",
+      "description": "Provider -> broker: the result of a brokered service call. Exactly one of value/error is set. Unknown fields are preserved.",
+      "required": ["requestId"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "value": {},
+        "error": { "type": "string" },
+        "plugin": {
+          "type": "string",
+          "description": "Protocol 1.6: the calling plugin, echoed by the core."
+        },
+        "code": {
+          "type": "string",
+          "description": "Protocol 1.6: why the call failed, beside error (not-granted, shared-tier, no-provider, invalid, unsupported, not-found, rate-limited, unauthorized, unavailable, failed). Not enumerated: a later minor may add codes, which a reader treats as failed."
+        }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesQueryParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Host -> Core: a plugin granted the repositories.read capability (its manifest's capabilities.repositories contains \"read\") asks about one repository, named by forge URL (at most 2048 bytes; the core canonicalizes it), of the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. requestId is chosen by the host and echoed by the repositories/result reply. relations, at most 64, asks for ahead/behind counts or containment between two revisions of each remote, each a branch of the remote or a full commit id. Read-only: no write method exists and no object content, diff or Git command is reachable. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 },
+        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationQuery" } }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRelationQuery": {
+      "type": "object",
+      "description": "Protocol 1.7: one relation a repositories/query asks for. kind is ahead-behind (with a and b: the commits reachable from a and not b, and from b and not a) or contains (with tip and commit: whether commit is reachable from tip). Each revision is a branch of the remote or a full commit id; anything else answers unknown. kind is not enumerated here, so a later minor can add kinds; the core refuses one it does not know as invalid.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string" },
+        "a": { "type": "string" },
+        "b": { "type": "string" },
+        "tip": { "type": "string" },
+        "commit": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRelationAnswer": {
+      "type": "object",
+      "description": "Protocol 1.7: one answered relation, echoing kind and its revisions. known is false when the remote's model or mirror does not hold one of the two revisions: unknown, which is neither an error nor false. When known, ahead and behind (ahead-behind) or contains (contains) are set.",
+      "required": ["kind", "known"],
+      "properties": {
+        "kind": { "type": "string" },
+        "a": { "type": "string" },
+        "b": { "type": "string" },
+        "tip": { "type": "string" },
+        "commit": { "type": "string" },
+        "known": { "type": "boolean" },
+        "ahead": { "type": "integer", "minimum": 0 },
+        "behind": { "type": "integer", "minimum": 0 },
+        "contains": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoryRemote": {
+      "type": "object",
+      "description": "Protocol 1.7: one remote of the asked repository as repositories.read shows it, from the repository state fetcher's model: state (pending, ok, auth_required, not_found, unreachable, timed_out, offline, error; not enumerated, so a later state is not a schema error), the last failure's reason with user info removed, its default branch and tip, confirmedAt (RFC 3339: when a round last succeeded), its branches and their tips (at most 1000, by name, branchesTruncated set when it has more) and the relations asked, in order. Nothing of the mirror's content.",
+      "required": ["state", "branches"],
+      "properties": {
+        "state": { "type": "string" },
+        "error": { "type": "string" },
+        "defaultBranch": { "type": "string" },
+        "defaultTip": { "type": "string" },
+        "confirmedAt": { "type": "string" },
+        "branches": { "type": "object", "additionalProperties": { "type": "string" } },
+        "branchesTruncated": { "type": "boolean" },
+        "relations": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRelationAnswer" } }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesQueryError": {
+      "type": "object",
+      "description": "Protocol 1.7: why a repositories/query was refused or failed. code is not-granted, shared-tier, invalid, unavailable (no repository state fetcher runs there, or the core did not answer) or failed; a later minor may add codes, which a reader treats as failed, so this definition does not enumerate them.",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "type": "string" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesResultParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Core -> Host: the answer to one repositories/query, echoing its requestId and plugin. Exactly one of remotes and error is set. An answer carries canonical (the URL's canonical host/path form), the tenant's remotes of that form and fetched: false is not fetched yet (no remote of that form in the model, or none fetched successfully), never an empty repository.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "fetched": { "type": "boolean" },
+        "remotes": { "type": "array", "items": { "$ref": "#/$defs/RepositoryRemote" } },
+        "error": { "$ref": "#/$defs/RepositoriesQueryError" }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesRegisterParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Host -> Core: a plugin granted repositories.read registers interest in one repository, named by forge URL (at most 2048 bytes), for the tenant it runs for, which the envelope's routing tag names; a shared-tier envelope is refused. The core accepts it only when the plugin's current, validated options for that tenant name the repository in a field whose schema carries format repository-url, and holds at most 200 such interests per plugin per tenant; the interest is renewed while the options name the repository and released when they stop. A core of an older minor drops it as an unknown method, and the host then answers the plugin itself with error code unavailable.",
+      "required": ["requestId", "plugin", "url"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "url": { "type": "string", "maxLength": 2048 }
+      },
+      "additionalProperties": true
+    },
+    "RepositoriesRegisterResultParams": {
+      "type": "object",
+      "description": "Protocol 1.7, Core -> Host: the answer to one repositories/register, echoing its requestId and plugin. Exactly one of canonical (the canonical form the interest is held for) and error is set. error.code is not-granted, shared-tier, invalid, not-named (the options do not name the repository), limit (200 live interests for the tenant already), unavailable or failed; not enumerated, so a later minor can add codes, which a reader treats as failed.",
+      "required": ["requestId", "plugin"],
+      "properties": {
+        "requestId": { "type": "string" },
+        "plugin": { "type": "string" },
+        "canonical": { "type": "string" },
+        "error": { "$ref": "#/$defs/RepositoriesQueryError" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

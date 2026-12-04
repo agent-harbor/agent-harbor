@@ -53,7 +53,7 @@ hosted deployment, organization admins.
 4. **Manage browser profiles** used for credential automation: add, check
    status, re-login, delete.
 5. **Inspect and override configuration** values with their source.
-6. **Browse and install Extras**, choose a scope; review department
+6. **Browse and install Extensions**, choose a scope; review department
    connectors and approve or reject held tool calls.
 7. **Watch the multi-OS fleet** (leader/follower hosts, sync state).
 
@@ -137,7 +137,8 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   Created, Last used, Expires, Status, actions; header per SET-30 (today
   `px-6` cells and `--text-muted` headers: tighten to SET-31 padding and
   `--text-secondary`); dates relative with absolute on hover; status per
-  SET-32 (Active / Expiring / Revoked as dot + word; today
+  SET-32 (Active / Expiring / Expired / Revoked as dot + word; an expired
+  key is dimmed like a revoked one (PORT-12) and keeps no Revoke; today
   `bg-green-900/30 text-green-400` pills fail in light).
 - **PORT-12 Revoked rows.** Dimmed via `--text-secondary` and a "Revoked"
   status, not a different row background that reads as selection.
@@ -148,7 +149,11 @@ requireAdmin`); the portal keeps `HostedAuthGate`.
   focus trapped and returned, Escape closes; title 18 px; labelled fields
   (Description optional, Expires in days with helper "Leave empty for a
   non-expiring key"); Cancel (secondary) and Create (primary, busy "Creating…")
-  right-aligned at 36 px.
+  right-aligned at 36 px. When Create fails with no answer from the server
+  (a network error or a timeout), the key may exist: the modal closes, the
+  table reloads, and the error banner (SET-8) says "The key may have been
+  created. Check the list and revoke any key you did not get." A key whose
+  creation answer was lost is never shown again; it is revoked from its row.
 - **PORT-15 Key-created modal.** The full key in a read-only mono field with a
   Copy button (SET-24), a warning banner (SET-8 warning) "Copy this key now.
   You won't be able to see it again.", and a Done button. Closing without
@@ -241,14 +246,14 @@ passed the component hand-written props.
 
 - **PORT-60 Page header.** "Marketplace" `h1` (SET-2), the install-scope
   select and a "Reload catalog" secondary button in the header row at 32 px;
-  the `/marketplace` tabs (Extras / Department connectors) per SET-34.
+  the `/marketplace` tabs (Extensions / Department connectors) per SET-34.
 - **PORT-61 Catalog cards.** A responsive grid (1 col < 768, 2 at ≥ 768, 3 at
   ≥ 1280, 4 at ≥ 1600 px of content), cards equal height, 16 px padding: title
   (14–16 px 600), version (12 px mono secondary), description (13 px, 2–3
   lines clamped), tier badge and capability chips (SET-35: 11–12 px, ≥ 4.5:1;
   the `text-accent` chip must be a defined token), and the primary CTA at
   the card bottom (Install; "Installed" as a check + word, not a disabled
-  primary button; a paid Extra's CTA is the purchase flow or an upgrade
+  primary button; a paid Extension's CTA is the purchase flow or an upgrade
   note).
 - **PORT-62 Capability approval.** Installing shows the declared MCP servers,
   credential scopes and egress hosts in a modal (shared popup surface) before
@@ -256,7 +261,7 @@ passed the component hand-written props.
 - **PORT-63 Effective defaults.** Chips per SET-35; "None" in
   `--text-secondary`.
 - **PORT-64 States.** Loading (skeleton cards, not one "Loading catalog…"
-  line), empty ("No Extras offered" per SET-6), error with Retry (SET-8),
+  line), empty ("No Extensions offered" per SET-6), error with Retry (SET-8),
   with installed.
 - **PORT-65 Department connectors.** Grouped by department (group heading 14
   px 600 with count), connector cards: title, `--with <name>` in mono 12 px,
@@ -423,7 +428,7 @@ Sizes 900, 1280, 1600, 1920 (height 1000); themes dark and light.
   registry refusing the browse: the catalog's error with Retry, PORT-64.)
 - (Done 2026-11-24: `Pages/Marketplace` renders `MarketplacePageView` over
   `createMarketplacePageVM` with both tabs in the app frame, on the stand-in
-  Extras surface and connector fixtures of `stand-ins/marketplace.ts`; the
+  Extensions surface and connector fixtures of `stand-ins/marketplace.ts`; the
   `MarketplaceFramework` component stories use the same stand-in instead of a
   `fetch()` interceptor.)
 

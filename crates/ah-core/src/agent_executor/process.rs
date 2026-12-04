@@ -31,6 +31,9 @@ use tokio_util::sync::CancellationToken;
 
 type JoinedOutcome = Result<AgentProcessOutcome, Arc<JoinError>>;
 
+#[cfg(target_os = "linux")]
+mod user_unit;
+
 /// The root process an agent owner has just started. Only reported after the
 /// operating system accepted the spawn, so receiving it proves a process
 /// exists (it may already have exited; it is unreaped until retirement).
@@ -149,6 +152,7 @@ impl AgentProcessHandle {
                 Vec::new(),
                 None,
                 ah_proc_contain::launch_secrets::LaunchSecrets::default(),
+                RunnerPlacement::Child,
                 cancel,
                 #[cfg(test)]
                 TestPhase::default(),
@@ -222,6 +226,56 @@ impl Future for AgentProcessHandle {
     type Output = JoinedOutcome;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.result).poll(cx)
+    }
+}
+
+/// Where an agent launch's runner (the outer `ah agent record`) runs
+/// (`specs/Live-Upgrades.md` § Who starts the runner).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunnerPlacement {
+    /// This process's child, in a process group of its own, and so in this
+    /// process's cgroup: the daemon's unit, when the daemon runs in one. The
+    /// fallback where no systemd user manager answers.
+    #[default]
+    Child,
+    /// A transient systemd user service of its own, started by the user
+    /// manager, so that the runner outlives this process and a stop of this
+    /// process's unit (Linux only).
+    UserUnit(UserUnitRunner),
+}
+
+/// A runner started as a transient systemd user service
+/// ([`RunnerPlacement::UserUnit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserUnitRunner {
+    /// The unit's name, without `.service`:
+    /// `ah-runner-<session id>-<runner generation>`.
+    pub unit: String,
+    /// The file the runner's environment is handed over in (rule 2 of § Who
+    /// starts the runner): created by the launch, read and deleted by the
+    /// runner.
+    pub env_file: std::path::PathBuf,
+    /// The file the unit's standard output and error are appended to.
+    pub log: std::path::PathBuf,
+}
+
+impl UserUnitRunner {
+    /// The first runner of `session_id` (generation 1: it adopts no
+    /// predecessor), with its files in the runners directory `run_dir` where
+    /// its manifest goes: the environment as `<unit>.env` and the output in
+    /// the session's runner log, which the runners of later generations
+    /// append to as well. `None` when `session_id` cannot be part of a unit
+    /// name as it is.
+    pub fn first_runner(session_id: &str, run_dir: &std::path::Path) -> Option<Self> {
+        if !crate::task_manager_wire::session_id_names_a_unit(session_id) {
+            return None;
+        }
+        let unit = crate::task_manager_wire::runner_unit_name(session_id, 1);
+        Some(Self {
+            env_file: run_dir.join(format!("{unit}.env")),
+            log: crate::task_manager_wire::runner_log_path(run_dir, session_id),
+            unit,
+        })
     }
 }
 
@@ -303,17 +357,32 @@ async fn run_contained(
 /// `env_remove` names inherited variables the child must NOT see; they are
 /// removed before `env` is applied, so a variable named in both is set to the
 /// value `env` gives it.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     args: Vec<String>,
     env: Vec<(String, String)>,
     env_remove: Vec<String>,
     on_spawned: Option<SpawnObserver>,
     secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
+    placement: RunnerPlacement,
     cancel: CancellationToken,
     #[cfg(test)] phase: TestPhase,
 ) -> AgentProcessOutcome {
     if cancel.is_cancelled() {
         return AgentProcessOutcome::failure(None, "cancelled before spawn");
+    }
+    if let RunnerPlacement::UserUnit(unit) = placement {
+        #[cfg(target_os = "linux")]
+        return user_unit::run(unit, args, env, env_remove, on_spawned, secrets, cancel).await;
+        #[cfg(not(target_os = "linux"))]
+        return AgentProcessOutcome::failure(
+            None,
+            format!(
+                "the runner unit `{}` cannot be started: a runner is started as a systemd user \
+                 service only on Linux",
+                unit.unit
+            ),
+        );
     }
     let mut command = Command::new(&args[0]);
     command.args(&args[1..]);
@@ -787,6 +856,7 @@ mod tests {
             vec!["HOME".to_string(), "KEEP".to_string()],
             None,
             ah_proc_contain::launch_secrets::LaunchSecrets::default(),
+            RunnerPlacement::Child,
             CancellationToken::new(),
             TestPhase::default(),
         )

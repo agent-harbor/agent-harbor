@@ -1,0 +1,60 @@
+#+TITLE: An endpoint variable can carry a root-run daemon's socket directory into a sandbox, including a REST sandbox job's
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-01
+  :observed_in: agent-harbor agents 89fd6433c2, read from the source (rq-ahsbx, RunQuota-Everywhere deliverable 6 survey of the sandbox job path)
+  :area: crates/ah-cli/src/sandbox.rs (AH_ENDPOINT_ENV_VARS, ah_endpoint_dirs_from_env), crates/sandbox-fs/src/policy.rs (plan_write_policy, ipc_endpoint_dirs), crates/ah-rest-server/src/sandbox_jobs (request env)
+  :END:
+
+* Observed
+
+  ~ah_endpoint_dirs_from_env~ takes the parent directory of the socket each
+  variable in ~AH_ENDPOINT_ENV_VARS~ names (~AH_TASK_MANAGER_SOCKET~,
+  ~AH_CMDTRACE_SOCKET~, ~AH_RECORDER_IPC_SOCKET~, ~AH_SAFETY_PROMPT_SOCKET~,
+  …) from the launcher's own environment, whatever the path is. The policy
+  (~plan_write_policy~) carries such a directory across the hidden ~/run~ and
+  seals it read-only unless it *contains* a hidden or protected path or lies
+  in a blacklisted one. A directory *below* the hidden ~/run~ passes: the
+  policy test ~endpoint_dirs_are_carried_read_only_unless_that_would_expose_or_seal_too_much~
+  refuses ~/run~ itself but nothing below it. So
+  ~AH_CMDTRACE_SOCKET=/run/podman/x~ carries ~/run/podman~, and
+  ~AH_RECORDER_IPC_SOCKET=/run/libvirt/x~ carries ~/run/libvirt~. Read-only
+  does not stop ~connect(2)~, and the workload keeps the caller's
+  supplementary groups, so a root-run Podman or libvirt socket the caller may
+  use on the host becomes usable inside the sandbox.
+
+  A REST sandbox job inherits this: the request's ~env~ is "the complete
+  caller-supplied environment" (~specs/REST-Service/Direct-Sandbox-Launch.md~),
+  the launcher runs with it, and ~daemon_pinned_env~ pins the daemon's own
+  variables but does not strip or refuse the endpoint names. A caller allowed
+  to launch jobs can therefore hand a job a root-equivalent socket.
+
+* Expected
+
+  ~specs/Sandboxing/Local-Sandboxing-on-Linux.md~ §5.4.1, "Root-run daemons
+  are hidden — in every posture": the root-run Podman, Docker, containerd,
+  libvirt, Incus and LXD sockets are hidden, "This holds whatever
+  ~--allow-containers~ and ~--allow-kvm~ say: a sandbox that allows
+  containers or VMs gets rootless ones inside it, never the host's root
+  daemon." An endpoint variable is not listed as an exception, and the same
+  section says Agent Harbor keeps each socket it hands a workload in a
+  directory that can be carried, i.e. one of its own.
+
+* Proposed fix (needs the sandbox owners' decision)
+
+  1. Carry an endpoint directory only when it is one Agent Harbor allocated
+     for this launch (below the daemon's or the session's socket base), and
+     refuse (skip with a warning) any other, in particular anything below
+     ~/run~ outside ~/run/user/<uid>~ and the sandbox's own ~/run/ah~.
+  2. The REST job contract refuses a request ~env~ that names any
+     ~AH_ENDPOINT_ENV_VARS~ variable (400 with the variable's name), since a
+     job's endpoints are the daemon's to hand out.
+
+* Test (fails today)
+
+  A policy unit test with ~ipc_endpoint_dirs~ = ~/run/podman~ and
+  ~/run/libvirt~ expects both skipped; and an ~ah-cli~ ~sandbox_jobs_rest~
+  case that posts ~env: {AH_CMDTRACE_SOCKET: "/run/podman/podman.sock"}~
+  expects a 400 (today: 201, and ~/run/podman~ visible in the job).

@@ -1,0 +1,78 @@
+#+TITLE: Nine account_limits_api e2e tests overflow their test-thread stack in a debug build
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-24
+  :resolved: 2026-11-24
+  :observed_in: agent-harbor =origin/agents= =9146825c79= (nine tests), debug build, Linux x86_64 (nixos-ci-bare-003, load 50-95)
+  :area: =crates/ah-rest-server/tests/account_limits_api.rs= (the in-process server started by =start_server_full= on the test's runtime); =crates/ah-rest-server/src/server.rs= (=Server::build_app=)
+  :spec: AGENTS.md "Testing your changes" (a crate's package tests pass on the default test-thread stack)
+  :resolved_by: milestone M6b of milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (=build_app='s state-reading middlewares share one =Arc<AppState>=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server --test account_limits_api -E 'binary(account_limits_api)'=
+  on =origin/agents= =9146825c79=: 24 passed, 9 aborted with
+
+  #+begin_example
+  thread 'e2e_account_limits_list_and_account_over_rest' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  The nine: =e2e_account_limit_history_route_bounds_validates_and_authorizes=,
+  =e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_without_grant=,
+  =e2e_account_limits_list_and_account_over_rest=,
+  =e2e_account_limits_manual_refresh_over_rest=,
+  =e2e_account_limits_rest_and_sse_carry_the_last_refresh_and_fallback=,
+  =e2e_account_limits_sse_sees_writes_from_another_process=,
+  =e2e_account_removed_from_the_registry_leaves_the_dashboard=,
+  =e2e_al48_an_absent_five_hour_limit_is_served_and_streamed=,
+  =e2e_mock_account_limits_routes_are_absent_from_the_real_server=. They
+  passed in the M2c and M9r gate runs (2026-11-14, 2026-11-18). A tenth,
+  =e2e_the_hub_stores_account_standings_in_its_database=, passed on the base
+  within a few KiB of the limit, and M6b's one added =AppState= field (an
+  =Arc=) pushed it over.
+
+* Cause
+
+  Under gdb (the standings test, the current-thread =#[tokio::test]=, so the
+  server is built on the test's own stack), the overflowing stack is 83
+  frames and no recursion. 965 KiB of its 2 MiB is the router's layering in
+  =Server::build_app=: =Router::layer= of the one =ServiceBuilder= of ten
+  middleware layers, through =PathRouter::layer=, =MethodRouter::layer=,
+  =Route::layer= and ten nested =tower_layer::Stack::layer= frames of 12 to
+  58 KiB each. In an unoptimized build each of those frames holds the service
+  built so far by value, and the service carries three copies of =AppState=
+  (the data-endpoint auth, SDK auth and session team-scope middleware take it
+  by value), so every byte added to =AppState= is paid several times in each
+  frame. The rest is =build_app='s own frame (410 KiB),
+  =with_state_and_dependency_tasks= (230 KiB) and the test's
+  =start_server_full= (228 KiB). This is the mechanism
+  issues/2026-11-21-rest-task-harness-tests-overflow-their-stack-in-the-servers-router-layering.org
+  names for the REST task harness tests.
+
+* Resolution
+
+  The three middlewares of the stack that read the server's state
+  (=data_endpoint_auth_middleware=, =sdk_auth_middleware=,
+  =session_team_scope_middleware=) take =State<Arc<AppState>>= and share one
+  =Arc=, so the layered service holds three pointers instead of three
+  =AppState=s. The layer order and the single =Router::layer= are unchanged.
+  No test's stack was raised.
+
+  Splitting the stack into two =Router::layer= calls also cut the layering,
+  but it boxes every route once more, which makes each request a few KiB
+  deeper: on =12309fb9cc= with only that split, nine tests that pass there
+  (=complete_rest_m10_session_branching=, =complete_rest_m11_session_files=,
+  =complete_rest_m17_feedback= and =complete_rest_m19_sdk= task-creation
+  paths) overflow, the request-side limit of
+  issues/2026-11-19-a-debug-builds-task-creation-request-runs-within-8-kib-of-a-2-mib-stack.org.
+  The shared =Arc= shrinks both the layering and the middleware futures a
+  request polls.
+
+  On the M6b tree (nixos-ci-bare-003, 2026-11-25): the =account_limits_api=
+  binary 33/33 on the default stack, the ten above among them, and those nine
+  task-creation tests 9/9. The standings test passes with =RUST_MIN_STACK= at
+  1.25 MiB and overflows at 1 MiB (on =9146825c79= it needed 2.1 MiB).

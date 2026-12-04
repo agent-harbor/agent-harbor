@@ -128,14 +128,12 @@ follows it decides.
 
 On a single-user server (a workstation's daemon or a hub), the session view
 (the REST session list and detail, `ah session list` / `show`) and the inbox
-read this rule from one fold over the session's timeline
-(`crates/ah-rest-server/src/inbox.rs`, `WaitFold`), so a session stopped on a
-question is waiting in all of them or in none. Two exceptions remain: the
-session list replays only a recording's session-info events, so for a
-recorder that publishes no state, user input after a question releases it in
-the detail and the inbox but not in the list; and a multi-tenant server's
-session list carries none of these fields (§ Where the state is computed and
-how it travels). A question on a session that will not be resumed stays an inbox
+copy this rule's result from the session's one persisted wait-state row, the
+fold over its timeline (`WaitFold`;
+[§ The wait state is kept per session](#the-wait-state-is-kept-per-session)),
+so a session stopped on a question is waiting in all of them or in none,
+whatever its recorder publishes. A multi-tenant server keeps no such rows,
+and its session list carries none of these fields (same section). A question on a session that will not be resumed stays an inbox
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
 
@@ -1097,8 +1095,10 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   each direct session's origin uploads, through the same fold. The list
   reads them from the summary the server keeps as the recording is written
   ([§ Recording summaries are kept as recordings are written](#recording-summaries-are-kept-as-recordings-are-written));
-  the detail still folds the recording. (The session list of a
-  multi-tenant server replays no recordings and carries none of them.)
+  the detail copies the session's wait-state row
+  ([§ The wait state is kept per session](#the-wait-state-is-kept-per-session)).
+  (The session list of a multi-tenant server replays no recordings and
+  carries none of them.)
 
 - **Hub registration.** A session registered with the hub carries its last
   `state` (coordinated with the hub-session-identity work), so a

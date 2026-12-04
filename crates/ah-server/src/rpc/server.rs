@@ -774,6 +774,11 @@ pub struct ControlPeer {
     /// The primary-dashboard registry (M11, AUL-AREQ2). `None` on a daemon
     /// that keeps none, which answers `Dashboard` requests `unconfigured`.
     dashboards: Option<Arc<crate::dashboards::DashboardService>>,
+    /// The daemon's supervised launch (Agent Session Supervision §3.2), one
+    /// gate shared by every connection so its idempotency spans them. `None`
+    /// on a daemon without one, which answers `LaunchSupervisedSession`
+    /// `unconfigured`.
+    supervised_launch: Option<Arc<crate::supervised_launch::SupervisedLaunchGate>>,
 }
 
 impl ControlPeer {
@@ -790,6 +795,7 @@ impl ControlPeer {
             queue_writer: None,
             session_writer: None,
             dashboards: None,
+            supervised_launch: None,
         }
     }
 
@@ -807,6 +813,7 @@ impl ControlPeer {
             queue_writer: None,
             session_writer: None,
             dashboards: None,
+            supervised_launch: None,
         }
     }
 
@@ -906,6 +913,17 @@ impl ControlPeer {
     /// [`SESSION_WRITER_UNCONFIGURED`].
     pub fn with_session_writer(mut self, writer: Option<SessionWriter>) -> Self {
         self.session_writer = writer;
+        self
+    }
+
+    /// Serve `LaunchSupervisedSession` requests through `gate`, the daemon's
+    /// one supervised-launch gate (Agent Session Supervision §3.2). A
+    /// connection without one answers them `unconfigured`.
+    pub fn with_supervised_launch(
+        mut self,
+        gate: Option<Arc<crate::supervised_launch::SupervisedLaunchGate>>,
+    ) -> Self {
+        self.supervised_launch = gate;
         self
     }
 
@@ -1213,15 +1231,16 @@ fn answer_dashboard(
     let peer = crate::dashboards::caller_of(&control_peer.peer, control_peer.attested);
     let handled = service.handle(&peer, connection, op);
     // The first registration on this connection made its outbox: from now on
-    // targets for its dashboards are written onto this socket as pushes,
-    // between the replies, until the connection closes.
+    // the targets of its dashboards and the intents of its session viewers are
+    // written onto this socket as pushes, between the replies, until the
+    // connection closes.
     if let Some(mut outbox) = connection.take_outbox_receiver() {
         let writer = Arc::clone(writer);
         connection.set_forwarder(tokio::spawn(async move {
-            while let Some((dashboard_id, target)) = outbox.recv().await {
+            while let Some((registration_id, payload)) = outbox.recv().await {
                 let push = ah_core::control_plane_wire::DashboardPush {
-                    dashboard_id: dashboard_id.into_bytes(),
-                    target_json: serde_json::to_vec(&target).unwrap_or_default(),
+                    dashboard_id: registration_id.into_bytes(),
+                    target_json: payload,
                 };
                 if !try_send(&writer, ControlResponse::DashboardPush(push)).await {
                     return;
@@ -1663,6 +1682,31 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::Dashboard(r) = &req {
             let response = answer_dashboard(r, &control_peer, &mut connection_dashboards, &writer);
             send(&writer, ControlResponse::Dashboard(response)).await;
+            continue;
+        }
+        // Agent Session Supervision §3.2: a supervised launch, answered here
+        // because who may launch, and under whose authority, is read from
+        // this connection's peer credentials. The launch waits for the agent
+        // to be live, so it runs on a task of its own and the connection
+        // keeps serving; its answer is written when it comes.
+        if let ControlRequest::LaunchSupervisedSession(r) = &req {
+            match control_peer.supervised_launch.clone() {
+                Some(gate) => {
+                    let request = r.clone();
+                    // Read now: the peer's credentials belong to this
+                    // connection, and the launch outlives this iteration.
+                    let caller = crate::supervised_launch::classify_caller(
+                        &control_peer.peer,
+                        control_peer.attested,
+                    );
+                    let writer = writer.clone();
+                    tokio::spawn(async move {
+                        let response = gate.answer(&request, caller).await;
+                        send(&writer, ControlResponse::LaunchSupervisedSession(response)).await;
+                    });
+                }
+                None => send(&writer, crate::supervised_launch::unconfigured_answer(r)).await,
+            }
             continue;
         }
         // Login-First-Onboarding M6: this daemon's own fleet enrollments, from
@@ -2189,6 +2233,13 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // stricter rule than this gate's, and it is answered before the
         // dispatcher.
         ControlRequest::Dashboard(_) => None,
+        // Starts work rather than touching existing work, and is answered
+        // before the dispatcher under its own rule
+        // (`crate::supervised_launch`): a sandboxed peer may launch only a
+        // sub-session under the authority of the session whose runner it
+        // descends from, which inherits that session's sandbox and may widen
+        // nothing; a peer that cannot be attested is refused.
+        ControlRequest::LaunchSupervisedSession(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
         // a subscription it holds, and dropping the connection releases
@@ -3119,6 +3170,10 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 }),
             )
             .await;
+        }
+        ControlRequest::LaunchSupervisedSession(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(&writer, crate::supervised_launch::unconfigured_answer(&r)).await;
         }
         ControlRequest::Dashboard(r) => {
             // Answered by the connection loop, which knows the peer.

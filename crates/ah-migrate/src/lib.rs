@@ -753,6 +753,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `cloud_session_events`: its event log;
 /// * `cloud_event_sink_checkpoints`: what each sink received.
 ///
+/// The cloud-session launcher's records (Claude-Code-Web.md § Design:
+/// preflight, launcher and depletion policy, CLD-M3; migration
+/// `20261130000100_cloud_launcher`):
+///
+/// * `cloud_account_records`: preflight results and usage readings, shared
+///   through `/api/v1/cloud-sessions` by the open server only;
+/// * `cloud_launches`: the host gate's launch log, kept in a device's own
+///   database and served by no route.
+///
 /// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
 /// order of precedence"; migration `20261024000600_cache_gap_samples`), which
 /// the cache-warmth tracker persists in the local daemon and on the open
@@ -767,6 +776,9 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `direct_sessions`: the device each direct session was registered from.
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
+/// * `session_responsibilities`: the responsibility labels bound to handles
+///   (Session-Handles.md SH-AREQ9; migration
+///   `20261129000100_session_responsibilities`), served where handles are.
 ///
 /// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
 /// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
@@ -860,7 +872,25 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `vcs_activity_reports`: the last pass's counts;
 /// * `vcs_authors` and `vcs_author_features`: the author registry's stored
 ///   sources (migration `20261127000100_vcs_activity_authors`), which only
-///   that consumer and the local `ah vcs-activity authors` read and write.
+///   that consumer and the local `ah vcs-activity authors` read and write;
+/// * `vcs_forge_lookups`: what that consumer's forge import asked each forge
+///   (migration `20261127000200_vcs_activity_forge_import`).
+///
+/// Each organization's owner grants record (Extensions.md "Capability-bearing
+/// parts and grants"; migration `20261127000300_extension_owner_grants`),
+/// which the server's Extension install, approve and revoke routes write.
+/// Installing an Extension on a multi-tenant server is not offered yet, so no
+/// hosted path reads or writes it:
+///
+/// * `extension_owner_grants`: one organization's approvals and install
+///   records.
+///
+/// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
+/// `20261202000200_inbox_cursors`), each user's walk through the inbox. They
+/// walk the inbox `session_wait_state` lists, which no hosted path serves, and
+/// the cursor routes answer 404 on a multi-tenant server:
+///
+/// * `inbox_cursors`: each cursor's item, visited stack and version.
 ///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
@@ -869,7 +899,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 49] = [
+const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "agents",
     "runtimes",
     "operations",
@@ -897,6 +927,8 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "cloud_session_watch",
     "cloud_session_events",
     "cloud_event_sink_checkpoints",
+    "cloud_account_records",
+    "cloud_launches",
     "cache_gap_samples",
     "direct_sessions",
     "direct_session_deletions",
@@ -904,6 +936,7 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "spend_window_rollups",
     "spend_budget_overrides",
     "session_handles",
+    "session_responsibilities",
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",
@@ -919,6 +952,9 @@ const UNSERVED_TENANT_TABLES: [&str; 49] = [
     "vcs_activity_reports",
     "vcs_authors",
     "vcs_author_features",
+    "vcs_forge_lookups",
+    "extension_owner_grants",
+    "inbox_cursors",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

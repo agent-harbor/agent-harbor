@@ -1,0 +1,66 @@
+#+TITLE: Repository publication syncs packages and metadata together, deletes the previous release's packages, and is not serialized across tags
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: scripts/upload-repo-cloudflare.sh, .github/workflows/release.yml
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =upload-repo-cloudflare.sh= publishes each repository with one
+  =rclone sync= (parallel transfers, =--delete-after=), so new signed
+  metadata and the packages it names are uploaded in no set order and the
+  previous release's packages are deleted in the same run. The release
+  workflow's concurrency group is =release-${{ github.ref }}= (plus a
+  unique suffix per dispatch), so releases on two tags, or a republish
+  dispatch, can publish at the same time.
+
+* Expected
+
+  =docs/contributors/how-to-set-up-cloudflare-repositories.md= § "How the
+  CI Pipeline Uses R2": packages first and verified, signed metadata last
+  as the commit point, dropped packages retained past the longest metadata
+  cache lifetime, one publication at a time.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =8b68b9fb7= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'rclone sync\|rclone copy\|--delete' -- scripts/upload-repo-cloudflare.sh | head -8; git grep -n -A2 '^concurrency:' -- .github/workflows/release.yml
+  scripts/upload-repo-cloudflare.sh:290:  # rclone sync options:
+  scripts/upload-repo-cloudflare.sh:295:  #   --delete-after: Delete destination files not in source (after transfer)
+  scripts/upload-repo-cloudflare.sh:313:  log_cmd "rclone sync ${local_dir}/ r2:${bucket}/ ${rclone_args[*]}"
+  scripts/upload-repo-cloudflare.sh:315:  rclone sync \
+  scripts/upload-repo-cloudflare.sh:361:  log_cmd "rclone copy ${local_dir}/ r2:${bucket}/ ${rclone_args[*]}"
+  scripts/upload-repo-cloudflare.sh:363:  rclone copy \
+  .github/workflows/release.yml:88:concurrency:
+  .github/workflows/release.yml-89-  group: release-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && format('-dispatch-{0}', github.run_id) || '' }}
+  .github/workflows/release.yml-90-  # Cancel stale/stuck runs when a new commit is pushed to the same ref.
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix: a test of the upload script against a local rclone remote
+  that interrupts the run after the first transfer and asserts that the
+  remote's signed metadata is still the previous release's, and that after
+  a complete run the previous release's packages are still present.

@@ -683,11 +683,28 @@ fn assert_account_popup(session: &SwitchableSession, buffer: &Buffer) {
     );
 }
 
-/// The fixed layout of a case: the widgets its row draws, in the spec's
-/// default order for the native live recorder.
+/// The fixed layout of a case: a user template that names the runway (no
+/// default template does since SVSB-AREQ17, the operator's decision of
+/// 2026-12-02; the widget stays available to user templates), in the three
+/// groups of the native live recorder's and the Agent Activity view's
+/// previous defaults.
 fn default_layout() -> StatusBarLayout {
-    StatusBarLayout::default()
+    StatusBarLayout {
+        template_native_live: Some(RUNWAY_TEMPLATE.to_string()),
+        template_activity: Some(RUNWAY_ACTIVITY_TEMPLATE.to_string()),
+        ..StatusBarLayout::default()
+    }
 }
+
+/// The Agent Activity view's template before M16, which names `{runway}`.
+const RUNWAY_ACTIVITY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} \
+                                        {cost-rate} {runway} {context} {halts} {changes} \
+                                        {shared} {spacer} {tools} {switch} {acp} {leader}";
+
+/// The native live recorder's template before M16, which names `{runway}`.
+const RUNWAY_TEMPLATE: &str = "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} \
+                               {runway} {context} {halts} {changes} {shared} {spacer} {tools} \
+                               {switch} {leader}";
 
 // ---------------------------------------------------------------------------
 // The runway segment
@@ -706,16 +723,16 @@ struct RowState {
     right: Vec<&'static str>,
 }
 
-/// The states of the native live recorder's row in the spec's default
-/// template (`{inbox} {next} {new} {help} {spacer} {model} {cost}
-/// {cost-rate} {runway} {context} {halts} {changes} {shared} {spacer}
-/// {tools} {switch} {leader}`; the inbox, shared and tools widgets have no
-/// source), widest first, as § "When the row is too narrow" narrows it
-/// (SVSB-AREQ14): the leader caption, the halts and changes labels shorten
-/// (steps 1 to 4); then New conversation (global, tier 3) and All shortcuts
-/// (global, tier 2) drop, the caption with the last leader command; then the
-/// indicators: the spending rate, the runway, the changes, the halts, the
-/// model, the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
+/// The states of the native live recorder's row in [`RUNWAY_TEMPLATE`]
+/// (`{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate}
+/// {runway} {context} {halts} {changes} {shared} {spacer} {tools} {switch}
+/// {leader}`; the inbox, shared and tools widgets have no source), widest
+/// first, as § "When the row is too narrow" narrows it (SVSB-AREQ15, the
+/// default priorities): the leader caption, the halts and changes labels
+/// shorten (steps 1 to 4); then New conversation (20) and All shortcuts (40)
+/// drop, the caption with the last leader command; then the indicators: the
+/// spending rate (50), the runway (55), the changes, the halts, the model,
+/// the cost. The live row has no switch (SVSB-AREQ4), so steps 2 and
 /// 6 change nothing.
 fn native_row_states(runway: Option<&str>) -> Vec<RowState> {
     let mut states = Vec::new();
@@ -1398,26 +1415,26 @@ async fn the_leader_mode_row_lists_the_follower_after_cost() {
     // gutter (2) to three columns before it, separated by three columns, in
     // the spec's order, cut from the right at whole items. In 120 columns
     // that is 116 less the item's 20 and 3 = 93 for the followers, which hold
-    // everything through `F10 Close session` (88 columns); `F6 Views` would
-    // make 99.
+    // everything through `F10 Close session` (90 columns); `F6 Views` would
+    // make 101.
     let followers = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
         "F10 Close session",
     ]
     .join("   ");
-    assert_eq!(followers.chars().count(), 88);
+    assert_eq!(followers.chars().count(), 90);
     let expected = row_of(120, 2, &followers, "Agent Harbor unknown");
     assert_eq!(row, expected);
-    // At 160 columns every follower fits (131 columns of them, 156 less the
+    // At 160 columns every follower fits (133 columns of them, 156 less the
     // item and its gap leaves 133), `Esc Cancel` last.
     let wide = status_row(&mut session, 160, HEIGHT);
     let all = [
         "h All commands",
-        "t Switch to AH TUI",
+        "Tab Switch to AH TUI",
         "c Context",
         "$ Cost",
         "a Account",
@@ -1589,6 +1606,13 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     )
     .expect("client");
     session.set_account_source(RestAccountSource::new(client, SESSION));
+    // The first poll is drawn within the poll interval (RA-M11): a test's
+    // short interval puts it within moments.
+    session
+        .activity_mut()
+        .session_usage_mut()
+        .account_mut()
+        .set_poll_interval(Duration::from_millis(50));
     let row = row_until(&mut session, 120, TALL, |row| {
         row.contains("\u{27f3} 1h40m")
     })
@@ -1604,23 +1628,20 @@ async fn the_post_record_viewer_draws_the_runway_a_template_names_and_opens_the_
     assert_eq!(body_lines(&session, &buffer), binding_popup_rows());
 }
 
+/// SVSB-AREQ17 (M16): no default template names the runway; a user template
+/// that names it shows it, and one that omits it omits the segment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_default_templates_place_the_runway_between_the_spending_rate_and_the_context() {
+async fn no_default_template_names_the_runway_and_a_template_that_omits_it_omits_the_segment() {
     use ah_tui::view::status_bar::{StatusTemplate, StatusView, TemplateEntry};
-    for view in [StatusView::NativeLive, StatusView::Activity] {
-        let names: Vec<String> = StatusTemplate::default_for(view)
-            .entries()
-            .iter()
-            .map(|entry| match entry {
-                TemplateEntry::BuiltIn(name) => (*name).to_string(),
-                TemplateEntry::Spacer => "spacer".to_string(),
-                TemplateEntry::Contributed(name) => name.clone(),
-            })
-            .collect();
-        let at = names.iter().position(|n| n == "runway").expect("runway is in the template");
-        assert_eq!(names[at - 1], "cost-rate", "{view:?}");
-        // SVSB-AREQ14's centre group: model, cost, rate, runway, context.
-        assert_eq!(names[at + 1], "context", "{view:?}");
+    for view in [
+        StatusView::NativeLive,
+        StatusView::PostRecord,
+        StatusView::Activity,
+    ] {
+        let template = StatusTemplate::default_for(view);
+        let names: Vec<&str> = template.entries().iter().map(TemplateEntry::name).collect();
+        assert!(!names.contains(&"runway"), "{view:?}: {names:?}");
+        assert!(names.contains(&"cost-rate"), "{view:?}: the vacuity guard");
     }
     // A template that omits the widget omits the segment (SVSB-AREQ8).
     let (hub, addr) = start_hub().await;

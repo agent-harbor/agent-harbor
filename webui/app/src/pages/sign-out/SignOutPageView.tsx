@@ -35,10 +35,7 @@ export function SignOutPageView(props: { vm: SignOutPageVM }): JSX.Element {
         onClick={() => void props.vm.signOut()}
       />
       <p class="text-center text-sm">
-        <a
-          href="/"
-          class="font-medium text-brand underline-offset-2 hover:underline focus-visible:ring-1 focus-visible:ring-brand/60 focus-visible:outline-none"
-        >
+        <a href="/" class="font-medium text-brand underline-offset-2 hover:underline focus-ring">
           Stay signed in
         </a>
       </p>

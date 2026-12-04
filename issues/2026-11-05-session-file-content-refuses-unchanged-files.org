@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-28
   :recorded: 2026-11-05
   :observed_in: agent-harbor agents (merge f8a418565c), real workstation daemon, test_webui_terminal_smart_links.spec.ts first run
   :area: REST server, GET /api/v1/sessions/{id}/files/{path} and /files/content/{path}; WebUI read-only file open
@@ -49,3 +50,25 @@
   containment after resolving symlinks; the metadata route reports such a
   file with an =unchanged= status. Regression test: the route serves an
   unchanged file and refuses =../= and a symlink that leaves the workspace.
+
+* Resolution (2026-11-28, AH-Manager-Questions MQ1, under clk-mgr's review)
+
+  The metadata and content routes fall back from the diff lookup to the
+  file itself when the path is not in the diff, and describe it with
+  status =unchanged=: from the live workspace, from a finished session's
+  ending snapshot, or from the viewed AgentHarborFS snapshot
+  (=crates/ah-rest-server/src/handlers/sessions.rs=,
+  =unchanged_session_file_stat= and =read_git_worktree_unchanged_file=).
+  The path is checked for containment first, and the reads refuse
+  symlinks, so =..=, an absolute path and a link out of the workspace are
+  still refused, and a missing file is still 404. A routed executor runs
+  the same handlers, so it serves unchanged files too.
+
+  One branch cannot serve them: the durable inspection bundle of a
+  destroyed VM or devcontainer keeps only the files the session changed,
+  so an unchanged file there stays 404. REST-Service/API.md says so.
+
+  Tests: =test_git_worktree_session_file_serves_unchanged_file= and
+  =test_snapshot_session_file_serves_unchanged_file= in
+  =crates/ah-rest-server/tests/complete_rest_m11_session_files.rs=, which
+  fail on the previous code with this issue's 404 and pass with the fix.

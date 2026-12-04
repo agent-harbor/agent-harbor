@@ -920,7 +920,7 @@ fn rendered_branching_fragment(ah_lib: &AhLib, cache: &Path, class: &str) -> Str
     let config = json!({ "prompts": { "system-prompt-mode": "lite" } });
     let runtime = PromptProgramRuntime::of_current_process();
     let snapshot = assemble(&AssemblyRequest {
-        role: "implementation",
+        role: Some("implementation"),
         agent: AgentSoftware::Claude,
         config: &config,
         extensions: std::slice::from_ref(&practice),
@@ -1210,7 +1210,7 @@ fn e2e_practices_spec_driven_disabled_keeps_protocol_rules() {
 
             // Nothing else contributes: the text is the base and role prompts.
             let bare = assemble(&AssemblyRequest {
-                role,
+                role: Some(role),
                 agent: AgentSoftware::Claude,
                 config: &json!({ "prompts": { "system-prompt-mode": tier } }),
                 extensions: &[],

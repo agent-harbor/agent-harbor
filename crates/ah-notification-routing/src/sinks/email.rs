@@ -193,7 +193,9 @@ impl Sink for EmailSink {
         } else {
             match &notif.recipient {
                 NotificationRecipient::User(id) => id.clone(),
-                NotificationRecipient::Role { .. } | NotificationRecipient::Service { .. } => {
+                NotificationRecipient::Role { .. }
+                | NotificationRecipient::Service { .. }
+                | NotificationRecipient::Session { .. } => {
                     return Err(SinkError::Unavailable(
                         "email sink only applies to user-style recipients; \
                          role / service recipients route via other sinks"

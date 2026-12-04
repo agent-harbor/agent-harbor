@@ -36,6 +36,18 @@ mod multiplexer_navigation;
 #[path = "../ah-config-types/src/status_bar_gutter.rs"]
 mod status_bar_gutter;
 
+// `[workspace-tools]` is included from its one declaration too, so the
+// checked-in schema is generated from the runtime type (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/workspace_tools.rs"]
+mod workspace_tools;
+
+// `[agent-config]` (Shared Agent Configuration, SAC-M1) is included from its
+// one declaration too: the per-layer types the runtime loader validates with.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/agent_config/schema.rs"]
+mod agent_config_schema;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -86,6 +98,10 @@ mod schema {
         pub terminal_multiplexer: Option<String>,
         pub editor: Option<String>,
         pub service_base_url: Option<String>,
+        /// Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`):
+        /// the terminal workspace tool's command when `workspace-tools.terminal`
+        /// is unset; an explicit `workspace-tools.terminal` wins.
+        pub tui_user_shell: Option<String>,
     }
 
     /// Minimal repo section for schema generation
@@ -433,8 +449,10 @@ mod schema {
         /// 0 to 4.
         pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
         /// The widgets the status row shows, in order, in every view: widget
-        /// names in braces separated by spaces; up to two `{spacer}`s split
-        /// it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14).
+        /// names in braces separated by spaces, each optionally with its
+        /// priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept
+        /// longer); up to two `{spacer}`s split it into the left, centre and
+        /// right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15).
         /// Unset: each view's default template.
         pub template: Option<String>,
         /// The native live recorder's template; wins over `template`.
@@ -443,21 +461,7 @@ mod schema {
         pub template_post_record: Option<String>,
         /// The Agent Activity view's template; wins over `template`.
         pub template_activity: Option<String>,
-        /// The order in which widgets give up their space on a narrow row,
-        /// replacing steps 7 to 12 of "When the row is too narrow"; a widget it
-        /// does not list drops before every listed one.
-        pub drop_order: Option<Vec<String>>,
-        /// A shortcut widget's tier, overriding its default (SVSB-AREQ14):
-        /// `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a
-        /// contributed widget given a tier is a shortcut. `drop-order` wins for
-        /// the widgets it lists.
-        pub tiers: Option<std::collections::BTreeMap<String, ShortcutTier>>,
     }
-
-    /// A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to
-    /// 3 (dropped first).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    pub struct ShortcutTier(#[schemars(range(min = 1, max = 3))] pub u8);
 
     /// `tui.status-bar.cost`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -607,6 +611,9 @@ mod schema {
         pub max_upload_bytes_per_second: Option<u64>,
         /// Run at the idle IO priority and a lowered CPU priority (default true).
         pub low_priority: Option<bool>,
+        /// The longest one session's conversion may take, in seconds
+        /// (default 600; 0 is no limit).
+        pub conversion_time_limit_secs: Option<u64>,
     }
 
     /// Minimal history section for schema generation
@@ -943,6 +950,57 @@ mod schema {
         pub subsystems: Option<Vec<String>>,
     }
 
+    /// `semantic-index.embedding-provider` values (mirrors
+    /// `ah_config_types::semantic_index::EmbeddingProviderKind`).
+    #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EmbeddingProviderKind {
+        /// The local ONNX model, run in-process (the default).
+        Local,
+        /// An OpenAI-compatible embeddings endpoint named by `embedding-endpoint`
+        /// in a trusted scope.
+        OpenaiCompatible,
+        /// No embeddings: keyword search only, and `ah search` says so.
+        None,
+    }
+
+    /// Minimal Semantic Index section for schema generation (mirrors
+    /// `ah_config_types::semantic_index::SemanticIndexConfig`).
+    /// `embedding-endpoint` and the `embedding-api-key-*` references are
+    /// honoured only from trusted scopes.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct SemanticIndex {
+        /// The index backend; only "sqlite" is implemented.
+        pub backend: Option<String>,
+        /// The index database, relative to the repository root.
+        pub db_path: Option<String>,
+        /// Where embeddings come from (default local).
+        pub embedding_provider: Option<EmbeddingProviderKind>,
+        /// The model: a local model name, or the model an endpoint is asked for.
+        pub embedding_model: Option<String>,
+        /// The model's vector dimension; required with an endpoint.
+        pub embedding_dim: Option<u32>,
+        /// The OpenAI-compatible API base URL. Honoured only from trusted scopes.
+        pub embedding_endpoint: Option<String>,
+        /// The environment variable holding the endpoint's bearer token.
+        /// Honoured only from trusted scopes.
+        pub embedding_api_key_env: Option<String>,
+        /// The file holding the endpoint's bearer token. Honoured only from
+        /// trusted scopes.
+        pub embedding_api_key_file: Option<String>,
+        /// The weight of keyword ranking in hybrid fusion (default 0.5).
+        pub bm25_weight: Option<f64>,
+        /// The weight of vector ranking in hybrid fusion (default 0.5).
+        pub vector_weight: Option<f64>,
+        /// Results `ah search` returns without --limit (default 10).
+        pub max_results: Option<u32>,
+        /// Words per chunk (default 512).
+        pub chunk_size: Option<u32>,
+        /// Words repeated between the windows of a long section (default 64).
+        pub chunk_overlap: Option<u32>,
+    }
+
     /// `repository-fetcher.filter` values (mirrors
     /// `ah_config_types::repository_fetcher::FetcherFilter`).
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
@@ -1118,6 +1176,35 @@ mod schema {
         /// emails, OpenPGP and SSH signing keys and forge accounts. Configuration
         /// wins every conflict with the other sources.
         pub authors: Option<std::collections::BTreeMap<String, VcsActivityAuthorConfig>>,
+        /// Ask GitHub and GitLab for the accounts and public signing keys of the
+        /// authors counted and for the user's own verified emails, once a day
+        /// and when a pass finds an unknown email (default false). The one part
+        /// of VCS activity metrics that calls a network API; it takes effect
+        /// only with enabled = true.
+        pub forge_import: Option<bool>,
+        /// The most requests one import run sends each forge, 1 to 5000 (default
+        /// 100); a forge's rate-limit headers stop a run sooner.
+        #[schemars(range(min = 1, max = 5000))]
+        pub forge_import_max_requests: Option<u32>,
+        /// The GitHub REST API base URL (default https://api.github.com); https,
+        /// or http to a loopback host only.
+        pub forge_import_github_api_url: Option<String>,
+        /// The environment variable holding the GitHub import's token (a
+        /// reference, never the token); without one the import is
+        /// unauthenticated and skips the user's own emails.
+        pub forge_import_github_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitHub
+        /// import's token.
+        pub forge_import_github_token_file: Option<String>,
+        /// The GitLab REST API base URL (default https://gitlab.com/api/v4);
+        /// https, or http to a loopback host only.
+        pub forge_import_gitlab_api_url: Option<String>,
+        /// The environment variable holding the GitLab import's token (a
+        /// reference, never the token).
+        pub forge_import_gitlab_token_env: Option<String>,
+        /// The absolute path (or ~/ path) of the file holding the GitLab
+        /// import's token.
+        pub forge_import_gitlab_token_file: Option<String>,
     }
 
     /// Mirrors `ah_config_types::vcs_activity_metrics::VcsActivityAuthorConfig`.
@@ -1200,6 +1287,10 @@ mod schema {
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
         pub tui: Option<TuiSection>,
+        // Mirrors `SchemaRoot::workspace_tools` (attributes included).
+        #[serde(default, rename = "workspace-tools")]
+        #[schemars(with = "super::workspace_tools::WorkspaceToolsConfig")]
+        pub workspace_tools: Option<super::workspace_tools::WorkspaceToolsConfig>,
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
@@ -1218,12 +1309,18 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        #[serde(rename = "semantic-index")]
+        pub semantic_index: Option<SemanticIndex>,
         #[serde(rename = "repository-fetcher")]
         pub repository_fetcher: Option<RepositoryFetcher>,
         pub badges: Option<Badges>,
         #[serde(rename = "vcs-activity-metrics")]
         pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
+        // Mirrors `SchemaRoot::agent_config` (attributes included).
+        #[serde(default, rename = "agent-config")]
+        #[schemars(with = "super::agent_config_schema::AgentConfigSection")]
+        pub agent_config: Option<super::agent_config_schema::AgentConfigSection>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
@@ -1296,6 +1393,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/agent_config/schema.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

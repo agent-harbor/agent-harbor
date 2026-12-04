@@ -1,4 +1,4 @@
-#+TITLE: The cargo-target LRU sweep never evicts, because an inherited CARGO_TARGET_DIR counts as a hold
+#+TITLE: An inherited CARGO_TARGET_DIR holds a dir, so a long-lived session's target is never reclaimed while the session lives
 
 * Issue
   :PROPERTIES:
@@ -8,6 +8,54 @@
   :area: scripts/lib/cargo-target-holders.sh (the "held" test: :438 proc backend, :594 lsof backend), scripts/sweep-cargo-target-lru.sh (:716 checkout-in-use), nix/devshell.nix:903 (the launch)
   :upstream: n/a
   :END:
+
+* Correction, 2026-11-28 — read this before the sections below
+
+  *The original title and the "Observed" section overclaimed, and I wrote
+  them. The sweep does evict.* Over the whole log (=.lru-sweep/sweep.log=,
+  383 runs from 2026-11-13 13:15 to 2026-11-28 00:13) *27 dirs were evicted
+  in 23 runs*, and the GiB-scale ones among them reclaimed *357.4 GiB*:
+  =aq7-wt= four times (6.5, 14.5, 45.4, 61.4 GiB), =aq6fix= three times
+  (19.3, 40.5, 44.6 GiB), =sp3-wt= twice (46.9, 53.4 GiB), =aq7-clean= twice
+  and =aq7-base= once.
+
+  On 2026-11-24 itself — the day this issue reports — there were *76 runs and
+  two evictions* totalling 21.0 GiB (=aq7-wt= at 03:24:18 and at 16:08:18).
+  The sentence "it evicted nothing on every single one" below is therefore
+  false, and it was false /when I wrote it/: the 03:24 eviction was already
+  in the log, 61 runs before the 18:14 excerpt I quoted. I had sampled a
+  window and described it as the day.
+
+  *What survives the correction, and is the real defect.* The =env= hold
+  decides /which/ dirs are reclaimable, and it selects against exactly the
+  ones that grow: every dir evicted in those 23 runs was either empty or a
+  campaign dir (=aq7-*=, =aq6fix=, =sp3-wt=) whose creating process had
+  exited. No hash dir belonging to a live interactive session has ever been
+  evicted while that session was running — though note that this much follows
+  from the hold test /by construction/: eviction implies no holder, and a live
+  dev shell is a holder. The independent evidence is what the hold costs, and
+  my own dir is the clean demonstration of it, because its holder changed
+  identity on almost every run while the hold never lifted:
+
+  #+begin_example
+  keep   f29b3676d3d00311  2.4GiB  last write 66h ago  -- held: pid 93353 (.ah-wrapped) env
+  keep   f29b3676d3d00311  2.4GiB  last write 69h ago  -- held: pid 42028 (bash) env
+  keep   f29b3676d3d00311  2.4GiB  last write 70h ago  -- held: pid 27876 (sleep) env
+  keep   f29b3676d3d00311  2.4GiB  last write 71h ago  -- held: pid 4939 (sleep) env
+  keep   f29b3676d3d00311  2.4GiB  last write 72h ago  -- held: pid 640 (sleep) env
+  evicted  f29b3676d3d00311  2.4GiB  last write 77h ago        <- 2026-11-28 00:13:41
+  #+end_example
+
+  Eight consecutive runs kept a dir that had not been written in 66-72 hours,
+  each time naming a different holder, and not one of them was a build:
+  =.ah-wrapped=, a =bash=, and a string of =sleep= processes compile nothing.
+  It was evicted at 77h idle in the first run after a host restore had killed
+  those shells. So the hold does not make eviction impossible — it postpones
+  it until the session exits, which for a session that runs for weeks is
+  indistinguishable from never.
+
+  The proposed fix below is unchanged. Its justification is this narrower
+  claim, not the one in the old title.
 
 * Observed
 
@@ -154,3 +202,37 @@
   decision here is only whether the fleet's default should be
   =CARGO_INCREMENTAL=0=, with sessions opting back in when they want warm
   rebuilds.
+
+* Still reproducing on 2026-11-27, and what these runs do and do not prove
+
+  (Read the 2026-11-28 correction above first: the sweep does evict, and this
+  section's 20 runs are a window, not the whole log.)
+
+  Three days on, nothing in =scripts/lib/cargo-target-holders.sh= or
+  =scripts/sweep-cargo-target-lru.sh= has changed, and the last 20 runs in
+  =.lru-sweep/sweep.log= all end =evicted 0 dir(s), 0.0MiB=. One of them ran
+  below the floor and still evicted nothing:
+
+  #+begin_example
+  root=.../cargo-target free=80.9GiB floor=93.0GiB ... max idle 3d, holders via lsof BELOW FLOOR: idle gate 1h
+  root holds 40.5GiB in 9 dir(s) (0 measured, 9 from cache)
+  keep   f29b3676d3d00311   2.4GiB  last write 67h ago  -- held: pid 93353 (.ah-wrapped) env
+  keep   35074382290185b5   4.4GiB  last write 43h ago  -- held: pid 38078 (ah) env
+  keep   52ed573aa3e65add  13.5GiB  last write  1h ago  -- held: pid 33456 (sleep) env
+  keep   a8aa87e49b0d0363  18.3GiB  last write  0h ago  -- held: checkout .../sds3-macos/agent-harbor in use: pid 824 (sleep) cwd
+  sweep-cargo-target-lru: evicted 0 dir(s), 0.0MiB (0 idle 3d or more); kept 9 (held 8, current 1, written within 1h 0, not needed 0)
+  #+end_example
+
+  *What it does not prove.* In this run no dir had crossed =--max-idle-days=3=
+  (=0 idle 3d or more=; the oldest was 67h), so an eviction count of zero is
+  what a correct sweep would also have printed. These two runs are not by
+  themselves evidence of the defect, and the =BELOW FLOOR= line should not be
+  read as one.
+
+  *What it does prove* is the keep /reasons/, which is where the defect lives:
+  a =sleep= holds 13.5GiB and an =.ah-wrapped= wrapper holds 2.4GiB, both by
+  =env= alone, and neither is a build — pid 33456 and pid 93353 compile
+  nothing. When those dirs do cross the age threshold, these same holds will
+  keep them, exactly as on 2026-11-24. The hold set is also sticky by
+  construction: the 2.4GiB dir has been held by =env= continuously while going
+  67h without a write.

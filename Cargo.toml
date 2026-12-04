@@ -192,6 +192,7 @@ members = [
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-inbox",
+  "crates/ah-inference-node",
   # The intents resolver (specs/Intents.md): agent-harbor:// intents parsed
   # and decided by origin, for the URL handler, ah open, the TUI and the server.
   "crates/ah-intents",
@@ -366,6 +367,9 @@ members = [
   "crates/ah-screen-capture-bench",
   # The one prompt that reads a secret: no echo on a terminal, echo restored
   # on every exit path including Ctrl-C (CRED-AREQ11, specs/Credential-Automation.md).
+  # The session-search query language: key catalogue and parser shared by
+  # the hub and the CLI (Hub-Synced-Session-Search.md, HSS2)
+  "crates/ah-search-query",
   "crates/ah-secret-prompt",
   "crates/ah-semantic-index",
   "crates/ah-server",
@@ -527,7 +531,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.17"
+version = "0.6.18"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -634,7 +638,6 @@ ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
 ah-executor-control-proto = { path = "./crates/ah-executor-control-proto" }
 ah-executor-features = { path = "./crates/ah-executor-features" }
 ah-extensions = { path = "./crates/ah-extensions" }
-ah-extras = { package = "ah-extensions", path = "./crates/ah-extensions" }
 ah-file-ref = { path = "./crates/ah-file-ref" }
 ah-fleet-balance = { path = "./crates/ah-fleet-balance" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
@@ -658,6 +661,7 @@ ah-identifiers = { path = "./crates/ah-identifiers" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-inbox = { path = "./crates/ah-inbox" }
+ah-inference-node = { path = "./crates/ah-inference-node" }
 ah-intents = { path = "./crates/ah-intents" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
@@ -731,6 +735,7 @@ ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
 ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-screen-archive = { path = "./crates/ah-screen-archive" }
+ah-search-query = { path = "./crates/ah-search-query" }
 ah-secret-prompt = { path = "./crates/ah-secret-prompt" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
@@ -789,6 +794,9 @@ assert_cmd = "2.0"
 # RealEmailApiClient surface is shipped so M3 can wire production.
 async-imap = "0.11"
 async-trait = "0.1"
+# The inference node's HTTP server (Inference-Node.md); the same 0.8 line
+# llm-api-proxy pins locally.
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 blake3 = "1.8"
 browser-credentials-migration = { path = "./crates/browser-credentials-migration" }

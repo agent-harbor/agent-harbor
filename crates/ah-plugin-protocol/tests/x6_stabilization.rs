@@ -5,8 +5,12 @@
 //! that each recorded minor is additive over the ones before it: 1.1 (the
 //! `slot/upsert` method) over the 1.0 freeze, 1.2 (the 2026-11-11 additions'
 //! `span` and plugin options, PMON-M2) over 1.1 and 1.0, 1.3 (the
-//! 2026-11-22 `sessions.read` capability, PMON-M3) over 1.2, 1.1 and 1.0, and
-//! 1.4 (the 2026-11-23 per-viewer status row content) over every one of them:
+//! 2026-11-22 `sessions.read` capability, PMON-M3) over 1.2, 1.1 and 1.0, 1.4
+//! (the 2026-11-23 per-viewer status row content), 1.5 (the 2026-11-25
+//! intents layer), 1.6 (the 2026-11-22 core providers: `service/invoke` to
+//! the core's `forge.provider`, PMON-M4), 1.7 (the `repositories.read`
+//! capability, RSF-M3) and 1.8 (its prefixes, comparisons and change notices,
+//! RSF-M4) over every one before them:
 //!
 //! - the v1 protocol/extension-point/service contracts are versioned, frozen,
 //!   and carry a documented back-compat guarantee;
@@ -55,7 +59,17 @@ fn test_v1_contracts_frozen_and_documented() {
     // Minor 5: the intents layer, the `intent/run` / `intent/result` pair
     // (`tests/intent_run.rs`) and the `intent` slot action, re-frozen
     // additive over every recorded minor (below).
-    assert_eq!(PROTOCOL_MINOR, 5, "protocol frozen at minor 5");
+    // Minor 6: the core providers (`service/invoke` Host->Core with `plugin`
+    // and `provider`, `service/result` with `plugin` and `code`,
+    // `tests/core_providers.rs`), re-frozen additive over the recorded 1.5,
+    // 1.4, 1.3, 1.2, 1.1 and 1.0 contracts (below).
+    // Minor 7: the `repositories.read` capability's `repositories/query` /
+    // `repositories/result` pair (`tests/repositories_read.rs`), re-frozen
+    // additive over every recorded minor (below).
+    // Minor 8: its `branchPrefix`, `repositories/compare` /
+    // `repositories/compare-result` and `repositories/changed`, re-frozen
+    // additive over every recorded minor (below).
+    assert_eq!(PROTOCOL_MINOR, 8, "protocol frozen at minor 8");
     assert_eq!(CONTRACT_MAJOR, PROTOCOL_MAJOR);
     assert_eq!(CONTRACT_MINOR, PROTOCOL_MINOR);
 
@@ -82,7 +96,7 @@ fn test_v1_contracts_frozen_and_documented() {
          intended and back-compatible it still requires a deliberate re-freeze \
          (BLESS_GOLDENS=1) and a review"
     );
-    assert_eq!(recorded.protocol, "1.5");
+    assert_eq!(recorded.protocol, "1.8");
     assert_eq!(recorded.extension_points.len(), 4);
     assert_eq!(recorded.schema_sha256.len(), 64);
     assert!(
@@ -321,15 +335,17 @@ fn test_minor_1_2_is_additive_over_the_1_1_and_1_0_freezes() {
 }
 
 /// The 2026-11-22 minor, 1.3 (`sessions.read`, PMON-M3), is additive over
-/// every recorded minor: the kit classifies the current contract against the
-/// recorded 1.2, 1.1 and 1.0; every golden those froze is still in the tree,
-/// byte for byte; the 1.3 goldens are exactly the `sessions/query` and
-/// `sessions/result` ones; a 1.3 host accepts them and enforces their shape,
-/// and a 1.2, 1.1 and 1.0 host accept them as unknown methods (a core of an
-/// older minor drops the query, and the host answers the plugin itself).
-/// (Until 1.4 was frozen this checked the current contract as 1.3; since then
-/// 1.3 is a recorded minor, and
-/// [`test_minor_1_4_is_additive_over_every_recorded_minor`] checks the current
+/// every minor recorded before it: the kit classifies the recorded 1.3
+/// contract against the recorded 1.2, 1.1 and 1.0; every golden those froze is
+/// still in the tree, byte for byte; the 1.3 goldens are exactly the
+/// `sessions/query` and `sessions/result` ones; a 1.3 host accepts them and
+/// enforces their shape, and a 1.2, 1.1 and 1.0 host accept them as unknown
+/// methods (a core of an older minor drops the query, and the host answers the
+/// plugin itself). (Until 1.4 was frozen this checked the current contract as
+/// 1.3; since then 1.3 is a recorded minor like the others,
+/// [`test_minor_1_4_is_additive_over_every_recorded_minor`] checks the recorded
+/// 1.4, [`test_minor_1_5_is_additive_over_every_recorded_minor`] the recorded
+/// 1.5 and [`test_minor_1_6_is_additive_over_every_recorded_minor`] the current
 /// contract.)
 #[test]
 fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
@@ -427,6 +443,7 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
     }
     let plugin = MockPlugin::from_packets(new_goldens);
     for (minor, host) in [
+        ("current", MockHost::at_v1()),
         ("1.3", MockHost::from_schema(&current_schema)),
         ("1.2", MockHost::from_schema(&schema_1_2)),
         ("1.1", MockHost::from_schema(&schema_1_1)),
@@ -477,15 +494,15 @@ fn test_minor_1_3_is_additive_over_the_1_2_1_1_and_1_0_freezes() {
 
 /// The 2026-11-23 minor, 1.4 (per-viewer status row content,
 /// `specs/Plugin-Framework.md` § Per-viewer slot content), is additive over
-/// every recorded minor: the kit classifies the current contract against the
-/// recorded 1.3, 1.2, 1.1 and 1.0; every golden those froze is still in the
+/// every minor recorded before it: the kit classifies the recorded 1.4
+/// contract against the recorded 1.3, 1.2, 1.1 and 1.0; every golden those froze is still in the
 /// tree, byte for byte; the 1.4 goldens are exactly a widget's open with its
 /// viewer, session and view, its close for that viewer, and an upsert
 /// addressed to that viewer; a 1.4 host accepts them and enforces the view's
 /// names, and every older host accepts them (to it `session` and `view` are
 /// unknown fields, which it keeps). (Until 1.5 was frozen this checked the
 /// current contract as 1.4; since then 1.4 is a recorded minor, and
-/// [`test_minor_1_5_is_additive_over_every_recorded_minor`] checks the current
+/// [`test_minor_1_6_is_additive_over_every_recorded_minor`] checks the current
 /// contract.)
 #[test]
 fn test_minor_1_4_is_additive_over_every_recorded_minor() {
@@ -522,7 +539,7 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
             frozen.protocol
         );
     }
-    let all_goldens = conformance::load_goldens();
+    let all_goldens = goldens_of(&current, &conformance::load_goldens());
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
@@ -570,8 +587,13 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
         }
     }
     let plugin = MockPlugin::from_packets(new_goldens.clone());
-    let report = run_conformance(&plugin, &MockHost::at_v1());
-    assert!(report.passed(), "a 1.4 host: {:?}", report.failures);
+    for (minor, host) in [
+        ("current", MockHost::at_v1()),
+        ("1.4", MockHost::from_schema(&current_schema)),
+    ] {
+        let report = run_conformance(&plugin, &host);
+        assert!(report.passed(), "a {minor} host: {:?}", report.failures);
+    }
     for (frozen, schema) in &recorded {
         let report = run_conformance(&plugin, &MockHost::from_schema(schema));
         assert!(
@@ -591,7 +613,7 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
     numeric_session["params"]["session"] = json!(42);
     let mut numeric_viewer = new_goldens[0].1.clone();
     numeric_viewer["params"]["viewer"] = json!(7);
-    let host = MockHost::at_v1();
+    let host = MockHost::from_schema(&current_schema);
     assert!(
         host.accepts(&unknown_view).is_err(),
         "view is one of three names"
@@ -613,8 +635,8 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
 
 /// The 2026-11-25 minor, 1.5 (the intents layer, `specs/Intents.md` §
 /// Capabilities and § A status row widget's `intent` action), is additive
-/// over every recorded minor: the kit classifies the current contract against
-/// the recorded 1.4 to 1.0; every golden those froze is still in the tree,
+/// over every minor recorded before it: the kit classifies the recorded 1.5
+/// contract against the recorded 1.4 to 1.0; every golden those froze is still in the tree,
 /// byte for byte; the 1.5 goldens are exactly an `intent/run`, its two kinds
 /// of `intent/result` and an upsert whose action is an intent. A 1.5 host
 /// accepts them and enforces their shape. An older host accepts the request
@@ -622,13 +644,15 @@ fn test_minor_1_4_is_additive_over_every_recorded_minor() {
 /// request, and the host answers the plugin itself). A 1.1 to 1.4 host
 /// refuses the new action kind, which its `kind` enum does not list (the
 /// viewer of such a minor shows the widget with no action); a 1.0 host has no
-/// `slot/upsert` at all and accepts the line as an unknown method.
+/// `slot/upsert` at all and accepts the line as an unknown method. (Until 1.6
+/// was frozen this checked the current contract as 1.5; since then 1.5 is a
+/// recorded minor, and [`test_minor_1_6_is_additive_over_every_recorded_minor`]
+/// checks the current contract.)
 #[test]
 fn test_minor_1_5_is_additive_over_every_recorded_minor() {
     let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=4).map(recorded_minor).collect();
-    let current = compute_baseline();
+    let (current, current_schema) = recorded_minor(5);
     assert_eq!(current.protocol, "1.5");
-    let current_schema = schema::schema_value();
 
     for (frozen, _) in &recorded {
         for (name, hash) in &frozen.goldens {
@@ -650,7 +674,7 @@ fn test_minor_1_5_is_additive_over_every_recorded_minor() {
             frozen.protocol
         );
     }
-    let all_goldens = conformance::load_goldens();
+    let all_goldens = goldens_of(&current, &conformance::load_goldens());
     for (frozen, schema) in &recorded {
         let verdict =
             check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
@@ -679,8 +703,13 @@ fn test_minor_1_5_is_additive_over_every_recorded_minor() {
         "the 1.5 goldens"
     );
     let plugin = MockPlugin::from_packets(new_goldens.clone().into_iter().collect());
-    let report = run_conformance(&plugin, &MockHost::at_v1());
-    assert!(report.passed(), "a 1.5 host: {:?}", report.failures);
+    for (minor, host) in [
+        ("current", MockHost::at_v1()),
+        ("1.5", MockHost::from_schema(&current_schema)),
+    ] {
+        let report = run_conformance(&plugin, &host);
+        assert!(report.passed(), "a {minor} host: {:?}", report.failures);
+    }
     for (frozen, schema) in &recorded {
         let host = MockHost::from_schema(schema);
         for (name, packet) in &new_goldens {
@@ -696,7 +725,7 @@ fn test_minor_1_5_is_additive_over_every_recorded_minor() {
 
     // A 1.5 host enforces the new shapes (not vacuous: each mutation of a
     // golden it accepts is refused).
-    let host = MockHost::at_v1();
+    let host = MockHost::from_schema(&current_schema);
     let mut no_url = new_goldens["intent_run"].clone();
     no_url["params"].as_object_mut().unwrap().remove("url");
     let mut long_url = new_goldens["intent_run"].clone();
@@ -716,6 +745,446 @@ fn test_minor_1_5_is_additive_over_every_recorded_minor() {
     ] {
         assert!(host.accepts(packet).is_err(), "a 1.5 host refuses {label}");
     }
+}
+
+/// The 2026-11-22 minor, 1.6 (core providers: the server's own
+/// `forge.provider@1.1` for GitHub, PMON-M4, the operator's decision (2); it
+/// was built as 1.4 and renumbered twice, as the per-viewer status row content
+/// and then the intents layer landed first as 1.4 and 1.5), is additive over
+/// every recorded minor: the kit classifies the current contract against the
+/// recorded 1.5, 1.4, 1.3, 1.2, 1.1 and 1.0; every golden those froze is still
+/// in the tree, byte for byte; the 1.6 goldens are exactly the core
+/// `service/invoke` and its two `service/result`s; a 1.6 host accepts them and
+/// enforces the new fields'
+/// types, and every older host accepts them (the fields are optional additions
+/// to messages every minor had). (Until 1.7 was frozen this checked the
+/// current contract as 1.6; since then 1.6 is a recorded minor, and
+/// [`test_minor_1_7_is_additive_over_every_recorded_minor`] checks the current
+/// contract.)
+#[test]
+fn test_minor_1_6_is_additive_over_every_recorded_minor() {
+    let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=5).map(recorded_minor).collect();
+    let (frozen_1_5, schema_1_5) = &recorded[5];
+    let (current, current_schema) = recorded_minor(6);
+    assert_eq!(current.protocol, "1.6");
+
+    // Each recorded minor kept every golden of the one before it.
+    for pair in recorded.windows(2) {
+        let (older, newer) = (&pair[0].0, &pair[1].0);
+        for (name, hash) in &older.goldens {
+            assert_eq!(
+                newer.goldens.get(name),
+                Some(hash),
+                "{} edited or dropped the frozen {} golden `{name}`",
+                newer.protocol,
+                older.protocol
+            );
+        }
+    }
+    for (frozen, _) in &recorded {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen {} golden `{name}` changed or disappeared",
+                frozen.protocol
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "{} interfaces",
+            frozen.protocol
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "{} extension points",
+            frozen.protocol
+        );
+    }
+    let all_goldens = goldens_of(&current, &conformance::load_goldens());
+    for (frozen, schema) in &recorded {
+        let verdict =
+            check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol 1.6 over {} must be additive: {:?}",
+            frozen.protocol,
+            verdict.changes()
+        );
+    }
+
+    // The 1.6 goldens: a call to the core's provider, its answer and a refusal.
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !frozen_1_5.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        [
+            "service_invoke_core",
+            "service_result_core",
+            "service_result_core_refused"
+        ],
+        "the 1.6 goldens"
+    );
+    for (name, packet) in &new_goldens {
+        match name.as_str() {
+            "service_invoke_core" => {
+                assert_eq!(packet["method"], "service/invoke");
+                assert_eq!(packet["params"]["provider"], "core:github");
+                assert!(packet["params"]["plugin"].is_string());
+            }
+            "service_result_core" => {
+                assert_eq!(packet["method"], "service/result");
+                assert!(packet["params"]["value"].is_object());
+                assert!(packet["params"]["code"].is_null());
+            }
+            "service_result_core_refused" => {
+                assert_eq!(packet["method"], "service/result");
+                assert_eq!(packet["params"]["code"], "not-granted");
+                assert!(packet["params"]["value"].is_null());
+                assert!(packet["params"]["error"].is_string());
+            }
+            other => panic!("unexpected 1.6 golden `{other}`"),
+        }
+    }
+    let plugin = MockPlugin::from_packets(new_goldens);
+    for (minor, host) in [
+        ("current", MockHost::at_v1()),
+        ("1.6", MockHost::from_schema(&current_schema)),
+    ] {
+        let report = run_conformance(&plugin, &host);
+        assert!(report.passed(), "a {minor} host: {:?}", report.failures);
+    }
+    for (frozen, schema) in &recorded {
+        let report = run_conformance(&plugin, &MockHost::from_schema(schema));
+        assert!(
+            report.passed(),
+            "a {} host: {:?}",
+            frozen.protocol,
+            report.failures
+        );
+    }
+
+    // A 1.6 host enforces the new fields' types; a code this minor does not
+    // know is not a schema error (a reader treats it as `failed`).
+    let host = MockHost::from_schema(&current_schema);
+    let numeric_code = json!({
+        "method": "service/result",
+        "params": { "requestId": "r", "plugin": "p", "error": "no", "code": 429 }
+    });
+    assert!(host.accepts(&numeric_code).is_err(), "code is a string");
+    let untyped_provider = json!({
+        "method": "service/invoke",
+        "params": { "requestId": "r", "interface": "forge.provider@1.1", "method": "compareRefs",
+                    "args": {}, "plugin": "p", "provider": ["core:github"] }
+    });
+    assert!(
+        host.accepts(&untyped_provider).is_err(),
+        "provider is a string"
+    );
+    let future_code = json!({
+        "method": "service/result",
+        "params": { "requestId": "r", "plugin": "p", "error": "later", "code": "quota-exceeded" }
+    });
+    assert!(host.accepts(&future_code).is_ok(), "an unknown error code");
+    // Not vacuous: a 1.5 host does not check the new fields at all.
+    assert!(
+        MockHost::from_schema(schema_1_5).accepts(&numeric_code).is_ok(),
+        "a 1.5 host treats the new fields as unknown"
+    );
+}
+
+/// The 2026-11-30 minor, 1.7 (the `repositories.read` capability, RSF-M3,
+/// `specs/Repository-State-Fetcher.md` § "Promotion monitor"; planned as 1.6
+/// and numbered 1.7 because the core providers took 1.6 first), is additive
+/// over every recorded minor: the kit classifies the current contract against
+/// the recorded 1.6 to 1.0; every golden those froze is still in the tree,
+/// byte for byte; the 1.7 goldens are exactly a `repositories/query` and its
+/// two kinds of `repositories/result`, and a `repositories/register` and its
+/// two kinds of `repositories/register-result`. A 1.7 host accepts them and enforces
+/// their shape; every older host accepts them as unknown methods, which is
+/// how a core of 1.6 or older drops the query (its supervisor answers no
+/// method it does not know, and the host answers the plugin `unavailable`
+/// when its timeout passes). (Until 1.8 was frozen this checked the current
+/// contract as 1.7; since then 1.7 is a recorded minor, and
+/// [`test_minor_1_8_is_additive_over_every_recorded_minor`] checks the
+/// current contract.)
+#[test]
+fn test_minor_1_7_is_additive_over_every_recorded_minor() {
+    let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=6).map(recorded_minor).collect();
+    let (frozen_1_6, schema_1_6) = &recorded[6];
+    let (current, current_schema) = recorded_minor(7);
+    assert_eq!(current.protocol, "1.7");
+
+    for pair in recorded.windows(2) {
+        let (older, newer) = (&pair[0].0, &pair[1].0);
+        for (name, hash) in &older.goldens {
+            assert_eq!(
+                newer.goldens.get(name),
+                Some(hash),
+                "{} edited or dropped the frozen {} golden `{name}`",
+                newer.protocol,
+                older.protocol
+            );
+        }
+    }
+    for (frozen, _) in &recorded {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen {} golden `{name}` changed or disappeared",
+                frozen.protocol
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "{} interfaces",
+            frozen.protocol
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "{} extension points",
+            frozen.protocol
+        );
+    }
+    let all_goldens = goldens_of(&current, &conformance::load_goldens());
+    for (frozen, schema) in &recorded {
+        let verdict =
+            check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol 1.7 over {} must be additive: {:?}",
+            frozen.protocol,
+            verdict.changes()
+        );
+    }
+
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !frozen_1_6.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        [
+            "repositories_query",
+            "repositories_register",
+            "repositories_register_result",
+            "repositories_register_result_refused",
+            "repositories_result",
+            "repositories_result_refused"
+        ],
+        "the 1.7 goldens"
+    );
+    let plugin = MockPlugin::from_packets(new_goldens.clone());
+    for (minor, host) in [
+        ("current", MockHost::at_v1()),
+        ("1.7", MockHost::from_schema(&current_schema)),
+    ] {
+        let report = run_conformance(&plugin, &host);
+        assert!(report.passed(), "a {minor} host: {:?}", report.failures);
+    }
+    for (frozen, schema) in &recorded {
+        let report = run_conformance(&plugin, &MockHost::from_schema(schema));
+        assert!(
+            report.passed(),
+            "a {} host accepts the 1.7 lines as unknown methods: {:?}",
+            frozen.protocol,
+            report.failures
+        );
+    }
+
+    // A 1.7 host enforces the new shapes (not vacuous: each mutation of a
+    // golden it accepts is refused) ...
+    let host = MockHost::from_schema(&current_schema);
+    let golden = |name: &str| {
+        new_goldens
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+            .expect("a 1.7 golden")
+    };
+    let mut no_url = golden("repositories_query");
+    no_url["params"].as_object_mut().unwrap().remove("url");
+    let mut long_url = golden("repositories_query");
+    long_url["params"]["url"] = json!(format!("https://github.com/{}", "a".repeat(2048)));
+    let mut kindless = golden("repositories_query");
+    kindless["params"]["relations"][0].as_object_mut().unwrap().remove("kind");
+    let mut negative = golden("repositories_result");
+    negative["params"]["remotes"][0]["relations"][0]["ahead"] = json!(-1);
+    let mut known_word = golden("repositories_result");
+    known_word["params"]["remotes"][0]["relations"][1]["known"] = json!("no");
+    let mut tip_number = golden("repositories_result");
+    tip_number["params"]["remotes"][0]["branches"]["dev"] = json!(7);
+    let mut register_no_url = golden("repositories_register");
+    register_no_url["params"].as_object_mut().unwrap().remove("url");
+    let mut canonical_number = golden("repositories_register_result");
+    canonical_number["params"]["canonical"] = json!(1);
+    for (label, packet) in [
+        ("a query without its url", &no_url),
+        ("a url over 2048 bytes", &long_url),
+        ("a relation without its kind", &kindless),
+        ("a negative count", &negative),
+        ("a non-boolean known", &known_word),
+        ("a branch tip that is not a string", &tip_number),
+        ("a registration without its url", &register_no_url),
+        ("a canonical form that is not a string", &canonical_number),
+    ] {
+        assert!(host.accepts(packet).is_err(), "a 1.7 host refuses {label}");
+        // ... and a 1.6 host does not check them at all.
+        assert!(
+            MockHost::from_schema(schema_1_6).accepts(packet).is_ok(),
+            "a 1.6 host treats {label} as an unknown method"
+        );
+    }
+    // A state or error code this minor does not know is not a schema error.
+    let mut later_state = golden("repositories_result");
+    later_state["params"]["remotes"][0]["state"] = json!("archived");
+    assert!(host.accepts(&later_state).is_ok(), "an unknown state");
+}
+
+/// The 2026-12-01 minor, 1.8 (RSF-M4, `specs/Repository-State-Fetcher.md` §
+/// "Promotion monitor, part two"), is additive over every recorded minor,
+/// 1.7 among them: the kit classifies the current contract against the
+/// recorded 1.7 to 1.0; every golden those froze is still in the tree, byte
+/// for byte; the 1.8 goldens are exactly a `repositories/query` with a
+/// `branchPrefix`, a `repositories/compare` and its two kinds of
+/// `repositories/compare-result`, and a `repositories/changed`. A 1.8 host
+/// accepts them and enforces their shape; every older host accepts them (the
+/// prefix is an unknown field of a 1.7 query, and the rest are unknown
+/// methods, which is how a core of 1.7 or older drops a comparison and sends
+/// no notice).
+#[test]
+fn test_minor_1_8_is_additive_over_every_recorded_minor() {
+    let recorded: Vec<(FrozenBaseline, serde_json::Value)> = (0..=7).map(recorded_minor).collect();
+    let (frozen_1_7, schema_1_7) = &recorded[7];
+    let current = compute_baseline();
+    assert_eq!(current.protocol, "1.8");
+    let current_schema = schema::schema_value();
+
+    for pair in recorded.windows(2) {
+        let (older, newer) = (&pair[0].0, &pair[1].0);
+        for (name, hash) in &older.goldens {
+            assert_eq!(
+                newer.goldens.get(name),
+                Some(hash),
+                "{} edited or dropped the frozen {} golden `{name}`",
+                newer.protocol,
+                older.protocol
+            );
+        }
+    }
+    for (frozen, _) in &recorded {
+        for (name, hash) in &frozen.goldens {
+            assert_eq!(
+                current.goldens.get(name),
+                Some(hash),
+                "frozen {} golden `{name}` changed or disappeared",
+                frozen.protocol
+            );
+        }
+        assert_eq!(
+            frozen.interfaces, current.interfaces,
+            "{} interfaces",
+            frozen.protocol
+        );
+        assert_eq!(
+            frozen.extension_points, current.extension_points,
+            "{} extension points",
+            frozen.protocol
+        );
+    }
+    let all_goldens = conformance::load_goldens();
+    for (frozen, schema) in &recorded {
+        let verdict =
+            check_compatibility(schema, &goldens_of(frozen, &all_goldens), &current_schema);
+        assert_eq!(
+            verdict,
+            Compatibility::Compatible,
+            "protocol 1.8 over {} must be additive: {:?}",
+            frozen.protocol,
+            verdict.changes()
+        );
+    }
+
+    let new_goldens: Vec<(String, serde_json::Value)> = all_goldens
+        .into_iter()
+        .filter(|(name, _)| !frozen_1_7.goldens.contains_key(name))
+        .collect();
+    let new_names: Vec<&str> = new_goldens.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        new_names,
+        [
+            "repositories_changed",
+            "repositories_compare",
+            "repositories_compare_result",
+            "repositories_compare_result_refused",
+            "repositories_query_prefix"
+        ],
+        "the 1.8 goldens"
+    );
+    let plugin = MockPlugin::from_packets(new_goldens.clone());
+    let report = run_conformance(&plugin, &MockHost::at_v1());
+    assert!(report.passed(), "a 1.8 host: {:?}", report.failures);
+    for (frozen, schema) in &recorded {
+        let report = run_conformance(&plugin, &MockHost::from_schema(schema));
+        assert!(
+            report.passed(),
+            "a {} host accepts the 1.8 lines: {:?}",
+            frozen.protocol,
+            report.failures
+        );
+    }
+
+    // A 1.8 host enforces the new shapes (not vacuous: each mutation of a
+    // golden it accepts is refused) ...
+    let host = MockHost::at_v1();
+    let golden = |name: &str| {
+        new_goldens
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, p)| p.clone())
+            .expect("a 1.8 golden")
+    };
+    let mut long_prefix = golden("repositories_query_prefix");
+    long_prefix["params"]["branchPrefix"] = json!("a".repeat(256));
+    let mut no_base = golden("repositories_compare");
+    no_base["params"].as_object_mut().unwrap().remove("base");
+    let mut many_heads = golden("repositories_compare");
+    many_heads["params"]["heads"] = json!(vec!["main"; 65]);
+    let mut negative = golden("repositories_compare_result");
+    negative["params"]["remotes"][0]["heads"][0]["ahead"] = json!(-1);
+    let mut known_word = golden("repositories_compare_result");
+    known_word["params"]["remotes"][0]["heads"][0]["known"] = json!("yes");
+    let mut no_canonical = golden("repositories_changed");
+    no_canonical["params"].as_object_mut().unwrap().remove("canonical");
+    let mut tip_number = golden("repositories_changed");
+    tip_number["params"]["branches"][0]["new"] = json!(7);
+    for (label, packet) in [
+        ("a branch prefix over 255 bytes", &long_prefix),
+        ("a comparison without its base", &no_base),
+        ("a comparison of 65 heads", &many_heads),
+        ("a negative count", &negative),
+        ("a non-boolean known", &known_word),
+        ("a notice without its canonical form", &no_canonical),
+        ("a branch tip that is not a string", &tip_number),
+    ] {
+        assert!(host.accepts(packet).is_err(), "a 1.8 host refuses {label}");
+        // ... and a 1.7 host does not check them at all.
+        assert!(
+            MockHost::from_schema(schema_1_7).accepts(packet).is_ok(),
+            "a 1.7 host treats {label} as an unknown field or method"
+        );
+    }
+    // A state this minor does not know is not a schema error.
+    let mut later_state = golden("repositories_changed");
+    later_state["params"]["state"] = json!("archived");
+    assert!(host.accepts(&later_state).is_ok(), "an unknown state");
 }
 
 // ===========================================================================
@@ -861,8 +1330,8 @@ fn test_marketplace_install_enforces_version_and_capabilities() {
 
     // A plugin needing a protocol minor newer than the host is rejected too.
     let mut future_minor = github_manifest();
-    future_minor["id"] = json!("github-1_6");
-    future_minor["protocol"] = json!("1.6");
+    future_minor["id"] = json!("github-1_9");
+    future_minor["protocol"] = json!("1.9");
     assert!(matches!(
         plan_install(&host, &future_minor),
         Err(InstallError::IncompatibleProtocol { .. })
