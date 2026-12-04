@@ -93,6 +93,12 @@ async fn configure_inner(
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if let Some(refusal) = crate::daemon::direct_db_open::direct_daemon_db_open_refusal(
+        "setting up sub-session reporting",
+        crate::daemon::direct_db_open::DirectDbOpen::Primary,
+    ) {
+        anyhow::bail!(refusal);
+    }
     let db = Database::open_sqlite_path(&db_path, &Default::default()).await?;
     let tenant = match session_id {
         Some(id) => SessionStore::tenant_id_for_session(db.pool(), id)
@@ -259,6 +265,31 @@ pub fn artifacts_dir(config: &AgentLaunchConfig) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under `AH_DAEMON_DB_DIRECT_OPEN=refuse`, while a daemon holds its
+    /// instance lock, sub-session reporting does not open the daemon's
+    /// database (a top-level launch reaches it too, because it has a session
+    /// id and the file exists); the launch goes on without a report file, as
+    /// it does when the reporting setup fails.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn under_refuse_reporting_does_not_open_a_running_daemons_database() {
+        let daemon = crate::daemon::direct_db_open::test_support::RefusingDaemon::start().await;
+        let lib = ah_lib_loader::AhLib::new(None::<PathBuf>, None::<PathBuf>);
+        let mut config = AgentLaunchConfig::new("unused").prompt("task");
+        configure(
+            Some("a-session"),
+            AgentSoftware::Claude,
+            false,
+            false,
+            &lib,
+            &mut config,
+        )
+        .await
+        .expect("reporting never fails the launch");
+        daemon.assert_untouched("sub_session_reporting::configure");
+    }
 
     #[test]
     #[serial_test::parallel(env)]
