@@ -1996,6 +1996,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
 
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
+
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
 first main-loop request (it offers tools, and its last user turn carries no seed
