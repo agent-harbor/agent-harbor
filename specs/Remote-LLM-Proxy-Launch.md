@@ -1197,6 +1197,13 @@ credential, as for any agent. The key is useless anywhere but at that one
 listener: the remote proxy and the server never see it, and it does not
 outlive the session.
 
+The key is not a guest's alone. A host-network container and a QEMU guest's
+`10.0.2.2` reach every port of this host's loopback, so every relay that
+listens there requires its session's access key the same way, a host
+agent's included: a host agent receives it as the credentials of its own
+`HTTPS_PROXY`, as a guest does. A relay inside the default
+Linux sandbox listens on the sandbox's own loopback, which no guest reaches.
+
 **What the guest receives (Q65).** In remote mode the launch does not read
 the host's credentials at all: the scoped credential payload that the session
 ships to the guest (`credential_files` and `credential_env` of the

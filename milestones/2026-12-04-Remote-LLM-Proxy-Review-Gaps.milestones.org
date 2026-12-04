@@ -44,3 +44,28 @@
 
 *** Outstanding Tasks
     - [ ] Write the two tests above first; both fail on today's code, which picks any active permitted account of the agent.
+
+** RLPG-M2: Every relay on this host's loopback requires its session's access key
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A device relay that listens on this host's loopback (a =--no-sandbox= launch, an ACP adapter, a daemon task outside the namespace sandbox) generates an access key and answers every request without it =407=, as a guest relay does; the host agent receives the key as the credentials of its =HTTPS_PROXY= ([[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § Devcontainer and VM guests, "The key is not a guest's alone").
+    - [ ] The local capture listener that replaces the relay ([[file:../specs/Unified-Capture-Path.md][Unified-Capture-Path.md]]) keeps the same property when it lands.
+
+*** Verification
+    - test_name: a_host_relay_refuses_a_connection_without_its_sessions_key
+      description: Beside the guest-relay tests of crates/llm-api-proxy/tests/guest_relay.rs, a host session's relay on this host's loopback refuses a request with no key and with another session's key (407) and serves its own agent, whose HTTPS_PROXY carries the key. Control: a guest relay behaves the same today.
+      status: pending
+    - test_name: a_host_network_guest_cannot_use_a_no_sandbox_sessions_relay
+      description: In crates/ah-cli/tests/remote_llm_proxy_e2e.rs, a --no-sandbox remote-mode session runs beside a --network host devcontainer session; the container's process connects to the host session's relay port and is refused 407. Today it is served under the host session's account and policy. Control: it is served through its own guest relay.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/remote/relay.rs - the =407= check runs only when =guest_access= is set.
+    - crates/ah-cli/src/agent/remote_llm_proxy.rs - the relay's start and the agent's =HTTPS_PROXY=.
+
+*** Outstanding Tasks
+    - [ ] Write the two tests above first; the second fails on today's code, which checks a key on guest relays only.
