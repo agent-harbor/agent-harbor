@@ -1232,10 +1232,14 @@ names (approved 2026-11-27), over the notes routes of
   column, below the status choice and "Record a note": one Tab stop; `j` and
   `k` move between notes, Enter moves into the focused note's controls, and
   Escape clears the focus. A note is drawn on the shared card surface, not in
-  a box of its own, and shows the first three lines of its transcript. The
+  a box of its own, in the shell's grid of cards, and shows its lines, the
+  first three lines of its transcript, its audio and Delete, so a phone, where
+  the sidebars give way, needs nothing more. Clicking a note focuses it. The
   right sidebar ("Contents") shows the focused note in full: its whole
-  transcript, its lines, its audio and Delete. `?note=<id>` focuses a note.
-  Below the narrow breakpoint the sidebars give way as on every page.
+  transcript, its lines, its audio and Delete. `?note=<id>` focuses a note
+  (`?status=` is left out while it is Unreviewed). Choosing another status
+  clears the focus; deleting the focused note focuses the next one, or the
+  previous one when it was the last.
 - _Observed by:_ the page ViewModel's tests (the choice, the states, delete
   and its failure, the focus and its keys, over a stand-in notes API);
   Storybook stories of a list, a focused note, an empty list, a failed
