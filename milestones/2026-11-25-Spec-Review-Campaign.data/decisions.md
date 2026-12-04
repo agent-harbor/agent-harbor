@@ -371,3 +371,35 @@ turns the new files into review bundles afterwards.
 - 2026-12-03 — Q-1016 (supersedes Q-615): the io-mon shim sets a per-thread in-flight word in shared memory around each hooked call; a death with the word set is event loss, and a death by signal alone is not.
 - 2026-12-03 — Q-1134: a trace embeds each active filter file as `filters/<sha256>` (how filters apply to memory recorders is being researched).
 - 2026-12-03 — Q-1135: `ct shell` uses instruction-0 injection to see every build child; uninjectable macOS binaries (hardened runtime without get-task-allow) are reported as uninstrumented.
+- 2026-12-03 — Q-1018: reprobuild build-body bindings are exported with Nim's `*` marker (`let x* = ...`).
+- 2026-12-03 — Q-1019: until A20 lands, high-stakes hosts are not admitted through the full engine's agent at stages 2–3; others may be.
+- 2026-12-03 — Q-1020: a stale `RUNQUOTA_PARENT_LEASE` falls back to a host lease; a daemon below `SubLeaseMinor` is refused (exit 1, names the upgrade).
+- 2026-12-03 — Q-1134 (follow-up): trace filters apply only to materialized traces (MCR/rr recordings are not filtered); Trace-Filters.md is renamed to say so and opens by explaining the scope.
+- 2026-12-03 — Q-1017: spawn helpers and RunQuota's kqueue tree tracker move into one shared process library (RunQuota, ct test, reprobuild, io-mon); unmonitored macOS runs tear down by its member list.
+- 2026-12-03 — Q-1151: H1 records a per-bucket out-of-turn split depth in the bucket block's reserved bytes, keeping the per-insert bound.
+- 2026-12-03 — Q-1022: `repro anywhere --mode addon` asks on a real TTY when the plan id changes (unless disabled), otherwise hands over to `repro infra apply --plan <id>`.
+- 2026-12-03 — Q-1341: a launch with its own LLM endpoint is captured and forwarded to that endpoint, not left uncaptured.
+- 2026-12-03 — Q-1342: an organization may set a per-member cap; the lower of the member's and the user's own cap applies.
+- 2026-12-03 — Q-1343: the captcha overcharge proposal (count, audit, suspend the provider until re-enabled) is approved by the operator.
+- 2026-12-03 — Q-1344: compute idleness alone suspends a hosted CodeTracer session; an open tab does not hold compute (narrows Q-1203).
+- 2026-12-03 — Q-1310: `--verify` reports replay fidelity: complete when the replayed exit equals the recorded exit.
+- 2026-12-04 — Q-1021: a lost sequence floor is recovered from the evidence sink's record, else a producer-signed nonce-bound response; A19 builds both.
+- 2026-12-04 — Q-1312: acceptance runs refuse an overridden `bb`; developer precedence is unchanged.
+- 2026-12-04 — Q-1313: every number a caption displays must agree with the data; positioned subjects get an exact census.
+- 2026-12-04 — Q-1314 (partial): divergence sampling takes final blocks only; whether anything is keyed on block height is being checked.
+- 2026-12-04 — Q-1314: production samples are pinned by block hash (never height), only final blocks are sampled, and orphaned samples never count as divergent; the rate is divergent / (divergent + matched).
+- 2026-12-04 — Q-1311: a per-object recording refuses processes with uninstrumented atomic sites at record time.
+- 2026-12-04 — Q-1315: the GPUI capture lane waits a bounded time, then escalates and fails as `hung app`.
+- 2026-12-04 — Q-1316: glibc 2.31 is the floor for Agent Harbor's portable tarball and, as a metacraft-dev-guidelines policy, for all distributed Linux software.
+- 2026-12-04 — Q-1317: a new one-host failure counts against the change unless it also fails at the base revision on that host.
+- 2026-12-04 — Q-1314a: a chain is marked debug-down when its divergence rate over 24 h exceeds a configurable threshold (default 10%); any non-zero rate is shown on its info page.
+- 2026-12-04 — Q-1318: the shared-memory consumer parks with a mandatory bound and never busy-polls.
+- 2026-12-04 — Q-1319: nim-shm-queue reservations carry their owner, and a ticket unpublished past a short deadline is skipped and counted (dead or wedged writer).
+- 2026-12-04 — Q-1320: a workspace page's crumb shows that page's workspace.
+- 2026-12-04 — Q-1321: the inbox explanation strip stays in the status bar, as built.
+- 2026-12-04 — Q-1323: operator supply counts the load the eligible people can serve.
+- 2026-12-04 — Q-1324: VCS metrics read only the commit's `.gitattributes` (global and system attributes ignored).
+- 2026-12-04 — Q-1325: Agent Harbor publishes prices in every currency; a bundle's floor is the published price in its currency (no exchange-rate rule).
+- 2026-12-04 — Q-1326: the Partner liability cap counts every commission earned, however settled.
+- 2026-12-04 — Q-1327: commission on a prepaid annual sale is earned a twelfth per month of service.
+- 2026-12-04 — Q-1328: at a Partner's exit customers migrate only by their own choice, via a per-customer token.

@@ -1734,7 +1734,17 @@ impl SessionResumer for RestSessionResumer {
             match self.materialize_handle(session_id, &queued, previous_status.clone()).await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    if local_materializer_consumes_initial {
+                    // A resume refused before anything was launched
+                    // (`NotSupported`, e.g. a generic ACP agent that cannot
+                    // load its session) delivered nothing: the operations are
+                    // rejected, not uncertain.
+                    if matches!(error, RunningAgentError::NotSupported(_)) {
+                        for operation in &initial {
+                            let _ = store
+                                .mark_rejected(&operation.operation_id, &owner, &error.to_string())
+                                .await;
+                        }
+                    } else if local_materializer_consumes_initial {
                         for operation in &initial {
                             let _ = store
                                 .mark_uncertain(&operation.operation_id, &owner, &error.to_string())

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. NI-M6's AFTER half is done (2026-12-04): ledger precision 86.3% against 41.7% BEFORE; its misses are three open issues of 2026-12-04 (ledger sessions known-and-empty beside visible background work; working after the turn ended, "Goal paused" among them; native-question waiting_on_operator with awaiting_input false). NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
   :last_updated: 2026-11-22
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
@@ -317,7 +317,7 @@
 
 ** NI-M6: The live hub, read-only
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: NI-M3
    :END:
 
@@ -326,7 +326,7 @@
    report precision and recall before and after the deployed change.
 
 *** Deliverables
-    - [ ] A read-only sample of at least 30 sessions the hub reports as awaiting input, each classified by hand from its screen, with the detector's and today's verdicts.
+    - [X] A read-only sample of at least 30 sessions the hub reports as awaiting input, each classified by hand from its screen, with the detector's and today's verdicts. (BEFORE 2026-11-11, 44 screens; AFTER 2026-12-04, 76 awaiting and 77 other running sessions.)
 
    BEFORE half, 2026-11-11 (hub at pin 19 plus the hotfix): route approved by
    the manager on 2026-11-11, the hub's read-only terminal relay
@@ -454,10 +454,214 @@
 - ee97d587: says it will "check in on the driver", but no wakeup, monitor or sub-agent is shown; counted turn_end_idle.
 - 03978cac, 1662e3ee, 3c70b8d8, 580ce082, 764034ea, d818af18, bb0c1555: background work running, but an unsent operator draft sits in the input box, so a human was present.
 
+*** After sample (2026-12-04)
+  Hub: macbook-2012, version 0.6.18-dev (production hub-hff12). Recorders:
+  the bare-002 recorders run agent-harbor-cli 0.6.17 from the dotfiles pin
+  8e0aac4486c (2026-11-25), which contains the resume hand-over
+  (c628f94e5b6), rule T0 (759ce1a2707) and NI-M8; the builds on the other
+  hosts were not read. Pin 21 was superseded before deployment, so this is
+  the AFTER half on the build the fleet runs.
+
+  Route: the same as the BEFORE half, the hub's read-only terminal relay
+  (=mode=ro&backlog=screen=, nothing sent) rendered with pyte. For each
+  session the hub's state was read (=GET /api/v1/sessions/{id}=) before and
+  after its screen; a session whose state or =awaiting_input= changed in
+  between is left out (3). No fleet pane was touched.
+
+  Population: all 271 sessions the hub lists as =status=running=, not only
+  the awaiting ones, so recall can be measured too (the full listing of
+  39,606 sessions did not return within 5 minutes; the =status= filter
+  did). Capture window 2026-12-04T09:34:43Z to 11:15:45Z, each screen at its
+  =captured_at=; the screens are live relays, none older than its capture.
+  156 screens were usable; 115 gave none (below). The screens were
+  classified blind (screen text only, no hub state) by three sub-agents
+  against the BEFORE rubric and its rules, and the misses were read back.
+
+**** Figures
+- Detector precision, sessions the hub reports =awaiting_input= (76):
+  - all sources: 65/76 = 85.5% (86.8% counting the one unclear as yes);
+  - =claude-task-ledger=: 44/51 = 86.3% (BEFORE: 5/12 = 41.7%);
+  - =native-question=: 20/24 = 83.3% (BEFORE: 13/15 = 86.7%);
+  - =legacy-park=: 1/1.
+  - Against the gate: BEFORE, today's rule was 72.7% and the ledger 41.7%;
+    the ledger is now 86.3%, above both.
+- Recall, measurable now because every running session was sampled
+  (153 with a stable state and a usable screen; 102 of them need the
+  operator):
+  - all sources: 65/102 = 63.7%;
+  - =claude-task-ledger=: 44/59 = 74.6%;
+  - =native-question=: 20/35 = 57.1%.
+- Of the 37 misses:
+  - 15 are =native-question= sessions whose =state= is
+    =waiting_on_operator= while =awaiting_input= is false; read by =state=,
+    =native-question= is 35/40 = 87.5% precise. The two fields disagree.
+  - 9 are =claude-task-ledger= sessions the hub reports =working= with every
+    count 0, while the screen shows the turn over; 3 of them show Claude
+    Code's "Goal paused ... send a message to continue" after a stop hook
+    blocked the turn. One more ledger session reports =idle=.
+  - 5 are =claude-task-ledger= =waiting_on_background=: 4 on a =watchers=
+    or =schedules= count of 1 that the screen does not show, 1 (2520a405)
+    on a sub-agent the screen does show, with a decision for the operator.
+  - 4 are =legacy-park= =working= sessions, 3 of them stopped on a usage
+    limit.
+  - 3 report no state at all.
+- The BEFORE miss has not gone: 7 of the 51 ledger sessions reported
+  awaiting show monitors, shells or a running sub-agent on screen; 6 of
+  them report every count 0 and =state_unobservable= empty. Of the misses
+  on bare-002, 5b606d5b (awaiting, a sub-agent on screen) and d00e0a2c
+  (=working=, idle on screen) are =--resume= launches, as in BEFORE, but on
+  a build that has the resume hand-over.
+
+**** Counts per class
+| class | awaiting: all | ledger | native-question | legacy-park | not awaiting: all |
+|-
+| question | 18 | 8 | 9 | 1 | 7 |
+| turn_end_idle | 46 | 35 | 11 | 0 | 27 |
+| background | 9 | 7 | 2 | 0 | 36 |
+| working | 0 | 0 | 0 | 0 | 1 |
+| blocked_limit | 1 | 1 | 0 | 0 | 3 |
+| exited | 1 | 0 | 1 | 0 | 2 |
+| unclear | 1 | 0 | 1 | 0 | 1 |
+| total | 76 | 51 | 24 | 1 | 77 |
+
+**** Excluded (no usable screen, or the state changed during capture)
+- Handshake timeout on the relay: 109 (awaiting: 23 ledger, 25 native-question, 1 legacy-park; not awaiting: 17 ledger, 12 native-question, 4 legacy-park; 27 whose state read failed too). A retry at lower concurrency of the first 33 recovered 5 and was stopped; those 5 are not in the sample.
+- HTTP 503: 3. Relay closed with no screen: 3.
+- State changed between the two reads: 3 (89dabc08, 07ea103b, 97ee8d2d), all showing background work.
+- So the sample is biased toward sessions whose relays answer; the timeouts fall on awaiting and non-awaiting sessions alike.
+
+**** Hard calls
+- 0ea8a2df, aa16105b: wait on a reviewer or sub-agent's report with no footer to show it is alive; unclear.
+- 2520a405, dda90d8c: a decision for the operator and a running background agent on one screen; classed by the last message (question, background).
+- 141105a2, 9fd11c7c, c8c629e5: ask the operator to run =! ssh-add=; question.
+- 5ec80f51: the agent says its usage limit was reached, with no harness banner; blocked_limit.
+- 7fd7f2b4, b0854de7, ef566b54: say a detached retry still runs, the footer shows none; turn_end_idle under the footer-confirms rule.
+
+**** Rows: the hub reports awaiting input
+| id | host | state_source | hub state | hub counts | captured_at | truth class | needs operator | evidence |
+|-
+| 016f48a5 | arch | claude-task-ledger | waiting_on_operator | unobservable:sub_agents,tool_executions,background,watchers,schedules,queued_input | 2026-12-04T09:41:05Z | turn_end_idle | yes | "done 5:53 AM", "I'll watch the queue" but no monitor; landing-queue notes unsent in input |
+| 08bc621d | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:38:18Z | turn_end_idle | yes | "done 6:54 PM", compacted while idle, empty prompt |
+| 136550b8 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:43:58Z | turn_end_idle | yes | "still waiting on the operator for FHA-M5", done, no running indicator |
+| 141105a2 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:37:53Z | question | yes | "Run ! ssh-add ~/.ssh/metacraft_strong and I'll send both" at turn end |
+| 1685a045 | arch | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:40:51Z | turn_end_idle | yes | "Stopping here until you call me back"; done line, idle prompt |
+| 1819cd0d | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:43:15Z | background | no | "1 monitor still running", footer "· 1 monitor" |
+| 1fdca570 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:36:18Z | turn_end_idle | yes | "No background jobs were running"; waiting on fm-mgr; unsent draft in input |
+| 263bdfbd | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:39:25Z | turn_end_idle | yes | "Standing by." done line, idle prompt |
+| 2e501375 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:36:55Z | question | yes | "Reply 'file both', 'crossterm only'... I won't post anything until you answer" |
+| 39537af9 | xps-nixos | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:02:03Z | question | yes | "run once you give the go and the repro path" at turn end, idle prompt |
+| 424a26de | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:40:06Z | turn_end_idle | yes | "Nothing of mine is running or queued... standing by"; landing-queue text unsent in input |
+| 44e44a42 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:43:58Z | turn_end_idle | yes | API Error ERR_PROXY_TUNNEL, agent failed, done 8:38; draft "merge agents again..." |
+| 46cd8961 | arch | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:44:21Z | turn_end_idle | yes | report done "Brewed for 8m 55s · done", no running indicator |
+| 4d62ad2b | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:38:19Z | background | no | "11 shells still running", 2 agents in footer; draft "status of isonim on arch?" |
+| 54a2b754 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | unobservable:sub_agents,tool_executions,background,watchers,schedules,queued_input | 2026-12-04T09:36:56Z | background | no | backgrounded agent "Fix STL-M13" repeatedly "waiting on its own background work"; draft |
+| 55e99378 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:36:36Z | turn_end_idle | yes | "Still waiting on:" list, done 11:32, empty prompt |
+| 57d2deb3 | arch | claude-task-ledger | waiting_on_operator | unobservable:sub_agents,tool_executions,background,watchers,schedules,queued_input | 2026-12-04T09:43:21Z | turn_end_idle | yes | "I'll wait for it to land" but no monitor/agent shown; done line |
+| 5b606d5b | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:42:05Z | background | no | scheduled task ran; general-purpose sub-agent running 2h46m in footer |
+| 5cf77e5e | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:42:56Z | turn_end_idle | yes | "I have nothing running"; unsent draft in input |
+| 5ec80f51 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:35:14Z | blocked_limit | yes | "Your usage limit has been reached, so I'm stopping here"; draft "go ahead with d005-narrow" |
+| 60ee895c | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:36:22Z | turn_end_idle | yes | "I'm still stopped. NSP11 is yours to run", idle prompt |
+| 6253cec0 | arch | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:40:31Z | question | yes | "Should the role letter be 9 px or 10 px?" two questions; unsent draft answer |
+| 737d3cf7 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:37:39Z | turn_end_idle | yes | report done "Baked for 2m 31s · done"; draft "continue" unsent |
+| 76f3709c | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:42:56Z | turn_end_idle | yes | proxy report; "Still waiting on agent-upgrades" Q9/Q10/LP5, no running work |
+| 777e6965 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:39:54Z | turn_end_idle | yes | report; "Needs an operator decision: the 18 questions in" file; draft "stop" |
+| 86dada96 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:37:23Z | turn_end_idle | yes | "Phone milestones... done"; remaining wait on other teams; idle prompt |
+| 8719d683 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:36:36Z | turn_end_idle | yes | report done 0:41, compacted idle; draft "source the tmux config" |
+| 8de17b97 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:48:17Z | question | yes | "Tell me which session to send it to and I'll send it"; answer draft in input |
+| 8e97645f | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:48:31Z | turn_end_idle | yes | "I'm idle and not blocked", done 8:06 PM; draft "continue with serve-remote" |
+| 912542e6 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:44:59Z | turn_end_idle | yes | "I am stopping here", done 8:05 PM; draft "the landing queue has drained..." |
+| 9c5b4016 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:36:01Z | turn_end_idle | yes | "Still waiting on rq-heavy-work... and rq-reform-mgr"; no running work shown |
+| 9e11d172 | arch | claude-task-ledger | waiting_on_operator | unobservable:sub_agents,tool_executions,background,watchers,schedules,queued_input | 2026-12-04T09:42:23Z | turn_end_idle | yes | "Still idle", done 7:44 PM; draft "stay idle" |
+| 9eed78f9 | arch | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:58:02Z | turn_end_idle | yes | "task was already finished ... ISSUE ... FIXED", idle prompt |
+| 9f3f51fd | home-pc | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:36:22Z | turn_end_idle | yes | "BLOCKED: ... needs an exception ... a human must approve"; draft "Go with (a)" |
+| a71b763e | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:38:09Z | turn_end_idle | yes | "FINISHED ... Nothing was running before the relaunch" |
+| a8105d8d | gpu-server-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:35:58Z | turn_end_idle | yes | only an idle input box with unsent draft, no running indicator |
+| b3fb8b3f | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:44:57Z | turn_end_idle | yes | API Error ERR_PROXY_TUNNEL, monitor expired, done 8:36; draft "I answered..." |
+| bd2b879a | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:39:44Z | turn_end_idle | yes | "nixos-ci-bare-002 QUEUE DONE"; draft "tell me when PR 641 CI finishes" |
+| ca7b87cc | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:38:53Z | turn_end_idle | yes | landing noted, "Still waiting on: VA-P9 ... VA-P6", no running indicator |
+| d2205974 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:35:35Z | background | no | "2 shells still running", reviewer agent waiting on background work; draft |
+| d454b8b9 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:39:53Z | turn_end_idle | yes | "campaign stays stopped at the HMSG8 review point", done 8:16 PM |
+| d5871c84 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:38:33Z | question | yes | list of operator decisions "whether I should press Esc..."; draft in input |
+| d62fc37d | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:37:03Z | turn_end_idle | yes | "All of this session's work is done and on agents." |
+| d689f823 | gpu-server-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:49:02Z | question | yes | "waiting for two answers from the operator": "Is windows-arm64 still mine...?" |
+| de65ff55 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:38:58Z | turn_end_idle | yes | "I have no open task"; draft "macbook-2012 runs 0.6.20 now..." |
+| e48cb83f | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:39:55Z | turn_end_idle | yes | "Waiting for your word on the 0.2.35 hook re-anchor"; draft in input |
+| e87f3587 | nixos-ci-bare-002 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:43:46Z | background | no | Agent "MQ3..." "waiting on its own background work"; no footer indicator |
+| ed1ef0f5 | nixos-ci-bare-001 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:38:53Z | question | yes | "Three decisions are still yours: 1. --remote-notify: should I add it...?" |
+| f1ce1805 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:37:03Z | turn_end_idle | yes | "work is finished ... this session can be closed", done 11:27 AM |
+| f66f60d3 | arch | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T09:35:40Z | background | no | "1 monitor still running", footer sub-agent "Checking io-mon…"; draft |
+| fb555716 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_operator | all 0 | 2026-12-04T10:02:38Z | turn_end_idle | yes | "commits still local, waiting for the operator", done 8:51; draft "status check..." |
+| 06270643 | eli-pc | legacy-park | waiting_on_operator | all 0 | 2026-12-04T10:58:11Z | question | yes | "want to check with you first"; stopped despite "← 5 agents"; draft "Resume all work" |
+| 1384987b | nixos-ci-bare-001 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:39:13Z | turn_end_idle | yes | BLOCKED: GPG key needs operator unlock; "Cooked for 4s · done", empty prompt |
+| 4cdf9193 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:37:04Z | turn_end_idle | yes | "No monitors, timers or sub-agents were running"; waiting on operator inputs |
+| 643ca4ed | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:41:07Z | turn_end_idle | yes | "stopped here until the manager or operator sends next"; draft "promote blocktracer..." |
+| 78c75f75 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:45:00Z | turn_end_idle | yes | "I'm still standing down, so there's nothing to re-arm" |
+| 7fd7f2b4 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:41:21Z | turn_end_idle | yes | text says retry loop runs but cmd reported exit 119 and footer shows nothing |
+| 910825c8 | nixos-ci-bare-002 | native-question | waiting_on_operator | queued_input=9 tool_executions=1 | 2026-12-04T10:48:21Z | question | yes | multiple-choice "How should we handle it?" Enter to select |
+| 94f08b59 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:36:15Z | question | yes | "Is this a project you ... trust?" No, exit / Yes, I trust this folder dialog |
+| 99258ec1 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:42:08Z | background | no | "1 monitor still running", footer "· 1 monitor"; draft "check whether..." |
+| 9ad984dd | arch | native-question | waiting_on_operator | queued_input=2 tool_executions=1 | 2026-12-04T10:49:00Z | question | yes | multiple-choice "How should the spec read?" Enter to select |
+| a5137593 | nixos-ci-bare-003 | native-question | waiting_on_operator | tool_executions=1 | 2026-12-04T10:37:00Z | question | yes | multiple-choice dialog "B1 pacnew ... Which do you want?" |
+| aa16105b | nixos-ci-bare-003 | native-question | waiting_on_operator | sub_agents=1 | 2026-12-04T10:36:20Z | unclear | ? | "background watch stopped", mentions slice 8 sub-agent; footer cut off, no indicator |
+| aabac464 | gpu-server-001 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:49:27Z | question | yes | trust-folder dialog "Is this a project you created or one you trust?" |
+| bfb1730b | xps-nixos | native-question | waiting_on_operator | unobservable:sub_agents,tool_executions,background,watchers,schedules,queued_input | 2026-12-04T10:01:38Z | exited | no | "Resume this session with: claude --resume" |
+| c18b40c0 | arch | native-question | waiting_on_operator | tool_executions=1 | 2026-12-04T09:40:20Z | question | yes | multiple-choice dialog "What should happen to them?" |
+| c8c629e5 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:37:51Z | question | yes | "load the key into that agent: ! ssh-add here"; draft "! ssh-add" |
+| d1211bd8 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:43:13Z | turn_end_idle | yes | "My task is finished" / "This hold doesn't affect me", idle |
+| d79f0124 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:42:59Z | turn_end_idle | yes | "I need a new assignment, or I wait"; relaunch notice sits in input |
+| e61cf619 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:42:34Z | question | yes | "should I rebase it, push it and open a PR to live?"; draft "yes, rebase..." |
+| e8d68e91 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:57:39Z | turn_end_idle | yes | "CON-M6 DONE / rxc-gpui QUEUE DONE"; draft in input |
+| e907ee61 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:48:16Z | background | no | "1 monitor still running", footer "· 1 monitor" |
+| ef566b54 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:45:01Z | turn_end_idle | yes | claims detached check still running but footer shows no shell/monitor; done 11:35 |
+| f2350943 | nixos-ci-bare-001 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:39:08Z | turn_end_idle | yes | "Waiting on approval ... once rq-reform-mgr or the operator confirms", idle |
+| fab9c4b8 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:47:23Z | question | yes | "tell me which of those items to take... which workspace I should use" |
+| fb91df9b | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:48:20Z | turn_end_idle | yes | "DAEMON-DB DONE", "next step is an operator's", idle |
+
+**** Rows: the hub reports no awaiting input, the screen needs the operator
+| id | host | state_source | hub state | hub counts | captured_at | truth class | needs operator | evidence |
+|-
+| 81772efa | xps-nixos | - | - | all 0 | 2026-12-04T09:58:35Z | turn_end_idle | yes | reviewer's monitor (other agent) armed; no running work in own footer; done 11:19 |
+| 8a8ceec1 | xps-nixos | - | - | all 0 | 2026-12-04T09:59:13Z | turn_end_idle | yes | "Goal paused... send a message to continue"; FM1 BLOCKED on operator |
+| dd10b3b7 | xps-nixos | - | - | all 0 | 2026-12-04T10:00:24Z | turn_end_idle | yes | "I'm idle now.", done 18:05 |
+| 04ae3532 | nixos-ci-bare-001 | claude-task-ledger | working | all 0 | 2026-12-04T09:38:31Z | turn_end_idle | yes | "Goal paused ... send a message to continue"; BLOCKED awaiting ruling, idle prompt |
+| 061f6312 | m4 | claude-task-ledger | working | all 0 | 2026-12-04T10:37:41Z | question | yes | "Which route should I take?" options 1-3; unsent draft; ← 1 agent footer only |
+| 2520a405 | arch | claude-task-ledger | waiting_on_background | sub_agents=1 | 2026-12-04T10:35:13Z | question | yes | "(a) Approve as drafted ... (b) Revise ... Recommended: (a)"; bg agent also polling |
+| 311e8c21 | xps-nixos | claude-task-ledger | idle | all 0 | 2026-12-04T10:01:03Z | turn_end_idle | yes | "My work in this session is finished... I'm stopping here." |
+| 4d422e66 | nixos-ci-bare-002 | claude-task-ledger | working | all 0 | 2026-12-04T10:43:14Z | turn_end_idle | yes | "Goal paused ... send a message to continue"; held for operator's decision |
+| 685cbbb4 | nixos-ci-bare-003 | claude-task-ledger | working | all 0 | 2026-12-04T09:36:56Z | question | yes | "Decisions for the operator" numbered questions; compacted idle |
+| 6d444d74 | nixos-ci-bare-003 | claude-task-ledger | working | all 0 | 2026-12-04T10:02:52Z | turn_end_idle | yes | "Background shell command didn't finish before the previous session ended"; no footer work |
+| 72592fd3 | nixos-ci-bare-002 | claude-task-ledger | working | all 0 | 2026-12-04T10:45:49Z | turn_end_idle | yes | "work is complete", idle compaction; operator draft in input |
+| 757a4c01 | nixos-ci-bare-003 | claude-task-ledger | waiting_on_background | watchers=1 | 2026-12-04T10:36:15Z | turn_end_idle | yes | A.12 status report, done 12:36; landing-queue note unsent in input |
+| 9a094da8 | nixos-ci-bare-003 | claude-task-ledger | working | all 0 | 2026-12-04T09:36:41Z | turn_end_idle | yes | report done 5:27 AM, compacted idle; draft "Report the new head..." |
+| b096866d | nixos-ci-bare-003 | claude-task-ledger | working | all 0 | 2026-12-04T09:35:19Z | turn_end_idle | yes | "Goal paused · ... send a message to continue"; draft in input |
+| b674a014 | gpu-server-002 | claude-task-ledger | waiting_on_background | watchers=1 | 2026-12-04T09:57:07Z | turn_end_idle | yes | "Next: the flaky D16 test...", done, idle compaction, no indicator |
+| c30866d4 | nixos-ci-bare-001 | claude-task-ledger | waiting_on_background | schedules=1 | 2026-12-04T10:39:29Z | turn_end_idle | yes | "Worked for 14s · done", idle compaction; draft "go with option A for item 4" |
+| d00e0a2c | nixos-ci-bare-002 | claude-task-ledger | working | all 0 | 2026-12-04T10:43:13Z | turn_end_idle | yes | "next step is still agent-upgrades' call", done 8:12 PM; draft "rebuild the demo..." |
+| f745b5e8 | gpu-server-002 | claude-task-ledger | waiting_on_background | watchers=1 | 2026-12-04T10:37:32Z | question | yes | "Please confirm that wording"; draft "! ssh m4 true" |
+| 57432282 | eli-pc | legacy-park | working | all 0 | 2026-12-04T10:56:08Z | blocked_limit | yes | "You've hit your weekly limit" + /rate-limit-options dialog |
+| 6b74f8de | eli-pc | legacy-park | working | all 0 | 2026-12-04T10:49:01Z | turn_end_idle | yes | "Worked for 14m 7s" report ends turn; "let me know if you want me to push"; draft |
+| 7e9f8f06 | eli-pc | legacy-park | working | all 0 | 2026-12-04T10:56:21Z | blocked_limit | yes | "You've hit your weekly limit"; /rate-limit-options dialog |
+| e460da18 | eli-pc | legacy-park | working | all 0 | 2026-12-04T10:56:09Z | blocked_limit | yes | "You've hit your weekly limit" + /rate-limit-options dialog |
+| 00409739 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:36:40Z | turn_end_idle | yes | "As instructed, I'm not starting another batch." idle prompt, no running work |
+| 086ccfe7 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:37:02Z | turn_end_idle | yes | "no monitors, background shells...running... I'm still idle." |
+| 09545ec4 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:37:52Z | turn_end_idle | yes | review report done, "Crunched for 1m 33s · done 11:05", empty prompt |
+| 4a7831d9 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:42:19Z | turn_end_idle | yes | "I'm waiting for a new task", done 7:46 PM, empty prompt |
+| 647cb554 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:42:05Z | turn_end_idle | yes | "CS-M12 is complete ... waiting for their next instruction" |
+| 6e629300 | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:41:48Z | turn_end_idle | yes | "rxc-freya QUEUE DONE", done 7:51 PM; draft "fix the private spec citations" |
+| 78837869 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:36:18Z | turn_end_idle | yes | "Cooked for 12s · done", no indicator; draft "stop the temp-watch" in input |
+| 808ec89c | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:38:07Z | turn_end_idle | yes | "no background shells, monitors"; waiting operator to stop daemon; draft in input |
+| 9af12b1d | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:37:02Z | question | yes | options 1-4 with recommendation; "blocked until the owner picks an option" |
+| 9afdd77e | arch | native-question | waiting_on_operator | all 0 | 2026-12-04T09:41:21Z | turn_end_idle | yes | "Everything of mine is waiting on the operator ... no build or push unit running" |
+| 9fd11c7c | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:37:20Z | question | yes | "Run ! ssh-add and I'll check read-only"; draft "! ssh-add" |
+| a8812ca3 | nixos-ci-bare-001 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:39:12Z | turn_end_idle | yes | "nothing to push", done 2:45, compacted idle, empty prompt |
+| aef85e98 | nixos-ci-bare-003 | native-question | waiting_on_operator | all 0 | 2026-12-04T09:37:01Z | question | yes | "Three questions still need an operator" at turn end |
+| b0854de7 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:39:35Z | turn_end_idle | yes | retry "still running" per text after exit 119, footer shows nothing; queue msg draft |
+| edd6f120 | nixos-ci-bare-002 | native-question | waiting_on_operator | all 0 | 2026-12-04T10:44:02Z | turn_end_idle | yes | "QUEUE DONE", no background jobs |
+
 *** Verification
     - test_name: verify_ni_m6_hub_sample_precision_recall
       description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
-      status: pending
+      status: done (2026-12-04): precision 85.5% on all 76 awaiting sessions (ledger 86.3%, BEFORE 41.7%; today's rule BEFORE 72.7%); recall 63.7% (ledger 74.6%), measured on all 153 running sessions with a stable state and a usable screen; § After sample (2026-12-04). The misses are three open issues of 2026-12-04.
 
 ** NI-M7: How an execution ends (operator decisions, 2026-11-12)
    :PROPERTIES:

@@ -959,6 +959,13 @@ WebUI clients call this on startup to gate platform-only UI (executor provisioni
 
 #### Create Task / Session
 
+_Proposed amendment 2026-12-01 (Notes 743, 747; finding (1)): a task that
+names no `sandbox` (and no top-level `sudo`) runs unrestricted. Its agent
+starts no `ah-sandbox-*.scope` unit, so it needs no user systemd bus, which
+an isolated test server cannot reach. The default AgentHarborFS working copy
+needs a FUSE mount. A test server that has none uses
+`"working_copy_mode": "in_place"` or `"git_worktree"`._
+
 - `POST /api/v1/tasks`
 
 > **Durability, idempotency, and active-active semantics.** When a task/
@@ -1977,18 +1984,28 @@ session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
   turn. The session stays. The agent returns to its prompt, as after
   "Esc to interrupt", and the session waits for its next prompt (an
   `awaiting_input` of kind `turn_ended`).
-  - **How.** The server sends the session's recorder `InterruptTurn` over
-    the recorder's control link (`specs/Auto-Daemonization.md`). The
-    recorder interrupts the agent the way the agent's own front-end does:
-    - for an agent it drives over ACP, the ACP `session/cancel`
-      notification for the agent's session;
-    - for an agent in a terminal, the agent's interrupt keys from its
-      registry entry (`Escape` for Claude Code and Codex). An agent with
-      no interrupt keys in the registry is not interrupted, and the route
-      says so.
-  - **A direct session** is interrupted by its origin, as a prompt to it
-    is delivered: down the origin's reverse stream, request kind
-    `interrupt`.
+  - **How.** The server sends the session `InterruptTurn`, and the session
+    interrupts the agent the way the agent's own front-end does:
+    - An agent driven over ACP: the session's ACP client opens a
+      turn-control link on the task manager's socket
+      (`RegisterTurnControl`, in every launch mode, the one-turn REST
+      launcher included). On `InterruptTurn` it sends the agent the ACP
+      `session/cancel` notification for its session. The agent's answer,
+      `stopReason: cancelled`, ends that turn like any other: the session
+      reads `paused` (idle, repromptable), not `cancelled`.
+    - An agent in a terminal: the session's recorder takes `InterruptTurn`
+      over its control link and types the agent's interrupt keys
+      (`AgentSoftware::interrupt_keys`: `Escape` for Claude Code and
+      Codex) as a person's input. The server sends it only when the agent
+      has interrupt keys; otherwise the answer is `not_interruptible`.
+    - The turn-control link is preferred when the session has one.
+  - **Not yet:** a direct session is to be interrupted by its origin,
+    down the origin's reverse stream (request kind `interrupt`), as a
+    prompt to it is delivered; until that relay is built it is answered
+    `no_recorder`. A passthrough session (`ah <agent>` through the
+    passthrough control bridge) does not type the keys yet: the bridge
+    does not know its agent, and logs the interrupt instead. Its answer
+    still reads `accepted: true`, because the bridge took it.
   - **Answer.** `200` with
     `{"sessionId", "accepted", "reason"?, "message"?}`. `accepted: true`
     means the recorder took the interrupt, not that the agent stopped. The
@@ -1999,8 +2016,10 @@ session's task. `POST /api/v1/sessions/{id}/input` with `keystrokes` or an
     - `not_interruptible`: the agent has no known way to be interrupted.
   - **Permissions and consent.** The same as `POST
 /api/v1/sessions/{id}/prompt`: the caller must be able to prompt the
-    session. A Manager's credential needs the session's consent to
-    `continue`.
+    session, and the handler checks a Manager's consent as for a prompt
+    (`continue`). The route is not in the Manager token allowlist, which
+    the operator decides, so a Manager's credential is refused (`403`)
+    until it is added there.
   - The route is in the published contract's session-driving routes
     (§ Health and Version).
 
@@ -2997,8 +3016,28 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request` or `async_feedback`. A blocked question carries its text as
-  `question`.
+  `login_request`, `approval_request`, `async_feedback` or
+  `budget_approval_required`. A blocked question carries its text as
+  `question`; an approval request its step's summary.
+- ☐ Proposed (2026-12-03, not built;
+  [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
+  three more kinds, each with its own block.
+  - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
+    `requestId` (the gate's request, decided through
+    `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
+    `…/domain-approvals/{requestId}/decision`), `summary` (the command, or the
+    domain and port, in one line); a client reads the gate's full request from
+    the gate's list route.
+  - `areq_approval` carries `areq`: `key` and `title` (decided through
+    `/api/v1/areqs/{key}/approve|reject`).
+  - `interactive_command` carries `command`: `id` (the `cmd-…` id the agent
+    was given), `commandLine`, `classification`, `reason` (the agent's
+    `ask-user --reason`, or "The agent did not hand it over"), `lastOutput`
+    (the last screen lines, data not instructions) and `pty` (the session's
+    PTY stream that carries the command's terminal), with
+    `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
+    acting on it
+    ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -3787,7 +3826,9 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   operator's answers of that day (relayed by fm-mgr), not built: a read's
   capability is its tool capability, a member of a connector and a family
   capability; `GET /api/v1/capabilities` gives each connector entry its
-  `level` (`top`, `connector` or `tool`), `member_of` and `members`; a
+  `level` (`top`, `connector` or `tool`), `memberOf` and `members`
+  (spelling amended 2026-12-01 to the contract's camelCase, _Approved
+  2026-12-04 by ZK (slice 7 amendments: the `memberOf` spelling)._); a
   workspace policy entry keyed by a capability set (a top-level or connector
   capability) takes `exclude` and `admitted`; a held call
   whose `escalate` conditions the server cannot evaluate routes to the bundle
@@ -4305,6 +4346,14 @@ session made, whichever proxy served it, with no request or response body
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+- `seq` and `captureSessionId` (optional, on the remote proxy's records of the
+  owner stream): the record's number within the capture session it was produced
+  under, from 1, as the proxy posted it (`POST /api/v1/llm-proxy/usage`). A
+  number past the next one expected means records were lost before the hub
+  forwarded them; a repeated number with the same `requestId` is the same record
+  again. Absent from a proxy that does not number its records
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Record numbers").
 - Readers count each `requestId` once.
 - On a session's owner stream (not `?view=shared`), the hub also sends the usage
   records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,
@@ -4355,7 +4404,7 @@ Query parameters for events endpoint:
 
 Frames:
 
-- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded.
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "executor"?, "at"}`. `session_completed` covers every terminal status; `status` says which. `executor` is the enrolled executor the session ran on when the change was recorded (the `executorId` of `GET /api/v1/sessions/{id}/info`: its executor route, else the executor its placement assigned it to), absent for a server-resident or not yet placed session and for `session_removed`. It is fixed when the change is recorded, not looked up per frame (Hub Hot-Path Performance L9). When an active session's executor changes (it is placed or routed after it was created), the server records a `session_status_changed` with `previousStatus` equal to `status` and the new `executor`, so a follower learns where the session runs now. A follower treats it as an update of the session, not as a change of its status. An ended session's executor change is not recorded. A rename of an active session (`PATCH /api/v1/sessions/{id}` with `name`, or a registration whose name the server follows, `specs/Session-Handles.md` SH-AREQ8) is recorded the same way: a `session_status_changed` with `previousStatus` equal to `status` and the new `handle`, so a follower's session list (the WebUI sidebar, WSID-AREQ1) shows the new name without reading the session again. A frame without `handle` leaves the follower's handle as it was.
 - `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
 - `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
 
@@ -4605,6 +4654,43 @@ them identically:
   A sub-agent or fork names its parent by `parent_native_session_id` with `parent_relation` (`sub_agent` or `fork`); the server links it to the imported session of that native id under the same origin node and agent, whichever registers first. When the parent is a session Agent Harbor recorded, which is never imported, the registration also carries `parent_session_id`: the Agent Harbor id of the session that recorded it, from the importing host's recorder ledger. It is allowed only beside `parent_native_session_id` (`400` otherwise). The server sets the session's `parentSessionIds` to `[parent_session_id]` at every registration that names it, when that session exists in the caller's tenant, in place of any link to an imported parent; an id the tenant does not hold leaves the session unlinked by it, is logged, and does not fail the registration. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Sub-agents and forks".
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
+- `POST /api/v1/sessions/import/held`
+
+  Which of the caller's own import keys the server holds, read-only, for `ah session import --count`. The keys are looked up under the caller's origin node, which is derived as the registration derives it. The full contract is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Which of a host's sessions the server holds". It reads only the import rows and the recording index, never a recording, and writes nothing.
+
+  Request:
+
+  ```json
+  {
+    "device_id": "…",
+    "sessions": [{ "agent": "claude-code", "native_session_id": "0f5c…" }]
+  }
+  ```
+
+  Response `200 OK`, one entry per key in request order. The fields after `held` are present only when it is `true`:
+
+  ```json
+  {
+    "origin_node": "byo-…",
+    "sessions": [
+      {
+        "agent": "claude-code",
+        "native_session_id": "0f5c…",
+        "held": true,
+        "session_id": "6c1e…",
+        "converter_version": 1,
+        "native_len": 48213,
+        "native_sha256": "9f86d0…",
+        "recording_generation": 2,
+        "acknowledged_seq": 812,
+        "finalized": true
+      }
+    ]
+  }
+  ```
+
+  Response `400` for more than 500 keys (`SESSION_IMPORT_HELD_MAX_KEYS`), for a malformed key, or without `device_id` when no `session_import` token authenticates. Response `403` for a credential that may not register (as for the registration).
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
@@ -5422,6 +5508,71 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   }
   ```
 
+<a id="the-held-prompt"></a>
+
+##### The held prompt
+
+☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
+js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
+`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
+([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+
+Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
+approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
+one shape for every kind and every agent. The fields after `options` are new and optional, so an
+older event reads as before.
+
+```json
+{
+  "type": "agent_question",
+  "request": "01HVZ6…:safety-prompt:4",
+  "kind": "confirmation",
+  "prompt": "Do you want to proceed?",
+  "options": [
+    { "id": "opt-1", "label": "Yes", "permission": "allow_once" },
+    { "id": "opt-2", "label": "No", "permission": "reject_once" }
+  ],
+  "timestamp": 1796292000000,
+  "promptKind": "safety",
+  "title": "Bash command",
+  "detail": "S1 catalogue candidate",
+  "command": "bash -c 'rm -rf /'",
+  "danger": {
+    "class": "dangerous_removal",
+    "reason": "Dangerous rm operation on critical path: /"
+  },
+  "autoAnswer": { "at": 1796292118000, "optionId": "opt-2" }
+}
+```
+
+- `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
+  `free_form`, `confirmation`.
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
+  an older event: options that carry `permission` make it `permission`, else `question` (a
+  recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
+- `options`: every option the agent offers, in its order and wording. Each has:
+  - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
+    agent's order;
+  - `label` verbatim; `description` and `preview` when the agent shows them; `recommended`;
+  - `permission` (`allow_once`, `allow_always`, `reject_once`, `reject_always`) on a
+    permission dialog's and a safety prompt's options. A safety prompt's options carrying it do
+    not make it a permission gate: the Manager's consent to answer a gate stays `permissions`,
+    and a safety prompt's stays `safety-prompts`;
+  - `freeText: true` on an option that takes typed text (the agent's "Other", "Type something");
+  - `key`: the key the agent shows for it (`y`, `tab`, `esc or n`).
+- `title`: the agent's heading (a header chip, a dialog title). `detail`: its text between the
+  heading and the question. `command`: the exact command or operation a permission or safety
+  prompt guards. `danger`: a safety prompt's class (`dangerous_removal`) and the agent's own
+  sentence for it. `step`: `{ "index", "count" }`, 1-based, for a questionnaire the agent asks one
+  step at a time. `autoAnswer`: when the agent answers by itself (Unix ms) and with which option.
+
+The answer is [Answer a held question](#answer-a-held-question)'s `response`, whatever the kind:
+`{ "optionIds": ["opt-1"] }` chooses any option, a safety prompt's approving one included;
+`{ "optionIds": ["opt-4"], "text": "…" }` chooses an option that takes typed text;
+`{ "text": "…" }` answers a free-text question; `{ "confirm": true | false }` stays an alias for
+the allowing or refusing option. The route answers `accepted: true` only once the agent took the
+answer, and `accepted: false` with a reason otherwise (AQA-AREQ2).
+
 <a id="answer-a-held-question"></a>
 
 ##### Answer a held question
@@ -5445,8 +5596,10 @@ Requirements: [Agent-Question-Automation.md AQA-AREQ1 – AQA-AREQ3](../Agent-Qu
   { "response": { "optionIds": ["opt-2"] } }
   ```
 
-  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` or
-  `{ "confirm": true | false }`, by the question's `kind`.
+  `response` is exactly one of `{ "text": "…" }`, `{ "optionIds": ["…", …] }` (with `"text"`
+  beside it for an option that takes typed text) or `{ "confirm": true | false }`, by the
+  question's `kind`. Any option id the question offers is accepted, an approving one included
+  ([The held prompt](#the-held-prompt)).
   - A feedback id is answered as `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
     answers it, on the session's task.
   - Any other id is delivered to the session's recorder as `DeliverQuestionAnswer`; the
@@ -5508,6 +5661,27 @@ gate stayed held. From now on:
   `question_not_held` or `no_recorder` when nothing took the answer.
 - Manager consent is unchanged: the act is deciding a permission, which
   needs `permissions`.
+
+_Proposed amendment 2026-12-01 (Notes 743, 757; finding (1) of a client's
+session-driving findings): an ACP session the server launches holds its
+agent's permission gates._ Until now the session's ACP client approved every
+`session/request_permission` itself, choosing the first option that allows,
+and the gate never reached anyone. From now on:
+
+- **Holding.** The ACP client of a session the server launches has a
+  turn-control link (§ Interrupt the Current Turn). While it does, it holds
+  each `session/request_permission`. The session records an
+  `agent_question` of kind `confirmation`: its `request` is
+  `<session>:permission:<jsonrpc id>`, its `prompt` is the tool call's
+  title, and its options are the gate's options, each with its permission
+  kind. Nothing is sent to the agent until a person answers. Without a
+  turn-control link, the client approves the gate itself, as before.
+- **Answering.** The answer comes through this route, with `confirm`, an
+  option id or an option label, or through
+  `POST /api/v1/sessions/{sessionId}/permissions/{reqId}`. It reaches the
+  ACP client over its turn-control link (`DeliverQuestionAnswer`), and the
+  client answers the agent's request with the option the answer names.
+  An answer that names no option leaves the gate held.
 
 _Proposed amendment 2026-12-02 (Note 743; finding (3) of a client's
 session-driving findings): one answer payload._ This route answered a
@@ -6622,7 +6796,7 @@ updates. Interventions record consent-aware proposed actions; consented
 
 ##### Push subscriptions
 
-_☐ Proposed 2026-12-01 (Phone-PWA PHN-M2, for notif-routing's review), approval pending._
+_Approved 2026-12-03 by ZK (Phone-PWA PHN-M2, relayed by voice-mgr)._
 The routes a phone uses to receive Web Push. They are specified, with their
 authentication, errors and storage, in
 [Notification-Routing.md § Push subscriptions](../Notification-Routing.md#push-subscriptions);

@@ -1301,10 +1301,36 @@
       selection-and-accounts manager as "LSM8-D10" after OBS-M13 found each series' first
       sample to be its lifetime count; the CCL half folded in at the manager's request.
 
+    - [X] D12. A stream the agent cancels is still one exchange (RUM-AREQ2 and LRC-AREQ1
+      amended): the remote proxy's HTTP/1.1 and HTTP/2 stream writers return what they relayed
+      with the cause of the cut (the agent left, or the provider's stream failed) instead of an
+      error, so the exchange is published (capture, usage record, usage metrics, spend
+      settlement) before the connection ends as before; nothing more is read from the provider
+      once the agent is gone. A Responses WebSocket turn the socket ends on before its billed
+      frame publishes its usage record from the turn's frames. Found in the D11 report part 2;
+      plan approved by the selection-and-accounts manager. Tests
+      (=crates/llm-api-proxy/tests/remote_cancelled_streams.rs=, the real =serve-remote=): an
+      HTTP/1.1 drop, an HTTP/2 reset and a provider cut each count one =estimated= exchange with
+      =message_start='s counts and one served request, and the provider sees its stream closed
+      within 5 s of the agent leaving; a WebSocket turn the agent closes counts one exchange; a
+      complete stream counts exactly one =reported= exchange.
+
     - [X] D13. Read-only report (2026-12-01): the remote proxy's live and capture sessions (295
       live, 344 capture against the hub's 55 running; a capture session ends only after 24 h idle
       or at the per-device cap of 64, never on a tunnel drop; liveness moves on every request and
       bind). Sent to the manager; it led to the operator's decision MAS-AREQ10.
+    - [X] D14. The remote proxy's limit observations reach a slow hub without loss (issue
+      =issues/2026-12-01-the-remote-proxys-limit-observation-buffer-stays-full-against-a-slow-hub-and-drops-the-oldest-observations-silently.org=):
+      sink (c) gets its own coalescing outbox (=crates/llm-api-proxy/src/remote/limit_outbox.rs=),
+      posted every 15 s, earlier at 200 observations or 1 MiB and within 2 s of a limited flip,
+      a reset change or a binding (rate-limited); dropped plain readings first, counted in
+      =ah_llm_proxy_ingest_dropped_total{reason}=; kept across a restart
+      (specs/Account-Limits-Dashboard.md AL17 sink (c), "Delivery to the hub"). Plan v2
+      approved 2026-12-01 and its deltas 2026-12-03 by the selection-and-accounts manager.
+      Tests (=crates/llm-api-proxy/tests/limit_observation_outbox.rs=): the detector over the
+      delivered readings equals the detector over every reading at 7k exchanges/h against a
+      2 s hub (at most ~300 posts an hour), a stalled hub keeps every transition, a restart
+      delivers the kept set once to the real hub, the back-off, and a binding burst.
     - [X] D15. The docs of MAS-AREQ10 (specs/Credentials-Management.md, the live-load rule of
       specs/Remote-LLM-Proxy-Account-Selection.md step 4, EWS14 in
       milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org, ledger R73); the code is

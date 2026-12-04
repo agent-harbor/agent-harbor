@@ -420,6 +420,15 @@ enforce short, coalesced entries (2–6 lines) that invite the reader to follow 
 file paths, commit SHAs, milestone IDs, issue paths, and session IDs rather than
 summarizing full contents inline.
 
+The Manager is expected to have a thorough understanding of the specs of every project
+it manages, and that understanding makes it the agent best placed to change them. When the operator
+proposes a spec change, the Manager reads the specs the change touches, discusses
+the change with the operator from that understanding, and then makes the change
+itself. Its prompts carry a bias toward doing so. It delegates a spec change only
+when another agent clearly has better context for it, such as a session whose own
+implementation measured the facts the change rests on, and it then reads the
+delegated result before reporting it (operator, 2026-12-04).
+
 ### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
@@ -2364,7 +2373,9 @@ which we should have suitable UI."
   and whose relation to its parent is `fork`, the relation an imported fork
   carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
   "Sub-agents and forks"). Its events are its own turn only: the evaluation's
-  prompt, the agent's updates and its turn end. The history it inherits is the
+  prompt, the agent's tool calls and their results (its ACP `tool_call` and
+  `tool_call_update` updates, converted as the server's ACP bridge converts
+  any agent's), its reply as one line, and its turn end. The history it inherits is the
   parent's, not replayed into it, so its reply is read from its events as any
   spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
   state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).

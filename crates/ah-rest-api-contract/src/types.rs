@@ -5537,6 +5537,46 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub context_window_tokens: Option<u64>,
+    /// The record's number within the remote proxy's capture session it was
+    /// produced under (`seq` and `captureSessionId` in JSON), so a reader
+    /// tells a lost record from one that never existed
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers"). Set by
+    /// the hub from the post's item; `None` on every other record and from a
+    /// proxy that predates it.
+    ///
+    /// **JSON only**, as [`Self::context_window_tokens`]: the hub's stream,
+    /// where a reader of record numbers takes it, is JSON, and the recorder
+    /// turns what the numbers say into ordinary records and `gap` markers
+    /// before anything is written over SSZ. Boxed, so the variant does not
+    /// size every `SessionEvent`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    // The flattened keys are optional ones of the record; as an `Option` the
+    // schema would make the record "null or a number".
+    #[cfg_attr(feature = "utoipa", schema(value_type = UsageRecordNumber))]
+    pub number: Option<Box<UsageRecordNumber>>,
+}
+
+/// A usage record's number within its capture session
+/// ([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the
+/// record's JSON, where they are optional and present together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordNumber {
+    /// The remote proxy's capture session the record was produced under:
+    /// the scope of [`Self::seq`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, required = false))]
+    pub capture_session_id: Vec<u8>,
+    /// The record's number within the capture session, from 1, stamped by
+    /// the remote proxy when it produced the record and kept across a
+    /// re-post.
+    #[cfg_attr(feature = "utoipa", schema(required = false))]
+    pub seq: u64,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5572,6 +5612,9 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
             context_window_tokens: record.context_window_tokens,
+            // The in-process record carries no numbers: they stop at the
+            // recorder (LRC-AREQ1, "Record numbers").
+            number: None,
         }
     }
 }
@@ -13848,6 +13891,37 @@ pub struct RespondToFeedbackRequest {
     /// Optional user comment submitted with the response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+}
+
+/// Request body of `POST /api/v1/sessions/{id}/permissions/{req_id}`: the
+/// answer to the permission gate `req_id` the session is held on
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-11-30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionRequest {
+    /// `true` chooses the gate's allow-once option (or another that allows),
+    /// `false` its reject-once option (or another that rejects).
+    pub allow: bool,
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/permissions/{req_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionResponse {
+    pub session_id: String,
+    pub req_id: String,
+    pub allow: bool,
+    /// Whether the session's recorder (or the feedback request) took the
+    /// answer.
+    pub accepted: bool,
+    /// Why nothing took the answer, when `accepted` is `false`:
+    /// `question_not_held` or `no_recorder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who answered, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 impl RespondToFeedbackRequest {

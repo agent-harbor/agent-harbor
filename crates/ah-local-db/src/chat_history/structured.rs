@@ -46,7 +46,7 @@ const SESSION_ROW_COLUMNS: &str = "session_id, session_kind, provider, profile_n
 /// Session ids bound per `IN (...)` probe when reading a search's
 /// candidates. Stays far below SQLite's host-parameter limit (999 on builds
 /// older than 3.32) once the filter's own parameters are added.
-const CANDIDATE_CHUNK: usize = 400;
+pub(crate) const CANDIDATE_CHUNK: usize = 400;
 
 /// Rows fetched per page when a post-decryption filter may discard some of
 /// them, so a selective `model` filter does not decrypt the whole table at
@@ -477,6 +477,73 @@ pub(crate) async fn search_structured_in(
                 .map(|session| ChatStructuredSearchHit { hit, session })
         })
         .collect())
+}
+
+/// The structured search over `table` of the records the segment index
+/// found and scored, in the ranking's order (`ranked`, from
+/// `Fts5HistoryStore::index_scores`; `specs/Encrypted-Chat-History-Database.md`
+/// § "One ranking for chat-history and coding-session search"). The filters
+/// on the plaintext columns apply first, in SQL; then the records are read
+/// in rank order, and only until `limit` pass the filters that need content
+/// (`model`, `has`), so no other record is decompressed. A row that does not
+/// decode is skipped, as [`search_structured_in`] skips it.
+pub(crate) async fn search_structured_ranked_in(
+    table: &RecordTable<'_>,
+    probes: &super::SearchProbes,
+    ranked: Vec<super::IndexRanked>,
+    filter: &ChatHistoryFilter,
+    limit: usize,
+) -> ChatHistoryResult<Vec<ChatStructuredSearchHit>> {
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let predicates = filter.sql_predicates();
+    let mut admitted: BTreeSet<String> = BTreeSet::new();
+    for chunk in ranked.chunks(CANDIDATE_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT session_id FROM chat_sessions WHERE session_id IN ({placeholders}){}",
+            predicates.and_suffix()
+        );
+        let mut query = sqlx::query(&sql);
+        for record in chunk {
+            query = query.bind(record.session_id.as_str());
+        }
+        for bind in &predicates.binds {
+            query = query.bind(bind);
+        }
+        for row in &query.fetch_all(table.pool).await? {
+            admitted.insert(row.try_get("session_id")?);
+        }
+    }
+    let row_sql = format!(
+        "SELECT {} FROM chat_sessions WHERE session_id = ?",
+        table.select
+    );
+    let mut out = Vec::new();
+    for record in ranked {
+        if out.len() >= limit.max(1) {
+            break;
+        }
+        if !admitted.contains(&record.session_id) {
+            continue;
+        }
+        let Some(row) = sqlx::query(&row_sql)
+            .bind(record.session_id.as_str())
+            .fetch_optional(table.pool)
+            .await?
+        else {
+            continue;
+        };
+        let Ok(session) = (table.decode)(&row) else {
+            continue;
+        };
+        if filter.matches_decrypted(&session) {
+            let hit = super::index_search_hit(&session, probes, record.score);
+            out.push(ChatStructuredSearchHit { hit, session });
+        }
+    }
+    Ok(out)
 }
 
 /// The facets over a record table's pool (see

@@ -1232,10 +1232,11 @@ pub struct ExportArgs {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("server_mode").args(["upload", "count"])))]
 pub struct ImportArgs {
     /// Path to the native session file to import. Required unless
-    /// `--upload`, which discovers this host's stores without it.
-    #[arg(required_unless_present = "upload")]
+    /// `--upload` or `--count`, which discover this host's stores without it.
+    #[arg(required_unless_present_any = ["upload", "count"], conflicts_with = "count")]
     pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
@@ -1249,9 +1250,10 @@ pub struct ImportArgs {
     /// only grown or rewritten sessions.
     #[arg(long)]
     pub upload: bool,
-    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
-    /// Default: `[import] server`, else the default enrollment's server.
-    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    /// The server to upload to (or, with `--count`, to ask): a
+    /// `[servers.<name>]` name or an http(s) URL. Default: `[import] server`,
+    /// else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "server_mode")]
     pub server: Option<String>,
     /// Consider every session, not only those changed since the last
     /// completed upload run.
@@ -1267,12 +1269,29 @@ pub struct ImportArgs {
         long = "agents",
         value_enum,
         value_delimiter = ',',
-        requires = "upload"
+        requires = "server_mode"
     )]
     pub agents: Vec<SessionFileAgent>,
     /// Report what would be uploaded; contact no server and write nothing.
     #[arg(long, requires = "upload")]
     pub dry_run: bool,
+    /// Count this host's sessions that the import would upload against what
+    /// the server holds of each (held as it is now, held but older, upload
+    /// unfinished, missing), with the import's local markers. Read-only:
+    /// uploads nothing and writes nothing (Fleet-Session-Archive.md §3,
+    /// "Which of a host's sessions the server holds").
+    #[arg(long, conflicts_with_all = ["upload", "output", "all", "since", "dry_run", "agent"])]
+    pub count: bool,
+    /// With `--count`: keys per lookup request, 1 to 500.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS)]
+    pub batch_size: usize,
+    /// With `--count`: how many missing sessions the report lists.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = crate::session_import_upload::count::DEFAULT_MISSING_SAMPLE)]
+    pub missing_sample: usize,
+    /// With `--count`: the report as a table (`text`) or JSON
+    /// (`json`, schema ah.session-import-count.v1; also the global `--json`).
+    #[arg(long, value_enum, requires = "count")]
+    pub format: Option<crate::session_import_upload::count::CountFormat>,
 }
 
 pub async fn handle_session_command(
@@ -2104,6 +2123,24 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
+            if args.count {
+                use crate::session_import_upload::count::{CountArgs, CountFormat};
+                let format = args.format.unwrap_or(if json {
+                    CountFormat::Json
+                } else {
+                    CountFormat::Text
+                });
+                return crate::session_import_upload::count::run(
+                    CountArgs {
+                        server: args.server,
+                        agents: args.agents,
+                        batch_size: args.batch_size,
+                        missing_sample: args.missing_sample,
+                    },
+                    format,
+                )
+                .await;
+            }
             if args.upload {
                 return crate::session_import_upload::run(
                     crate::session_import_upload::UploadArgs {
@@ -3880,7 +3917,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // up from history and then followed live. Both come from the REST server
     // the follower already talks to, and both are best effort — the terminal
     // view does not depend on them.
-    let agent = session_agent_software(&client, &args.session_id).await;
+    let (agent, agent_version) = session_agent(&client, &args.session_id).await;
     let agent_display_name = agent.map(|software| software.short_display_name().to_string());
     // The status row's gutter follows the agent and its changes segment the
     // session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
@@ -3888,6 +3925,12 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     let status_row_facts = ah_tui::session_viewer_deps::SessionStatusRowFacts {
         agent_software: agent,
         fs_snapshot_mode: session_fs_snapshot_mode(&client, &args.session_id).await,
+        // What the agent's own screen shows at its recorded version
+        // (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: ah_tui::view::status_bar::agent_screen_facts(
+            agent,
+            agent_version.as_deref(),
+        ),
     };
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
     let event_feed = tokio::spawn(feed_session_view_events(
@@ -3920,18 +3963,26 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     result
 }
 
-/// `session_id`'s agent, from the session record; the viewer names it by its
-/// concise display name (`AgentSoftware::short_display_name`, e.g. `Claude`),
-/// the form the recorder's own viewer uses. `None` when the server cannot say.
-async fn session_agent_software(
+/// `session_id`'s agent and its version, from the session record; the viewer
+/// names the agent by its concise display name
+/// (`AgentSoftware::short_display_name`, e.g. `Claude`), the form the
+/// recorder's own viewer uses, and asks the capability model what its screen
+/// shows at the version (ACM-AREQ2). `None` for either when the server cannot
+/// say.
+async fn session_agent(
     client: &ah_rest_client::RestClient,
     session_id: &str,
-) -> Option<ah_domain_types::AgentSoftware> {
+) -> (Option<ah_domain_types::AgentSoftware>, Option<String>) {
     match client.get_session(session_id).await {
-        Ok(session) => Some(session.agent.agent.software),
+        // The version as the server records it: the launcher's `--version`
+        // probe, or a stand-in (`latest`) that no version scope matches.
+        Ok(session) => (
+            Some(session.agent.agent.software),
+            Some(session.agent.agent.version).filter(|version| !version.is_empty()),
+        ),
         Err(error) => {
             tracing::debug!(%error, "session view: the session record names no agent");
-            None
+            (None, None)
         }
     }
 }
@@ -10417,7 +10468,9 @@ async fn deliver_session_intent(
     let outcome = crate::dashboard_lease::deliver_to_viewers(&control_sock, session_id, intent)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
-    print_json(&outcome)
+    // One compact JSON line, as `ah tui open` prints its answer: the desktop
+    // app reads exactly that line (`electron-app/src/main/session-intent.ts`).
+    crate::rest_cli::write_stdout_line(&serde_json::to_string(&outcome)?)
 }
 
 async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {

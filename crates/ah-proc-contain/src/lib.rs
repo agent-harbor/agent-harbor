@@ -260,6 +260,8 @@ pub mod deferral;
 #[cfg(unix)]
 pub mod retirement;
 #[cfg(unix)]
+pub mod runner_env;
+#[cfg(unix)]
 pub mod session_join;
 #[cfg(all(test, unix))]
 mod test_log;

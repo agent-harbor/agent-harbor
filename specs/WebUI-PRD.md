@@ -1,4 +1,4 @@
-<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard -->
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert executin shuold instructionscard WINBOX INBP collaprsed -->
 
 ## WebUI — Product Requirements and UI Specification
 
@@ -958,6 +958,154 @@ host's daemon, and sessions started from the CLI.
   order. Over HTTP/1.1 the four event-stream slots and the 30-second refresh stay as
   described above. The design is at
   [REST-Service/API.md § Session watch streams](REST-Service/API.md#session-watch-streams).
+
+### WINBOX-AREQ1: "Show all" in the bell's list opens the inbox page, every item as a long list of cards `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "the popup displayed when clicking
+the inbox bell icon should offer a way to take the user to a dedicated page
+where all inbox items are displayed as a long scrollable list (the same type
+of display we use to list all issues or AREQs). Focusing a card or clicking
+links inside it would still use the right column to load relevant content.
+The list should be sorted by the regular inbox priority and auto updated from
+time to time (not constantly as this may be too noisy)." (operator,
+2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md).
+
+- **The link.** The bell's list
+  ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
+  has **Show all** beside its heading, "Waiting for you": a link to the
+  inbox page in the scope the current page was opened in (`org_id`,
+  `project_id`). Following it closes the list. It is there whatever the list
+  holds, an empty, loading or failed list included.
+- **The route.** `/inbox`; `?item=<session id>` names the focused item, so a
+  focus survives a reload and can be linked. The page has the workspace
+  index's shell
+  ([WSIX-AREQ4](Workspace-Index.md#wsix-areq4-the-browse-page-lists-filters-sorts-and-shows-one-item-in-detail-statusapproved)):
+  the shared top bar (the title "Inbox", the global search), the left sidebar
+  of running sessions, the centre column, the right sidebar, the shared status
+  bar with the bell.
+- **The list.** The centre column is the browse page's card list, the one the
+  workspace index lists issues and AREQs with (`CardList`), in its column
+  layout: one column of full-width cards (at least 600 px wide when the centre
+  is, so the related-options matrix fits), a listbox whose cards are its
+  options. There is no second list implementation. A card is the item's
+  answerable surface (WINBOX-AREQ2); collapsed, it shows what a row of the
+  bell's list shows (one component draws both). The page lists the whole inbox
+  (`GET /api/v1/inbox` does not page; the inbox is the items waiting on one
+  operator, tens, not thousands).
+- **The order.** The server's: `GET /api/v1/inbox` in its `position` order
+  (the next-item selector,
+  [Inbox-Prioritization.md § Next-Item Selector](Inbox-Prioritization.md#next-item-selector)),
+  taken through the same navigator the bell uses. The page sorts nothing
+  itself and offers no other sort.
+- **Focus and links load the right column.** A click on a card, `j` / `k`
+  and the arrows (one Tab stop: the list; the focused card is its active
+  descendant) focus a card and show its context in the right sidebar: the
+  item's header and **Open session** above the session's changes (the changes
+  sidebar in the session's branch scope, as on the task page,
+  [RS-AREQ9](Task-Details-Review-Sidebar.md): its changes and AREQs). A click on
+  the session's name in a card does the same: it does not leave the page (a
+  middle click or "open in new tab" opens the task page, the link's address).
+  The right sidebar holds no form: decisions are made in the cards
+  (WINBOX-AREQ2). Only **Open session** goes to the item's task page, as a
+  click in the bell's list does (the app's inbox then has it on screen, so Next
+  and Prev walk on from it).
+- **The refresh rule.** The page reads the inbox when it opens, then once
+  every 60 s while the tab is visible (the shared backed-off poll). A failed
+  read doubles the wait before the next one, up to 5 min, so a failing server
+  is not asked every minute; a read that answers, or Retry, brings the minute
+  back. While the tab is hidden it reads nothing; coming back reads at once if
+  the last read is 60 s old or more. A read never moves a card or the focus: it updates the
+  cards already shown in place (their explanation, chips, question), and
+  marks a card whose item no longer waits ("No longer waiting"), without
+  removing it. New items, a changed order and the items that left are held
+  back and counted by a quiet control in the list's toolbar, a row of fixed
+  height above the cards ("2 new · order changed · 1 no longer waiting");
+  choosing it shows the last read's order, the focused card still focused and
+  brought into view if it moved. While nothing is shown (the first read, an
+  empty inbox) a read is shown as it comes. Retry reads at once and shows what
+  it read. When the WebUI reads the inbox stream
+  ([API.md § The inbox stream](REST-Service/API.md#inbox-stream), FES-M13),
+  the page reads on its `changed` frames instead of polling, still at most
+  once every 60 s, under the same rule.
+- **States.** Loading: card-shaped skeletons in the list, never an
+  empty inbox. Empty: "Nothing waits for you", and that the list is read again
+  every minute. A failed first read: why, and Retry, in the centre. A failed
+  later read: the cards stay, and the toolbar says "Not refreshed: <why>"
+  with Retry. A connected server whose items are missing and a server still
+  indexing its sessions are said in the toolbar, as in the bell's list.
+- **Keyboard.** The list is one Tab stop with the `focus-ring`. When not
+  typing: `j` / ArrowDown and `k` / ArrowUp move one card, Enter moves into the
+  focused card's form (its first control), `p` or Space opens its peek
+  (WINBOX-AREQ3), Escape leaves a form back to the list and, from the list,
+  clears the focus; Alt+[ and Alt+] still walk the inbox. Keys typed into a
+  field, a composer or a terminal are the field's. The controls in a card and
+  in the right sidebar are Tab stops with the `focus-ring`.
+- **Motion.** Under `ui.motion` and `ui.motionSpeed`
+  ([Design-System.md § Motion](Design-System/Design-System.md#motion)): the
+  cards' hover and focus changes use the motion tokens; scrolling a card into
+  view is instant; the skeletons pulse only while motion is on. Nothing
+  animates when a read arrives.
+
+### WINBOX-AREQ2: The cards are where the work happens, each kind answered in place `[status:proposed]`
+
+Operator requests, 2026-12-03, verbatim: "So, what goes into the inbox as data
+now? My expectation was that it will show the questions/feedback-requests forms
+in their expanded state (or perhaps allowing me to switch between all expanded
+or all-collaprsed initially, but clickable to expand), sessions that have ended
+their turn and wait for input, sessions that require some kind of security
+approval, etc." — "And actually, under an active manager, I expect that pretty
+much everything will be questions and approvals" — "So the design should be
+optimized for this" (operator, 2026-12-03). Design brief:
+[Design-System/WebUI/inbox-page.md](Design-System/WebUI/inbox-page.md) § 1,
+INBP-3, INBP-9..INBP-12.
+
+The design target is a Manager-active inbox: nearly every item a (reframed)
+question or an approval, worked top to bottom in the cards.
+
+- **A card is the item's own form**, the component the task page (or the
+  changes sidebar) uses for it, mounted as is, submitting through the same
+  call: a blocked question or permission gate the question form; a Manager's
+  reframed question the reframed form with its related-options matrix and the
+  agent's original under "Ask the agent's question instead" (TDP-AREQ26), not
+  the raw agent question; an async feedback request the feedback form; an
+  ended turn the agent's last message (bounded, **more** expands it) and the
+  reply composer that sends the session's next turn; an approval request, a
+  budget pause and a login request their task-page cards; a security approval
+  (sudo or egress) the task page's gate card; an AREQ approval the changes
+  sidebar's AREQ card (Approve / Reject / Comment); an interactive command its
+  terminal ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  Approvals show the decision first (what will happen, Approve / Reject), the
+  evidence under **more**. An item the Manager acted on shows its one-line note.
+- **Expanded by default, collapsible.** A toolbar toggle, **Expand all** /
+  **Collapse all**, remembered per viewer in this browser; a collapsed card
+  shows the summary row and expands on its own on a click or Enter.
+- **After an answer** the card collapses to "Answered · Undo" and keeps its
+  slot until the next read is applied (no other card moves); the focus moves
+  to the next card's first control.
+- **A read never takes a form away.** A card whose form has unsent input or
+  the focus keeps what it shows; its fresh copy is held behind the refresh
+  control like a new order (WINBOX-AREQ1, "The refresh rule").
+- **New kinds.** Security approvals, AREQ approvals and interactive commands
+  are inbox items
+  ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items),
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)). Gap (2026-12-03):
+  the server does not produce them yet; the WebUI renders them from the
+  stand-in.
+
+### WINBOX-AREQ3: Every card can peek into its session's activity `[status:proposed]`
+
+Operator request, 2026-12-03, verbatim: "Typically each card should allow me to
+somehow quickly peek into the activity feed of its originating session
+somehow" (operator, 2026-12-03). Design brief: INBP-13.
+
+- **Peek** on every card (and `p` or Space when not typing) opens the session's
+  latest activity under the card: the task page's activity feed in its embedded
+  size (as TDP-AREQ26's embedded session view), read-only, scrolled to the end,
+  `max(320px, 40vh)` high, one Tab stop; Escape closes it.
+- One peek is open at a time. It reads the session's events only when opened;
+  a closed card reads nothing. It follows `ui.motion`.
+- **Open session** still opens the task page.
 
 #### Human Feedback System
 
@@ -2152,7 +2300,9 @@ When multiple feedback requests are pending:
   navigation, and at the left end of the status bar on the home, Manager
   conversation and task-details pages, followed by **Next in inbox**
   ([TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
-- **Dropdown**: Quick access to all pending requests
+- **Dropdown**: Quick access to all pending requests, and **Show all**, the
+  inbox page with every item as a card
+  ([WINBOX-AREQ1](#winbox-areq1-show-all-in-the-bells-list-opens-the-inbox-page-every-item-as-a-long-list-of-cards-statusproposed))
 
 ##### Feedback Submission Flow
 
@@ -2950,17 +3100,16 @@ scope always a host.
   one. `GET /tasks/{id}/sessions` does not carry `handle` yet, so on a task
   route only the focused session's row shows it; on a standalone session route,
   whose graph is built from `GET /sessions`, every row does.
-- _Renames while the sidebar is open (open, 2026-12-03):_ the sidebar reads
-  the sessions once and then follows the lifecycle feed (OBS-M16). A
-  lifecycle frame carries the session's `handle` (FES-M2), but the server
-  sends a frame only when a session's status changes, so a rename sends none,
-  and the row keeps the handle it read. A session renamed after the sidebar's
-  read keeps its old name in its row until the next list read (a feed resync,
-  the slow poll while the feed is down, or a reload). The cards, the task page
-  and the inbox read the session again and show the new name. The follow-up
-  sends a frame when a session's handle changes (`PATCH /api/v1/sessions/{id}`
-  and the hub following a daemon's rename, SH-AREQ8) and has the row take the
-  frame's handle when it carries one (agent-upgrades and ux-home, 2026-12-03).
+- _Renames while the sidebar is open (2026-12-03):_ the sidebar reads the
+  sessions once and then follows the lifecycle feed (OBS-M16). The server
+  publishes a rename as a `session_status_changed` frame with the status
+  unchanged and the new `handle` (`specs/REST-Service/API.md` § Session
+  Lifecycle Feed; `PATCH /api/v1/sessions/{id}` and the hub following a
+  daemon's rename, SH-AREQ8), and the row takes the frame's handle, in place
+  and without reading the session again. A frame without a handle keeps the
+  row's (agent-upgrades and ux-home, 2026-12-03). Test:
+  `sh_areq8_renames_a_row_from_the_frame_without_a_read` in
+  `workspace-sidebar.test.tsx`.
 - _Search (not built):_ the sidebar search matching a handle (a substring of the
   display, or a `handle:` filter of the history query) needs the history query
   to know the field; it is open.

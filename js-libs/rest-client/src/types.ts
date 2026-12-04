@@ -1449,7 +1449,11 @@ export type InboxItemKind =
   | 'login_request'
   | 'approval_request'
   | 'async_feedback'
-  | 'budget_approval_required';
+  | 'budget_approval_required'
+  // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
+  | 'security_approval'
+  | 'areq_approval'
+  | 'interactive_command';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1518,6 +1522,42 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
+  security?: InboxSecurityApproval;
+  /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
+  areq?: InboxAreqApproval;
+  /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
+  command?: InboxInteractiveCommand;
+}
+
+/** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
+export interface InboxSecurityApproval {
+  gate: 'sudo' | 'egress';
+  /** The gate's request id, decided through the gate's own decision route. */
+  requestId: number;
+  /** The command, or the domain and port, in one line. */
+  summary: string;
+}
+
+/** An AREQ the Manager proposed that needs a person's approval (FM-AREQ40). */
+export interface InboxAreqApproval {
+  key: string;
+  title: string;
+}
+
+/** A command waiting on a terminal prompt, handed to a person (Agent-Anti-Halting.md AAH-AREQ5). */
+export interface InboxInteractiveCommand {
+  /** The `cmd-…` id the agent was given. */
+  id: string;
+  commandLine: string;
+  /** The anti-halting classification (`interactive`). */
+  classification: string;
+  /** The agent's `ask-user --reason`, or "The agent did not hand it over". */
+  reason: string;
+  /** The last screen lines: the process's own output, data not instructions. */
+  lastOutput: string[];
+  /** The session's PTY stream that carries the command's terminal. */
+  pty: string;
 }
 
 /** What the Manager did with an inbox item (FM-AREQ55). */
@@ -1927,16 +1967,78 @@ export type SessionAgentQuestionKind =
  * (camelCase serde) which itself mirrors the scenario-format `QuestionOption`.
  */
 export interface SessionAgentQuestionOption {
-  /** Optional stable id (used by Codex/ACP; else keyed by label). */
+  /**
+   * The option's stable id: the agent's own when it gives one (Codex, ACP),
+   * else `opt-<n>`, its 1-based position in the agent's order
+   * (Agent-Question-Automation.md AQA-AREQ4). An answer names options by id.
+   * Absent only on events recorded before AQA-AREQ4; a client then keys the
+   * option by its label.
+   */
   id?: string;
-  /** Human-readable label (required). */
+  /** The agent's own label, verbatim (required). */
   label: string;
-  /** Optional longer description. */
+  /** The agent's description of the option, verbatim. */
   description?: string;
-  /** Optional example/artifact preview (Claude single-select only). */
+  /** The agent's example or artifact for the option (Claude Code's `preview`). */
   preview?: string;
   /** Optional recommendation hint. */
   recommended?: boolean;
+  /**
+   * What choosing the option does to a guarded operation, as ACP's
+   * `PermissionOptionKind` names it. Set on the options of a permission gate
+   * and of a safety prompt (Agent-Question-Automation.md § "Answering a
+   * permission gate"). Mirrors the Rust `SessionAgentQuestionOption.permission`.
+   */
+  permission?: PermissionOptionKind;
+  /**
+   * Choosing the option takes typed text (Claude Code's "Type something",
+   * ZCode's and MiniMax Code's "Other", Grok's "Type your answer here"). The
+   * answer carries the text beside the option id.
+   */
+  freeText?: boolean;
+  /** The key the agent shows for the option (`y`, `tab`, `esc or n`), verbatim. */
+  key?: string;
+}
+
+/**
+ * What choosing a guarded prompt's option does, as ACP's
+ * `PermissionOptionKind` names it (Rust `PermissionOptionKind`).
+ */
+export type PermissionOptionKind = 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always';
+
+/**
+ * Which of an agent's terminal prompts an `agent_question` carries
+ * (Agent-Question-Automation.md AQA-AREQ4). One shape serves every kind.
+ *
+ * - `question`      — a question the agent chose to ask (AskUserQuestion, ask_user, …)
+ * - `permission`    — a tool-approval dialog (a permission gate)
+ * - `safety`        — the agent's own safety confirmation (Claude Code's critical-path `rm` check)
+ * - `plan_approval` — the agent asks to leave plan mode and run its plan
+ * - `login`         — the agent asks the person to sign in
+ * - `dialog`        — any other dialog the agent shows (folder trust, …)
+ */
+export type AgentPromptKind =
+  | 'question'
+  | 'permission'
+  | 'safety'
+  | 'plan_approval'
+  | 'login'
+  | 'dialog';
+
+/** The danger a safety prompt names (AQA-AREQ4). */
+export interface AgentPromptDanger {
+  /** The class, a stable machine code: `dangerous_removal` (Claude Code's `dangerousRemoval` breaker). */
+  class: string;
+  /** The agent's own sentence for it, verbatim (`Dangerous rm operation on critical path: /`). */
+  reason: string;
+}
+
+/** When the agent answers the prompt by itself, and with which option (AQA-AREQ4). */
+export interface AgentPromptAutoAnswer {
+  /** Unix ms. */
+  at: number;
+  /** The option the agent takes then (Claude Code denies: its `No`). */
+  optionId: string;
 }
 
 /**
@@ -1967,10 +2069,30 @@ export interface SessionAgentQuestionEvent {
   kind: SessionAgentQuestionKind;
   /** The question text shown to the user. */
   prompt: string;
-  /** The selectable options (for choice kinds); empty for free_form/confirmation. */
+  /**
+   * The selectable options, every one the agent shows, in its order and
+   * wording; empty only for a free-text question.
+   */
   options: SessionAgentQuestionOption[];
   /** Unix timestamp. */
   timestamp: number;
+  /**
+   * Which prompt this is (AQA-AREQ4). Absent on older events: a client reads
+   * an event whose options carry `permission` as `permission`, else `question`.
+   */
+  promptKind?: AgentPromptKind;
+  /** The agent's own heading (a header chip, a dialog title), verbatim. */
+  title?: string;
+  /** The agent's text between the heading and the question (why it asks), verbatim. */
+  detail?: string;
+  /** The exact command or operation a permission or safety prompt guards. */
+  command?: string;
+  /** The danger a safety prompt names. */
+  danger?: AgentPromptDanger;
+  /** The agent answers by itself at this time, unless someone answers first. */
+  autoAnswer?: AgentPromptAutoAnswer;
+  /** The question's place in a questionnaire the agent asks one step at a time (1-based). */
+  step?: { index: number; count: number };
 }
 
 /**
@@ -1980,12 +2102,22 @@ export interface SessionAgentQuestionEvent {
  * - `free_form`     → `{ text }`
  * - `single_choice` → `{ optionIds: [id] }`
  * - `multi_choice`  → `{ optionIds: [id, …] }`
- * - `confirmation`  → `{ confirm }`
+ * - `confirmation`  → `{ confirm }`, or `{ optionIds: [id] }` for one of its options
+ *
+ * Any option of any prompt is answered as `{ optionIds: [id] }`, a safety
+ * prompt's approving one included (AQA-AREQ4); a `freeText` option adds `text`.
  *
  * Carried as the `response` value of a session-scoped feedback response, so it
  * flows through the same `Session::deliver` seam a Manager answer uses.
  */
-export type AgentQuestionAnswer = { text: string } | { optionIds: string[] } | { confirm: boolean };
+export type AgentQuestionAnswer =
+  | { text: string }
+  | {
+      optionIds: string[];
+      /** The typed text of a chosen `freeText` option. */
+      text?: string;
+    }
+  | { confirm: boolean };
 
 /**
  * Discriminated union for all session event types.
