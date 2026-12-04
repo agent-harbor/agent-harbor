@@ -248,6 +248,9 @@ pub struct BoundServer {
     product_worker_pool: sqlx::AnyPool,
     /// Where to serve `GET /metrics` ([`ServerConfig::metrics_listen`]).
     metrics_listen: Option<SocketAddr>,
+    /// The server's state, for the session index's flush of queued
+    /// live-append frames once serving ends (0.6.18 HF-flush-coalesce).
+    index_state: crate::state::AppState,
 }
 
 /// A [`Server`] construction or bind step, on the heap.
@@ -4400,6 +4403,7 @@ impl Server {
             product_request_pool,
             product_worker_pool,
             metrics_listen: self.config.metrics_listen,
+            index_state: self.pending_state.clone(),
         })
     }
 
@@ -5702,6 +5706,7 @@ impl BoundServer {
             product_request_pool,
             product_worker_pool,
             metrics_listen,
+            index_state,
         } = self;
 
         // The plain listeners drop a client-supplied TLS marker; only
@@ -5826,6 +5831,24 @@ impl BoundServer {
         drop(supervisor_guard);
         drop(plugin_host_guard);
         drop(dependency_task_guard);
+
+        // Coalesced live-append updates of large session-index entries wait
+        // in memory (0.6.18 HF-flush-coalesce): add them before the pools
+        // close. Bounded, so a stuck write cannot hold the exit; what is not
+        // written leaves the entry older than its recording, for the next
+        // catch-up.
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            crate::session_index::flush_all_queued_appends(&index_state),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "session index: queued live-append frames not all added before shutdown"
+            );
+        }
+        drop(index_state);
 
         let close_product_pools = async {
             let request_close = product_request_pool.close();

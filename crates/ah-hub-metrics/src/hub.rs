@@ -150,6 +150,9 @@ pub struct HubMetrics {
     pub history_segment_reindex_records: Family<Gauge>,
     pub history_segment_reindex_bytes: Family<Gauge>,
     pub history_write_failures_total: Family<Counter>,
+    // history.sqlite's 4-connection pool: acquires that timed out, by caller
+    // (0.6.18 HF-pool-timeouts).
+    pub history_pool_timeouts_total: Family<Counter>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -564,8 +567,17 @@ impl HubMetrics {
             history_write_failures_total: Family::new(
                 "ah_hub_history_write_failures_total",
                 "Session-index writes to history.sqlite that failed, by path (append, rebuild, \
-                 upgrade) and cause (busy: the write lock was held past the busy timeout; other).",
+                 reindex, upgrade) and cause (busy: the write lock was held past the busy \
+                 timeout; pool: no pooled connection within the acquire timeout; other).",
                 &["path", "cause"],
+                Counter::default,
+            ),
+            history_pool_timeouts_total: Family::new(
+                "ah_hub_history_pool_timeouts_total",
+                "Operations on history.sqlite that found no pooled connection within the acquire \
+                 timeout, by caller (append: a live append's entry update, by its flusher; \
+                 rebuild; reindex; upgrade; search: searches and excerpts).",
+                &["caller"],
                 Counter::default,
             ),
             wait_state_operator_wait_checks_total: Family::new(
@@ -725,6 +737,7 @@ impl HubMetrics {
             &self.history_segment_reindex_records,
             &self.history_segment_reindex_bytes,
             &self.history_write_failures_total,
+            &self.history_pool_timeouts_total,
             &BuildInfo,
         ]
     }

@@ -236,6 +236,7 @@ pub async fn search_sessions(
     let found = store
         .rank_session_index(tx.as_mut(), &org_id, &index_query)
         .await
+        .inspect_err(|error| session_index::count_history_pool_timeout("search", error))
         .map_err(crate::handlers::chat_history::map_chat_history_err)?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
     let coverage = SearchCoverage::of(&found);
@@ -250,6 +251,7 @@ pub async fn search_sessions(
     let ranked = store
         .session_index_hit_details(tx.as_mut(), &org_id, &index_query, ranked)
         .await
+        .inspect_err(|error| session_index::count_history_pool_timeout("search", error))
         .map_err(crate::handlers::chat_history::map_chat_history_err)?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
     let ranked_ids: Vec<String> = ranked.iter().map(|hit| hit.session_id.clone()).collect();
@@ -555,6 +557,7 @@ async fn excerpt_of(
     let excerpt = store
         .session_index_excerpt(tx.as_mut(), org_id, session_id, query, context, max)
         .await
+        .inspect_err(|error| session_index::count_history_pool_timeout("search", error))
         .map_err(crate::handlers::chat_history::map_chat_history_err)?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
     Ok(excerpt.map(|excerpt| SessionExcerptResponse {

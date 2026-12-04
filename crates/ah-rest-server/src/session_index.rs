@@ -156,7 +156,9 @@ fn parse_segment_upgrade_pacing(
             // Read by `restart_newest_requested`: validated here.
             "restart" => {
                 if raw.trim() != "newest" {
-                    return Err(format!("{ENV_SEGMENT_UPGRADE}: restart takes only 'newest'"));
+                    return Err(format!(
+                        "{ENV_SEGMENT_UPGRADE}: restart takes only 'newest'"
+                    ));
                 }
             }
             "window" => {
@@ -333,6 +335,14 @@ pub struct SessionIndexService {
     /// Sessions whose queued frames were dropped at the queue's bound since
     /// their scheduled rebuild last took its snapshot: it rebuilds again.
     queue_overflowed: Mutex<HashSet<String>>,
+    /// Permits for live-append entry updates ([`ENTRY_UPDATES_AT_ONCE`],
+    /// 0.6.18 HF-flush-bound); taken on the flusher side only.
+    entry_updates: tokio::sync::Semaphore,
+    /// Live-append entry updates running now, and the most at once.
+    entry_update_work: IndexWork,
+    /// Sessions whose entry is large ([`COALESCE_ENTRY_BYTES`]), with when
+    /// it was last written whole or updated (0.6.18 HF-flush-coalesce).
+    large_entries: Mutex<HashMap<String, Instant>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
 }
@@ -373,6 +383,9 @@ struct QueuedAppend {
     acknowledged_seq: u64,
     /// Payload bytes of `frames`.
     bytes: usize,
+    /// When an append last added frames (a large entry's session is idle
+    /// after [`COALESCE_IDLE`] without one).
+    last_arrival: Instant,
 }
 
 impl QueuedAppend {
@@ -400,6 +413,113 @@ pub const APPEND_QUEUE_MAX_BYTES: usize = 256 << 20;
 static APPEND_QUEUE_MAX: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(APPEND_QUEUE_MAX_BYTES);
 
+/// The stored payload size from which an entry is "large": its live-append
+/// updates are coalesced (0.6.18 HF-flush-coalesce; Fleet-Session-Archive.md
+/// §4). The entry's text bound: past it an append adds no text, yet every
+/// update decrypts, reseals and re-tokenizes the whole entry.
+pub const COALESCE_ENTRY_BYTES: u64 = SESSION_INDEX_MAX_TEXT_BYTES as u64;
+
+/// A large entry is updated by live appends at most once per this window.
+pub const COALESCE_WINDOW: Duration = Duration::from_secs(300);
+
+/// A large entry's queued frames are added sooner once its session has sent
+/// none for this long (it may have ended without a finalize).
+pub const COALESCE_IDLE: Duration = Duration::from_secs(60);
+
+/// The most live-append entry updates that run at once (0.6.18
+/// HF-flush-bound). The order is the rebuild turn, then a permit; an update
+/// never waits for the turn while it holds one.
+pub const ENTRY_UPDATES_AT_ONCE: usize = 2;
+
+/// The coalescing in force: size, window and idle time in ms (tests lower
+/// them).
+static COALESCING: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(COALESCE_ENTRY_BYTES),
+    std::sync::atomic::AtomicU64::new(300_000),
+    std::sync::atomic::AtomicU64::new(60_000),
+];
+
+fn coalescing() -> (u64, Duration, Duration) {
+    use std::sync::atomic::Ordering;
+    (
+        COALESCING[0].load(Ordering::Relaxed),
+        Duration::from_millis(COALESCING[1].load(Ordering::Relaxed)),
+        Duration::from_millis(COALESCING[2].load(Ordering::Relaxed)),
+    )
+}
+
+/// Tests only: set the coalescing's entry size, window and idle time.
+#[doc(hidden)]
+pub fn set_coalescing_for_tests(entry_bytes: u64, window: Duration, idle: Duration) {
+    use std::sync::atomic::Ordering;
+    COALESCING[0].store(entry_bytes, Ordering::Relaxed);
+    COALESCING[1].store(
+        u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    COALESCING[2].store(
+        u64::try_from(idle.as_millis()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+}
+
+/// Tests only: how long each entry update holds its permit beyond its work.
+#[cfg(test)]
+static ENTRY_UPDATE_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `queued`, the frames of `session_id`, wait for a later update: its
+/// entry is large, was updated within the window, and the session is not idle.
+fn update_deferred(service: &SessionIndexService, session_id: &str, queued: &QueuedAppend) -> bool {
+    let (_, window, idle) = coalescing();
+    let Some(last) = service
+        .large_entries
+        .lock()
+        .ok()
+        .and_then(|large| large.get(session_id).copied())
+    else {
+        return false;
+    };
+    last.elapsed() < window && queued.last_arrival.elapsed() < idle
+}
+
+/// Whether `session_id`'s large entry has an update queued for later
+/// ([`update_deferred`]): current within the window, so a catch-up skips it.
+fn update_pending(service: &SessionIndexService, session_id: &str) -> bool {
+    let Ok(queue) = service.append_queue.lock() else {
+        return false;
+    };
+    queue.get(session_id).is_some_and(|queued| {
+        !queued.frames.is_empty()
+            && service.large_entries.lock().is_ok_and(|large| large.contains_key(session_id))
+    })
+}
+
+/// Note whether `session_id`'s entry is large now that it was written: its
+/// stored payload size, read from the store.
+async fn note_entry_size(
+    state: &AppState,
+    store: &IndexStore,
+    org_id: &str,
+    session_id: &str,
+) -> Option<u64> {
+    // history.sqlite's store asks its own pool: no connection of the main
+    // pool, which production found exhausted (10/10) during long rebuilds.
+    let bytes = store
+        .session_index_entry_bytes(&state.db, org_id, session_id)
+        .await
+        .ok()
+        .flatten();
+    let (threshold, _, _) = coalescing();
+    if let Ok(mut large) = state.session_index.large_entries.lock() {
+        if bytes.is_some_and(|bytes| bytes >= threshold) {
+            large.insert(session_id.to_string(), Instant::now());
+        } else {
+            large.remove(session_id);
+        }
+    }
+    bytes
+}
+
 /// Tests only: set the live-append queue's bound.
 #[doc(hidden)]
 pub fn set_append_queue_max_bytes_for_tests(bytes: usize) {
@@ -421,6 +541,9 @@ impl Default for SessionIndexService {
             append_queue: Mutex::default(),
             append_queue_bytes: std::sync::atomic::AtomicUsize::new(0),
             queue_overflowed: Mutex::default(),
+            entry_updates: tokio::sync::Semaphore::new(ENTRY_UPDATES_AT_ONCE),
+            entry_update_work: IndexWork::default(),
+            large_entries: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
         }
@@ -903,12 +1026,33 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
 /// day behind a never-committing upgrade transaction, and nothing counted it.
 fn count_history_write_failure(path: &'static str, error: &dyn std::fmt::Display) {
     let text = error.to_string().to_ascii_lowercase();
-    let cause = if text.contains("database is locked") || text.contains("busy") {
+    let cause = if is_pool_timeout(&text) {
+        "pool"
+    } else if text.contains("database is locked") || text.contains("busy") {
         "busy"
     } else {
         "other"
     };
     ah_hub_metrics::hub().history_write_failures_total.with(&[path, cause]).inc();
+    if cause == "pool" {
+        // `append`: a live append's entry update, by its flusher (the
+        // append's request itself only queues).
+        ah_hub_metrics::hub().history_pool_timeouts_total.with(&[path]).inc();
+    }
+}
+
+/// Whether an error's lower-cased text is sqlx's pool acquire timeout.
+fn is_pool_timeout(text: &str) -> bool {
+    text.contains("pool timed out")
+}
+
+/// Count `error` in `ah_hub_history_pool_timeouts_total` under `caller` when
+/// it is a pool acquire timeout (0.6.18 HF-pool-timeouts): which callers find
+/// history.sqlite's 4-connection pool exhausted. A search counts its own.
+pub fn count_history_pool_timeout(caller: &'static str, error: &dyn std::fmt::Display) {
+    if is_pool_timeout(&error.to_string().to_ascii_lowercase()) {
+        ah_hub_metrics::hub().history_pool_timeouts_total.with(&[caller]).inc();
+    }
 }
 
 fn start_segment_upgrade(state: &AppState, store: ah_local_db::history::Fts5HistoryStore) {
@@ -982,7 +1126,7 @@ async fn run_segment_reindex(
     // capped backoff instead of ending the reindex for the process's life
     // (0.6.18 HF-reindex-retry): INFO per retry, WARN past the tenth.
     let on_retry = |attempt: u32, delay: Duration, error: &ah_local_db::ChatHistoryError| {
-        count_history_write_failure("rebuild", error);
+        count_history_write_failure("reindex", error);
         let delay_s = delay.as_secs();
         if attempt > REINDEX_RETRIES_BEFORE_WARN {
             warn!(attempt, delay_s, error = %error, "session index: the rebuild of the index failed again; retrying");
@@ -1011,7 +1155,7 @@ async fn run_segment_reindex(
             );
         }
         Err(error) => {
-            count_history_write_failure("rebuild", &error);
+            count_history_write_failure("reindex", &error);
             warn!(
                 error = %error,
                 "session index: the interrupted rebuild stopped; the next open resumes it"
@@ -1240,7 +1384,8 @@ impl IndexAccumulator {
             self.events_past_bound += 1;
             if self.events_past_bound > 1 {
                 if let Some(last) = self.entries.last_mut() {
-                    last.event_idx = Some(last.event_idx.map_or(event_idx, |idx| idx.max(event_idx)));
+                    last.event_idx =
+                        Some(last.event_idx.map_or(event_idx, |idx| idx.max(event_idx)));
                     return;
                 }
             }
@@ -1612,6 +1757,7 @@ pub async fn index_session_full(
     let _turn = state.session_index.rebuild_turn().await;
     let _work = state.session_index.index_work.enter();
     let turn_taken = Instant::now();
+    let memory_before = crate::allocator::memory_mib();
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
@@ -1691,8 +1837,16 @@ pub async fn index_session_full(
         has_recording,
     )
     .await;
-    after_whole_rebuild(session_id, turn_taken.elapsed(), text_bytes, events).await;
+    after_whole_rebuild(
+        session_id,
+        turn_taken.elapsed(),
+        text_bytes,
+        events,
+        memory_before,
+    )
+    .await;
     written?;
+    note_entry_size(state, store, org_id, session_id).await;
     if let (Some(snapshot), Some(registry)) = (snapshot, state.ahr_event_writers.as_ref()) {
         // A re-import between the snapshot and the write truncated the
         // recording and advanced its generation; it also removed the entry,
@@ -1734,22 +1888,97 @@ pub const REBUILD_TRIM_TEXT_BYTES: usize = 8 << 20;
 /// and for a large entry, the freed memory given back on the blocking pool
 /// (`malloc_trim` walks the heap; with two arenas the freed blocks of a large
 /// transient otherwise stay resident until a later trim).
-async fn after_whole_rebuild(session_id: &str, held: Duration, text_bytes: usize, events: u64) {
+async fn after_whole_rebuild(
+    session_id: &str,
+    held: Duration,
+    text_bytes: usize,
+    events: u64,
+    memory_before: (u64, u64),
+) {
+    let memory_after = crate::allocator::memory_mib();
+    let trimmed = if text_bytes >= REBUILD_TRIM_TEXT_BYTES {
+        let trim_ms = release_off_runtime((), true).await;
+        #[cfg(test)]
+        REBUILD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let memory = crate::allocator::memory_mib();
+        info!(
+            target: "ah_rest_server::session_index",
+            session_id,
+            trim_ms = trim_ms.unwrap_or(0),
+            anon_before_trim_mib = memory_after.1,
+            anon_after_trim_mib = memory.1,
+            "session index: gave a rebuild's freed memory back"
+        );
+        Some(memory)
+    } else {
+        None
+    };
     if held > REBUILD_TURN_HELD_LOG {
+        // Memory before the rebuild, after it, and after its trim (0.6.18
+        // HF-memory-evidence): what a rebuild added, and what it kept.
         info!(
             target: "ah_rest_server::session_index",
             session_id,
             held_s = held.as_secs(),
             text_bytes,
             events,
+            rss_before_mib = memory_before.0,
+            anon_before_mib = memory_before.1,
+            rss_after_mib = memory_after.0,
+            anon_after_mib = memory_after.1,
+            anon_after_trim_mib = trimmed.map_or(memory_after.1, |m| m.1),
             "session index: a rebuild held the rebuild turn for over a minute"
         );
     }
-    if text_bytes >= REBUILD_TRIM_TEXT_BYTES {
-        let _ = tokio::task::spawn_blocking(crate::allocator::trim_freed_memory).await;
-        #[cfg(test)]
-        REBUILD_TRIMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What follows a live-append update of an entry that was or now is large
+/// (0.6.18 HF-memory-evidence): an INFO with its size, time and the memory
+/// after. No trim: glibc's `malloc_trim` locks each arena while it walks it,
+/// so with two arenas a long trim stalls every allocating thread, and a trim
+/// per update multiplies that (observability-mgr, hff12); the rebuilds' trim
+/// stays, with its time logged.
+async fn after_large_entry_update(
+    session_id: &str,
+    was_large: bool,
+    entry_bytes: Option<u64>,
+    update_time: Duration,
+    frames: usize,
+) {
+    let (threshold, _, _) = coalescing();
+    let bytes = entry_bytes.unwrap_or(0);
+    if !was_large && bytes < threshold {
+        return;
     }
+    let memory_after = crate::allocator::memory_mib();
+    info!(
+        target: "ah_rest_server::session_index",
+        session_id,
+        entry_bytes = bytes,
+        frames,
+        update_ms = u64::try_from(update_time.as_millis()).unwrap_or(u64::MAX),
+        rss_after_mib = memory_after.0,
+        anon_after_mib = memory_after.1,
+        "session index: a large entry took a live-append update"
+    );
+}
+
+/// Drop `value` and, with `trim`, give the freed memory back to the system,
+/// on the blocking pool, never on a runtime worker (0.6.18
+/// HF-release-off-runtime): freeing a whole entry's copies (tens of MB of
+/// small blocks) and walking the heap to trim it stalled a worker on
+/// production (hff12: 14.8 s late while RSS fell 7.82 -> 2.49 GB). The trim's
+/// time in ms, when it ran.
+async fn release_off_runtime<T: Send + 'static>(value: T, trim: bool) -> Option<u64> {
+    let release = move || {
+        drop(value);
+        trim.then(|| {
+            let started = Instant::now();
+            crate::allocator::trim_freed_memory();
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    };
+    tokio::task::spawn_blocking(release).await.ok().flatten()
 }
 
 /// Tests only: the trims [`after_whole_rebuild`] ran.
@@ -1873,6 +2102,9 @@ async fn write_whole_entry(
         tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
+    // The prepared entry (rendered, sealed and tokenized: several copies of
+    // up to 16 MiB) is freed off the runtime (HF-release-off-runtime).
+    release_off_runtime(prepared, false).await;
     Ok(())
 }
 
@@ -1952,9 +2184,9 @@ fn enqueue_frames(
         let total = service.append_queue_bytes.load(Ordering::Relaxed);
         if total.saturating_add(added) > APPEND_QUEUE_MAX.load(Ordering::Relaxed) {
             // The queue entry stays, empty: its flusher finds nothing and ends.
-            let queued = queue
-                .get_mut(session_id)
-                .map_or(0, |queued| frames_bytes(&queued.take_frames(&service.append_queue_bytes)));
+            let queued = queue.get_mut(session_id).map_or(0, |queued| {
+                frames_bytes(&queued.take_frames(&service.append_queue_bytes))
+            });
             Some(queued + added)
         } else {
             service.append_queue_bytes.fetch_add(added, Ordering::Relaxed);
@@ -1965,6 +2197,7 @@ fn enqueue_frames(
                 } else {
                     // Its flusher takes these with the rest.
                     queued.frames.extend(frames);
+                    queued.last_arrival = Instant::now();
                 }
                 queued.bytes += added;
                 queued.acknowledged_seq = queued.acknowledged_seq.max(acknowledged_seq);
@@ -1977,6 +2210,7 @@ fn enqueue_frames(
                     frames,
                     acknowledged_seq,
                     bytes: added,
+                    last_arrival: Instant::now(),
                 },
             );
             None
@@ -2035,13 +2269,21 @@ fn spawn_flusher(state: &AppState, session_id: &str) {
                     queue.remove(&session_id);
                     return;
                 }
-                (
-                    queued.org_id.clone(),
-                    queued.take_frames(&state.session_index.append_queue_bytes),
-                    queued.acknowledged_seq,
-                )
+                // A large entry's frames wait for its window or its idle time
+                // (0.6.18 HF-flush-coalesce).
+                if update_deferred(&state.session_index, &session_id, queued) {
+                    None
+                } else {
+                    Some((
+                        queued.org_id.clone(),
+                        queued.take_frames(&state.session_index.append_queue_bytes),
+                        queued.acknowledged_seq,
+                    ))
+                }
             };
-            let (org_id, frames, acknowledged_seq) = taken;
+            let Some((org_id, frames, acknowledged_seq)) = taken else {
+                continue;
+            };
             #[cfg(feature = "test-support")]
             state.session_index.count_index_append(&session_id, frames.len());
             index_appended_frames(&state, &org_id, &session_id, &frames, acknowledged_seq).await;
@@ -2072,7 +2314,12 @@ pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&
             .filter(|(session_id, queued)| {
                 queued.org_id == org_id
                     && !queued.frames.is_empty()
-                    && only.is_none_or(|only| only == session_id.as_str())
+                    && match only {
+                        Some(only) => only == session_id.as_str(),
+                        // A search's flush leaves a large entry's frames for
+                        // its window: its text cannot grow (HF-flush-coalesce).
+                        None => !update_deferred(&state.session_index, session_id, queued),
+                    }
             })
             .map(|(session_id, queued)| {
                 (
@@ -2094,6 +2341,46 @@ pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&
             acknowledged_seq,
         ))
         .await;
+    }
+}
+
+/// Add every queued live-append frame of every tenant to its entry now, a
+/// large entry's included (0.6.18 HF-flush-coalesce): a graceful shutdown
+/// runs this before the server exits, so no coalesced update is lost.
+pub async fn flush_all_queued_appends(state: &AppState) {
+    let taken: Vec<(String, String, Vec<IndexedFrame>, u64)> = {
+        let Ok(mut queue) = state.session_index.append_queue.lock() else {
+            return;
+        };
+        queue
+            .iter_mut()
+            .filter(|(_, queued)| !queued.frames.is_empty())
+            .map(|(session_id, queued)| {
+                (
+                    queued.org_id.clone(),
+                    session_id.clone(),
+                    queued.take_frames(&state.session_index.append_queue_bytes),
+                    queued.acknowledged_seq,
+                )
+            })
+            .collect()
+    };
+    let sessions = taken.len();
+    for (org_id, session_id, frames, acknowledged_seq) in taken {
+        Box::pin(index_appended_frames(
+            state,
+            &org_id,
+            &session_id,
+            &frames,
+            acknowledged_seq,
+        ))
+        .await;
+    }
+    if sessions > 0 {
+        info!(
+            sessions,
+            "session index: queued live-append frames added before shutdown"
+        );
     }
 }
 
@@ -2127,9 +2414,35 @@ pub async fn index_appended_frames(
         urls: std::mem::take(&mut acc.urls),
         source_seq: i64::try_from(acknowledged_seq).unwrap_or(i64::MAX),
     };
-    match store.append_session_index_retrying(&state.db, &append, APPEND_ATTEMPTS).await {
+    // At most ENTRY_UPDATES_AT_ONCE updates at once (0.6.18 HF-flush-bound),
+    // the permit held only for the update: never while waiting for the
+    // rebuild turn (a missing entry is built below, after it is released).
+    let large = state
+        .session_index
+        .large_entries
+        .lock()
+        .is_ok_and(|large| large.contains_key(session_id));
+    let (outcome, update_time) = {
+        let _permit = state.session_index.entry_updates.acquire().await.ok();
+        let _work = state.session_index.entry_update_work.enter();
+        let started = Instant::now();
+        #[cfg(test)]
+        {
+            let delay = ENTRY_UPDATE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+        let outcome =
+            store.append_session_index_retrying(&state.db, &append, APPEND_ATTEMPTS).await;
+        (outcome, started.elapsed())
+    };
+    match outcome {
         Ok(SessionIndexAppendOutcome::Appended { added }) => {
             debug!(session_id, added, "session index: appended events");
+            let entry_bytes = note_entry_size(state, &store, org_id, session_id).await;
+            after_large_entry_update(session_id, large, entry_bytes, update_time, frames.len())
+                .await;
         }
         Ok(SessionIndexAppendOutcome::Conflict) => {
             warn!(
@@ -2138,6 +2451,9 @@ pub async fn index_appended_frames(
             );
         }
         Ok(SessionIndexAppendOutcome::Missing) => {
+            if let Ok(mut large) = state.session_index.large_entries.lock() {
+                large.remove(session_id);
+            }
             // A rebuild running now reads the recording only up to its
             // snapshot, which may be older than these frames: keep them for
             // when it has written the entry ([`index_session_full`]).
@@ -2519,6 +2835,10 @@ async fn backlog(
                 item.has_session_row
                     || !crate::session_deletion::deleted_on(state, &item.session_id)
             })
+            // A large entry with an update queued is current within its
+            // window: not rebuilt (HF-flush-coalesce). After a crash nothing
+            // is queued, and a stale entry is rebuilt.
+            .filter(|item| !update_pending(&state.session_index, &item.session_id))
             .collect();
         if exhausted || kept.len() >= limit {
             kept.truncate(limit);
@@ -3550,7 +3870,10 @@ mod tests {
         let mut text = url.map(|url| format!("{url} ")).unwrap_or_default();
         let mut k = 0u64;
         while text.len() < bytes {
-            text.push_str(&format!("w{:x} ", (u64::from(event_idx) * 7919 + k * 104_729) % 1_000_003));
+            text.push_str(&format!(
+                "w{:x} ",
+                (u64::from(event_idx) * 7919 + k * 104_729) % 1_000_003
+            ));
             k += 1;
         }
         let event = SessionEvent::log(
@@ -3605,7 +3928,11 @@ mod tests {
         }
         // The case is the one production met: the bound crossed, many events
         // past it, more URLs than the entry keeps.
-        assert!(bounded.events_past_bound() > 2_500, "{}", bounded.events_past_bound());
+        assert!(
+            bounded.events_past_bound() > 2_500,
+            "{}",
+            bounded.events_past_bound()
+        );
         assert!(
             unbounded.entries.len() > bounded.entries.len() + 2_500,
             "{} items unbounded, {} bounded",
@@ -3613,7 +3940,11 @@ mod tests {
             bounded.entries.len()
         );
         // 2,250 URLs before the bound's events end, 2,500 after: 4,750.
-        assert!(unbounded.urls.len() > SESSION_INDEX_MAX_URLS + 500, "{}", unbounded.urls.len());
+        assert!(
+            unbounded.urls.len() > SESSION_INDEX_MAX_URLS + 500,
+            "{}",
+            unbounded.urls.len()
+        );
         assert_eq!(bounded.urls.len(), SESSION_INDEX_MAX_URLS);
         let render = |mut acc: IndexAccumulator| {
             let metadata = acc.finish_metadata(session_id);
@@ -3639,12 +3970,18 @@ mod tests {
         );
         let payload: Value = serde_json::from_slice(&with_bound).expect("the payload");
         let text = payload.to_string();
-        assert!(text.contains("\"index_truncated\":\"true\""), "the entry is marked truncated");
+        assert!(
+            text.contains("\"index_truncated\":\"true\""),
+            "the entry is marked truncated"
+        );
         assert!(
             text.contains(&format!("\"index_last_event_idx\":\"{}\"", BEFORE + AFTER)),
             "the entry holds the newest event"
         );
-        assert!(text.contains(&late_url), "a URL of an event past the bound is listed");
+        assert!(
+            text.contains(&late_url),
+            "a URL of an event past the bound is listed"
+        );
     }
 
     /// 0.6.18 HF-append-queue-cap (hub-perf-lead, Build G (b)): the
@@ -3689,12 +4026,14 @@ mod tests {
                     .ensure_row(&id, &path.to_string_lossy())
                     .await
                     .expect("recordings row");
-                sqlx::query("UPDATE recordings_index SET acknowledged_seq = ? WHERE session_id = ?")
-                    .bind(i64::from(last))
-                    .bind(&id)
-                    .execute(pool)
-                    .await
-                    .expect("acknowledge");
+                sqlx::query(
+                    "UPDATE recordings_index SET acknowledged_seq = ? WHERE session_id = ?",
+                )
+                .bind(i64::from(last))
+                .bind(&id)
+                .execute(pool)
+                .await
+                .expect("acknowledge");
                 last
             }
         };
@@ -3719,12 +4058,18 @@ mod tests {
         let stale = |state: &AppState, store: &IndexStore| {
             let (state, store, org) = (state.clone(), Arc::clone(store), org.clone());
             async move {
-                backlog(&state, &store, &org, SessionIndexBacklogScope::MissingOrStale, 100)
-                    .await
-                    .expect("backlog")
-                    .into_iter()
-                    .map(|item| item.session_id)
-                    .collect::<Vec<_>>()
+                backlog(
+                    &state,
+                    &store,
+                    &org,
+                    SessionIndexBacklogScope::MissingOrStale,
+                    100,
+                )
+                .await
+                .expect("backlog")
+                .into_iter()
+                .map(|item| item.session_id)
+                .collect::<Vec<_>>()
             }
         };
         let (a, b) = (ids[0].clone(), ids[1].clone());
@@ -3732,7 +4077,11 @@ mod tests {
             acknowledge(id.clone()).await;
             index_session_full(&state, &store, &org, id, true).await.expect("an entry");
         }
-        assert_eq!(stale(&state, &store).await, Vec::<String>::new(), "both entries are current");
+        assert_eq!(
+            stale(&state, &store).await,
+            Vec::<String>::new(),
+            "both entries are current"
+        );
 
         set_append_queue_max_bytes_for_tests(BOUND);
         let rebuilding_a = Rebuilding::enter(&state.session_index, &a);
@@ -3768,19 +4117,32 @@ mod tests {
                 .map_or(0, |queued| queued.frames.len())
         };
         assert_eq!(queued(&a), 0, "A's queued frames are dropped");
-        assert_eq!(state.session_index.rebuilds_scheduled(&b), 0, "B keeps its frames");
+        assert_eq!(
+            state.session_index.rebuilds_scheduled(&b),
+            0,
+            "B keeps its frames"
+        );
         assert!(
-            state.session_index.append_queue_bytes.load(std::sync::atomic::Ordering::Relaxed)
+            state
+                .session_index
+                .append_queue_bytes
+                .load(std::sync::atomic::Ordering::Relaxed)
                 <= BOUND,
             "the queue stays within its bound"
         );
-        assert!(stale(&state, &store).await.contains(&a), "A's entry is behind its recording");
+        assert!(
+            stale(&state, &store).await.contains(&a),
+            "A's entry is behind its recording"
+        );
 
         // A's rebuild writes from its snapshot, which holds every dropped frame.
         permits.add_permits(1);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
         while state.session_index.rebuilds_done(&a) == 0 {
-            assert!(tokio::time::Instant::now() < deadline, "A's rebuild never ended");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "A's rebuild never ended"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         drop(rebuilding_a);
@@ -3788,7 +4150,10 @@ mod tests {
         // B's frames, kept in the queue, reach its entry by its flusher.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while state.session_index.append_queued(&b) {
-            assert!(tokio::time::Instant::now() < deadline, "B's frames were never flushed");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "B's frames were never flushed"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -3806,6 +4171,562 @@ mod tests {
             stale(&state, &store).await,
             Vec::<String>::new(),
             "A's entry caught up with its recording (source_seq), and B's with its frames"
+        );
+    }
+
+    /// A server indexing live appends, with `n` running sessions whose entries
+    /// are current (built by a rebuild, recordings acknowledged).
+    async fn current_entries(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: usize,
+    ) -> (AppState, IndexStore, String, Vec<String>) {
+        current_entries_in(dir, prefix, n, false).await
+    }
+
+    /// [`current_entries`]; with `history_file`, the entries live in a
+    /// file-backed `history.sqlite` (`Fts5HistoryStore`, with its own
+    /// 4-connection pool), production's store, instead of the in-memory
+    /// SDS8 store the mock server's in-memory database selects.
+    async fn current_entries_in(
+        dir: &std::path::Path,
+        prefix: &str,
+        n: usize,
+        history_file: bool,
+    ) -> (AppState, IndexStore, String, Vec<String>) {
+        let (state, ids, _) = state_with_recordings_indexing(dir, prefix, n, 8, true).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        if history_file {
+            let history = ah_local_db::history::Fts5HistoryStore::open(
+                &dir.join("history.sqlite"),
+                ah_local_db::SymmetricKey::from_bytes([0x23; 32]),
+            )
+            .await
+            .expect("history.sqlite");
+            *state.session_index.store.lock().await = Some(Arc::new(history));
+        }
+        let store = index_store(&state).await.expect("store");
+        for id in &ids {
+            set_acknowledged(&state, dir, id, None).await;
+            index_session_full(&state, &store, &org, id, true).await.expect("an entry");
+        }
+        (state, store, org, ids)
+    }
+
+    /// Set `id`'s acknowledged sequence: `seq`, or its recording's newest event.
+    async fn set_acknowledged(
+        state: &AppState,
+        dir: &std::path::Path,
+        id: &str,
+        seq: Option<u32>,
+    ) -> u32 {
+        let path = events_ahr_path(dir, id);
+        let seq = match seq {
+            Some(seq) => seq,
+            None => {
+                read_recording(&path, None, &mut IndexAccumulator::default()).expect("recording")
+            }
+        };
+        RecordingsIndexStore::new(state.db.pool())
+            .ensure_row(id, &path.to_string_lossy())
+            .await
+            .expect("recordings row");
+        sqlx::query("UPDATE recordings_index SET acknowledged_seq = ? WHERE session_id = ?")
+            .bind(i64::from(seq))
+            .bind(id)
+            .execute(state.db.pool())
+            .await
+            .expect("acknowledge");
+        seq
+    }
+
+    async fn source_seq(state: &AppState, store: &IndexStore, org: &str, id: &str) -> Option<i64> {
+        let mut tx = state.db.begin_tenant_tx(org).await.expect("tx");
+        let seq = store.session_index_source_seq(tx.as_mut(), org, id).await.expect("source seq");
+        tx.commit().await.expect("commit");
+        seq
+    }
+
+    async fn stale_ids(state: &AppState, store: &IndexStore, org: &str) -> Vec<String> {
+        backlog(
+            state,
+            store,
+            org,
+            SessionIndexBacklogScope::MissingOrStale,
+            100,
+        )
+        .await
+        .expect("backlog")
+        .into_iter()
+        .map(|item| item.session_id)
+        .collect()
+    }
+
+    /// Queue one live frame for `id` at `idx` (its acknowledged sequence too).
+    async fn live_append(state: &AppState, dir: &std::path::Path, org: &str, id: &str, idx: u32) {
+        set_acknowledged(state, dir, id, Some(idx)).await;
+        queue_appended_frames(
+            state,
+            org,
+            id,
+            vec![log_frame(idx, 300, None)],
+            u64::from(idx),
+        );
+    }
+
+    fn reset_coalescing() {
+        set_coalescing_for_tests(COALESCE_ENTRY_BYTES, COALESCE_WINDOW, COALESCE_IDLE);
+    }
+
+    /// 0.6.18 HF-flush-coalesce (hub-perf-lead, hff13): a large entry's live
+    /// appends update it once per window, all their frames in one update,
+    /// where every debounce (500 ms) updated it before; each update of a
+    /// capped entry decrypts and reseals the whole 16 MiB.
+    ///
+    /// Here every entry counts as large, the window is 3 s and the idle time
+    /// long; the session appends every 100 ms for 5.5 s from the rebuild that
+    /// wrote its entry: one update in that time (at the window's end).
+    ///
+    /// Revert check: no deferral, and the entry is updated per debounce.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_large_entry_takes_one_deferred_update_per_window() {
+        set_coalescing_for_tests(1, Duration::from_secs(3), Duration::from_secs(60));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries(dir.path(), "7a0c5e4a", 1).await;
+        let id = &ids[0];
+        assert!(
+            state.session_index.large_entries.lock().expect("large").contains_key(id),
+            "the entry counts as large"
+        );
+        let start = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording");
+        let mut idx = start;
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(5_500) {
+            idx += 1;
+            live_append(&state, dir.path(), &org, id, idx).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (updates, frames) = state.session_index.index_appends(id);
+        flush_all_queued_appends(&state).await;
+        reset_coalescing();
+        assert_eq!(
+            updates, 1,
+            "one deferred update per window: {updates} updates of {frames} frames in 5.5 s with a 3 s window"
+        );
+        assert!(
+            frames >= 20,
+            "the update carried the window's frames: {frames}"
+        );
+        assert_eq!(
+            source_seq(&state, &store, &org, id).await,
+            Some(i64::from(idx))
+        );
+    }
+
+    /// 0.6.18 HF-flush-coalesce: a large entry's pending update is added once
+    /// its session goes idle (no frame for COALESCE_IDLE), so a session that
+    /// ends without a finalize is not left behind for the whole window.
+    ///
+    /// Here the window is 60 s and the idle time 1 s: one append, and the
+    /// entry covers it within 5 s.
+    ///
+    /// Revert check: idleness does not end the deferral, and the update is
+    /// still pending after 5 s.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_large_entrys_pending_update_is_flushed_when_the_session_goes_idle() {
+        set_coalescing_for_tests(1, Duration::from_secs(60), Duration::from_secs(1));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries(dir.path(), "7a0c5e4b", 1).await;
+        let id = &ids[0];
+        let idx = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording")
+            + 1;
+        live_append(&state, dir.path(), &org, id, idx).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while source_seq(&state, &store, &org, id).await != Some(i64::from(idx))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let covered = source_seq(&state, &store, &org, id).await;
+        flush_all_queued_appends(&state).await;
+        reset_coalescing();
+        assert_eq!(
+            covered,
+            Some(i64::from(idx)),
+            "a pending update is flushed once the session goes idle"
+        );
+    }
+
+    /// 0.6.18 HF-flush-coalesce: a graceful shutdown adds every queued frame,
+    /// a large entry's deferred ones included, before the server exits
+    /// (`flush_all_queued_appends`, run by `serve_with_shutdown`).
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_graceful_shutdown_flushes_pending_updates() {
+        set_coalescing_for_tests(1, Duration::from_secs(60), Duration::from_secs(60));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries(dir.path(), "7a0c5e4c", 1).await;
+        let id = &ids[0];
+        let before = source_seq(&state, &store, &org, id).await;
+        let idx = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording")
+            + 1;
+        live_append(&state, dir.path(), &org, id, idx).await;
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let deferred = source_seq(&state, &store, &org, id).await;
+        flush_all_queued_appends(&state).await;
+        let after = source_seq(&state, &store, &org, id).await;
+        reset_coalescing();
+        assert_eq!(deferred, before, "the large entry's update was deferred");
+        assert_eq!(after, Some(i64::from(idx)), "the shutdown's flush added it");
+    }
+
+    /// 0.6.18 HF-flush-coalesce: a large entry with an update queued is
+    /// current within its window, so a catch-up does not rebuild it; after a
+    /// crash nothing is queued, the entry is older than its recording, and
+    /// the catch-up rebuilds it.
+    ///
+    /// Here the crash is the queue's frames lost (a process's memory): the
+    /// session is then in the backlog, and a catch-up brings it current.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_large_entrys_pending_update_is_lost_in_a_crash_and_the_catch_up_rebuilds_it() {
+        set_coalescing_for_tests(1, Duration::from_secs(60), Duration::from_secs(60));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries(dir.path(), "7a0c5e4d", 1).await;
+        let id = &ids[0];
+        // The appended event is in the recording, as a live append writes it.
+        let writers = crate::ahr_events::AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let idx = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording")
+            + 1;
+        let frame = log_frame(idx, 300, None);
+        let event: SessionEvent = serde_json::from_slice(&frame.payload).expect("event");
+        writers.append_events(id, &[event]).expect("append");
+        writers.flush_session(id);
+        live_append(&state, dir.path(), &org, id, idx).await;
+        let pending = stale_ids(&state, &store, &org).await;
+        // The crash: the queued frames are gone.
+        state.session_index.append_queue.lock().expect("queue").remove(id.as_str());
+        state
+            .session_index
+            .append_queue_bytes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let after_crash = stale_ids(&state, &store, &org).await;
+        catch_up(&state, &org, 32).await.expect("catch-up");
+        let caught_up = source_seq(&state, &store, &org, id).await;
+        reset_coalescing();
+        assert!(
+            pending.is_empty(),
+            "a queued update keeps the entry out of the backlog: {pending:?}"
+        );
+        assert_eq!(
+            after_crash,
+            vec![id.clone()],
+            "after a crash the entry is stale"
+        );
+        assert_eq!(caught_up, Some(i64::from(idx)), "the catch-up rebuilt it");
+    }
+
+    /// 0.6.18 HF-flush-bound (hub-perf-lead, hff13): at most
+    /// ENTRY_UPDATES_AT_ONCE (2) live-append entry updates run at once,
+    /// however many sessions append.
+    ///
+    /// Here six sessions append together and each update holds its permit
+    /// 300 ms longer than its work: the most at once is 2 (and 2 were).
+    ///
+    /// Revert check: no permit, and more than 2 run at once.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn at_most_two_entry_updates_run_at_once() {
+        reset_coalescing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _store, org, ids) = current_entries(dir.path(), "7a0c5e4e", 6).await;
+        ENTRY_UPDATE_DELAY_MS.store(300, std::sync::atomic::Ordering::Relaxed);
+        for id in &ids {
+            let idx = read_recording(
+                &events_ahr_path(dir.path(), id),
+                None,
+                &mut IndexAccumulator::default(),
+            )
+            .expect("recording")
+                + 1;
+            live_append(&state, dir.path(), &org, id, idx).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while ids.iter().any(|id| state.session_index.append_queued(id))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        ENTRY_UPDATE_DELAY_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let peak = state
+            .session_index
+            .entry_update_work
+            .peak
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak <= ENTRY_UPDATES_AT_ONCE,
+            "at most 2 whole-entry updates at once: {peak}"
+        );
+        assert_eq!(peak, ENTRY_UPDATES_AT_ONCE, "the six updates overlapped");
+    }
+
+    /// 0.6.18 HF-flush-bound: an append is acknowledged without waiting for
+    /// an update permit: the bound is on the flusher side only. With both
+    /// permits held and six sessions' updates waiting, queueing an append
+    /// still returns at once.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn appends_are_acknowledged_at_once_while_updates_wait_for_a_permit() {
+        reset_coalescing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, _store, org, ids) = current_entries(dir.path(), "7a0c5e4f", 6).await;
+        let held = state
+            .session_index
+            .entry_updates
+            .acquire_many(ENTRY_UPDATES_AT_ONCE as u32)
+            .await
+            .expect("permits");
+        let mut slowest = Duration::ZERO;
+        for round in 1..=10u32 {
+            for id in &ids {
+                let idx = 100_000 + round;
+                let started = Instant::now();
+                queue_appended_frames(
+                    &state,
+                    &org,
+                    id,
+                    vec![log_frame(idx, 300, None)],
+                    u64::from(idx),
+                );
+                slowest = slowest.max(started.elapsed());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let waiting = state
+            .session_index
+            .entry_update_work
+            .peak
+            .load(std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        assert_eq!(waiting, 0, "every update waited for a permit");
+        assert!(
+            slowest < Duration::from_millis(50),
+            "an append queues at once while updates wait: slowest {slowest:?}"
+        );
+    }
+
+    /// 0.6.18 HF-flush-bound (hub-perf-lead, hff13 (a)): a flusher waiting
+    /// for an update permit holds no connection of history.sqlite's pool (4
+    /// connections): with both permits held and six sessions' updates
+    /// waiting, six reads of the store, at once, each get a connection well
+    /// within the pool's 10 s acquire timeout.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_flusher_waiting_for_a_permit_holds_no_history_connection() {
+        reset_coalescing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Production's store, with its own pool: the in-memory SDS8 store has
+        // no pool of its own, and a revert could hold nothing in it.
+        let (state, store, org, ids) = current_entries_in(dir.path(), "7a0c5e5a", 6, true).await;
+        assert!(
+            store.hold_connection_for_tests().await.is_some(),
+            "the test's store has a pool of its own to exhaust"
+        );
+        let held = state
+            .session_index
+            .entry_updates
+            .acquire_many(ENTRY_UPDATES_AT_ONCE as u32)
+            .await
+            .expect("permits");
+        for id in &ids {
+            queue_appended_frames(
+                &state,
+                &org,
+                id,
+                vec![log_frame(100_001, 300, None)],
+                100_001,
+            );
+        }
+        // Past the debounce: every flusher has taken its frames and waits.
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let taken: usize = ids.iter().map(|id| state.session_index.index_appends(id).0).sum();
+        let started = Instant::now();
+        let reads = futures::future::join_all(ids.iter().map(|id| {
+            let (state, store, org) = (state.clone(), Arc::clone(&store), org.clone());
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), source_seq(&state, &store, &org, id))
+                    .await
+            }
+        }))
+        .await;
+        let took = started.elapsed();
+        drop(held);
+        assert_eq!(
+            taken,
+            ids.len(),
+            "every flusher took its frames and waits for a permit"
+        );
+        assert!(
+            reads.iter().all(Result::is_ok),
+            "a flusher waiting for a permit holds no pooled connection: reads took {took:?}"
+        );
+    }
+
+    /// 0.6.18 HF-release-off-runtime (observability-mgr via hub-perf-lead,
+    /// hff13): a large release (freeing an entry's copies, many small blocks)
+    /// and the trim after it run on the blocking pool, so a runtime worker
+    /// stays on time. On hff12 a worker ran 14.8 s late while RSS fell.
+    ///
+    /// Here, on a one-worker runtime, a probe sleeps 10 ms at a time and
+    /// records how late it wakes while six million small strings are freed
+    /// and the heap trimmed: never 100 ms late.
+    ///
+    /// Revert check: the release runs on the calling worker, and the probe
+    /// wakes late by the whole release.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_large_release_and_trim_leave_the_runtime_on_time() {
+        let big: Vec<String> =
+            (0..6_000_000u32).map(|i| format!("blk{i:08}-pad-pad-pad")).collect();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let stop = Arc::clone(&stop);
+            tokio::spawn(async move {
+                let mut late = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let due = Instant::now() + Duration::from_millis(10);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    late = late.max(Instant::now().saturating_duration_since(due));
+                }
+                late
+            })
+        };
+        // Let the probe start.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        release_off_runtime(big, true).await;
+        let took = started.elapsed();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let late = probe.await.expect("probe");
+        assert!(
+            took >= Duration::from_millis(100),
+            "the release was heavy enough to matter: {took:?}"
+        );
+        assert!(
+            late < Duration::from_millis(100),
+            "a runtime worker stays under 100 ms late while a large release and trim run: \
+             {late:?} late, release {took:?}"
+        );
+    }
+
+    /// 0.6.18 HF-flush-coalesce on production's store (hub-perf-lead,
+    /// 2026-12-04): an entry in a file-backed history.sqlite pushed past the
+    /// 16 MiB coalescing size (the REAL threshold, not a test's) is seen as
+    /// large (Fts5HistoryStore::entry_bytes, its stored uncompressed_bytes),
+    /// and its live appends then coalesce to one deferred update per window.
+    /// If the store under-reported, coalescing would never engage on
+    /// production.
+    ///
+    /// Revert check: the history.sqlite store reports 0 bytes, and the entry
+    /// is not seen as large.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_large_history_sqlite_entry_is_seen_as_large_and_coalesces() {
+        set_coalescing_for_tests(
+            COALESCE_ENTRY_BYTES,
+            Duration::from_secs(3),
+            Duration::from_secs(60),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries_in(dir.path(), "7a0c5e8a", 1, true).await;
+        let id = &ids[0];
+        // Push the entry past 16 MiB of text: 9,000 log events of 2 KiB.
+        let writers = crate::ahr_events::AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let start = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording");
+        for chunk in 0..9u32 {
+            let batch: Vec<SessionEvent> = (1..=1_000u32)
+                .map(|i| {
+                    serde_json::from_slice(
+                        &log_frame(start + chunk * 1_000 + i, 2_100, None).payload,
+                    )
+                    .expect("event")
+                })
+                .collect();
+            writers.append_events(id, &batch).expect("recording");
+        }
+        writers.flush_session(id);
+        set_acknowledged(&state, dir.path(), id, None).await;
+        index_session_full(&state, &store, &org, id, true).await.expect("a large entry");
+        let bytes = store
+            .session_index_entry_bytes(&state.db, &org, id)
+            .await
+            .expect("entry bytes")
+            .unwrap_or(0);
+        let large = state
+            .session_index
+            .large_entries
+            .lock()
+            .expect("large")
+            .contains_key(id.as_str());
+        assert!(
+            bytes >= COALESCE_ENTRY_BYTES && large,
+            "a large history.sqlite entry is seen as large: entry_bytes {bytes}, marked large {large}"
+        );
+        // Its live appends coalesce: one update in 5.5 s with a 3 s window.
+        let mut idx = start + 9_000;
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_millis(5_500) {
+            idx += 1;
+            live_append(&state, dir.path(), &org, id, idx).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (updates, _) = state.session_index.index_appends(id);
+        flush_all_queued_appends(&state).await;
+        reset_coalescing();
+        assert_eq!(
+            updates, 1,
+            "one deferred update per window through history.sqlite: {updates}"
         );
     }
 }

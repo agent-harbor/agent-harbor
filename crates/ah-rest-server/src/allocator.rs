@@ -69,6 +69,30 @@ pub fn resident_bytes() -> Option<u64> {
     pages.checked_mul(page)
 }
 
+/// The process's anonymous resident memory in bytes (`RssAnon` of
+/// `/proc/self/status`, <https://man7.org/linux/man-pages/man5/proc_pid_status.5.html>),
+/// or `None` where that file or line does not exist: the heap, without the
+/// file-backed pages `resident_bytes` also counts.
+pub fn anonymous_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: u64 = status
+        .lines()
+        .find(|line| line.starts_with("RssAnon:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Resident and anonymous memory in MiB, for log lines (0 where unknown).
+pub fn memory_mib() -> (u64, u64) {
+    (
+        resident_bytes().unwrap_or(0) >> 20,
+        anonymous_bytes().unwrap_or(0) >> 20,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     /// How long one trim takes on a fragmented heap of ~2-3 GB of small
@@ -97,7 +121,10 @@ mod tests {
         }
         let started = std::time::Instant::now();
         let released = super::trim_freed_memory();
-        eprintln!("one trim over a fragmented heap took {:?} (released: {released})", started.elapsed());
+        eprintln!(
+            "one trim over a fragmented heap took {:?} (released: {released})",
+            started.elapsed()
+        );
         drop(blocks);
     }
 

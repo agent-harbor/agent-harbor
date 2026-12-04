@@ -414,6 +414,10 @@ struct HostFsState {
     starting_points: Vec<StartingPoint>,
 }
 
+// One per host-fs provider, built once: the size difference costs nothing.
+// Allowed for clippy 1.94's large_enum_variant, which the pre-commit hook
+// (touched packages and their dependents) met on the 0.6.18 hub hotfix line.
+#[allow(clippy::large_enum_variant)]
 enum HostFsMetadata {
     InMemory(Arc<Mutex<HostFsState>>),
     Persistent(StartingPointStore),

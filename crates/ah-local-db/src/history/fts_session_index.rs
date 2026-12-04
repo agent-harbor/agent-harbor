@@ -390,6 +390,20 @@ fn in_backlog(
     }
 }
 
+/// Drop `value` on the blocking pool when a runtime is there (0.6.18
+/// HF-release-off-runtime): an entry decoded and merged for a live update
+/// is two whole copies of it (up to tens of MB of small blocks), and
+/// freeing them on a runtime worker stalled it on production (hff12: a
+/// worker 14.8 s late while RSS fell). Without a runtime it drops here.
+fn drop_off_runtime<T: Send + 'static>(value: T) {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn_blocking(move || drop(value));
+        }
+        Err(_) => drop(value),
+    }
+}
+
 impl Fts5HistoryStore {
     /// Render the entry `doc` describes, without touching a database (see
     /// `EncryptedChatHistoryStore::prepare_session_index`). The segments are
@@ -621,9 +635,13 @@ impl Fts5HistoryStore {
                     })
                     .await;
                     tx.finish(result).await?;
+                    drop_off_runtime((stored, payload));
                     return Ok(SessionIndexAppendOutcome::Appended { added });
                 }
-                Err(ChatHistoryError::InvalidArgument(_)) => tx.rollback().await,
+                Err(ChatHistoryError::InvalidArgument(_)) => {
+                    tx.rollback().await;
+                    drop_off_runtime((stored, payload));
+                }
                 Err(other) => {
                     tx.rollback().await;
                     return Err(other);
@@ -678,6 +696,25 @@ impl Fts5HistoryStore {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.and_then(|row| row.try_get::<Option<i64>, _>("index_source_seq").ok().flatten()))
+    }
+
+    /// The stored size of the entry of `session_id` (its payload's
+    /// `uncompressed_bytes`), if it has one (0.6.18 HF-flush-coalesce).
+    pub(crate) async fn entry_bytes(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<u64>> {
+        let row = sqlx::query(
+            "SELECT uncompressed_bytes FROM chat_sessions WHERE session_id = ? AND org_id = ?",
+        )
+        .bind(session_id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .and_then(|row| row.try_get::<i64, _>("uncompressed_bytes").ok())
+            .and_then(|bytes| u64::try_from(bytes).ok()))
     }
 
     /// The backlog (see `EncryptedChatHistoryStore::session_index_backlog_scoped`),

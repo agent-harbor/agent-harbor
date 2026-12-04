@@ -640,6 +640,31 @@ pub trait SessionIndexStore: Send + Sync {
         session_id: &str,
     ) -> ChatHistoryResult<Option<i64>>;
 
+    /// The size of the entry of `session_id` as stored (its payload's
+    /// `uncompressed_bytes`, a plaintext column), if it has an entry; `None`
+    /// as well where a store does not keep it. A server coalesces the live
+    /// updates of a large entry (0.6.18 HF-flush-coalesce). A store that
+    /// keeps its entries in `db` opens its own tenant transaction there; one
+    /// with its own pool (`history.sqlite`) takes no connection of `db`, so
+    /// asking costs the server's main pool nothing.
+    async fn session_index_entry_bytes(
+        &self,
+        db: &crate::Database,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<u64>> {
+        let _ = (db, org_id, session_id);
+        Ok(None)
+    }
+
+    /// Tests only: a connection of the store's own pool, held by the caller
+    /// (`history.sqlite`'s; `None` for a store without one). A revert check
+    /// takes one where a server must not hold it.
+    #[doc(hidden)]
+    async fn hold_connection_for_tests(&self) -> Option<sqlx::pool::PoolConnection<sqlx::Any>> {
+        None
+    }
+
     /// [`EncryptedChatHistoryStore::session_index_backlog_scoped`].
     async fn session_index_backlog_scoped(
         &self,
@@ -776,6 +801,27 @@ impl SessionIndexStore for EncryptedChatHistoryStore {
         Ok(row.and_then(|row| row.try_get::<Option<i64>, _>("index_source_seq").ok().flatten()))
     }
 
+    async fn session_index_entry_bytes(
+        &self,
+        db: &crate::Database,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<u64>> {
+        let mut tx = db.begin_tenant_tx(org_id).await.map_err(|error| match error {
+            crate::Error::Database(error) => ChatHistoryError::Database(error),
+            other => ChatHistoryError::DatabaseOpen(other.to_string()),
+        })?;
+        let sql = crate::dialect::portable_conn(
+            tx.as_mut(),
+            "SELECT uncompressed_bytes FROM chat_sessions WHERE session_id = ? AND org_id = ?",
+        );
+        let row = sqlx::query(&sql).bind(session_id).bind(org_id).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row
+            .and_then(|row| row.try_get::<i64, _>("uncompressed_bytes").ok())
+            .and_then(|bytes| u64::try_from(bytes).ok()))
+    }
+
     async fn session_index_backlog_scoped(
         &self,
         conn: &mut sqlx::AnyConnection,
@@ -885,6 +931,19 @@ impl SessionIndexStore for super::Fts5HistoryStore {
         session_id: &str,
     ) -> ChatHistoryResult<Option<i64>> {
         self.entry_source_seq(org_id, session_id).await
+    }
+
+    async fn session_index_entry_bytes(
+        &self,
+        _db: &crate::Database,
+        org_id: &str,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<u64>> {
+        self.entry_bytes(org_id, session_id).await
+    }
+
+    async fn hold_connection_for_tests(&self) -> Option<sqlx::pool::PoolConnection<sqlx::Any>> {
+        self.pool().acquire().await.ok()
     }
 
     async fn session_index_backlog_scoped(

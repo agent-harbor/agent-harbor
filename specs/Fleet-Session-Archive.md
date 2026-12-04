@@ -1163,6 +1163,103 @@ stores, searches and excerpts entries).
   drop is logged at INFO with its session and bytes. Other sessions' queued
   frames are untouched. Test: `crossing_the_append_queue_cap_drops_only_that_sessions_frames`.
 
+  <!-- cspell:ignore entrys -->
+
+  **Live-append updates of large entries are coalesced and bounded (0.6.18
+  HF-flush-coalesce, HF-flush-bound).** A live append's update of an entry
+  decrypts, merges, reseals and re-tokenizes the WHOLE entry (until the
+  index rows are append-only). For an entry at its text bound that costs
+  about 14 times its 16 MiB of text per update, for an append that adds no
+  text: past the bound an event only moves the newest event the entry
+  holds, its times and its URLs (up to 4,096). Measured (2026-12-04, debug
+  build): one session appending every 100 ms to a capped entry, +227 MiB
+  resident; six, +359 MiB.
+  - _Coalesced._ An entry whose stored payload holds at least 16 MiB
+    (`COALESCE_ENTRY_BYTES`, the stored `uncompressed_bytes`, read after
+    each update and each rebuild) is "large". A large entry's live-append
+    frames wait in the queue and update it at most once per 5 minutes
+    (`COALESCE_WINDOW`), all of them in one update; sooner when the session
+    goes idle (no frame for 60 s, `COALESCE_IDLE`), which covers a session
+    that ends without a finalize. A finalize's rebuild covers a session
+    that ends: it reads the whole recording and then adds the queued
+    frames. A graceful shutdown adds every queued frame before the server
+    exits. A search's and an excerpt's flush leave a large entry's frames
+    queued (its text cannot grow), so its URLs and newest event may be up
+    to 5 minutes behind; and their catch-up skips a large entry whose
+    update is queued, which is current within the window, instead of
+    rebuilding it. After a crash the queue is gone: the entry is older
+    than its recording, and the next search's catch-up rebuilds it. A
+    server learns that an entry is large at its first update or rebuild
+    after it starts. Each live-append update of a large entry is logged at
+    INFO ('a large entry took a live-append update': session, entry bytes,
+    frames, update ms, resident and anonymous MiB after). It is not followed
+    by a trim: glibc's `malloc_trim` locks each arena while it walks it, so
+    with two arenas a long trim stalls every allocating thread, and a trim
+    per update would multiply that.
+  - _Off the runtime (0.6.18 HF-release-off-runtime)._ Freeing a whole
+    entry's copies (tens of MB of small blocks) and trimming the heap run
+    on the blocking pool, never on a runtime worker: the prepared entry
+    after a rebuild's write, the decoded and merged copies after a live
+    update (`history.sqlite`'s store), and the trim after a rebuild of at
+    least 8 MiB of text, whose time is logged ('gave a rebuild's freed
+    memory back', trim_ms, anonymous MiB before and after). On hff12 a
+    runtime worker ran 14.8 s late while the hub's memory fell from 7.82 to
+    2.49 GB (2026-12-04, observability-mgr). Test:
+    `a_large_release_and_trim_leave_the_runtime_on_time`. The decryption
+    and merge of a live update still run on a runtime worker (Build H, with
+    the known gap below).
+  - _Known gap (Build H)._ The history store's update reads and decrypts
+    the stored entry and builds the merged one BEFORE it takes the write
+    transaction (`append_entry`), so an update waiting for SQLite's writer
+    holds two whole copies of its entry: on production (2026-12-04, hff12)
+    every live session's flusher waited so behind a rebuild's 7-11 minute
+    hold, and the hub's anonymous memory climbed ~0.5 GB/min to 7.4 GB,
+    falling back once the hold ended. The permits above bound how many
+    wait so (2). The fix is to take the write transaction first, then read,
+    merge and write inside it (or re-read inside it after a lock-free
+    build): no copy then waits for the lock, at the cost of holding the
+    writer while one entry is decrypted, merged, resealed and re-tokenized
+    (hundreds of ms for a capped entry), which every other writer waits
+    behind instead.
+  - _Queued frames meanwhile._ While updates wait for a permit, their
+    sessions' frames wait in the live-append queue, bounded by
+    `APPEND_QUEUE_MAX_BYTES` (256 MiB across sessions, above): past it a
+    session's frames are dropped and one rebuild of its entry is scheduled
+    (`crossing_the_append_queue_cap_drops_only_that_sessions_frames`), and
+    an entry left behind is older than its recording, so a search's
+    catch-up rebuilds it.
+  - _Evidence._ 'A rebuild held the rebuild turn for over a minute' also
+    carries the resident and anonymous MiB before the rebuild, after it,
+    and after its trim, so a memory swing can be split between rebuilds
+    and live-append updates (0.6.18 HF-memory-evidence).
+  - _Bounded._ At most 2 entry updates of live appends run at once
+    (`ENTRY_UPDATES_AT_ONCE`), the rest wait on the flusher side: an
+    append is acknowledged without waiting, as before. The order is the
+    rebuild turn first, then an update permit: a rebuild, holding the turn,
+    takes a permit to add the frames queued while it ran; an update never
+    waits for the turn while it holds a permit (it releases it before it
+    schedules or builds a missing entry). A flusher waiting for a permit holds no
+    connection of `history.sqlite`'s pool (4 connections): it takes the
+    permit first and the store acquires a connection inside the update;
+    otherwise six waiting flushers would leave every other caller to time
+    out on the pool.
+  - _Counted._ `ah_hub_history_pool_timeouts_total{caller}` counts the
+    operations that found no pooled connection of `history.sqlite` within
+    its acquire timeout (10 s), by caller: `append` (a live append's entry
+    update, by its flusher; the request itself only queues), `rebuild`, `reindex`, `upgrade` and `search` (searches and
+    excerpts); `ah_hub_history_write_failures_total` gives them the cause
+    `pool`. On production (hff12, 2026-12-04) about 6 entry updates a
+    minute failed so, most on the pool, none naming who held it.
+  - Tests: `a_large_entry_takes_one_deferred_update_per_window`,
+    `a_large_entrys_pending_update_is_flushed_when_the_session_goes_idle`,
+    `a_graceful_shutdown_flushes_pending_updates`,
+    `a_large_entrys_pending_update_is_lost_in_a_crash_and_the_catch_up_rebuilds_it`,
+    `at_most_two_entry_updates_run_at_once`,
+    `a_flusher_waiting_for_a_permit_holds_no_history_connection`,
+    `a_large_history_sqlite_entry_is_seen_as_large_and_coalesces` (on a
+    file-backed `history.sqlite`, production's store),
+    `appends_are_acknowledged_at_once_while_updates_wait_for_a_permit`.
+
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key
   storage is configured; a server built from `ServerConfig::default()` (tests,
