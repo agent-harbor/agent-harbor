@@ -112,19 +112,41 @@ impl Fixture {
     /// The server on `bind_addr` with `[llm-proxy] allow-plain-http` set to
     /// `allow_plain_http`; its URL names the bound address.
     async fn start_on(bind_addr: std::net::SocketAddr, allow_plain_http: bool) -> Self {
-        Self::start_on_configured(bind_addr, allow_plain_http, |_| {}).await
+        Self::start_on_configured(bind_addr, allow_plain_http, |_| {}, None).await
     }
 
     /// [`Self::start`] with `adjust` applied to the server's configuration
     /// (a `[llm-proxy]` setting a test turns on), kept across [`Self::restart`].
     async fn start_configured(adjust: impl FnOnce(&mut ServerConfig)) -> Self {
-        Self::start_on_configured("127.0.0.1:0".parse().expect("bind addr"), false, adjust).await
+        Self::start_on_configured(
+            "127.0.0.1:0".parse().expect("bind addr"),
+            false,
+            adjust,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start_configured`] over `database` (a PostgreSQL hub database,
+    /// say), kept across [`Self::restart`].
+    async fn start_on_database(
+        adjust: impl FnOnce(&mut ServerConfig),
+        database: Arc<ah_local_db::Database>,
+    ) -> Self {
+        Self::start_on_configured(
+            "127.0.0.1:0".parse().expect("bind addr"),
+            false,
+            adjust,
+            Some(database),
+        )
+        .await
     }
 
     async fn start_on_configured(
         bind_addr: std::net::SocketAddr,
         allow_plain_http: bool,
         adjust: impl FnOnce(&mut ServerConfig),
+        database: Option<Arc<ah_local_db::Database>>,
     ) -> Self {
         let owner_key = random_secret("owner-key");
         let alice_key = random_secret("alice-key");
@@ -153,7 +175,15 @@ impl Fixture {
         // its main pool (`Database::read_pool`), so a writer holding the write
         // lock leaves the reads a usage post makes first free. On an
         // in-memory database one pool serves both.
-        let (harness, db_dir) = if config.llm_proxy_persist_usage {
+        let (harness, db_dir) = if let Some(db) = database {
+            let harness = RestHarness::start_with_config_and_database(
+                Arc::new(TestTaskController::new()),
+                config.clone(),
+                db,
+            )
+            .await;
+            (harness, None)
+        } else if config.llm_proxy_persist_usage {
             let dir = Arc::new(tempfile::tempdir().expect("temp dir"));
             let db = Arc::new(
                 ah_local_db::Database::open_sqlite_path(
@@ -3150,4 +3180,320 @@ async fn stored_usage_records_expire_after_the_retention_bound() {
         1,
         "another session's rows stay"
     );
+}
+
+/// A hub database on PostgreSQL as the open server runs on it
+/// (single-owner PostgreSQL mode): a fresh database owned by a fresh ordinary
+/// role (`NOSUPERUSER NOBYPASSRLS`), so no superuser right hides a privilege
+/// the server's own role lacks. The cluster's superuser URL is
+/// `DATABASE_URL` (`scripts/with-ephemeral-postgres.sh`); PostgreSQL is
+/// mandatory, and its absence fails the test rather than skipping half of it.
+struct OwnedPostgres {
+    name: String,
+    /// The URL the hub connects with, as the owner role.
+    url: String,
+}
+
+impl OwnedPostgres {
+    fn admin_url() -> String {
+        let url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must name the ephemeral PostgreSQL the test recipes provide; \
+             refusing a vacuous pass",
+        );
+        assert!(
+            url.starts_with("postgres"),
+            "DATABASE_URL must be PostgreSQL, got {url}"
+        );
+        url
+    }
+
+    async fn connect(url: &str) -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        sqlx::any::AnyPoolOptions::new()
+            .max_connections(2)
+            .acquire_timeout(std::time::Duration::from_secs(20))
+            .connect(url)
+            .await
+            .unwrap_or_else(|error| panic!("connect to {url}: {error}"))
+    }
+
+    /// A pool of its own on `url` (SQLite or PostgreSQL).
+    async fn connect_any(url: &str) -> sqlx::AnyPool {
+        Self::connect(url).await
+    }
+
+    async fn create() -> Self {
+        let admin_url = Self::admin_url();
+        let name = format!("hub_{}", uuid::Uuid::new_v4().simple());
+        let admin = Self::connect(&admin_url).await;
+        for statement in [
+            format!("CREATE ROLE {name} LOGIN NOSUPERUSER NOBYPASSRLS"),
+            format!("CREATE DATABASE {name} OWNER {name}"),
+        ] {
+            sqlx::query(&statement).execute(&admin).await.expect(&statement);
+        }
+        admin.close().await;
+        let authority = admin_url
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('@'))
+            .and_then(|(_, rest)| rest.split_once('/'))
+            .map(|(authority, _)| authority.to_string())
+            .expect("DATABASE_URL has the shape postgres://user@host:port/db");
+        Self {
+            url: format!("postgres://{name}@{authority}/{name}"),
+            name,
+        }
+    }
+
+    async fn drop_it(&self) {
+        let admin = Self::connect(&Self::admin_url()).await;
+        let _ = sqlx::query(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ))
+        .execute(&admin)
+        .await;
+        let _ = sqlx::query(&format!("DROP ROLE IF EXISTS {}", self.name)).execute(&admin).await;
+    }
+}
+
+/// The stored usage rows of `session` read through `pool`, a connection of
+/// its own (not the hub's), as `request_id` in the reading order.
+async fn rows_seen_elsewhere(pool: &sqlx::AnyPool, session: &str) -> Vec<String> {
+    let sql = ah_local_db::dialect::portable(
+        pool,
+        "SELECT request_id FROM llm_proxy_usage_records WHERE ah_session_id = ? \
+         ORDER BY request_id",
+    )
+    .await
+    .expect("portable SQL");
+    sqlx::query_scalar::<sqlx::Any, String>(&sql)
+        .bind(session)
+        .fetch_all(pool)
+        .await
+        .expect("read the rows from a second connection")
+}
+
+/// LRC-AREQ7 on both database backends (M2g; hub-ha's PostgreSQL check): the
+/// real hub with `llm-proxy.persist-usage` on, over a SQLite file and over
+/// PostgreSQL in the open server's own mode (single-owner, the database owned
+/// by an ordinary role, `Database::open_single_owner_postgres`). On each:
+///
+/// 1. one post carrying the same request twice and a later re-post of two of
+///    its records add each row once (the batched
+///    `INSERT … ON CONFLICT DO NOTHING`), and both posts are answered as taken;
+/// 2. when a post returns `200` its rows are readable from a connection of the
+///    test's own (committed before the answer);
+/// 3. after a restart, the owner's stream carries the rows by capture session
+///    then `seq`, a record without `seq` after the numbered ones of its
+///    capture session, then the live record;
+/// 4. the retention sweep deletes the rows past the bound, and a session's
+///    delete removes its rows alone;
+/// 5. all of it on the HA hub's path (hub-ha, FHA-M10): PostgreSQL is opened
+///    with `Database::open_single_owner_postgres`, what `AH_HUB_POSTGRES_URL`
+///    selects (`ensure_no_hosted_security_layer`, the migrations and
+///    `SingleOwnerTenantContext`), as a role that owns the database and is
+///    neither superuser nor `BYPASSRLS`; the batch, the replay and the sweep
+///    all run through it.
+///
+/// SQLite sorts a NULL `seq` first and PostgreSQL's ascending order sorts it
+/// last; the reading query orders it explicitly (unnumbered last), which
+/// item 3 holds on both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_usage_records_behave_the_same_on_both_backends() {
+    let mut log = TestLog::new("stored_usage_records_behave_the_same_on_both_backends");
+    let sqlite_dir = tempfile::tempdir().expect("temp dir");
+    let sqlite_path = sqlite_dir.path().join("hub.sqlite");
+    let postgres = OwnedPostgres::create().await;
+    let backends: Vec<(&str, Arc<ah_local_db::Database>, String)> = vec![
+        (
+            "sqlite",
+            Arc::new(
+                ah_local_db::Database::open_sqlite_path(
+                    &sqlite_path,
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .expect("open SQLite"),
+            ),
+            format!("sqlite://{}?mode=rw", sqlite_path.display()),
+        ),
+        (
+            "postgres",
+            Arc::new(
+                ah_local_db::Database::open_single_owner_postgres(
+                    &postgres.url,
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .expect("open the owner's PostgreSQL in single-owner mode"),
+            ),
+            postgres.url.clone(),
+        ),
+    ];
+    for (backend, db, url) in backends {
+        let elsewhere = OwnedPostgres::connect_any(&url).await;
+        let fx = Fixture::start_on_database(
+            |config| config.llm_proxy_persist_usage = true,
+            Arc::clone(&db),
+        )
+        .await;
+        let service = usage_writer(&fx).await;
+        let device = device_id();
+        let token = fx.issue_device_token(&fx.alice_key, &device).await["token"]
+            .as_str()
+            .expect("token")
+            .to_string();
+        let session = format!("ses-backends-{backend}-{}", uuid::Uuid::new_v4());
+        let item = |request: &str, capture: &str, seq: Option<u64>| {
+            let mut item = usage_item(&session, &device, &token, Some(request));
+            item["capture_session_id"] = json!(capture);
+            if let Some(seq) = seq {
+                item["seq"] = json!(seq);
+            }
+            item
+        };
+
+        let counts = post_usage_items(
+            &fx,
+            &service,
+            vec![usage_item(&session, &device, &token, None)],
+        )
+        .await;
+        assert_eq!(
+            counts,
+            (json!(1), json!(0)),
+            "{backend}: the opening notice"
+        );
+        // (1, 2) The same request twice in one post; numbered and unnumbered
+        // records of two capture sessions, out of order.
+        let batch = vec![
+            item("req_a2", "csA", Some(2)),
+            item("req_b1", "csB", Some(1)),
+            item("req_anon", "csA", None),
+            item("req_a1", "csA", Some(1)),
+            item("req_a1", "csA", Some(1)),
+        ];
+        let counts = post_usage_items(&fx, &service, batch).await;
+        assert_eq!(
+            counts,
+            (json!(5), json!(0)),
+            "{backend}: all taken, the repeat included"
+        );
+        let rows = rows_seen_elsewhere(&elsewhere, &session).await;
+        log.line(format!(
+            "{backend}: rows seen elsewhere after the answer: {rows:?}"
+        ));
+        assert_eq!(
+            rows,
+            ["req_a1", "req_a2", "req_anon", "req_b1"],
+            "{backend}: committed before the answer, each request once"
+        );
+        let counts = post_usage_items(
+            &fx,
+            &service,
+            vec![
+                item("req_a1", "csA", Some(1)),
+                item("req_b1", "csB", Some(1)),
+            ],
+        )
+        .await;
+        assert_eq!(
+            counts,
+            (json!(2), json!(0)),
+            "{backend}: a re-post is taken"
+        );
+        assert_eq!(
+            rows_seen_elsewhere(&elsewhere, &session).await.len(),
+            4,
+            "{backend}: a re-post adds no row"
+        );
+
+        // (3) The reading order after a restart.
+        let fx = fx.restart().await;
+        let stream = open_session_events(&fx, &fx.alice_key, &session).await;
+        assert_eq!(
+            stream.status(),
+            StatusCode::OK,
+            "{backend}: the owner's stream"
+        );
+        let counts = post_usage_items(&fx, &service, vec![item("req_live", "csB", Some(2))]).await;
+        assert_eq!(counts, (json!(1), json!(0)), "{backend}: the live record");
+        let text = read_records(stream.bytes_stream(), &["req_live"])
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: {error}"));
+        log.line(format!("{backend}: stream: {text}"));
+        let order: Vec<String> = ["req_a1", "req_a2", "req_anon", "req_b1", "req_live"]
+            .iter()
+            .map(|id| id.to_string())
+            .collect();
+        let at = positions(&text, &order);
+        assert!(
+            at.windows(2).all(|pair| pair[0] < pair[1]),
+            "{backend}: by capture session, then seq, unnumbered last, then live: {at:?} {text}"
+        );
+
+        // (4) The sweep and a session's delete.
+        let pool = db.pool();
+        let swept = ah_rest_server::proxy_usage::sweep_stored_usage(
+            pool,
+            std::num::NonZeroU32::new(1).expect("1"),
+            chrono::Utc::now().timestamp_millis() - 1,
+        )
+        .await
+        .expect("sweep");
+        assert_eq!(swept, 0, "{backend}: nothing within the bound is swept");
+        let other = format!("ses-other-{backend}-{}", uuid::Uuid::new_v4());
+        let mut tx = pool.begin().await.expect("begin");
+        ah_local_db::ProxyUsageRecordStore::insert_new(
+            &mut tx,
+            &[ah_local_db::StoredUsageRecord {
+                org_id: "org-sweep".to_string(),
+                ah_session_id: other.clone(),
+                request_id: "req_old".to_string(),
+                seq: Some(1),
+                capture_session_id: "csO".to_string(),
+                user_id: Some("alice".to_string()),
+                device_id: device.clone(),
+                record_json: "{}".to_string(),
+                written_at_ms: chrono::Utc::now().timestamp_millis() - 3 * 24 * 60 * 60 * 1000,
+            }],
+        )
+        .await
+        .expect("an old row");
+        tx.commit().await.expect("commit");
+        let swept = ah_rest_server::proxy_usage::sweep_stored_usage(
+            pool,
+            std::num::NonZeroU32::new(1).expect("1"),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .expect("sweep");
+        assert_eq!(swept, 1, "{backend}: the row three days old");
+        assert!(rows_seen_elsewhere(&elsewhere, &other).await.is_empty());
+        // The organization the hub stored the rows under (the service
+        // token's).
+        let org_sql = ah_local_db::dialect::portable(
+            &elsewhere,
+            "SELECT org_id FROM llm_proxy_usage_records WHERE ah_session_id = ? LIMIT 1",
+        )
+        .await
+        .expect("portable SQL");
+        let org: String = sqlx::query_scalar::<sqlx::Any, String>(&org_sql)
+            .bind(&session)
+            .fetch_one(&elsewhere)
+            .await
+            .expect("the session's organization");
+        let deleted = ah_local_db::ProxyUsageRecordStore::new(pool)
+            .delete_session(&org, &session)
+            .await
+            .expect("delete the session's rows");
+        assert_eq!(
+            deleted, 5,
+            "{backend}: the session's rows, the live one included"
+        );
+        assert!(rows_seen_elsewhere(&elsewhere, &session).await.is_empty());
+        elsewhere.close().await;
+    }
+    postgres.drop_it().await;
 }
