@@ -1069,9 +1069,11 @@ FeedbackExploration
 → 200 FeedbackResponse   (the request, carrying the stored exploration)
 ```
 
-Only an `options` request can be explored: its options are the candidate
-answers, which is what makes "the answer excludes this direction" decidable.
-Every write is checked before it is stored:
+Only an `options` request with top-level `options` can be explored: its
+options are the candidate answers, which is what makes "the answer excludes
+this direction" decidable. A request that asks `questions` cannot be explored,
+because it has no top-level options to explore; every write of an exploration
+for it is refused (`400`). Every write is checked before it is stored:
 
 - **Against the request** (`400`). Every explored answer is one of the request's
   options, answer and session ids are distinct, an `exploring` or `kept` answer
