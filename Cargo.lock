@@ -1571,6 +1571,7 @@ dependencies = [
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",
@@ -5382,6 +5383,21 @@ name = "ah-unix-image"
 version = "0.6.18"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "ah-url-handler"
+version = "0.6.18"
+dependencies = [
+ "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
