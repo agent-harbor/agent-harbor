@@ -1,5 +1,5 @@
 {
-  "protocol": "1.7",
+  "protocol": "1.8",
   "interfaces": {
     "ci.provider": "1",
     "forge.provider": "1"
@@ -10,7 +10,7 @@
     "activity-feed",
     "slot"
   ],
-  "schema_sha256": "26a1d5db833057ce5e23b6f7e9cb69ea3f086b24a287e7d385eb37cea90b15c0",
+  "schema_sha256": "677224aa8986112024d36956ffa640b43c13df5da6d3ca55d7d5deedff1a8d81",
   "goldens": {
     "contribution_close_viewer": "6414c0ce15218cf0c663fb79571cd903fa6a990cae1f102227688e7818c2789a",
     "contribution_event": "c3734747daef7d633244600d6a110abc7cbfd5b98f646bfab7d4b99301474df1",
@@ -31,7 +31,12 @@
     "panels_register": "04aa78923008a622ed0c9234a00783dcaacae4cc6e54ee5c6cda965238f41f11",
     "panels_register_span": "9483db67eb9e06cc88bc5a55126a4d96b742381a99dd077b03252e51885cdb92",
     "plugin_options": "ccffe5a6506c6c8ce36f677d8ba1f4e7bfa9cbd70a771c102f155887e7bfe7e7",
+    "repositories_changed": "8c29f36c56dfa87fd147336302e49be83b48cc228faad42da6e2191e852943ed",
+    "repositories_compare": "4c8c7c7c8857743bf39b338c3dae099da0e59e1b978218c263229c4c60dd1e3d",
+    "repositories_compare_result": "5b644643bf9749535ff16fda48e05c56d8e46bc9f828d14517d9133b18866e55",
+    "repositories_compare_result_refused": "3a4d03fa0c215297266345c8fefe010e1919a1bae8503a3a8a4351e22ae0fdbe",
     "repositories_query": "d71c65b045275a5513c68785df1895f393336ed860bd5d76a3f55526a1fae2b5",
+    "repositories_query_prefix": "72ee81015cdd31d968055e8d12d4ca69e6147f07442d9ca56649f222d7cbad4b",
     "repositories_register": "3fc4d9a83993d0e5dbd6739aff96c77d1f9e44b005814bc379547ff4fcf7a5d7",
     "repositories_register_result": "146fd533ad87969292c50a06bd4135c730583d61ab9560859239528f8217cce6",
     "repositories_register_result_refused": "06def724fa45e36cf1d0a772ac6729a72315f2cdd3f213ad4f6fe2c4e890c003",

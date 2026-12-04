@@ -58,7 +58,7 @@ fn config(dir: &Path, enabled: bool) -> PathBuf {
         format!(
             "[tui.status-bar]\n\
              template = \"{{halts}} {{{WIDGET}}} {{spacer}} {{context}}\"\n\
-             drop-order = [\"{WIDGET}\", \"cost\"]\n\
+             template-activity = \"{{cost}} {{spacer}} {{{WIDGET}:7}}\"\n\
              [extensions.ci]\n\
              enabled = {enabled}\n"
         ),
@@ -107,8 +107,10 @@ fn an_undeclared_contributed_widget_is_a_warning_naming_the_file_key_and_widget(
     let found = warnings(&disabled, &store);
     assert_eq!(found.len(), 2, "{found:#?}");
     let file = disabled.display().to_string();
-    for (warning, key) in found.iter().zip(["tui.status-bar.template", "tui.status-bar.drop-order"])
-    {
+    for (warning, key) in found.iter().zip([
+        "tui.status-bar.template",
+        "tui.status-bar.template-activity",
+    ]) {
         assert!(
             warning.starts_with(&format!("warning: {file}: {key} ")),
             "{warning}"

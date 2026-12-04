@@ -1,0 +1,33 @@
+{
+  "input": {
+    "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+    "model": {
+      "providerID": "opencode",
+      "modelID": "big-pickle"
+    }
+  },
+  "output": {
+    "message": {
+      "id": "msg_23eb5a445001i7RY5CXmiv10sJ",
+      "role": "user",
+      "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+      "time": {
+        "created": 1796348421189
+      },
+      "agent": "build",
+      "model": {
+        "providerID": "opencode",
+        "modelID": "big-pickle"
+      }
+    },
+    "parts": [
+      {
+        "type": "text",
+        "text": "\"Use the bash tool to run exactly: echo ah-deny-me . If that tool call is blocked or fails, then use the bash tool to run exactly: echo hi . Then reply with one short sentence saying what happened, quoting any error you saw.\"",
+        "messageID": "msg_23eb5a445001i7RY5CXmiv10sJ",
+        "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+        "id": "prt_23eb5a44b001633K2id7nCvcO8"
+      }
+    ]
+  }
+}

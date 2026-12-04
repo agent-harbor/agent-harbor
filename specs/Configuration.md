@@ -340,6 +340,24 @@ installation that configures one account needs. `AH_MANAGED_CONFIG` is for a
 tool that cannot write there (Home Manager), which sets it both in the
 session environment and in the daemon's service environment.
 
+#### Host layers under a test run
+
+The system file and the per-account managed file are the **host's**: on a
+fleet host its deployment writes them, and they declare the production
+server with the daemon's API key. Neither `AH_HOME` nor `HOME` moves them. So
+under a test run (`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a
+non-empty `AH_TEST_SUITE_RUN_ID`) the loader does not read the machine's
+real system file, nor the managed file derived from it
+(`config_core::paths::host_layers_withheld`). A test that wants a host layer
+points the system file into a temporary tree (the per-account managed path
+follows it) or names its managed file with `AH_MANAGED_CONFIG`, which is
+honoured as always. The test suite also points `AH_MANAGED_CONFIG` at a file
+that does not exist; this rule is what holds when a test scrubs `AH_*` from
+the `ah` it starts, since a scrub keeps `NEXTEST`. On 2026-12-03 test daemons
+that had lost the suite's variable that way signed in to the production hub
+with the host's API key and asked it to enroll the host's device
+(`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+
 ### Configuration Layers and Precedence
 
 Configuration values are resolved from multiple sources. Every source is a
@@ -711,6 +729,15 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     key is a ladder from `open` (the default) to `ask`: any scope may turn the
     confirmation on, and none can turn off a stricter value
     ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
+  - the security-critical `[agent-config]` values — `agent-config.hooks`,
+    `agent-config.permissions` (`allow`, `ask`, `deny`, `approval-mode`,
+    `strict`), `agent-config.env`, `agent-config.mcp-servers.<name>.command` and
+    `.url`, and `agent-config.commands.<name>.prompt` when it uses `!{…}`. A
+    repository or workspace layer may add `deny` and `ask` rules, choose a
+    stricter mode and turn `strict` on freely; its other values of these keys
+    need the user's consent, recorded in the store `branch.post-create` uses,
+    and under a third-party grant they are refused
+    ([Shared Agent Configuration § Security](Shared-Agent-Configuration/README.md#security)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -2016,6 +2043,48 @@ as `extensions`, and `ah config` warns of each one, naming the file and the
 key and saying to rename it; an entry that sets both keys is a fault of its
 layer. The old key is read for one release
 (`issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org`).
+
+### `[agent-config]` Section
+
+`[agent-config]` declares, once, the configuration that the third-party agents
+Agent Harbor launches share: slash commands, instructions and scoped rules,
+skills, MCP servers, subagents, lifecycle hooks, permission rules and the
+approval mode, model and reasoning effort, the session environment, context
+exclusion, telemetry, auto-memory, commit attribution and terminal
+presentation. At launch the effective values are translated into each agent's
+native form. The design, every key and its merge rule are in
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) (concept
+index there); this section does not restate them.
+
+```toml
+[agent-config.commands.review]
+description = "Review a file for correctness bugs"
+arguments = ["file", "focus"]
+prompt = "Review $file for correctness bugs. Focus on: $focus."
+```
+
+- **Scope.** Every key is task-scoped
+  ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)).
+- **Merge.** The section has its own merge, applied over every layer by
+  `ah_config_types::agent_config::resolve_agent_config` rather than by the
+  generic deep merge: named items are replaced whole by a higher layer's
+  definition and removed by `enabled = false`, some lists accumulate, and
+  permissions are monotonic
+  ([The model](Shared-Agent-Configuration/README.md#the-model)).
+- **Validation.** Names, prompt-template placeholders, permission-rule syntax,
+  neutral tool names and the enums are checked when a layer loads; a fault
+  names its key, and the layer is reported as
+  [a layer that does not load](#a-layer-that-does-not-load).
+- **Security.** Hooks, permissions, `env`, an MCP server's `command` and `url`,
+  and a command template using `!{…}` are security-critical (listed
+  [below](#security-critical-keys-and-the-monotonic-policy-floor)). A
+  repository or workspace layer's value of one needs the user's consent, as a
+  [`branch.post-create`](#branch-section) hook does
+  ([Security](Shared-Agent-Configuration/README.md#security)).
+  `ah config <key> --explain` names the layer each item came from, and
+  `ah config --explain-security` lists every such value and its consent state.
+- **CLI.** [`ah agent-config preview`](CLI/agent-config.md) and
+  `ah <agent> --show-agent-config` show what a launch delivers.
 
 ### `[manager]` Section
 
@@ -4649,10 +4718,13 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
-which today includes every task the REST server launches and every launch on a
-remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
-patterns to a proxy
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused.
+Every launch path derives the patterns from the session's own Extension selection
+and hands them to the session's proxy: the local launch and a task the REST server
+launches itself do so; as of 2026-11-30 a task an image starting point hands off,
+a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
+Extension set refuse such connectors instead, until their hand-off delivers the
+selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the
@@ -5152,6 +5224,13 @@ approval-inputs = [
 ### Sandbox Configuration
 
 Control Linux local sandboxing behavior and resource limits. These options apply to `ah sandbox` commands.
+
+Every sandbox setting follows the approved sandbox principles: tool
+neutrality, under which integrations that change behaviour (a resource
+governor, for example) are opt‑in, configured through generic settings with
+presets for well‑known systems; and the principle that the sandbox never
+blocks development progress
+([Agent Harbor Sandboxing Strategies § Principles](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#principles)).
 
 TOML keys (top-level section):
 

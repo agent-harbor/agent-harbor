@@ -177,7 +177,8 @@ Two ways, chosen per branch. The policy is metacraft-dev-guidelines
   host with no hub session behind it, which only the queue's `--remote-notify`
   route reaches (it warns). With no hub named it refuses; `--unverified`
   skips the check. A manager handle gets a copy of any notice the session
-  certainly missed, or that was left in its composer without being submitted.
+  certainly missed, or that stayed in its composer, not submitted, after the queue
+  pressed Enter on its pane (up to three times).
   A notice is one line. It goes first to the handle's window through
   `fleet-campaign send`, which submits it and confirms that. `ah` (the
   host's daemon, or the hub) is tried only when that typed nothing, and the

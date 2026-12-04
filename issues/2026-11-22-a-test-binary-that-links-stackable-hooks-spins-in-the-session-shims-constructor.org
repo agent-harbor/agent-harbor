@@ -99,3 +99,41 @@
   links the crate under a preloaded copy, and should fail with the copy
   detection reverted. Running the crate's own tests inside a session
   should then finish.
+
+* Also observed 2026-12-04: still spins under the 0.6.19 shim
+
+  Re-measured on nixos-ci-bare-001 on a plain build of =origin/agents=
+  =90f39781cc= (=cargo build --tests -p stackable-hooks=, built without the
+  session shim), run from a session whose =LD_PRELOAD= is the fleet shim
+  0.6.19 (=/nix/store/rvvr2dd3…-agent-harbor-cli-0.6.19/lib/libah_command_trace_shim.so=):
+
+  #+begin_example
+  timeout 20 stackable_hooks-5673f51cb72590d8 --list --format terse
+      # rc=124, nothing listed
+  timeout 20 env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 stackable_hooks-5673f51cb72590d8 --list --format terse
+      # rc=0, 25 lines
+  #+end_example
+
+  Under =strace -f=, the same crate's test binary built from the
+  =rq-ahsbx/monitor-blessed-daemon-v2= branch stops making system calls
+  right after its start-up =getrandom= and stays in state =R=.
+  =ptrace= attach is refused on this host, so no new stack was taken; the
+  shape matches the cores above. Found while running the blessed-daemon
+  tests, which now clear the preload with the leave marker for that
+  reason.
+
+  specs/Stackable-Hooks-Coordination-ABI.md (version 1, approved
+  2026-12-02) does not cover this process shape. Its "Terms" define a
+  participant as "a shared library that registers hooks through this ABI",
+  and § 4 counts participants as the objects that export
+  =__STACKABLE_PROPAGATION_REGISTRY=, with "the main program and the vDSO
+  ... excluded". An executable that links stackable-hooks statically still
+  defines and interposes =F= (the test binary exports =getpid=, =fcntl=,
+  …) but is neither a participant nor skipped as one, so § 4's "first
+  definition of =F=, in the loader's search order, that belongs to no
+  participant" finds the executable's own hook. The ABI should either say
+  that an executable must not interpose a hooked function while a
+  participant is loaded, or treat such an executable as a participant
+  (copy detection by symbol in the main program); the § 8 conformance
+  suite then needs the case "an executable that links the crate, under a
+  preloaded participant".

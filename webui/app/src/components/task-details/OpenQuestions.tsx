@@ -103,87 +103,128 @@ export function OpenQuestions(props: OpenQuestionsProps): JSX.Element {
         {...(props.manager ? { rowExtras } : {})}
         focusFormOf={props.focusFormOf ?? null}
         {...(props.onFormFocused ? { onFormFocused: props.onFormFocused } : {})}
-        form={item => {
-          const respond = async (feedbackId: string, response: unknown) => {
-            if (await props.onRespond(feedbackId, response)) props.onOpen(null);
-          };
-          const state = () => props.manager?.(item());
-          const original = () =>
-            item().reframes ? originalQuestionOf(item(), props.questions) : undefined;
-          const note = () => {
-            const disposition = state()?.disposition;
-            return disposition?.kind === 'passed_on' || disposition?.kind === 'proposed'
-              ? disposition.reason
-              : undefined;
-          };
-          return (
-            <>
-              <Show when={props.error?.id === item().id}>
-                <p
-                  class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-2 py-2 text-xs text-status-error-text"
-                  role="alert"
-                  data-testid="feedback-request-error"
-                >
-                  The answer was not sent: {props.error?.message}
-                </p>
-              </Show>
-              {/* A passed-on item: the Manager's note, one plain line above the
-                  agent's question. */}
-              <Show when={note()}>{text => <ManagerNote note={text()} />}</Show>
-              {/* A reframed question: the original, collapsed, and the asking
-                  session (TDP-AREQ26). */}
-              <Show when={item().reframes}>
-                <ReframedOriginal
-                  asker={original() ? props.asker(original()!) : 'The agent'}
-                  question={original()?.question ?? props.originalText?.(item()) ?? ''}
-                  options={original()?.options}
-                />
-                {untrack(() => props.sessionView?.(item))}
-              </Show>
-              <div class="contents" data-question-controls="">
-                <Show when={item().id} keyed>
-                  <FeedbackResponse
-                    feedbackId={item().id}
-                    taskId={item().taskId}
-                    feedbackType={item().type}
-                    question={item().question}
-                    {...(item().options != null ? { options: item().options! } : {})}
-                    {...(item().questions != null ? { questions: item().questions! } : {})}
-                    {...(item().attachments != null ? { attachments: item().attachments! } : {})}
-                    {...(item().context != null ? { context: item().context } : {})}
-                    {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
-                    {...(item().links?.content != null
-                      ? { contentUrl: item().links!.content! }
-                      : {})}
-                    onRespond={respond}
-                    onCancel={() => props.onOpen(null)}
-                    {...(props.linkResolver
-                      ? {
-                          linkify: (text: string) =>
-                            linkDescription(props.linkResolver, item().sessionId, text),
-                        }
-                      : {})}
-                    {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
-                  />
-                </Show>
-              </div>
-              <Show when={state()?.proposal !== undefined}>
-                <div class="flex justify-end px-2 pb-2">
-                  <button
-                    type="button"
-                    class="btn btn-secondary btn-sm"
-                    data-testid="manager-send-draft"
-                    title="Send the Manager's proposed answer"
-                    onClick={() => void respond(item().id, state()!.proposal)}
-                  >
-                    Send draft
-                  </button>
-                </div>
-              </Show>
-            </>
-          );
-        }}
+        form={item => (
+          <FeedbackQuestionForm
+            item={item}
+            questions={props.questions}
+            asker={props.asker}
+            error={props.error}
+            respond={async (feedbackId, response) => {
+              if (await props.onRespond(feedbackId, response)) props.onOpen(null);
+            }}
+            onCancel={() => props.onOpen(null)}
+            {...(props.manager ? { manager: props.manager } : {})}
+            {...(props.originalText ? { originalText: props.originalText } : {})}
+            {...(props.sessionView ? { sessionView: props.sessionView } : {})}
+            {...(props.linkResolver ? { linkResolver: props.linkResolver } : {})}
+            {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
+          />
+        )}
       />
     </Show>
+  );
+}
+
+export interface FeedbackQuestionFormProps {
+  /** The question (a feedback request) the form answers. */
+  item: () => FeedbackResponseItem;
+  /** The open questions beside it (a reframed question's original is among them). */
+  questions: readonly FeedbackResponseItem[];
+  asker: (item: FeedbackResponseItem) => string;
+  /** An answer the server did not record: the question and why (FB-6). */
+  error: { id: string; message: string } | null;
+  /** Sends the answer. */
+  respond: (feedbackId: string, response: unknown) => Promise<void>;
+  onCancel?: () => void;
+  manager?: (item: FeedbackResponseItem) => ManagerQuestionState | undefined;
+  originalText?: (reframed: FeedbackResponseItem) => string | undefined;
+  sessionView?: (reframed: () => FeedbackResponseItem) => JSX.Element;
+  linkResolver?: DescriptionLinkResolver;
+  onOpenFileLink?: (target: LinkTarget) => void;
+}
+
+/**
+ * One question's form: the Manager's note on a passed-on question, a
+ * reframed question's original and asking session (TDP-AREQ26), the feedback
+ * form itself (`FeedbackResponse`, with the related-options matrix), and
+ * **Send draft** for a Manager's proposal. The open-questions strip opens it
+ * in place; the inbox page's cards mount it as the card's body
+ * (WINBOX-AREQ2), so the two are one form.
+ */
+export function FeedbackQuestionForm(props: FeedbackQuestionFormProps): JSX.Element {
+  const item = props.item;
+  const respond = props.respond;
+  const state = () => props.manager?.(item());
+  const original = () =>
+    item().reframes ? originalQuestionOf(item(), props.questions) : undefined;
+  const note = () => {
+    const disposition = state()?.disposition;
+    return disposition?.kind === 'passed_on' || disposition?.kind === 'proposed'
+      ? disposition.reason
+      : undefined;
+  };
+  return (
+    <>
+      <Show when={props.error?.id === item().id}>
+        <p
+          class="m-0 border-b border-b-bdr-subtle bg-status-error-bg px-2 py-2 text-xs text-status-error-text"
+          role="alert"
+          data-testid="feedback-request-error"
+        >
+          The answer was not sent: {props.error?.message}
+        </p>
+      </Show>
+      {/* A passed-on item: the Manager's note, one plain line above the
+                  agent's question. */}
+      <Show when={note()}>{text => <ManagerNote note={text()} />}</Show>
+      {/* A reframed question: the original, collapsed, and the asking
+                  session (TDP-AREQ26). */}
+      <Show when={item().reframes}>
+        <ReframedOriginal
+          asker={original() ? props.asker(original()!) : 'The agent'}
+          question={original()?.question ?? props.originalText?.(item()) ?? ''}
+          options={original()?.options}
+        />
+        {untrack(() => props.sessionView?.(item))}
+      </Show>
+      <div class="contents" data-question-controls="">
+        <Show when={item().id} keyed>
+          <FeedbackResponse
+            feedbackId={item().id}
+            taskId={item().taskId}
+            feedbackType={item().type}
+            question={item().question}
+            {...(item().options != null ? { options: item().options! } : {})}
+            {...(item().questions != null ? { questions: item().questions! } : {})}
+            {...(item().attachments != null ? { attachments: item().attachments! } : {})}
+            {...(item().context != null ? { context: item().context } : {})}
+            {...(item().expiresAt != null ? { expiresAt: item().expiresAt! } : {})}
+            {...(item().links?.content != null ? { contentUrl: item().links!.content! } : {})}
+            onRespond={respond}
+            {...(props.onCancel ? { onCancel: props.onCancel } : {})}
+            {...(props.linkResolver
+              ? {
+                  linkify: (text: string) =>
+                    linkDescription(props.linkResolver, item().sessionId, text),
+                }
+              : {})}
+            {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
+          />
+        </Show>
+      </div>
+      <Show when={state()?.proposal !== undefined}>
+        <div class="flex justify-end px-2 pb-2">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            data-testid="manager-send-draft"
+            title="Send the Manager's proposed answer"
+            onClick={() => void respond(item().id, state()!.proposal)}
+          >
+            Send draft
+          </button>
+        </div>
+      </Show>
+    </>
   );
 }

@@ -725,6 +725,17 @@ impl SessionObligation {
             .unwrap_or(self.legacy_observed_execution)
     }
 
+    /// Whether this obligation makes its session a supervised one whose
+    /// execution's end is a wait rather than an outcome (Agent Session
+    /// Supervision §1, SS-15): it is managed and still open. A
+    /// `legacy_unmanaged` or `legacy_terminal` record supervises nothing, and
+    /// an obligation already committed terminal (`commit_terminal`, §8) has
+    /// nothing left to wait for.
+    pub fn is_supervised(&self) -> bool {
+        self.management_mode == ObligationManagementMode::Managed
+            && self.desired_progress() != DesiredProgress::Terminal
+    }
+
     pub fn is_automatic_recovery_candidate(&self) -> bool {
         self.management_mode == ObligationManagementMode::Managed
             && self.desired_progress() == DesiredProgress::Progressing
@@ -2996,6 +3007,14 @@ impl SessionObligationStore {
         let row = get_obligation_in_tx(&mut tx, org_id.as_str(), session_id).await?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    /// Whether `session_id` is supervised: it has an obligation in this
+    /// tenant and that obligation [`SessionObligation::is_supervised`].
+    /// `Ok(false)` for a session with no obligation. A failed read is an
+    /// error, never an answer: the caller cannot tell.
+    pub async fn supervises(&self, session_id: &str) -> Result<bool> {
+        Ok(self.get(session_id).await?.is_some_and(|obligation| obligation.is_supervised()))
     }
 
     /// Select due, unclaimed obligations for startup and periodic recovery.

@@ -1,0 +1,35 @@
+#+TITLE: The WebUI keeps five more lists of ended session statuses beside sse-client's TERMINAL_SESSION_STATES
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor branch mq6b-per-session-viewers (after 42c65f55d3), webui
+  :area: webui/app, webui/shared
+  :END:
+
+* Observed
+
+  MQ6b made the task page read one definition of an ended session,
+  =TERMINAL_SESSION_STATES= / =isTerminalStatus= in
+  =js-libs/sse-client/src/types.ts=, which mirrors the server's
+  =SessionStatus::is_terminal=. Five other places still keep their own list:
+
+  - =webui/app/src/pages/home/home-tree.ts=
+  - =webui/app/src/components/task-feed/session/LiveSessionCard.tsx=
+  - =webui/shared/src/viewmodel/active-tasks-accordion-vm.ts=
+  - =webui/shared/src/viewmodel/task-details-session-resolution-vm.ts=
+  - =webui/app/src/lib/answer-owned-question.ts= (a partial list)
+
+* Expected
+
+  One definition of which statuses end a session, read by every view, so a
+  status the server adds or renames changes them all at once. The operator's
+  rule is to reduce duplicated implementations; ux-home's MQ6b review
+  (2026-12-02) asked for this follow-up.
+
+* Suggested fix
+
+  Replace each list with =isTerminalStatus=, checking each caller's tests:
+  some lists include spellings the server never sends (=canceled=,
+  =finished=), which can be dropped.

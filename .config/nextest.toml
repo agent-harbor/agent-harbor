@@ -5,7 +5,8 @@ experimental = ["setup-scripts"]
 
 # ── Resource guard ────────────────────────────────────────────────────────
 # Fail early if tests are launched without the run-test-suite.sh wrapper,
-# which sets up cgroup memory limits and worktree-specific tmux sockets.
+# which sets up worktree-specific tmux sockets and runs the tests under the
+# host's RunQuota lease.
 # To bypass (e.g. quick single-package iteration), set AH_TEST_RESOURCE_GUARD=1.
 [scripts.setup.resource-guard]
 command = ['bash', 'scripts/check-test-resource-guard.sh']
@@ -699,6 +700,15 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(=ah-semantic-index) & test(=sie3_local_default_result_is_recorded)'
 slow-timeout = { period = "600s", terminate-after = 6, grace-period = "10s" }
+
+# The Manager fork cells (`acp-client-runs-scenario::manager_fork`) start real
+# agent processes (agy, claude-code-acp, goose, codex, ...) against the
+# scenario mock, and each first rebuilds `llm-api-proxy`
+# (`workspace_binaries::resolve_or_build_binary` always runs `cargo build`),
+# which alone can pass 60 s on a loaded host. 10 minutes bound a hung agent.
+[[profile.default.overrides]]
+filter = 'package(=acp-client-runs-scenario) & binary(=manager_fork)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
 # RA-M7a's idle-monitor test holds a monitor idle for 60 s by design (no
 # queue read in that minute), then checks a delivery within 100 ms: it runs
@@ -3186,6 +3196,18 @@ test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
+# ── the hub against the real call engine (VCP-M1b) ────────────────────────
+# `vcp_m1b_engine_bridge_against_the_conductor` starts the voice prototypes'
+# conductor as a process (its Python, its cascade talker on local stubs), waits
+# for it to prepare a call while it rings, then answers and hangs up
+# (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org, VCP-M1b). The
+# conductor's start and the opening it makes take longer than the default 60 s
+# on a loaded host; 240 s holds them. The test is ignored by default (it needs
+# the conductor's venv), so this budget applies only when it is asked for.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=voice_engine_conductor)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
 # ── the remote traffic report's connection reuse (RA-M10) ─────────────────
 # `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's
 # agent idle for 60 s so the relay makes its four 15 s capture-log reads and a
@@ -3201,3 +3223,15 @@ slow-timeout = { period = "120s", terminate-after = 1, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'binary(=granted_intent_reaches_viewer_m9h)'
 slow-timeout = { period = "120s", terminate-after = 4 }
+
+# ── FES-M13's inbox cursor wire tests ────────────────────────────────────
+# Each test of `inbox_cursors` starts a whole REST server through
+# `RestHarness` (one, or two for the restart test) and then talks to it over
+# HTTP. Measured on high-mem-server at load ~250 on 2026-11-27, running alone:
+# the harness took 25-26 s to start and the cursor checks after it 0.3-2.3 s,
+# so the default 2 × 30 s left no room for the restart test's second server,
+# nor for several of the binary's tests starting servers at once. 60s × 4
+# bounds a hang at 240 s while still flagging every slow minute.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=inbox_cursors)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

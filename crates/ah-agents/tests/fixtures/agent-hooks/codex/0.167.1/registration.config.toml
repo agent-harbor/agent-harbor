@@ -1,0 +1,36 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+model = "gpt-5.1-codex"
+model_provider = "mock"
+[model_providers.mock]
+name = "mock"
+base_url = "http://127.0.0.1:18931/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+[features]
+hooks = true
+
+[projects."/WORKSPACE"]
+trust_level = "trusted"
+
+[hooks.state."/HOME/.codex/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:2b2963814488fafd6e859abe29ff7ee9807e0325cd79c44af387dcfd81941d73"
+
+[hooks.state."/HOME/.codex/hooks.json:user_prompt_submit:0:0"]
+trusted_hash = "sha256:92b1b6ada1df1504f2c7524c8e86196c5d4a4131b4cc3fbe2f07e8251af68adf"
+
+[hooks.state."/HOME/.codex/hooks.json:pre_tool_use:0:0"]
+trusted_hash = "sha256:e966fe679f6f74d51df78493a04a3203d304333c18a6898aa5295001016f23a0"
+
+[hooks.state."/HOME/.codex/hooks.json:permission_request:0:0"]
+trusted_hash = "sha256:6ab7fc18755acae26f0dfba9c05e59405c06b48f3f3d85d4e065e286ed428364"
+
+[hooks.state."/HOME/.codex/hooks.json:post_tool_use:0:0"]
+trusted_hash = "sha256:b5e7b178e15f49a50be560c1a94417a5b093edfa3d0b6accdd2bb4a2880ed38e"
+
+[hooks.state."/HOME/.codex/hooks.json:stop:0:0"]
+trusted_hash = "sha256:357fd59acccfb45cbf30025c28b446589b06a1e7c3d6b1037728abf81c774590"
+
+[hooks.state."/HOME/.codex/hooks.json:session_end:0:0"]
+trusted_hash = "sha256:72991d32d2fb5e592c81b8f4988ac8c25451646e1105d0e533a328056798fa64"
