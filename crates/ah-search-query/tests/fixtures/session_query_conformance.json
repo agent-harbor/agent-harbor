@@ -1285,12 +1285,11 @@
       "query": "https://example.com",
       "terms": [
         {
-          "type": "invalid",
+          "type": "text",
           "start": 0,
           "end": 19,
-          "code": "unknown_key",
-          "operator": "https:",
-          "position": 0
+          "kind": "url",
+          "text": "https://example.com"
         }
       ]
     },
@@ -1888,6 +1887,222 @@
           "end": 62,
           "kind": "prefix",
           "text": "pre"
+        }
+      ]
+    },
+    {
+      "query": "sort:recent flaky",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "sort",
+          "negated": false,
+          "values": [
+            "recent"
+          ],
+          "canonical": "sort:recent"
+        },
+        {
+          "type": "text",
+          "start": 12,
+          "end": 17,
+          "kind": "word",
+          "text": "flaky"
+        }
+      ]
+    },
+    {
+      "query": "sort:oldest",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 11,
+          "code": "invalid_value",
+          "operator": "sort:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "-sort:recent",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 12,
+          "code": "negation_unsupported",
+          "operator": "-sort:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 47,
+          "kind": "url",
+          "text": "https://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "http://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 46,
+          "kind": "url",
+          "text": "http://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "https://example.com/search?q=a+b&page=2#results",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 47,
+          "kind": "url",
+          "text": "https://example.com/search?q=a+b&page=2#results"
+        }
+      ]
+    },
+    {
+      "query": "retry https://github.com/example-org/ledger/pull/4242 backoff",
+      "terms": [
+        {
+          "type": "text",
+          "start": 0,
+          "end": 5,
+          "kind": "word",
+          "text": "retry"
+        },
+        {
+          "type": "text",
+          "start": 6,
+          "end": 53,
+          "kind": "url",
+          "text": "https://github.com/example-org/ledger/pull/4242"
+        },
+        {
+          "type": "text",
+          "start": 54,
+          "end": 61,
+          "kind": "word",
+          "text": "backoff"
+        }
+      ]
+    },
+    {
+      "query": "agent:codex https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 11,
+          "key": "agent",
+          "negated": false,
+          "values": [
+            "codex"
+          ],
+          "canonical": "agent:codex"
+        },
+        {
+          "type": "text",
+          "start": 12,
+          "end": 59,
+          "kind": "url",
+          "text": "https://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "title:https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "scope",
+          "start": 0,
+          "end": 53,
+          "key": "title",
+          "canonical": "title:https://github.com/example-org/ledger/pull/4242",
+          "kind": "url",
+          "text": "https://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "https:",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 6,
+          "code": "unknown_key",
+          "operator": "https:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "https:/x",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "unknown_key",
+          "operator": "https:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "https://",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 8,
+          "code": "unknown_key",
+          "operator": "https:",
+          "position": 0
+        }
+      ]
+    },
+    {
+      "query": "url:https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "filter",
+          "start": 0,
+          "end": 51,
+          "key": "url",
+          "negated": false,
+          "values": [
+            "https://github.com/example-org/ledger/pull/4242"
+          ],
+          "canonical": "url:https://github.com/example-org/ledger/pull/4242"
+        }
+      ]
+    },
+    {
+      "query": "-https://github.com/example-org/ledger/pull/4242",
+      "terms": [
+        {
+          "type": "invalid",
+          "start": 0,
+          "end": 48,
+          "code": "unknown_key",
+          "operator": "-https:",
+          "position": 0
         }
       ]
     }

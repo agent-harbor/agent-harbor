@@ -3826,7 +3826,9 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   operator's answers of that day (relayed by fm-mgr), not built: a read's
   capability is its tool capability, a member of a connector and a family
   capability; `GET /api/v1/capabilities` gives each connector entry its
-  `level` (`top`, `connector` or `tool`), `member_of` and `members`; a
+  `level` (`top`, `connector` or `tool`), `memberOf` and `members`
+  (spelling amended 2026-12-01 to the contract's camelCase, _Approved
+  2026-12-04 by ZK (slice 7 amendments: the `memberOf` spelling)._); a
   workspace policy entry keyed by a capability set (a top-level or connector
   capability) takes `exclude` and `admitted`; a held call
   whose `escalate` conditions the server cannot evaluate routes to the bundle
@@ -4344,6 +4346,14 @@ session made, whichever proxy served it, with no request or response body
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present
   ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)).
+- `seq` and `captureSessionId` (optional, on the remote proxy's records of the
+  owner stream): the record's number within the capture session it was produced
+  under, from 1, as the proxy posted it (`POST /api/v1/llm-proxy/usage`). A
+  number past the next one expected means records were lost before the hub
+  forwarded them; a repeated number with the same `requestId` is the same record
+  again. Absent from a proxy that does not number its records
+  ([LLM-Request-Capture.md LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1),
+  "Record numbers").
 - Readers count each `requestId` once.
 - On a session's owner stream (not `?view=shared`), the hub also sends the usage
   records its remote proxy posted (`POST /api/v1/llm-proxy/usage`) as they arrive,

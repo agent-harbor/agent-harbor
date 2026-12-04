@@ -42,6 +42,12 @@ mod status_bar_gutter;
 #[path = "../ah-config-types/src/workspace_tools.rs"]
 mod workspace_tools;
 
+// `[agent-config]` (Shared Agent Configuration, SAC-M1) is included from its
+// one declaration too: the per-layer types the runtime loader validates with.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/agent_config/schema.rs"]
+mod agent_config_schema;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -1311,6 +1317,10 @@ mod schema {
         #[serde(rename = "vcs-activity-metrics")]
         pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
+        // Mirrors `SchemaRoot::agent_config` (attributes included).
+        #[serde(default, rename = "agent-config")]
+        #[schemars(with = "super::agent_config_schema::AgentConfigSection")]
+        pub agent_config: Option<super::agent_config_schema::AgentConfigSection>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
@@ -1384,6 +1394,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/agent_config/schema.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

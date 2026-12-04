@@ -3,8 +3,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 # Nextest setup script — fails fast if tests are not run through
-# scripts/run-test-suite.sh, which sets up cgroup memory limits and
-# worktree-specific tmux sockets.
+# scripts/run-test-suite.sh, which sets up worktree-specific tmux sockets,
+# the test environment and cleanup, and runs the tests under the host's
+# RunQuota lease.
+#
+# This guard is not a CPU or memory authority (the RunQuota lease is): it
+# exists for the isolation the wrapper provides, which a lease does not. See
+# "Why the resource guard exists" in scripts/run-test-suite.sh.
 
 if [[ "${AH_TEST_RESOURCE_GUARD:-}" = "1" ]]; then
   # scripts/run-test-suite.sh unsets the ambient Agent Harbor variables; a
@@ -44,8 +49,9 @@ echo ""
 echo "=========================================================================="
 echo "ERROR: Tests must be run through scripts/run-test-suite.sh"
 echo ""
-echo "  This wrapper sets up cgroup memory limits (prevents OOM) and"
-echo "  worktree-specific tmux sockets (prevents cross-fire)."
+echo "  This wrapper sets up worktree-specific tmux sockets (prevents"
+echo "  cross-fire between checkouts), the test environment and cleanup,"
+echo "  and runs the tests under the host's RunQuota lease."
 echo ""
 echo "  Use:  just test-rust"
 echo "  Or narrow: just test-rust-package <crate> / just test-rust-single <name>"

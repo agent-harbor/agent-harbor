@@ -2022,6 +2022,25 @@ mod session_metadata_tests {
         }
     }
 
+    /// M16 (SVSB-AREQ16, ACM-AREQ2): the live recorder asks the capability
+    /// model what its agent's screen shows at the version the launcher
+    /// probed: agy 1.3.5 shows its model; Claude Code shows none; an agy
+    /// launch whose version is unknown has no record, so nothing is hidden.
+    #[test]
+    fn m16_the_recorded_agent_and_version_name_its_screen_facts() {
+        use ah_scenario_format::agent_question::ScreenFact;
+        let facts = |software: &str, version: Option<&str>| {
+            let mut args = minimal_record_args();
+            args.agent_software = Some(software.to_string());
+            args.agent_version = version.map(str::to_string);
+            super::recorded_status_row_facts(&args).agent_screen_facts
+        };
+        assert_eq!(facts("agy", Some("1.3.5")), &[ScreenFact::Model]);
+        assert_eq!(facts("agy", Some("1.6.0")), &[ScreenFact::Model]);
+        assert!(facts("agy", None).is_empty());
+        assert!(facts("claude", Some("2.1.312")).is_empty());
+    }
+
     #[test]
     fn record_dimension_detection_uses_recorder_fallback_for_zero_size() {
         let detected = detected_recording_terminal_dimensions(Ok::<_, ()>((0, 0)));
@@ -4225,7 +4244,9 @@ async fn run_passthrough_usage_feed(
                 }
             } => match record {
                 Some(record) => {
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers": a hole in the remote
+                    // proxy's numbers is passed on as a gap marker first.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4275,7 +4296,8 @@ async fn run_passthrough_usage_feed(
             } => match record {
                 Some(record) => {
                     remote_quiet_since = tokio::time::Instant::now();
-                    if let Some(event) = usage.offer_proxy(record) {
+                    // LRC-AREQ1, "Record numbers", as above.
+                    for event in usage.offer_remote(record) {
                         pass_on(event).await;
                     }
                 }
@@ -4693,6 +4715,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -4838,10 +4865,17 @@ fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
 fn recorded_status_row_facts(
     args: &RecordArgs,
 ) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    let agent_software = recorded_agent_software(args);
     crate::session_viewer_deps::SessionStatusRowFacts {
-        agent_software: recorded_agent_software(args),
+        agent_software,
         fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
             args.fs_snapshots.as_deref(),
+        ),
+        // What the agent's own screen shows at the version the launcher
+        // probed (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: crate::view::status_bar::agent_screen_facts(
+            agent_software,
+            args.agent_version.as_deref(),
         ),
     }
 }
@@ -13477,6 +13511,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A built-in indicator the agent already shows on its own screen is
+        // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+        switchable.set_agent_screen_facts(facts.agent_screen_facts);
         // A contributed status row widget's plugin is told the recorded
         // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
         switchable.set_viewed_session(args.session_id.clone());
@@ -14891,7 +14928,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
-                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                // LRC-AREQ1, "Record numbers": a hole in the
+                                // remote proxy's numbers is written as a gap
+                                // marker first.
+                                for event in usage_feed.offer_remote(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                             }
@@ -16316,7 +16356,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         )
         .await
         {
-            if let Some(event) = usage_feed.offer_proxy(record) {
+            for event in usage_feed.offer_remote(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
         }
@@ -18347,6 +18387,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()

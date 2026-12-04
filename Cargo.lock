@@ -1621,6 +1621,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-search-query",
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",

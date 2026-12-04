@@ -21,11 +21,14 @@
 //!   highlighting; never fails.
 //! - [`SessionQuery::parse`]: the structured query (scopes, text terms,
 //!   filters, time bounds), or every error the query has.
+//! - [`help::language_help`]: the language's help text, its key table
+//!   generated from the catalogue (`ah search --help-query`).
 //!
 //! The crate depends on no store: it does not run a search.
 
 pub mod catalogue;
 mod error;
+pub mod help;
 mod lex;
 mod parse;
 mod query;
@@ -36,7 +39,7 @@ pub use catalogue::{Bound, Catalogue, EnumValue, Items, KeySpec, ValueKind, cata
 pub use error::{ErrorCode, ErrorReport, QueryError, QueryErrors};
 pub use parse::{ParsedQuery, Term, TermKind, parse};
 pub use query::{Filter, ScopedText, SessionQuery};
-pub use text::{MIN_PREFIX_CHARS, TextKind, TextTerm};
+pub use text::{MIN_PREFIX_CHARS, TextKind, TextTerm, is_url_shaped};
 pub use values::{DateValue, RelativeUnit};
 
 /// A byte range of the query text: `&input[start..end]`.

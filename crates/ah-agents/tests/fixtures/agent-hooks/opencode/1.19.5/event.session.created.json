@@ -1,0 +1,51 @@
+{
+  "input": {
+    "event": {
+      "id": "evt_23eb5a421001FljrbCJ3Q1seap",
+      "type": "session.created",
+      "properties": {
+        "sessionID": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+        "info": {
+          "id": "ses_dc14a5bdfffeIU7WRcXPfXznuy",
+          "slug": "lucky-pixel",
+          "version": "1.19.5",
+          "projectID": "global",
+          "directory": "/WORKSPACE",
+          "path": "",
+          "title": "New session - 2026-12-04T01:40:21.152Z",
+          "permission": [
+            {
+              "permission": "question",
+              "pattern": "*",
+              "action": "deny"
+            },
+            {
+              "permission": "plan_enter",
+              "pattern": "*",
+              "action": "deny"
+            },
+            {
+              "permission": "plan_exit",
+              "pattern": "*",
+              "action": "deny"
+            }
+          ],
+          "cost": 0,
+          "tokens": {
+            "input": 0,
+            "output": 0,
+            "reasoning": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          },
+          "time": {
+            "created": 1796348421153,
+            "updated": 1796348421153
+          }
+        }
+      }
+    }
+  }
+}
