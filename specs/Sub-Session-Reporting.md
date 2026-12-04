@@ -56,12 +56,14 @@ the agent's prompt (outside any sandbox), either holds:
   `create_sub_session`, `ah review` reviewers, ah-lib fan-outs).
 
 Every sub-session launch records its parent in `parent_session_ids`, so the
-session tree and this decision come from the same fact. The launch exports the
-first of those parents to the agent as `AH_PARENT_SESSION_ID` — the session a
-blocker message names — and does **not** write the notification recipient
-(`AH_NOTIFY_SESSION_ID`), which keeps the value the launch inherited: a
-reviewer's parent is its review-run node, while its notifications belong to the
-agent that ran `ah review`
+session tree and this decision come from the same fact. The launch exports to
+the agent, as `AH_PARENT_SESSION_ID`, the session a blocker message names: the
+first of those parents, unless it is a review-run node, which no agent reads or
+answers; a reviewer's blockers go to the agent that ran `ah review`, its
+notification recipient, while `parent_session_ids` keeps the run node. The
+launch does **not** write the notification recipient (`AH_NOTIFY_SESSION_ID`),
+which keeps the value the launch inherited: a reviewer's parent is its review-run
+node, while its notifications belong to the agent that ran `ah review`
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The parent
 and the notification recipient are two variables"). "Is a sub-session" is a
 resolved launch fact, not task input; the fragment below is therefore selected
