@@ -11193,21 +11193,27 @@ impl TurnControls {
         let (sender, mut frames) = mpsc::unbounded_channel();
         self.links.lock().await.insert(session_id.clone(), (id, sender));
         let (mut reader, mut writer) = tokio::io::split(stream);
-        loop {
-            tokio::select! {
-                frame = frames.recv() => match frame {
-                    Some(frame) => {
-                        if frame.write_to(&mut writer).await.is_err() {
+        // The echo of the registration tells the client this task manager
+        // serves the link (`ah_agents::turn_control::connect`): only then does
+        // it hold the agent's permission requests for answers sent here.
+        let echo = TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec());
+        if echo.write_to(&mut writer).await.is_ok() {
+            loop {
+                tokio::select! {
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if frame.write_to(&mut writer).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    // The client sends nothing after its opener: a read that ends
+                    // is the link closing.
+                    read = TaskManagerMessage::read_from(&mut reader) => {
+                        if read.is_err() {
                             break;
                         }
-                    }
-                    None => break,
-                },
-                // The client sends nothing after its opener: a read that ends
-                // is the link closing.
-                read = TaskManagerMessage::read_from(&mut reader) => {
-                    if read.is_err() {
-                        break;
                     }
                 }
             }

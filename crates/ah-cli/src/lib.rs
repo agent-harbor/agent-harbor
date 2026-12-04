@@ -122,6 +122,7 @@ pub mod notification_drain;
 pub mod notify_cmd;
 pub mod onboard;
 pub mod open;
+pub mod open_fallback;
 pub mod origin_front_end;
 pub(crate) mod parallel_query;
 pub mod plan;

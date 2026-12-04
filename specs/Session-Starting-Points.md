@@ -1002,7 +1002,7 @@ impl TaskExecutor {
 
 Long-horizon sessions use dirty starting points for session branching and review workflows:
 
-- When forking a session at a specific moment, the current workspace state becomes a dirty starting point
+- When forking a session at a specific moment, the workspace state of the snapshot that moment resolves to ([Agent-Time-Travel.md](Agent-Time-Travel.md)) becomes a dirty starting point
 - The forked session starts from that dirty starting point with the injected message
 - **Review agents**: When an implementer agent completes its work, review agents are launched using the implementer's final workspace state as their starting point. This ensures reviewers see exactly the code changes the implementer produced.
 - See [Agent-Time-Travel.md](Agent-Time-Travel.md) for session branching details
