@@ -705,6 +705,9 @@ same linked clients. Like their own camera presence, it stands in for input
 and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
 sessions, where it can read 0), idle counts as unknown, never as active.
+Where it exposes no lock state (Linux without logind's `LockedHint`), the
+lock counts as unknown, never as unlocked (approved 2026-12-04 by ZK, the
+ah-background owner's A.12 condition).
 
 _A.12 approved 2026-11-27 by ZK (notif-routing question 2).
 Camera presence (milestone A.13) approved 2026-11-30 by ZK
