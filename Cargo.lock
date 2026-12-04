@@ -3721,6 +3721,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-os-attention"
+version = "0.6.18"
+dependencies = [
+ "async-trait",
+ "futures",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zbus 5.16.0",
+]
+
+[[package]]
 name = "ah-otel"
 version = "0.6.18"
 dependencies = [

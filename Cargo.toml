@@ -276,6 +276,8 @@ members = [
   "crates/ah-notification-routing",
   # Pure org-context RBAC resolver (.ah/org/org.toml → grants/roles)
   "crates/ah-org-context",
+  # The OS login session's lock state and idle time (Notification-Routing A.12)
+  "crates/ah-os-attention",
   # OpenTelemetry export foundation: W3C trace context, OTLP exporter, telemetry scrubber
   "crates/ah-otel",
   "crates/ah-outbound-address",
