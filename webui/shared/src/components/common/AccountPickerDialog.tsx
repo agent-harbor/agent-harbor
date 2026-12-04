@@ -174,7 +174,7 @@ export function AccountPickerDialog(props: AccountPickerDialogProps) {
           value={read(() => props.vm.filter)}
           onInput={event => props.vm.setFilter(event.currentTarget.value)}
           onFocus={() => props.vm.setFocus('filter')}
-          class="w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus:ring-1 focus:ring-brand-primary/40 focus:outline-none"
+          class="w-full rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand-primary focus-ring focus:outline-none"
           classList={{ hidden: read(() => props.vm.confirming !== null) }}
         />
       </div>

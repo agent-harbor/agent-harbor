@@ -19,6 +19,10 @@ pub struct ScannerConfig {
     pub ignore_patterns: Vec<String>,
     /// Directory containing Dash/Zeal docsets (e.g., $DASHT_DOCSETS_DIR).
     pub docsets_dir: Option<PathBuf>,
+    /// The roots of the workspace's other repositories: a file whose real
+    /// path is inside one of them is that repository's document, and is not
+    /// listed here (SI-AREQ4).
+    pub other_repositories: Vec<PathBuf>,
 }
 
 impl ScannerConfig {
@@ -33,6 +37,7 @@ impl ScannerConfig {
                 ".yarn".to_string(),
             ],
             docsets_dir: None,
+            other_repositories: vec![],
         }
     }
 }
@@ -63,6 +68,11 @@ fn scan(config: &ScannerConfig) -> Scan<'_> {
         root: &config.root,
         canonical_root: config.root.canonicalize().ok(),
         ignore_patterns: &config.ignore_patterns,
+        other_roots: config
+            .other_repositories
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect(),
         visited_dirs: HashSet::new(),
         seen_files: HashSet::new(),
         dirs_read: 0,
@@ -94,6 +104,8 @@ struct Scan<'a> {
     /// `None` when the root cannot be resolved; paths then stay as found.
     canonical_root: Option<PathBuf>,
     ignore_patterns: &'a [String],
+    /// The real roots of the workspace's other repositories.
+    other_roots: Vec<PathBuf>,
     /// Canonical paths of the directories already read.
     visited_dirs: HashSet<PathBuf>,
     /// Canonical paths of the files already listed.
@@ -111,8 +123,8 @@ impl Scan<'_> {
         let Ok(canonical) = dir.canonicalize() else {
             return;
         };
-        if !self.visited_dirs.insert(canonical) {
-            return; // reached again through a link
+        if self.belongs_elsewhere(&canonical) || !self.visited_dirs.insert(canonical) {
+            return; // another repository's, or reached again through a link
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -139,6 +151,9 @@ impl Scan<'_> {
 
     fn file(&mut self, path: &Path) -> Option<ScannedDocument> {
         let canonical = path.canonicalize().ok()?;
+        if self.belongs_elsewhere(&canonical) {
+            return None; // listed by the repository it is in
+        }
         // The real path when the file is inside the repository, else the path
         // it was found at.
         let listed = match &self.canonical_root {
@@ -151,6 +166,25 @@ impl Scan<'_> {
         // Marked seen only once it is a document, so that a file skipped for
         // its name under one path is not hidden under another.
         self.seen_files.insert(canonical).then_some(doc)
+    }
+
+    /// Whether the real path `canonical` is in another repository of the
+    /// workspace: the repository whose root is the longest prefix of it is
+    /// not this one. So a repository checked out inside another is its own,
+    /// and this repository's files are its own when it is inside another.
+    fn belongs_elsewhere(&self, canonical: &Path) -> bool {
+        let depth = |root: &Path| root.components().count();
+        let own = self
+            .canonical_root
+            .as_deref()
+            .filter(|root| canonical.starts_with(root))
+            .map(depth);
+        self.other_roots
+            .iter()
+            .filter(|root| canonical.starts_with(root))
+            .map(|root| depth(root))
+            .max()
+            .is_some_and(|other| own.is_none_or(|own| other > own))
     }
 }
 

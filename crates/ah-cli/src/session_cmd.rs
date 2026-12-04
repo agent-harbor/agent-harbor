@@ -106,6 +106,13 @@ pub enum SessionCommands {
     /// Recorded on the session's timeline as `priority_changed` and broadcast
     /// to every open view. See `specs/Inbox-Prioritization.md`.
     Priority(SessionPriorityArgs),
+    /// Rename a live session: give it a new name in its handle's scope.
+    ///
+    /// The name is a slug (lowercase letters, digits, `.`, `_` and `-`, with
+    /// at most one inner `@`), refused when a live session of the same scope
+    /// holds it. The old name stays in the session's handle history, which
+    /// `ah session show` prints. See `specs/Session-Handles.md` SH-AREQ8.
+    Rename(SessionRenameArgs),
     /// List files modified in a session.
     Files(SessionFilesArgs),
     /// Preview one file from a session snapshot.
@@ -264,6 +271,9 @@ pub enum SessionCommands {
     Loop(SessionFeatureArgs),
     /// Enter a named agent mode (capability-model resolved).
     Mode(SessionModeArgs),
+    /// Bind responsibilities to session handles, and list who holds them
+    /// (`responsibility:<LABEL>` names the holder; Session-Handles SH-AREQ9).
+    Responsibility(crate::session_responsibility_cmd::SessionResponsibilityArgs),
 }
 
 /// Args for a capability-resolved session feature command (`plan` / `loop`).
@@ -318,6 +328,14 @@ pub struct SessionNewArgs {
     /// `--detach` / `--no-detach`, from the same struct as well.
     #[command(flatten)]
     pub detach: crate::common_agent_flags::DetachFlags,
+
+    /// Start with that session's history, imported: its recording up to its
+    /// latest completed turn, imported into the agent `--agent` names (which
+    /// may differ from the session's) through that agent's AHR import. Needs
+    /// a task (PROMPT or --prompt-file), which arrives as the first prompt.
+    /// The named session is not changed.
+    #[arg(long = "seed-from", value_name = "SESSION_ID")]
+    pub seed_from: Option<String>,
 
     /// Additional arguments passed directly to the agent CLI (after `--`).
     #[arg(last = true)]
@@ -451,6 +469,25 @@ pub struct SessionPriorityArgs {
     /// The new level: urgent, high, normal or low.
     #[arg(value_enum)]
     pub level: ah_domain_types::SessionPriority,
+}
+
+/// `ah session rename <SESSION> <NAME>` (`specs/Session-Handles.md` SH-AREQ8).
+#[derive(Args, Clone)]
+pub struct SessionRenameArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to rename: an id, a handle (`host:name`, `@name`) or an
+    /// id prefix.
+    pub session_id: String,
+    /// Its new name (SH-AREQ2's slug grammar; never rewritten).
+    #[arg(value_parser = parse_session_name)]
+    pub name: ah_domain_types::session_handle::SessionName,
+}
+
+/// Clap's parser of a session name: refused with the rule it breaks, before
+/// any request is made (SH-AREQ2).
+fn parse_session_name(text: &str) -> Result<ah_domain_types::session_handle::SessionName, String> {
+    ah_domain_types::session_handle::SessionName::parse(text).map_err(|error| error.to_string())
 }
 
 #[derive(Args, Clone)]
@@ -1195,10 +1232,11 @@ pub struct ExportArgs {
 }
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("server_mode").args(["upload", "count"])))]
 pub struct ImportArgs {
     /// Path to the native session file to import. Required unless
-    /// `--upload`, which discovers this host's stores without it.
-    #[arg(required_unless_present = "upload")]
+    /// `--upload` or `--count`, which discover this host's stores without it.
+    #[arg(required_unless_present_any = ["upload", "count"], conflicts_with = "count")]
     pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
@@ -1212,9 +1250,10 @@ pub struct ImportArgs {
     /// only grown or rewritten sessions.
     #[arg(long)]
     pub upload: bool,
-    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
-    /// Default: `[import] server`, else the default enrollment's server.
-    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    /// The server to upload to (or, with `--count`, to ask): a
+    /// `[servers.<name>]` name or an http(s) URL. Default: `[import] server`,
+    /// else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "server_mode")]
     pub server: Option<String>,
     /// Consider every session, not only those changed since the last
     /// completed upload run.
@@ -1230,12 +1269,29 @@ pub struct ImportArgs {
         long = "agents",
         value_enum,
         value_delimiter = ',',
-        requires = "upload"
+        requires = "server_mode"
     )]
     pub agents: Vec<SessionFileAgent>,
     /// Report what would be uploaded; contact no server and write nothing.
     #[arg(long, requires = "upload")]
     pub dry_run: bool,
+    /// Count this host's sessions that the import would upload against what
+    /// the server holds of each (held as it is now, held but older, upload
+    /// unfinished, missing), with the import's local markers. Read-only:
+    /// uploads nothing and writes nothing (Fleet-Session-Archive.md §3,
+    /// "Which of a host's sessions the server holds").
+    #[arg(long, conflicts_with_all = ["upload", "output", "all", "since", "dry_run", "agent"])]
+    pub count: bool,
+    /// With `--count`: keys per lookup request, 1 to 500.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS)]
+    pub batch_size: usize,
+    /// With `--count`: how many missing sessions the report lists.
+    #[arg(long, value_name = "N", requires = "count", default_value_t = crate::session_import_upload::count::DEFAULT_MISSING_SAMPLE)]
+    pub missing_sample: usize,
+    /// With `--count`: the report as a table (`text`) or JSON
+    /// (`json`, schema ah.session-import-count.v1; also the global `--json`).
+    #[arg(long, value_enum, requires = "count")]
+    pub format: Option<crate::session_import_upload::count::CountFormat>,
 }
 
 pub async fn handle_session_command(
@@ -1267,6 +1323,8 @@ pub async fn handle_session_command(
                 common: args.common,
                 detach: args.detach,
                 extra_args: args.extra_args,
+                seed_from: args.seed_from,
+                seed_plan: None,
                 // `ah session new` is two argv words, so the recorder's
                 // `--no-record` goes after `new` and not between `session` and
                 // `new`.
@@ -1379,7 +1437,11 @@ pub async fn handle_session_command(
                 }
                 print_json_value(value)
             } else {
-                let mut rendered = format_session_detail(&response.session);
+                let mut rendered = format_session_detail_with(
+                    &response.session,
+                    &response.responsibilities,
+                    &response.handle_history,
+                );
                 rendered.push_str(&format_session_origin(response.origin.as_ref()));
                 rendered.push_str(&format_session_account_affinity(
                     response.account_affinity.as_ref(),
@@ -1524,6 +1586,24 @@ pub async fn handle_session_command(
                 write_stdout_line(format!(
                     "{} priority {}",
                     args.session_id, session.session.priority
+                ))
+            }
+        }
+        SessionCommands::Rename(args) => {
+            // `PATCH /api/v1/sessions/{id}` with `name`: the server that holds
+            // the session renames it, and a daemon's registration carries the
+            // new name on to the servers it registers the session with.
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let session = target
+                .rest_client()
+                .rename_session(&args.session_id, args.name.as_str())
+                .await?;
+            if json {
+                print_json_value(serde_json::to_value(&session)?)
+            } else {
+                write_stdout_line(format_renamed(
+                    &session.session.id,
+                    session.session.handle.as_ref(),
                 ))
             }
         }
@@ -2043,6 +2123,24 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
+            if args.count {
+                use crate::session_import_upload::count::{CountArgs, CountFormat};
+                let format = args.format.unwrap_or(if json {
+                    CountFormat::Json
+                } else {
+                    CountFormat::Text
+                });
+                return crate::session_import_upload::count::run(
+                    CountArgs {
+                        server: args.server,
+                        agents: args.agents,
+                        batch_size: args.batch_size,
+                        missing_sample: args.missing_sample,
+                    },
+                    format,
+                )
+                .await;
+            }
             if args.upload {
                 return crate::session_import_upload::run(
                     crate::session_import_upload::UploadArgs {
@@ -2095,6 +2193,9 @@ pub async fn handle_session_command(
                 &args.objective,
             )
             .await
+        }
+        SessionCommands::Responsibility(args) => {
+            crate::session_responsibility_cmd::run(config, json, args).await
         }
         SessionCommands::Mode(args) => {
             run_session_feature(
@@ -2154,14 +2255,22 @@ fn session_id_slots(
     }
     let mut slots: Vec<(RestTargetArgs, SessionIdSlot, &mut String)> = Vec::new();
     match cmd {
-        SessionCommands::New(_)
-        | SessionCommands::List(_)
+        // `--seed-from` names a session of the server the launch reads the
+        // parent's recording from: the ambient one.
+        SessionCommands::New(a) => {
+            if let Some(id) = a.seed_from.as_mut() {
+                slots.push((RestTargetArgs::default(), Rest { spawn: true }, id));
+            }
+        }
+        SessionCommands::List(_)
         | SessionCommands::Join(_)
         | SessionCommands::ViewerExited(_)
         | SessionCommands::Export(_)
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
+        // A label, not a session id.
+        | SessionCommands::Responsibility(_)
         // The popup and the switch name the exact session id the app holds: the
         // daemon's viewer registry matches it, so nothing is resolved here.
         | SessionCommands::Popup(_)
@@ -2216,6 +2325,7 @@ fn session_id_slots(
             }
         }
         SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Rename(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Diff(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -4026,7 +4136,7 @@ pub async fn feed_session_view_events(
     session_id: String,
     events: crossbeam_channel::Sender<ah_core::SessionEvent>,
 ) {
-    let stream = match client.stream_session_events_after(&session_id, Some(0)).await {
+    let stream = match client.follow_session_events(&session_id, Some(0)).await {
         Ok(stream) => stream,
         Err(error) => {
             tracing::warn!(%error, "session view: cannot stream the session's events");
@@ -6397,28 +6507,60 @@ impl HandleForm {
     /// is in one scope. Judged by the page shown, which is all the scopes
     /// the reader of this listing can see.
     fn for_listing(sessions: &[Session]) -> Self {
-        let mut scopes = sessions
-            .iter()
-            .filter_map(|session| session.handle.as_ref())
-            .map(|handle| (handle.scope, handle.qualifier.as_str()));
-        match scopes.next() {
-            Some(first) if scopes.any(|scope| scope != first) => Self::Full,
-            _ => Self::Short,
+        if ah_rest_api_contract::SessionHandleView::listing_is_full(
+            sessions.iter().filter_map(|session| session.handle.as_ref()),
+        ) {
+            Self::Full
+        } else {
+            Self::Short
         }
     }
 
     /// `handle` in this form, marked `(superseded)` when the session no
     /// longer holds it (SH-AREQ5: it keeps the name in its record).
     fn show(self, handle: &ah_rest_api_contract::SessionHandleView) -> String {
-        let written = match self {
-            Self::Full => handle.display.clone(),
-            Self::Short => handle.short(),
-        };
-        if handle.superseded {
-            format!("{written} (superseded)")
-        } else {
-            written
+        handle.shown(self == Self::Full)
+    }
+}
+
+/// The `Names:` block of `ah session show`: every name the session has held,
+/// oldest first, with when it took it and, once given up, when and why
+/// (`specs/Session-Handles.md` SH-AREQ5: "every move of a handle is recorded
+/// with its time, and `ah session show` prints it"). Empty while the session
+/// has held one name only and still holds it, which the `Name:` line says.
+fn format_handle_history(history: &[ah_rest_api_contract::SessionHandleHistoryEntry]) -> String {
+    let moved = history.len() > 1 || history.iter().any(|entry| entry.released_at.is_some());
+    if !moved {
+        return String::new();
+    }
+    let mut out = String::from("Names:\n");
+    for entry in history {
+        let display = crate::session_report::inert_text(&entry.handle.display);
+        let bound_at = crate::session_report::inert_text(&entry.bound_at);
+        match (&entry.released_at, &entry.release_reason) {
+            (Some(at), reason) => out.push_str(&format!(
+                "  {display}  from {bound_at} until {} ({})\n",
+                crate::session_report::inert_text(at),
+                crate::session_report::inert_text(reason.as_deref().unwrap_or("released"))
+            )),
+            (None, _) => out.push_str(&format!("  {display}  from {bound_at}\n")),
         }
+    }
+    out
+}
+
+/// The line `ah session rename` prints: the session's id and the handle it
+/// now holds, in full (the one a person copies from here and quotes).
+fn format_renamed(
+    session_id: &str,
+    handle: Option<&ah_rest_api_contract::SessionHandleView>,
+) -> String {
+    match handle {
+        Some(handle) => format!(
+            "{session_id} renamed {}",
+            crate::session_report::inert_text(&handle.display)
+        ),
+        None => format!("{session_id} renamed"),
     }
 }
 
@@ -6592,7 +6734,20 @@ fn format_awaiting_input(session: &Session) -> Option<&'static str> {
 /// the key fields a user expects when inspecting a live session: identity,
 /// status, agent software/model, workspace mount, VCS branch/commit, timestamps,
 /// and the REST links used to drill into events and logs.
+#[cfg(test)]
 fn format_session_detail(session: &Session) -> String {
+    format_session_detail_with(session, &[], &[])
+}
+
+/// [`format_session_detail`] of a session that holds `responsibilities`
+/// (`specs/Session-Handles.md` SH-AREQ9), printed as `Responsible for:`
+/// under its name, and whose handle `history` the server sent (SH-AREQ5,
+/// SH-AREQ8), printed as `Names:` once the session has held more than one.
+fn format_session_detail_with(
+    session: &Session,
+    responsibilities: &[String],
+    history: &[ah_rest_api_contract::SessionHandleHistoryEntry],
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     // The handle in full (`specs/Session-Handles.md` SH-AREQ6): `show` names
@@ -6602,6 +6757,13 @@ fn format_session_detail(session: &Session) -> String {
         out.push_str(&format!(
             "Name:      {}\n",
             crate::session_report::inert_text(&HandleForm::Full.show(handle))
+        ));
+    }
+    out.push_str(&format_handle_history(history));
+    if !responsibilities.is_empty() {
+        out.push_str(&format!(
+            "Responsible for: {}\n",
+            crate::session_report::inert_text(&responsibilities.join(", "))
         ));
     }
     out.push_str(&format!("Status:    {}\n", session.status));
@@ -7266,9 +7428,15 @@ pub(crate) mod tests {
             "`ah session new` is missing flags `ah claude` has: {missing:?}"
         );
         // The only flags it adds are its own, and they are named rather than
-        // counted, so a surprise third flag fails here.
+        // counted, so a surprise third flag fails here: `--agent`, and
+        // `--seed-from`, which `specs/CLI/session.md` gives to `ah session new`
+        // only (FM2 slice S3).
         let extra: Vec<String> = session_new.difference(&launcher).cloned().collect();
-        assert_eq!(extra, vec!["agent".to_string()], "and nothing else");
+        assert_eq!(
+            extra,
+            vec!["agent".to_string(), "seed-from".to_string()],
+            "and nothing else"
+        );
 
         // The flags it inherits really parse, end to end through the subcommand
         // path, and `--agent` is read off the same invocation.
@@ -7711,6 +7879,77 @@ pub(crate) mod tests {
     /// @tag ah-cli
     /// @tag cli
     /// @tag unit
+    /// SH-AREQ5, SH-AREQ8: `show` prints every name a session has held,
+    /// with when it took each and why it gave each up, and prints nothing
+    /// more while the session has held one name only.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sh_areq6_show_prints_the_handle_history() {
+        let entry = |name: &str, bound: &str, released: Option<(&str, &str)>| {
+            ah_rest_api_contract::SessionHandleHistoryEntry {
+                handle: ah_rest_api_contract::SessionHandleView::of(
+                    &ah_domain_types::session_handle::SessionHandle {
+                        scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+                        qualifier: "build-07".to_string(),
+                        name: ah_domain_types::session_handle::SessionName::parse(name)
+                            .expect("a name"),
+                    },
+                ),
+                requested: true,
+                bound_at: bound.to_string(),
+                released_at: released.map(|(at, _)| at.to_string()),
+                release_reason: released.map(|(_, why)| why.to_string()),
+            }
+        };
+        let session = sample_session();
+        let one = [entry("fix-parser", "2026-11-30T10:00:00Z", None)];
+        assert!(!format_session_detail_with(&session, &[], &one).contains("Names:"));
+
+        let moved = [
+            entry(
+                "fix-parser",
+                "2026-11-30T10:00:00Z",
+                Some(("2026-11-30T11:00:00Z", "renamed")),
+            ),
+            entry("fix-lexer@mgr", "2026-11-30T11:00:00Z", None),
+        ];
+        let detail = format_session_detail_with(&session, &[], &moved);
+        assert!(
+            detail.contains(
+                "Names:\n  build-07:fix-parser  from 2026-11-30T10:00:00Z until \
+                 2026-11-30T11:00:00Z (renamed)\n  build-07:fix-lexer@mgr  from \
+                 2026-11-30T11:00:00Z\n"
+            ),
+            "{detail}"
+        );
+    }
+
+    /// SH-AREQ8: `ah session rename` takes a session reference and a name,
+    /// and refuses a name that breaks SH-AREQ2's grammar before any request,
+    /// naming the rule.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sh_areq8_rename_parses_and_refuses_an_invalid_name() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: SessionCommands,
+        }
+        let parsed = Cli::try_parse_from(["session", "rename", "build-07:old", "new@mgr"])
+            .expect("a valid rename parses");
+        let SessionCommands::Rename(args) = parsed.command else {
+            panic!("parsed as another command");
+        };
+        assert_eq!(args.session_id, "build-07:old");
+        assert_eq!(args.name.as_str(), "new@mgr");
+        let Err(refused) = Cli::try_parse_from(["session", "rename", "s-1", "New Name"]) else {
+            panic!("an invalid name parses");
+        };
+        assert!(refused.to_string().contains("New Name"), "{refused}");
+        assert_eq!(format_renamed("s-1", None), "s-1 renamed");
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn sh_areq6_list_and_show_print_the_name() {
@@ -9358,7 +9597,7 @@ mod approve_budget_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),
@@ -9980,7 +10219,7 @@ mod attach_version_sources_tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::new(),
             webhooks: Vec::new(),

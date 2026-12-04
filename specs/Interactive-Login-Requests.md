@@ -17,8 +17,8 @@ or return an error the caller must interpret. Instead it raises a **durable
 `request_user_input`, and blocking agent-questions. The requester **pauses
 durably** and **resumes** the instant the request completes. The user opens the
 Inbox, interacts with the login task, and completes the OAuth login in a **live
-browser surface owned by the request** — a surface that is alive for exactly as
-long as the request is open. When the existing `verifyLogin` detector observes
+browser surface owned by the request** — a surface that never outlives the
+request and is there whenever the user opens it while the request is open. When the existing `verifyLogin` detector observes
 an authenticated session, the request resolves to `Completed` and the paused
 process is unblocked.
 
@@ -45,9 +45,10 @@ user — is redefined here as a durable Inbox task.
 - Turn "a provider session is missing/expired" into a **durable, user-visible,
   resumable Inbox task**, reusing the feedback/agent-question request machinery
   end to end.
-- Guarantee the login **browser surface is alive for exactly as long as the
-  request is open** — no `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window
-  that expires while the login is still needed.
+- Guarantee the login **browser surface is bound to the request** — available
+  whenever the request is open and viewed, gone once it is terminal; no
+  `AH_LOGIN_TIMEOUT_SECS`, no child-exit race, no window that expires while the
+  login is still needed.
 - Make the surface reachable by **whoever opens the Inbox item** (viewer-centric),
   not only by the process that raised it — the requirement that makes hosted and
   headless deployments work.
@@ -164,7 +165,7 @@ task and/or a session. Its status enum mirrors `FeedbackStatus`:
 
 | State       | Meaning                                                                                                                                                                                   |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Pending`   | Login is needed and not yet completed. **The browser surface is alive.** The requester is blocked.                                                                                        |
+| `Pending`   | Login is needed and not yet completed. **The browser surface is available** (spawned on view, see decision 3). The requester is blocked.                                                  |
 | `Completed` | `verifyLogin` observed an authenticated session (or the user confirmed completion). The surface is torn down and the requester resumes. This is the analog of `FeedbackStatus::Answered`. |
 | `Expired`   | A generous keep-alive elapsed with the requester still absent, or an explicit outer bound was reached. Surface torn down.                                                                 |
 | `Withdrawn` | The requester died, or the user cancelled from the card. Surface torn down; the requester (if alive) observes withdrawal and fails cleanly.                                               |
@@ -227,7 +228,14 @@ re-drive. It blocks, and it is unblocked by completion:
 
 Because the park and resume ride `Session::deliver`, the requester survives
 process death: a dormant, login-parked session is resumable by the standard
-resumer once the request completes, with no login-specific restart machinery.
+resumer once the request completes. The delivery survives the daemon's death
+too. The transition to `Completed` of a request that names a `session_id`
+records, in the same transaction, that its delivery is owed; the mark is
+cleared when `deliver` has released the session. At start the daemon delivers
+every completed request whose delivery is still owed. A delivery carries the
+request id, and a session already resumed for that request ignores a repeat,
+so a daemon that stops between the commit and the delivery leaves no session
+parked on a completed login and none resumed twice.
 
 ## Surface Provider Model
 
@@ -263,9 +271,11 @@ determine the surface — the viewer's does.
 
 ### Per-request ownership and lifetime
 
-**Normative decision 3 — browser lifetime = request lifetime.** The surface is
-**owned by the request** and is alive for exactly as long as the request is
-`Pending`. There is:
+**Normative decision 3 — the request bounds the browser's lifetime.** The
+surface is **owned by the request**: it exists only while the request is
+`Pending`, is torn down on every terminal transition, and in between is
+spawned when a viewer opens it and reaped when no viewer has watched it for a
+grace period, as [Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md) specifies. There is:
 
 - **no `AH_LOGIN_TIMEOUT_SECS`** governing when the window dies — the login
   window's lifetime is bound to the request, not a clock;
@@ -273,10 +283,8 @@ determine the surface — the viewer's does.
   teardown;
 - **no global state file** deciding a single active login.
 
-This is the explicit fix for the current failure mode where the browser window
-expired while the login was still needed. The surface is created when the
-request enters `Pending` and torn down on any terminal transition
-(`Completed` / `Expired` / `Withdrawn`).
+So no browser window expires while the login is still needed, and none
+outlives a terminal transition (`Completed` / `Expired` / `Withdrawn`).
 
 **Normative decision 4 — per-request, request-id-keyed registry.** The single
 global `ah-remote-view-state.json` (one session at a time) is replaced by a
@@ -286,10 +294,18 @@ its `DisplaySession`/window handle, its `wayvnc`/`noVNC` endpoint, its
 same provider across tenants) never collide.
 
 **Per-request authorization.** Only the request `owner` — via their
-authenticated WebUI session — may drive the login surface. The loopback binding
-and the same-origin WebUI `/novnc/` proxy are retained, but scoped to the
-request: the proxy path embeds/enforces the request id, and access is checked
-against the request `owner`. A surface is never globally reachable.
+authenticated WebUI session — may drive the login surface. The `owner` is a
+person: the user, within the request's organization, on whose behalf the
+requesting session runs, fixed when the request is created. Every route that
+reads or drives the request checks the same predicate (the caller's
+organization and user both equal the request's): listing, metadata, the
+surface heartbeat, the `/novnc/` proxy and its WebSocket upgrade, input,
+cancel and complete. Another member of the same organization is refused like
+another organization, and an open viewer socket closes when the predicate
+stops holding. The loopback binding and the same-origin WebUI `/novnc/` proxy
+are retained, but scoped to the request: the proxy path embeds/enforces the
+request id, and access is checked against the request `owner`. A surface is
+never globally reachable.
 
 ### Completion detection
 
@@ -336,7 +352,7 @@ it.
 ### Lifetime and expiry
 
 **Normative decision 8 — stay open while the requester waits.** A `LoginRequest`
-stays `Pending` (surface alive) while the requester is waiting. It transitions
+stays `Pending` (surface available) while the requester is waiting. It transitions
 to `Withdrawn` on requester death (the long-poll/heartbeat lapses) or explicit
 user cancel, and to `Expired` only after a **generous** keep-alive — never an
 arbitrary short timeout. The default is "alive while the requester waits";
@@ -384,7 +400,8 @@ event is the first-class signal the card keys off, correlated to the
   browser is the viewport, reached through the request-scoped same-origin
   `/novnc/` proxy; the requester may be a headless executor with no display.
 - Per-request authorization (decision 4) scopes each surface to its `owner`, so
-  one tenant's login surface is never reachable by another. The registry key is
+  a login surface is reachable neither by another tenant nor by another member
+  of the same tenant. The registry key is
   the request id; the proxy enforces the owner check.
 - Because the record is a top-level durable resource, it participates in the
   same tenant scoping as feedback requests (tenant-scoped stores), and survives
@@ -555,7 +572,10 @@ configurable per capability. A window of `0` is a valid setting: the step
 happens at once and is not announced in the inbox (it is still audited). It is
 never the default for a capability that changes or sends something outside
 Agent Harbor; it is the default for a capability of class `read` or `local`
-(APR-AREQ9).
+(APR-AREQ9). _(For connector capabilities an organization may turn
+windows off with `connectors.cancel_windows = "off"`:
+[Department-SaaS-Connectors.md → Configuration knobs](Department-SaaS-Connectors.md#configuration-knobs);
+approved 2026-12-01 by ZK (drop-in package).)_
 
 ✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16,
 Department SaaS Connectors decisions P and O; revised 2026-11-24 to APR-AREQ7
@@ -810,7 +830,10 @@ policy.
    (relayed by fm-mgr))_. A step outside the limits is `approval` and is
    routed to a person.
    A step in another currency than the limits' is outside them; it is not
-   converted. Limits bind only steps the server settles, so a capability of
+   converted _(except, for connector capabilities, where the organization
+   turns on `connectors.currency_conversion`:
+   [Department-SaaS-Connectors.md → Amounts in minor units and other currencies](Department-SaaS-Connectors.md#amounts-in-minor-units-and-other-currencies);
+   approved 2026-12-01 by ZK (drop-in package))_. Limits bind only steps the server settles, so a capability of
    class `read` or `local` takes no limit fields. A limit field that no
    operation the entry's key matches can take (per the registry, for example
    `templates` on a payment, or an amount on a capability with no amount) is
@@ -983,6 +1006,90 @@ revision it was based on; a write based on an older revision is refused with
   "Settled by grant", the countdown of the cancel window and a Cancel action
   during it. Department-SaaS-Connectors.md adds the connector-specific columns
   and badges.
+
+### APR-AREQ12: An operator-trusted front-end decides approval requests itself `[status:proposed]`
+
+<!-- cspell:ignore pkttyagent (polkit's text authentication agent) -->
+
+> OPERATOR DIRECTION (2026-12-01, relayed by the manager in Note 769): an
+> operator-trusted front-end decides approval requests itself. It holds a
+> person credential and shows the operating system's confirmation itself.
+> The operator's verbatim words are recorded in
+> `issues/2026-12-02-an-operator-trusted-front-end-cannot-decide-approval-requests.org`.
+
+_Proposed 2026-12-02 by the FES-M2 driver, awaiting the operator's
+approval._ Until now only Agent Harbor's own desktop app and WebUI hold the
+person credential APR-AREQ6 requires, so a person working in another
+front-end has to switch to one of them to decide a request. This requirement
+lets a front-end the operator trusts decide requests itself, and keeps every
+guarantee of APR-AREQ6: an agent can still neither decide a request nor
+present a confirmation it did not get from the person.
+
+**Enrolment.** The operator enrols a front-end once, in a front-end that
+already holds the person credential: `ah approvals front-ends enrol <name>`,
+or the WebUI's settings. Enrolling needs the APR-AREQ6 confirmation itself.
+The front-end creates a **decision key** that its platform releases only
+after confirming the person, and the server stores its public half under the
+front-end's name:
+
+- macOS: a Secure Enclave key whose access control requires user presence
+  (Touch ID or the login password). A terminal front-end gets the same
+  prompt.
+- Windows: a Windows Hello key (`KeyCredentialManager`), which prompts for
+  Windows Hello, from a desktop or a console front-end alike.
+- Linux, for a desktop or terminal front-end: a TPM-resident key. Agent
+  Harbor's decision helper signs with it only after polkit has
+  authenticated the person for the action
+  `dev.agentharbor.approvals.decide`. The action is `auth_self`, and no
+  authorization is retained, so every decision prompts again. This matches
+  APR-AREQ6's polkit confirmation. A desktop session shows its polkit agent's
+  dialog; a terminal front-end gets polkit's text agent (`pkttyagent`) on
+  its own terminal. The key never leaves the TPM, and the helper refuses to
+  sign for a process that polkit did not authenticate.
+- A host with no TPM, or with no polkit authentication agent the front-end
+  can reach, cannot hold a decision key. Its enrolment is refused with a
+  reason that names what is missing (`no TPM`, `no polkit agent`). A person
+  on such a host decides requests in Agent Harbor's own front-ends.
+- A browser front-end, and any front-end of a hosted server: a WebAuthn
+  platform passkey with user verification, as APR-AREQ6 already allows a
+  hosted deployment.
+
+The private half never leaves the platform's key store, which an agent's
+sandbox cannot reach. The operator can list and revoke enrolled front-ends.
+A revoked front-end's decisions are refused from then on.
+
+**Deciding.** To decide a request, the front-end does three things:
+
+1. It reads the request with a fresh **decision challenge**: a single-use
+   value the server binds to the request id and the decision's fields,
+   valid for five minutes.
+2. It shows the request and asks the platform to sign the challenge with
+   the decision key. The platform shows its own confirmation (Touch ID,
+   Windows Hello, the passkey's prompt), and refuses to sign without it.
+3. It posts the decision with the signature and its front-end name to the
+   request's decision route.
+
+The server verifies the signature against the enrolled public key, the
+challenge's binding to this request and decision, and that the challenge was
+not used before. It then decides the request, as if the person had decided
+it in Agent Harbor's own app. The decision is recorded with the front-end's
+name beside the person's identity.
+
+**What stays refused.**
+
+- A decision without a valid signature: a front-end that is not enrolled, a
+  revoked key, a reused or expired challenge, or a challenge for another
+  request or another decision.
+- A request's surface (its remote view, APR-AREQ6) is still opened only from
+  Agent Harbor's own front-ends. This requirement covers deciding, not
+  driving the surface.
+- The policy (APR-AREQ10) is still changed only through Agent Harbor's own
+  front-ends.
+
+**Observed:** an enrolled front-end decides a request after a Touch ID (or
+Windows Hello, or passkey) prompt of its own, and the request's record names
+that front-end. The same decision sent without the prompt's signature, or
+with a challenge from another request, is refused with `403`.
 
 ## Cross-References
 

@@ -46,6 +46,7 @@ These assets are consumed directly by AI agents working on software implementati
 
 - **Skills (`skills/`)**:
   - Operational instructions and tool-use guidelines for specific capabilities (e.g. `Desktop-Automation.md`, `Figma-Wireframing.md`).
+  - `Session-Search.md`: finding earlier sessions on the hub with `ah search --sessions` (the query language, what the hub serves today, the JSON forms and exit statuses), reading the matched passage and continuing a found session.
   - Injected into agent configurations via `ah start --use-<skill>`.
   - A skill whose subject needs more than one page keeps a single entry file (`skills/<Name>.md`, with the `name`/`description` front matter) that routes to topic pages in a sibling directory. Links stay inside `ah-lib/` so the skill works wherever ah-lib is shipped:
     - `Agentic-Development-With-Agent-Harbor.md`: The only entry point for driving `ah` from an agent — the core loop, the rules that are expensive to break, and a topic map. Each topic (phase workflows, sessions, forking and fan-out, notifications, confirmed issues, observing runs, liveness and failure modes, remote executors, cleanup) has exactly one page under `skills/agentic-development/`.
@@ -55,6 +56,7 @@ These assets are consumed directly by AI agents working on software implementati
     - `AI-Development-Guide.md`: Core testing principles, over-investing in test harnesses, and the `ah` CLI command interface.
     - `Authoring-Prose-For-Agents.md`: Token efficiency, associative density, and unambiguous vocabulary.
     - `Content-Authoring-Guide.md`: Universal engineering guide for user-facing documentation (Diátaxis + progressive disclosure), READMEs, technical marketing copy (Claim–Mechanism–Proof), CLI `--help`, `/llms.txt` & `/llms-full.txt` agent discovery, anti-AI-slop rules, and blind agent verification.
+    - `Spec-Review-Loop.md`: The repeatable loop for reviewing specifications with the strongest online reasoners — cluster, pack from the latest text, review, extract, confirm, improve the spec to the ideal design, record the implementation gap, review again from a clean state — with the mechanics that cost runs and the records that make campaign statistics possible.
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
     - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
     - `Provisional-Issues.md`: The lifecycle of a finding recorded from reading rather than measured — filed `provisional` after an independent check, confirmed by an adversarial test that makes the claimed failure happen, and fixed against that same test, which stays as the regression test. Covers findings with no behaviour to test, keeping filing behind confirmation, third-party projects and hosted trackers.

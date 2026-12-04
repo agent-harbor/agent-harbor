@@ -1028,12 +1028,17 @@ pub async fn put_registration(
 )]
 /// `GET /api/v1/llm-proxy/registration`: the fingerprint report, for a
 /// device's authenticated session.
+///
+/// Read on the database's read pool ([`read_store`]): every launch that needs
+/// the proxy reads it, and through the writer pool it queued behind every
+/// writer waiting for SQLite's write lock, past the launcher's 30 s budget
+/// whenever the hub was busy (production, 2026-11-27 to 11-29).
 pub async fn get_registration(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<LlmProxyRegistration>> {
     require_authenticated_deployment(&state)?;
-    let row = store(&state)
+    let row = read_store(&state)
         .registration(tenant.org_id().as_str())
         .await?
         .ok_or_else(|| ServerError::NotFound("no remote LLM proxy has registered".to_string()))?;
@@ -1043,6 +1048,108 @@ pub async fn get_registration(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `GET /api/v1/llm-proxy/registration` answers with every connection of
+    /// the writer pool held (production, 2026-11-27 to 11-29: launches gave
+    /// up after 30 s while writers held them). It reads one connection of
+    /// the read pool, and takes no writer-pool connection: every one is held
+    /// for the whole call, so a single acquisition would wait out the pool's
+    /// acquire timeout (30 s) instead of answering within the second. Revert
+    /// check: the same read through the writer pool gets no answer while it
+    /// is held. A rotation (the write `PUT /llm-proxy/registration` makes)
+    /// committed through the writer pool is what the next GET answers, from
+    /// the read pool, with the writer pool held again: a WAL reader sees
+    /// every committed transaction.
+    ///
+    /// @tag ah-rest-server
+    /// @tag unit
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_registration_answers_with_the_writer_pool_held() {
+        let tmp = tempfile::tempdir().expect("a temporary directory");
+        let config = crate::ServerConfig {
+            api_key: Some("registration-test-key".to_string()),
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.db = std::sync::Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &tmp.path().join("hub.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("a file database"),
+        );
+        assert!(
+            !std::ptr::eq(state.db.pool(), state.db.read_pool()),
+            "a file database has a read pool of its own"
+        );
+        let org = ah_local_db::DEFAULT_TENANT_ID;
+        let registration = |url: &str, updated_at: i64| ah_local_db::ProxyRegistrationRow {
+            org_id: org.to_string(),
+            url: url.to_string(),
+            ca_sha256: "ab".repeat(32),
+            not_after: "2027-11-29T00:00:00Z".to_string(),
+            rotated_at: "2026-11-29T00:00:00Z".to_string(),
+            name_constraints: "{}".to_string(),
+            service_token_id: "svc-1".to_string(),
+            updated_at,
+            custody: None,
+        };
+        // The write `put_registration` makes, through the writer pool.
+        store(&state)
+            .upsert_registration(&registration("https://proxy.test:8443", 1))
+            .await
+            .expect("the registration");
+
+        let pool = state.db.pool();
+        let hold = || async {
+            let mut held = Vec::new();
+            for _ in 0..pool.options().get_max_connections() {
+                held.push(pool.acquire().await.expect("a writer-pool connection"));
+            }
+            held
+        };
+        let get = || {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                get_registration(Extension(TenantContext::default()), State(state.clone())),
+            )
+        };
+        let held = hold().await;
+        let answer = get()
+            .await
+            .expect("answered with the writer pool held")
+            .expect("the registration");
+        assert_eq!(answer.0.url, "https://proxy.test:8443");
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), store(&state).registration(org))
+                .await
+                .is_err(),
+            "the revert check: through the writer pool it waits"
+        );
+        drop(held);
+
+        // A rotation, then the GET with the writer pool held again.
+        store(&state)
+            .upsert_registration(&registration("https://rotated.test:9443", 2))
+            .await
+            .expect("the rotation");
+        let held = hold().await;
+        let answer = get()
+            .await
+            .expect("answered with the writer pool held")
+            .expect("the registration");
+        assert_eq!(
+            answer.0.url, "https://rotated.test:9443",
+            "the GET after the rotation reads the new row from the read pool"
+        );
+        drop(held);
+    }
 
     /// The hub's log of usage posts (`specs/REST-Service/API.md`
     /// `POST /api/v1/llm-proxy/usage`, "Diagnostics"): a failed post, a slow
@@ -1552,10 +1659,13 @@ async fn take_usage_batch(
             ah_rest_api_contract::LLM_PROXY_USAGE_BATCH_MAX
         )));
     }
-    // Validate every item before forwarding any.
-    for item in &batch.items {
-        crate::proxy_usage::validate(item)
-            .map_err(|error| ServerError::BadRequest(error.to_string()))?;
+    // Validate every item before forwarding any. A malformed item refuses the
+    // batch with its index and the field it breaks, never its content.
+    for (index, item) in batch.items.iter().enumerate() {
+        crate::proxy_usage::validate(item).map_err(|error| ServerError::UsageItemInvalid {
+            index,
+            reason: error.to_string(),
+        })?;
     }
     // Each item's owner: the user and device of the device token its capture
     // session is bound to, which must be a device token of the proxy's own

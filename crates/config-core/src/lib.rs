@@ -707,7 +707,14 @@ pub fn load_all_with_workspace_file(
     // `IgnoreInvalid` a layer that is present and unusable lands in `layer_errors`
     // instead of vanishing — see `load_file_layer`.
     let mut layer_errors: Vec<LayerLoadError> = Vec::new();
-    let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
+    // Under a test run the machine's real system file is not a layer
+    // (`paths::host_layers_withheld`): it can declare the host's production
+    // server, which no test may reach.
+    let system_layer = if paths::host_layers_withheld(&paths.system) {
+        None
+    } else {
+        load_file_layer(&paths.system, System, policy, &mut layer_errors)?
+    };
     // The account's managed file (Configuration.md §"The managed layer"):
     // resolved from the system path and the environment, not carried in
     // `Paths`, so every caller that builds its own `Paths` loads it the same way.
@@ -1830,6 +1837,51 @@ mod tests {
         assert!(
             layer.json.get("default-agents").is_none(),
             "an empty table is no selection"
+        );
+    }
+
+    /// A role's retired `extras` key (`[[review_agents]]`, `[roles.<role>]`)
+    /// loads as `extensions`, so an existing file keeps its reviewers'
+    /// Extensions (`ah config` warns of it); an entry that sets both keys is
+    /// a fault of the layer, naming the retired key.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_retired_role_extras_key_loads_as_extensions() {
+        let legacy = r#"
+            [[review_agents]]
+            name = "migrations"
+            extras = ["schema-lint"]
+            without = ["legacy-linter"]
+
+            [roles.reviewer]
+            extras = ["spec-review"]
+        "#;
+        let layer = loader::parse_layer(legacy, Scope::Repo)
+            .unwrap_or_else(|faults| panic!("the retired key must load: {faults:?}"));
+        assert_eq!(
+            layer.json["review_agents"][0],
+            serde_json::json!({
+                "name": "migrations",
+                "extensions": ["schema-lint"],
+                "without": ["legacy-linter"]
+            })
+        );
+        assert_eq!(
+            layer.json["roles"]["reviewer"],
+            serde_json::json!({ "extensions": ["spec-review"] })
+        );
+
+        let both = "[[review_agents]]\nname = \"r\"\nextras = [\"a\"]\nextensions = [\"b\"]\n";
+        let faults =
+            loader::parse_layer(both, Scope::Repo).expect_err("both keys on one entry are a fault");
+        assert_eq!(
+            faults
+                .iter()
+                .map(ToString::to_string)
+                .filter(|fault| fault.starts_with("review_agents.0.extras: "))
+                .count(),
+            1,
+            "{faults:?}"
         );
     }
 

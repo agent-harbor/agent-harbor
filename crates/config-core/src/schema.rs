@@ -199,7 +199,8 @@ pub struct SchemaRoot {
 
     /// Importing this host's native agent sessions into a central server
     /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
-    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `max-upload-bytes-per-second`, `low-priority`,
+    /// `conversion-time-limit-secs`). See
     /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
     /// § "`[import]` Section".
     #[serde(default)]
@@ -275,6 +276,14 @@ pub struct SchemaRoot {
     #[serde(default, rename = "breakage-reports")]
     #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
     pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
+
+    /// `[semantic-index]`: the Semantic Index and its embedding provider
+    /// (`specs/Semantic-Index.md` § Configuration). `embedding-endpoint` and
+    /// the `embedding-api-key-*` references are security-critical; see
+    /// `ah_config_types::semantic_index`.
+    #[serde(default, rename = "semantic-index")]
+    #[schemars(with = "ah_config_types::semantic_index::SemanticIndexConfig")]
+    pub semantic_index: Option<ah_config_types::semantic_index::SemanticIndexConfig>,
 
     /// `[repository-fetcher]`: the repository state fetcher of the daemon
     /// (`specs/Repository-State-Fetcher.md` § "Configuration"). Every key is

@@ -111,7 +111,7 @@ S       = spare compute: Σ spare_sessions over the online executors, from
           their measured busy cores and memory (Balance-Model.md → Compute
           supply); the history sample's `spare_compute`
 W       = running_work: sessions working, not waiting on the operator
-C       = compute supply, sustainable sessions (running sessions + S)
+C       = compute supply, sustainable sessions (W + S)
 I_away  = inference supply that the operator's own hours do not need (below)
 
 P       = peak_sessions: the most sessions the fleet ran at once over the
@@ -273,7 +273,7 @@ won't be suggested again".
 | `pool`        | `any` (the evidence is fleet-wide; per-pool compute is in the detail)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `condition`   | `balance:away-capacity-unused`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Generated     | While the condition holds, one open remedy at a time                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| Autonomy      | Highest `prepare`: Agent Harbor prepares the request, a person sends it. With `fleet.balance.remedies.operator.away_work.autonomy = "execute"`, the fleet manager sends it itself when the remedy is offered                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Autonomy      | Highest `execute`, default `prepare` (_amended 2026-12-01, ☐ proposed_): at `prepare` Agent Harbor prepares the request and a person sends it. With `fleet.balance.remedies.operator.away_work.autonomy = "execute"`, the fleet manager sends it itself when the remedy is offered                                                                                                                                                                                                                                                                                                                                                                                                            |
 | Options       | One. `effect_sessions` is the mean `U` over the span's away hours; `time_to_effect` is the time to the next forecast away window; no `price`. `detail` is the evidence (below)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `summary`     | "Use the hours you're away by asking the manager to plan for them (about 60 session-hours a night)" (_amended 2026-11-25_, "per night": `unused_combined / away_nights`, "about" and rounded, whole under 10, else to the nearest 5; amended 2026-11-25 to the parenthesis, like the other remedies' "(about 6 more sessions)", so the line fits one line). The figure is the work the away hours could add on both resources. _Amended 2026-11-26:_ when the combined figure is under `min-unused`, the line has no figure ("Use the hours you're away by asking the manager to plan for them"); what each resource lost is on its [Going to waste](#going-to-waste) line, not repeated here |
 | `runs_inline` | `true`: it costs no money, and the decisions come later, in the conversation                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -455,18 +455,27 @@ The hub's balance evaluator raises it at a sample when all hold:
 2. The window is expected to last: quiet hours continue for at least
    `fleet.balance.away.min-remaining` (default `1h`), or `p_present` stays
    below `0.3` for that long.
-3. `U` (or `U_C` alone, for compute-only policies, see `spare.compute_sessions`)
-   has been at least `fleet.balance.away.min-spare-sessions` (default `1`)
-   for `fleet.balance.window` (default 30 minutes).
+3. The spare now, `S` and `max(0, I_away − W)` without the peak cap, has
+   been at least `fleet.balance.away.min-spare-sessions` (default `1`) on
+   both (or on `S` alone, for compute-only policies, see
+   `spare.compute_sessions`) for `fleet.balance.window` (default 30
+   minutes). The peak cap belongs to the evidence, which reports what went
+   unused; the condition asks what can run now, so a new fleet with no
+   history, or away work growing past an earlier peak, still meets it
+   (☐ Proposed 2026-11-30).
 
 It clears with a reason:
 
 | `clear_reason`      | When                                                                                                                                                               |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `operator_returned` | The verdict has not been `away` for `fleet.balance.away.return-confirm` (default `10m`) outside quiet hours. A response inside quiet hours does not end the window |
-| `capacity_used`     | `U` and `U_C` are both 0 for `fleet.balance.window`, with away work running                                                                                        |
-| `capacity_gone`     | The same with no away work running (executors went offline, quota ran out)                                                                                         |
+| `capacity_gone`     | The spare now is 0 for `fleet.balance.window`, with no away work running (executors went offline, quota ran out)                                                   |
 | `disabled`          | `fleet.balance.away.enabled` turned false                                                                                                                          |
+
+Away work that takes all the spare capacity does not clear the condition: using
+the capacity is what it is for, so it holds, and a level-triggered binding's
+campaign keeps running until the operator returns, the capacity is gone or the
+policy is disabled (☐ Proposed 2026-11-30).
 
 ### Rate limits
 
@@ -477,10 +486,15 @@ It clears with a reason:
 - **Updates** are published at most once per `fleet.balance.away.update-interval`
   (default `30m`), and only when the spare sessions changed by at least one
   or the perishable quota changed.
-- **Restarts.** After a clear for `capacity_used` or `capacity_gone`, the
+- **Restarts.** After a clear for `capacity_gone`, the
   condition may start again in the same window no sooner than
   `fleet.balance.away.restart-after` (default `1h`) and at most
   `fleet.balance.away.max-starts-per-window` (default `3`) times.
+- **Durable state.** The hub stores the condition's state (the open window's
+  id and start, its starts and last clear, and whether its morning report was
+  started) before it publishes the event that changes it. After a restart it
+  resumes an open window under the same id, publishes no new `started` for it,
+  and keeps its counts (☐ Proposed 2026-11-30).
 - **Never a page.** It reaches no person's routes. It wakes the fleet
   manager and feeds trigger bindings only.
 
@@ -550,14 +564,29 @@ does.
 
 ### Stopping when the operator returns
 
-On `cleared` with `operator_returned`:
+**Away work** is every run started because the condition held: a trigger
+binding's campaign or run on `fleet.away_spare`, a scheduled task or a
+`schedule`-source binding that checked the away state, and the work the fleet
+manager's behavior file started for the window. A schedule that runs whatever
+the presence ([§ Scheduled tasks and the away condition](#scheduled-tasks-and-the-away-condition))
+is not away work. Each away-work run records the window it started in, and
+checks before it starts each further item (a session, an issue, a campaign
+step) that the window is still open (`GET /api/v1/fleet/away` returns
+`active` with the same `away_window_id`, or no `cleared` for it has arrived on the
+event stream). On `cleared`, whatever the `clear_reason`, away work starts no
+further item; running sessions then stop as follows (☐ Proposed 2026-12-02).
 
-- a level-triggered binding's campaign stops starting work; each running
+On `cleared` with `operator_returned` or `disabled`:
+
+- away work stops starting work (above); each running
   session finishes the item it is on and stops at its next checkpoint, within
   `fleet.balance.away.drain` (default `30m`), after which it is paused with its
   state kept. The binding's `on-clear` (`drain`, the default; `pause` at once;
   or `continue` for work the operator wants to finish whatever the hour)
   chooses;
+- every other away-work run (a per-event binding's run, a scheduled task)
+  does the same, with the `on-clear` of its binding, or `drain` for a
+  scheduled task;
 - the fleet manager does the same for the work its behavior file started;
 - nothing the away work produced waits on the operator ahead of the work they
   left: its review items enter the inbox at their own priority, after the
@@ -586,6 +615,9 @@ fires on presence and capacity. They combine:
   misfire `skip`), and a schedule is easier to read and predict. The task's
   first step checks `GET /api/v1/fleet/away` and ends at once when the state
   is `inactive`, so an evening the operator works late costs one short run.
+  A run that went on is away work, and stops as
+  [§ Stopping when the operator returns](#stopping-when-the-operator-returns)
+  says.
 - A schedule is the right tool for work that must happen at a time whatever
   the presence: a nightly full test matrix, a weekly dreaming session
   ([Operator-Remedies.md → Dream](Operator-Remedies.md#3-dream)).
@@ -694,6 +726,8 @@ turn it on for a user who turned it off, as with the other balance keys.
   no more than `max-starts-per-window` times; no person's route receives it.
 - **Stopping.** A level-triggered binding's sessions finish their item and
   pause within `drain` after `operator_returned`; with `on-clear = "continue"`
-  they run on.
+  they run on. A scheduled task that passed its first-step check at window
+  start and a per-event binding's run start no further item after
+  `cleared`, and a schedule that runs whatever the presence is not stopped.
 - **Report.** A window with away work produces exactly one `away-report`
   conversation; a window without produces none.

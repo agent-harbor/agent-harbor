@@ -73,6 +73,12 @@ pub struct AccountLimitChange {
     pub org_id: Option<String>,
     /// The account written, when known (in-process writes).
     pub account_id: Option<String>,
+    /// This notice's number: one more than the last notice's, per
+    /// [`AccountLimitChanges`]. A read that began after
+    /// [`AccountLimitChanges::generation`] returned `n` sees every write whose
+    /// notice is numbered `n` or less, since a notice is sent after its write
+    /// commits; subscribers that share reads key them by it.
+    pub seq: u64,
 }
 
 /// The change notifications of one database. Owned by [`crate::Database`],
@@ -84,6 +90,8 @@ pub struct AccountLimitChanges {
     /// with the subscriber count, so a watcher never stops while a new
     /// subscriber counts on it.
     watcher_running: Mutex<bool>,
+    /// The number of the last notice sent ([`AccountLimitChange::seq`]).
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for AccountLimitChanges {
@@ -99,7 +107,20 @@ impl AccountLimitChanges {
         Self {
             sender,
             watcher_running: Mutex::new(false),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The number of the last notice sent: a read that starts after this
+    /// returns sees every write announced up to it.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The next notice's number. Taken when the notice is sent, after its
+    /// write committed.
+    fn next_seq(&self) -> u64 {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
     }
 
     /// Announce a write this process made. Without subscribers this does
@@ -110,6 +131,7 @@ impl AccountLimitChanges {
             origin: ChangeOrigin::InProcess,
             org_id: Some(org_id.to_string()),
             account_id: Some(account_id.to_string()),
+            seq: self.next_seq(),
         });
     }
 
@@ -189,6 +211,7 @@ impl AccountLimitChanges {
                         origin: ChangeOrigin::Watcher,
                         org_id: None,
                         account_id: None,
+                        seq: self.next_seq(),
                     });
                 }
                 last = Some(current);
@@ -233,8 +256,11 @@ enum Fingerprint {
 }
 
 /// The PostgreSQL fingerprint: an MD5 digest of every row's `xmin` in the
-/// windows, credential facts and collector tables, and in the hub's device
-/// rosters and statuses (milestone AL39), each in primary-key order.
+/// windows, credential facts and collector tables, in the hub's device
+/// rosters and statuses (milestone AL39), and in the latest account bindings
+/// (milestone EWS10), each in primary-key order. A table left out is a table
+/// whose writes by another process, such as a second hub replica, nobody
+/// announces until some other table changes.
 ///
 /// `xmin` is the id of the transaction that wrote a row version
 /// (<https://www.postgresql.org/docs/current/ddl-system-columns.html>). Every
@@ -248,7 +274,7 @@ enum Fingerprint {
 /// than the current maximum (two writes within one millisecond, a clock that
 /// stepped back, another device's clock behind this one) keeps both values
 /// unchanged and would never be announced. The tables hold one row per
-/// account and window, device or collector (history is in
+/// account and window, account binding, device or collector (history is in
 /// `account_limit_observations`, which is not read), so digesting every
 /// `xmin` once a second is cheap.
 const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
@@ -264,4 +290,6 @@ const POSTGRES_FINGERPRINT: &str = "SELECT md5( \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
                  FROM account_limit_device_rosters), '') || '|' || \
        COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, device_id) \
-                 FROM account_limit_device_status), '')) AS fingerprint";
+                 FROM account_limit_device_status), '') || '|' || \
+       COALESCE((SELECT string_agg(xmin::text, ',' ORDER BY org_id, account_id) \
+                 FROM account_limit_latest_bindings), '')) AS fingerprint";

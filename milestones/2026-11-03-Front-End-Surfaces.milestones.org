@@ -294,7 +294,7 @@
       vacuity_guard: Asserts originFrontEnd is present as a string on every frame and every listed row, not only on the session under test.
     - test_name: test_daemon_lifecycle_feed_carries_its_federated_fleet
       file: crates/ah-rest-server/tests/fleet_lifecycle_relay.rs
-      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query.
+      description: The daemon's own lifecycle feed carries the sessions of its fleet index with their originFrontEnd and host. A session already indexed, and one that appears later, are created; a completion and a removal follow; a rebuilt index removes what it no longer lists. GET /api/v1/sessions/{id} of an indexed session is answered, and so is one the index does not list yet, through the hub, with its real host and its server label. A fleet session's GET /events/history is the hub's own page, relayed with the caller's query. Its GET /events is the hub's own stream, resumed after the follower's Last-Event-ID, each frame with the hub's id.
       status: passing 2026-11-27 (home-pc, targeted nextest -p ah-rest-server --test fleet_lifecycle_relay)
       vacuity_guard: Asserts the exact sequence of relayed changes, that the journal was empty before the relay started, and that it holds exactly five changes after.
       negative_control: An id no server holds is still answered 404.
@@ -314,6 +314,11 @@
       description: 300 recording-only sessions listed at 50 and 200 per page and on later pages all report total 300.
       status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
       falsifying_mutation: Reasoned, not run (one more long build): without the fix, the 50-per-page request scans 200 recordings (50 x 4) and reports total 200.
+    - test_name: a_terminal_status_reported_three_times_is_written_once
+      file: crates/ah-rest-server/src/models.rs
+      description: A failed status reported by a REST transition, by the recorder and by a second transition is written once; after a resume, a later failed is written again.
+      status: passing 2026-11-29 (high-mem-server, targeted nextest -p ah-rest-server --lib)
+      negative_control: running then failed after the first failed are both written.
     - test_name: test_origin_front_end_descriptor_mapping
       file: crates/ah-domain-types/src/session_origin.rs
       description: webui and tui map to ah-webui and ah-tui, and those ids read back as webui and tui. An extension's origin is its descriptor id. cli, ah-lite, manager and unknown name no descriptor.
@@ -436,7 +441,7 @@
 
 ** FES-M13: Inbox events and server cursors
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: FES-M1
    :external_prereqs: Inbox-M4
    :complexity: medium
@@ -446,20 +451,57 @@
    Inbox-Prioritization M4's =GET /api/v1/inbox=.
 
 *** Deliverables
-    - [ ] =GET /api/v1/inbox/events= (SSE): item added, changed, removed, reordered.
-    - [ ] Named server cursors: =POST /api/v1/inbox/cursors/{name}/next= and =/prev=, with the visited stack on the server, so any front-end continues where another left off.
-    - [ ] The mock server serves both from fleet scenarios.
+    - [X] =GET /api/v1/inbox/events= (SSE): item added, changed, removed, reordered. The stream landed with HHP-M3; FES-M13 adds its =cursor= frames.
+    - [X] Named server cursors: =POST /api/v1/inbox/cursors/{name}/next= and =/prev=, with the visited stack on the server, so any front-end continues where another left off.
+    - [X] The mock server serves both from fleet scenarios. =tests/scenarios/fleet/inbox_walk.yaml= is a fleet for walking the inbox. Its item leaves by =sessionRemoved=, because the mock's =inboxItemAnswered= leaves the question waiting (=issues/2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox.org=).
+
+*** Spec Changes
+    - spec: specs/REST-Service/API.md
+      sections: Inbox cursors; Fast Next and Prev
+      summary: Fixes the wire shapes the approved contract left open, each marked proposed. Next skips the items visited in the current lap and starts a new lap at the top once all are visited. With an empty stack, Prev steps one place back in the order. The optional request body is strict. A stale expectedVersion is answered 200 by the server's rules, never 409. GET /api/v1/inbox?cursor= is the only cursor read. Each cursors[] entry of a changed frame carries the whole position, ahead included, and is sent at once to the same user's streams. A multi-tenant server answers 404. The Fast section numbers a burst's presses and says how a front-end shifts ahead.
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
+    - spec: specs/Inbox-Prioritization.md
+      sections: CLI and Streaming
+      summary: "Default cursor per client device" becomes one walk per user across devices, as the operator directed on 2026-11-26, and the bullet links to the wire contract. The change follows that direction, so only its wording awaits approval.
+      commits: 8c07f30eac
+      approval: approved 2026-12-04 by Zahary Karadjov (relayed by ctf-proto)
 
 *** Verification
     - test_name: test_inbox_cursor_next_prev_walks_server_order_and_visited_stack
       file: crates/ah-rest-server/tests/inbox_cursors.rs
       description: With three items, next walks them in the selector's order and prev returns along the visited stack; a second client using the same cursor name continues from the same position.
-      status: pending
+      status: passing 2026-11-28 (high-mem-server, cargo nextest run -p ah-rest-server -E "binary(inbox_cursors)" under scripts/run-test-suite.sh)
       negative_control: With no items, next answers an empty result and leaves the cursor unchanged.
     - test_name: test_inbox_events_stream_item_changes
       file: crates/ah-rest-server/tests/inbox_cursors.rs
       description: A session becoming idle adds one item event; answering it removes it.
-      status: pending
+      status: passing 2026-11-28 (high-mem-server)
+    - test_name: inbox_cursors::tests (20 unit tests of the walk)
+      file: crates/ah-rest-server/src/inbox_cursors_tests.rs
+      description: The rules on the pure functions. Laps, Prev's wrap and backward steps, items that leave, the bounded stack, ahead (including that a burst it predicts lands where it says and that the local shift after a Next is exact), and the reconciliation of expectedVersion and landedOn.
+      status: passing 2026-11-28 (high-mem-server)
+    - test_name: the_cursor_wire_shapes, a_move_is_announced_at_once_on_the_movers_streams_only, a_press_lands_where_the_front_end_switched_while_its_version_is_current, a_cursor_outlives_the_server_that_moved_it, a_multi_tenant_server_keeps_no_cursors
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: The wire contract ctf-m7 builds against. The answer has exactly the spec's fields, and GET ?cursor= gives the position. Refusals are 400. The stream frame carries the mover's ahead, reaches only its user and arrives in under 900 ms. A current Fast press lands on the screen's item and a stale one follows the rules. A new server over the same database continues the walk. A multi-tenant server answers 404.
+      status: passing 2026-11-28 (high-mem-server)
+      vacuity_guard: The stream test makes the two users' moves land on different items (Prev from a cursor never moved goes to the last item, Next to the first), so a frame leaked to the wrong user could not pass for the right one.
+    - test_name: the_mock_serves_the_cursors_over_a_fleet_scenarios_inbox
+      file: crates/ah-rest-server/tests/inbox_cursors.rs
+      description: The mock server plays tests/scenarios/fleet/inbox_walk.yaml. Next walks its three items in the inbox's order. Once the fleet removes the TUI session, Prev lands where the rules put it over the inbox as it is then, and ahead never names the removed item.
+      status: passing 2026-11-28 (high-mem-server, on b066c9cbf4, the merge of origin/agents with FES-M1)
+      vacuity_guard: The test reads the fleet clock and requires the presses to come before the removal, so a slow host cannot leave it checking an inbox that never changed under the cursor.
+
+*** Implementation Details
+    - 2026-11-27, plan (driver =fes-m13@ctf-proto=, branch =fes-m13= from =origin/agents= 2e926a3cec). The inbox stream already exists (HHP-M3, =handlers/inbox_events.rs=), so FES-M13 is the cursors, plus the cursor frames on that stream. FES-M1 has not landed (manager, Note 399), so the fleet-scenario deliverable and its tests follow once it is on =origin/agents=. Until then the cursors are tested against the REST server directly.
+      Steps, tests first:
+      1. The walk is a pure function in =crates/ah-rest-server/src/inbox_cursors.rs=. It takes a cursor (the item it is on, the visited stack, where the current lap starts, its version), the selector's current order and a direction, and returns the next cursor. =ahead= is the same function applied three times each way to a copy. Unit tests cover the approved rules (next in order, prev along the stack, prev at the first item wrapping to the last, items that left skipped and discarded, an empty inbox) and the proposed reconciliation of =expectedVersion= and =landedOn=.
+      2. Storage: an =inbox_cursors= table (SQLite and PostgreSQL migrations) keyed by (=org_id=, =owner_user_id=, =name=). A move is a compare-and-swap on =version=, so two devices pressing at once both apply, in some order. On hosted PostgreSQL the table is unserved, like =session_wait_state= which the inbox reads (=UNSERVED_TENANT_TABLES=, and the boot check's twin), and the routes answer =404= on a multi-tenant server.
+      3. Routes: =POST /api/v1/inbox/cursors/{name}/next= and =/prev= read the inbox exactly as =GET /api/v1/inbox= does (a shared read, factored out of =get_inbox=). =GET /api/v1/inbox?cursor=<name>= adds the cursor's position and =ahead=. The contract types live in =ah-rest-api-contract=, and the OpenAPI document is regenerated.
+      4. Announcing moves: a broadcast of cursor moves in =AppState=. Each =GET /api/v1/inbox/events= connection of the same caller (organization and user) sends a =changed= frame with =reasons: ["cursor"]= and =cursors=, at once, without the inbox read's coalescing.
+      5. =tests/inbox_cursors.rs= holds the two named tests and the wire tests: the request and answer JSON, two clients sharing =default=, a restart keeping the cursor, the stream frame, and =404= in multi-tenant mode.
+      6. Spec: § Inbox cursors gains the request body, the =GET ?cursor== object, the frame's =cursors= entry and the multi-tenant =404=. "Not visited in this lap" for =next= is written in as a proposed clarification, because the approved wording read literally walks A, B, A. § Fast Next and Prev stays proposed. Inbox-Prioritization.md § CLI and Streaming changes "default cursor per client device" to one walk per user, per the operator's direction of 2026-11-26.
+    - 2026-12-03, landed (driver =fes-m13@ctf-proto=). =fes-m13= at 2a5aea060a merged into =agents= as 764462e463 through the landing queue. On the landed merge: the migration policy tests 6/6, the cursor tests 28/28 and the PostgreSQL =ah-migrate= tests 7/7 pass on high-mem-server. The operator approved both spec changes on 2026-12-04, relayed by the ctf-proto manager.
 
 *** Modules to Study & Entry Points
     - Inbox-Prioritization M4 as landed (the selector); =specs/Inbox-Prioritization.md=; FCM FM9's deliverables (the cursor contract).
@@ -542,8 +584,17 @@
     - [ ] Trace publication to the store FES-M0 chose (RTX D5), before =trace-created= is emitted; the event carries the FES-M6 URL.
     - [ ] A fixture runner extension in the AH test tree: a shell runner over a fixture repository that emits the RTX events, with a fixture recorder that writes a small trace file, for the contract and live tests.
     - [ ] The mock server serves test runs from fleet scenarios.
+    - [ ] Run state per RTX § Backend Contract (Run state) and § Events: per-run event ids, events stored with the run before they are relayed, the platform run states with =lost=, =resume= on every backend, reattach after a server restart, idempotent =cancel=.
 
 *** Verification
+    - test_name: test_test_run_events_resume_after_server_restart
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: A run on an enrolled executor outlives a server restart; a client reconnecting with Last-Event-ID receives every later event once, the run ends with its real outcome, and a run its backend no longer knows ends lost with no rerun.
+      status: pending
+    - test_name: test_cancel_of_an_ended_run_changes_nothing
+      file: crates/ah-rest-server/tests/test_runs.rs
+      description: DELETE on a finished run, and a cancel racing the run's own end, leave the outcome the run reported first.
+      status: pending
     - test_name: test_test_run_on_linux_executor_streams_test_run_events
       file: crates/ah-rest-server/tests/test_runs.rs
       description: POST /api/v1/test-runs for two tests on os.linux runs them on an enrolled Linux executor other than the server's host and streams test-started and test-finished for each, with testRunId, platform and backend set.

@@ -69,6 +69,8 @@ export interface RelocatableProps {
    */
   focusTarget?: (root: HTMLElement) => HTMLElement | null | undefined;
   children: JSX.Element;
+  /** The moved element's own class (a terminal that fills its host: `h-full`). */
+  nodeClass?: string;
   /** The home element's class and test id. */
   class?: string;
   testId?: string;
@@ -78,7 +80,11 @@ export function Relocatable(props: RelocatableProps): JSX.Element {
   // The subtree first, then home, on the server and on the client alike, so
   // hydration claims the same elements by the same keys: the server renders
   // home with the subtree in it, and the client finds it already there.
-  const node = (<div data-relocatable="">{props.children}</div>) as HTMLDivElement;
+  const node = (
+    <div class={props.nodeClass} data-relocatable="">
+      {props.children}
+    </div>
+  ) as HTMLDivElement;
   if (isServer)
     return (
       <div class={props.class} data-testid={props.testId}>

@@ -1,0 +1,59 @@
+#+TITLE: The relay's tunnel log stops recording opened tunnels at 4 MiB without saying so
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: home-pc, session fd22e4a5 (mcr-stege0, launched 2026-11-17 by ah-cli 0.6.17); reported by main-manager, relayed by agent-upgrades
+  :area: =crates/llm-api-proxy/src/remote/relay_log.rs= (=write_line=, =TUNNEL_LOG_SOFT_LIMIT_BYTES=)
+  :END:
+
+* Observed
+
+  main-manager reported that mcr-stege0's =relay-tunnels.jsonl= went silent
+  after the hub-down refusals of 2026-11-29. It has nothing after
+  2026-11-29T07:04Z, although the agent kept opening tunnels: on 2026-11-30 at
+  12:41 UTC one of them reached a TLS handshake, which failed with
+  =SELF_SIGNED_CERT_IN_CHAIN= (issue
+  =2026-11-30-the-tmp-cleaner-deletes-a-live-sessions-proxy-ca-file-ten-days-after-its-launch=).
+
+  The file holds 19,540 lines (4,261,467 bytes):
+  - 19,000 opened tunnels, the last on 2026-11-21T05:45:16Z (line 19,382),
+    where the file passed 4 MiB.
+  - 540 refusals, all after that: =remote_relay_proxy_unreachable= while
+    the hub was down on 2026-11-28 (00:56-01:07Z, 22:25Z) and 2026-11-29
+    (07:03-07:04Z).
+  For nine of the session's thirteen days the file recorded refusals only,
+  and nothing in it says so.
+
+  The relay process had not died: the session ran until main-manager stopped
+  it on 2026-11-30T13:20Z.
+
+* Why
+
+  This is the bound the spec sets
+  (=specs/Remote-LLM-Proxy-Launch.md= § The relay's tunnel log (decision
+  Q104): "past 4 MiB it records refusals only, and past 8 MiB one
+  ={"outcome": "log_full"}= line and nothing more").
+  - Past the hard limit the file writes a line that says it stopped.
+  - Past the soft limit it writes no such line, so a reader takes the last
+    opened tunnel for the last tunnel the agent made.
+
+  A busy session reaches the soft limit within days: about 19,000 tunnels in
+  this session's first three and a half days.
+
+* Expected
+
+  A reader of the file can tell when it stopped recording opened tunnels,
+  just as the =log_full= line tells them when it stopped recording anything.
+
+* Proposed fix
+
+  - When the file first passes the soft limit, it writes one line
+    ={"time", "outcome": "refusals_only", "detail": "the tunnel log reached
+    4194304 bytes and records only refusals from here; …"}=.
+  - The spec's paragraph is amended to name that line beside =log_full=.
+  - The test that covers the bounds (=relay_log.rs=, the =log_full= case)
+    asserts the new line too.
+  - Whether a long session should keep opened tunnels in a rotated file is
+    a separate question. It is not proposed here.

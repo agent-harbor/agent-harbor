@@ -571,6 +571,14 @@ pub struct SwitchableSession {
     /// How the status row and the palette name the leader in this host
     /// (LRK-AREQ2); the recorder sets it from the terminal it runs in.
     leader_form: LeaderForm,
+    /// Whether the session runs inside Agent Harbor's own multiplexer, the
+    /// one New conversation opens its session in: with the session's
+    /// snapshots, what decides whether New conversation is offered
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18). The live recorder
+    /// sets it from `$TMUX` ([`Self::set_multiplexer_is_agent_harbors`]);
+    /// `true` until it does, so a session built without a recorder (a test)
+    /// keeps the command.
+    multiplexer_is_agent_harbors: bool,
     /// The open command palette (LRK-AREQ4).
     palette: Option<CommandPalette>,
     /// Where the palette was drawn by the last render, for click-outside.
@@ -607,8 +615,9 @@ pub struct SwitchableSession {
     navigator: Option<crate::external_focus::PaneNavigator>,
     /// The port the workspace tools' commands open the tools through
     /// (`specs/TUI-PRD.md` § Task Window and Workspace Tools, TWT-AREQ2):
-    /// leader `t`, `g`, `e` and the palette's "Open another …". It also says
-    /// which tools are configured, for the leader-mode row. Every tool is
+    /// leader `t`, `g`, `e`, the palette's "Open another …" and the status
+    /// row's `tools` chips. It also says which tools are configured, for the
+    /// leader-mode row and the chips (SVSB-AREQ13). Every tool is
     /// unconfigured until a launcher injects one
     /// ([`Self::set_workspace_tools`]).
     workspace_tools: Box<dyn WorkspaceTools>,
@@ -782,7 +791,7 @@ impl SwitchableSession {
         // The native views' gutter is measured or configured
         // (`tui.status-bar.gutter`, SVSB-AREQ5).
         native.set_status_row_gutter_setting(settings.status_bar_gutter());
-        // The configured templates and drop order (SVSB-AREQ8).
+        // The configured templates, with their priorities (SVSB-AREQ8, SVSB-AREQ15).
         native.set_status_bar_layout(settings.status_bar_layout.clone());
         activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
@@ -822,6 +831,7 @@ impl SwitchableSession {
             live: false,
             leader_pending: false,
             leader_form: LeaderForm::default(),
+            multiplexer_is_agent_harbors: true,
             palette: None,
             palette_rect: None,
             status_popup: None,
@@ -1060,6 +1070,19 @@ impl SwitchableSession {
         self.activity.session_usage_mut().tick_account()
     }
 
+    /// The signal the account answers set; the live loop awaits it instead of
+    /// ticking every second (RA-M4b).
+    pub fn account_answers(&self) -> std::sync::Arc<crate::view_model::account_popup::Changed> {
+        self.activity.session_usage().account_answers()
+    }
+
+    /// How long until [`Self::tick_account`] next has something to do on its
+    /// own: the poll's deadline or the countdown's next minute; `None` when
+    /// nothing is timed.
+    pub fn account_next_look(&self) -> Option<std::time::Duration> {
+        self.activity.session_usage().account_next_look()
+    }
+
     /// Close the open status-row popup; the version popup's requests still
     /// awaited are not asked for any more.
     fn close_status_popup(&mut self) {
@@ -1265,6 +1288,26 @@ impl SwitchableSession {
     /// views the widgets their rows may show, then tell the host which
     /// widgets the active view shows, for which session and in which view
     /// (protocol 1.4). Returns whether anything changed.
+    /// Apply an intent the server or the daemon delivered to this viewer
+    /// (`specs/Intents.md` § Open a session popup, § Where the layer runs): open
+    /// the popup it names, or the Switch Account confirmation with its account
+    /// preselected.
+    pub fn apply_viewer_intent(&mut self, intent: ah_core::dashboard_wire::ViewerIntent) {
+        use ah_core::dashboard_wire::{ViewerIntent, ViewerPopup};
+        match intent {
+            ViewerIntent::Popup { popup } => match popup {
+                ViewerPopup::Cost => self.open_cost_popup(),
+                ViewerPopup::Context => self.open_context_popup(),
+                ViewerPopup::Account => self.open_account_popup(),
+                ViewerPopup::Version => self.open_version_popup(),
+            },
+            ViewerIntent::SwitchAccount { to } => {
+                self.open_account_popup();
+                self.open_account_switch_to(to.as_deref());
+            }
+        }
+    }
+
     pub fn pump_status_widgets(&mut self) -> bool {
         let open_panel = match self.status_popup.as_ref().map(StatusPopup::kind) {
             Some(StatusPopupKind::Panel {
@@ -1274,6 +1317,11 @@ impl SwitchableSession {
         };
         let now = std::time::Instant::now();
         let changed = self.status_widgets.pump(now, open_panel);
+        // A granted popup of this session, sent by the server to the widget
+        // that asked for it, opens here (`specs/Intents.md`, the `viewed` path).
+        for intent in self.status_widgets.take_viewer_intents() {
+            self.apply_viewer_intent(intent);
+        }
         if changed {
             self.sync_status_widgets();
         }
@@ -1458,6 +1506,8 @@ impl SwitchableSession {
     ) {
         self.native.set_fs_snapshot_mode(mode);
         self.activity.set_fs_snapshot_mode(mode);
+        // New conversation follows the snapshot mode too (SVSB-AREQ18).
+        self.refresh_live_status();
     }
 
     /// Set the session's third-party agent, whose inset in the gutter table
@@ -2733,6 +2783,12 @@ impl SwitchableSession {
                             self.refresh_live_status();
                             return Ok(SwitchMouseOutcome::Composited);
                         }
+                        // A `tools` chip does what its follower does
+                        // (SVSB-AREQ13).
+                        AgentSessionMouseAction::OpenWorkspaceTool(tool) => {
+                            self.open_workspace_tool(tool, ToolOpening::OpenOrFocus);
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
                         _ => {}
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
@@ -2781,6 +2837,13 @@ impl SwitchableSession {
                         }
                         SessionViewerMouseAction::ShowAllShortcuts => {
                             self.show_all_shortcuts();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // A `tools` chip does what its follower does
+                        // (SVSB-AREQ13): it opens the tool, or focuses the
+                        // one already open, without the leader.
+                        SessionViewerMouseAction::OpenWorkspaceTool(tool) => {
+                            self.open_workspace_tool(tool, ToolOpening::OpenOrFocus);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         // `N% ctx` opens the context breakdown (SVSB-AREQ3).
@@ -2847,6 +2910,25 @@ impl SwitchableSession {
         self.refresh_live_status();
     }
 
+    /// Say whether the session runs inside Agent Harbor's own multiplexer
+    /// (`ah_mux::tmux::is_in_ah_tmux`). Outside it New conversation is not
+    /// offered: its status-row widget, its follower and its palette row are
+    /// withheld, because the session it starts would open in Agent Harbor's
+    /// own tmux, not in the operator's (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ18, the operator's decision of 2026-12-02).
+    pub fn set_multiplexer_is_agent_harbors(&mut self, own: bool) {
+        self.multiplexer_is_agent_harbors = own;
+        self.refresh_live_status();
+    }
+
+    /// Whether New conversation is offered (SVSB-AREQ18): inside Agent
+    /// Harbor's own multiplexer, while the session records filesystem
+    /// snapshots (the command starts from the latest snapshot moment and does
+    /// nothing without one).
+    pub fn new_conversation_offered(&self) -> bool {
+        self.multiplexer_is_agent_harbors && self.native.fs_snapshot_mode().records_changes()
+    }
+
     /// Attach (or detach) the inbox order the viewer navigates (LRK-AREQ7).
     /// While one is attached `keys:inbox-next`/`keys:inbox-prev` act without
     /// the leader, the palette lists them and the status row shows `‹ N ›`.
@@ -2855,8 +2937,11 @@ impl SwitchableSession {
     }
 
     /// Open the workspace tools through `tools` (TWT-AREQ2): the port the
-    /// followers `t`, `g`, `e` and the palette's "Open another …" call, and
-    /// what the leader-mode row asks which tools are configured.
+    /// followers `t`, `g`, `e`, the palette's "Open another …" and the
+    /// status row's `tools` chips call, and what the leader-mode row and the
+    /// chips ask which tools are configured (SVSB-AREQ13). Both the live
+    /// recorder and the post-record viewer take one; until one is set every
+    /// tool is unconfigured and no chip is shown.
     pub fn set_workspace_tools(&mut self, tools: Box<dyn WorkspaceTools>) {
         self.workspace_tools = tools;
         self.refresh_live_status();
@@ -2867,12 +2952,15 @@ impl SwitchableSession {
     /// row says it is not configured and names the key to set (TWT-AREQ2);
     /// so does a failure the port reports. Both are said in the notice's
     /// place, in whichever view is shown, for the template notice's time.
+    ///
+    /// The followers `t`, `g`, `e`, the palette and a click on a `tools`
+    /// chip of the status row (SVSB-AREQ13) all come here.
     fn open_workspace_tool(&mut self, tool: WorkspaceTool, opening: ToolOpening) {
-        let result = if self.workspace_tools.is_configured(tool) {
-            self.workspace_tools.open(tool, opening)
-        } else {
-            Err(WorkspaceToolError::NotConfigured(tool))
-        };
+        let result = crate::workspace_tools::open_workspace_tool(
+            self.workspace_tools.as_mut(),
+            tool,
+            opening,
+        );
         if let Err(error) = result {
             let notice = error.to_string();
             let now = std::time::Instant::now();
@@ -2881,10 +2969,22 @@ impl SwitchableSession {
         }
     }
 
-    /// Push the live status-row additions onto the native view model, which
-    /// draws them (`LiveStatusRow`). A no-op outside the live recorder.
+    /// Push the status row's shortcut additions onto both view models, which
+    /// draw them: the `tools` chips of the configured workspace tools in
+    /// every viewer (SVSB-AREQ13), and in the live recorder its leader-mode
+    /// row (`LiveStatusRow`) and its shortcut widgets. Run before every
+    /// frame, so the row follows what the port says is configured.
     fn refresh_live_status(&mut self) {
+        let configured = self.workspace_tools.configured();
         if !self.live {
+            // The post-record viewer has no leader: its chips carry no keys
+            // (`Shell  Changes  Editor`) and are clicked. Only the chips are
+            // replaced; the view's other shortcut widgets stay its own.
+            let chips = crate::live_keys::keyless_tool_chips(&configured);
+            let mut shortcuts = self.activity.status_shortcuts().clone();
+            shortcuts.tools = chips.clone();
+            self.activity.set_status_shortcuts(shortcuts);
+            self.native.status_shortcuts.tools = chips;
             return;
         }
         let keymap = self.settings.keymap();
@@ -2893,18 +2993,25 @@ impl SwitchableSession {
                 leader_followers_offering(
                     &keymap,
                     self.activity.session_usage().account_popup_offered(),
-                    &self.workspace_tools.configured(),
+                    &configured,
                 )
             }),
             version_item: self.leader_pending.then(|| self.versions.item_version()),
         });
         // Both views of the live recorder show the same shortcut widgets
-        // (SVSB-AREQ1, SVSB-AREQ14).
-        let shortcuts = live_status_shortcuts(
+        // (SVSB-AREQ1, SVSB-AREQ14), the tools' chips by their followers
+        // after the leader (SVSB-AREQ13).
+        let mut shortcuts = live_status_shortcuts(
             &keymap,
             self.leader_form,
             self.inbox.as_ref().map(|inbox| inbox.count()),
         );
+        shortcuts.tools = crate::live_keys::live_tool_chips(&keymap, &configured);
+        // New conversation's widget only where the command can act
+        // (SVSB-AREQ18).
+        if !self.new_conversation_offered() {
+            shortcuts.new = None;
+        }
         self.activity.set_status_shortcuts(shortcuts.clone());
         self.native.status_shortcuts = shortcuts;
     }
@@ -2913,6 +3020,11 @@ impl SwitchableSession {
     /// native view's instruction overlay, as `keys:draft-new-task` opens it,
     /// shown over the Agent Activity view first.
     fn new_conversation<S: TerminalModeSwitch>(&mut self, switch: &mut S) -> io::Result<()> {
+        // The widget is not drawn where the command is not offered
+        // (SVSB-AREQ18); a stale hit zone acts no more than the key would.
+        if !self.new_conversation_offered() {
+            return Ok(());
+        }
         if self.active.is_activity() {
             self.set_active(ActiveUi::Native, switch)?;
         }
@@ -3019,6 +3131,7 @@ impl SwitchableSession {
             inbox: self.inbox.is_some(),
             recorded_changes: self.native.fs_snapshot_mode().records_changes(),
             account_popup: self.activity.session_usage().account_popup_offered(),
+            new_conversation: self.new_conversation_offered(),
         }
     }
 
@@ -3227,8 +3340,11 @@ impl SwitchableSession {
             return self.run_live_command(cmd.operation, switch);
         }
         // New conversation's post-leader key acts over either view, as its
-        // widget says in both (SVSB-AREQ14).
-        if keymap.matches(KeyboardOperation::NewConversation, &key) {
+        // widget says in both (SVSB-AREQ14), where it is offered at all
+        // (SVSB-AREQ18); elsewhere the key is no follower.
+        if keymap.matches(KeyboardOperation::NewConversation, &key)
+            && self.new_conversation_offered()
+        {
             return self.run_live_command(KeyboardOperation::NewConversation, switch);
         }
         if self.active.is_activity() {

@@ -39,6 +39,12 @@ pub mod adapter;
 #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 pub use adapter::AgentHarborFsFuse;
 
+/// Making the setuid `fusermount3` reachable before an unprivileged mount.
+/// Shared by every FUSE mount this crate makes (the host's main mount and the
+/// branch view).
+#[cfg(target_os = "linux")]
+pub mod fusermount;
+
 /// Mounting a core that another transport of the same process also serves.
 #[cfg(all(feature = "fuse", target_os = "linux"))]
 pub mod branch_view;

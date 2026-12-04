@@ -45,7 +45,7 @@ function renderShell(page: () => JSX.Element, navbar = true) {
         navbar={navbar}
         title="Settings"
         workspaceSwitcher={createFakeWorkspaceSwitcher()}
-        search={{ complete: async () => [], onSelect: () => {} }}
+        search={{ sources: [], navigate: () => {} }}
         executors={createStandInExecutorSummary()}
         sidebar={createStandInWorkspaceSidebarServices({ fleet: false })}
       >

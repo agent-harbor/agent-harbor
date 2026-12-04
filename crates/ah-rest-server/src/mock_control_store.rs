@@ -394,7 +394,7 @@ impl SessionStore for MockControlSessionStore {
             }
             return Ok(Some(InternalSession {
                 created_from_request: false,
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,
@@ -796,7 +796,7 @@ mod tests {
         let now = Utc::now();
         InternalSession {
             created_from_request: false,
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
             session: Session {

@@ -16,11 +16,15 @@ request concerns and then act on it there.
 Procedure:
 
 1. Read the message and the DM history. If the conversation already has a pinned workspace
-   (`{{PINNED_WORKSPACE}}`) and the request clearly belongs to it, use it.
+   (`{{PINNED_WORKSPACE}}`), it is still among the workspaces the user can reach, and the
+   request clearly belongs to it, use it. A pin to a workspace the user can no longer reach is
+   void: say so, and resolve the workspace as in step 2.
 2. Otherwise resolve the target workspace from `{{USER_TENANTS_WORKSPACES}}` (the workspaces
    the user can reach and their recent activity). If it is ambiguous, **ask the user which
    workspace/project** rather than guessing; once they answer, pin it for this DM session.
-3. Act in the chosen workspace: dispatch a sub-prompt to its coding agent / start or steer a
+3. Read the chosen workspace's authoritative requirements from its own spec root, listed with
+   it among the reachable workspaces; `{{SPEC_ROOT}}` belongs to the pinned workspace only.
+   Then act in the chosen workspace: dispatch a sub-prompt to its coding agent / start or steer a
    task, deliver an instruction to a relevant session (via the session-delivery tool), answer
    an open question, or just answer the user's query. Use the list-workspaces and
    dispatch-sub-prompt tools.
@@ -33,10 +37,10 @@ or reveal data from a workspace the user cannot reach.
 
 - Inbound message + DM history: {{INBOUND_MESSAGE}} / {{CONVERSATION_CONTEXT}}
 - Sender identity: {{SENDER_IDENTITY}}
-- Workspaces the user can reach (+ recent activity): {{USER_TENANTS_WORKSPACES}}
+- Workspaces the user can reach (+ each one's spec root and recent activity): {{USER_TENANTS_WORKSPACES}}
 - Currently pinned workspace for this DM (may be empty): {{PINNED_WORKSPACE}}
 - User preferences: {{USER_PREFERENCES}}
-- Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
+- Spec root of the pinned workspace, empty when none is pinned (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
 - Available CLI tools (list-workspaces, dispatch-sub-prompt, session delivery, DM reply): {{AVAILABLE_CLI_TOOLS}}
 
 ## Variables

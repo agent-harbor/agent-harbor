@@ -1155,6 +1155,9 @@ impl HostedPlatformStore {
         if slug.is_empty() {
             return Err("organization slug cannot be empty".to_string());
         }
+        // Session-Handles.md SH-AREQ9: `responsibility` is never a qualifier.
+        ah_domain_types::session_handle::check_scope_slug(&slug)
+            .map_err(|reserved| reserved.to_string())?;
 
         let mut guard = self.inner.lock().await;
         let orgs = guard.orgs_by_tenant.entry(org_id.to_string()).or_default();
@@ -2549,6 +2552,11 @@ pub struct AppState {
     /// Bounded store for persistent voice-call bridge sessions.
     pub voice_calls: Arc<VoiceCallStore>,
 
+    /// The ringing call requests and urgent calls, the first response that
+    /// ends each (`crate::voice_rings`), and the bridge to the call engine
+    /// that runs the answered ones (`crate::voice_engine`).
+    pub voice_rings: Arc<crate::voice_engine::VoiceCalls>,
+
     /// Bounded store for manager thinking assistants spawned by live calls.
     pub manager_thinking_assistants: Arc<ManagerThinkingAssistantStore>,
 
@@ -3064,6 +3072,10 @@ pub struct AppState {
     /// restart there are no present screens until clients re-report.
     pub notification_screens: ah_notification_routing::InMemoryScreens,
 
+    /// Notification-Routing A.10d: per-client notification streams the
+    /// `screen` sink delivers to (`GET /api/v1/notifications/stream`).
+    pub notification_screen_hub: ah_notification_routing::ScreenHub,
+
     /// Notification-Routing A.3: route resolver carrying the in-memory
     /// built-in default routes alongside the persistent store handle.
     /// `Some(_)` exactly when `notification_routes` is `Some(_)`; the
@@ -3416,8 +3428,10 @@ pub struct AppState {
     /// The closed registry of capabilities the capability policy resolves
     /// (`specs/Interactive-Login-Requests.md` APR-AREQ7): the step
     /// capabilities of APR-AREQ4, and the connector capabilities Department
-    /// SaaS Connectors registers.
-    pub capability_registry: Arc<ah_rest_api_contract::CapabilityRegistry>,
+    /// SaaS Connectors registers, with their capability sets. It is rebuilt
+    /// when the served Extension store changes
+    /// ([`crate::handlers::connector_catalog::ServedCapabilityRegistry::refreshed`]).
+    pub capability_registry: Arc<crate::handlers::connector_catalog::ServedCapabilityRegistry>,
 
     /// The reverse streams of the local daemons connected to this server, and
     /// the attach and diff requests sent down them

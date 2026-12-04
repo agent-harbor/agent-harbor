@@ -8354,6 +8354,8 @@ async fn test_mcp_config_tilde_expansion() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -8513,6 +8515,8 @@ async fn test_mcp_config_absolute_path() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -12302,6 +12306,8 @@ fn vm_orch_test_args(
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -14425,7 +14431,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),
-        VersionProbeBehaviour::Reports("2.1.313"),
+        VersionProbeBehaviour::Reports("2.1.333"),
         VersionProbeBehaviour::Fails,
     ] {
         let agent = VersionProbeAgent::new(behaviour);
@@ -19079,4 +19085,87 @@ async fn an_acp_launch_record_keeps_the_rest_opt_in_and_records_its_own_off() {
             "{direct_id}: the server takes no per-event snapshots of a launch's session"
         );
     }
+}
+
+/// A seeded launch (`ah session new --seed-from`, `crate::session_seed`)
+/// composes its role and task into its first turn, as a fresh launch does,
+/// although it resumes a session file: the seed carries only the parent's
+/// history. A plain continuation over the same file (no seed directory)
+/// keeps its prompt as given, because its restored session already holds
+/// its first turn. Codex has no system-prompt channel, so the role rides
+/// the first turn, which makes the composition visible in the prompt.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn test_a_seeded_launch_composes_its_role_and_task_first_turn() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let work = tempfile::tempdir().unwrap();
+    let cwd = dunce::canonicalize(work.path()).unwrap();
+    let seed_dir = cwd.join(".ah-seed-test");
+    let rollout = seed_dir
+        .join("sessions/2026/11/29")
+        .join("rollout-2026-11-29T00-00-00-0199f1c2-0000-7000-8000-000000000002.jsonl");
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    std::fs::write(&rollout, b"{}\n").unwrap();
+    let parse = || {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            "host",
+            "--role",
+            "reviewer",
+            "--prompt",
+            "SEED-TASK",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--resume-session-file",
+            rollout.to_str().unwrap(),
+        ])
+        .args
+    };
+
+    let mut seeded = parse();
+    seeded.seed_dir = Some(seed_dir.clone());
+    let expected = seeded
+        .resolve_prompt_snapshot()
+        .unwrap()
+        .expect("the reviewer role resolves")
+        .compose_first_turn_for(AgentSoftware::Codex, "SEED-TASK")
+        .unwrap();
+    assert_ne!(expected, "SEED-TASK", "the role rides Codex's first turn");
+    let config = seeded
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(expected.as_str()));
+    assert!(config.prompt.as_deref().unwrap().contains("Adversarial Code Reviewer"));
+    assert!(
+        config.resumed_session_file.is_some(),
+        "the seed is still carried"
+    );
+
+    // Negative control: a continuation over the same file is unchanged.
+    let continuation = parse();
+    let config = continuation
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some("SEED-TASK"));
 }

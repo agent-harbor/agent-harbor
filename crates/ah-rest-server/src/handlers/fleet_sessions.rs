@@ -474,6 +474,26 @@ pub(crate) fn fleet_session_events(
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
 }
 
+/// A fleet session's event stream relayed from its server: each frame as
+/// the server sent it, its id included, so the daemon's follower holds the
+/// server's numbering and resumes by it.
+pub(crate) fn relayed_session_events(
+    frames: futures::stream::BoxStream<'static, crate::fleet_upstream::FleetEventFrame>,
+) -> Sse<SessionSseStream> {
+    let stream: SessionSseStream = Box::pin(frames.map(|frame| {
+        let mut event = Event::default().data(frame.data);
+        if let Some(name) = frame.event {
+            event = event.event(name);
+        }
+        if let Some(id) = frame.id {
+            event = event.id(id);
+        }
+        Ok(event)
+    }));
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
 /// One relayed PTY frame, as the server sent it.
 fn pty_event(frame: FleetPtyFrame) -> Result<Event, Infallible> {
     let event = Event::default().data(frame.data);

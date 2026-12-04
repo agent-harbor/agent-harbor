@@ -1383,6 +1383,7 @@ impl SpecNewArgs {
             description: None,
             name: None,
             manager: None,
+            payload_fields: serde_json::Map::new(),
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

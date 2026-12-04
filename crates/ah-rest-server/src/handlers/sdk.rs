@@ -1711,7 +1711,7 @@ async fn admit_sub_session(
 
     let mut internal = InternalSession {
         created_from_request: true,
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
@@ -1850,7 +1850,7 @@ async fn admit_sub_session(
                         team: owning_team.clone(),
                         executor_id: executor_id.clone(),
                         request: execute,
-                        extras_request: None,
+                        extensions_request: None,
                         workspace_uid: None,
                     },
                 ))
@@ -3847,7 +3847,7 @@ async fn record_ask_session(
 
     let internal = InternalSession {
         created_from_request: true,
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session,

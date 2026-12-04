@@ -1,0 +1,394 @@
+{
+ "thresholds": {
+  "recall_clean": 0.9,
+  "recall_snr5": 0.8,
+  "false_accepts_s_max": 2,
+  "false_alarms_per_hour_max": 2.0,
+  "latency_p90_max_s": 1.5,
+  "cpu_pct_max": 25.0
+ },
+ "u_hours": 0.824,
+ "candidates": {
+  "c1": {
+   "recall": {
+    "clean": {
+     "k": 1,
+     "n": 76,
+     "rate": 0.013,
+     "ci95": [
+      0.002,
+      0.071
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr5": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 1,
+    "p10": 0.6,
+    "median": 0.6,
+    "p90": 0.6
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c1",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 30.0,
+    "pct_of_one_core": 1.0,
+    "peak_rss_mb_bench_process": 102.8,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "load_start": 6.04,
+    "load_end": 5.45,
+    "when": "2026-11-29T15:37:00+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": true,
+     "cpu": true
+    },
+    "viable": false
+   }
+  },
+  "c2": {
+   "recall": {
+    "clean": {
+     "k": 51,
+     "n": 76,
+     "rate": 0.671,
+     "ci95": [
+      0.559,
+      0.766
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 34,
+     "n": 76,
+     "rate": 0.447,
+     "ci95": [
+      0.341,
+      0.559
+     ]
+    },
+    "snr5": {
+     "k": 9,
+     "n": 76,
+     "rate": 0.118,
+     "ci95": [
+      0.064,
+      0.21
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 51,
+    "p10": 0.393,
+    "median": 0.596,
+    "p90": 1.196
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c2",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 190.0,
+    "pct_of_one_core": 6.4,
+    "peak_rss_mb_bench_process": 1957.0,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "load_start": 5.45,
+    "load_end": 6.34,
+    "when": "2026-11-29T15:40:11+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": true,
+     "cpu": true
+    },
+    "viable": false
+   }
+  },
+  "c3": {
+   "recall": {
+    "clean": {
+     "k": 42,
+     "n": 76,
+     "rate": 0.553,
+     "ci95": [
+      0.441,
+      0.659
+     ]
+    },
+    "snr0": {
+     "k": 1,
+     "n": 76,
+     "rate": 0.013,
+     "ci95": [
+      0.002,
+      0.071
+     ]
+    },
+    "snr10": {
+     "k": 28,
+     "n": 76,
+     "rate": 0.368,
+     "ci95": [
+      0.269,
+      0.481
+     ]
+    },
+    "snr5": {
+     "k": 15,
+     "n": 76,
+     "rate": 0.197,
+     "ci95": [
+      0.123,
+      0.3
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 42,
+    "p10": 4.893,
+    "median": 5.973,
+    "p90": 8.211
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c3",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 4742.8,
+    "pct_of_one_core": 160.0,
+    "peak_rss_mb_bench_process": 77.6,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "whisper_cpu_only": true,
+    "load_start": 5.57,
+    "load_end": 9.81,
+    "when": "2026-11-29T16:03:43+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": false
+    },
+    "viable": false
+   }
+  },
+  "c4": {
+   "recall": {
+    "clean": {
+     "k": 54,
+     "n": 76,
+     "rate": 0.711,
+     "ci95": [
+      0.6,
+      0.8
+     ]
+    },
+    "snr0": {
+     "k": 10,
+     "n": 76,
+     "rate": 0.132,
+     "ci95": [
+      0.073,
+      0.226
+     ]
+    },
+    "snr10": {
+     "k": 46,
+     "n": 76,
+     "rate": 0.605,
+     "ci95": [
+      0.493,
+      0.708
+     ]
+    },
+    "snr5": {
+     "k": 36,
+     "n": 76,
+     "rate": 0.474,
+     "ci95": [
+      0.365,
+      0.584
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 1,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 54,
+    "p10": 0.52,
+    "median": 0.564,
+    "p90": 1.12
+   },
+   "cost": null,
+   "verdict": {
+    "judged": false,
+    "why": "C4 is the baseline (preregistration.md)"
+   }
+  },
+  "c5": {
+   "recall": {
+    "clean": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr5": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": false,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 0
+   },
+   "cost": null,
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": false
+    },
+    "viable": false
+   }
+  }
+ }
+}

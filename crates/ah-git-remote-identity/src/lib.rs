@@ -20,7 +20,8 @@
 //! It lives in this std-only crate, moved verbatim from
 //! `ah-badge-attribution` (which re-exports it), so the fetcher does not
 //! depend on the badges crate. [`redact_user_info`] produces the form of a
-//! URL that may be stored and logged.
+//! URL that may be stored and logged, and [`redact_user_info_in_text`] the
+//! form of free text (a Git error message) naming URLs.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
@@ -138,6 +139,28 @@ pub fn redact_user_info(url: &str) -> String {
     url.to_string()
 }
 
+/// `text` with the user info removed from every `scheme://user[:password]@host`
+/// URL in it (the redaction [`redact_user_info`] applies to one URL), for
+/// free text such as Git's error messages. The authority ends at the first
+/// `/`, whitespace or quote after `://`; within it, everything up to the last
+/// `@` is dropped.
+pub fn redact_user_info_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("://") {
+        let (head, tail) = rest.split_at(index + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '`'))
+            .unwrap_or(tail.len());
+        let (authority, after) = tail.split_at(end);
+        out.push_str(authority.rsplit_once('@').map_or(authority, |(_, host)| host));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,6 +233,33 @@ mod tests {
             ("file:///srv/git/repo.git", "file:///srv/git/repo.git"),
         ] {
             assert_eq!(redact_user_info(url), redacted, "{url}");
+        }
+    }
+
+    /// RSF-M1 stage 4 (moved here from `ah workspace repos` in RSF-M3, which
+    /// `repositories.read` shares it with): free text such as Git's error
+    /// message has the user info of every URL in it removed, however Git
+    /// spelled the URL (quoted, a password holding `@`, several URLs), and text with
+    /// no user info is unchanged.
+    #[test]
+    fn free_text_is_shown_without_user_info() {
+        for (text, want) in [
+            (
+                "fatal: unable to access 'https://owner:tok@en@example.com/r.git/': 403",
+                "fatal: unable to access 'https://example.com/r.git/': 403",
+            ),
+            (
+                "fatal: https://x-access-token:ghp_abc@github.com failed; \
+                 also ssh://git@host:22/r",
+                "fatal: https://github.com failed; also ssh://host:22/r",
+            ),
+            (
+                "Failed to connect to 127.0.0.1 port 9: Connection refused",
+                "Failed to connect to 127.0.0.1 port 9: Connection refused",
+            ),
+            ("http://u:p@h", "http://h"),
+        ] {
+            assert_eq!(redact_user_info_in_text(text), want, "{text}");
         }
     }
 }

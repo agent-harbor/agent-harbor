@@ -115,7 +115,7 @@ export function StepUpPrompt(props: StepUpPromptProps): JSX.Element {
               id="step-up-passphrase"
               type="password"
               autocomplete="current-password"
-              class="min-w-0 flex-1 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="min-w-0 flex-1 rounded-md border border-bdr-interactive bg-surface-input px-3 py-1.5 text-sm text-primary focus:border-brand-primary focus:outline-none focus-ring"
               data-testid="step-up-passphrase-input"
               value={passphrase()}
               onInput={event => setPassphrase(event.currentTarget.value)}

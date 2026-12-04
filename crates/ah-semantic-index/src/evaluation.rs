@@ -211,15 +211,13 @@ impl<'a, I: SemanticIndex> IndexRetriever<'a, I> {
     ///
     /// # Errors
     ///
-    /// `mode` is not [`SearchMode::Keyword`]: the index has no embedding
-    /// provider attached outside tests until SIE3, so its other modes fall
-    /// back to keyword search, and a report that said "hybrid" would be a
-    /// keyword report (SI-AREQ1: never silently drop to keywords).
+    /// `mode` ranks by vectors and `index` has no embedding provider: its
+    /// queries would rank by keywords, and a report that said "hybrid" would
+    /// be a keyword report (SI-AREQ1: never silently drop to keywords).
     pub fn new(index: &'a I, mode: SearchMode) -> Result<Self> {
-        if mode != SearchMode::Keyword {
+        if mode != SearchMode::Keyword && !index.has_embedding_provider() {
             return Err(SemanticIndexError::Other(format!(
-                "{mode:?} evaluation needs an embedding provider attached to the index (SIE3); \
-                 only keyword mode can be evaluated"
+                "{mode:?} evaluation needs an embedding provider attached to the index"
             )));
         }
         Ok(Self { index, mode })
@@ -233,8 +231,17 @@ impl<I: SemanticIndex> Retriever for IndexRetriever<'_, I> {
             mode: self.mode,
             ..Default::default()
         };
+        let report = self.index.query_with_report(query, &options).await?;
+        // A query that fell back to keywords is not a measurement of the mode
+        // asked for: the whole evaluation fails rather than score it.
+        if let Some(reason) = report.keyword_only {
+            return Err(SemanticIndexError::Other(format!(
+                "{:?} evaluation of {query:?}: {reason}",
+                self.mode
+            )));
+        }
         let mut hits: Vec<Hit> = Vec::new();
-        for result in self.index.query(query, &options).await? {
+        for result in report.results {
             let hit = Hit {
                 path: result.document.source_path,
                 heading_path: Some(result.section.map(|s| s.heading_path).unwrap_or_default()),
@@ -353,12 +360,52 @@ pub fn load_corpus(root: &Path) -> Vec<ScannedDocument> {
 ///
 /// The database cannot be created or written.
 pub async fn index_corpus(root: &Path, db_path: &Path) -> Result<SqliteSemanticIndex> {
-    let index = SqliteSemanticIndex::open(db_path).await?;
+    index_corpus_with(root, db_path, None).await
+}
+
+/// [`index_corpus`] with `provider` attached, so every chunk gets a vector.
+///
+/// # Errors
+///
+/// The database cannot be created or written, or a chunk could not be
+/// embedded (an evaluation over a partly embedded corpus would not measure
+/// the model).
+pub async fn index_corpus_with(
+    root: &Path,
+    db_path: &Path,
+    provider: Option<Box<dyn crate::EmbeddingProvider>>,
+) -> Result<SqliteSemanticIndex> {
+    let mut index = SqliteSemanticIndex::open(db_path).await?;
+    if let Some(provider) = provider {
+        index = index.with_embeddings(provider);
+    }
+    // `update` re-indexes only what changed, so an index kept from an
+    // earlier run is reused and only its missing vectors are embedded.
     for doc in load_corpus(root) {
-        index.index_document(&doc.meta, &doc.content).await?;
+        index.update(&doc.meta, &doc.content).await?;
+    }
+    // Chunks whose batch failed while indexing get a second try here; a
+    // provider that still fails is an error.
+    index.refresh_embeddings()?;
+    if let Some(coverage) = index.vector_coverage()? {
+        if coverage.is_partial() {
+            return Err(SemanticIndexError::Other(format!(
+                "only {} of {} chunks have vectors of {} ({} refused: {})",
+                coverage.embedded,
+                coverage.chunks,
+                coverage.model,
+                coverage.rejected,
+                coverage.rejection.as_deref().unwrap_or("-")
+            )));
+        }
     }
     Ok(index)
 }
+
+/// Heading of the section of `specs/Semantic-Index.md` that records the
+/// result of the offline default: the local model with the default fusion, in
+/// hybrid mode ([`RecordedResult::from_spec`]).
+pub const OFFLINE_DEFAULT_HEADING: &str = "Offline default result";
 
 /// The keyword-only baseline as recorded in `specs/Semantic-Index.md`.
 #[derive(Debug, Clone, PartialEq)]
@@ -378,60 +425,96 @@ impl Baseline {
     ///
     /// The heading, a class row or the margin is missing or malformed.
     pub fn from_spec(spec: &str) -> Result<Self> {
-        let bad = |what: &str| SemanticIndexError::Other(format!("baseline in the spec: {what}"));
-        // The body of the baseline section: after its heading line, up to the
-        // next heading of any level.
-        let all = headings(Markup::Markdown, spec);
-        let at = all
-            .iter()
-            .position(|h| h.text == BASELINE_HEADING)
-            .ok_or_else(|| bad("heading not found"))?;
-        let end = all.get(at + 1).map_or(spec.len(), |h| h.start);
-        let body = &spec[all[at].start..end];
-        let mut classes = BTreeMap::new();
-        let mut margin = None;
-        for line in body.lines().skip(1) {
-            if let Some(rest) = line.strip_prefix(MARGIN_PREFIX) {
-                margin = Some(
-                    rest.trim()
-                        .trim_end_matches('.')
-                        .parse::<f64>()
-                        .map_err(|_| bad("margin is not a number"))?,
-                );
-            } else if line.starts_with('|') {
-                let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
-                if let Some(class) = cells.first().and_then(|c| QueryClass::parse(c)) {
-                    let [_, queries, at5, at10] = cells[..] else {
-                        return Err(bad("a class row needs four cells"));
-                    };
-                    let queries: usize = queries.parse().map_err(|_| bad("query count"))?;
-                    classes.insert(
-                        class,
-                        ClassRecall {
-                            queries,
-                            hits_at_5: parse_hits(at5, queries).ok_or_else(|| bad("recall@5"))?,
-                            hits_at_10: parse_hits(at10, queries)
-                                .ok_or_else(|| bad("recall@10"))?,
-                        },
-                    );
-                }
-            }
-        }
-        if classes.len() != QueryClass::ALL.len() {
-            return Err(bad("a row is missing for a query class"));
-        }
+        let (classes, margin) = recorded_section(spec, BASELINE_HEADING)?;
         Ok(Self {
             classes,
-            margin: margin.ok_or_else(|| bad("margin line not found"))?,
+            margin: margin.ok_or_else(|| {
+                SemanticIndexError::Other("baseline in the spec: margin line not found".into())
+            })?,
         })
     }
 
     /// Whether `report` has the counts the baseline records.
     pub fn equals_report(&self, report: &Report) -> bool {
-        QueryClass::ALL
-            .iter()
-            .all(|c| self.classes.get(c) == Some(&report.class_recall(*c)))
+        classes_equal(&self.classes, report)
     }
+}
+
+/// A configuration's result as recorded in `specs/Semantic-Index.md`, in the
+/// table format of [`Report::to_markdown`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedResult {
+    pub classes: BTreeMap<QueryClass, ClassRecall>,
+}
+
+impl RecordedResult {
+    /// Read the first table after the heading `heading`.
+    ///
+    /// # Errors
+    ///
+    /// The heading or a class row is missing or malformed.
+    pub fn from_spec(spec: &str, heading: &str) -> Result<Self> {
+        Ok(Self {
+            classes: recorded_section(spec, heading)?.0,
+        })
+    }
+
+    /// Whether `report` has the counts recorded.
+    pub fn equals_report(&self, report: &Report) -> bool {
+        classes_equal(&self.classes, report)
+    }
+}
+
+fn classes_equal(classes: &BTreeMap<QueryClass, ClassRecall>, report: &Report) -> bool {
+    QueryClass::ALL.iter().all(|c| classes.get(c) == Some(&report.class_recall(*c)))
+}
+
+/// The class rows of the table in the section headed `heading` (up to the
+/// next heading of any level), and its margin line if it has one.
+fn recorded_section(
+    spec: &str,
+    heading: &str,
+) -> Result<(BTreeMap<QueryClass, ClassRecall>, Option<f64>)> {
+    let bad = |what: &str| SemanticIndexError::Other(format!("{heading:?} in the spec: {what}"));
+    let all = headings(Markup::Markdown, spec);
+    let at = all
+        .iter()
+        .position(|h| h.text == heading)
+        .ok_or_else(|| bad("heading not found"))?;
+    let end = all.get(at + 1).map_or(spec.len(), |h| h.start);
+    let body = &spec[all[at].start..end];
+    let mut classes = BTreeMap::new();
+    let mut margin = None;
+    for line in body.lines().skip(1) {
+        if let Some(rest) = line.strip_prefix(MARGIN_PREFIX) {
+            margin = Some(
+                rest.trim()
+                    .trim_end_matches('.')
+                    .parse::<f64>()
+                    .map_err(|_| bad("margin is not a number"))?,
+            );
+        } else if line.starts_with('|') {
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if let Some(class) = cells.first().and_then(|c| QueryClass::parse(c)) {
+                let [_, queries, at5, at10] = cells[..] else {
+                    return Err(bad("a class row needs four cells"));
+                };
+                let queries: usize = queries.parse().map_err(|_| bad("query count"))?;
+                classes.insert(
+                    class,
+                    ClassRecall {
+                        queries,
+                        hits_at_5: parse_hits(at5, queries).ok_or_else(|| bad("recall@5"))?,
+                        hits_at_10: parse_hits(at10, queries).ok_or_else(|| bad("recall@10"))?,
+                    },
+                );
+            }
+        }
+    }
+    if classes.len() != QueryClass::ALL.len() {
+        return Err(bad("a row is missing for a query class"));
+    }
+    Ok((classes, margin))
 }
 
 /// The hit count of a `"H/N (0.xx)"` cell, requiring `N` to be `queries`.

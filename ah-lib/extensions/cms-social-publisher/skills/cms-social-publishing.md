@@ -20,10 +20,12 @@ Connector Tool Gateway. Nothing is published without a human approval.
 
 **Every WordPress.com call is a proposal, reads included.** WordPress.com
 has no read-only scope, so your session holds no WordPress.com credential:
-`wordpress.posts.list` is held as a `publication.approve` proposal and the
-server runs it only after a person approves it. Ask for exactly what the
+`wordpress.posts.list` is a `publication.approve` proposal that the server
+runs once it is approved. Under the default `standard` policy a person
+approves it; a workspace policy that lets this read run unattended settles it
+itself. Ask for exactly what the
 task needs (one site, one `status`, one page), in as few calls as you can,
-and say in your reply which approvals you are waiting on. It answers
+and say in your reply which approvals you are waiting on. A held call answers
 `{"status": "proposal_queued", "proposal_id": ..., "artifact_path": ...}` at
 once. Once it is approved and run, its posts are in the proposal's execution
 receipt: `ah proposals show <proposal_id> --json` prints it whole
@@ -31,7 +33,10 @@ receipt: `ah proposals show <proposal_id> --json` prints it whole
 `execution.state` is `executed`), and the `## Execution receipt` section of
 the file at `artifact_path` (under
 `departments/marketing/inbox/wordpress/reads/`) carries it too, cut at
-16 KiB. A proposal still `pending` has not run; a `rejected` one never will.
+16 KiB. A proposal still `pending` has not run; a `rejected` one never will. One whose `execution.state` is `failed` or
+`ambiguous` returned no data: report that source as not read (propose the read again
+when the failure says it can be retried), never as empty. A pull that needs several
+reads is complete only when every one of them is `executed`.
 The Webflow, X and LinkedIn reads answer at once.
 
 Save each pull (for WordPress.com, the `structuredContent` of the executed

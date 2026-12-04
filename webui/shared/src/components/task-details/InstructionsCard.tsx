@@ -294,7 +294,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     <Show when={props.onCancelFork}>
       <button
         type="button"
-        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-secondary hover:bg-surface-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-brand-primary"
+        class="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md text-secondary hover:bg-surface-hover hover:text-primary focus-ring"
         aria-label="Cancel the fork"
         title="Cancel the fork (Esc)"
         data-testid={testId}
@@ -339,7 +339,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               // draw no edge of their own.
               hasValidationErrors()
               ? 'border-status-error'
-              : 'border-bdr-interactive focus-within:border-brand focus-within:ring-1 focus-within:ring-brand'
+              : 'border-bdr-interactive focus-within:border-brand focus-ring-within'
         }
       `}
       data-testid="instructions-card"
@@ -409,7 +409,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               >
                 <button
                   type="button"
-                  class="inline-flex min-h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-brand-primary"
+                  class="inline-flex min-h-6 min-w-0 items-center gap-1.5 rounded-md px-1.5 hover:bg-surface-hover focus-ring"
                   aria-label={`Fork Instructions, from ${props.forkFrom ?? 'the fork point'}: scroll ${
                     props.forkEdge === 'top' ? 'up' : 'down'
                   } to the fork point`}
@@ -435,7 +435,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           <div
             class={`rounded-md px-2.5 py-1.5 transition-colors ${
               props.flush
-                ? `border bg-surface-input focus-within:border-brand focus-within:ring-1 focus-within:ring-brand ${
+                ? `border bg-surface-input focus-within:border-brand focus-ring-within ${
                     hasValidationErrors() ? 'border-status-error' : 'border-bdr-interactive'
                   }`
                 : ''

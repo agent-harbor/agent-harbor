@@ -24,7 +24,7 @@ use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::{CapabilityRegistry, LimitField, RegistryEntry};
 use serde::{Deserialize, Serialize};
 
-use crate::schema::{ExtraManifest, HTTP_WEBHOOK_SOURCE};
+use crate::schema::{ExtensionManifest, HTTP_WEBHOOK_SOURCE};
 
 /// Whether an operation of `class` may run in the read tier
 /// (`read_only_tools`): only `read` and `local` (§ "The tier attribute", the
@@ -126,6 +126,9 @@ impl ConnectorCapability {
             limit_fields: self.limit_fields.to_vec(),
             tiers: tiers.iter().map(|tier| tier.token().to_string()).collect(),
             has_trigger_operation,
+            level: None,
+            member_of: None,
+            members: Vec::new(),
         }
     }
 }
@@ -259,7 +262,7 @@ pub const CONNECTOR_CAPABILITIES: &[ConnectorCapability] = &[
 /// caller loads the manifests (the server from the same layered store as the
 /// connector catalog).
 pub fn connector_registry_entries<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Vec<RegistryEntry> {
     let mut tiers: BTreeMap<&str, BTreeSet<ConnectorTier>> = BTreeMap::new();
     let mut triggered: BTreeSet<&str> = BTreeSet::new();
@@ -312,9 +315,45 @@ pub fn connector_registry_entries<'m>(
 /// a bundle, a tier or a refinement the generic layer refuses), which is a
 /// defect to fix, never a state to run in.
 pub fn connector_capability_registry<'m>(
-    connectors: impl IntoIterator<Item = &'m ExtraManifest>,
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
 ) -> Result<CapabilityRegistry, String> {
     CapabilityRegistry::steps().with(connector_registry_entries(connectors))
+}
+
+/// The registry entries of a server whose connectors are `connectors`, with
+/// the capability sets (§ "Capability sets: families, connectors and
+/// tools"): every top-level connector capability as
+/// [`connector_registry_entries`] gives it, with `level = top` and its
+/// `members` (its connector capabilities) filled from the derivation, and
+/// every derived connector and tool capability
+/// ([`crate::capability_set::CapabilitySets::registry_entries`]), with its
+/// level, its `member_of`, its members and its member-mapped `refines`.
+pub fn capability_set_registry_entries<'m>(
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
+) -> Vec<RegistryEntry> {
+    let connectors: Vec<&ExtensionManifest> = connectors.into_iter().collect();
+    let sets = crate::capability_set::derive_capability_sets(connectors.iter().copied());
+    let mut entries = connector_registry_entries(connectors.iter().copied());
+    for entry in &mut entries {
+        // Every top-level capability is a set, with members only while a
+        // connector that names it is installed.
+        entry.level = Some(ah_rest_api_contract::CapabilityLevel::Top);
+        if let Some(record) = sets.get(&entry.name) {
+            entry.members = record.members.iter().cloned().collect();
+        }
+    }
+    entries.extend(sets.registry_entries());
+    entries
+}
+
+/// The capability registry of a server whose connectors are `connectors`,
+/// with the capability sets: the step capabilities of APR-AREQ4 with
+/// [`capability_set_registry_entries`] added. As for
+/// [`connector_capability_registry`], an error is a defect to fix.
+pub fn capability_set_registry<'m>(
+    connectors: impl IntoIterator<Item = &'m ExtensionManifest>,
+) -> Result<CapabilityRegistry, String> {
+    CapabilityRegistry::steps().with(capability_set_registry_entries(connectors))
 }
 
 /// The registered connector capability named `name`, compared whole.
@@ -351,6 +390,34 @@ pub fn capabilities_in_bundle(category: &str) -> Vec<&'static str> {
         .filter(|entry| entry.bundle == category)
         .map(|entry| entry.name)
         .collect()
+}
+
+/// The effective effect of a connector tool call in the `session` context,
+/// given the effect the workspace's capability policy resolved for it
+/// (`policy_effect`) and the session's trust class.
+///
+/// Under a third-party grant every connector tool is cross-service, and a
+/// call to it is held for a first-party user's approval or refused: its
+/// effective effect is `approval` or `denied`, and `unattended` is
+/// unavailable to it whatever the preset says for trusted-local sessions
+/// (the platform's Third-Party-Web-Integration.md § "Department SaaS
+/// connector hosts through the out-of-uid broker", rule 10;
+/// `specs/Department-SaaS-Connectors.md` § "The out-of-uid broker for
+/// connector hosts (M8)", item 7). So `unattended` becomes `approval`, and
+/// `approval` and `denied` are kept. A trusted-local session's effect is the
+/// policy's, unchanged.
+///
+/// Deciding the effect is all this does: whether an `approval` call can be
+/// held at all (a read-tier one cannot yet) is the caller's.
+pub fn connector_call_effect(
+    policy_effect: ah_rest_api_contract::Effect,
+    trust_class: &ah_config_types::session_trust::SessionTrustClass,
+) -> ah_rest_api_contract::Effect {
+    use ah_rest_api_contract::Effect;
+    match (trust_class.third_party_no_store(), policy_effect) {
+        (Some(_), Effect::Unattended) => Effect::Approval,
+        (_, effect) => effect,
+    }
 }
 
 #[cfg(test)]
@@ -661,7 +728,7 @@ mod tests {
         }
     }
 
-    fn manifest(text: &str) -> ExtraManifest {
+    fn manifest(text: &str) -> ExtensionManifest {
         toml::from_str(text).expect("the fixture manifest parses")
     }
 
@@ -828,5 +895,32 @@ capability = "treasury.read"
         // The poll on treasury.read is unchanged: the section's tier.
         assert_eq!(entries_by_name["treasury.read"].tiers, ["read_only"]);
         connector_capability_registry([&webhook]).expect("the generic layer accepts them");
+    }
+
+    /// Under a third-party grant `unattended` becomes `approval`, and
+    /// `approval` and `denied` are kept; a trusted-local session keeps every
+    /// effect (TPWI connector hosts rule 10; DSC M8 item 7).
+    #[test]
+    fn a_third_party_grant_makes_an_unattended_connector_effect_approval() {
+        use ah_config_types::session_trust::{SessionTrustClass, ThirdPartyGrantPresence};
+        use ah_rest_api_contract::Effect;
+        let granted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Present);
+        let trusted = SessionTrustClass::for_session(ThirdPartyGrantPresence::Absent);
+        for (effect, under_grant) in [
+            (Effect::Unattended, Effect::Approval),
+            (Effect::Approval, Effect::Approval),
+            (Effect::Denied, Effect::Denied),
+        ] {
+            assert_eq!(
+                connector_call_effect(effect, &granted),
+                under_grant,
+                "{effect:?}"
+            );
+            assert_eq!(
+                connector_call_effect(effect, &trusted),
+                effect,
+                "{effect:?}"
+            );
+        }
     }
 }

@@ -20,29 +20,39 @@ Multiple processes operating on the **same branch** must maintain coherence.
 
 #### Properties to Verify
 
-| Property                  | Description                                                                   |
-| ------------------------- | ----------------------------------------------------------------------------- |
-| **Write Visibility**      | A write by process A is visible to process B after A's write completes        |
-| **Read-Your-Writes**      | A process always sees its own completed writes                                |
-| **No Lost Updates**       | Concurrent writes to different files don't cause data loss                    |
-| **Atomic Rename**         | Rename operations are atomic (file is never in both or neither location)      |
-| **Directory Consistency** | `readdir` returns consistent results (no phantom entries, no missing entries) |
-| **Lock Correctness**      | POSIX advisory locks are respected across processes                           |
+| Property                  | Description                                                                                                                                              |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Write Visibility**      | A write by process A is visible to process B after A's write completes                                                                                   |
+| **Read-Your-Writes**      | A process always sees its own completed writes                                                                                                           |
+| **No Lost Updates**       | Concurrent writes to different files don't cause data loss                                                                                               |
+| **Atomic Rename**         | Renaming over an existing name replaces it atomically: an `open` of the destination never fails with `ENOENT`, and reads the old or the new file in full |
+| **Directory Consistency** | `readdir` returns consistent results (no phantom entries, no missing entries)                                                                            |
+| **Lock Correctness**      | POSIX advisory locks are respected across processes                                                                                                      |
 
 #### Test Scenarios
 
 ```
 Scenario: Concurrent File Creation
   Given: N worker processes on the same branch
-  When: Each process creates M unique files
+  When: Each process creates M unique files, each written under a temporary name
+        and renamed to its final name
   Then: All N*M files exist with correct content
-  And: No process observes partial writes from other processes
+  And: No process reads partial content under a final name
 
 Scenario: Concurrent Read-Write
-  Given: Process A writing to file F in a loop
-  Given: Process B reading file F in a loop
-  Then: B never reads corrupted/partial data
-  And: B eventually sees A's latest write
+  Given: Process A publishing new versions of file F in a loop, each by writing a
+         temporary file and renaming it over F
+  Given: Process B opening and reading file F in a loop
+  Then: Every read of B returns one complete version, never a mix of two
+  And: B eventually sees A's latest version
+
+Scenario: Concurrent In-Place Writes
+  Given: Processes A and B writing distinct patterns to overlapping ranges of file F
+  Given: Process C reading F in a loop
+  Then: Every byte C reads was written by a write that had begun before the read completed
+        (or is the initial content)
+  And: After A and B complete, F equals the result of applying their writes in an
+       order the history admits
 
 Scenario: Concurrent Directory Operations
   Given: N processes creating/deleting files in same directory
@@ -114,8 +124,33 @@ enum FsOperation {
     Truncate { path: PathBuf, size: u64 },
     Symlink { target: PathBuf, link: PathBuf },
     Hardlink { target: PathBuf, link: PathBuf },
+    Readlink { link: PathBuf },
+    // Advisory locks, held on a descriptor the worker keeps open between operations
+    Open { path: PathBuf, handle: HandleId },
+    Close { handle: HandleId },
+    Lock { handle: HandleId, kind: LockKind, start: u64, len: u64, wait: bool },
+    Unlock { handle: HandleId, start: u64, len: u64 },
 }
+
+enum LockKind { Shared, Exclusive, OfdShared, OfdExclusive }
 ```
+
+A non-waiting `Lock` returns success or `EAGAIN`/`EACCES`; a waiting one returns when the
+lock is granted. A worker process that exits while holding POSIX (`fcntl`) locks releases
+them, and the chaos phase kills workers that hold locks to check this.
+
+Each property of the tables above is checked by named generators and assertions, and a run
+reports a property as covered only when its generator produced at least one operation:
+
+| Property                           | Generated by                                      | Asserted by                                                         |
+| ---------------------------------- | ------------------------------------------------- | ------------------------------------------------------------------- |
+| Write Visibility, Read-Your-Writes | `WriteFile`, `ReadFile`, `Truncate`               | History check (§ Operation History)                                 |
+| No Lost Updates, checksums         | `CreateFile`, `WriteFile`                         | Final state equals the model                                        |
+| Atomic Rename                      | `Rename` over an existing name, concurrent `Open` | No `ENOENT`; every read returns one complete version                |
+| Directory Consistency              | `Mkdir`, `Rmdir`, `CreateFile`, `DeleteFile`      | `Readdir` results admitted by the history                           |
+| Hard links                         | `Hardlink`, then `WriteFile` through either name  | Both names read the same content; `Stat` reports the same inode     |
+| Symbolic links                     | `Symlink`, `Readlink`                             | `Readlink` returns the target byte for byte                         |
+| Lock Correctness                   | `Lock`, `Unlock`, `Close`, worker kill            | No two conflicting locks granted at once; release on close and exit |
 
 ## Implementation Architecture
 
@@ -182,9 +217,22 @@ proptest! {
 
 Each file write records expected checksum. Final verification reads all files and validates checksums.
 
-#### 2. Operation Logging
+#### 2. Operation History
 
-All operations logged with timestamps. Post-test analysis verifies linearizability.
+Each worker records, for every operation, its invocation and completion instants on one
+clock shared by all workers (`CLOCK_MONOTONIC`), its arguments, its return value or
+`errno`, and the bytes it read. The checker accepts a history when some order of its
+operations that respects real time (an operation that completed before another was
+invoked comes first) gives every operation the result it returned under that operation's
+sequential contract. Operations whose intervals overlap may take effect in either order.
+
+The atomic units are single calls: `rename`, `link`, `symlink`, `unlink`, `mkdir`,
+`rmdir`, `truncate`, `chmod`, and `open` with `O_CREAT | O_EXCL`. A `write` is not
+assumed atomic with respect to a concurrent `read` of the same range; the in-place write
+scenario checks only where each byte read came from. Whole-file atomicity is checked
+only for files published by rename. Two probes are two observations: the checker never
+combines separate calls (a `stat` of the source and a `stat` of the destination) into one
+assertion about a single instant.
 
 #### 3. Model Checking
 
@@ -196,16 +244,35 @@ struct ExpectedState {
 }
 
 struct BranchState {
-    files: HashMap<PathBuf, FileState>,
-    directories: HashSet<PathBuf>,
+    // Directory entries name file objects; hard links are two entries naming one object
+    entries: HashMap<PathBuf, Entry>,
+    objects: HashMap<ObjectId, FileState>,
+    locks: Vec<LockState>,
+}
+
+enum Entry {
+    File(ObjectId),
+    Directory,
+    Symlink { target: Vec<u8> },
 }
 
 struct FileState {
-    content_hash: [u8; 32],
-    size: u64,
+    content: Vec<u8>, // or the ranges needed to reconstruct it, for large files
     mode: u32,
+    nlink: u32,
+}
+
+struct LockState {
+    object: ObjectId,
+    owner: LockOwner, // the process for fcntl locks, the open file description for OFD locks
+    kind: LockKind,
+    start: u64,
+    len: u64,
 }
 ```
+
+The model is updated from each completed operation in the order the history check chose,
+and the daemon's state is compared with it after each batch.
 
 ## Specific Bug Patterns to Detect
 

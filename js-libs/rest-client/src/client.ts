@@ -113,11 +113,13 @@ import type {
   ExecutorSummaryResponse,
   FleetExecutorsResponse,
   FleetServersResponse,
+  SessionSearchParams,
+  SessionSearchResponse,
   ExecutorUsageData,
-  ExtraInfo,
-  ExtrasListResponse,
-  AddExtraRequest,
-  ExtrasMutationResponse,
+  ExtensionInfo,
+  ExtensionsListResponse,
+  AddExtensionRequest,
+  ExtensionsMutationResponse,
   ExtensionInstallPlanRequest,
   ExtensionInstallPlanResponse,
   ExtensionInstallRequest,
@@ -125,14 +127,14 @@ import type {
   ExtensionGrantsResponse,
   ExtensionApprovalsRequest,
   ExtensionRevokeRequest,
-  ExtraOptionsResponse,
-  SetExtraOptionsRequest,
-  ExtraOptionsScope,
-  ExtraDefaultsResponse,
-  SetExtraDefaultsRequest,
+  ExtensionOptionsResponse,
+  SetExtensionOptionsRequest,
+  ExtensionOptionsScope,
+  ExtensionDefaultsResponse,
+  SetExtensionDefaultsRequest,
   ConfigReloadRequest,
   ConfigReloadResponse,
-  ExtraSku,
+  ExtensionSku,
   EntitlementCheck,
   MarketplaceBrowseResponse,
   EditorWindowFocusResponse,
@@ -386,12 +388,34 @@ import type {
   SessionWatchDetailFrame,
   SessionWatchHandlers,
   SessionWatchLevel,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleEvent,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleResync,
+  SessionLifecycleSubscription,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
+import {
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_WATCH_CHANGE_EVENT,
+  SESSION_WATCH_SNAPSHOT_EVENT,
+} from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
+import {
+  readVoiceRingLost,
+  readVoiceRingWon,
+  readVoiceRings,
+  voiceRingResponseRequest,
+  type VoiceRing,
+  type VoiceRingRespondResult,
+  type VoiceRingResponse,
+  type VoiceSurface,
+} from './voice-rings.js';
 import type {
   LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
@@ -2060,6 +2084,116 @@ export class ApiClient {
     return eventSource;
   }
 
+  /** The URL of the session lifecycle feed, resuming after `after` when given. */
+  getSessionLifecycleEventsUrl(after?: string): string {
+    const query = after === undefined ? '' : `?after=${encodeURIComponent(after)}`;
+    return this.activeTeamUrl(`${this.baseUrl}/session-lifecycle/events${query}`);
+  }
+
+  /**
+   * Follows the session lifecycle feed with the browser's EventSource
+   * (`GET /api/v1/session-lifecycle/events[?after=<cursor>]`, REST-Service/API.md
+   * § Session Lifecycle Feed), as the other streams of this client do; the
+   * session cookie authenticates it.
+   *
+   * Frames arrive typed: `lifecycle` with its cursor, `resync` (rebuild from
+   * `GET /api/v1/sessions` and keep reading) and `caught_up`. The cursor of the
+   * last frame is kept (`cursor()`).
+   *
+   * On any error the subscription closes and reports it once: the browser's
+   * own retry would resend the URL's `?after=`, which the server prefers to
+   * `Last-Event-ID`, so the caller reopens it with `after: cursor()` on its own
+   * backoff. EventSource does not expose the status of a refused connection,
+   * so one plain request to the same URL reads it (aborted once the headers
+   * arrive): 501 is `unavailable` (the server keeps no journal), another
+   * non-2xx is `refused`, and no answer is `network`. A stream that had opened
+   * and dropped is `closed`.
+   */
+  subscribeSessionLifecycle(
+    handlers: SessionLifecycleHandlers,
+    options: { after?: string } = {},
+  ): SessionLifecycleSubscription {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getSessionLifecycleEventsUrl() outside the browser.',
+      );
+    }
+    const url = this.getSessionLifecycleEventsUrl(options.after);
+    const eventSource = new EventSource(url, { withCredentials: true });
+    let cursor = options.after;
+    let opened = false;
+    let done = false;
+    const parse = <T>(event: MessageEvent<string>): T | null => {
+      try {
+        return JSON.parse(event.data) as T;
+      } catch (error) {
+        console.error(`Failed to parse a session lifecycle ${event.type} frame:`, error);
+        return null;
+      }
+    };
+    eventSource.onopen = () => {
+      if (done) return;
+      opened = true;
+      handlers.onOpen?.();
+    };
+    eventSource.addEventListener(SESSION_LIFECYCLE_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleEvent>(event);
+      if (!frame) return;
+      if (event.lastEventId) cursor = event.lastEventId;
+      handlers.onLifecycle(frame, event.lastEventId);
+    });
+    eventSource.addEventListener(SESSION_LIFECYCLE_RESYNC_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleResync>(event);
+      if (!frame) return;
+      cursor = frame.cursor;
+      handlers.onResync(frame);
+    });
+    eventSource.addEventListener(
+      SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+      (event: MessageEvent<string>) => {
+        if (done) return;
+        const frame = parse<SessionLifecycleCaughtUp>(event);
+        if (!frame) return;
+        cursor = frame.cursor;
+        handlers.onCaughtUp?.(frame);
+      },
+    );
+    const fail = (failure: SessionLifecycleFailure) => {
+      if (done) return;
+      done = true;
+      handlers.onError(failure);
+    };
+    eventSource.onerror = () => {
+      if (done) return;
+      const neverOpened = !opened && eventSource.readyState === EventSource.CLOSED;
+      eventSource.close();
+      if (!neverOpened) {
+        fail(opened ? { kind: 'closed' } : { kind: 'network' });
+        return;
+      }
+      // Refused before it opened: read the status the browser does not expose.
+      const abort = typeof AbortController === 'undefined' ? undefined : new AbortController();
+      this.fetchUrl(url, abort ? { signal: abort.signal } : {}).then(
+        response => {
+          abort?.abort();
+          if (response.status === 501) fail({ kind: 'unavailable', status: 501 });
+          else if (!response.ok) fail({ kind: 'refused', status: response.status });
+          else fail({ kind: 'network' });
+        },
+        () => fail({ kind: 'network' }),
+      );
+    };
+    return {
+      close: () => {
+        done = true;
+        eventSource.close();
+      },
+      cursor: () => cursor,
+    };
+  }
+
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
   async getAccountLimits(accountId: string): Promise<AccountLimits> {
     return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
@@ -3442,6 +3576,36 @@ export class ApiClient {
    */
   async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
     return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
+  }
+
+  /**
+   * Lists the executors registered with this server (`GET /api/v1/executors`,
+   * the host registry's view; `crates/ah-rest-server/src/handlers/capabilities.rs`,
+   * `list_executors`). The session search box completes `host:` from their ids.
+   * A caller the server does not entitle to enumerate the fleet gets an error
+   * (403), not an empty list.
+   */
+  async listRegisteredExecutors(): Promise<FleetExecutorsResponse> {
+    return this.request('/executors');
+  }
+
+  /**
+   * Searches the sessions the server holds (`GET /api/v1/search/sessions`,
+   * `specs/Federated-Session-Search.md` §3.3 and §5; milestone FSA5). `q` is
+   * the query text as typed in the session-search language
+   * (`specs/Hub-Synced-Session-Search.md`, HSS2); the server parses it.
+   *
+   * @param params - The query and the hit limit
+   * @param signal - Aborts the request (a newer query supersedes it)
+   */
+  async searchSessions(
+    params: SessionSearchParams,
+    signal?: AbortSignal,
+  ): Promise<SessionSearchResponse> {
+    const searchParams = new URLSearchParams({ q: params.q });
+    if (params.limit !== undefined) searchParams.set('limit', String(params.limit));
+    if (params.agent) searchParams.set('agent', params.agent);
+    return this.request(`/search/sessions?${searchParams.toString()}`, signal ? { signal } : {});
   }
 
   /**
@@ -4915,6 +5079,83 @@ export class ApiClient {
   }
 
   // ===========================================================================
+  // Rings of calls (REST-Service/API.md § Voice Input, TTS, and Calls)
+  // ===========================================================================
+
+  /** What rings now (`GET /api/v1/voice/rings`); malformed rings are dropped. */
+  async listVoiceRings(): Promise<VoiceRing[]> {
+    return readVoiceRings(await this.request<unknown>('/voice/rings'));
+  }
+
+  /**
+   * The URL of the ring stream (`GET /api/v1/voice/rings/events`), for an
+   * `EventSource`: first a `ring_started` for every ring still ringing, then
+   * every change. Read its frames with `parseVoiceRingEvent`.
+   */
+  voiceRingEventsUrl(): string {
+    return `${this.baseUrl}/voice/rings/events`;
+  }
+
+  /**
+   * The URL of an answered call's event stream
+   * (`GET /api/v1/voice/calls/{callId}/events`), for an `EventSource`: the
+   * call so far first, then each event as it happens.
+   */
+  voiceCallEventsUrl(callId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/events`;
+  }
+
+  /**
+   * The URL of an answered call's media socket
+   * (`GET /api/v1/voice/calls/{callId}/media?surface=<id>`), for the surface
+   * that answered only. It is an http(s) URL relative to the client's base;
+   * the caller turns it into ws(s) for a `WebSocket`.
+   */
+  voiceCallMediaUrl(callId: string, surfaceId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/media?surface=${encodeURIComponent(surfaceId)}`;
+  }
+
+  /** Hangs up an answered call (`POST /api/v1/voice/calls/{callId}/hangup`, `user_requested`). */
+  async hangUpVoiceCall(callId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Responds to a ring from `surface`: a call request through its `accept`
+   * or `decline` route, an urgent call through `respond`. The first response
+   * wins; a later one gets the hub's `409`, which is returned as
+   * `{won: false, outcome, by}` because losing the race is an answer, not a
+   * failure. Every other refusal throws `ApiClientError`.
+   *
+   * @param laterUntil - For `later`: the ISO time the ring is deferred until
+   * @throws Error before sending for Later without a time, or Text me on a
+   *   call request (neither of which the hub accepts)
+   */
+  async respondToVoiceRing(
+    ring: Pick<VoiceRing, 'ringId' | 'kind'>,
+    response: VoiceRingResponse,
+    surface: VoiceSurface,
+    laterUntil?: string,
+  ): Promise<VoiceRingRespondResult> {
+    const { path, body } = voiceRingResponseRequest(ring, response, surface, laterUntil);
+    try {
+      const won = readVoiceRingWon(
+        await this.request<unknown>(path, { method: 'POST', body: JSON.stringify(body) }),
+      );
+      if (!won) throw new Error(`the hub's answer to ${path} names no outcome`);
+      return won;
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 409) {
+        const lost = readVoiceRingLost(error.apiError);
+        if (lost) return lost;
+      }
+      throw error;
+    }
+  }
+
+  // ===========================================================================
   // Session Sharing (Session-Sharing M6/M7)
   // ===========================================================================
 
@@ -6249,146 +6490,148 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Extras Management (EX5 — `/api/v1/extras`)
+  // Extensions Management (EX5 — `/api/v1/extensions`)
   // ===========================================================================
 
   /**
-   * Lists the effective default Extra set plus the installed store.
+   * Lists the effective default Extension set plus the installed store.
    *
-   * Backed by `GET /api/v1/extras`. The `default` list is the layered set after
+   * Backed by `GET /api/v1/extensions`. The `default` list is the layered set after
    * the monotonic policy floor; `installed` is the local store; `clamped` names
    * privileged grants the policy floor clamped.
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtrasListResponse> {
-    return this.request('/extras');
+  async listExtensions(): Promise<ExtensionsListResponse> {
+    return this.request('/extensions');
   }
 
   /**
-   * Gets an Extra's parsed manifest summary (capability audit surface).
+   * Gets an Extension's parsed manifest summary (capability audit surface).
    *
-   * Backed by `GET /api/v1/extras/{name}`.
+   * Backed by `GET /api/v1/extensions/{name}`.
    *
-   * @param name - The Extra name
-   * @returns The Extra's manifest summary
+   * @param name - The Extension name
+   * @returns The Extension's manifest summary
    */
-  async getExtra(name: string): Promise<ExtraInfo> {
-    return this.request(`/extras/${encodeURIComponent(name)}`);
+  async getExtra(name: string): Promise<ExtensionInfo> {
+    return this.request(`/extensions/${encodeURIComponent(name)}`);
   }
 
   /**
-   * Adds an Extra to the `[extensions] default` set at the chosen scope.
+   * Adds an Extension to the `[extensions] default` set at the chosen scope.
    *
-   * Backed by `POST /api/v1/extras`. The scope defaults to `user` server-side.
+   * Backed by `POST /api/v1/extensions`. The scope defaults to `user` server-side.
    *
-   * @param request - The Extra reference plus optional scope/source
+   * @param request - The Extension reference plus optional scope/source
    * @returns The mutation result, including any policy-floor warning
    */
-  async addExtra(request: AddExtraRequest): Promise<ExtrasMutationResponse> {
-    return this.request('/extras', {
+  async addExtra(request: AddExtensionRequest): Promise<ExtensionsMutationResponse> {
+    return this.request('/extensions', {
       method: 'POST',
       body: JSON.stringify(request),
     });
   }
 
   /**
-   * Removes an Extra from the `[extensions] default` set at the chosen scope.
+   * Removes an Extension from the `[extensions] default` set at the chosen scope.
    *
-   * Backed by `DELETE /api/v1/extras/{name}`. Pass `purge` to also delete the
-   * Extra's files from the local store.
+   * Backed by `DELETE /api/v1/extensions/{name}`. Pass `purge` to also delete the
+   * Extension's files from the local store.
    *
-   * @param name - The Extra name to remove
+   * @param name - The Extension name to remove
    * @param options - Optional scope (`user` default) and purge flag
    * @returns The mutation result
    */
   async removeExtra(
     name: string,
     options?: { scope?: string; purge?: boolean },
-  ): Promise<ExtrasMutationResponse> {
+  ): Promise<ExtensionsMutationResponse> {
     const searchParams = new URLSearchParams();
     if (options?.scope) searchParams.set('scope', options.scope);
     if (options?.purge) searchParams.set('purge', 'true');
     const query = searchParams.toString();
-    return this.request(`/extras/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
+    return this.request(`/extensions/${encodeURIComponent(name)}${query ? `?${query}` : ''}`, {
       method: 'DELETE',
     });
   }
 
   /**
-   * Gets an Extra's `[[options]]` schema plus stored + resolved option values
+   * Gets an Extension's `[[options]]` schema plus stored + resolved option values
    * (EX13). The schema drives the settings + launch-options dialogs.
    *
-   * Backed by `GET /api/v1/extras/{name}/options`.
+   * Backed by `GET /api/v1/extensions/{name}/options`.
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @returns The options schema and stored/resolved values
    */
-  async getExtraOptions(name: string): Promise<ExtraOptionsResponse> {
-    return this.request(`/extras/${encodeURIComponent(name)}/options`);
+  async getExtensionOptions(name: string): Promise<ExtensionOptionsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/options`);
   }
 
   /**
-   * Persists an Extra's option map at the chosen scope (EX13): writes
+   * Persists an Extension's option map at the chosen scope (EX13): writes
    * `extensions.{name}.options.{key}` into the `extensions` fragment at
    * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
    * vault credential reference — never a plaintext secret.
    *
-   * Backed by `PUT /api/v1/extras/{name}/options`.
+   * Backed by `PUT /api/v1/extensions/{name}/options`.
    *
-   * @param name - The Extra name
+   * @param name - The Extension name
    * @param request - The scope + option map to persist
    * @returns The updated options view (schema + stored + resolved)
    */
-  async setExtraOptions(
+  async setExtensionOptions(
     name: string,
-    request: SetExtraOptionsRequest,
-  ): Promise<ExtraOptionsResponse> {
-    return this.request(`/extras/${encodeURIComponent(name)}/options`, {
+    request: SetExtensionOptionsRequest,
+  ): Promise<ExtensionOptionsResponse> {
+    return this.request(`/extensions/${encodeURIComponent(name)}/options`, {
       method: 'PUT',
       body: JSON.stringify(request),
     });
   }
 
   // ===========================================================================
-  // Per-scope default editors (EX17 — `/api/v1/extras/defaults`)
+  // Per-scope default editors (EX17 — `/api/v1/extensions/defaults`)
   // ===========================================================================
 
   /**
-   * Reads a scope's enabled Extra set (each entry carrying its `state` + option
+   * Reads a scope's enabled Extension set (each entry carrying its `state` + option
    * overrides) plus the computed effective UNION set (EX17). The default editors
-   * render this per scope, surfacing a disabled Extra's remediation card.
+   * render this per scope, surfacing a disabled Extension's remediation card.
    *
-   * Backed by `GET /api/v1/extras/defaults?scope=…[&workspaceId=…|&repoId=…]`.
+   * Backed by `GET /api/v1/extensions/defaults?scope=…[&workspaceId=…|&repoId=…]`.
    *
    * @param scope - The scope to read (`org`/`team`/`workspace`/`repo`)
    * @param options - The `workspaceId`/`repoId` selector when the scope needs one
    * @returns The scope's enabled set + the effective union
    */
-  async getExtraDefaults(
-    scope: ExtraOptionsScope,
+  async getExtensionDefaults(
+    scope: ExtensionOptionsScope,
     options?: { workspaceId?: string; repoId?: number },
-  ): Promise<ExtraDefaultsResponse> {
+  ): Promise<ExtensionDefaultsResponse> {
     const searchParams = new URLSearchParams({ scope });
     if (options?.workspaceId !== undefined)
       searchParams.set('workspaceId', String(options.workspaceId));
     if (options?.repoId !== undefined) searchParams.set('repoId', String(options.repoId));
-    return this.request(`/extras/defaults?${searchParams.toString()}`);
+    return this.request(`/extensions/defaults?${searchParams.toString()}`);
   }
 
   /**
-   * Edits a scope's enabled Extra set (EX17): `add` structured
+   * Edits a scope's enabled Extension set (EX17): `add` structured
    * `{ name, version?, options? }` entries and/or `remove` names (removals win),
    * writing the `extensions.<name>.enabled` (and any `extensions.<name>.options.<key>`
    * overrides) keys of the `extensions` config fragment at the chosen scope.
    *
-   * Backed by `PUT /api/v1/extras/defaults`.
+   * Backed by `PUT /api/v1/extensions/defaults`.
    *
    * @param request - The scope + add/remove edit
    * @returns The updated scope set + effective union
    */
-  async setExtraDefaults(request: SetExtraDefaultsRequest): Promise<ExtraDefaultsResponse> {
-    return this.request('/extras/defaults', {
+  async setExtensionDefaults(
+    request: SetExtensionDefaultsRequest,
+  ): Promise<ExtensionDefaultsResponse> {
+    return this.request('/extensions/defaults', {
       method: 'PUT',
       body: JSON.stringify(request),
     });
@@ -6418,22 +6661,22 @@ export class ApiClient {
   }
 
   // ===========================================================================
-  // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extras`)
+  // Marketplace Catalog Browse (D10 — `/api/v1/marketplace/extensions`)
   // ===========================================================================
 
   /**
-   * Browses the Extras PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
-   * Backed by `GET /api/v1/marketplace/extras`. Each returned Extra carries its
+   * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
    * capability-audit surface (MCP hosts, credential scopes, plugins) so the
    * surface can be reviewed before install.
    *
    * @param options - Optional `registry` root to browse (defaults to the
-   *   server's workspace `.ah/org/extras`) and a `q` search term matched against
-   *   each Extra's name + description.
-   * @returns The published-Extra catalog for the browsed registry
+   *   server's workspace `.ah/org/extensions`) and a `q` search term matched against
+   *   each Extension's name + description.
+   * @returns The published-Extension catalog for the browsed registry
    */
   async browseMarketplace(options?: {
     registry?: string;
@@ -6443,32 +6686,32 @@ export class ApiClient {
     if (options?.registry) searchParams.set('registry', options.registry);
     if (options?.q) searchParams.set('q', options.q);
     const query = searchParams.toString();
-    return this.request(`/marketplace/extras${query ? `?${query}` : ''}`);
+    return this.request(`/marketplace/extensions${query ? `?${query}` : ''}`);
   }
 
   // ===========================================================================
-  // Per-Extra SKU catalog + entitlement + checkout (PM1/PM2)
+  // Per-Extension SKU catalog + entitlement + checkout (PM1/PM2)
   // ===========================================================================
 
   /**
-   * Lists the paid Extra SKU catalog — the price-book rows a paid Extra entitles
+   * Lists the paid Extension SKU catalog — the price-book rows a paid Extension entitles
    * against. Backed by `GET /api/v1/catalog/extras` (unauthenticated static
    * registry, mirroring `catalog/machine-classes`). Each entry carries its
    * `id` (`extra-*` SKU), display copy, billing `unit`, `priceCents`, and whether
    * it is `selfServe`. Consumed by the in-product Marketplace feature-slot (PM2).
    *
-   * @returns The paid Extra SKU catalog
+   * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtraSku[]> {
+  async listExtensionCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 
   /**
-   * Checks an organization's entitlement for a paid Extra SKU. Backed by
+   * Checks an organization's entitlement for a paid Extension SKU. Backed by
    * `GET /api/v1/orgs/:org/entitlements/:sku` (cookie-session; a non-member is
    * denied `403`). Fail-safe: a stale, non-active, or absent entitlement yields
    * `entitled: false` with a `reason`. This is the same endpoint the agent-harbor
-   * client gate (EX9) consumes at Extra launch.
+   * client gate (EX9) consumes at Extension launch.
    *
    * @param orgId - Organization ID
    * @param sku - The `extra-*` SKU to check
@@ -6481,8 +6724,8 @@ export class ApiClient {
   }
 
   /**
-   * Creates a Stripe Checkout session for purchasing a paid Extra. Backed by
-   * `POST /api/v1/orgs/:org/extras/:sku/checkout` (cookie-session + CSRF;
+   * Creates a Stripe Checkout session for purchasing a paid Extension. Backed by
+   * `POST /api/v1/orgs/:org/extensions/:sku/checkout` (cookie-session + CSRF;
    * requires `ManageBilling`). The caller redirects the browser to the returned
    * URL; on completion the platform reconciles the per-SKU entitlement via the
    * signed-projection inbox (a client can never self-assign an entitlement).
@@ -6491,7 +6734,7 @@ export class ApiClient {
    * @param sku - The self-serve `extra-*` SKU to purchase
    * @returns Checkout session URL and ID
    */
-  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+  async createExtensionCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
       { method: 'POST' },

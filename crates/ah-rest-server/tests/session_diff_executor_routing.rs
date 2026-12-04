@@ -364,7 +364,7 @@ async fn insert_vm_session(
         .insert_session(
             InternalSession {
                 created_from_request: false,
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,

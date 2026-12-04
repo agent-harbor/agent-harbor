@@ -21,6 +21,7 @@ import {
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
 import { AgentAvatar } from './AgentAvatar.js';
+import { ManagerAskerPair, type ManagerAskerPairProps } from './ManagerAskerPair.js';
 import { BAR_ICON_TONE_CLASS } from './bar-icon-button.js';
 import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 
@@ -31,6 +32,8 @@ import { ROLE_LABEL, type ActiveAgent } from './agent-roles.js';
 export interface SessionPathEntry {
   id: string;
   name: string;
+  /** The name's tooltip, when it says more than the name (default: the name). */
+  tooltip?: string;
   isActive?: boolean;
   compactionSegment?: string;
 }
@@ -239,8 +242,11 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
               <Show when={isLast() && !isEllipsis()}>
                 {/* The title takes up to 40rem (the operator, 2026-11-19: "increase the
                     maximum length of title in the breadcrumb significantly") and
-                    shrinks, truncating, only when the bar has no room for it. */}
-                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial">
+                    shrinks, truncating, only when the bar has no room for it. On a
+                    touch screen it shrinks no further than its 44 px target, so the
+                    grown button does not spill over the next control
+                    (WebUI-PRD.md WUI-PHONE-AREQ1). */}
+                <div class="relative flex min-w-0 flex-1 items-center gap-0.5 sm:flex-initial pointer-coarse:min-w-[var(--touch-target)]">
                   {props.leading}
                   <button
                     ref={trigger}
@@ -268,7 +274,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                     data-testid={`breadcrumb-dropdown-${session.id}`}
                   >
                     {/* The name's own tooltip is the whole name, when truncated. */}
-                    <span class="min-w-0 flex-1 truncate" title={session.name}>
+                    <span class="min-w-0 flex-1 truncate" title={session.tooltip ?? session.name}>
                       {session.name}
                     </span>
 
@@ -367,6 +373,14 @@ export interface ActiveAgentsPillProps {
   onToggleManagerPopup?: () => void;
   onCloseManagerPopup?: () => void;
   renderManagerPopup?: () => JSX.Element;
+  /**
+   * The shown item is a Manager's reframed question (TDP-AREQ26): the
+   * Manager's fork is drawn directly before the asking session's glyph, the
+   * pair in the asker's place among the agents (first, when the asker is not
+   * live), and the Manager's own avatar at the end is left out while the
+   * pair shows it.
+   */
+  pair?: ManagerAskerPairProps | undefined;
 }
 
 /**
@@ -411,6 +425,9 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
 
   const managerAgent = () => props.agents.find(a => a.role === 'manager');
   const leafAgents = () => props.agents.filter(a => a.role !== 'manager');
+  // A paired asker that is not live still has its place: first.
+  const pairedAskerLive = () =>
+    !!props.pair && leafAgents().some(a => a.id === props.pair!.asker.id);
   // Past LIVE_AGENTS_SHOWN avatars, a "+N" shows the rest on a click.
   const [showAll, setShowAll] = createSignal(false);
   const shownLeaves = () => {
@@ -437,17 +454,27 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       aria-label={name()}
       title={name()}
     >
+      <Show when={props.pair && !pairedAskerLive()}>
+        <ManagerAskerPair {...props.pair!} />
+      </Show>
       {/* Below 1024 px only the first avatar and a "+N" count stay, so the
           title keeps its room (TOP-37). */}
-      <div class="flex items-center -space-x-1 max-lg:[&>*:nth-child(n+2)]:hidden">
+      <div class="flex items-center gap-0.5 max-lg:[&>*:nth-child(n+2)]:hidden">
         <For each={shownLeaves()}>
           {agent => (
-            <AgentAvatar
-              agent={agent}
-              size="xs"
-              isSelected={agent.id === props.focusedAgentId}
-              onClick={() => props.onFocusAgent?.(agent.id)}
-            />
+            <Show
+              when={props.pair?.asker.id === agent.id}
+              fallback={
+                <AgentAvatar
+                  agent={agent}
+                  size="xs"
+                  isSelected={agent.id === props.focusedAgentId}
+                  onClick={() => props.onFocusAgent?.(agent.id)}
+                />
+              }
+            >
+              <ManagerAskerPair {...props.pair!} />
+            </Show>
           )}
         </For>
       </div>
@@ -463,7 +490,7 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
       <Show when={hiddenLeaves().length > 0 || showAll()}>
         <button
           type="button"
-          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand`}
+          class={`${MORE_AGENTS_CLASS} max-lg:hidden hover:text-heading focus-ring `}
           aria-expanded={showAll()}
           title={
             showAll()
@@ -493,19 +520,21 @@ export function ActiveAgentsPill(props: ActiveAgentsPillProps): JSX.Element {
                 props.isManagerPopupOpen ? 'bg-[var(--lane-7)]/15' : 'hover:bg-[var(--lane-7)]/10'
               }`}
             >
-              <AgentAvatar
-                agent={mgr()}
-                size="xs"
-                isSelected={mgr().id === props.focusedAgentId}
-                onClick={() => props.onFocusAgent?.(mgr().id)}
-              />
+              <Show when={!props.pair}>
+                <AgentAvatar
+                  agent={mgr()}
+                  size="xs"
+                  isSelected={mgr().id === props.focusedAgentId}
+                  onClick={() => props.onFocusAgent?.(mgr().id)}
+                />
+              </Show>
               <button
                 type="button"
                 onClick={e => {
                   e.stopPropagation();
                   props.onToggleManagerPopup?.();
                 }}
-                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lane-7)]"
+                class="flex h-4 w-4 cursor-pointer items-center justify-center rounded-full text-[var(--lane-7)] hover:text-primary focus-ring"
                 aria-label="Message Manager"
                 aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
                 aria-haspopup="dialog"

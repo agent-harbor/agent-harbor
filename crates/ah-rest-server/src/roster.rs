@@ -373,6 +373,17 @@ pub fn session_written(
     manager: ManagerWrite<'_>,
 ) {
     topics.roster.note_write(&session.id);
+    // HF4: an id found unknown is not answered from memory once written.
+    crate::unknown_sessions::forget(&session.id);
+    // A cached ended card of the session is dropped when the write changes
+    // what it shows (HHP-M3; a resume writes the row back to an active
+    // status).
+    crate::ended_cards::session_row_written(
+        &session.id,
+        &session.status,
+        session.org_id.as_deref(),
+        team.as_ref().map(|team| team.as_deref()),
+    );
     let row = Arc::new(session.clone());
     let manager = match manager {
         ManagerWrite::Unknown => None,
@@ -434,6 +445,7 @@ pub fn manager_of(
 /// The store deleted the session.
 pub fn session_removed(topics: &ActiveSessions, session_id: &str) {
     topics.roster.note_write(session_id);
+    crate::ended_cards::dropped(session_id);
     topics.remove(session_id);
 }
 
@@ -445,9 +457,22 @@ pub fn recording_folded(
     session_id: &str,
     row: Option<&RecordingSummaryRecord>,
 ) {
+    // HF4: a recording of the id (legacy material) ends its 404 from memory.
+    if row.is_some() {
+        crate::unknown_sessions::forget(session_id);
+    }
+    // A cached ended card of the session is dropped when its usage fold,
+    // and so its cost, changed (HHP-M3). Whether or not the store keeps
+    // topics.
+    crate::ended_cards::summary_written(
+        session_id,
+        row.is_none(),
+        row.and_then(|row| row.usage_fold.as_deref()),
+    );
     let Some(topics) = topics else {
         return;
     };
+    topics.recent_recordings.written(session_id, row);
     let recording = row.and_then(RosterRecording::of_row).map(Arc::new);
     update_facts(topics, session_id, |facts| {
         facts.recording = recording.clone()
@@ -1049,4 +1074,4 @@ fn recording_window_start_ms(now: SystemTime) -> i64 {
 
 #[cfg(test)]
 #[path = "roster_tests.rs"]
-mod tests;
+pub(crate) mod tests;

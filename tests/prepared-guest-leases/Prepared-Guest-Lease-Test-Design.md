@@ -54,7 +54,12 @@ Selection is deterministic:
    quarantine record.
 4. Sort by `guest_id`.
 5. Try each matching guest's lock without blocking.
-6. If every matching non-quarantined guest is locked, sleep briefly and retry.
+6. Holding the lock, check the guest again before writing lease metadata: a
+   state-directory quarantine record or an existing active lease file makes the
+   helper release the lock and try the next guest. The filter of step 3 ran
+   before the lock was held, and another worker may have quarantined the guest
+   since.
+7. If every matching non-quarantined guest is locked, sleep briefly and retry.
 
 That retry loop is the blocking wait. Concurrent tests do not share a mutable
 guest; when the pool is saturated they queue until a matching lease is released.
@@ -94,7 +99,8 @@ wrapped command receives the selected guest through environment variables:
 ## Release and Quarantine
 
 The lock remains held until the wrapped command exits and lease finalization
-completes. On success, the active lease file is archived under:
+completes. The active lease file is then archived, with the wrapped command's
+exit status and a release state (`released`, `failed` or `quarantined`), under:
 
 ```text
 <state-dir>/lease-archive/
@@ -113,6 +119,14 @@ before releasing the lock. Later acquisitions skip that guest. This models a
 failed cleanup or failed restore path: the guest may still be dirty, so it must
 be operator-visible and unavailable until an operator repairs the resource and
 removes the quarantine record.
+
+Without `--quarantine-on-failure`, a non-zero exit archives the lease as
+`failed` and the guest is available again. That is correct only for a guest
+that the wrapped command cannot dirty, such as an immutable image run in a
+disposable container. A wrapped command that mutates or restores the guest
+itself passes `--quarantine-on-failure`. Either way the wrapped command's exit
+status is the cleanup contract: it exits non-zero when its workload or its
+cleanup failed, so a failed cleanup is never archived as `released`.
 
 Stale lease maintenance is intentionally not automatic stealing. A stale
 heartbeat can mean the helper crashed, but it can also mean the guest or cleanup

@@ -195,7 +195,7 @@ impl StoreRecorder {
             events: Vec::new(),
             observed_timeline: None,
             fleet_assignment: None,
-            extras_request: None,
+            extensions_request: None,
             manager_request: None,
             provisioned_workspace_cleanup: None,
         };
@@ -270,13 +270,22 @@ impl ManagerSessionRecorder for StoreRecorder {
         self.state.session_store.add_session_event(session, event).await
     }
 
-    /// ☐ Only the reply's text and the end are recorded, not `turn.updates`
-    /// (tool calls, thoughts): the server's ACP update converter is private to
-    /// `crate::acp_bridge` and `ah_acp_bridge::translation` yields
-    /// `ah_core` events, and the production agent collects no updates yet.
+    /// The turn's tool calls and their results, in order, converted as the
+    /// server's ACP bridge converts any agent's (`crate::acp_bridge`), then
+    /// the reply's text as one line, and the turn's end. The reply's chunks
+    /// are not recorded one by one, and no other update is: a
+    /// `session_complete` would end the fork's session, which only
+    /// [`Self::close`] does.
     async fn record_turn(&self, session: &str, turn: &AcpTurn) -> anyhow::Result<()> {
         let store = &self.state.session_store;
         let ts = self.now_ms();
+        for update in turn.updates.iter().filter(|update| is_tool_update(update)) {
+            if let Some(event) =
+                crate::acp_bridge::AcpBridge::session_update_to_event_at(session, update, ts)
+            {
+                store.add_session_event(session, event).await?;
+            }
+        }
         if !turn.text.trim().is_empty() {
             let line = SessionEvent::log(SessionLogLevel::Info, reply_line(&turn.text), None, ts);
             store.add_session_event(session, line).await?;
@@ -323,6 +332,16 @@ impl ManagerSessionRecorder for StoreRecorder {
         let now = self.state.cache_warmth.clock().now();
         u64::try_from(now.timestamp_millis()).unwrap_or_default()
     }
+}
+
+/// Whether `update` is an ACP tool call or tool call update
+/// (<https://agentclientprotocol.com/protocol/tool-calls>), the kinds the
+/// recorder keeps.
+fn is_tool_update(update: &serde_json::Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(serde_json::Value::as_str),
+        Some("tool_call" | "tool_call_start" | "tool_call_update" | "tool_call_end")
+    )
 }
 
 #[cfg(test)]
@@ -401,6 +420,58 @@ mod tests {
         let waiting = fold.waiting().expect("waiting");
         assert_eq!(waiting.kind, ah_inbox::InboxItemKind::EndedTurn);
         assert_eq!(crate::conversation_dispatch::reply_text(&events), "[1, 2]");
+    }
+
+    /// A turn's tool call and its result are recorded before the reply, and
+    /// neither its message chunks nor a `session_complete` are: the reply is
+    /// still the turn's text and the session still waits on its ended turn.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_turns_tool_calls_are_recorded() {
+        let (recorder, manager) = recorder().await;
+        recorder.open_manager_session(&manager).await.expect("open");
+        let fork = recorder.open_fork(&manager, "acp-fork-1").await.expect("fork");
+        recorder.record_prompt(&fork, "evaluate").await.expect("prompt");
+        let turn = AcpTurn {
+            text: "continue".to_string(),
+            stop_reason: Some("end_turn".to_string()),
+            updates: vec![
+                serde_json::json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "contin"}}),
+                serde_json::json!({"sessionUpdate": "tool_call", "toolCallId": "call-1",
+                    "title": "Read", "status": "pending", "rawInput": {"path": "journal.md"}}),
+                serde_json::json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1",
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": "JOURNAL"}}]}),
+                serde_json::json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "ue"}}),
+                serde_json::json!({"sessionUpdate": "session_complete"}),
+            ],
+        };
+        recorder.record_turn(&fork, &turn).await.expect("turn");
+        let events = recorder.events(&fork).await.expect("events");
+        let tool_use = events
+            .iter()
+            .position(|event| matches!(event, SessionEvent::ToolUse(_)))
+            .expect("the tool call");
+        let tool_result = events
+            .iter()
+            .position(|event| matches!(event, SessionEvent::ToolResult(_)))
+            .expect("its result");
+        assert!(tool_use < tool_result);
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            SessionEvent::Status(status) if status.status == SessionStatus::Completed
+        )));
+        assert_eq!(
+            crate::conversation_dispatch::reply_text(&events),
+            "continue"
+        );
+        let fold = crate::inbox::WaitFold::of(&events);
+        assert_eq!(
+            fold.waiting().expect("waiting").kind,
+            ah_inbox::InboxItemKind::EndedTurn
+        );
     }
 
     /// Closing a session stores its terminal status, and a second close

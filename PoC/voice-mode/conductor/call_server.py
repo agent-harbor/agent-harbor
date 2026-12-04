@@ -65,6 +65,49 @@ transcripts in items-so-far.md for the assistant to read on demand. Each
 item gets its own verdict (verdict-<n>.md), and the record keeps the arm,
 the order and each item's boundaries ("items") for call_analysis.py.
 
+The call engine (VCP-1b; specs/Voice-Channel.md § Persistent Voice Call
+Contract, "The call engine of the product's calls", approved 2026-11-27, and
+"The prepared opening", approved 2026-11-28). The hub drives the product's
+calls here, one WebSocket per call; it owns staging, ringing and the surfaces,
+so the engine has no ring, no ring timeout and no pages. On only with a bearer
+token (--engine: dev_credentials.py, file call-engine-token), compared in
+constant time; without one, /engine/ answers 404. Everything else answers on
+the loopback only. One call at a time, labs or engine.
+
+    GET /engine/talkers                 -> [{"id", "label"}], the default (cascade) first
+    GET /engine/calls/{call_id}         WebSocket; call_id names the call's record
+                                        (1-128 of A-Z a-z 0-9 . _ -)
+    hub -> engine
+      {"type": "prepare", "kind": "urgent"|"call_request"|"inbox", "talker"?, "title", "situation"?,
+       "why_now"?, "questions"?, "brief", "summary", "identifiers"?, "terms"?, "summary_bg"?,
+       "items"?: [{"title", "brief", "summary", "situation"?, "identifiers"?, "terms"?}],
+       "arm"?: "reset"|"long", "order"?: [permutation], "record"?: {"keep_audio": bool}}
+                                        when the call starts ringing: the talker is warmed and the
+                                        opening made; "brief" goes to the thinking assistant, "summary"
+                                        to the talker, "identifiers" and "terms" to the STT prompt; an
+                                        inbox call's items replace "brief", in "order" (default random,
+                                        recorded); no talker: the cascade
+      {"type": "answer"}                the call starts; audio is taken only after it
+      binary: microphone PCM16 mono at 16 kHz
+      {"type": "hangup", "reason"?}     before the answer it ends the ring; after, the call, with
+                                        "reason" when it is one of the call's end reasons (the hub
+                                        sends user_requested for the user's Hang up, API.md), else
+                                        client_closed
+      {"type": "ping", "id", "t"} | {"type": "player_stats", ...}   the answering surface's, as the page's
+      {"type": "verdict_answer", "n", "action": "confirm"|"discard", "text"?}   kept in the record
+      {"type": "next"|"back"|"skip"}    the inbox commands, ignored until approved (call-surfaces question 2)
+    engine -> hub
+      {"type": "warming", "state": "preparing"|"ready"|"failed", "talker", "opening":
+       "preparing"|"ready"|"failed"|"none", "secs"?, "opening_secs"?, "error"?}
+      the call's events, as the page gets them (state, transcript, finding, brain, timing with
+      prepared on the opening's, decision, open, item, item_done, ended), and pong
+      {"type": "verdict", "n": null|item, "state": "written"|"failed", "text"?, "error"?}
+                                        after the end, once the verdict is written (if the socket is open)
+      {"type": "error", "message"}      a frame refused; the call goes on
+      binary: the talker's audio, PCM16 mono at 24 kHz, 20 ms per message
+    The socket closing ends the ring (hub_closed) or the call (client_closed). A
+    shutdown closes it with 1001 (going away).
+
 The call's parts (talker, STT, brain, turn detector) come from a factory, so
 the tests run the same server on the fake talker. Running it for real is
 ../call-demo/run.sh.
@@ -74,9 +117,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
+import ipaddress
 import itertools
 import json
 import random
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,7 +131,7 @@ from typing import Awaitable, Callable
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from audio_io import FRAME_BYTES
-from call_mode import LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
+from call_mode import END_REASONS, LANGUAGES, KINDS, CallConductor, WsOutput, item_context, talker_is_shared
 from talker_prompts import brief_item
 from call_record import CallRecord
 from talker_choices import BUILT_IN, find, public
@@ -115,6 +161,10 @@ VERDICT_TIMEOUT_S = 180.0  # the thinking assistant's final verdict, after the c
 # one long call through every item, or a reset per item (the working design).
 ARMS = ("reset", "long")
 HISTORY_FILE = "items-so-far.md"  # the earlier items' transcripts, for a reset item's assistant
+# The hub's call ids name the call's record directory: a safe file name.
+ENGINE_CALL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+ENGINE_KINDS = (*KINDS, "inbox")  # "inbox": an inbox call, its items in `prepare` (the kind of its openings: call_request)
+VERDICT_ANSWERS_FILE = "verdict-answers.json"  # the user's review of the verdicts, from the hub
 
 
 @dataclass
@@ -195,6 +245,12 @@ class Ring:
     old_brains: list = field(default_factory=list)
     emit: object = None
     answered_at: float | None = None
+    # A call the hub drives through the engine endpoint: its socket, which gets
+    # everything the labs pages would (warming, the call's events and audio); the
+    # pages see nothing of it. None: a labs call.
+    engine: object = None
+    keep_audio: bool = True  # the user's turns kept as WAVs in the record (prepare's record.keep_audio)
+    verdict_answers: list = field(default_factory=list)
 
 
 PartsFactory = Callable[[str, Brief, str], Awaitable[Parts]]
@@ -205,8 +261,12 @@ class CallServer:
     def __init__(self, parts_factory: PartsFactory, brief_provider: BriefProvider, *,
                  max_duration: float = 600.0, ring_timeout: float = RING_TIMEOUT_S, records=None, static_dir=None,
                  log=print, warm: bool = True, host_sampler=None, keep_warm=None, keep_warm_every: float = 240.0,
-                 items_provider=None, talkers=None):
+                 items_provider=None, talkers=None, engine_token: str | None = None):
         self.parts_factory = parts_factory
+        # The engine endpoint's bearer token (dev_credentials: call-engine-token), or None:
+        # the endpoint is off and answers 404.
+        self.engine_token = engine_token
+        self.engines: set[web.WebSocketResponse] = set()  # the hub's open call sockets
         self.talkers = list(talkers) if talkers is not None else list(BUILT_IN)  # talker_choices.TalkerChoice
         # An inbox call's briefs (kind -> [Brief]), or None: every call has one brief.
         self.items_provider = items_provider
@@ -242,7 +302,9 @@ class CallServer:
         return LANGUAGES[chosen.language if chosen is not None else "en"]
 
     def app(self) -> web.Application:
-        app = web.Application()
+        app = web.Application(middlewares=[self._labs_loopback_only])
+        app.router.add_get("/engine/talkers", self.engine_talkers)
+        app.router.add_get("/engine/calls/{call_id}", self.engine_call)
         app.router.add_get("/call-demo/ws", self.page)
         app.router.add_post("/call-demo/ring", self.ring_endpoint)
         app.router.add_get("/call-demo/health", self.health)
@@ -257,9 +319,18 @@ class CallServer:
         then waits for open handlers and never closes a WebSocket itself; in window 4b
         an open page kept the server alive after SIGTERM until it was killed.
         https://docs.aiohttp.org/en/stable/web_advanced.html#graceful-shutdown"""
-        for ws in list(self.pages):
+        for ws in [*self.pages, *self.engines]:
             with contextlib.suppress(Exception):
                 await ws.close(code=WSCloseCode.GOING_AWAY, message=b"server shutting down")
+
+    @web.middleware
+    async def _labs_loopback_only(self, request, handler):
+        """Everything but the engine endpoint is the labs prototype's, unauthenticated:
+        it answers only on the loopback (a page reaches it through a tunnel), even when
+        the server listens wider for the hub."""
+        if not request.path.startswith("/engine/") and not _is_loopback(request.remote):
+            raise web.HTTPForbidden(text="the labs endpoints answer on the loopback only")
+        return await handler(request)
 
     async def static(self, request):
         """A file of the bundle, or index.html for a client route (a path with
@@ -386,8 +457,8 @@ class CallServer:
             chosen = find(self.talkers, ring.talker)
             # A cascade makes its opening ahead; a speech-to-speech talker opens live.
             warm["opening"] = "preparing" if chosen is not None and chosen.kind == "cascade" else "none"
-            await self._broadcast({"type": "warming", "state": "preparing", "talker": ring.talker,
-                                   "opening": warm["opening"]})
+            await self._tell(ring, {"type": "warming", "state": "preparing", "talker": ring.talker,
+                                    "opening": warm["opening"]})
         try:
             parts = await self.parts_factory(ring.kind, brief, ring.talker)
             parts.warm = warm
@@ -418,7 +489,7 @@ class CallServer:
                          "secs": warm["secs"], "opening": warm.get("opening", "none")}
                 if warm.get("error"):
                     state["error"] = warm["error"]
-                asyncio.get_running_loop().create_task(self._broadcast(state))
+                asyncio.get_running_loop().create_task(self._tell(ring, state))
 
     def _call_opening(self, ring) -> str:
         """The system item the call opens with: an inbox call's first item's, else the kind's."""
@@ -446,9 +517,9 @@ class CallServer:
             warm["opening"] = "failed" if parts.talker.prepared_failed() else "ready"
             warm["opening_secs"] = round(time.monotonic() - t0, 3)
             if self.ring is ring or ring.conductor is None:
-                await self._broadcast({"type": "warming", "state": "ready", "talker": ring.talker,
-                                       "secs": warm.get("secs"), "opening": warm["opening"],
-                                       "opening_secs": warm["opening_secs"]})
+                await self._tell(ring, {"type": "warming", "state": "ready", "talker": ring.talker,
+                                        "secs": warm.get("secs"), "opening": warm["opening"],
+                                        "opening_secs": warm["opening_secs"]})
 
         ring.tasks.append(asyncio.create_task(made()))
 
@@ -488,8 +559,9 @@ class CallServer:
                 task.cancel()
         self._record(ring.call_id, outcome=outcome)
         await self._release_prepared(ring)
-        await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": outcome},
-                              except_page=except_page)
+        if ring.engine is None:  # the hub ended an engine ring itself: it needs no word of it
+            await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": outcome},
+                                  except_page=except_page)
 
     def _record(self, call_id, **data):
         for record in self.calls:
@@ -544,15 +616,19 @@ class CallServer:
             if self.ring is not None and self.ring.answered_by is ws:
                 await self._finish("client_closed")
         elif kind in ("ping", "player_stats"):
-            ring = self.ring
-            if ring is None or ring.answered_by is not ws or ring.conductor is None:
-                return  # only the page in the call is measured
-            if kind == "ping":
-                await ws.send_json({"type": "pong", "id": m.get("id"), "t": m.get("t")})
-            elif ring.record is not None:
-                ring.record.page_stats(m)
+            await self._on_measure(ws, m)
         else:
             await ws.send_json({"type": "error", "message": f"unknown message type {kind!r}"})
+
+    async def _on_measure(self, ws, m):
+        """A ping or player_stats from the page (or the hub's surface) in the call."""
+        ring = self.ring
+        if ring is None or ring.answered_by is not ws or ring.conductor is None:
+            return  # only the page in the call is measured
+        if m.get("type") == "ping":
+            await ws.send_json({"type": "pong", "id": m.get("id"), "t": m.get("t")})
+        elif ring.record is not None:
+            ring.record.page_stats(m)
 
     async def _on_audio(self, ws, data):
         ring = self.ring
@@ -564,6 +640,146 @@ class CallServer:
             del ring.pending_audio[:FRAME_BYTES]
             await ring.conductor.on_frame(frame)
 
+    # -- the engine endpoint (VCP-1b): the hub's side ---------------------------
+    def _authorized(self, request) -> bool:
+        """The hub's `Authorization: Bearer <token>`, compared in constant time
+        (hmac.compare_digest), so how long a refusal takes says nothing of the token."""
+        scheme, _, given = request.headers.get("Authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not given:
+            return False
+        return hmac.compare_digest(given.strip().encode(), self.engine_token.encode())
+
+    def _engine_gate(self, request):
+        """404 while the engine is off (no token configured); 401 without the token."""
+        if self.engine_token is None:
+            raise web.HTTPNotFound()
+        if not self._authorized(request):
+            raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
+
+    async def engine_talkers(self, request):
+        """`GET /engine/talkers`: the talkers this engine runs, [{id, label}], default first."""
+        self._engine_gate(request)
+        return web.json_response(public(self.talkers))
+
+    async def engine_call(self, request):
+        """`GET /engine/calls/{call_id}`: one WebSocket per call, from the hub (see the module doc)."""
+        self._engine_gate(request)
+        call_id = request.match_info["call_id"]
+        if not ENGINE_CALL_ID.fullmatch(call_id) or call_id.endswith("."):
+            raise web.HTTPBadRequest(text="the call id must be 1-128 of A-Z a-z 0-9 . _ -, not starting with .")
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
+        await ws.prepare(request)
+        self.engines.add(ws)
+        mine: dict = {"ring": None}  # this socket's call, once prepared
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    await self._on_engine_text(ws, call_id, mine, msg.data)
+                elif msg.type == WSMsgType.BINARY:
+                    await self._on_audio(ws, msg.data)
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            self.engines.discard(ws)
+            ring = mine["ring"]
+            if ring is not None and self.ring is ring:
+                if ring.answered_by is ws:
+                    await self._finish("client_closed")
+                else:
+                    await self._end_ring("hub_closed")
+        return ws
+
+    async def _on_engine_text(self, ws, call_id, mine, data):
+        try:
+            m = json.loads(data)
+        except json.JSONDecodeError:
+            await ws.send_json({"type": "error", "message": "not JSON"})
+            return
+        kind = m.get("type") if isinstance(m, dict) else None
+        ring = mine["ring"]
+        if kind == "prepare":
+            if ring is not None:
+                await ws.send_json({"type": "error", "message": "this call is already prepared"})
+                return
+            try:
+                ring = self._engine_ring(call_id, m, ws)
+            except ValueError as e:
+                await ws.send_json({"type": "error", "message": str(e)})
+                return
+            if self.ring is not None or (self._staging is not None and not self._staging.done()):
+                await ws.send_json({"type": "error", "message": "busy: the engine has a call staged, ringing or "
+                                                                "in progress (one call at a time)"})
+                return
+            mine["ring"] = self.ring = ring
+            self.calls.append({"call_id": ring.call_id, "kind": ring.kind, "talker": ring.talker,
+                               "rang": time.time(), "via": "engine"})
+            self.log(f"preparing {ring.call_id} ({ring.kind}) for the hub")
+            if self.warm:
+                ring.prepared = asyncio.create_task(self._prepare(ring))
+        elif kind in ("answer", "hangup", "ping", "player_stats", "verdict_answer"):
+            if ring is None:
+                await ws.send_json({"type": "error", "message": f"{kind} before prepare"})
+            elif kind == "answer":
+                await self._answer(ws, ring.call_id)
+            elif kind == "hangup":
+                if self.ring is ring:
+                    if ring.answered_by is ws:
+                        await self._finish(_hangup_reason(m))
+                    else:
+                        await self._end_ring("hub_hangup")
+            elif kind == "verdict_answer":
+                self._keep_verdict_answer(ring, m)
+            else:
+                await self._on_measure(ws, m)
+        elif kind in ("next", "back", "skip"):
+            pass  # the inbox mode's commands (call-surfaces question 2): ignored until approved
+        else:
+            await ws.send_json({"type": "error", "message": f"unknown message type {kind!r}"})
+
+    def _engine_ring(self, call_id, m, ws) -> Ring:
+        """The Ring a `prepare` frame describes; ValueError naming what is wrong."""
+        kind = m.get("kind", "urgent")
+        if kind not in ENGINE_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(ENGINE_KINDS)}")
+        talker = m.get("talker") or DEFAULT_TALKER
+        if find(self.talkers, talker) is None:
+            raise ValueError(f"talker must be one of {', '.join(c.id for c in self.talkers)}")
+        record = m.get("record") or {}
+        if not isinstance(record, dict) or not isinstance(record.get("keep_audio", True), bool):
+            raise ValueError("record.keep_audio must be true or false")
+        items, arm, order = [], None, None
+        if kind == "inbox":
+            raw = m.get("items")
+            if not isinstance(raw, list) or not raw:
+                raise ValueError("an inbox call needs items: [{title, brief, summary, identifiers?, terms?}]")
+            given = [_engine_brief(it, "call_request", f"items[{i}].") for i, it in enumerate(raw)]
+            arm = m.get("arm") or "reset"
+            if arm not in ARMS:
+                raise ValueError(f"arm must be one of {', '.join(ARMS)}")
+            order = m.get("order")
+            if order is None:
+                order = random.sample(range(len(given)), len(given))  # recorded: the experiment's
+            elif not isinstance(order, list) or sorted(order) != list(range(len(given))):
+                raise ValueError(f"order must be a permutation of 0..{len(given) - 1}")
+            items = [given[i] for i in order]
+            kind = "call_request"  # an inbox call opens as a call request does
+        brief = items[0] if items else _engine_brief(m, kind, "")
+        return Ring(call_id=call_id, kind=kind, brief=brief, talker=talker, items=items, arm=arm, order=order,
+                    engine=ws, keep_audio=record.get("keep_audio", True))
+
+    def _keep_verdict_answer(self, ring, m):
+        """The user's review of a verdict (confirm or discard), kept in the call's record
+        for the Manager; the engine relays nothing itself."""
+        n, action = m.get("n"), m.get("action")
+        if action not in ("confirm", "discard") or (n is not None and not isinstance(n, int)):
+            return
+        ring.verdict_answers.append({"n": n, "action": action, "text": m.get("text"), "t": round(time.time(), 3)})
+        if ring.record is not None:
+            try:
+                ring.record.write_private(VERDICT_ANSWERS_FILE, json.dumps(ring.verdict_answers, indent=1))
+            except OSError as e:
+                self.log(f"{ring.call_id}: verdict answers not written: {e}")
+
     # -- the call -------------------------------------------------------------
     async def _answer(self, ws, call_id):
         ring = self.ring
@@ -573,8 +789,9 @@ class CallServer:
         ring.answered_by = ws
         answered_at = time.time()
         self._record(ring.call_id, answered=answered_at)
-        await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": "answered_elsewhere"},
-                              except_page=ws)
+        if ring.engine is None:
+            await self._broadcast({"type": "ring_ended", "call_id": ring.call_id, "outcome": "answered_elsewhere"},
+                                  except_page=ws)
 
         def emit(event):
             if not ws.closed:
@@ -616,6 +833,7 @@ class CallServer:
                 self.log(f"{ring.call_id}: no call record: {e}")
                 await self._send_json(ws, {"type": "error", "message": f"the call record could not be opened: {e}"})
         if ring.record is not None:
+            ring.record.keep_audio = ring.keep_audio
             ring.record.data["brief"] = ring.brief.markdown  # what the facts said are checked against
             if ring.warm is not None:
                 ring.record.data["warm"] = ring.warm
@@ -903,17 +1121,29 @@ class CallServer:
             ring.record.write_verdict(text + "\n", item=item)
             outcome.update(status="written", secs=round(time.time() - started, 3))
             self.log(f"{ring.call_id}: {name} written")
+            await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "written", "text": text + "\n"})
         except Exception as e:  # noqa: BLE001 - recorded; the call has already ended
             outcome.update(status="failed", error=f"{type(e).__name__}: {e}"[:300],
                            secs=round(time.time() - started, 3))
             self.log(f"{ring.call_id}: no {name}: {outcome['error']}")
+            await self._tell_engine(ring, {"type": "verdict", "n": item, "state": "failed",
+                                           "error": outcome["error"]})
         return outcome
-        try:
-            record.close(ring.conductor)
-        except OSError as e:
-            self.log(f"{ring.call_id}: call record not rewritten with the verdict: {e}")
 
     # -- sending --------------------------------------------------------------
+    async def _tell(self, ring, message):
+        """What the ring's watchers are told before it is answered: the hub for an
+        engine call, every labs page for a labs call."""
+        if ring.engine is not None:
+            await self._send_json(ring.engine, message)
+        else:
+            await self._broadcast(message)
+
+    async def _tell_engine(self, ring, message):
+        """An engine call's hub only (a verdict); a labs call's pages are not told."""
+        if ring.engine is not None:
+            await self._send_json(ring.engine, message)
+
     async def _broadcast(self, message, except_page=None):
         for ws in list(self.pages):
             if ws is not except_page:
@@ -930,6 +1160,59 @@ class CallServer:
         if not ws.closed:
             with contextlib.suppress(ConnectionError, RuntimeError):
                 await ws.send_bytes(pcm)
+
+
+def _is_loopback(remote) -> bool:
+    """Whether a request's peer address is the loopback (127.0.0.0/8, ::1)."""
+    try:
+        return ipaddress.ip_address((remote or "").split("%")[0]).is_loopback
+    except ValueError:
+        return False
+
+
+def _hangup_reason(m) -> str:
+    """The end reason of the hub's `hangup` after the answer: the frame's `reason`
+    when it is one of the call's end reasons (call_mode.END_REASONS), else
+    client_closed. The hub sends user_requested for the user's Hang up
+    (specs/REST-Service/API.md, `POST /api/v1/voice/calls/{callId}/hangup`); a
+    frame without a reason, or with one the call does not know, keeps the
+    behaviour before reasons were read, so a hang-up always ends the call."""
+    reason = m.get("reason")
+    return reason if isinstance(reason, str) and reason in END_REASONS else "client_closed"
+
+
+def _engine_brief(m, kind, where) -> Brief:
+    """A Brief from a `prepare` frame or one of its items; ValueError naming the field."""
+    if not isinstance(m, dict):
+        raise ValueError(f"{where or 'prepare'} must be an object")
+
+    def text(name, required=True):
+        v = m.get(name)
+        if v is None and not required:
+            return None
+        if not isinstance(v, str) or (required and not v.strip()):
+            raise ValueError(f"{where}{name} must be a non-empty string")
+        return v
+
+    def strings(name):
+        v = m.get(name, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise ValueError(f"{where}{name} must be a list of strings")
+        return list(v)
+
+    questions = m.get("questions", [])
+    if not isinstance(questions, list):
+        raise ValueError(f"{where}questions must be a list")
+    markdown = text("brief")
+    # The talker's summary is optional (specs/REST-Service/API.md, call requests:
+    # "optionally the talker's `summary`"), and the hub sends null when the
+    # publisher gave none. Without one, null or empty, the talker is briefed with
+    # the whole brief (call-surfaces question 3).
+    summary = text("summary", required=False) or markdown
+    return Brief(kind=kind, title=text("title"), situation=text("situation", required=False) or "",
+                 questions=questions, markdown=markdown, summary=summary,
+                 why_now=text("why_now", required=False), identifiers=strings("identifiers"),
+                 terms=strings("terms"), summary_bg=text("summary_bg", required=False))
 
 
 # -- running it for real (../call-demo/run.sh) ---------------------------------
@@ -1139,7 +1422,18 @@ def main(argv=None):
     ap.add_argument("--brief-dirs", help="an inbox call over several such briefs (comma-separated directories): "
                                          "each staged call goes through all of them, in the arm and order staged")
     ap.add_argument("--call-demo-dir", default=str(here.parent / "call-demo"))
+    ap.add_argument("--engine", action="store_true",
+                    help="also serve the hub's engine endpoint (/engine/...), its bearer token read from the "
+                         "dev-credentials set agent-harbor-voice, file call-engine-token (dev_credentials.py)")
     opts = ap.parse_args(argv)
+    engine_token = None
+    if opts.engine:
+        from dev_credentials import CredentialError, read_secret
+
+        try:
+            engine_token = read_secret("call-engine-token")
+        except CredentialError as e:
+            ap.error(f"--engine: {e}")
 
     from loguru import logger
 
@@ -1178,12 +1472,13 @@ def main(argv=None):
                         max_duration=opts.max_duration, records=None if opts.records == "none" else opts.records,
                         static_dir=opts.static, warm=not opts.no_warm,
                         keep_warm=keep_warm if opts.llm and opts.keep_warm_every > 0 else None,
-                        keep_warm_every=opts.keep_warm_every, items_provider=items,
+                        keep_warm_every=opts.keep_warm_every, items_provider=items, engine_token=engine_token,
                         host_sampler=lambda sink: HostSampler(
                             [h for h in opts.sample_hosts.split(",") if h], every=opts.sample_every, sink=sink,
                             http=dict(p.split("=", 1) for p in opts.sample_http.split(",") if "=" in p)))
     print(f"call-demo server on http://{opts.host}:{opts.port}/call-demo/ws (talker {opts.talker}, "
-          f"STT {opts.stt}, brain {opts.brain})", flush=True)
+          f"STT {opts.stt}, brain {opts.brain}){'; engine endpoint on /engine/' if engine_token else ''}",
+          flush=True)
     web.run_app(server.app(), host=opts.host, port=opts.port, print=None)
 
 

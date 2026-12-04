@@ -212,6 +212,18 @@ const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_s
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
     runner_lease_until, manager_due_at, wait_source, version, updated_at";
 
+/// A first lookup's facts about one session id
+/// ([`SessionWaitStateStore::session_presence`]).
+#[derive(Debug, Clone, Default)]
+pub struct SessionPresence {
+    /// The session's card row, `None` when it has no row.
+    pub card: Option<SessionCardRow>,
+    /// With no row: whether the database stores events for the id.
+    pub has_stored_events: bool,
+    /// With no row: the recordings index's `events_ahr_path` for the id.
+    pub recording_events_path: Option<String>,
+}
+
 /// A session's row as a watch card and the by-id route's checks read it
 /// ([`SessionWaitStateStore::card_rows`]).
 #[derive(Debug, Clone)]
@@ -222,6 +234,8 @@ pub struct SessionCardRow {
     pub org_id: Option<String>,
     /// The owning team (`None`: an org-level session).
     pub team_id: Option<String>,
+    /// When the session ended, as stored (`None`: it has not).
+    pub ended_at: Option<String>,
     /// The session's wait row, when it has one.
     pub wait: Option<SessionWaitStateRecord>,
     /// The recording summary's stored usage fold, when it has one.
@@ -314,21 +328,33 @@ impl SessionWaitStateStore {
         org_id: &str,
         session_ids: &[String],
     ) -> crate::Result<Vec<SessionCardRow>> {
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let rows = Self::card_rows_on(tx.as_mut(), session_ids).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// [`Self::card_rows`] on `conn`, inside the caller's transaction.
+    async fn card_rows_on(
+        conn: &mut AnyConnection,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
         let wait_columns = COLUMNS
             .split(',')
             .map(|column| format!("w.{}", column.trim()))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut tx = db.begin_tenant_read_tx(org_id).await?;
         let mut rows = Vec::with_capacity(session_ids.len());
         for chunk in session_ids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = portable_conn(
-                tx.as_mut(),
+                &mut *conn,
                 &format!(
                     "SELECT s.id AS card_session_id, s.status AS card_status, \
                      CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
-                     r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, {wait_columns} \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     r.usage_fold AS card_usage_fold, w.session_id AS card_wait_id, \
+                     {wait_columns} \
                      FROM sessions s \
                      LEFT JOIN session_wait_state w ON w.session_id = s.id \
                      LEFT JOIN recording_summaries r ON r.session_id = s.id \
@@ -339,13 +365,14 @@ impl SessionWaitStateStore {
             for id in chunk {
                 query = query.bind(id);
             }
-            for row in query.fetch_all(tx.as_mut()).await? {
+            for row in query.fetch_all(&mut *conn).await? {
                 let wait_id: Option<String> = row.try_get("card_wait_id")?;
                 rows.push(SessionCardRow {
                     session_id: row.try_get("card_session_id")?,
                     status: row.try_get("card_status")?,
                     org_id: row.try_get("card_org_id")?,
                     team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
                     usage_fold: row.try_get("card_usage_fold")?,
                     wait: if wait_id.is_some() {
                         Some(Self::map(&row)?)
@@ -355,7 +382,113 @@ impl SessionWaitStateStore {
                 });
             }
         }
+        Ok(rows)
+    }
+
+    /// What a first lookup of `session_id` in `org_id` needs, read on ONE
+    /// pooled connection (the organization's read transaction): its card row
+    /// and, when `legacy` is set and it has none, the traces a session with no
+    /// row may have left in the database (stored events, a recordings-index
+    /// row). A refused event stream of an unknown session then costs one
+    /// connection, not the four it took (M2f of the Status Row plan; the fleet
+    /// hub's 2026-12-02 evidence: 2-4 s waiting for the pool per `404`).
+    pub async fn session_presence(
+        db: &crate::Database,
+        org_id: &str,
+        session_id: &str,
+        legacy: bool,
+    ) -> crate::Result<SessionPresence> {
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let card = Self::card_rows_on(tx.as_mut(), std::slice::from_ref(&session_id.to_string()))
+            .await?
+            .into_iter()
+            .next();
+        let mut presence = SessionPresence {
+            card,
+            has_stored_events: false,
+            recording_events_path: None,
+        };
+        if presence.card.is_none() && legacy {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT 1 AS present FROM session_events WHERE session_id = ? LIMIT 1",
+            );
+            presence.has_stored_events =
+                sqlx::query(&sql).bind(session_id).fetch_optional(tx.as_mut()).await?.is_some();
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT events_ahr_path FROM recordings_index WHERE session_id = ?",
+            );
+            presence.recording_events_path =
+                match sqlx::query(&sql).bind(session_id).fetch_optional(tx.as_mut()).await? {
+                    Some(row) => Some(row.try_get("events_ahr_path")?),
+                    None => None,
+                };
+        }
         tx.commit().await?;
+        Ok(presence)
+    }
+
+    /// The card rows of `session_ids` as the ended-card cache compares them
+    /// (HHP-M3, `ah-rest-server`'s `ended_cards`): on `pool` (the watcher's
+    /// own read-only connection), of any organization, with the wait row
+    /// read without its fold (the stored usage fold is read: it is the
+    /// totals alone, about 200 bytes). One statement per [`IN_CHUNK`] ids.
+    /// An id without a session row is left out.
+    pub async fn card_marks(
+        pool: &AnyPool,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
+        let wait_columns = COLUMNS
+            .split(", ")
+            .map(|column| {
+                if column == "fold" {
+                    "'' AS fold".to_string()
+                } else {
+                    format!("w.{column}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut rows = Vec::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable(
+                pool,
+                &format!(
+                    "SELECT s.id AS card_session_id, s.status AS card_status, \
+                     CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
+                     CAST(s.ended_at AS TEXT) AS card_ended_at, \
+                     w.session_id AS card_wait_id, r.usage_fold AS card_usage_fold, \
+                     {wait_columns} \
+                     FROM sessions s \
+                     LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                     LEFT JOIN recording_summaries r ON r.session_id = s.id \
+                     WHERE s.id IN ({placeholders})"
+                ),
+            )
+            .await?;
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(pool).await? {
+                let wait_id: Option<String> = row.try_get("card_wait_id")?;
+                rows.push(SessionCardRow {
+                    session_id: row.try_get("card_session_id")?,
+                    status: row.try_get("card_status")?,
+                    org_id: row.try_get("card_org_id")?,
+                    team_id: row.try_get("card_team_id")?,
+                    ended_at: row.try_get("card_ended_at")?,
+                    usage_fold: row.try_get("card_usage_fold")?,
+                    wait: if wait_id.is_some() {
+                        Some(Self::map(&row)?)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
         Ok(rows)
     }
 
@@ -672,6 +805,41 @@ impl SessionWaitStateStore {
         )
         .await?;
         let rows = sqlx::query(&sql).bind(current_fold_version).bind(limit).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
+            .collect()
+    }
+
+    /// [`Self::missing_or_stale`], among the sessions whose `status` is one
+    /// of `statuses` (their stored spelling) only: the backfill's first pick,
+    /// the active sessions, before the history. Served by the
+    /// `(org_id, status)` index when the active sessions are few.
+    pub async fn missing_or_stale_in_statuses(
+        pool: &AnyPool,
+        statuses: &[String],
+        limit: i64,
+        current_fold_version: i64,
+    ) -> crate::Result<Vec<String>> {
+        if statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; statuses.len()].join(", ");
+        let sql = portable(
+            pool,
+            &format!(
+                "SELECT s.id AS session_id FROM sessions s \
+                 LEFT JOIN session_wait_state w ON w.session_id = s.id \
+                 WHERE s.status IN ({placeholders}) \
+                 AND (w.session_id IS NULL OR w.origin = 'partial' OR w.fold_version <> ?) \
+                 ORDER BY s.started_at DESC, s.id DESC LIMIT ?"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql);
+        for status in statuses {
+            query = query.bind(status);
+        }
+        let rows = query.bind(current_fold_version).bind(limit).fetch_all(pool).await?;
         rows.iter()
             .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
             .collect()

@@ -340,6 +340,7 @@ impl ImplementArgs {
             description: None,
             name: None,
             manager: None,
+            payload_fields: serde_json::Map::new(),
         };
         crate::detach::run_detachable(work, self.run_in_this_process(repo_root, config, ah_lib))
             .await

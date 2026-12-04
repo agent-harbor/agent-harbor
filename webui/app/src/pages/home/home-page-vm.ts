@@ -9,7 +9,7 @@
  * decided from its services alone (WTA-AREQ3).
  */
 
-import { createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
+import { createEffect, createMemo, createSignal, on, onCleanup, onMount } from 'solid-js';
 import { createStore, reconcile } from 'solid-js/store';
 import {
   createShownSidebars,
@@ -39,13 +39,13 @@ import type { FeedbackResponseItem } from '@agent-harbor/rest-client';
 import { AutocompleteVM } from '@agent-harbor/webui-shared/viewmodel/autocomplete-vm';
 
 import { createWorkspaceSidebarVM } from '../../components/sidebar/workspace-sidebar-vm';
-import { treeSearchCompletions } from '../../components/sidebar/tree-search';
+import { treeSearchBoxSources } from '../../components/sidebar/tree-search';
 import { DEFAULT_SEND_TO, HOME_PATH, conversationPath } from './config';
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import type { HomeServices } from './services';
 import { HomeNotFoundError, HomeProblemError, HomeQuestionsUnavailable } from './types';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
 import type { Conversation, SendTo, Turn } from './types';
+import type { ConversationTurnLike } from '../../lib/conversation-events';
 
 export const SEND_TO_CHOICES: { value: SendTo; label: string; short?: string }[] = [
   { value: 'auto', label: 'Auto (the router decides)', short: 'Auto' },
@@ -80,6 +80,31 @@ export interface FiredMessage {
   /** The page of what it started, once it started. */
   href?: string;
   error?: string | undefined;
+}
+
+/**
+ * A Manager conversation's turn as the activity feed draws it: the
+ * operator's are the viewer's own (`self`), the Manager's the agent's.
+ */
+function feedTurn(turn: Turn): ConversationTurnLike {
+  return {
+    id: turn.seq,
+    author: turn.author === 'operator' ? 'self' : turn.author === 'manager' ? 'agent' : 'system',
+    text: turn.text,
+    at: turn.at,
+    // The fork that served a Manager turn (TDP-AREQ17): a chip under the message.
+    ...(turn.forkSessionId
+      ? {
+          links: [
+            {
+              href: `/tasks/${encodeURIComponent(turn.forkSessionId)}`,
+              label: turn.forkSessionId,
+              title: 'The fork that served this turn',
+            },
+          ],
+        }
+      : {}),
+  };
 }
 
 /** No agent is configured for a coding task: the message says what to do. */
@@ -311,6 +336,8 @@ export function createHomePageVM(
   );
 
   const turns = () => view.turns;
+  /** The turns as the activity feed draws them (`ConversationFeed`). */
+  const feedTurns = createMemo(() => view.turns.map(feedTurn));
   /** The Manager owes a reply: the last turn is the operator's. */
   const awaitingReply = () => view.turns.at(-1)?.author === 'operator';
 
@@ -487,7 +514,7 @@ export function createHomePageVM(
           : { id: repo.id, name: repo.name, mode: 'git', ...(repo.url ? { url: repo.url } : {}) },
       branch: chosen?.branch || repo?.defaultBranch || 'main',
       agents: [{ type: agent, version: catalog?.versions[agent] ?? 'latest', instances: 1 }],
-      ...(options?.extras ? { extras: options.extras } : {}),
+      ...(options?.extensions ? { extensions: options.extensions } : {}),
       accountChoices: options?.accountChoices ?? [],
       ...(options?.fleetServer
         ? {
@@ -564,11 +591,6 @@ export function createHomePageVM(
   };
 
   /**
-   * The top bar search's completions (the task page's box, WHOME-AREQ7): the
-   * Manager conversations and the sessions whose titles hold every word of
-   * the query, read through the page's API, conversations first.
-   */
-  /**
    * The composer's completion (WAC-AREQ2): a new conversation completes as a
    * new task (no repository named: the server's default for the workspace);
    * an open conversation as a running session, against the fork serving it.
@@ -585,15 +607,20 @@ export function createHomePageVM(
     : undefined;
   onCleanup(() => autocomplete?.dispose());
 
-  const searchCompletions = (query: string): Promise<SearchCompletion[]> =>
-    treeSearchCompletions(services.api, query);
+  /**
+   * The top bar's search box (the task page's box, WHOME-AREQ7;
+   * specs/Hub-Synced-Session-Search.md, HSS4): the hub's sessions and the
+   * Manager conversations of the page's tree, each hit opening its page.
+   */
+  const searchSources = treeSearchBoxSources(services.api, services.search);
 
   return {
-    /** The top bar search: its completions, and opening one (its page). */
-    searchCompletions,
+    /** The top bar search box's kinds of item, its values and opening a hit (its page). */
+    searchSources,
+    searchValues: services.search?.values,
+    openSearchHit: (href: string) => services.navigate(href),
     /** The composer's autocomplete (WAC-AREQ1); absent without a service. */
     autocomplete,
-    openSearchCompletion: (completion: SearchCompletion) => services.navigate(completion.id),
     /** The left sidebar, the same as the task page's. */
     sidebar,
     error: () => actionError() ?? conversationError(),
@@ -615,6 +642,7 @@ export function createHomePageVM(
     /** The open conversation does not exist (any more). */
     missing,
     turns,
+    feedTurns,
     awaitingReply,
     sending,
     draft,

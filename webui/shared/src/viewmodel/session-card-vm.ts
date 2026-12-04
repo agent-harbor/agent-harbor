@@ -234,6 +234,13 @@ export interface SessionCardViewProps {
   /** Truncated prompt text for display */
   truncatedPrompt: string;
 
+  /**
+   * The session's name, which titles the card instead of the prompt: its full
+   * handle, `host:name` (SH-AREQ6; operator, 2026-11-30). Absent for a session
+   * without a handle, or whose handle moved on, which keeps today's title.
+   */
+  nameTitle?: string | undefined;
+
   /** Link href for navigating to the session detail page */
   detailHref: string;
 
@@ -505,6 +512,15 @@ export class SessionCardVM {
     return sessionHandleDisplay(this.config.session);
   }
 
+  /**
+   * The full handle the card is titled with (SH-AREQ6), or undefined when the
+   * session holds none and keeps its prompt or description as its title.
+   */
+  get nameTitle(): string | undefined {
+    const handle = this.handle;
+    return handle && !handle.superseded ? handle.text : undefined;
+  }
+
   get host(): string | undefined {
     return this.config.session.workspace?.host?.trim() || undefined;
   }
@@ -641,6 +657,7 @@ export class SessionCardVM {
       ...(this.origin ? { origin: this.origin } : {}),
       ...(this.host ? { host: this.host } : {}),
       ...(this.handle ? { handle: this.handle } : {}),
+      ...(this.nameTitle ? { nameTitle: this.nameTitle } : {}),
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,

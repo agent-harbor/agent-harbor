@@ -7,16 +7,22 @@
  * pill), the session forest flattened with its depths (the indented tree a pill
  * opens), whether a forest holds a session (the highlight of the selection's
  * collapsed ancestors), and the plans the progress popup draws from the tree's
- * own records, and the record a session card draws. No framework imports.
+ * own records, the record a session card draws, and a session row after a
+ * lifecycle change. No framework imports.
  */
 
-import type { MilestoneProgressResponse, Session } from '@agent-harbor/rest-client';
+import type {
+  MilestoneProgressResponse,
+  Session,
+  SessionLifecycleEvent,
+} from '@agent-harbor/rest-client';
 
 import {
   sumPlanProgress,
   type Milestone,
   type PlanProgress,
 } from '@agent-harbor/webui-shared/viewmodel/milestone-vm';
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import type { SessionInfo } from '@agent-harbor/webui-shared/viewmodel/session-breadcrumbs-vm';
 import {
   isFinished,
@@ -24,6 +30,7 @@ import {
   type InitiativeNode,
   type SessionNode,
 } from '../../pages/home/home-tree';
+import type { TreeSession } from '../../pages/home/types';
 
 /** The sessions of a forest with their depth below it, parents before their children. */
 export function flattenSessions(
@@ -265,4 +272,43 @@ export function sessionCardRecord(node: {
     ...(node.inbox ? { awaiting_input: true } : {}),
     recent_events: [],
   } as unknown as Session;
+}
+
+/**
+ * A session row after one lifecycle change (OBS-M16): its status, its last
+ * activity and its card's record follow the change; so does its handle when
+ * the frame carries one (a rename is published as a change with the status
+ * unchanged, SH-AREQ8 and WSID-AREQ1), and a frame without one keeps the
+ * handle the row has. The title, parent, branch and the rest stay as read. A
+ * change that moves none of these (an executor change replayed) returns the
+ * same row, so nothing redraws.
+ */
+export function applyLifecycleChange(row: TreeSession, event: SessionLifecycleEvent): TreeSession {
+  const lastActivityAt = event.updatedAt ?? event.endedAt ?? event.at;
+  const handle = sessionHandleDisplay(event);
+  const handleMoved =
+    handle !== undefined &&
+    (row.handle?.text !== handle.text || row.handle.superseded !== handle.superseded);
+  if (
+    !handleMoved &&
+    row.status === event.status &&
+    (!lastActivityAt || row.lastActivityAt === lastActivityAt)
+  )
+    return row;
+  const record = row.record
+    ? {
+        ...row.record,
+        status: event.status,
+        ...(event.updatedAt ? { updatedAt: event.updatedAt } : {}),
+        ...(event.endedAt ? { ended_at: event.endedAt } : {}),
+        ...(handleMoved ? { handle: event.handle } : {}),
+      }
+    : undefined;
+  return {
+    ...row,
+    status: event.status,
+    ...(lastActivityAt ? { lastActivityAt } : {}),
+    ...(handleMoved ? { handle } : {}),
+    ...(record ? { record } : {}),
+  };
 }

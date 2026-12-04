@@ -457,9 +457,14 @@ impl RepositoryFetcher {
     /// given the remote's fetch URLs when this fetcher knows them; `None` on
     /// a multi-tenant fetcher, which never fetches outside its vetted rounds.
     fn upstream(&self, fetch_urls: Option<Vec<String>>) -> Option<Upstream> {
-        (self.settings.url_policy == RepositoryUrlPolicy::AnyUrl).then(|| Upstream {
-            runner: self
-                .base_runner()
+        if self.settings.url_policy != RepositoryUrlPolicy::AnyUrl {
+            return None;
+        }
+        // A single-tenant runner (the daemon's own environment) is always
+        // made; only a multi-tenant one, which never gets here, can fail.
+        let runner = self.base_runner().ok()?;
+        Some(Upstream {
+            runner: runner
                 .with_timeout(self.settings.fetch_timeout)
                 .with_env("GIT_NO_LAZY_FETCH", "1"),
             fetch_urls: fetch_urls.unwrap_or_default(),
@@ -495,7 +500,7 @@ impl RepositoryFetcher {
         let _serialized = guard.lock().await;
         let mirror = self.current_mirror_async(org_id, remote_id).await?;
         let local = for_mirror(
-            self.base_runner()
+            self.base_runner()?
                 .with_timeout(self.settings.probe_timeout)
                 .with_env("GIT_NO_LAZY_FETCH", "1"),
             &mirror,
@@ -556,7 +561,7 @@ impl RepositoryFetcher {
             return Ok(unheld);
         }
         let local = for_mirror(
-            self.base_runner()
+            self.base_runner()?
                 .with_timeout(self.settings.probe_timeout)
                 .with_env("GIT_NO_LAZY_FETCH", "1"),
             &mirror,
@@ -607,7 +612,7 @@ impl RepositoryFetcher {
             return Ok(());
         }
         let local = for_mirror(
-            self.base_runner()
+            self.base_runner()?
                 .with_timeout(self.settings.probe_timeout)
                 .with_env("GIT_NO_LAZY_FETCH", "1"),
             mirror,
@@ -656,6 +661,33 @@ impl RepositoryFetcher {
         Ok(RepositoryFetcherStore::new(self.db.pool())
             .register_interest(org_id, remote_id, consumer, key, secs(ttl))
             .await?)
+    }
+
+    /// The live (unexpired) interests `consumer` holds in `org_id`'s remotes,
+    /// for a capability layer that bounds a consumer's interests (the
+    /// fetcher itself has no per-consumer cap; `repositories.read` counts
+    /// a plugin's, `specs/Repository-State-Fetcher.md` § "Promotion monitor").
+    pub async fn live_interests_of(
+        &self,
+        org_id: &str,
+        consumer: &str,
+    ) -> anyhow::Result<Vec<InterestRecord>> {
+        let mut interests = self.live_interests_in(org_id).await?;
+        interests.retain(|interest| interest.consumer == consumer);
+        Ok(interests)
+    }
+
+    /// Every live (unexpired) interest any consumer holds in `org_id`'s
+    /// remotes: whom to tell when one of them changes (`repositories.read`
+    /// sends its change notices to the plugins holding one,
+    /// `specs/Repository-State-Fetcher.md` § "Promotion monitor, part two").
+    pub async fn live_interests_in(&self, org_id: &str) -> anyhow::Result<Vec<InterestRecord>> {
+        Ok(RepositoryFetcherStore::new(self.db.pool())
+            .live_interests()
+            .await?
+            .into_iter()
+            .filter(|interest| interest.org_id == org_id)
+            .collect())
     }
 
     /// Withdraw `consumer`'s interest `key` in a remote.

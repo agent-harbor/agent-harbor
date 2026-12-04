@@ -466,7 +466,15 @@ impl RestClient {
     ) -> RestClientResult<(Response, AuthMethod)> {
         let auth = self.effective_auth();
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = request.headers(headers).send().await?;
+        let (http_client, request) = request.headers(headers).build_split();
+        let request = request?;
+        // Every request this client sends passes here, so a test run cannot
+        // reach (or present a credential to) a server off this host, whatever
+        // its configuration resolved (Self-Hosted-Fleet.md §"Under a test run").
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(request.url().as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
+        let response = http_client.execute(request).await?;
         Ok((response, auth.method))
     }
 
@@ -722,14 +730,14 @@ impl RestClient {
     /// Read a scope's enabled Extra defaults (EX17): the enabled set AT the scope
     /// (each entry carrying its `extensions.<name>.options.<key>` overrides + the
     /// EX16 disabled state) plus the computed effective UNION across scopes.
-    /// Backs `GET /api/v1/extras/defaults`.
+    /// Backs `GET /api/v1/extensions/defaults`.
     pub async fn get_extra_defaults(
         &self,
-        scope: ExtraOptionsScope,
+        scope: ExtensionOptionsScope,
         workspace_id: Option<&str>,
         repo_id: Option<i64>,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
-        let mut url = self.base_url.join("/api/v1/extras/defaults")?;
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
+        let mut url = self.base_url.join("/api/v1/extensions/defaults")?;
         {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("scope", scope.as_str());
@@ -745,12 +753,12 @@ impl RestClient {
 
     /// Edit a scope's enabled Extra defaults (EX17): add/remove Extras (removals
     /// win) with optional per-scope option overrides, writing the `extras` config
-    /// fragment and returning the updated view. Backs `PUT /api/v1/extras/defaults`.
+    /// fragment and returning the updated view. Backs `PUT /api/v1/extensions/defaults`.
     pub async fn set_extra_defaults(
         &self,
-        request: &SetExtraDefaultsRequest,
-    ) -> RestClientResult<ExtraDefaultsResponse> {
-        self.put("/api/v1/extras/defaults", request).await
+        request: &SetExtensionDefaultsRequest,
+    ) -> RestClientResult<ExtensionDefaultsResponse> {
+        self.put("/api/v1/extensions/defaults", request).await
     }
 
     /// Get the deprecated task-level workspace diff.
@@ -2009,10 +2017,23 @@ impl RestClient {
         url.query_pairs_mut().append_pair("ref", reference);
         let response = self.send_authenticated(self.http_client.get(url.as_str())).await?;
         let status = response.status();
+        let text = response.text().await?;
+        // SH-AREQ9: a `responsibility:<label>` that names no one session
+        // (`404`, `409`, `410` or `422`) is answered with its reason, which
+        // a caller shows rather than its own not-found.
+        if !status.is_success() {
+            if let Some(refusal) = ah_rest_api_contract::ResponsibilityRefusal::from_body(&text)
+                .filter(|refusal| {
+                    ah_rest_api_contract::ResponsibilityRefusal::status_for_code(&refusal.code)
+                        == Some(status.as_u16())
+                })
+            {
+                return Ok(SessionResolution::ResponsibilityRefused(Box::new(refusal)));
+            }
+        }
         if status == StatusCode::NOT_FOUND {
             return Ok(SessionResolution::NotFound);
         }
-        let text = response.text().await?;
         if status == StatusCode::CONFLICT {
             // The ambiguity body is not a problem document, so it is read
             // here whole rather than through the error path, which keeps
@@ -2033,6 +2054,78 @@ impl RestClient {
                 ))
             })?;
         Ok(SessionResolution::Found(Box::new(resolved)))
+    }
+
+    /// Every responsibility binding and who holds its handle
+    /// (`GET /api/v1/responsibilities`, `specs/Session-Handles.md` SH-AREQ10).
+    pub async fn list_responsibilities(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingList> {
+        self.get("/api/v1/responsibilities").await
+    }
+
+    /// Bind `label` to the full handle `handle`
+    /// (`PUT /api/v1/responsibilities/{label}`, SH-AREQ9).
+    pub async fn bind_responsibility(
+        &self,
+        label: &str,
+        handle: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ResponsibilityBindingView> {
+        let path = format!(
+            "/api/v1/responsibilities/{}",
+            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
+        );
+        let body = ah_rest_api_contract::BindResponsibilityRequest {
+            handle: handle.to_string(),
+        };
+        self.put(&path, &body).await
+    }
+
+    /// Remove the binding of `label`
+    /// (`DELETE /api/v1/responsibilities/{label}`, SH-AREQ9).
+    pub async fn unbind_responsibility(&self, label: &str) -> RestClientResult<()> {
+        let path = format!(
+            "/api/v1/responsibilities/{}",
+            url::form_urlencoded::byte_serialize(label.as_bytes()).collect::<String>()
+        );
+        self.delete(&path).await
+    }
+
+    /// One notification of the inbox with its deliveries
+    /// (`GET /api/v1/notifications/{id}`, `specs/Notification-Routing.md`).
+    /// Reads only. Returned as JSON: the notification types belong to the
+    /// routing crate, which this client does not depend on.
+    pub async fn get_notification(&self, id: &str) -> RestClientResult<serde_json::Value> {
+        let path = format!(
+            "/api/v1/notifications/{}",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// The notification `id` and the earlier, still open notifications of
+    /// its correlation, oldest first
+    /// (`GET /api/v1/notifications/{id}/correlated`). Reads only.
+    pub async fn get_correlated_notifications(
+        &self,
+        id: &str,
+    ) -> RestClientResult<Vec<serde_json::Value>> {
+        let path = format!(
+            "/api/v1/notifications/{}/correlated",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        self.get(&path).await
+    }
+
+    /// Acknowledge a notification
+    /// (`POST /api/v1/notifications/{id}/acknowledge`).
+    pub async fn acknowledge_notification(&self, id: &str) -> RestClientResult<()> {
+        let path = format!(
+            "/api/v1/notifications/{}/acknowledge",
+            url::form_urlencoded::byte_serialize(id.as_bytes()).collect::<String>()
+        );
+        let _: serde_json::Value = self.post(&path, &serde_json::json!({})).await?;
+        Ok(())
     }
 
     /// Get a specific session together with its lifecycle liveness state.
@@ -2416,6 +2509,25 @@ impl RestClient {
         let url = format!("/api/v1/sessions/{}", session_id);
         let request = UpdateSessionRequest {
             priority: Some(priority),
+            ..UpdateSessionRequest::default()
+        };
+        self.patch(&url, &request).await
+    }
+
+    /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
+    /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
+    /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
+    /// scope holds (`409`, naming it). Returns the session as the server now
+    /// has it, its handle history included.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            name: Some(name.to_string()),
+            ..UpdateSessionRequest::default()
         };
         self.patch(&url, &request).await
     }
@@ -2902,6 +3014,18 @@ impl RestClient {
         SessionEventStream::connect(self, session_id).await
     }
 
+    /// A session-event stream that resumes after the server ends it
+    /// ([`SessionEventStream::follow`]), from `after` when given: the CLI's
+    /// live views, which must not lose the session's events when the hub ends
+    /// a stream (a `lagged` frame, a clean end).
+    pub async fn follow_session_events(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::follow(self, session_id, after).await
+    }
+
     /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
     /// breakdown of the session's last `main` request, computed on demand
     /// where its plaintext is (the answer may take seconds). `request_id` is
@@ -3111,6 +3235,18 @@ impl RestClient {
         body: &SessionImportRequest,
     ) -> RestClientResult<SessionImportResponse> {
         self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// Which of this host's own import keys the server holds, with its
+    /// native-file values and upload state (`POST
+    /// /api/v1/sessions/import/held`, Fleet-Session-Archive.md §3 "Which of
+    /// a host's sessions the server holds"). Read-only; at most
+    /// `SESSION_IMPORT_HELD_MAX_KEYS` keys per call.
+    pub async fn session_import_held(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
+        self.post("/api/v1/sessions/import/held", body).await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names
@@ -3642,7 +3778,7 @@ impl RestClient {
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None, // Uses default (native for API)
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: vec![],
@@ -3948,6 +4084,11 @@ pub enum SessionResolution {
     Ambiguous(Vec<ah_rest_api_contract::SessionReferenceCandidate>),
     /// It names no session the caller may address (`404`).
     NotFound,
+    /// A `responsibility:<label>` that names no one session
+    /// (`specs/Session-Handles.md` SH-AREQ9): bound to nothing, found in
+    /// several sources, bound to a handle no live session holds, or naming
+    /// only a person. The refusal says which.
+    ResponsibilityRefused(Box<ah_rest_api_contract::ResponsibilityRefusal>),
 }
 
 /// Why [`RestClient::get_context_breakdown`] failed: the server refused (its

@@ -197,6 +197,12 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Ask the daemon to launch the session, supervised, and become its
+    /// viewer (`supervision.launch`; Agent Session Supervision §3.2). Linux
+    /// only until milestones M4m and M4w.
+    #[arg(long)]
+    pub supervised: bool,
+
     /// Model to use specifically for Grok agent (overrides --model)
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
@@ -436,6 +442,15 @@ pub struct CommonAgentFlags {
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
 
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
+
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
@@ -652,8 +667,8 @@ pub struct CommonAgentFlags {
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
     /// layers merge by the EX12 enablement resolver
-    /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
-    /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
+    /// ([`crate::extensions_resolve::resolve_enablement`], LIVE at launch via
+    /// [`crate::agent::extensions_launch::resolve_launch_enablement`]): the effective
     /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
@@ -1114,6 +1129,8 @@ impl CommonAgentFlags {
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
             resume_session_file: self.resume_session_file,
+            resume_recover_cwd: self.resume_recover_cwd,
+            seed_dir: None,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
@@ -1829,18 +1846,37 @@ pub fn detach_coordinates(session_id: &str) -> String {
 ///
 /// Both outputs are built from [`follow_up_commands`], so the human block and
 /// the payload cannot come to disagree about what the follow-ups are.
+///
+/// `launch_fields` are the launching command's own facts, folded into the
+/// same object so that a `--json` caller still reads one document: a seeded
+/// `ah session new --seed-from` adds `seededFrom` and `coverage`
+/// (`specs/Persistent-Agents.md` § Seeding a session). They never replace the
+/// three declared fields: a launch field under one of their names is dropped.
 #[must_use]
-pub fn detach_coordinates_json(session_id: &str) -> String {
+pub fn detach_coordinates_json(
+    session_id: &str,
+    launch_fields: &serde_json::Map<String, serde_json::Value>,
+) -> String {
     let follow_up: serde_json::Map<String, serde_json::Value> = follow_up_commands(session_id)
         .into_iter()
         .map(|(label, command)| (label.to_string(), serde_json::Value::String(command)))
         .collect();
-    serde_json::json!({
-        "detached": true,
-        "session_id": session_id,
-        "follow_up": follow_up,
-    })
-    .to_string()
+    let mut payload = serde_json::Map::new();
+    payload.insert("detached".to_string(), serde_json::Value::Bool(true));
+    payload.insert(
+        "session_id".to_string(),
+        serde_json::Value::String(session_id.to_string()),
+    );
+    payload.insert(
+        "follow_up".to_string(),
+        serde_json::Value::Object(follow_up),
+    );
+    for (key, value) in launch_fields {
+        // The declared fields are the contract; a launch field never
+        // replaces one.
+        payload.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    serde_json::Value::Object(payload).to_string()
 }
 
 /// The three follow-up commands a detached launch hands back, each labelled the
@@ -2481,9 +2517,11 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn the_coordinate_payload_carries_the_same_facts_as_the_block() {
-        let payload: serde_json::Value =
-            serde_json::from_str(&detach_coordinates_json("ses_01JD8Z"))
-                .expect("a `--json` caller parses this, so it has to be one JSON document");
+        let payload: serde_json::Value = serde_json::from_str(&detach_coordinates_json(
+            "ses_01JD8Z",
+            &serde_json::Map::new(),
+        ))
+        .expect("a `--json` caller parses this, so it has to be one JSON document");
 
         assert_eq!(
             payload["detached"],
@@ -2543,10 +2581,68 @@ mod tests {
         }
     }
 
+    /// A launch's own facts are folded into the one payload a `--json`
+    /// caller parses, not printed as a line of their own (FM2 Spec Changes
+    /// record 18, approved 2026-12-01; `specs/Persistent-Agents.md` § Seeding
+    /// a session): the payload is still one JSON document, it carries the
+    /// declared fields unchanged and the launch's fields beside them, and a
+    /// launch field cannot replace a declared one.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_coordinate_payload_folds_in_the_launch_s_own_fields() {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            "seededFrom".to_string(),
+            serde_json::json!({"parentSessionId": "parent-1", "lossless": false}),
+        );
+        fields.insert(
+            "coverage".to_string(),
+            serde_json::json!({"covered_event_seq": 7}),
+        );
+        fields.insert("session_id".to_string(), serde_json::json!("not-the-id"));
+        fields.insert("detached".to_string(), serde_json::json!(false));
+        let printed = detach_coordinates_json("ses_01JD8Z", &fields);
+        assert_eq!(
+            printed.lines().count(),
+            1,
+            "one line, one document: {printed}"
+        );
+        let payload: serde_json::Value = serde_json::from_str(&printed).expect("one JSON document");
+        assert_eq!(
+            payload["seededFrom"]["parentSessionId"], "parent-1",
+            "{payload}"
+        );
+        assert_eq!(payload["coverage"]["covered_event_seq"], 7, "{payload}");
+        assert_eq!(
+            payload["session_id"], "ses_01JD8Z",
+            "a launch field does not replace a declared one: {payload}"
+        );
+        assert_eq!(payload["detached"], true, "{payload}");
+        assert!(payload["follow_up"]["stop"].is_string(), "{payload}");
+        let mut keys: Vec<&String> = payload.as_object().expect("an object").keys().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "coverage",
+                "detached",
+                "follow_up",
+                "seededFrom",
+                "session_id"
+            ],
+            "{payload}"
+        );
+    }
+
     /// Helper: create default `CommonAgentFlags` for testing.
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            supervised: false,
             manager_feed: None,
             grok_model: None,
             muse_model: None,
@@ -2577,6 +2673,7 @@ mod tests {
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,
+            resume_recover_cwd: None,
             web: false,
             desktop: None,
             browser: None,
@@ -3600,7 +3697,8 @@ mod tests {
             format!(
                 "\n[connector_policy]\ndepartment = \"finance\"\n\
                  allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
-                 read_only_tools = [{{ tool = \"{name}.records.list\", capability = \"ledger.read\" }}]\n"
+                 read_only_tools = [{{ tool = \"{tool}.records.list\", capability = \"ledger.read\" }}]\n",
+                tool = name.replace('-', "_"),
             )
         } else {
             String::new()
@@ -3636,16 +3734,17 @@ mod tests {
         with: &[String],
         without: &[String],
     ) -> anyhow::Result<Vec<String>> {
-        let store = crate::agent::extras_launch::DirExtraStore::new(vec![store.to_path_buf()]);
-        let launch = crate::agent::extras_launch::resolve_launch_enablement(
+        let store =
+            crate::agent::extensions_launch::DirExtensionStore::new(vec![store.to_path_buf()]);
+        let launch = crate::agent::extensions_launch::resolve_launch_enablement(
             &serde_json::json!({}),
             &[],
             &config_core::provenance::Provenance::default(),
             with,
             without,
             &store,
-            &ah_extras::RevocationList::empty(),
-            &ah_extras::InMemoryEntitlementSource::new(),
+            &ah_extensions::RevocationList::empty(),
+            &ah_extensions::InMemoryEntitlementSource::new(),
             Some("acme"),
             &|scope| scope.policy_tag().to_string(),
         )?;
@@ -3887,7 +3986,9 @@ mod tests {
         let flags = parse(&["--with", "needs-helper"]);
         let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err();
         assert!(
-            error.downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>().is_some(),
+            error
+                .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
+                .is_some(),
             "{error:#}"
         );
     }
