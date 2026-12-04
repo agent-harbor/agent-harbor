@@ -1143,8 +1143,8 @@ The first production integration is in place:
   writes only `ca.pem` to `--out-dir` for the child's trust environment
   (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
   exists, `ah` reads its key from the Keychain without a dialog and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key (decision Q108); the listener then signs with it, so
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
+  pipe that carries the key (decision Q108); the listener then signs with it, so
   agents that verify only against the system trust settings accept it, and
   falls back to a per-session CA with a warning when it does not permit a
   routed host. When `ah` cannot read the key it refuses the launch of such
