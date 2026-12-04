@@ -11,9 +11,11 @@
 # What this script does:
 #   1. Derives a worktree-specific TMUX_TEST_SOCKET to prevent cross-fire
 #      between parallel test runs in different git worktrees.
-#   2. Optionally wraps execution in a systemd cgroup scope (Linux) to cap
-#      memory and prevent the test suite from OOM-killing the host.
-#      When enabled, compilation runs outside the cgroup to avoid throttling.
+#   2. Runs the command under one RunQuota `jobserver` lease (through
+#      scripts/runquota-bridge.sh), so the build and the tests take their
+#      CPU slots and memory from the host's shared budget, and hands the
+#      grant to nextest and libtest as their thread count. Without RunQuota
+#      the command runs as before. See the lease block at the end.
 #
 # ── Why the resource guard exists (read this if you hit it) ─────────────────
 #
@@ -27,7 +29,7 @@
 #   panes, windows, and agent processes from one worktree leak into another's
 #   captures. The classic symptom is a test that passes in isolation but
 #   "flakes" under load. Running bare `cargo nextest` skips this isolation
-#   (plus the cgroup cap and the xvfb/env setup), so it reintroduces exactly
+#   (plus the RunQuota lease and the xvfb/env setup), so it reintroduces exactly
 #   that class of phantom failure.
 #
 # THE FIX WHEN YOU HIT THE GUARD is to run through a `just test-*` target
@@ -52,9 +54,15 @@
 #   ./scripts/run-test-suite.sh ./scripts/wayland-run-test.sh just test-live-all
 #
 # Environment variables:
-#   AH_TEST_MEMORY_LIMIT    Cgroup memory cap (default: none).
-#                           Set to a value like "16G" to enable cgroup limits.
-#                           Set to "none" (or leave unset) to disable cgroup limits.
+#   AH_TEST_MEMORY_LIMIT    Memory the RunQuota lease reserves (`--mem`), as
+#                           "16G", "512M", "64K", a byte count, or RunQuota's
+#                           own "16GiB" (default: none, RunQuota's estimate).
+#                           A RESERVATION, NOT A CAP: nothing stops a test that
+#                           outgrows it (see the lease block at the end).
+#   AH_TEST_RUNQUOTA_WIDTH  The lease's width, `N` or `MIN:PREF` slots
+#                           (default: `1:<host CPUs>`).
+#   AH_TEST_RUNQUOTA        `off` runs the command without a lease. `RQ=`
+#                           (set and empty) does the same, as for every bridge.
 #   TMUX_TEST_SOCKET        Override worktree-specific tmux test socket name
 #   AGENTHARBORFS_BUMP_BACKING_DIR
 #                           Set by this wrapper to a worktree-local scratch
@@ -1161,56 +1169,148 @@ _real_agent_homes_state="$("$(dirname "$0")/check-real-agent-homes.sh" snapshot)
 # left a new one there. See scripts/check-real-git-worktrees.sh.
 _real_git_worktrees_state="$("$(dirname "$0")/check-real-git-worktrees.sh" snapshot)"
 
-# ── Resource limits via cgroups ───────────────────────────────────────────
-# Wrap execution in a systemd transient scope to cap memory.  Gracefully
-# falls back to running without limits when systemd-run is not available
-# (macOS, containers without systemd, etc.).
+# ── One RunQuota lease for the whole run ──────────────────────────────────
+# The command (the build that `cargo nextest run` starts, then the tests) runs
+# under ONE `runquota jobserver` lease, taken through
+# scripts/runquota-bridge.sh. The lease is the run's only CPU and memory
+# authority (reprobuild-pm spec/Build-Engine-And-Scheduler.md, "The T1/T2
+# Justfile idiom"; the public idiom is reprobuild's
+# docs/user-guide/runquota-in-justfiles.md):
 #
-# To avoid throttling cargo compilation, we first run a build-only step
-# *outside* the cgroup, then run the actual test command inside the cgroup
-# where binaries are already cached.
-mem_limit="${AH_TEST_MEMORY_LIMIT:-none}"
+#   * CPU: the daemon grants N slots out of the host's shared budget, waiting
+#     while other sessions hold it. cargo and the rustc it starts follow the
+#     jobserver the bridge serves (N tokens), and the tests run N at a time:
+#     the grant (RUNQUOTA_RUN_WIDTH) becomes NEXTEST_TEST_THREADS and
+#     RUST_TEST_THREADS, unless the caller already chose a smaller value.
+#   * NEXTEST_TEST_THREADS is NOT exported when the selected nextest profile
+#     sets `test-threads` itself (`--profile single`, test-threads = 1): the
+#     variable outranks the profile's setting, so exporting it turned the
+#     serial profile parallel (https://nexte.st/docs/configuration/#hierarchical-configuration).
+#   * Memory: AH_TEST_MEMORY_LIMIT is the memory the lease reserves (`--mem`).
+#     A reservation is ADMISSION, NOT ENFORCEMENT: the daemon does not grant
+#     other leases against memory this one reserved, but it does not stop a
+#     test that outgrows it. The systemd `--user --scope` cgroup this script
+#     used to wrap the run in (MemoryMax=AH_TEST_MEMORY_LIMIT) did; it was a
+#     second memory authority, it compiled outside its own cap, and nothing set
+#     the variable that enabled it. Hard enforcement waits for
+#     `runquota run --cap` growing a memory ceiling (RunQuota milestone RQE-M4);
+#     it is deliberately not reimplemented here.
+#
+# Without RunQuota (no `runquota` with the `jobserver` verb, no daemon, `RQ=`,
+# or AH_TEST_RUNQUOTA=off) the command runs exactly as before, with the
+# runners' own default widths. The command stays a child of this script, so
+# the cleanup trap above still runs after it.
 
-if [[ "$mem_limit" != "none" ]] &&
-  command -v systemd-run &>/dev/null &&
-  [[ -d /sys/fs/cgroup/user.slice ]]; then
+_lease_repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
-  # ── Pre-build outside the cgroup ──────────────────────────────────
-  # Build all test binaries so the cgroup-wrapped run only executes tests.
-  # We look through the arguments for `cargo nextest run` (possibly inside
-  # a `bash -c '...'` wrapper) and run the same command with --no-run.
-  _prebuild_cmd=""
-  _prev_arg=""
-  _in_bash_c=false
-  for _arg in "$@"; do
-    if [[ "$_in_bash_c" == true ]]; then
-      # Inside bash -c '...': extract the cargo nextest portion
-      # Strip trailing commands after the semicolon (status collection, etc.)
-      _cargo_cmd="${_arg%%;*}"
-      _prebuild_cmd="$_cargo_cmd --no-run"
-      break
-    elif [[ "$_arg" == "-c" && "$_prev_arg" == "bash" ]]; then
-      _in_bash_c=true
-    fi
-    _prev_arg="$_arg"
-  done
+host_cpu_count() {
+  nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1
+}
 
-  if [[ -n "$_prebuild_cmd" ]]; then
-    echo "Pre-building test binaries outside cgroup..."
-    eval "$_prebuild_cmd" || true
+# AH_TEST_MEMORY_LIMIT in the form `runquota --mem` takes (bytes, or a KiB,
+# MiB or GiB suffix). The variable used to be a systemd MemoryMax= value, whose
+# K, M, G and T suffixes are powers of 1024
+# (https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#MemoryMax=bytes),
+# so `16G` keeps meaning 16 GiB.
+runquota_mem_size() {
+  local value="$1"
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$value"
+  elif [[ "$value" =~ ^([0-9]+)([KkMmGgTt])(iB)?$ ]]; then
+    case "${BASH_REMATCH[2]}" in
+    [Kk]) printf '%sKiB\n' "${BASH_REMATCH[1]}" ;;
+    [Mm]) printf '%sMiB\n' "${BASH_REMATCH[1]}" ;;
+    [Gg]) printf '%sGiB\n' "${BASH_REMATCH[1]}" ;;
+    [Tt]) printf '%sGiB\n' "$((10#${BASH_REMATCH[1]} * 1024))" ;;
+    esac
+  else
+    return 1
   fi
+}
 
-  mem_limit_num="${mem_limit%[gGmM]}"
-  mem_limit_unit="${mem_limit##*[0-9]}"
-  mem_high=$((mem_limit_num * 3 / 4))${mem_limit_unit}
-  echo "Applying cgroup memory limits: MemoryHigh=$mem_high, MemoryMax=$mem_limit"
-  systemd-run --user --scope \
-    -p MemoryMax="$mem_limit" \
-    -p MemoryHigh="$mem_high" \
-    -- "$@"
+# Whether the nextest profile the command selects (`--profile NAME`, `-P NAME`
+# or NEXTEST_PROFILE; `default` otherwise) sets `test-threads` in this
+# repository's nextest configurations. The command is matched as text, so a
+# selection inside a `bash -c '...'` string is found too.
+nextest_profile_pins_test_threads() {
+  local profile="${NEXTEST_PROFILE:-default}" config
+  local selection='(^|[[:space:]])(--profile|-P)(=|[[:space:]]+)([A-Za-z0-9_.-]+)'
+  if [[ "$*" =~ $selection ]]; then
+    profile="${BASH_REMATCH[4]}"
+  fi
+  for config in "$_lease_repo_root/.config/nextest.toml" "$_lease_repo_root/.config/nextest-platform.toml"; do
+    [[ -f "$config" ]] || continue
+    if awk -v header="[profile.$profile]" '
+      $0 == header { inside = 1; next }
+      /^[[:space:]]*\[/ { inside = 0 }
+      inside && /^[[:space:]]*test-threads[[:space:]]*=/ { found = 1 }
+      END { exit !found }' "$config"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Runs inside the lease, as the bridge's command: turns the grant into the
+# runners' thread counts, then becomes the test command.
+# shellcheck disable=SC2016 # expanded by the inner bash, inside the lease
+_lease_apply_grant='
+grant="${RUNQUOTA_RUN_WIDTH:-}"
+within_grant() {
+  if [[ "$1" =~ ^[1-9][0-9]*$ ]] && (($1 < grant)); then printf "%s\n" "$1"; else printf "%s\n" "$grant"; fi
+}
+if [[ "$grant" =~ ^[1-9][0-9]*$ ]]; then
+  RUST_TEST_THREADS="$(within_grant "${RUST_TEST_THREADS:-}")"
+  export RUST_TEST_THREADS
+  if [[ "${_AH_TEST_LEASE_SETS_NEXTEST_THREADS:-1}" == 1 ]]; then
+    NEXTEST_TEST_THREADS="$(within_grant "${NEXTEST_TEST_THREADS:-}")"
+    export NEXTEST_TEST_THREADS
+    echo "RunQuota lease: $grant slot(s); NEXTEST_TEST_THREADS=$NEXTEST_TEST_THREADS RUST_TEST_THREADS=$RUST_TEST_THREADS" >&2
+  else
+    echo "RunQuota lease: $grant slot(s); RUST_TEST_THREADS=$RUST_TEST_THREADS (NEXTEST_TEST_THREADS left unset: the nextest profile sets test-threads)" >&2
+  fi
 else
-  if [[ "$mem_limit" == "none" ]]; then
-    echo "Cgroup memory limits disabled (AH_TEST_MEMORY_LIMIT=none)"
+  echo "RunQuota: no lease (no runquota with the jobserver verb, no daemon, or RQ=); the runners pick their own widths" >&2
+fi
+unset _AH_TEST_LEASE_SETS_NEXTEST_THREADS
+exec "$@"
+'
+
+_lease_mode="${AH_TEST_RUNQUOTA:-auto}"
+case "$_lease_mode" in
+auto | on | off) ;;
+*)
+  echo "ERROR: AH_TEST_RUNQUOTA must be \"auto\" (or \"on\", the same) or \"off\"; got \"$_lease_mode\"" >&2
+  exit 2
+  ;;
+esac
+
+_lease_flags=(--width "${AH_TEST_RUNQUOTA_WIDTH:-1:$(host_cpu_count)}")
+_lease_mem_limit="${AH_TEST_MEMORY_LIMIT:-none}"
+_lease_mem=""
+if [[ "$_lease_mem_limit" != "none" ]]; then
+  if ! _lease_mem="$(runquota_mem_size "$_lease_mem_limit")"; then
+    echo "ERROR: AH_TEST_MEMORY_LIMIT must be a size such as 16G, 512M or 16GiB, or \"none\"; got \"$_lease_mem_limit\"" >&2
+    exit 2
+  fi
+  _lease_flags+=(--mem "$_lease_mem")
+fi
+
+if [[ "$_lease_mode" == "off" ]]; then
+  echo "RunQuota lease disabled (AH_TEST_RUNQUOTA=off)" >&2
+  if [[ -n "$_lease_mem" ]]; then
+    echo "note: AH_TEST_MEMORY_LIMIT=$_lease_mem_limit is the memory a lease reserves; without a lease it does nothing" >&2
   fi
   "$@"
+else
+  if [[ -n "$_lease_mem" ]]; then
+    echo "AH_TEST_MEMORY_LIMIT=$_lease_mem_limit: the RunQuota lease reserves $_lease_mem. That is a reservation (admission), not a memory cap: a test that outgrows it is not stopped." >&2
+  fi
+  if nextest_profile_pins_test_threads "$@"; then
+    export _AH_TEST_LEASE_SETS_NEXTEST_THREADS=0
+  else
+    export _AH_TEST_LEASE_SETS_NEXTEST_THREADS=1
+  fi
+  "$(dirname "${BASH_SOURCE[0]}")/runquota-bridge.sh" jobserver "${_lease_flags[@]}" -- \
+    bash -c "$_lease_apply_grant" run-test-suite-lease "$@"
 fi

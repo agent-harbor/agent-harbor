@@ -12065,6 +12065,16 @@ fn session_prompt_delivery_response(
         SessionDeliveryState::Rejected if structured_prompt_unavailable => {
             (false, Some("structured_prompt_unavailable".to_string()))
         }
+        // A resume refused before launch (a generic ACP agent that cannot load
+        // its session): `specs/REST-Service/API.md` § Send Prompt to Existing
+        // Session, the proposed amendment of 2026-12-02.
+        SessionDeliveryState::Rejected
+            if recorded_error
+                .as_deref()
+                .is_some_and(|error| error.contains("resume_unsupported")) =>
+        {
+            (false, Some("resume_unsupported".to_string()))
+        }
         SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
         // The exact payload is durably reserved and may still be completed by
         // the request which owns this live pre-transport claim. A stable retry

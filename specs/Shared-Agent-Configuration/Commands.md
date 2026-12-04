@@ -34,7 +34,7 @@ characters.
 | `model`         | string                | Run the command on this model (an agent-neutral model name, see [Session-Settings.md](Session-Settings.md#model-and-reasoning-effort)). |
 | `subagent`      | string                | Run the command in this subagent ([Subagents.md](Subagents.md)) instead of the main conversation.                                       |
 | `agents`        | array of agent names  | Deliver only to these agents (the `--agent` spellings). Absent: every agent.                                                            |
-| `enabled`       | bool, default `true`  | `false` removes a command a lower layer declared.                                                                                       |
+| `enabled`       | bool, default `true`  | `false` removes a command a lower layer declared. A table with only `enabled` is a toggle ([README § The model](README.md#the-model)).  |
 | `required`      | bool, default `false` | Fail the launch when the command cannot be delivered to the launched agent.                                                             |
 
 ## Template language
@@ -52,6 +52,22 @@ One neutral syntax, translated per agent:
 
 A template with no placeholder gets the arguments appended after a blank line,
 which is what every surveyed agent does natively.
+
+The grammar is strict, so a typo is an error when the layer loads rather than
+text the agent receives:
+
+- any other `$<identifier>` is an unknown placeholder, and `$0`, `$10` and a
+  `$` before anything else are errors (write `$$` for a literal `$`);
+- inside `!{…}`, `$ARGUMENTS`, `$1`…`$9`, `$<name>` and `$$` are still
+  placeholders, while any other `$` is the shell's and passes through
+  unchanged (`!{echo $HOME}`);
+- `!{` and `@{` need a matching `}`; braces nest inside them, so
+  `!{awk '{print $NF}' f}` is one block; an empty block is an error;
+- an `@{…}` path is relative to the workspace root: not absolute, not `~`, and
+  no `..` component.
+
+A `prompt-file` template is checked by the same rules when the file is read at
+launch.
 
 A template's **feature set** is the set of placeholder kinds it uses
 (`arguments`, `positional`, `shell`, `file`). A command is delivered to an

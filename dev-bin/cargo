@@ -5,8 +5,8 @@
 # Wrapper around cargo that blocks `cargo test` in the dev shell.
 #
 # `cargo test` bypasses the resource-isolation setup provided by
-# scripts/run-test-suite.sh (cgroup memory limits, worktree-specific
-# tmux sockets).  Use `just test-rust` or `scripts/run-test-suite.sh`
+# scripts/run-test-suite.sh (worktree-specific tmux sockets, the RunQuota
+# lease).  Use `just test-rust` or `scripts/run-test-suite.sh`
 # instead.
 #
 # `cargo nextest run` is also guarded (via a nextest setup script in

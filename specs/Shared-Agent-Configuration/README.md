@@ -10,8 +10,9 @@ last_updated: 2026-12-04
 
 # Shared Agent Configuration
 
-> **Status:** ☐ Proposed, 2026-12-04. Nothing here is implemented. The
-> implementation plan is
+> **Status:** ☐ Proposed, 2026-12-04. The configuration keys, their
+> validation, merge and consent gate are implemented (SAC-M1); nothing is
+> delivered to an agent yet (SAC-M2 onwards). The implementation plan is
 > [2026-12-04-Shared-Agent-Configuration.milestones.org](../../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org).
 > The survey this design rests on is
 > [docs/research/Agent-Configuration-Survey-2026-12/](../../docs/research/Agent-Configuration-Survey-2026-12/README.md).
@@ -119,12 +120,26 @@ started anywhere applies each task's own values.
 
 Named items (`commands.<name>`, `subagents.<name>`, `rules.<name>`,
 `skills.<name>`, `mcp-servers.<name>`) are per-name tables, so different scopes
-contributing different names accumulate under the ordinary merge, exactly as
+contributing different names accumulate, exactly as
 `extensions.<name>.enabled` does
 ([Extensions.md § Layering](../Extensions.md#layering-defaults--per-task-overrides)).
 A scope may remove an inherited item with `enabled = false`. Two scopes
 defining the same name resolve by layer precedence, and `ah config <key>
 --explain` shows which layer won.
+
+A table that sets only `enabled` is a **toggle**: it removes the definition a
+lower layer made (`false`) or restores one a lower toggle removed (`true`). Any
+other table is a **definition**, and a higher layer's definition replaces a
+lower layer's **whole**; fields are never merged across layers. Consent binds a
+complete entry, and an item assembled from two layers' fields is one no layer
+wrote (the rule
+[`[[branch.ensure-privileged-session-prerequisites]]`](../Configuration.md#branch-ensure-privileged-session-prerequisites)
+follows for the same reason). A toggle `enabled = true` that no lower layer's
+definition backs is ignored and reported.
+
+Because of these rules the section is never read from the generic deep merge:
+one resolver, `ah_config_types::agent_config::resolve_agent_config`, reads
+every layer and is the only reader of the section.
 
 Lists (`permissions.allow`, `context.ignore`, `hooks`) follow the merge rule
 each page states; the security-critical ones are monotonic (below).
@@ -240,10 +255,47 @@ their text changes, recorded with the introducing scope;
 repository values of these keys are refused unless the grant permits them.
 Permission rules are additionally monotonic ([Permissions.md](Permissions.md)).
 
-An agent's own trust gate (Codex hook hashes, Gemini and Qwen project-hook
+The unit of consent is one value, and the record is the one
+`branch.post-create` uses (`HookConsentStore`: the value's dotted key, the
+SHA-256 of its text, the introducing scope):
+
+| Value                                       | Consent key                              | Text hashed                       |
+| ------------------------------------------- | ---------------------------------------- | --------------------------------- |
+| a hook entry                                | `agent-config.hooks.<id>`                | the entry, as canonical JSON      |
+| an `allow` rule                             | `agent-config.permissions.allow`         | the rule                          |
+| a looser `approval-mode`                    | `agent-config.permissions.approval-mode` | the mode                          |
+| one `env` variable                          | `agent-config.env.<NAME>`                | `NAME=value`                      |
+| an MCP server with `command` or `url`       | `agent-config.mcp-servers.<name>`        | the definition, as canonical JSON |
+| a command whose inline `prompt` uses `!{…}` | `agent-config.commands.<name>.prompt`    | the template                      |
+
+A command whose `prompt-file` template uses `!{…}` is classified when the file
+is read at launch, with the same key and the file's text. A value withheld for
+consent is treated as absent, so a lower layer's definition of the same item
+stays in effect. A toggle `enabled = true` from a repository or workspace layer
+that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
+turns on what that layer turned off, so it needs consent too, with the key and
+text of the definition it restores; until then the item stays removed. `deny` and `ask` rules, a stricter `approval-mode` and
+`strict = true` narrow, and apply from any layer without consent.
+
+The classification is the closed security-critical key set
+(`SecurityCriticalKey`'s `agent-config.*` entries), so a repository layer cannot
+[pin](../Configuration.md#non-overridable-pins-generalized) these keys either.
+Under a third-party grant the floor treats them as it treats
+`branch.post-create`: a value from a repository or workspace layer, or from the
+invoking user's own flags, environment or `--config`, is refused
+(`third_party_repo_hook_forbidden` for hooks,
+`third_party_repo_agent_config_forbidden` for the rest), and consent cannot
+admit it.
+
+An agent's own trust gate (Codex hook hashes, Qwen project-hook
 fingerprints, ZCode's `hooks trust grant`) is satisfied by Agent Harbor only
 for values that passed the gate above; Agent Harbor never pre-trusts anything
-else in the agent's store.
+else in the agent's store. A gate wider than one value is never opened to
+deliver one: Gemini CLI runs settings hooks only in a trusted folder, and
+trusting the folder also admits the repository's own `.gemini/settings.json`,
+whose hooks then run after a warning and without consent, so Agent Harbor
+delivers Gemini hooks through a session-private extension instead
+([Hooks.md § Gemini CLI and folder trust](Hooks.md#gemini-cli-and-folder-trust)).
 
 Agent Harbor's own recording and coordination hooks
 ([Stackable-Hooks-Coordination-ABI.md](../Stackable-Hooks-Coordination-ABI.md))
@@ -253,9 +305,11 @@ key; a user hook cannot remove or reorder them.
 ## Skills and MCP servers
 
 `agent-config.skills.<name>` takes `path` (a file reference to a directory
-holding `SKILL.md`) and `enabled`. `agent-config.mcp-servers.<name>` takes the
-fields of an Extension's `[[mcp_servers]]` entry (`type`, `url`, `command`,
-`args`, `env`, `headers`) and `enabled`. Both are translated exactly as the
+holding `SKILL.md`), `enabled` and `required`. `agent-config.mcp-servers.<name>`
+takes the fields of an Extension's `[[mcp_servers]]` entry (`type`, `url`,
+`command`, `args`, `env`, `headers`), `enabled` and `required`. A `stdio` (or
+`local`) server needs `command` and no `url`; an `http` or `sse` server needs an
+`http(s)` `url` and no `command`. Both are translated exactly as the
 corresponding Extension pieces are; this section only lets a user declare one
 without writing an Extension.
 
@@ -302,7 +356,21 @@ command = ["just", "fmt-changed"]
 
 ## Implementation
 
-☐ Nothing yet. The work extends:
+SAC-M1 (the configuration schema) is implemented:
+
+- `crates/ah-config-types/src/agent_config/`: the per-layer types the schema is
+  generated from (`schema.rs`), the checks the schema cannot express
+  (`validate.rs`, run by `config-core`'s loader on every layer), and the
+  section's resolver with its consent gate and `--explain` text
+  (`resolve.rs`); the `agent-config.*` entries of
+  `ah_config_types::policy_floor::SecurityCriticalKey`;
+- `crates/config-core`: the section in `SchemaRoot` and the loader's
+  validation, and `Resolved::agent_config`;
+- `crates/ah-cli/src/agent_config_consent.rs`: consent answered from
+  `HookConsentStore`, and the `ah config --explain-security` block;
+  `ah config <key> --explain` reports the resolver's text.
+
+☐ The rest extends:
 
 - the configuration schema and types: `crates/ah-config-types`, the schema
   snapshot `specs/config.schema.expected.json`;
@@ -315,4 +383,7 @@ command = ["just", "fmt-changed"]
 
 ## Key Integration Tests
 
-☐ To be named by the milestones.
+SAC-M1 (`crates/ah-config-types/tests/agent_config_sac_m1.rs`):
+`sac_m1_commands_merge_across_layers`,
+`sac_m1_repo_permission_allow_needs_consent`,
+`sac_m1_template_validation_errors`. The later milestones name theirs.

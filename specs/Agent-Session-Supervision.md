@@ -650,7 +650,26 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   serve, and any other failure of the retry is reported as an unknown
   outcome, not as nothing started. A refusal code the CLI does not know is
   treated as `ambiguous`: only the codes listed above as starting nothing
-  may be reported so.
+  may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
+  resolves from its environment and configuration as well as from a flag is
+  not dropped silently either, since the daemon's task sees neither. A grant
+  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
+  before anything starts, as `--auto-answer` does (the review found it was
+  dropped, so the session ran without the question automation the launch
+  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  reported by the warning every launch that cannot store its priority prints
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
+  and the session is created at the default level (pending the operator's
+  review). Closing the viewer's terminal ends only the viewer: the runner,
+  its agent and the `live` obligation keep running, and `ah session attach`
+  reattaches to the same execution
+  ([Live-Upgrades.md](Live-Upgrades.md) OD-1). As built, the daemon runs the
+  request's task single-turn and without a terminal: a session created from
+  a task keeps no output configuration, so its agent is launched
+  non-interactive (Claude with `--print`) and no keystroke a viewer sends
+  reaches it. Whether a supervised direct launch is to be an interactive
+  terminal session, and how the request then carries that, is an open
+  question for the operator (milestone M4, deliverable 2).
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
