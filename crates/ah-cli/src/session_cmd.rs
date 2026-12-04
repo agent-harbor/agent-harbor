@@ -10454,7 +10454,9 @@ async fn deliver_session_intent(
     let outcome = crate::dashboard_lease::deliver_to_viewers(&control_sock, session_id, intent)
         .await
         .map_err(|reason| anyhow::anyhow!(reason))?;
-    print_json(&outcome)
+    // One compact JSON line, as `ah tui open` prints its answer: the desktop
+    // app reads exactly that line (`electron-app/src/main/session-intent.ts`).
+    crate::rest_cli::write_stdout_line(&serde_json::to_string(&outcome)?)
 }
 
 async fn handle_session_popup(args: SessionPopupArgs) -> Result<()> {
