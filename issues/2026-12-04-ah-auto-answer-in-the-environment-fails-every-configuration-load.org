@@ -1,0 +1,48 @@
+#+TITLE: =AH_AUTO_ANSWER= in the environment fails every configuration load
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: sup-core 157d292542 (+ the uncommitted M4 deliverable 2 tree, which does not touch configuration loading), the debug =ah= of that tree on nixos-ci-bare-002
+  :area: crates/ah-cli/src/config.rs (=load_config=, =reconcile_auto_answer_key=), the environment layer of the configuration loader
+  :END:
+
+* Observed
+
+  With an isolated =HOME=, =XDG_CONFIG_HOME= and =AH_HOME=:
+
+  #+begin_example
+  $ AH_AUTO_ANSWER=questions ah config get manager.auto-answer
+  Error: invalid type: string "questions", expected a sequence
+  $ AH_AUTO_ANSWER=questions,permissions ah config get manager.auto-answer
+  Error: invalid type: string "questions,permissions", expected a sequence
+  $ AH_AUTO_ANSWER='["questions"]' ah config get manager.auto-answer
+  Error: invalid type: string "[\"questions\"]", expected a sequence
+  $ AH_AUTO_ANSWER= ah config get manager.auto-answer
+  Error: invalid type: string "", expected a sequence
+  #+end_example
+
+  The same value in a file layer (=[manager] auto-answer = ["questions"]=)
+  loads. Any command that loads the configuration fails while the variable is
+  set, including every =ah <agent>= launch.
+
+* Expected
+
+  =--auto-answer= > =AH_AUTO_ANSWER= > =[manager] auto-answer=
+  (=crates/ah-cli/src/common_agent_flags.rs= doc of =--auto-answer=,
+  =specs/Manager-Agent.md= FM-AREQ8): the variable is a documented layer and
+  takes the flag's comma-separated set.
+
+* Why (reading, not verified)
+
+  The environment layer puts the text value at the top-level =auto-answer=
+  key; =reconcile_auto_answer_key= moves it under =manager= unchanged, and
+  the typed =Config= deserializes =manager.auto-answer= as a sequence. Nothing
+  splits the variable's comma-separated text into the list.
+
+* Found while
+
+  Writing =test_session_supervision_direct_launch_records_a_managed_obligation=
+  (Agent Session Supervision M4 deliverable 2), which therefore sets the grant
+  in the repository layer instead.

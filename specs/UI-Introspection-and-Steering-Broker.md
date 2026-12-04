@@ -184,7 +184,9 @@ DELETE /api/v1/ui/clients/{client_id}       (on unload; best effort)
   app; a TUI not running over SSH; the WebUI when the local daemon serves
   it), which echo it as `os_session_id`; its lock and idle apply only to
   those clients ([Notification-Routing.md](Notification-Routing.md)
-  § Whereabouts). Under Wayland, OS idle time counts as unknown.
+  § Whereabouts). Under Wayland, OS idle time counts as unknown, and where
+  the OS exposes no lock state (Linux without logind's `LockedHint`),
+  `locked` is `null` (unknown), never `false` (approved 2026-12-04 by ZK).
 - **Camera presence** (off by default). A device may tell whether the
   person at it is in front of the screen, from its camera. The operator
   turns it on per device, in that device's own settings, and chooses one of

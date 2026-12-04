@@ -183,7 +183,7 @@
     - [X] The prepared opening's hub side (call-demo question 17, A2, approved 2026-11-28 by ZK): =warming.opening= becomes the ring's =openingReady=; the hub measures =first_audio= (the answer sent to the engine, to its first audio relayed to the surface) with =prepared=, as a =timing= event of the call
     - [X] When a call starts ringing, the hub asks the engine to prepare it (brief, talker): the preparing/ready state is relayed on the ring (=ring_updated=)
     - [X] On the answer, the call's media socket (=GET /api/v1/voice/calls/{id}/media=) is relayed both ways, and the engine's events become the call's SSE stream
-    - [ ] The engine endpoint in the conductor (=GET /engine/calls/{call_id}=), a mode beside the labs page's whose protocol is unchanged: built and owned by call-demo (2026-11-27), from call-surfaces' reference draft and contract tests (=tests/test_engine_server.py=), reviewed by call-surfaces
+    - [X] The engine endpoint in the conductor (=GET /engine/calls/{call_id}=), a mode beside the labs page's whose protocol is unchanged: built and owned by call-demo (2026-11-27), from call-surfaces' reference draft and contract tests (=tests/test_engine_server.py=), reviewed by call-surfaces; built by call-demo (b52e0f6616, 2026-11-30), its summary-less prepare fixed (19dbf2dfb2, 2026-12-01) and its hang-up given the hub's reason (5a577665c8, 2026-12-02)
     - [X] The hub side, against a scripted engine (=tests/voice_engine_bridge.rs=): prepare with the brief, summary, identifiers and no audio kept; the engine's readiness on the ring; the call bound at the answer; the media socket; the events; hang-up; a bearer token from =AH_VOICE_ENGINE_TOKEN= (call-surfaces question 3)
 
 *** Verification
@@ -207,8 +207,8 @@
       description: With the engine unreachable the call still rings with =engineReady= false, and an answered call ends at once as =engine_unavailable=
       status: passing
     - test_name: vcp_m1b_engine_bridge_against_the_conductor
-      description: Against call-demo's endpoint with the fake talker and =say -o= WAV input: the opening line arrives as audio frames, the transcript and assistant events arrive in order, hang-up ends both sides with =user_requested=
-      status: pending
+      description: The hub against the real conductor (=call_server.py --engine=) with its default cascade talker on call-demo's local stubs and a test token (=tests/voice_engine_conductor.rs=, =tests/support/conductor_engine.py=; ignored by default, run with =--run-ignored only=): a call request without a summary is prepared (engineReady, openingReady); the answer's opening arrives as 20 ms audio frames and as the transcript; hang-up ends the call as =user_requested=
+      status: passing
 
 ** VCP-M1c: The ring in the WebUI
    :PROPERTIES:
