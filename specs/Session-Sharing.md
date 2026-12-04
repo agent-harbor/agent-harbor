@@ -481,7 +481,12 @@ driver at any time.
 ### Owner authority
 
 The **Owner** always outranks collaborators. The owner can pause driving (downgrade
-a link to view), remove an individual driver, or revoke the link. A collaborator's
+a link to view), remove an individual driver, or revoke the link. Removing a person
+is durable and covers the whole session: the session's roster records the person,
+by the identity their join carried, as removed, and every link of the session
+refuses them, at join and on every request, with `participant_removed` until the
+owner re-admits them. Revoking a link and removing a person are separate: the
+link stays valid for everyone else. A collaborator's
 drive grant is bounded by the owner's own access — it can never exceed what the
 owner may do to the session, and it ends when the owner's access ends.
 
@@ -663,7 +668,8 @@ top.
   grantee's open event streams and command channels at once with a reason
   (`share_revoked`, `share_expired`, `participant_removed`,
   `share_downgraded`, `session_ended`). A downgraded or ended grantee may
-  reconnect, and is then served at the new mode; a draft in a composer the
+  reconnect, and is then served at the new mode; a removed participant may
+  not ([Owner authority](#owner-authority)); a draft in a composer the
   new mode no longer allows stays in the viewer's browser and is not sent.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /

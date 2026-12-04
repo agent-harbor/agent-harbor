@@ -1689,6 +1689,29 @@
       description: A session prints a value matching the redaction policy; an =anyone_with_link= view follower attached to it receives grid frames with the value redacted and no =PtyData= frame. Control: the owner's follower on the same session receives the value in =PtyData=.
       status: pending
 
+** M20: A removed participant stays removed across links and rejoins
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M8 M18
+   :related_spec: [[file:../specs/Session-Sharing.md][Session-Sharing.md §"Owner authority"]]
+   :END:
+
+*** Goal
+    Removal is a durable, session-wide exclusion of a person: every link of
+    the session refuses them at join and on every request until the owner
+    re-admits them. M8 records =Left= in the durable roster and refuses drive
+    input from it; whether a join through the same or another link re-admits
+    the person was not traced.
+
+*** Deliverables
+    - [ ] Join resolution, on every link of the session, refuses an identity the roster marks removed with =participant_removed=, and so does every per-request grant resolution (M18).
+    - [ ] An owner action re-admits a removed person; the roster records it.
+
+*** Verification
+    - test_name: a_removed_driver_cannot_rejoin_through_the_same_or_another_link
+      description: Two drive links; the owner removes Bob, who joined through the first. Bob's reconnect through the first link and his join through the second are refused with =participant_removed=, while Alice keeps driving through the first. After the owner re-admits Bob, his join succeeds. Control: an unremoved second user joins through either link.
+      status: pending
+
 * References
   - [[file:../specs/Multi-Participant-Sessions.md][Multi-Participant Sessions]]
   - [[file:../specs/Session-Sharing.md][Session Sharing]]
