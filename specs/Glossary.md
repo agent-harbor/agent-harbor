@@ -153,8 +153,9 @@ refer to the canonical term and include the legacy name in parentheses.
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
   repository's agentic mainline (`agents`, or `latest` in a spec repository).
-  A branch is active while a milestones file declaring it has a milestone that
-  is not completed, or while a live session works on it.
+  When a branch is active is
+  [Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
+  rule.
 - **Notes**: Defined by the operator on 2026-11-19, replacing **initiative**:
   "I'm moving towards dropping the vaguely defined term initiative in favor of
   the precisely defined term 'active branch'. An active branch is a shared
