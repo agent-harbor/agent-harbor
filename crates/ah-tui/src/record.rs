@@ -2022,6 +2022,25 @@ mod session_metadata_tests {
         }
     }
 
+    /// M16 (SVSB-AREQ16, ACM-AREQ2): the live recorder asks the capability
+    /// model what its agent's screen shows at the version the launcher
+    /// probed: agy 1.3.5 shows its model; Claude Code shows none; an agy
+    /// launch whose version is unknown has no record, so nothing is hidden.
+    #[test]
+    fn m16_the_recorded_agent_and_version_name_its_screen_facts() {
+        use ah_scenario_format::agent_question::ScreenFact;
+        let facts = |software: &str, version: Option<&str>| {
+            let mut args = minimal_record_args();
+            args.agent_software = Some(software.to_string());
+            args.agent_version = version.map(str::to_string);
+            super::recorded_status_row_facts(&args).agent_screen_facts
+        };
+        assert_eq!(facts("agy", Some("1.3.5")), &[ScreenFact::Model]);
+        assert_eq!(facts("agy", Some("1.6.0")), &[ScreenFact::Model]);
+        assert!(facts("agy", None).is_empty());
+        assert!(facts("claude", Some("2.1.312")).is_empty());
+    }
+
     #[test]
     fn record_dimension_detection_uses_recorder_fallback_for_zero_size() {
         let detected = detected_recording_terminal_dimensions(Ok::<_, ()>((0, 0)));
@@ -4843,10 +4862,17 @@ fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
 fn recorded_status_row_facts(
     args: &RecordArgs,
 ) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    let agent_software = recorded_agent_software(args);
     crate::session_viewer_deps::SessionStatusRowFacts {
-        agent_software: recorded_agent_software(args),
+        agent_software,
         fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
             args.fs_snapshots.as_deref(),
+        ),
+        // What the agent's own screen shows at the version the launcher
+        // probed (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: crate::view::status_bar::agent_screen_facts(
+            agent_software,
+            args.agent_version.as_deref(),
         ),
     }
 }
@@ -13482,6 +13508,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A built-in indicator the agent already shows on its own screen is
+        // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+        switchable.set_agent_screen_facts(facts.agent_screen_facts);
         // A contributed status row widget's plugin is told the recorded
         // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
         switchable.set_viewed_session(args.session_id.clone());

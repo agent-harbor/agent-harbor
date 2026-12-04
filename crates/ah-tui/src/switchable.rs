@@ -1510,6 +1510,19 @@ impl SwitchableSession {
         self.refresh_live_status();
     }
 
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]). Only the native view,
+    /// which draws the agent's own screen above its row, leaves their widgets
+    /// out; the Agent Activity view keeps every widget
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.native.set_agent_screen_facts(facts);
+    }
+
     /// Set the session's third-party agent, whose inset in the gutter table
     /// the native views' status row keeps at both ends until a gutter has
     /// been measured from the agent's screen (`specs/Session-Viewer-Status-Bar.md`
