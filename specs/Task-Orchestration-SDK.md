@@ -1116,7 +1116,14 @@ layer, not left to org-level RLS.
 ## Loop driver patterns the SDK supports
 
 Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
-composes from the SDK primitives above:
+composes from the SDK primitives above. A driver that must survive its own
+restart, or a second Manager invocation, dispatches each unit as a keyed
+`session` operation (`startOperation`, keyed by campaign, milestone, phase and
+attempt; [Graph-Workflows.md](Graph-Workflows.md)) or submits the plan as a
+[task graph](#task-graphs). A retried or repeated dispatch then returns the
+operation already started; `spawnSession` carries no key, so a repeated call
+launches again. A new attempt is a new key, never a retry. The `spawnSession`
+calls below name the unit each step launches:
 
 - **ONE-OFF.** `spawnSession(role: "implementation", prompt)`. Wait.
   Done.
