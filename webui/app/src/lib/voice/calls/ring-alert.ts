@@ -6,8 +6,12 @@
  * exactly one tab of a browser "plays the ring tone and shows the system
  * notification"). Every tab shows the ring toast; this adds the sound and the
  * notification, only while this tab leads (ring-tab-leader.ts): one tone
- * while anything rings, one notification per ring, and both gone when the
- * ring ends, the lead moves to another tab or the page goes.
+ * while anything rings, and one notification per ring while the page is
+ * hidden (WCALL-AREQ3: "a ring while every tab of the browser is hidden also
+ * raises one system notification"; the leader is the tab focused last, so a
+ * seen leader means the ring's toast is in front of the user). Both go when
+ * the ring ends, the lead moves to another tab or the page goes, and the
+ * notifications also when the page comes back in front.
  *
  * The tone and the notifier are injected: the browser's are in
  * ring-alert-browser.ts, and either may be absent (no audio, no notification
@@ -35,6 +39,8 @@ export interface RingAlertOptions {
   rings: Accessor<Ring[]>;
   /** Whether this tab leads (rings aloud). */
   leads: Accessor<boolean>;
+  /** Whether the page is hidden (`document.hidden`). */
+  hidden: Accessor<boolean>;
   tone?: RingTone | undefined;
   notifier?: RingNotifier | undefined;
 }
@@ -43,8 +49,8 @@ export function createRingAlert(options: RingAlertOptions): void {
   let toneOn = false;
   const notified = new Set<string>();
 
-  const apply = (active: Ring[]) => {
-    const ids = new Set(active.map(r => r.ringId));
+  const apply = (active: Ring[], notify: boolean) => {
+    const ids = new Set(notify ? active.map(r => r.ringId) : []);
     for (const id of [...notified]) {
       if (!ids.has(id)) {
         notified.delete(id);
@@ -56,7 +62,7 @@ export function createRingAlert(options: RingAlertOptions): void {
       toneOn = true;
       options.tone?.start();
     }
-    for (const r of active) {
+    for (const r of notify ? active : []) {
       if (!notified.has(r.ringId)) {
         notified.add(r.ringId);
         options.notifier?.show(r);
@@ -68,6 +74,6 @@ export function createRingAlert(options: RingAlertOptions): void {
     }
   };
 
-  createEffect(() => apply(options.leads() ? options.rings() : []));
-  onCleanup(() => apply([]));
+  createEffect(() => apply(options.leads() ? options.rings() : [], options.hidden()));
+  onCleanup(() => apply([], false));
 }

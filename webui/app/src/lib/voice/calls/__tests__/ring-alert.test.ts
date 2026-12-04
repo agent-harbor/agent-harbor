@@ -4,8 +4,9 @@
  *
  * The ring's tone and system notifications, from the tab that leads
  * (specs/WebUI-PRD.md WCALL-AREQ2): one tone while anything rings, one
- * notification per ring, both gone when the ring ends or the lead moves to
- * another tab.
+ * notification per ring while the page is hidden (WCALL-AREQ3: "a ring while
+ * every tab of the browser is hidden also raises one system notification"),
+ * both gone when the ring ends or the lead moves to another tab.
  *
  * Mocks, and why: the tone and the notifier are recorders. An automated run
  * must never play audio, and the browser's Notification is the wiring's, not
@@ -21,7 +22,7 @@ import type { Ring } from '../rings';
 
 const ring = (ringId: string): Ring => ({ ...STORY_URGENT_RING, ringId, title: `Ring ${ringId}` });
 
-function mount(initial: { rings?: Ring[]; leads?: boolean } = {}) {
+function mount(initial: { rings?: Ring[]; leads?: boolean; hidden?: boolean } = {}) {
   const log: string[] = [];
   const tone: RingTone = { start: () => log.push('tone on'), stop: () => log.push('tone off') };
   const notifier: RingNotifier = {
@@ -30,12 +31,13 @@ function mount(initial: { rings?: Ring[]; leads?: boolean } = {}) {
   };
   const [rings, setRings] = createSignal<Ring[]>(initial.rings ?? []);
   const [leads, setLeads] = createSignal(initial.leads ?? true);
+  const [hidden, setHidden] = createSignal(initial.hidden ?? true);
   let dispose!: () => void;
   createRoot(d => {
     dispose = d;
-    createRingAlert({ rings, leads, tone, notifier });
+    createRingAlert({ rings, leads, hidden, tone, notifier });
   });
-  return { log, setRings, setLeads, dispose };
+  return { log, setRings, setLeads, setHidden, dispose };
 }
 
 describe('the ring alert (WCALL-AREQ2)', () => {
@@ -85,9 +87,22 @@ describe('the ring alert (WCALL-AREQ2)', () => {
   it('works without a tone or a notifier (a browser that offers neither)', () => {
     const [rings, setRings] = createSignal<Ring[]>([]);
     createRoot(dispose => {
-      createRingAlert({ rings, leads: () => true });
+      createRingAlert({ rings, leads: () => true, hidden: () => true });
       setRings([ring('r1')]);
       dispose();
     });
+  });
+
+  it('wcall_areq3_no_system_notification_while_the_page_is_seen_the_toast_rings_there', () => {
+    const m = mount({ hidden: false });
+    m.setRings([ring('r1')]);
+    expect(m.log).toEqual(['tone on']);
+    // The page goes to the background mid-ring: the notification follows.
+    m.setHidden(true);
+    expect(m.log).toEqual(['tone on', 'show r1']);
+    // Back in front: the toast is there, so the notification goes.
+    m.setHidden(false);
+    expect(m.log).toEqual(['tone on', 'show r1', 'close r1']);
+    m.dispose();
   });
 });
