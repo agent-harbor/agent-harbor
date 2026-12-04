@@ -113,6 +113,8 @@ import type {
   ExecutorSummaryResponse,
   FleetExecutorsResponse,
   FleetServersResponse,
+  SessionSearchParams,
+  SessionSearchResponse,
   ExecutorUsageData,
   ExtensionInfo,
   ExtensionsListResponse,
@@ -3574,6 +3576,36 @@ export class ApiClient {
    */
   async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
     return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
+  }
+
+  /**
+   * Lists the executors registered with this server (`GET /api/v1/executors`,
+   * the host registry's view; `crates/ah-rest-server/src/handlers/capabilities.rs`,
+   * `list_executors`). The session search box completes `host:` from their ids.
+   * A caller the server does not entitle to enumerate the fleet gets an error
+   * (403), not an empty list.
+   */
+  async listRegisteredExecutors(): Promise<FleetExecutorsResponse> {
+    return this.request('/executors');
+  }
+
+  /**
+   * Searches the sessions the server holds (`GET /api/v1/search/sessions`,
+   * `specs/Federated-Session-Search.md` §3.3 and §5; milestone FSA5). `q` is
+   * the query text as typed in the session-search language
+   * (`specs/Hub-Synced-Session-Search.md`, HSS2); the server parses it.
+   *
+   * @param params - The query and the hit limit
+   * @param signal - Aborts the request (a newer query supersedes it)
+   */
+  async searchSessions(
+    params: SessionSearchParams,
+    signal?: AbortSignal,
+  ): Promise<SessionSearchResponse> {
+    const searchParams = new URLSearchParams({ q: params.q });
+    if (params.limit !== undefined) searchParams.set('limit', String(params.limit));
+    if (params.agent) searchParams.set('agent', params.agent);
+    return this.request(`/search/sessions?${searchParams.toString()}`, signal ? { signal } : {});
   }
 
   /**

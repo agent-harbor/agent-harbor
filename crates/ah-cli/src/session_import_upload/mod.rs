@@ -38,8 +38,10 @@
 //! imported alone. The run logs what it plans per store and, at least once a
 //! minute, its progress.
 
+pub mod count;
 pub(crate) mod credentials;
 pub mod engine;
+pub mod pacing;
 pub(crate) mod state;
 pub(crate) mod throttle;
 

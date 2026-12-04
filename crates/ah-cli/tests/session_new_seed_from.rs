@@ -829,6 +829,7 @@ async fn e2e_seed_from_same_and_cross_agent() {
     assert_eq!(record["targetAgent"], "claude-code");
     assert_eq!(record["mode"], "native");
     assert!(record["coveredEventSeq"].as_u64().is_some(), "{record}");
+    let claude_covered = record["coveredEventSeq"].clone();
     assert!(record["artifactDigest"].as_str().is_some_and(|d| d.starts_with("sha256:")));
     assert_ne!(
         record["nativeSessionId"], PARENT_NATIVE,
@@ -883,23 +884,25 @@ async fn e2e_seed_from_same_and_cross_agent() {
         )),
         "the loss notice: {stderr}"
     );
-    let json_line = String::from_utf8_lossy(&output.stdout)
+    // FM2 Spec Changes record 18 (approved 2026-12-01): the import record and
+    // coverage are folded into the launcher's one `--json` object, never
+    // printed as a line of their own. A foreground launch prints no object of
+    // its own (its stdout is the agent's), so no stdout line carries them.
+    // The detached payload that does is covered by
+    // `test_a_seeded_launch_folds_its_record_and_coverage_into_its_json_object`.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let seed_lines: Vec<&str> = stdout
         .lines()
-        .find_map(|line| {
-            serde_json::from_str::<Value>(line)
-                .ok()
-                .filter(|v| v.get("seededFrom").is_some())
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|value| {
+                value.get("seededFrom").is_some() || value.get("coverage").is_some()
+            })
         })
-        .unwrap_or_else(|| {
-            panic!(
-                "--json reports the import's coverage: {}",
-                combined(&output)
-            )
-        });
-    assert_eq!(json_line["seededFrom"]["lossless"], false);
+        .collect();
     assert!(
-        json_line["coverage"]["covered_event_seq"].as_u64().is_some(),
-        "{json_line}"
+        seed_lines.is_empty(),
+        "no separate seed line on stdout: {seed_lines:?}\n{}",
+        combined(&output)
     );
     let seeded = first_seeded_request(&codex_mock.bodies());
     let input = seeded["input"].as_array().expect("a Responses API input").clone();
@@ -917,8 +920,8 @@ async fn e2e_seed_from_same_and_cross_agent() {
     assert_eq!(record["targetAgent"], "codex");
     assert_eq!(record["lossless"], false);
     assert_eq!(
-        record["coveredEventSeq"],
-        json_line["seededFrom"]["coveredEventSeq"]
+        record["coveredEventSeq"], claude_covered,
+        "both seeds of the unchanged parent cover its same latest completed turn"
     );
     assert_no_seed_left(&env);
     parent.assert_unchanged().await;

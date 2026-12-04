@@ -259,8 +259,11 @@ in. The facts are named as the status-row widgets that show them:
     show a model (`mock-model default`, `Build · mock-model`,
     `grok-4.7 · always-approve`); their records wait for the upkeep check to
     pin the versions those captures came from.
-- **The upkeep check.** The facet's recognizers read a captured screen as
-  text: `model` matches when the model name the scenario's replay provider
+- **The upkeep check.** The facet's recognizers read a captured screen's
+  footer as text: the rows below its last rule row (the bottom rule of the
+  agent's prompt box), or its last three rows when it has none. Only what the
+  agent keeps on screen counts, not what its start-up banner printed once
+  (Claude Code's banner names its model; its footer does not): `model` matches when the model name the scenario's replay provider
   served appears on the screen, `cost` and `cost-rate` when a money figure
   (`$` and a number, `/h` or `/min` for a rate) does, `context` when a
   percentage next to the word `context` does, and `runway` when a limit's use

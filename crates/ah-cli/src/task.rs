@@ -1587,6 +1587,7 @@ impl TaskCreateArgs {
             description: None,
             name: None,
             manager: None,
+            payload_fields: serde_json::Map::new(),
         };
         crate::detach::run_detachable(
             work,

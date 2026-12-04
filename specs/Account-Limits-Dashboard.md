@@ -2081,6 +2081,60 @@ trait, with three implementations:
   flush (the gap the AL16 review recorded). The base-URL `proxy` keeps sink
   (a).
 
+  **Delivery to the hub (LSM8-D14).** Posting on every response kept the
+  buffer full against a slow hub and dropped the oldest observations (the
+  issue of 2026-12-01 on the remote proxy's limit-observation buffer).
+  `serve-remote` therefore gives sink (c) its own outbox; sink (b), the
+  daemon's loopback, keeps the buffer described above.
+  - **Coalescing.** The outbox keeps, per account, window kind, scope and
+    reset instance (the readings the loss detector groups by reset time,
+    `ah_credentials::unspent_loss`): the instance's first reading, its newest
+    reading, and its first limited reading (and each later flip of
+    `limited`). Any other reading of the instance is replaced by the newer
+    one. A reset change starts a new instance, so the old instance's newest
+    reading and the new one's first both stay. Two details keep that exact:
+    the newest reading is kept apart for readings with and without a
+    utilization (the detector's `u_end` reads only readings with one), and
+    when the reset an instance reports drifts more than the detector's
+    5-minute tolerance from the last reading kept for good, the reading
+    before the drift stays too, so the delivered readings chain into one
+    instance as every reading does. The loss detector reads the same windows
+    from the delivered readings as from every reading.
+  - **Cadence.** One flush task posts what is pending every 15 seconds,
+    earlier once 200 observations or 1 MiB are pending, and within
+    2 seconds of a limited flip, a reset change or a recorded binding
+    (EWS10). Early flushes are rate-limited to one per 2 seconds, and the
+    bindings sent are the newest per account, so a burst (a restart that
+    re-binds hundreds of sessions) costs one post, not hundreds. A plain
+    reading therefore reaches the hub up to 15 seconds after the response.
+    The interval is `serve-remote --limit-observation-flush-secs <SECS>`
+    (environment `AH_LIMIT_OBSERVATION_FLUSH_SECS`), default 15; a value
+    below 1 is refused at start.
+  - **Posts.** At most 500 observations and 1 MiB per post, one post in
+    flight, each with its own 30-second timeout. A post that times out or is
+    answered `5xx`, `408` or `429` is retried after 1 second, doubling to
+    30 seconds; any answered post resets the wait. A
+    `409 local_seq_conflict` renumbers the pending set as above.
+  - **Bound and drops.** The pending set is bounded by observations and by
+    bytes. When it is full, the oldest plain reading is dropped first; a
+    first, newest-before-reset or limited reading only when no plain one is
+    left. Each drop is counted in
+    `ah_llm_proxy_ingest_dropped_total{reason="full_plain"|"full_transition"}`;
+    the sum over `reason` is every dropped observation, as the unlabelled
+    counter was before, so a dashboard's `rate()` keeps its meaning with a
+    `sum`. The first drop of an episode is logged at warn level, and so are
+    the drops whose count reaches a power of two.
+  - **Kept across a restart.** The pending set and the next `local_seq` are
+    kept in `limit-observations-backlog.json` in the state directory: written
+    atomically, mode `0600`, on the usage feed's schedule (when changed, at
+    most every 5 seconds), bounded like the pending set. The file holds
+    account names: it is never logged, and never copied into a test fixture.
+    At start the outbox posts the kept set first, in `local_seq` order,
+    before any new observation; a re-post of numbers the hub already
+    committed, with the same observation ids, is a replay the hub
+    acknowledges. On `SIGTERM` the outbox flushes once, for at most
+    5 seconds, and keeps the rest in the file.
+
 Every observation names the account the proxy actually injected for that
 response: `ProviderCredentialState.active_account_name` at the time the
 request was sent. After a failover (`proxy.rs`, where the next permitted
@@ -4801,6 +4855,18 @@ made so:
   snapshot comes from a list read and can differ from the upstream's (the
   hub failed in between), so a snapshot of another view is preceded by a
   `view`, and a `view` it already holds is not repeated.
+- **The outage's probe is light.** The background re-probe (1 s doubling to
+  30 s) asks `GET /api/v1/account-limits/sync/windows?changed_since=<the
+largest i64>`, the AL16 pull of the windows changed after the end of time,
+  never the list. It passes the same data credential and `account-limits`
+  grant as the list, so an answer still proves the reader may read, and the
+  hub answers it with one store query that matches no row. An outage is
+  often a slow hub, and a full list read per probe from every daemon
+  (about 0.4 a second on 2026-12-01, each abandoned after `hub-timeout`)
+  added to the queue that made it slow (OBS-M16's hub volume review). A
+  `2xx` ends the outage without its body being read; a `404` (a hub that
+  predates AL16) is probed with one list read instead; anything else keeps
+  the outage and backs off. A read that succeeds also ends it.
 - **A stream follows every read.** A stream still reading the hub turns to
   the fallback when any read of the same reader starts an outage, not only
   when its own connection fails: a hub that went away can leave the

@@ -237,6 +237,7 @@ fn test_item_for_reads_this_servers_items_only() {
             degraded: Vec::new(),
             backfill: None,
             unknown: 0,
+            cursor: None,
         },
         start,
     );

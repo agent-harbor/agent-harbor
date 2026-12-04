@@ -1143,8 +1143,8 @@ The first production integration is in place:
   writes only `ca.pem` to `--out-dir` for the child's trust environment
   (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
   exists, `ah` reads its key from the Keychain without a dialog and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key (decision Q108); the listener then signs with it, so
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
+  pipe that carries the key (decision Q108); the listener then signs with it, so
   agents that verify only against the system trust settings accept it, and
   falls back to a per-session CA with a warning when it does not permit a
   routed host. When `ah` cannot read the key it refuses the launch of such
@@ -2425,7 +2425,9 @@ the account, the window headers and the time. It reaches the live viewer, the
 Records are de-duplicated by provider request id, so a held, replayed or
 retried request is counted once. A stream cut before its final usage is
 counted from its first usage event (Anthropic `message_start`) plus output
-estimated from the streamed text, and marked estimated. _Why_: the cost and
+estimated from the streamed text, and marked estimated; a stream the agent
+cancels (it closes the connection, resets its HTTP/2 stream, or closes its
+WebSocket during a turn) is cut too, and still yields its record. _Why_: the cost and
 occupancy figures must not depend on the agent or on the proxy mode.
 _Observed_: a remote-proxy Claude Code session with one subagent call and one
 compaction delivers each record once, live.
@@ -2674,7 +2676,16 @@ compaction delivers each record once, live.
     proxies that send it; both go in one pin. The previous rule keeps a proxy
     that reaches an older hub from losing records, at the cost of the numbers.
   - **The hub** stores and forwards `seq` with the record and keeps no other
-    state for it.
+    state for it. On its session event stream the record carries `seq` and the
+    capture session that scopes it (`captureSessionId`), both copied from the
+    post's item (what a proxy put in those fields of the record itself is
+    replaced). The two are keys of the record's JSON form only, like
+    `contextWindowTokens`: the record's SSZ layout is frozen
+    ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union),
+    rule 2), and no SSZ path needs them, because the reader of the
+    numbers is the recorder, which takes the hub's JSON stream and passes on
+    only records and `gap` markers. The recording, the daemon and the live
+    view see no numbers.
   - **The reader**, per capture session:
     - a `seq` past the next one expected is a hole: it records the missing
       range and marks the session's figures partial (`source: gap`) from the
@@ -2686,7 +2697,11 @@ compaction delivers each record once, live.
       record, counts it once by its request id, and marks the figures partial
       from there, because it cannot tell what else was lost. It never drops a
       record for its `seq`.
-- **Reconnecting to the hub's stream**: the hub refuses the stream (`404`)
+- **Reconnecting to the hub's stream**: the hub decides that it does not
+  serve a session with at most one database read, so the refusals a
+  recorder's retries draw cost the hub little (M2f of the Status Row plan:
+  each refusal took four pooled connections, and on 2026-12-02 the fleet hub
+  answered about 1,270 slow ones an hour). The hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
   announces the capture session, and for a session it never serves. A stream
   it served ends when the hub restarts, or when a session with no row loses

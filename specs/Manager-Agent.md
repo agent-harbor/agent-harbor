@@ -420,6 +420,15 @@ enforce short, coalesced entries (2–6 lines) that invite the reader to follow 
 file paths, commit SHAs, milestone IDs, issue paths, and session IDs rather than
 summarizing full contents inline.
 
+The Manager is expected to have a thorough understanding of the specs of every project
+it manages, and that understanding makes it the agent best placed to change them. When the operator
+proposes a spec change, the Manager reads the specs the change touches, discusses
+the change with the operator from that understanding, and then makes the change
+itself. Its prompts carry a bias toward doing so. It delegates a spec change only
+when another agent clearly has better context for it, such as a session whose own
+implementation measured the facts the change rests on, and it then reads the
+delegated result before reporting it (operator, 2026-12-04).
+
 ### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
@@ -1987,6 +1996,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
 
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
+
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
 first main-loop request (it offers tools, and its last user turn carries no seed
@@ -2152,9 +2164,10 @@ agent (`manager.acp-command`).
   Otherwise it is the Manager model's ACP stdio command, which is how a normal
   session picks it.
 - agy's in-process fork needs a running agy instance, so it runs on that host
-  in this mode. ☐ Its `ForkConversation` agent is not built: an agy Manager in
-  this mode is refused at install, and the refusal is logged and shown by the
-  Manager status.
+  in this mode, as `AgyForkAgent` (`manager_acp_launch.rs`). Its process is
+  started with `--log-file` in the host's log directory, added to
+  `manager.acp-command` when that names none, because the fork reads the
+  language server's port from that log.
 - The selection is `manager_mode` in
   `crates/ah-rest-server/src/manager_fresh_spawn.rs`. The server reads the
   style as `ServerConfig::manager_agent_ui_style`; the daemon reads it from
@@ -2180,8 +2193,8 @@ operator can change it; the questions it raises for the operator are in
 (`crates/ah-rest-server/src/manager_acp_host.rs`, `LongLivedAcpHost`; ◐ its
 lifecycle is built and tested against doubles of the agent, the session
 recorder, the proxy's registry and the answer ledger. Their production
-implementations are `AhAgentStartStarter`, `AcpForkHostAgent` and
-`StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
+implementations are `AhAgentStartStarter`, `AcpForkHostAgent` (claude-code-acp),
+`AgyForkAgent` (agy) and `StateDirRegistry` (`manager_acp_launch.rs`), `StoreRecorder`
 (`manager_acp_recorder.rs`) and `CaptureDirLedger::acp()`. The install
 wiring is in `manager_fresh_spawn::install`, for the ACP mode above. ☐ None
 of this has run against a live claude-code-acp yet) starts the agent process,
@@ -2363,7 +2376,9 @@ which we should have suitable UI."
   and whose relation to its parent is `fork`, the relation an imported fork
   carries ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
   "Sub-agents and forks"). Its events are its own turn only: the evaluation's
-  prompt, the agent's updates and its turn end. The history it inherits is the
+  prompt, the agent's tool calls and their results (its ACP `tool_call` and
+  `tool_call_update` updates, converted as the server's ACP bridge converts
+  any agent's), its reply as one line, and its turn end. The history it inherits is the
   parent's, not replayed into it, so its reply is read from its events as any
   spawn's is (`ManagerSessionHost::events`), and the inbox and the activity
   state read it as any sub-session ([Session-Activity-States.md](Session-Activity-States.md)).

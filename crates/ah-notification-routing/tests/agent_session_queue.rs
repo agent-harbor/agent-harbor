@@ -1315,6 +1315,51 @@ async fn a_foreign_queue_write_wakes_its_sessions_waiters() {
     log.record("result=ok");
 }
 
+/// The daemon looks for queue rows other connections added once a second
+/// (`queue_signal::ForeignQueueWrites`), so the look must read only the rows
+/// past the last one it saw. Written plainly, SQLite answers its `GROUP BY
+/// org_id, session_id` from the covering index on those columns and walks
+/// every row of the queue to test `rowid > ?` on each: on bare-003, 2026-12-03,
+/// that look took up to 1 s, every second, and grew with the table, which no
+/// code prunes. Its plan must be a range on the rowid
+/// (<https://www.sqlite.org/eqp.html>).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_for_foreign_writes_reads_only_the_rows_past_the_last_seen() {
+    use ah_notification_routing::queue_signal::FOREIGN_ROWS_SQL;
+    let mut log = TestLog::new("agent-queue-foreign-writes-plan");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let pool = harness.store.pool().clone();
+    for n in 0..50 {
+        harness
+            .queue
+            .append(ORG, &format!("ses_{n}"), event(FINISHED, "a row"))
+            .await
+            .expect("append");
+    }
+    sqlx::query("ANALYZE").execute(&pool).await.expect("analyze");
+    let plan: Vec<String> = {
+        use sqlx::Row;
+        sqlx::query(&format!("EXPLAIN QUERY PLAN {FOREIGN_ROWS_SQL}"))
+            .bind(0_i64)
+            .fetch_all(&pool)
+            .await
+            .expect("explain the look")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    };
+    log.record(format!("plan={plan:?}"));
+    assert!(
+        plan.iter().any(|step| step.contains("INTEGER PRIMARY KEY (rowid>?)")),
+        "the look must be a range on the rowid; plan: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN agent_session_events")),
+        "the look must not walk the whole queue; plan: {plan:?}"
+    );
+    log.record("result=ok");
+}
+
 /// RA-M7a's foreign-write watch (`queue_signal::ForeignQueueWrites`) finds
 /// queue writes by rowid, which only grows while no row is deleted: SQLite
 /// without `AUTOINCREMENT` reuses the highest rowid once its row is gone

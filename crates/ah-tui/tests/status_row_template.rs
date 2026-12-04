@@ -199,17 +199,20 @@ fn post_record_row(table: &str, width: u16) -> String {
     .0
 }
 
-/// The default templates render the three groups of SVSB-AREQ14: the
-/// global shortcuts left, every built-in indicator centred in the WebUI's
-/// order (spend, context, halts prevented, changes recorded), the
-/// contextual shortcuts right, in the post-record viewer at 120 columns and
-/// the live recorder at 140.
+/// The default templates render the layout of SVSB-AREQ14 (M16, the
+/// operator's decision of 2026-12-02): the leader caption first in the live
+/// recorder, the shortcuts after it on the left (the post-record viewer's
+/// switch affordance docked after All shortcuts), every built-in indicator
+/// at the right gutter in the WebUI's order (spend, context, halts
+/// prevented, changes recorded), nothing centred; in the post-record viewer
+/// at 120 columns and the live recorder at 160. A user template with two
+/// spacers, such as the previous default, still centres its middle group.
 #[test]
-fn the_default_templates_render_the_rows_they_always_did() {
-    let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+fn the_default_templates_render_the_m16_layout_and_two_spacers_still_centre() {
+    let right = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
     assert_eq!(
         post_record_row("", 120),
-        laid_out3(120, HELP, &centre, SWITCH)
+        laid_out(120, &format!("{HELP}  {SWITCH}"), &right)
     );
     let mut live = native(
         SessionViewerMode::LiveRecording,
@@ -218,7 +221,13 @@ fn the_default_templates_render_the_rows_they_always_did() {
     );
     assert_eq!(
         row(&mut live, 160).0,
-        laid_out3(160, LIVE_SHORTCUTS, &centre, CAPTION)
+        laid_out(160, &format!("{CAPTION}  {LIVE_SHORTCUTS}"), &right)
+    );
+    let previous = "template = \"{help} {spacer} {model} {cost} {cost-rate} {context} {halts} \
+                    {changes} {shared} {spacer} {tools} {switch} {leader}\"";
+    assert_eq!(
+        post_record_row(previous, 120),
+        laid_out3(120, HELP, &right, SWITCH)
     );
 }
 
@@ -316,10 +325,10 @@ fn an_unknown_widget_rejects_the_template_and_names_it() {
         // The rest of the row is the default template's, laid out in the
         // room the notice leaves (each side keeps its gutter).
         let rest = &row[prefix.len()..];
-        let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+        let right = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
         assert_eq!(
             rest,
-            laid_out3(rest.width() as u16, HELP, &centre, SWITCH),
+            laid_out(rest.width() as u16, &format!("{HELP}  {SWITCH}"), &right),
             "{row:?}"
         );
     }
@@ -481,35 +490,43 @@ fn live_row_with_inbox(table: &str, width: u16) -> String {
     row(&mut vm, width).0
 }
 
-/// [`laid_out3`] as the cells show it: the bell is two columns wide, its
-/// second cell a blank symbol of its own.
-fn cells3(width: u16, left: &[&str], centre: &[&str], right: &str) -> String {
-    laid_out3(width, &left.join(DOT), &centre.join(DOT), right).replace('\u{1f514}', "\u{1f514} ")
+/// The live recorder's default row with an inbox (§ Layout, M16) as the
+/// cells show it: `caption` (none once the last leader command is gone) docked
+/// before the `left` shortcuts, the `right` indicators at the right gutter;
+/// the bell is two columns wide, its second cell a blank symbol of its own.
+fn cells2(width: u16, caption: &str, left: &[&str], right: &[&str]) -> String {
+    let left = left.join(DOT);
+    let left = if caption.is_empty() {
+        left
+    } else {
+        format!("{caption}  {left}")
+    };
+    laid_out(width, &left, &right.join(DOT)).replace('\u{1f514}', "\u{1f514} ")
 }
 
 /// The default priorities in their turn (SVSB-AREQ15): at 200 columns the
-/// three groups are whole; at 120 the labels have shortened and New
-/// conversation (20) has dropped; at 80 All shortcuts (40) has dropped too,
-/// and the caption with it, the last leader command gone (the live row has
-/// no switch, SVSB-AREQ4). The inbox widgets (90, 95) and every indicator
-/// stay; the indicators are centred in the free room at each width.
+/// row is whole; at 120 the labels have shortened and New conversation (20)
+/// has dropped; at 80 All shortcuts (40) has dropped too, and the caption
+/// with it, the last leader command gone (the live row has no switch,
+/// SVSB-AREQ4). The inbox widgets (90, 95) and every indicator stay; the
+/// indicators end at the right gutter at each width (M16).
 #[test]
 fn the_default_priorities_drop_in_their_turn_at_80_120_and_200_columns() {
     let centre_full = [COST, RATE, CONTEXT, HALTS, CHANGES];
     let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
     assert_eq!(
         live_row_with_inbox("", 200),
-        cells3(200, &[BELL, NEXT, NEW, HELP], &centre_full, CAPTION),
+        cells2(200, CAPTION, &[NEW, HELP, BELL, NEXT], &centre_full),
         "nothing dropped"
     );
     assert_eq!(
         live_row_with_inbox("", 120),
-        cells3(120, &[BELL, NEXT, HELP], &centre_compact, CAPTION_SHORT),
+        cells2(120, CAPTION_SHORT, &[HELP, BELL, NEXT], &centre_compact),
         "New conversation dropped"
     );
     assert_eq!(
         live_row_with_inbox("", 80),
-        cells3(80, &[BELL, NEXT], &centre_compact, ""),
+        cells2(80, "", &[BELL, NEXT], &centre_compact),
         "All shortcuts dropped too, the caption with the last leader command"
     );
 }
