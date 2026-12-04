@@ -633,6 +633,8 @@ introspection's. `server` is the catalog name (bounded by the catalog), and
 | `ah_hub_direct_sessions`                       | gauge       | `status`                                                                                  | hub       |
 | `ah_hub_direct_registrations_total`            | counter     | `outcome`, `reason`                                                                       | hub       |
 | `ah_hub_recording_appends_total`               | counter     | `outcome`, `reason`                                                                       | hub       |
+| `ah_hub_recording_seq_gaps_total`              | counter     | —                                                                                         | hub       |
+| `ah_hub_recording_seq_gap_frames_total`        | counter     | —                                                                                         | hub       |
 | `ah_hub_daemon_channels`                       | gauge       | —                                                                                         | hub       |
 | `ah_hub_executors`                             | gauge       | `presence`                                                                                | hub       |
 | `ah_hub_executor_connections_total`            | counter     | `outcome`, `reason`                                                                       | hub       |

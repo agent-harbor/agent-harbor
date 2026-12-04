@@ -1422,3 +1422,91 @@ async fn append_commits_are_grouped_body() {
     handle.abort();
     drop(db);
 }
+
+/// FHA-M5: an append whose first frame is past the session's next sequence
+/// number (its uploader dropped frames, or the server lost them) is still
+/// taken, and the gap is counted (`ah_hub_recording_seq_gaps_total`, and its
+/// frames in `ah_hub_recording_seq_gap_frames_total`) instead of being a
+/// silent hole; consecutive appends count nothing. The counters are the
+/// process's; nextest runs each test in its own process.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_after_a_gap_is_counted_and_a_consecutive_one_is_not() {
+    let mut log = TestLog::new("seq-gap");
+    let tmp = TempDir::new().expect("tempdir");
+    let (base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    register_session_for_recording(&db, "gap-session").await;
+    let client = Client::new();
+    let hub = ah_hub_metrics::hub();
+    let gaps = || hub.recording_seq_gaps_total.with(&[]).get();
+    let gap_frames = || hub.recording_seq_gap_frames_total.with(&[]).get();
+    let append = |seqs: std::ops::RangeInclusive<u32>| {
+        let records: Vec<Record> = seqs.clone().map(|seq| agent_record(seq, b"event")).collect();
+        let last = seqs.end().to_string();
+        let count = records.len().to_string();
+        (encode_frames(&records), last, count)
+    };
+
+    for range in [1..=3, 4..=5] {
+        let (body, last, count) = append(range);
+        let status = post_binary(
+            &client,
+            &base_url,
+            "gap-session",
+            body,
+            &[("X-AH-Last-Event-Seq", &last), ("X-AH-Frame-Count", &count)],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    log.record(format!(
+        "after consecutive appends: gaps={} frames={}",
+        gaps(),
+        gap_frames()
+    ));
+    assert_eq!(gaps(), 0, "consecutive appends count no gap");
+
+    // 6..=8 were never sent.
+    let (body, last, count) = append(9..=10);
+    let status = post_binary(
+        &client,
+        &base_url,
+        "gap-session",
+        body,
+        &[
+            ("X-AH-Last-Event-Seq", &last),
+            ("X-AH-Frame-Count", &count),
+            ("X-AH-Device-Id", "device-a"),
+        ],
+    )
+    .await;
+    log.record(format!(
+        "after the gap: status={status} gaps={} frames={}",
+        gaps(),
+        gap_frames()
+    ));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "an append after a gap is still taken"
+    );
+    assert_eq!(gaps(), 1);
+    assert_eq!(gap_frames(), 3);
+    assert!(
+        hub.render().contains("ah_hub_recording_seq_gaps_total 1"),
+        "the counter is on /metrics"
+    );
+
+    // Consecutive again: no more gaps.
+    let (body, last, count) = append(11..=12);
+    let status = post_binary(
+        &client,
+        &base_url,
+        "gap-session",
+        body,
+        &[("X-AH-Last-Event-Seq", &last), ("X-AH-Frame-Count", &count)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gaps(), 1);
+    handle.abort();
+}

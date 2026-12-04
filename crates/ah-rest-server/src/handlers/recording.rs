@@ -897,6 +897,9 @@ async fn persist_frames(
     let inferred_first_seq =
         inferred_first_frame_seq(request.expected_last_event_seq, batch.frame_count)
             .map_err(IntoResponse::into_response)?;
+    if let Some(first_seq) = inferred_first_seq {
+        record_seq_gap(session_id, request.device_id.as_deref(), hwm, first_seq);
+    }
     let mut persisted = PersistedFrames {
         written: 0,
         frame_count: batch.frame_count,
@@ -1439,6 +1442,43 @@ struct AppendRequest {
     frames: Bytes,
     expected_last_event_seq: Option<u64>,
     expected_frame_count: Option<usize>,
+    /// The uploading machine's device id (`X-AH-Device-Id`, sent by a
+    /// daemon's connected-server upload), for logs only.
+    device_id: Option<String>,
+}
+
+/// The `X-AH-Device-Id` header, when it is a short printable label (it is
+/// only logged).
+fn append_device_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() <= 128 && value.chars().all(|c| c.is_ascii_graphic()))
+        .map(str::to_string)
+}
+
+/// An append whose first frame is past `hwm + 1` skips sequence numbers: the
+/// uploader never sent them (it dropped them when its spool and its queue
+/// were full, or this server lost them). The append is still taken, as before;
+/// the gap is logged and counted, so it is never a silent hole
+/// (`specs/REST-Service/API.md`, recording append; FHA-M5).
+fn record_seq_gap(session_id: &str, device_id: Option<&str>, hwm: u64, first_seq: u64) {
+    let Some(expected) = hwm.checked_add(1).filter(|expected| first_seq > *expected) else {
+        return;
+    };
+    let frames = first_seq - expected;
+    warn!(
+        event = "recording_seq_gap",
+        session_id = %session_id,
+        device_id = device_id.unwrap_or("not reported"),
+        from_seq = expected,
+        to_seq = first_seq - 1,
+        frames,
+        "recording append: the upload skips sequence numbers the server never received"
+    );
+    let hub = ah_hub_metrics::hub();
+    hub.recording_seq_gaps_total.with(&[]).inc();
+    hub.recording_seq_gap_frames_total.with(&[]).add(frames);
 }
 
 /// A frame batch [`validate_length_prefixed_frames`] accepted.
@@ -1466,6 +1506,7 @@ fn parse_append_request(headers: &HeaderMap, body: Bytes) -> ServerResult<Append
             frames: body,
             expected_last_event_seq,
             expected_frame_count,
+            device_id: append_device_id(headers),
         });
     }
 
@@ -1485,6 +1526,7 @@ fn parse_append_request(headers: &HeaderMap, body: Bytes) -> ServerResult<Append
             frames: Bytes::from(frames),
             expected_last_event_seq: expected_last_event_seq.or(body_last_event_seq),
             expected_frame_count,
+            device_id: append_device_id(headers),
         });
     }
 

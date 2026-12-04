@@ -94,6 +94,9 @@ pub struct HubMetrics {
     // Active-session topics (HHP-M4).
     pub topic_history_only_total: Family<Counter>,
     pub topic_renumbers_total: Family<Counter>,
+    // Recording appends that skip sequence numbers (FHA-M5).
+    pub recording_seq_gaps_total: Family<Counter>,
+    pub recording_seq_gap_frames_total: Family<Counter>,
     pub topic_lagged_subscriptions_total: Family<Counter>,
     // The roster of active sessions (HHP-M3).
     pub roster_seed_fallbacks_total: Family<Counter>,
@@ -291,6 +294,19 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            recording_seq_gaps_total: Family::new(
+                "ah_hub_recording_seq_gaps_total",
+                "Recording appends whose first frame is past the session's next sequence \
+                 number: frames the uploader never sent (it dropped them, or the hub lost them).",
+                &[],
+                Counter::default,
+            ),
+            recording_seq_gap_frames_total: Family::new(
+                "ah_hub_recording_seq_gap_frames_total",
+                "Sequence numbers skipped by those appends.",
+                &[],
+                Counter::default,
+            ),
             topic_lagged_subscriptions_total: Family::new(
                 "ah_hub_topic_lagged_subscriptions_total",
                 "Topic subscribers told they lagged (slow consumers or a renumbered topic).",
@@ -451,6 +467,8 @@ impl HubMetrics {
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,
             &self.topic_renumbers_total,
+            &self.recording_seq_gaps_total,
+            &self.recording_seq_gap_frames_total,
             &self.topic_lagged_subscriptions_total,
             &self.roster_seed_fallbacks_total,
             &self.wait_facts_dropped_total,
