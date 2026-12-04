@@ -17682,8 +17682,7 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
         ChatOrgInstall, ChatOrgInstallError, ChatOrgInstallStore, CreateOrgInstallParams,
     };
     use ah_domain_types::telemetry_badge::{
-        BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
-        BadgePullRequestStatus,
+        BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus,
     };
     use ah_local_db::{BadgeLedgerStore, BadgeObserver};
     use ah_rest_server::badge_forge_webhook::{ForgeMergeEvent, github_merge, gitlab_merge};
@@ -18018,7 +18017,6 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
     let badge_pool = ah_local_db::connect_badge_service_pool(&request_url, &badge_role, 1)
         .await
         .expect("badge service pool");
-    let no_exclusions = BadgeOrgExclusions::default();
     for (user, org, fingerprint, forge, number, seen_head) in [
         (&alice, &org_a, &github_fingerprint, "github", 7, &head),
         (&alice, &org_a, &github_fingerprint, "github", 8, &head),
@@ -18031,7 +18029,6 @@ async fn hosted_chat_org_installs_are_org_scoped_and_serve_placement_info() {
                 &BadgeObserver {
                     user_id: user,
                     org_id: org,
-                    exclusions: &no_exclusions,
                 },
                 &BadgePullRequestObservation {
                     session_id: format!("s-{forge}-{number}-{suffix}"),

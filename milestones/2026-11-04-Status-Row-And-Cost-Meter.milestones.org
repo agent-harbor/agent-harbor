@@ -364,7 +364,7 @@
 
 ** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2e
    :END:
 
@@ -420,7 +420,9 @@
       status: passing (2026-12-03)
     - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
       description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
-      status: passing (2026-12-03): the recorder's feed already met it, =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs= =the_attempt_rate_against_a_refusing_hub_is_bounded=; no change was needed
+      file: =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs= (the feed's tests, with =the_attempt_rate_against_a_refusing_hub_is_bounded=)
+      status: passing 2026-12-04. The recorder's feed already met it (2026-12-03, =the_attempt_rate_against_a_refusing_hub_is_bounded=, 30 minutes of =404= and =403=). This test checks the exact form: =feed_records= against a real local hub (axum) and the real =RestClient=; the feed's waits run on a recorded clock. Ten minutes of =404= take at most 20 attempts, the steps grow past the minute and stay under the 5-minute cap. The hub then serves the session, and the very next attempt connects and passes the record on. Control: the same hub with a feed that retries every second takes about 600 attempts. Mutation "the refusal wait is a fixed second" is red (598 attempts in ten minutes).
+      vacuity_guard: at least 5 attempts in the window, each one answered by the hub (attempts = waits − 1), and the record arrives once the hub serves the session.
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
