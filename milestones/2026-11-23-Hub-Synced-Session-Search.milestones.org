@@ -216,6 +216,12 @@ never by a driver.
    has finished. The hub's history writes succeed again, and no
    =database is locked= or pool-timeout errors are in its log. Record the
    baseline: the database size, the blob store size and the hub's memory.
+   The hosts get the =ah= that sends =X-AH-Device-Id= and waits out a
+   =429= before, or together with, the hub build that carries the import
+   routes' request limits. An older =ah= sends no device header, so all
+   such hosts share one "unknown device" limit of 120 registrations a
+   minute and fail the sessions past it until their next hourly run
+   (Fleet-Session-Archive.md §3, "Hosts on an older =ah=").
 2. *m4 first.* The manager's shell run of
    =ah session import --upload --server macbook-2012= on m4 retries the
    2,909 refused sessions. The m4 row closes when that run reports no

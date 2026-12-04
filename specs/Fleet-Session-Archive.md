@@ -1198,6 +1198,15 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     as for any refused lookup. The internal test hook
     `_AH_TEST_IMPORT_RATE_LIMIT_RETRIES` lowers the 20 (never raises it), so
     a test reaches the bound without waiting 20 windows.
+  - **Hosts on an older `ah`.** An `ah` older than these limits sends no
+    `X-AH-Device-Id` header and does not wait out a `429`. Against a hub
+    that carries the limits, all such hosts share the tenant's "unknown
+    device" bucket, 120 registrations and 12 lookups a minute together.
+    Each registration past that ends its session `failed` with the `429`,
+    and the next hourly run retries it. Nothing is lost, but a backfill
+    from several such hosts stalls. The hosts should therefore get the `ah`
+    that sends the header before, or together with, the hub build that
+    carries the limits.
 
 ## 4. Index
 
