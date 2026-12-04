@@ -420,6 +420,15 @@ enforce short, coalesced entries (2–6 lines) that invite the reader to follow 
 file paths, commit SHAs, milestone IDs, issue paths, and session IDs rather than
 summarizing full contents inline.
 
+The Manager is expected to have a thorough understanding of the specs of every project
+it manages, and that understanding makes it the agent best placed to change them. When the operator
+proposes a spec change, the Manager reads the specs the change touches, discusses
+the change with the operator from that understanding, and then makes the change
+itself. Its prompts carry a bias toward doing so. It delegates a spec change only
+when another agent clearly has better context for it, such as a session whose own
+implementation measured the facts the change rests on, and it then reads the
+delegated result before reporting it (operator, 2026-12-04).
+
 ### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
 Active back-and-forth conversations remain sticky to their spawned Manager session
@@ -1986,6 +1995,9 @@ description?, timeout?}`. The calls of one step run in parallel and their result
   bootstrap's `toolu_agentharbor_monitor_`, which the fold removes. Seed turns are
   never folded: the Manager is meant to see the reads as its own tool use, holding
   the files' exact bytes.
+
+The proxy's rules as the launcher sees them (the three paragraphs below: which
+request gets which step, failure, what the launcher reads): _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the

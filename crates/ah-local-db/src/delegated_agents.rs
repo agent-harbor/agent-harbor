@@ -2145,7 +2145,7 @@ impl<'a> DelegatedAgentsStore<'a> {
 /// id, time, kind and session as the fingerprint that the event happened.
 ///
 /// It is the only UPDATE the audit log admits. The append-only triggers of
-/// migration `20261204000200_delegated_agent_postgres_stores` compare a new
+/// migration `20261204100100_delegated_agent_postgres_stores` compare a new
 /// payload with exactly this text (as bytes on SQLite, as JSON on PostgreSQL)
 /// and refuse any other change; a test checks that the SQLite trigger names
 /// this text.

@@ -730,7 +730,7 @@ present by default.
    marker `{"redacted":true}` while its id, time, kind and session stay
    as the fingerprint that the event happened. The store refuses any
    other change on both backends (a trigger, migration
-   `20261204000200_delegated_agent_postgres_stores`), so neither the
+   `20261204100100_delegated_agent_postgres_stores`), so neither the
    agent nor the operator can rewrite past entries.
 8. **Quota + cost gates** — `rate_outbound_per_*`,
    `rate_inbound_per_hour`, and `cost_budget_per_month_usd` fail

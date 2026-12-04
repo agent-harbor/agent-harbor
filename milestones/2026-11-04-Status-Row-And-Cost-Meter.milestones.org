@@ -364,7 +364,7 @@
 
 ** M2f: A reader sees every lost usage record, wherever it was lost (LRC-AREQ1)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2e
    :END:
 
@@ -383,8 +383,9 @@
 
 *** Verification
     - test_name: a_record_dropped_at_the_proxy_reaches_the_reader_as_a_gap
-      description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap.
-      status: pending
+      file: =crates/ah-cli/tests/usage_record_numbers_e2e.rs= (with =records_a_hub_lost_in_a_restart_reach_the_reader_as_a_gap= and the control =with_no_drop_the_reader_gets_every_record_and_no_gap=)
+      description: with a backlog of three items, five records of one capture session during a hub outage drop the two oldest; after the hub returns the reader's stream carries seq 3-5 and a gap marker for 1-2, and the session's figures are partial. Variant: the hub restarts holding records it took; the reader sees the hole. Control: with no drop the stream has seq 1-5 and no gap. End to end: the proxy's real =UsageForwarder= posting through its real =ServerClient=, the real hub (=RestHarness=), and the recorder's =HubUsageSource= feeding =LiveUsageFeed::offer_remote=; a byte-for-byte relay on the proxy's route makes the outage and reaches the restarted hub. Vacuity guards: the proxy counts exactly two =backlog_full= drops; an observer reads records 1-2 on the first hub before it restarts.
+      status: passing 2026-12-04; mutation "the hub forwards no number" red (the drop and the restart case; the control passes)
     - test_name: a_dropped_record_leaves_a_counted_hole
       file: =crates/llm-api-proxy= tests (selection-and-accounts, with LSM8-D16)
       description: records stamped 1-4 where the queue is full at record 2 and the hub answers the post holding record 4 with a final =4xx=; the posted =seq= values are 1 and 3, and =ah_llm_proxy_usage_feed_dropped_total= counts one =queue_full= and one =refused=. Control: with room and a =200=, 1-4 are posted and nothing is counted.
@@ -419,7 +420,9 @@
       status: passing (2026-12-03)
     - test_name: a_recorder_refused_with_404_backs_off_and_does_not_loop
       description: against a hub that answers =404= for a session, a recorder's feed makes at most the backoff's attempts in ten minutes (steps growing to 5 minutes), and connects within one wait once the hub serves the session. Control: a feed that loops shows one attempt per second.
-      status: passing (2026-12-03): the recorder's feed already met it, =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs= =the_attempt_rate_against_a_refusing_hub_is_bounded=; no change was needed
+      file: =crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs= (the feed's tests, with =the_attempt_rate_against_a_refusing_hub_is_bounded=)
+      status: passing 2026-12-04. The recorder's feed already met it (2026-12-03, =the_attempt_rate_against_a_refusing_hub_is_bounded=, 30 minutes of =404= and =403=). This test checks the exact form: =feed_records= against a real local hub (axum) and the real =RestClient=; the feed's waits run on a recorded clock. Ten minutes of =404= take at most 20 attempts, the steps grow past the minute and stay under the 5-minute cap. The hub then serves the session, and the very next attempt connects and passes the record on. Control: the same hub with a feed that retries every second takes about 600 attempts. Mutation "the refusal wait is a fixed second" is red (598 attempts in ten minutes).
+      vacuity_guard: at least 5 attempts in the window, each one answered by the hub (attempts = waits − 1), and the record arrives once the hub serves the session.
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
@@ -1281,7 +1284,7 @@
 
 ** M9e: Intent delivery to session viewers (INT-AREQ4, INT-AREQ7)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M9c
    :executor: nixos-ci-bare-002 (status-bar-q2@ah-status-row)
    :END:
@@ -1290,11 +1293,13 @@
 
    Governing text: Intents.md § Deciding, § The first intent forms (Open a session popup, Switch a session's account), § Where the layer runs ("Dispatch"); Handling-AH-URL-Scheme.md § The primary dashboard and § Intent delivery to session viewers; Session-Viewer-Status-Bar.md § Popups; the WebUI parity design (WPAR-AREQ1 to WPAR-AREQ4). WebUI work consults the TaskDetails Storybook stories first.
 
+   Status (2026-12-04): completed. Its verification passes: delivery to a viewer, the fallback and the confirmations, and end to end from an Extension. Landed: =42e8d2f7748c= (status-bar-m9e), =2194c0c6646b= and =9f27aa1b7851= (status-bar-m9e-item1 and -item1-tests), =f3ea4054707d=; the rest of status-bar-m9e-item1-tests is in the landing queue at =c73d51a257= and later. The end to end test from =os=, which needs =ah open <url>= and the =ah-url-handler=, moved to M9i (operator's decision, 2026-12-04).
+
 *** Deliverables
-    - [ ] 1. The viewer registry. Each session viewer (the live recorder's view, =ah session view=, =ah session attach=, the =.ahr= replay viewer) registers with the user's daemon like a dashboard (daemon-chosen id, peer-credential pid and uid, its own =processStartTime=, bound to its connection, renewed every 3 s), naming the session it shows and updating it when that changes.
-    - [ ] 2. Delivery. A decided session popup or account switch is delivered to the live viewers of its session, the most recently focused first (=delivered= or =no-viewer=); the viewer opens the popup, or its account popup with Switch Account's confirmation and =to= preselected, and its window is brought forward as a dashboard's is.
+    - [X] 1. The viewer registry. Each session viewer (the live recorder's view, =ah session view=, =ah session attach=, the =.ahr= replay viewer) registers with the user's daemon like a dashboard (daemon-chosen id, peer-credential pid and uid, its own =processStartTime=, bound to its connection, renewed every 3 s), naming the session it shows and updating it when that changes.
+    - [X] 2. Delivery (bringing the viewer's window forward is not covered by M9e's tests). A decided session popup or account switch is delivered to the live viewers of its session, the most recently focused first (=delivered= or =no-viewer=); the viewer opens the popup, or its account popup with Switch Account's confirmation and =to= preselected, and its window is brought forward as a dashboard's is.
     - [X] 3. The app's fallback (built on status-bar-m9e as eb2b2bed93, 2026-12-02: the task page reads =?panel=cost|context|account= and opens that popup; the parser and route tests pass, and the TaskDetails stories pass 86 of 87, the failing CardForkMode also failing on the base, issues/2026-12-02-card-fork-mode-story-play-test-fails-on-the-base-commit.org). With =no-viewer=, the app opens the session's task page at the matching panel through a new task-page parameter (=/tasks/<id>?panel=cost|context|account|version=).
-    - [ ] 4. Confirmations from =os=. A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
+    - [X] 4. Confirmations from =os= (the Electron app's part; the =ah open= part moved to M9i, 2026-12-04). A popup (with =intents.from-links.session-popup = "ask"=) or an account switch from a link asks in the viewer that will run it, or in the app with none, before anything is delivered (the 500 ms arming, the 60 s timeout, one open at a time); the Electron app and =ah open= decide with =ah-intents= (and its Electron mirror) and hand the intent on.
 
     Status note (2026-11-29): M9e is in progress, not completed. Its code is on
     =agents=, and its verification is partly evidenced: the daemon, lease and
@@ -1317,28 +1322,39 @@
     - test_name: the fallback and the confirmations
       file: Electron and WebUI tests
       description: With no viewer, the app opens the task page at the panel; a link with =session-popup = "ask"= asks first and delivers nothing on cancel or timeout.
-      status: pending
+      status: passing (2026-12-04, arch, on status-bar-m9e-item1-tests. Electron: =electron-app/tests/session-link-fallback.spec.ts= 4/4, the built app given a session link with no live viewer (the real =ah= answers =no-viewer=) opens =/tasks/<id>?panel=cost|context|account= and the page with no panel for =version=; =os-link-confirmation.spec.ts= 5/5 with =session-popup = "ask"= in the user's file: cancel and the 60 s timeout deliver nothing and leave the screen unchanged, a second link while it is open is refused, Confirm after the arming delay opens the panel; =session-intent.test.ts= 25/25. WebUI, in a browser against the mock REST server: =?panel=cost=, =?panel=context= (=status-row-parity-cost-context.spec.ts=) and =?panel=account= (=status-row-parity-account-switch.spec.ts=) open that popup with the page and no click, =?panel=version= opens none; =StatusRowAccountChip.test.tsx= 9/9)
       vacuity_guard: The confirmed link opens the panel.
       negative_control: A cancelled confirmation leaves the screen unchanged.
-    - test_name: end to end from =os=
-      file: tests for =ah-url-handler= and =ah open= against a running dashboard
-      description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
-      status: pending
-      vacuity_guard: The confirm path is also exercised and changes what the link names.
-      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
     - test_name: end to end from an Extension
-      file: a fixture Extension under =js-libs/plugin-host= tests and an =ah-tui= test with the real host and server
+      file: =crates/ah-rest-server/tests/plugin_intent_end_to_end.rs= (the real plugin host and server, the fixture Extension installed through the one install path, the HTTP routes, the viewer read from its per-viewer stream), with the refusal, update and protocol parts in the tests named below; merged with M9d's moved copy of this item (2026-12-04)
       description: (Moved from M9c, 2026-11-26, and from M9d to M9e by the manager, 2026-11-27: opening the popup needs M9e's delivery to the session viewer.) A fixture Extension granted =intent.session.open-popup= opens the cost popup from a widget click and through =ctx.intents.run=, and is refused =intent.account.switch= (=not-granted=, the 10-second notice, nothing changes); an update widening its request stays pending under =only-manual-update= and =auto-update-only-with-the-same-capabilities= as Extensions.md says; the new protocol minor is additive over every recorded minor.
-      status: pending
+      status: passing (2026-12-04, arch, on status-bar-m9e-item1-tests @ c73d51a257: =plugin_intent_end_to_end= 1/1, a granted click opens the cost popup in the viewer that shows the session, a refused click changes nothing, revoking the grant makes the next click refused; an unauthorised =intent.account.switch= is refused =not-granted= (=js-libs/plugin-host/tests/intents-run.test.ts=) with the notice and nothing opened (=ah-tui= =status_row_contributed_widgets::a_widgets_intent_without_a_grant_shows_the_notice_and_opens_nothing=); an update widening the request stays pending (=ah-rest-server= =extension_grants_routes::an_update_that_widens_the_intents_waits_unless_the_policy_extends_grants=, =ah-extensions= =intent_capabilities::an_update_that_widens_an_intent_scope_stays_pending_and_an_equal_one_installs=); the protocol minor is additive over every recorded minor (=ah-plugin-protocol= =x6_stabilization::test_minor_1_8_is_additive_over_every_recorded_minor=). Each 1/1. M9h's landing of the test: =cceb4f6bc916=)
       vacuity_guard: The granted click asserts the popup that opened.
       negative_control: Revoking the grant makes the next click refused.
 
-    - test_name: end to end from an Extension (M9d's verification, moved here)
-      file: an =ah-tui= test with the real plugin host and server, and a fixture Extension
-      description: A granted Extension's widget click opens the cost popup of the session's viewer, and a refused intent changes nothing. Written once M9d and M9f have landed, with no stub and no skip.
-      status: pending
-      vacuity_guard: The granted click asserts the popup that opened.
-      negative_control: Revoking the grant makes the next click refused.
+
+** M9i: ah open <url> and the ah-url-handler, end to end from the OS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9e
+   :executor: the M16 driver
+   :END:
+
+   Split out of M9e by the operator's decision of 2026-12-04: =ah open <url>= (Intents.md § Where intents come from) and the =ah-url-handler= (Handling-AH-URL-Scheme.md § OS Integrations) are not built, and they are specified work in their own right. M9e's verification "end to end from =os=" moved here unchanged; its status records what M9e's Electron tests already showed.
+
+   Governing text: Handling-AH-URL-Scheme.md; Intents.md § Deciding and § Open a session popup, "From =os=".
+
+*** Deliverables
+    - [ ] 1. =ah open <url>=: decides a link with =ah-intents= (origin =os=), confirms as Intents.md says, and hands the intent to the dashboard or the session's viewers.
+    - [ ] 2. The =ah-url-handler=: the small per-platform binary registered for =agent-harbor://= where the GUI is not installed.
+
+*** Verification
+    - test_name: end to end from =os=
+      file: tests for =ah-url-handler= and =ah open= against a running dashboard
+      description: (Moved from M9c, 2026-11-26.) The real URL handler given an action link shows the confirmation and changes nothing on cancel, on timeout, or while a second link arrives. A popup link opens the popup with no confirmation by default and asks with =session-popup = "ask"= in the user's file; ="open"= in a repository's =.agents/config.toml= does not turn that off and is reported by =ah config --explain-security=.
+      status: pending (2026-12-04, arch: =os-link-xdg-open.spec.ts= 1/1, a temporary HOME with an =xdg-mime= registration and =xdg-open= deliver an =agent-harbor://= session link to the app; =os-link-confirmation.spec.ts= 5/5, the confirmation changes nothing on cancel, on timeout, or while a second link arrives (refused as busy), and a popup link with no setting opens with no confirmation (the default, =open=). The repository layer: =ah-cli= =config_get_security_floor= 4/4, a repository's ="open"= does not turn off the user's ="ask"= (=ah config get= now prints the floored value; it printed the merged ="open"= before) and =ah config --explain-security= reports the repository's request as clamped. Open: =ah-url-handler= and =ah open= against a running dashboard, neither of which is built)
+      vacuity_guard: The confirm path is also exercised and changes what the link names.
+      negative_control: Cancel and timeout leave the session's account and the UI unchanged.
 
 ** M9h: Granted Extension intents reach the viewer, and M9d's end-to-end popup test
    :PROPERTIES:

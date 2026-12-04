@@ -3196,6 +3196,18 @@ test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
+# ── the hub against the real call engine (VCP-M1b) ────────────────────────
+# `vcp_m1b_engine_bridge_against_the_conductor` starts the voice prototypes'
+# conductor as a process (its Python, its cascade talker on local stubs), waits
+# for it to prepare a call while it rings, then answers and hangs up
+# (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org, VCP-M1b). The
+# conductor's start and the opening it makes take longer than the default 60 s
+# on a loaded host; 240 s holds them. The test is ignored by default (it needs
+# the conductor's venv), so this budget applies only when it is asked for.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=voice_engine_conductor)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
 # ── the remote traffic report's connection reuse (RA-M10) ─────────────────
 # `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's
 # agent idle for 60 s so the relay makes its four 15 s capture-log reads and a

@@ -47,7 +47,7 @@ use sqlx::{ConnectOptions as _, Row as _};
 
 /// The migration this file tests; the SQLite backfill test migrates to just
 /// below it first.
-const MIGRATION_VERSION: i64 = 20261204000200;
+const MIGRATION_VERSION: i64 = 20261204100100;
 
 /// The seven relations, in dependency order.
 const TABLES: [&str; 7] = [
@@ -731,7 +731,7 @@ async fn delegated_agent_tables_have_the_same_columns_on_both_backends() {
 fn the_sqlite_audit_trigger_names_the_stores_redaction_marker() {
     let migration = std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("migrations/20261204000200_delegated_agent_postgres_stores.up.sql"),
+            .join("migrations/20261204100100_delegated_agent_postgres_stores.up.sql"),
     )
     .expect("read the SQLite migration");
     assert!(

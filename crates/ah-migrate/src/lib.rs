@@ -902,7 +902,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   organization's workspace.
 ///
 /// The Delegated Agent Layer's relations (Delegated-Agent-Layer.md "Database
-/// schema"; migration `20261204000200_delegated_agent_postgres_stores`,
+/// schema"; migration `20261204100100_delegated_agent_postgres_stores`,
 /// FHA-M4), which a single-owner server on PostgreSQL reads and writes on its
 /// main database. No hosted path serves delegated agents yet, so none reads
 /// or writes them. The sessions, the audit log and the pending drafts carry
