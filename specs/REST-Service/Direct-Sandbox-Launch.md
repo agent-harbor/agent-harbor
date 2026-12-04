@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2026-10-14
 ---
 
-<!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost -->
+<!-- cspell:words GARM GOSTI JIT pgid starttime buildx Buildah buildkit initramfs vsock vhost runquota -->
 <!-- cspell:ignore conmon -->
 <!-- JJZCI is not a word: it is a fragment the tokenizer finds inside the
      base64 `cleanupToken` example below, so it is ignored here rather than
@@ -506,9 +506,9 @@ Signing rules:
   chars. Used for filtering and as owner tags (R1).
 - `sandbox` — the non-interactive subset of the `ah sandbox` options.
   Jobs always run in `static` mode with the escape hatch disabled
-  (`--no-escape`); dynamic mode is rejected. `[status:proposed]` It gains
+  (`--no-escape`); dynamic mode is rejected. `[status:approved]` It gains
   `dockerApi` (`--docker-api`), and an omitted `allowKvm` means `false` for a
-  job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusproposed)).
+  job (see [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved)).
 - `image`, `flavor` — substrate-specific (VM image / instance type); ignored by
   `local-sandbox` and rejected (`422`) when set for it.
 - `startingPoint` (optional) — start the job's workspace from an existing
@@ -611,12 +611,18 @@ or, resolved by the server at launch:
 What a starting point should _contain_ for a given kind of job is decided by the
 caller (the starting point's project and its `build-command`), not by this API.
 
-### Docker and KVM in a job `[status:proposed]`
+### Docker and KVM in a job `[status:approved]`
 
-> Proposed 2026-12-01, for the deliverable that makes every Linux CI runner a
-> sandbox job. Not yet approved. The mechanics are in
-> [Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusproposed)
-> and [§ 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusproposed).
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr), with per-container resource-governor leasing opt-in (a configured
+> admission program; RunQuota through the `runquota` preset). Proposed
+> 2026-12-01, for the deliverable that makes every Linux CI runner a sandbox
+> job. The mechanics and the operator's four answers (podman, a per-job
+> subordinate-id slice, the `docker-container` buildx driver only, a
+> container without `--memory` measured rather than capped) are in
+> [Local-Sandboxing-on-Linux § 23.1](../Sandboxing/Local-Sandboxing-on-Linux.md#231-a-docker-compatible-api-in-a-static-mode-sandbox-statusapproved)
+> and [§ 23.2](../Sandboxing/Local-Sandboxing-on-Linux.md#232-devkvm-in-a-static-mode-sandbox-statusapproved).
+> `allowKvm` is not offered until the host-`/dev` exposure is fixed
+> ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
 
 Today's container CI runners serve jobs that call `docker` (`pull`, `run`,
 `buildx build`, `compose`, sometimes `--privileged` with `/dev/fuse`) and jobs
@@ -927,4 +933,4 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 | ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)                                                   |
 | RESUME branch of R4                                            | not planned for v1                                                                                    |
 | `startingPoint` on launch (per-job branch of a starting point) | AH5 — implemented for `local-sandbox`; `vm`/`cloud-vm` reject it (image-backed layers not mapped yet) |
-| `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)    | proposed — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusproposed); not implemented        |
+| `dockerApi`, `allowKvm` hiding, manifest `features` (Linux)    | approved — [Docker and KVM in a job](#docker-and-kvm-in-a-job-statusapproved); not implemented        |

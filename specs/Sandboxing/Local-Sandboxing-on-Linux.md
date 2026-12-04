@@ -231,9 +231,11 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
 
-- `[status:proposed]` **A static‑mode sandbox delegates no cgroup subtree.**
+- `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
+  its container runtime.**
   - Its nested containers run without cgroup management (§5.4.1) and stay in
-    the workload's cgroup.
+    the workload's cgroup, unless a configured admission program places them
+    (§23.1).
   - It serves a Docker‑compatible API only when asked (§23.1).
   - `/dev/kvm` is reachable only with `--allow-kvm yes`, and hidden
     otherwise (§23.2).
@@ -528,12 +530,22 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Pre‑allow VM images dir; throttle via cgroups; keep snapshots in RW area.
 
-### 23.1 A Docker-compatible API in a static-mode sandbox `[status:proposed]`
+### 23.1 A Docker-compatible API in a static-mode sandbox `[status:approved]`
 
-> Proposed 2026-12-01, for the deliverable that makes every Linux CI runner a
-> sandbox job ([Direct-Sandbox-Launch § Docker and KVM in a job](../REST-Service/Direct-Sandbox-Launch.md#docker-and-kvm-in-a-job-statusproposed)).
-> Not yet approved. Nothing here is implemented, and the experiments it names
-> have not run.
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr), with per-container leasing opt-in. Proposed 2026-12-01, for the
+> deliverable that makes every Linux CI runner a sandbox job
+> ([Direct-Sandbox-Launch § Docker and KVM in a job](../REST-Service/Direct-Sandbox-Launch.md#docker-and-kvm-in-a-job-statusapproved)).
+> Nothing here is implemented, and the experiments it names have not run.
+> The operator's answers:
+>
+> 1. **Runtime:** `podman system service` (option (a) below).
+> 2. **Subordinate ids:** a per-job slice of the service user's
+>    `/etc/subuid` and `/etc/subgid` ranges, which the host's provisioning
+>    supplies.
+> 3. **buildx:** the `docker-container` driver only.
+> 4. **A container without `--memory`:** measured, not capped, when a
+>    resource governor admits containers (the `runquota` preset); with no
+>    admission program it stays within the job's bounds.
 
 CI jobs call the `docker` CLI: `docker pull` and `docker run`,
 `docker buildx build`, `docker compose`, sometimes `--privileged` with
@@ -828,9 +840,13 @@ overlay mounts live in its mount namespace and end with it.
 reachable. `pasta` and `slirp4netns` need `/dev/net/tun` for container
 networking. Everything else follows §23.2.
 
-### 23.2 `/dev/kvm` in a static-mode sandbox `[status:proposed]`
+### 23.2 `/dev/kvm` in a static-mode sandbox `[status:approved]`
 
-> Proposed 2026-12-01. Not yet approved.
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr). Proposed 2026-12-01. **Precondition:** `--allow-kvm` and a job's
+> `allowKvm` are not offered until the host-`/dev` exposure is fixed
+> ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)): until then a sandbox reaches `/dev/kvm`, and
+> other devices, whatever the flag says, so the flag would promise a
+> boundary that does not exist.
 
 **Today.** `ah sandbox` keeps the host's `/dev`. It hides only `/dev/mem`,
 `/dev/kmem`, `/dev/port` and, without `--allow-containers`, `/dev/fuse`.
