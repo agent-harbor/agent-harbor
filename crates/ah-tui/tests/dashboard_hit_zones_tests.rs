@@ -49,6 +49,7 @@ fn make_task_vm_with_state(id: &str, state: TaskState) -> TaskExecutionViewModel
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -128,6 +129,7 @@ fn make_arena_task_vm(id: &str) -> TaskExecutionViewModel {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let arena = ArenaTaskViewModel::maybe_from_agents(&task.agents, task.state);

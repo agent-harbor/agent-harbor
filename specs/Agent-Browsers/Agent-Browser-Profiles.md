@@ -44,6 +44,28 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
   refuses a device-bound (DBSC) session, so a `default` profile that also holds Google
   cookies can list `https://chatgpt.com` while its ChatGPT cookies stay on the other device.
   A profile that only lists the service is still used when no profile holds its cookies.
+- **Account capabilities (amended 2026-12-02).** Which profile is chosen should also depend
+  on what the request needs and what each profile's _account_ can do right now. A profile's
+  name says nothing reliable about its account: on 2026-12-02 two ChatGPT profiles named
+  after a work account and a second address were both signed in to a third, personal
+  account. The automation host therefore records what it observes in the profile's
+  `capabilities.json` (see "Account capabilities file" below): the account's e-mail and the
+  service's own plan name, read from the service's session endpoint on every run, and each
+  capability found missing (ChatGPT's Pro reasoning level, Claude answering "Usage limit
+  reached", Deep research absent from the menu) with its reason and a **cooldown**.
+  The cooldown defaults to six hours and is set by `AH_CAPABILITY_COOLDOWN_SECS`. When a
+  request needs a capability (`--deep-think`, `--deep-research`), selection ranks first the
+  profiles where it is **not** in cooldown, then applies the cookie and name rules above. A
+  profile whose cooldown has expired is eligible again: the next request that uses it is the
+  re-probe, and its outcome either lifts the record or renews the cooldown. A missing
+  capability is never an element-not-found failure: the adapter falls back to the highest
+  level the account offers and the result says so (`notices`, and the `model` header of
+  `ah ask`), or, with nothing to fall back to, fails with a typed `CapabilityUnavailable`
+  outcome that names the profile. _Status: the recording, the fallbacks and the typed
+  outcomes are implemented in the Electron automation host
+  (`electron-app/src/main/browser-automation/capability-cache.ts`); the selection side
+  (reading `capabilities.json` in `crates/ah-cli/src/provider_discovery.rs`, `offer_rank`,
+  and passing the requested capability into discovery) is not yet built._
 - Applications should fail fast on invalid names and print the resolved absolute path.
   Commands that enumerate the profiles directory rather than take a name
   (`ah credentials push`, `ah chat-history backfill --browser-profile all`) never drop a
@@ -63,6 +85,7 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
       safari/
       webkit/
     notes.md             # Optional, user-maintained
+    capabilities.json    # Optional, written by the automation host (account capabilities)
 ```
 
 Notes:
@@ -70,6 +93,48 @@ Notes:
 - Only `metadata.json` is required by this spec. Subdirectories under `browsers/` are optional and created on demand.
 - Data in these directories may contain secrets (cookies, tokens). Store them in user scope; do not commit to VCS.
 - Electron-based automation MAY use `<profile>/browsers/chromium` as its `userData` directory, allowing Electron and standalone Playwright sessions to share authentication state for the same profile.
+
+### Account capabilities file: `capabilities.json`
+
+Written by the automation host (never by hand), read by profile selection. Absent means
+nothing has been observed. Writes are atomic (temporary file, then rename) and the file is
+private to the user (mode 0600). A reader treats an unreadable file or an unknown
+`schemaVersion` as absent.
+
+```json
+{
+  "schemaVersion": 1,
+  "services": {
+    "chatgpt": {
+      "account": { "email": "a@example.test", "plan": "pro", "observedAt": "2026-12-02T12:00:00Z" },
+      "capabilities": {
+        "deep-think": {
+          "status": "unavailable",
+          "reason": "quota_exhausted",
+          "requested": "Pro",
+          "used": "Extra High",
+          "message": "ChatGPT \"Pro\" is unavailable: …",
+          "observedAt": "2026-12-02T12:00:00Z",
+          "cooldownUntil": "2026-12-02T18:00:00Z"
+        }
+      }
+    }
+  }
+}
+```
+
+- `services` is keyed by the automation provider id (`chatgpt`, `claude`, `gemini`, `grok`).
+- `account.plan` is the service's own plan name, verbatim (ChatGPT `account.planType` from
+  `/api/auth/session`: `free`, `plus`, `pro`, `promax`, …; Claude the chat organization's
+  `rate_limit_tier` from `/api/organizations`, e.g. `default_claude_max_20x`).
+- `capabilities` is keyed by the `ah ask` capability name (`deep-think`, `xthink`, `think`,
+  `deep-research`, or `chat` for a usage limit on plain replies). Only capabilities found
+  missing are listed; a run that used one successfully removes its entry.
+- `reason` is `not_offered` (the plan does not include it), `quota_exhausted` (included but
+  not selectable now: OpenAI documents Pro models as "temporarily unavailable until the
+  allowance resets"), or `usage_limit` (the account cannot answer at all). A `superseded`
+  notice (the service retired the feature and a successor was used, e.g. Gemini's Deep
+  Think) is reported to the user but not recorded, since it says nothing about the account.
 
 ### Metadata File: `metadata.json` (Schema v1, v2)
 

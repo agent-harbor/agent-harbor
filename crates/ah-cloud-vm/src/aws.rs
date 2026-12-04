@@ -79,6 +79,11 @@ use crate::aws_images::{
     plain_base_name_prefix, select_plain_base_image_at,
 };
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
+use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
+use crate::aws_session::{
+    AwsCredentialConfig, AwsSessionContext, CredentialSelection, ResolvedCredentialSource,
+    SessionMinter,
+};
 use crate::carrier::{BootstrapCarrier, choose_carrier};
 use crate::creds::{CloudCredentials, CredentialSource, CredentialsError};
 use crate::images::{ImageQuery, ImageRecord, resolve_image_ref};
@@ -167,6 +172,9 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     "require-imdsv2",
     "associate-public-ip",
     "plain-base-ah-binary",
+    // A nested table read by `AwsCredentialConfig::from_config_table`
+    // (`[cloud.aws.credential]`), not a launch parameter.
+    "credential",
 ];
 
 impl AwsLaunchOptions {
@@ -317,6 +325,17 @@ pub struct AwsEc2Config {
     pub launch: AwsLaunchOptions,
     /// How long before expiry temporary credentials are resolved again.
     pub credential_refresh_margin: Duration,
+    /// `[cloud.aws.credential]`: which credential source the adapter uses
+    /// and its parameters. The default (no table) is
+    /// [`CredentialSelection::ContractDefault`]: the vault credential when
+    /// the vault holds it, else the labelled legacy chain
+    /// ([`AwsEc2Orchestrator::from_credential_config`]).
+    pub credential: AwsCredentialConfig,
+    /// The context the adapter's own sessions are minted for (run id and
+    /// session name); `None` generates one when the adapter is built. A
+    /// launch through a shared adapter mints with its own context instead
+    /// ([`AwsEc2Orchestrator::for_launch`]).
+    pub session: Option<AwsSessionContext>,
 }
 
 impl Default for AwsEc2Config {
@@ -327,6 +346,8 @@ impl Default for AwsEc2Config {
             tag_prefix: "ah-vm-".to_string(),
             launch: AwsLaunchOptions::default(),
             credential_refresh_margin: DEFAULT_REFRESH_MARGIN,
+            credential: AwsCredentialConfig::default(),
+            session: None,
         }
     }
 }
@@ -339,6 +360,14 @@ pub struct AwsEc2Orchestrator {
     region_override: Option<String>,
     config: AwsEc2Config,
     http: reqwest::blocking::Client,
+    /// The minter of a minted-session adapter
+    /// ([`Self::from_session_credentials`]), from which
+    /// [`Self::for_launch`] derives each launch's own; `None` on the legacy
+    /// chain and with fixed credentials.
+    minter: Option<Arc<SessionMinter>>,
+    /// The credential source this adapter resolved
+    /// ([`Self::from_credential_config`]); `None` with fixed credentials.
+    credential_source: Option<ResolvedCredentialSource>,
 }
 
 /// One instance of a `DescribeInstances` response.
@@ -392,6 +421,8 @@ impl AwsEc2Orchestrator {
             region_override: None,
             config,
             http,
+            minter: None,
+            credential_source: None,
         })
     }
 
@@ -432,14 +463,181 @@ impl AwsEc2Orchestrator {
     /// environment and the shared files), so a host without AWS still reports
     /// the adapter as not configured. The chain itself runs on the first
     /// request.
+    ///
+    /// No vault is given, so a configuration with no `[cloud.aws.credential]`
+    /// table resolves to the labelled legacy chain, and the two vault sources
+    /// are refused (see [`Self::from_credential_config`]).
     pub fn from_environment(env: AwsEnvironment, config: AwsEc2Config) -> Result<Self, VmError> {
-        let provider = AwsCredentialProvider::lazy(
-            env,
-            CredentialSource::Auto,
-            config.credential_refresh_margin,
-        )
-        .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        Self::from_credential_config(env, config, None)
+    }
+
+    /// Construct the orchestrator for `config.credential`, applying the
+    /// compatibility rule of `credential.source`
+    /// ([`AwsCredentialConfig::resolve_source`], the manager's decision of
+    /// 2026-11-27): a configured source is used as configured; with no
+    /// `[cloud.aws.credential]` table, the vault credential
+    /// (`vault-static-key`) wins whenever `store` holds a credential of kind
+    /// `aws-provisioner`, whatever its name, and only otherwise does the
+    /// legacy chain run, under the [`crate::aws_session::LEGACY_AMBIENT_LABEL`]
+    /// label. Which vault credential is chosen is
+    /// [`crate::aws_provisioner::find_provisioner_credential`]'s rule: the
+    /// only one of the kind, else the one `credential.vault-name` pins; with
+    /// several and no pin the adapter is not built, and the error names them.
+    ///
+    /// The resolved source is logged (a warning for a source that mints no
+    /// session) and kept for [`Self::credential_source`]. Construction
+    /// performs no network I/O. To learn the kinds it opens the vault's AWS
+    /// service credentials and parses only their name, service and kind; no
+    /// secret is kept.
+    pub fn from_credential_config(
+        env: AwsEnvironment,
+        mut config: AwsEc2Config,
+        store: Option<Arc<dyn ProvisionerStore>>,
+    ) -> Result<Self, VmError> {
+        let vault_holds_credential = match (&config.credential.selection, &store) {
+            (CredentialSelection::ContractDefault, Some(store)) => {
+                let chosen = find_provisioner_credential(
+                    store.as_ref(),
+                    config.credential.vault_name.as_deref(),
+                )
+                .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+                // Pin the choice, so the minter loads the credential that
+                // decided the source.
+                let holds = chosen.is_some();
+                if holds {
+                    config.credential.vault_name = chosen;
+                }
+                holds
+            }
+            _ => false,
+        };
+        let resolved = config.credential.resolve_source(vault_holds_credential);
+        let mut orchestrator = match resolved {
+            ResolvedCredentialSource::Session(source) => {
+                config.credential.selection = CredentialSelection::Session(source);
+                Self::from_session_credentials(env, config, store)?
+            }
+            ResolvedCredentialSource::Legacy(source) => Self::legacy_chain(env, config, source)?,
+            ResolvedCredentialSource::LegacyAmbient => {
+                Self::legacy_chain(env, config, CredentialSource::Auto)?
+            }
+        };
+        orchestrator.credential_source = Some(resolved);
+        orchestrator.log_credential_source(None);
+        Ok(orchestrator)
+    }
+
+    /// The legacy chain of [`crate::aws_credentials`]: no session is minted.
+    fn legacy_chain(
+        env: AwsEnvironment,
+        config: AwsEc2Config,
+        source: CredentialSource,
+    ) -> Result<Self, VmError> {
+        let provider = AwsCredentialProvider::lazy(env, source, config.credential_refresh_margin)
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
         Self::with_provider(Arc::new(provider), config)
+    }
+
+    /// The credential source this adapter resolved; `None` for an adapter
+    /// over fixed credentials ([`Self::new`], [`Self::with_provider`]).
+    pub fn credential_source(&self) -> Option<ResolvedCredentialSource> {
+        self.credential_source
+    }
+
+    /// Log the resolved credential source, for the adapter (`launch` is
+    /// `None`) or for one launch. The `credential_source` field is the stable
+    /// name of [`ResolvedCredentialSource::label`]; a source that mints no
+    /// session is a warning, since it does not meet AWC-AREQ2.
+    pub fn log_credential_source(&self, launch: Option<&str>) {
+        let Some(resolved) = self.credential_source else {
+            return;
+        };
+        let launch = launch.unwrap_or("-");
+        if resolved.mints_sessions() {
+            tracing::info!(
+                credential_source = resolved.label(),
+                launch,
+                "AWS credential source"
+            );
+        } else {
+            tracing::warn!(
+                credential_source = resolved.label(),
+                launch,
+                "AWS credential source mints no STS session and is not narrowed to the run \
+                 (AWC-AREQ2); `ah cloud aws doctor` fails it"
+            );
+        }
+    }
+
+    /// Construct the orchestrator over a **minted session**
+    /// ([`crate::aws_session`]): the configured `credential.source` mints a
+    /// one-hour STS session named after the launch and narrowed to its run
+    /// tag, on the first request and again before it expires. `store` is the
+    /// unlocked vault the `vault-static-key` and `roles-anywhere` sources read
+    /// their long-lived material from; it is held only for minting.
+    ///
+    /// Construction performs no network I/O and reads no secret; it fails
+    /// when the configuration cannot work (a vault source with no vault).
+    pub fn from_session_credentials(
+        env: AwsEnvironment,
+        config: AwsEc2Config,
+        store: Option<Arc<dyn ProvisionerStore>>,
+    ) -> Result<Self, VmError> {
+        let CredentialSelection::Session(source) = config.credential.selection else {
+            return Err(VmError::OperationFailed(
+                "aws creds: credential.source selects the legacy chain, not a minted session"
+                    .to_string(),
+            ));
+        };
+        let context = config.session.clone().unwrap_or_else(AwsSessionContext::generate);
+        let minter = SessionMinter::new(source, config.credential.clone(), context, env, store)
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        let minter = Arc::new(minter);
+        let provider = minter.clone().provider(config.credential_refresh_margin);
+        let mut orchestrator = Self::with_provider(Arc::new(provider), config)?;
+        orchestrator.minter = Some(minter);
+        orchestrator.credential_source = Some(ResolvedCredentialSource::Session(source));
+        Ok(orchestrator)
+    }
+
+    /// Whether this adapter mints STS sessions
+    /// ([`Self::from_session_credentials`]); `false` on the legacy chain and
+    /// with fixed credentials, where [`Self::for_launch`] changes nothing.
+    pub fn mints_sessions(&self) -> bool {
+        self.minter.is_some()
+    }
+
+    /// The adapter for one launch (AWC-AREQ2: "a one-hour STS session per
+    /// launch"). On a minted-session adapter it shares this one's
+    /// configuration, region and HTTP client and has its own credentials:
+    /// a session named after `context`'s session and narrowed to its run id,
+    /// minted on its first request. The daemon builds one adapter and shares
+    /// it between launches, so each launch calls this with its own context
+    /// and makes its calls through the result.
+    ///
+    /// On the legacy chain and with fixed credentials there is no session to
+    /// name or narrow, and the result shares this adapter's credentials.
+    /// Performs no network I/O and reads no secret.
+    pub fn for_launch(&self, context: AwsSessionContext) -> Result<Self, VmError> {
+        let creds = match &self.minter {
+            Some(minter) => {
+                let launch = minter
+                    .for_launch(context.clone())
+                    .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+                Arc::new(Arc::new(launch).provider(self.config.credential_refresh_margin))
+            }
+            None => self.creds.clone(),
+        };
+        let mut config = self.config.clone();
+        config.session = Some(context);
+        Ok(Self {
+            creds,
+            region_override: self.region_override.clone(),
+            config,
+            http: self.http.clone(),
+            minter: self.minter.clone(),
+            credential_source: self.credential_source,
+        })
     }
 
     /// Resolve an AH base image reference (the CLI's `default` sentinel or an
@@ -910,6 +1108,8 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             region_override: Some(region.to_string()),
             config: self.config.clone(),
             http: self.http.clone(),
+            minter: self.minter.clone(),
+            credential_source: self.credential_source,
         };
         regional.delete_image(image)
     }

@@ -1,0 +1,1141 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The rules of `[agent-config]` that a JSON Schema cannot state: item names,
+//! prompt-template placeholders, permission-rule syntax, neutral tool names,
+//! hook matchers, and the "exactly one of" and "required with" constraints.
+//!
+//! [`layer_faults`] checks one configuration layer and returns one fault per
+//! problem, each naming the dotted key it is about and never quoting a value
+//! (the configuration loader's rule: a configuration value may be a secret). The
+//! loader turns them into `config_core::LayerFault`s, so a broken layer is
+//! reported with its scope, its file and the key, the same way a schema failure
+//! is (`specs/Configuration.md` § "A layer that does not load").
+//!
+//! The grammar each check implements is specified in
+//! `specs/Shared-Agent-Configuration/Commands.md` (names, the template
+//! language), `Subagents.md` (neutral tool names), `Permissions.md` (rule
+//! syntax) and `Hooks.md` (events and matchers).
+
+use std::collections::BTreeSet;
+
+use super::schema::{
+    AgentConfigSection, CommandEntry, HookEntry, McpServerEntry, McpTransport, RuleApply,
+    RuleEntry, SkillEntry, SubagentEntry,
+};
+use super::{AGENT_CONFIG_SECTION, NamedEntry};
+
+/// The neutral tool names (`specs/Shared-Agent-Configuration/Subagents.md`
+/// § Neutral tool names), besides the `mcp:<server>[:<tool>]` forms.
+pub const NEUTRAL_TOOLS: &[&str] = &[
+    "read",
+    "search",
+    "edit",
+    "write",
+    "shell",
+    "web-fetch",
+    "web-search",
+    "subagent",
+    "skill",
+    "todo",
+];
+
+/// The neutral tools a permission rule may give a pattern to
+/// (`Permissions.md` § Rule syntax).
+pub const PATTERN_TOOLS: &[&str] = &["shell", "read", "edit", "write", "web-fetch"];
+
+/// The longest part of an item name (`Commands.md` § Keys).
+pub const MAX_NAME_PART_LEN: usize = 64;
+
+/// A neutral tool name, parsed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum NeutralTool {
+    /// One of [`NEUTRAL_TOOLS`].
+    Builtin(&'static str),
+    /// `mcp:<server>` (every tool of the server) or `mcp:<server>:<tool>`.
+    Mcp {
+        /// The server's name.
+        server: String,
+        /// The tool, or every tool when absent.
+        tool: Option<String>,
+    },
+}
+
+impl std::fmt::Display for NeutralTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Builtin(name) => f.write_str(name),
+            Self::Mcp { server, tool: None } => write!(f, "mcp:{server}"),
+            Self::Mcp {
+                server,
+                tool: Some(tool),
+            } => write!(f, "mcp:{server}:{tool}"),
+        }
+    }
+}
+
+/// Parse a neutral tool name: one of [`NEUTRAL_TOOLS`], `mcp:<server>` or
+/// `mcp:<server>:<tool>`.
+pub fn parse_neutral_tool(text: &str) -> Result<NeutralTool, String> {
+    if let Some(builtin) = NEUTRAL_TOOLS.iter().find(|name| **name == text) {
+        return Ok(NeutralTool::Builtin(builtin));
+    }
+    if let Some(rest) = text.strip_prefix("mcp:") {
+        let (server, tool) = match rest.split_once(':') {
+            Some((server, tool)) => (server, Some(tool)),
+            None => (rest, None),
+        };
+        validate_name_part(server).map_err(|problem| format!("MCP server name: {problem}"))?;
+        if let Some(tool) = tool {
+            validate_mcp_tool_name(tool)?;
+        }
+        return Ok(NeutralTool::Mcp {
+            server: server.to_string(),
+            tool: tool.map(str::to_string),
+        });
+    }
+    Err(format!(
+        "`{text}` is not a neutral tool name (one of {}, `mcp:<server>` or \
+         `mcp:<server>:<tool>`)",
+        NEUTRAL_TOOLS.join(", ")
+    ))
+}
+
+/// An MCP tool name: ASCII letters, digits, `_`, `-` and `.`, 1–128 characters
+/// (the MCP specification leaves the alphabet to the server; these are the
+/// characters every surveyed agent accepts in a qualified tool name).
+fn validate_mcp_tool_name(tool: &str) -> Result<(), String> {
+    if tool.is_empty() || tool.len() > 128 {
+        return Err("an MCP tool name is 1 to 128 characters".to_string());
+    }
+    if !tool.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')) {
+        return Err(
+            "an MCP tool name holds only ASCII letters, digits, `_`, `-` and `.`".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// A permission rule, parsed (`Permissions.md` § Rule syntax).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PermissionRule {
+    /// The tool the rule is about.
+    pub tool: NeutralTool,
+    /// The pattern in parentheses, or `None` for a bare tool (every call).
+    pub pattern: Option<String>,
+}
+
+/// Parse `<tool>(<pattern>)` or a bare `<tool>`.
+///
+/// Only `shell`, `read`, `edit`, `write` and `web-fetch` take a pattern; a
+/// `web-fetch` pattern is `domain:<host-glob>`. The pattern runs from the first
+/// `(` to the final `)`, so a shell pattern may itself contain parentheses.
+pub fn parse_permission_rule(text: &str) -> Result<PermissionRule, String> {
+    let Some(open) = text.find('(') else {
+        return Ok(PermissionRule {
+            tool: parse_neutral_tool(text)?,
+            pattern: None,
+        });
+    };
+    let Some(inner) = text[open + 1..].strip_suffix(')') else {
+        return Err(
+            "the rule is not well formed: a pattern is written `<tool>(<pattern>)`, ending in `)`"
+                .to_string(),
+        );
+    };
+    let tool = parse_neutral_tool(&text[..open])?;
+    let NeutralTool::Builtin(name) = &tool else {
+        return Err(
+            "the rule gives an MCP tool a pattern; write `mcp:<server>` or `mcp:<server>:<tool>`"
+                .to_string(),
+        );
+    };
+    if !PATTERN_TOOLS.contains(name) {
+        return Err(format!(
+            "`{name}` takes no pattern; only {} do",
+            PATTERN_TOOLS.join(", ")
+        ));
+    }
+    if inner.trim().is_empty() {
+        return Err(format!(
+            "the rule has an empty pattern; write the bare tool `{name}` for every call"
+        ));
+    }
+    if *name == "web-fetch" {
+        let host = inner
+            .strip_prefix("domain:")
+            .ok_or_else(|| "a web-fetch pattern is `domain:<host-glob>`".to_string())?;
+        if host.is_empty()
+            || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '*'))
+        {
+            return Err(
+                "the web-fetch host glob holds only letters, digits, `-`, `.` and `*`".to_string(),
+            );
+        }
+    }
+    Ok(PermissionRule {
+        tool,
+        pattern: Some(inner.to_string()),
+    })
+}
+
+/// Match `text` against a glob of `*` (any run, possibly empty) and `?` (one
+/// character). Used for hook matchers over neutral tool names.
+pub fn glob_matches(glob: &str, text: &str) -> bool {
+    fn go(glob: &[char], text: &[char]) -> bool {
+        match glob.split_first() {
+            None => text.is_empty(),
+            Some(('*', rest)) => (0..=text.len()).any(|skip| go(rest, &text[skip..])),
+            Some(('?', rest)) => !text.is_empty() && go(rest, &text[1..]),
+            Some((c, rest)) => text.first() == Some(c) && go(rest, &text[1..]),
+        }
+    }
+    let glob: Vec<char> = glob.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    go(&glob, &text)
+}
+
+/// Validate a hook `matcher`: a neutral tool name, or a glob over them
+/// (`*`, `edit`, `web-*`, `mcp:github:*`).
+///
+/// A glob that is not under `mcp:` must match at least one built-in neutral
+/// tool, so a misspelled matcher (`Bash`, `edti*`) is refused rather than
+/// silently matching nothing.
+pub fn validate_hook_matcher(matcher: &str) -> Result<(), String> {
+    if matcher.is_empty() {
+        return Err("an empty matcher matches nothing; omit it to match every tool".into());
+    }
+    let has_glob = matcher.contains(['*', '?']);
+    if !has_glob {
+        return parse_neutral_tool(matcher).map(|_| ());
+    }
+    if let Some(rest) = matcher.strip_prefix("mcp:") {
+        if rest.is_empty()
+            || !rest.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '*' | '?')
+            })
+        {
+            return Err(format!(
+                "`{matcher}`: an MCP matcher is `mcp:<server-glob>` or `mcp:<server-glob>:<tool-glob>`"
+            ));
+        }
+        return Ok(());
+    }
+    if NEUTRAL_TOOLS.iter().any(|tool| glob_matches(matcher, tool))
+        || glob_matches(matcher, "mcp:x")
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{matcher}` matches no neutral tool name ({})",
+            NEUTRAL_TOOLS.join(", ")
+        ))
+    }
+}
+
+/// One part of an item name: lowercase ASCII letters, digits and `-`, 1–64
+/// characters.
+pub fn validate_name_part(part: &str) -> Result<(), String> {
+    if part.is_empty() || part.len() > MAX_NAME_PART_LEN {
+        return Err(format!(
+            "`{part}` is not a valid name: each part is 1 to {MAX_NAME_PART_LEN} characters"
+        ));
+    }
+    if !part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        return Err(format!(
+            "`{part}` is not a valid name: use lowercase ASCII letters, digits and `-`"
+        ));
+    }
+    Ok(())
+}
+
+/// A command name: name parts separated by `:` (`review`, `git:commit`).
+pub fn validate_command_name(name: &str) -> Result<(), String> {
+    name.split(':').try_for_each(validate_name_part)
+}
+
+/// A subagent, rule, skill or MCP server name: one name part (no `:`).
+pub fn validate_item_name(name: &str) -> Result<(), String> {
+    if name.contains(':') {
+        return Err(format!(
+            "`{name}` is not a valid name: only command names may be namespaced with `:`"
+        ));
+    }
+    validate_name_part(name)
+}
+
+/// A command argument name: `[a-z][a-z0-9_]*`.
+pub fn validate_argument_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{name}` is not a valid argument name: use `[a-z][a-z0-9_]*`"
+        ))
+    }
+}
+
+/// An environment variable name: `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn validate_env_name(name: &str) -> Result<(), String> {
+    let mut chars = name.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{name}` is not a valid environment variable name: use `[A-Za-z_][A-Za-z0-9_]*`"
+        ))
+    }
+}
+
+/// An agent, as the `--agent` option spells it (`claude`, `codex`,
+/// `cursor-cli`, …): anything `AgentSoftware::from_str_flexible` accepts.
+pub fn validate_agent_name(name: &str) -> Result<(), String> {
+    if ah_domain_types::AgentSoftware::from_str_flexible(name).is_some() {
+        Ok(())
+    } else {
+        Err(format!("`{name}` is not an agent Agent Harbor launches"))
+    }
+}
+
+/// A hook `id`: `[A-Za-z0-9._-]+`, as `[[branch.ensure-privileged-session-prerequisites]]`
+/// ids are.
+pub fn validate_hook_id(id: &str) -> Result<(), String> {
+    if !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{id}` is not a valid hook id: use ASCII letters, digits, `.`, `_` and `-`"
+        ))
+    }
+}
+
+/// A workspace-relative path or glob: not absolute, no `..` component.
+fn validate_workspace_relative(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("an empty path".to_string());
+    }
+    if path.starts_with('/') || path.starts_with('\\') || path.starts_with('~') {
+        return Err("the path is not relative to the workspace root".to_string());
+    }
+    if path.as_bytes().get(1) == Some(&b':') {
+        return Err("the path is a drive path, not relative to the workspace root".to_string());
+    }
+    if path.split(['/', '\\']).any(|component| component == "..") {
+        return Err("the path leaves the workspace through `..`".to_string());
+    }
+    Ok(())
+}
+
+/// The placeholder kinds a template uses: its **feature set**
+/// (`Commands.md` § Template language). A command reaches an agent only when
+/// the agent supports every feature in the set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TemplateFeatures {
+    /// `$ARGUMENTS`.
+    pub arguments: bool,
+    /// `$1`…`$9` or a named argument.
+    pub positional: bool,
+    /// `!{<command>}`: shell expansion, security-critical.
+    pub shell: bool,
+    /// `@{<path>}`: a file's contents.
+    pub file: bool,
+}
+
+impl TemplateFeatures {
+    /// Whether the template uses no placeholder at all, so the arguments are
+    /// appended after a blank line.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What [`analyse_template`] found in a valid template.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TemplateAnalysis {
+    /// The feature set.
+    pub features: TemplateFeatures,
+    /// The text of each `!{…}`, in order.
+    pub shell_commands: Vec<String>,
+    /// The path of each `@{…}`, in order.
+    pub file_paths: Vec<String>,
+    /// The highest positional argument the template reads (0 when none).
+    pub max_position: usize,
+}
+
+/// Where a placeholder scan runs: the template's own text, or the inside of a
+/// `!{…}` block, where an unknown `$NAME` is the shell's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanContext {
+    Template,
+    Shell,
+    FilePath,
+}
+
+/// Check a prompt template and report its feature set.
+///
+/// The grammar (`Commands.md` § Template language):
+///
+/// - `$$` is a literal `$`;
+/// - `$ARGUMENTS`, `$1`…`$9` and `$<name>` for a name in `arguments` are
+///   placeholders; any other `$<identifier>`, `$0` and `$10` are refused, as is
+///   a `$` followed by anything else;
+/// - inside `!{…}` an unknown `$<identifier>` (and a `$` before anything else)
+///   is the shell's and passes through unchanged, so `!{echo $HOME}` works;
+/// - `!{` and `@{` each need a matching `}`; braces nest inside them, so
+///   `!{awk '{print}' f}` is one block;
+/// - an `@{…}` path is relative to the workspace root and does not leave it.
+///
+/// `arguments` is the command's `arguments` list.
+pub fn analyse_template(text: &str, arguments: &[String]) -> Result<TemplateAnalysis, String> {
+    let mut analysis = TemplateAnalysis::default();
+    scan(text, arguments, ScanContext::Template, &mut analysis)?;
+    Ok(analysis)
+}
+
+fn scan(
+    text: &str,
+    arguments: &[String],
+    context: ScanContext,
+    analysis: &mut TemplateAnalysis,
+) -> Result<(), String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '$' => i = scan_dollar(&chars, i, arguments, context, analysis)?,
+            c @ ('!' | '@')
+                if context == ScanContext::Template && chars.get(i + 1) == Some(&'{') =>
+            {
+                let (inner, next) = block(&chars, i + 2)
+                    .ok_or_else(|| format!("unbalanced `{c}{{`: no matching `}}` closes it"))?;
+                if inner.trim().is_empty() {
+                    return Err(format!("an empty `{c}{{}}` block"));
+                }
+                if c == '!' {
+                    analysis.features.shell = true;
+                    scan(&inner, arguments, ScanContext::Shell, analysis)?;
+                    analysis.shell_commands.push(inner);
+                } else {
+                    analysis.features.file = true;
+                    validate_workspace_relative(inner.trim())
+                        .map_err(|problem| format!("`@{{…}}`: {problem}"))?;
+                    scan(&inner, arguments, ScanContext::FilePath, analysis)?;
+                    analysis.file_paths.push(inner);
+                }
+                i = next;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// The text of a `{`-opened block starting at `start` (just after the `{`),
+/// with nested braces balanced, and the index after its closing `}`.
+fn block(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut depth = 1usize;
+    for (offset, c) in chars[start..].iter().enumerate() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end = start + offset;
+                    return Some((chars[start..end].iter().collect(), end + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scan the placeholder at `chars[at] == '$'`; returns the index after it.
+fn scan_dollar(
+    chars: &[char],
+    at: usize,
+    arguments: &[String],
+    context: ScanContext,
+    analysis: &mut TemplateAnalysis,
+) -> Result<usize, String> {
+    let shell = context == ScanContext::Shell;
+    match chars.get(at + 1) {
+        Some('$') => Ok(at + 2),
+        Some(c) if c.is_ascii_digit() => {
+            let digits: String =
+                chars[at + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+            let position: usize = digits.parse().unwrap_or(0);
+            if digits.len() == 1 && (1..=9).contains(&position) {
+                analysis.features.positional = true;
+                analysis.max_position = analysis.max_position.max(position);
+                Ok(at + 2)
+            } else if shell {
+                Ok(at + 1 + digits.len())
+            } else {
+                Err(format!(
+                    "`${digits}` is not a placeholder: positional arguments are `$1` to `$9`"
+                ))
+            }
+        }
+        Some(c) if c.is_ascii_alphabetic() || *c == '_' => {
+            let identifier: String = chars[at + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .collect();
+            let next = at + 1 + identifier.chars().count();
+            if identifier == "ARGUMENTS" {
+                analysis.features.arguments = true;
+                Ok(next)
+            } else if let Some(index) = arguments.iter().position(|name| *name == identifier) {
+                analysis.features.positional = true;
+                analysis.max_position = analysis.max_position.max(index + 1);
+                Ok(next)
+            } else if shell {
+                Ok(next)
+            } else {
+                let named = if arguments.is_empty() {
+                    "no names: the command sets no `arguments`".to_string()
+                } else {
+                    format!("the names in `arguments`: {}", arguments.join(", "))
+                };
+                Err(format!(
+                    "unknown placeholder `${identifier}` (the placeholders are `$ARGUMENTS`, \
+                     `$1` to `$9`, `$$`, and {named})"
+                ))
+            }
+        }
+        _ if shell => Ok(at + 1),
+        _ => Err("a lone `$` is not a placeholder; write `$$` for a literal `$`".to_string()),
+    }
+}
+
+/// The problems of one layer's `[agent-config]` section, as `(dotted key,
+/// problem)` pairs; empty when the layer has no section or the section is
+/// sound.
+///
+/// A section that does not deserialize is left to the schema validator, which
+/// already names the key and the reason; this reports only what the schema
+/// cannot say.
+pub fn layer_faults(layer: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(section) = layer.get(AGENT_CONFIG_SECTION) else {
+        return Vec::new();
+    };
+    match serde_json::from_value::<AgentConfigSection>(section.clone()) {
+        Ok(section) => section_faults(&section),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The problems of one typed section (see [`layer_faults`]).
+pub fn section_faults(section: &AgentConfigSection) -> Vec<(String, String)> {
+    let mut faults = Faults::default();
+    for (name, entry) in &section.commands {
+        command_faults(&mut faults, name, entry);
+    }
+    let instructions = &section.instructions;
+    if let Some(text) = &instructions.text {
+        faults.nonempty("instructions.text", text);
+    }
+    for (index, file) in instructions.files.iter().flatten().enumerate() {
+        faults.nonempty(&format!("instructions.files.{index}"), file);
+    }
+    for (name, entry) in &section.rules {
+        rule_faults(&mut faults, name, entry);
+    }
+    for (name, entry) in &section.skills {
+        skill_faults(&mut faults, name, entry);
+    }
+    for (name, entry) in &section.mcp_servers {
+        mcp_server_faults(&mut faults, name, entry);
+    }
+    for (name, entry) in &section.subagents {
+        subagent_faults(&mut faults, name, entry);
+    }
+    hook_faults(&mut faults, &section.hooks);
+    let permissions = &section.permissions;
+    for (list, rules) in [
+        ("allow", &permissions.allow),
+        ("ask", &permissions.ask),
+        ("deny", &permissions.deny),
+    ] {
+        for (index, rule) in rules.iter().flatten().enumerate() {
+            if let Err(problem) = parse_permission_rule(rule) {
+                faults.push(format!("permissions.{list}.{index}"), problem);
+            }
+        }
+    }
+    for (agent, settings) in &section.agents {
+        if let Err(problem) = validate_agent_name(agent) {
+            faults.push(format!("agents.{agent}"), problem);
+        }
+        if let Some(model) = &settings.model {
+            faults.nonempty(&format!("agents.{agent}.model"), model);
+        }
+    }
+    for (tier, models) in [
+        ("fast", &section.model_tiers.fast),
+        ("balanced", &section.model_tiers.balanced),
+        ("strongest", &section.model_tiers.strongest),
+    ] {
+        for (agent, model) in models.iter().flatten() {
+            let key = format!("model-tiers.{tier}.{agent}");
+            if let Err(problem) = validate_agent_name(agent) {
+                faults.push(key.clone(), problem);
+            }
+            faults.nonempty(&key, model);
+        }
+    }
+    for name in section.env.keys() {
+        if let Err(problem) = validate_env_name(name) {
+            faults.push(format!("env.{name}"), problem);
+        }
+    }
+    for (index, pattern) in section.context.ignore.iter().flatten().enumerate() {
+        faults.nonempty(&format!("context.ignore.{index}"), pattern);
+    }
+    if let Some(status_line) = &section.ui.status_line {
+        if status_line.first().is_none_or(|program| program.trim().is_empty()) {
+            faults.push(
+                "ui.status-line".into(),
+                "the status line command needs a program as its first element".into(),
+            );
+        }
+    }
+    faults.into_inner()
+}
+
+/// Faults keyed under `agent-config.`.
+#[derive(Default)]
+struct Faults(Vec<(String, String)>);
+
+impl Faults {
+    fn push(&mut self, key: String, problem: String) {
+        self.0.push((format!("{AGENT_CONFIG_SECTION}.{key}"), problem));
+    }
+
+    fn nonempty(&mut self, key: &str, value: &str) {
+        if value.trim().is_empty() {
+            self.push(key.to_string(), "the value is empty".to_string());
+        }
+    }
+
+    fn agents(&mut self, key: &str, agents: &Option<Vec<String>>) {
+        for (index, agent) in agents.iter().flatten().enumerate() {
+            if let Err(problem) = validate_agent_name(agent) {
+                self.push(format!("{key}.agents.{index}"), problem);
+            }
+        }
+    }
+
+    /// Exactly one of two file-reference keys.
+    fn exactly_one(
+        &mut self,
+        key: &str,
+        (a, a_value): (&str, &Option<String>),
+        (b, b_value): (&str, &Option<String>),
+    ) {
+        match (a_value, b_value) {
+            (Some(_), Some(_)) => self.push(
+                key.to_string(),
+                format!("set exactly one of `{a}` and `{b}`, not both"),
+            ),
+            (None, None) => self.push(
+                key.to_string(),
+                format!("a definition needs `{a}` or `{b}`"),
+            ),
+            (Some(value), None) => self.nonempty(&format!("{key}.{a}"), value),
+            (None, Some(value)) => self.nonempty(&format!("{key}.{b}"), value),
+        }
+    }
+
+    fn description(&mut self, key: &str, description: &Option<String>) {
+        match description {
+            None => self.push(key.to_string(), "a definition needs a `description`".into()),
+            Some(text) if text.trim().is_empty() => {
+                self.push(format!("{key}.description"), "the value is empty".into())
+            }
+            Some(text) if text.contains('\n') => self.push(
+                format!("{key}.description"),
+                "the description is one line".into(),
+            ),
+            Some(_) => {}
+        }
+    }
+
+    fn into_inner(self) -> Vec<(String, String)> {
+        self.0
+    }
+}
+
+fn command_faults(faults: &mut Faults, name: &str, entry: &CommandEntry) {
+    let key = format!("commands.{name}");
+    if let Err(problem) = validate_command_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    faults.description(&key, &entry.description);
+    faults.exactly_one(
+        &key,
+        ("prompt", &entry.prompt),
+        ("prompt-file", &entry.prompt_file),
+    );
+    let arguments = entry.arguments.clone().unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        // Lowercase only, so no argument can shadow `$ARGUMENTS`.
+        if let Err(problem) = validate_argument_name(argument) {
+            faults.push(format!("{key}.arguments.{index}"), problem);
+        }
+        if !seen.insert(argument) {
+            faults.push(
+                format!("{key}.arguments.{index}"),
+                format!("`{argument}` is named twice"),
+            );
+        }
+    }
+    if arguments.len() > 9 {
+        faults.push(
+            format!("{key}.arguments"),
+            "at most nine arguments can be named (`$1` to `$9`)".into(),
+        );
+    }
+    if let Some(prompt) = &entry.prompt {
+        if let Err(problem) = analyse_template(prompt, &arguments) {
+            faults.push(format!("{key}.prompt"), problem);
+        }
+    }
+    if let Some(subagent) = &entry.subagent {
+        if let Err(problem) = validate_item_name(subagent) {
+            faults.push(format!("{key}.subagent"), problem);
+        }
+    }
+    if let Some(model) = &entry.model {
+        faults.nonempty(&format!("{key}.model"), model);
+    }
+    faults.agents(&key, &entry.agents);
+}
+
+fn rule_faults(faults: &mut Faults, name: &str, entry: &RuleEntry) {
+    let key = format!("rules.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    faults.exactly_one(&key, ("text", &entry.text), ("file", &entry.file));
+    let apply = entry.apply.unwrap_or(RuleApply::Always);
+    match (&entry.paths, apply) {
+        (None, RuleApply::Paths) => faults.push(
+            format!("{key}.paths"),
+            "`apply = \"paths\"` needs `paths`".into(),
+        ),
+        (Some(paths), RuleApply::Paths) => {
+            if paths.is_empty() {
+                faults.push(format!("{key}.paths"), "`paths` is empty".into());
+            }
+            for (index, path) in paths.iter().enumerate() {
+                if let Err(problem) = validate_workspace_relative(path) {
+                    faults.push(format!("{key}.paths.{index}"), problem);
+                }
+            }
+        }
+        (Some(_), _) => faults.push(
+            format!("{key}.paths"),
+            "`paths` applies only with `apply = \"paths\"`".into(),
+        ),
+        (None, _) => {}
+    }
+    if matches!(apply, RuleApply::ModelDecision | RuleApply::Manual) {
+        faults.description(&key, &entry.description);
+    }
+    faults.agents(&key, &entry.agents);
+}
+
+fn skill_faults(faults: &mut Faults, name: &str, entry: &SkillEntry) {
+    let key = format!("skills.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    match &entry.path {
+        None => faults.push(key, "a definition needs a `path`".into()),
+        Some(path) => faults.nonempty(&format!("{key}.path"), path),
+    }
+}
+
+fn mcp_server_faults(faults: &mut Faults, name: &str, entry: &McpServerEntry) {
+    let key = format!("mcp-servers.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    match entry.transport {
+        None => faults.push(key.clone(), "a definition needs a `type`".into()),
+        Some(McpTransport::Stdio | McpTransport::Local) => {
+            match &entry.command {
+                None => faults.push(key.clone(), "a `stdio` server needs a `command`".into()),
+                Some(command) => faults.nonempty(&format!("{key}.command"), command),
+            }
+            if entry.url.is_some() || entry.headers.is_some() {
+                faults.push(
+                    key.clone(),
+                    "`url` and `headers` belong to `http` and `sse` servers".into(),
+                );
+            }
+        }
+        Some(McpTransport::Http | McpTransport::Sse) => {
+            match &entry.url {
+                None => faults.push(
+                    key.clone(),
+                    "an `http` or `sse` server needs a `url`".into(),
+                ),
+                Some(url) if !(url.starts_with("https://") || url.starts_with("http://")) => faults
+                    .push(
+                        format!("{key}.url"),
+                        "the URL's scheme is `http` or `https`".into(),
+                    ),
+                Some(_) => {}
+            }
+            if entry.command.is_some() || entry.args.is_some() {
+                faults.push(
+                    key.clone(),
+                    "`command` and `args` belong to `stdio` servers".into(),
+                );
+            }
+        }
+    }
+    for variable in entry.env.iter().flat_map(|env| env.keys()) {
+        if let Err(problem) = validate_env_name(variable) {
+            faults.push(format!("{key}.env.{variable}"), problem);
+        }
+    }
+}
+
+fn subagent_faults(faults: &mut Faults, name: &str, entry: &SubagentEntry) {
+    let key = format!("subagents.{name}");
+    if let Err(problem) = validate_item_name(name) {
+        faults.push(key.clone(), problem);
+    }
+    if entry.is_toggle() {
+        return;
+    }
+    faults.description(&key, &entry.description);
+    faults.exactly_one(
+        &key,
+        ("prompt", &entry.prompt),
+        ("prompt-file", &entry.prompt_file),
+    );
+    for (list, tools) in [
+        ("tools", &entry.tools),
+        ("disallowed-tools", &entry.disallowed_tools),
+    ] {
+        for (index, tool) in tools.iter().flatten().enumerate() {
+            if let Err(problem) = parse_neutral_tool(tool) {
+                faults.push(format!("{key}.{list}.{index}"), problem);
+            }
+        }
+    }
+    if entry.max_turns == Some(0) {
+        faults.push(
+            format!("{key}.max-turns"),
+            "the turn limit is at least 1".into(),
+        );
+    }
+    for (list, names) in [
+        ("skills", &entry.skills),
+        ("mcp-servers", &entry.mcp_servers),
+    ] {
+        for (index, item) in names.iter().flatten().enumerate() {
+            if let Err(problem) = validate_item_name(item) {
+                faults.push(format!("{key}.{list}.{index}"), problem);
+            }
+        }
+    }
+    if let Some(model) = &entry.model {
+        faults.nonempty(&format!("{key}.model"), model);
+    }
+    faults.agents(&key, &entry.agents);
+}
+
+fn hook_faults(faults: &mut Faults, hooks: &[HookEntry]) {
+    let mut ids = BTreeSet::new();
+    for (index, entry) in hooks.iter().enumerate() {
+        let key = format!("hooks.{index}");
+        if let Some(id) = &entry.id {
+            if let Err(problem) = validate_hook_id(id) {
+                faults.push(format!("{key}.id"), problem);
+            }
+            if !ids.insert(id.clone()) {
+                faults.push(
+                    format!("{key}.id"),
+                    format!("`{id}` is the id of another entry in this layer"),
+                );
+            }
+        }
+        if entry.is_toggle() {
+            if entry.id.is_none() {
+                faults.push(
+                    key,
+                    "an entry that only sets `enabled` needs the `id` of the entry it changes"
+                        .into(),
+                );
+            }
+            continue;
+        }
+        let Some(event) = entry.event else {
+            faults.push(key.clone(), "a hook needs an `event`".into());
+            continue;
+        };
+        match &entry.command {
+            None => faults.push(key.clone(), "a hook needs a `command`".into()),
+            Some(command) if super::hook_command_is_empty(command) => {
+                faults.push(format!("{key}.command"), "the command is empty".into())
+            }
+            Some(_) => {}
+        }
+        if let Some(matcher) = &entry.matcher {
+            if !event.is_tool_event() {
+                faults.push(
+                    format!("{key}.matcher"),
+                    "a matcher applies only to the tool events (pre-tool-use, post-tool-use, \
+                     post-tool-use-failure, permission-request)"
+                        .into(),
+                );
+            } else if let Err(problem) = validate_hook_matcher(matcher) {
+                faults.push(format!("{key}.matcher"), problem);
+            }
+        }
+        if entry.timeout_secs == Some(0) {
+            faults.push(
+                format!("{key}.timeout-secs"),
+                "the timeout is at least 1 second".into(),
+            );
+        }
+        faults.agents(&key, &entry.agents);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn template_feature_sets() {
+        let analysis = analyse_template("Review $file. Focus: $focus.", &args(&["file", "focus"]))
+            .expect("valid");
+        assert_eq!(
+            analysis.features,
+            TemplateFeatures {
+                positional: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(analysis.max_position, 2);
+
+        let analysis = analyse_template(
+            "Summarise:\n!{git log --oneline origin/agents..HEAD}\n@{docs/x.md} $ARGUMENTS",
+            &[],
+        )
+        .expect("valid");
+        assert!(analysis.features.shell && analysis.features.file && analysis.features.arguments);
+        assert!(!analysis.features.positional);
+        assert_eq!(
+            analysis.shell_commands,
+            ["git log --oneline origin/agents..HEAD"]
+        );
+        assert_eq!(analysis.file_paths, ["docs/x.md"]);
+
+        let plain = analyse_template("No placeholders, costs $$5.", &[]).expect("valid");
+        assert!(plain.features.is_empty());
+    }
+
+    #[test]
+    fn template_refusals() {
+        for (template, needle) in [
+            ("Review $file", "unknown placeholder `$file`"),
+            ("Review $Focus", "unknown placeholder `$Focus`"),
+            ("$0", "`$0` is not a placeholder"),
+            ("$10", "`$10` is not a placeholder"),
+            ("costs $ 5", "lone `$`"),
+            ("end $", "lone `$`"),
+            ("!{git status", "unbalanced `!{`"),
+            ("!{awk '{print}' f", "unbalanced `!{`"),
+            ("@{README.md", "unbalanced `@{`"),
+            ("!{   }", "empty `!{}`"),
+            ("@{/etc/passwd}", "not relative"),
+            ("@{../secret}", "leaves the workspace"),
+            ("!{echo $1 $nope_named}", ""),
+        ] {
+            let result = analyse_template(template, &[]);
+            if needle.is_empty() {
+                assert!(result.is_ok(), "{template}: {result:?}");
+            } else {
+                let error = result.expect_err(template);
+                assert!(error.contains(needle), "{template}: {error}");
+            }
+        }
+        // Inside a shell block the shell's own variables pass through, and
+        // nested braces balance.
+        let analysis = analyse_template("!{awk '{print $NF}' $HOME/x} and $1", &[]).expect("valid");
+        assert!(analysis.features.shell && analysis.features.positional);
+    }
+
+    #[test]
+    fn names() {
+        for good in ["review", "git:commit", "a-1", &"x".repeat(64)] {
+            assert!(validate_command_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "Review",
+            "",
+            "git:",
+            ":x",
+            "a_b",
+            "a.b",
+            &"x".repeat(65),
+            "a b",
+        ] {
+            assert!(validate_command_name(bad).is_err(), "{bad}");
+        }
+        assert!(validate_item_name("git:commit").is_err());
+        assert!(validate_argument_name("file_2").is_ok());
+        for bad in ["2file", "File", "", "a-b"] {
+            assert!(validate_argument_name(bad).is_err(), "{bad}");
+        }
+        assert!(validate_env_name("_A1").is_ok());
+        assert!(validate_env_name("1A").is_err());
+        assert!(validate_agent_name("claude").is_ok());
+        assert!(validate_agent_name("cursor-cli").is_ok());
+        assert!(validate_agent_name("not-an-agent").is_err());
+    }
+
+    #[test]
+    fn rules_and_tools() {
+        for good in [
+            "shell(git push*)",
+            "shell(echo (a) b)",
+            "read(**/.env)",
+            "edit",
+            "web-fetch(domain:*.example.com)",
+            "mcp:github",
+            "mcp:github:create_issue",
+            "todo",
+        ] {
+            assert!(parse_permission_rule(good).is_ok(), "{good}");
+        }
+        for (bad, needle) in [
+            ("Bash(git status)", "not a neutral tool name"),
+            ("search(*.rs)", "takes no pattern"),
+            ("shell()", "empty pattern"),
+            ("shell(git", "ending in `)`"),
+            ("web-fetch(example.com)", "domain:"),
+            ("mcp:github:x(y)", "MCP tool a pattern"),
+            ("mcp:GitHub", "MCP server name"),
+        ] {
+            let error = parse_permission_rule(bad).expect_err(bad);
+            assert!(error.contains(needle), "{bad}: {error}");
+        }
+        for good in ["*", "edit", "web-*", "mcp:github:*", "mcp:*"] {
+            assert!(validate_hook_matcher(good).is_ok(), "{good}");
+        }
+        for bad in ["Bash", "edti*", ""] {
+            assert!(validate_hook_matcher(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn section_level_faults_name_their_keys() {
+        let section: AgentConfigSection = toml::from_str(
+            r#"
+[commands.review]
+description = "x"
+prompt = "a"
+prompt-file = "b"
+
+[commands.off]
+enabled = false
+
+[rules.r]
+text = "t"
+apply = "paths"
+
+[rules.m]
+file = "m.md"
+apply = "manual"
+
+[skills.s]
+required = true
+
+[mcp-servers.web]
+type = "http"
+command = "x"
+url = "ftp://x"
+
+[subagents.sa]
+description = "d"
+prompt = "p"
+tools = ["Read"]
+max-turns = 0
+
+[[hooks]]
+event = "stop"
+matcher = "edit"
+command = []
+
+[[hooks]]
+enabled = false
+
+[permissions]
+deny = ["Bash(rm)"]
+
+[env]
+"1X" = "y"
+"#,
+        )
+        .expect("parses");
+        let faults = section_faults(&section);
+        let keys: Vec<&str> = faults.iter().map(|(key, _)| key.as_str()).collect();
+        for expected in [
+            "agent-config.commands.review",
+            "agent-config.rules.r.paths",
+            "agent-config.rules.m",
+            "agent-config.skills.s",
+            "agent-config.mcp-servers.web",
+            "agent-config.mcp-servers.web.url",
+            "agent-config.subagents.sa.tools.0",
+            "agent-config.subagents.sa.max-turns",
+            "agent-config.hooks.0.command",
+            "agent-config.hooks.0.matcher",
+            "agent-config.hooks.1",
+            "agent-config.permissions.deny.0",
+            "agent-config.env.1X",
+        ] {
+            assert!(
+                keys.contains(&expected),
+                "{expected} missing from {faults:#?}"
+            );
+        }
+        assert!(
+            !keys.iter().any(|key| key.starts_with("agent-config.commands.off")),
+            "a toggle needs no definition: {faults:#?}"
+        );
+    }
+}

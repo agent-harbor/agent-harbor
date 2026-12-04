@@ -191,7 +191,7 @@ export function CpuProfile(props: CpuProfileProps): JSX.Element {
         width={box().w}
         height={box().h}
         viewBox={`0 0 ${box().w} ${box().h}`}
-        class="block overflow-visible focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active"
+        class="block overflow-visible focus-ring"
         {...(props.interactive
           ? {
               tabindex: '0',

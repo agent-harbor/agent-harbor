@@ -397,3 +397,150 @@ export function passedOnQuestionExample(
     links: { self: '', respond: '' },
   };
 }
+
+/**
+ * Related options (specs/Agent-Feedback.md § "Related options"): one
+ * `options` request asking several questions whose options require choices in
+ * other questions. `tree` is a two-question tree with a follow-up question one
+ * level deeper; `matrix` is two questions in which every option of the second
+ * requires options of the first, so they are drawn as a grid with the cells
+ * that cannot be chosen greyed out.
+ */
+export function relatedOptionsExample(
+  kind: 'tree' | 'matrix',
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem {
+  const common = {
+    taskId,
+    sessionId,
+    type: 'options' as const,
+    status: 'pending' as const,
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+  if (kind === 'tree') {
+    return {
+      ...common,
+      id: 'fb-related-tree',
+      question: 'Where does the retry budget apply?',
+      questions: [
+        {
+          header: 'Scope',
+          question: 'Where does the retry budget apply?',
+          options: [
+            {
+              label: 'Per run',
+              description: 'No spec change; each run carries its own budget in its RunSpec.',
+            },
+            {
+              label: 'Fleet-wide',
+              description: 'Adds an FM-AREQ; the hub keeps one budget for every run.',
+            },
+          ],
+        },
+        {
+          header: 'Store',
+          question: 'Where is the budget kept?',
+          options: [
+            {
+              label: 'In the RunSpec',
+              description: 'Travels with the run; nothing new on the hub.',
+              requires: 'Scope: Per run',
+            },
+            {
+              label: 'On the hub',
+              description: 'One table on the hub; runs read it at start.',
+              requires: 'Scope: Fleet-wide',
+            },
+          ],
+        },
+        {
+          header: 'Reset',
+          question: 'When does the hub budget reset?',
+          options: [
+            { label: 'Daily', requires: 'Store: On the hub' },
+            { label: 'Never', requires: 'Store: On the hub' },
+          ],
+        },
+      ],
+    };
+  }
+  return {
+    ...common,
+    id: 'fb-related-matrix',
+    question: 'Which database and which deployment?',
+    questions: [
+      {
+        header: 'Database',
+        question: 'Which database stores the sessions?',
+        options: [
+          { label: 'SQLite', description: 'One file; no server to run.' },
+          { label: 'Postgres', description: 'A server; shared by every hub.' },
+          { label: 'Redis', description: 'In memory; a flush signs everyone out.' },
+        ],
+      },
+      {
+        header: 'Deploy',
+        question: 'Where does it run?',
+        options: [
+          { label: 'On the laptop', requires: ['Database: SQLite', 'Database: Redis'] },
+          { label: 'On the hub', requires: ['Database: Postgres', 'Database: Redis'] },
+          { label: 'Managed cloud', requires: 'Database: Postgres' },
+        ],
+      },
+    ],
+  };
+}
+
+/** The spec file the reframed question with links cites, as a diff the fixture holds. */
+export const CITED_SPEC_PATH = 'specs/Auth.md';
+export const CITED_SPEC_DIFF = [
+  `diff --git a/${CITED_SPEC_PATH} b/${CITED_SPEC_PATH}`,
+  `--- a/${CITED_SPEC_PATH}`,
+  `+++ b/${CITED_SPEC_PATH}`,
+  '@@ -10,3 +10,5 @@',
+  ' ## Token storage',
+  '+Access tokens live in Redis with a 15-minute lifetime.',
+  '+Refresh tokens: not settled (AUTH-AREQ7).',
+].join('\n');
+
+/**
+ * A Manager's reframed question whose option descriptions carry links and
+ * citations (specs/Agent-Feedback.md § "Related options": "Each option's
+ * description and its links show beside it"): a path to a spec the session's
+ * workspace holds, a path it does not, and a web page.
+ *
+ * Stand-in note: the links resolve through the page's real terminal-link
+ * resolver, whose network lookups are answered by the task-details stand-in
+ * (`stand-ins/task-details.ts`, `resolveSessionPath`), a mock that matches a
+ * token against the fixture's own files. The story's fixture therefore adds
+ * {@link CITED_SPEC_PATH} to its files, and `docs/sessions-ttl.md`, which no
+ * file matches, stays plain text.
+ */
+export function reframedQuestionWithLinksExample(
+  sessionId: string,
+  managerSessionId = STAND_IN_MANAGER_SESSION,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const [original, reframed] = reframedQuestionExamples(sessionId, managerSessionId, taskId);
+  return [
+    original!,
+    {
+      ...reframed!,
+      options: [
+        {
+          id: 'durable',
+          label: 'Durable (Postgres)',
+          description: `Refresh tokens survive restarts; ${CITED_SPEC_PATH}:12 asks for 30-day sign-ins. See https://datatracker.ietf.org/doc/html/rfc6749#section-1.5 for refresh tokens.`,
+        },
+        {
+          id: 'cache',
+          label: 'Cache only (Redis)',
+          description: 'A flush signs every user out; docs/sessions-ttl.md would have to say so.',
+        },
+      ],
+    },
+  ];
+}

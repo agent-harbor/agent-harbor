@@ -15,19 +15,45 @@
 # manifest declares only the fixed `account.docusign.com` and the handler
 # sends nothing to DocuSign, as for `salesforce-crm`.
 #
-# Read-only for now. The catalog's write column for this connector offers
-# two approval categories (`legal.approve` / `publication.approve`) for all
-# of its writes: creating a draft envelope or document from an approved
-# template, and sending a redlined counterparty response or a signature
-# request. A write-gated rule names exactly one category, so which applies
-# is open operator decision O, and
-# `pandadoc.documents.create_from_template`,
-# `docusign.envelopes.create_draft`, `pandadoc.documents.send` and
-# `docusign.envelopes.send` are in no tier (the gateway refuses them as
-# unclassified); the handler neither lists nor runs them. There is no write
-# tier, so the mode is fixed. It is deliberately not
-# `forbidden_tools = ["*"]`: that would classify the O tools as forbidden,
-# which is not what is decided.
+# In `write-gated` mode (the default) the server also lists two PandaDoc
+# and two DocuSign write tools (§ Legal and knowledge connector handlers,
+# "The write-gated mode" and "Write tools"; M6 S2 and S3a, approval
+# pending). Every launch puts it behind the Connector Tool Gateway, which
+# enforces [connector_policy]: read tools run, the writes are held as
+# proposals decided under `legal.approve`, forbidden tools are refused.
+#
+# - `pandadoc.documents.create_from_template` (`contracts.draft`) creates a
+#   document from a template; not idempotent (a resend creates a second one).
+# - `pandadoc.documents.send` (`contracts.send`) sends a draft document for
+#   signature; not idempotent (what a second send answers is undocumented).
+# - `docusign.envelopes.create_draft` (`contracts.draft`) creates a draft
+#   envelope from a template (status `created`, sent to no one); not
+#   idempotent (a resend creates a second draft).
+# - `docusign.envelopes.send` (`contracts.send`) reads a draft envelope and
+#   sends it; not idempotent (the read and the send are two requests).
+#   Until the per-tenant host template exists, an approved DocuSign write
+#   sends nothing (the server has no DocuSign API base).
+#
+# The session's `pandadoc-oauth` stays read-only (`read`). An approved
+# PandaDoc write runs with `pandadoc-write-oauth` (`read`, `write`), which
+# only the server's approved-call executor binds, into the same variable.
+# DocuSign's executor credential (`docusign-write-oauth`, `signature`) is not
+# declared yet: the executor binds every executor credential a connector
+# declares for each of its approved calls and fails a call whose credential
+# the vault lacks, so declaring it would break every approved PandaDoc write
+# for an operator who sealed only PandaDoc. It arrives with M6 S3b, which
+# also applies operator decision (a) (approved 2026-12-01: no DocuSign
+# session credential, `docusign.envelopes.list` on the executor route). The
+# session still holds `docusign-oauth`, whose `signature` scope can write.
+#
+# It is deliberately not `forbidden_tools = ["*"]`: the catch-all would
+# classify every tool not named here as forbidden, which is not decided.
+#
+# Operator decision C as M7d left it: a launch path that brokers every
+# connector credential (a local launch, a REST task launch) launches this
+# connector; one that cannot broker refuses it, whatever `access_mode` says,
+# because the refusal is about the declared write tier. It names the first
+# session credential (`docusign-oauth`; `pandadoc-oauth` once S3b drops it).
 #
 # Each provider has its own credential; a launch needs both today (an open
 # item of M4-M6). Not declared yet: the `X-DocuSign-Signature-1` / PandaDoc
@@ -37,7 +63,7 @@
 name = "docusign-pandadoc-legal"
 version = "1.0.0"
 title = "DocuSign & PandaDoc Legal Connector"
-description = "Read-only contract intake from PandaDoc and DocuSign and clause diffs against the commercial-terms playbook."
+description = "Contract intake from PandaDoc and DocuSign and clause diffs against the commercial-terms playbook, and write-gated PandaDoc and DocuSign drafts from templates and sends for signature."
 readme = "README.md"
 categories = ["saas-connector"]
 
@@ -48,7 +74,7 @@ path = "skills/contract-intake.md"
 name = "docusign-pandadoc"
 type = "stdio"
 command = "ah-mcp-connector"
-args = ["docusign-pandadoc", "--mode", "read-only"]
+args = ["docusign-pandadoc", "--mode", "${options.access_mode}"]
 
 [[credentials]]
 name = "docusign-oauth"
@@ -63,6 +89,25 @@ service = "pandadoc"
 kind = "bearer_token"
 scopes = ["read"]
 inject_as = { env = "PANDADOC_ACCESS_TOKEN" }
+
+# The write scope of an approved draft or send (PandaDoc: "`write` to
+# create, send, delete, and download documents"; `read` covers templates and
+# details). Only the server's approved-call executor receives it, never the
+# session (specs/Department-SaaS-Connectors.md, "The executor's write
+# credential"). `scopes` records the token's grant; nothing checks it.
+[[executor_credentials]]
+name = "pandadoc-write-oauth"
+service = "pandadoc"
+kind = "bearer_token"
+scopes = ["read", "write"]
+inject_as = { env = "PANDADOC_ACCESS_TOKEN" }
+
+[[options]]
+key = "access_mode"
+type = "enum"
+enum = ["read-only", "write-gated"]
+default = "write-gated"
+label = "Connector access policy mode"
 
 [[options]]
 key = "artifact_inbox_dir"
@@ -79,6 +124,12 @@ read_only_tools = [
   { tool = "pandadoc.documents.details", capability = "contracts.read" },
   { tool = "docusign.envelopes.list", capability = "contracts.read" },
   { tool = "legal.clauses.diff", capability = "contracts.diff" },
+]
+write_gated_tools = [
+  { tool = "pandadoc.documents.create_from_template", capability = "contracts.draft", artifact_dir = "departments/legal/outbox/contract-drafts" },
+  { tool = "pandadoc.documents.send", capability = "contracts.send", artifact_dir = "departments/legal/outbox/signature-requests" },
+  { tool = "docusign.envelopes.create_draft", capability = "contracts.draft", artifact_dir = "departments/legal/outbox/contract-drafts" },
+  { tool = "docusign.envelopes.send", capability = "contracts.send", artifact_dir = "departments/legal/outbox/signature-requests" },
 ]
 forbidden_tools = ["pandadoc.documents.delete", "docusign.envelopes.delete"]
 

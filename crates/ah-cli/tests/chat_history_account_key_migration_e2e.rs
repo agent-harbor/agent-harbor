@@ -22,7 +22,7 @@
 //! [`write_hbr7_store`]): the schema is the one an HBR7 phase 2 `ah` created
 //! (`tests/fixtures/chat-history-hbr7-phase2-schema.sql`, recorded from
 //! `sqlite_master`), and the invented rows are written into it with SQL. The
-//! sessions' sealed blobs and blind-index rows are made by today's store
+//! sessions' sealed blobs are made by today's store
 //! under the device's key, in a separate donor file, and copied: their AEAD
 //! data binds the session id, origin and provider, which the copy keeps, not
 //! the account, which HBR8 added. Everything the HBR8 `ah` then does with the
@@ -42,8 +42,8 @@ use std::process::{Command, Output};
 
 use ah_local_db::chat_history::{
     ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole, ChatSessionAccount,
-    ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore, SymmetricKey,
-    UpsertChatSessionRequest,
+    ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore,
+    RETIRED_BLIND_INDEX_TABLES, SymmetricKey, UpsertChatSessionRequest,
 };
 use ah_local_db::{Database, PoolConfig};
 use serde_json::{Value, json};
@@ -452,17 +452,15 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
     });
     // The session index's tables are numbered migrations' objects since FSA5
     // (`20261028000100_chat_history_session_index`) as well as the store's;
-    // they stay in the comparison.
+    // they stay in the comparison. The migration's blind-index table is not
+    // among them: the store's open drops it (SDS30), as it drops the HBR7
+    // store's, which the assertion below checks.
     let session_index_objects: BTreeSet<String> = [
         "chat_history_meta",
         "sqlite_autoindex_chat_history_meta_1",
         "chat_sessions",
         "sqlite_autoindex_chat_sessions_1",
-        "chat_blind_index",
-        "sqlite_autoindex_chat_blind_index_1",
-        "idx_chat_blind_index_session",
         "idx_chat_sessions_org_updated",
-        "idx_chat_blind_index_org_token",
     ]
     .into_iter()
     .map(str::to_string)
@@ -498,17 +496,14 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
     // HBR7 store gains the table the first time a newer `ah` opens it,
     // before or after the script runs, and the script never touches it.
     // The table and the index SQLite makes for its primary key.
-    // SDS9 adds the adapter sources' conversations and blind index the same
-    // way, with their indexes.
+    // SDS9 adds the adapter sources' conversations the same way, with their
+    // indexes.
     let created_on_open: BTreeSet<String> = [
         "history_sync_cursors",
         "sqlite_autoindex_history_sync_cursors_1",
         "history_conversations",
         "sqlite_autoindex_history_conversations_1",
         "idx_history_conversations_activity",
-        "history_blind_index",
-        "sqlite_autoindex_history_blind_index_1",
-        "idx_history_blind_index_conversation",
     ]
     .into_iter()
     .map(str::to_string)
@@ -526,6 +521,18 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
     );
     let migrated_names: BTreeSet<String> =
         object_names(&migrated).difference(&created_on_open).cloned().collect();
+    // SDS30: neither store keeps a blind-index table; the open dropped the
+    // ones the numbered migration and the HBR7 schema created.
+    for path in [device.db_path(), migrated.clone()] {
+        let names = object_names(&path);
+        for table in RETIRED_BLIND_INDEX_TABLES {
+            assert!(
+                !names.contains(*table),
+                "{table} is dropped from {}",
+                path.display()
+            );
+        }
+    }
     log.note(&format!(
         "new store objects: {new_names:?}\nmigrated: {migrated_names:?}"
     ));
@@ -656,8 +663,8 @@ const OLD_SESSIONS: [OldSession; 9] = [
 /// `provider_user_id`, a throttle row and a re-key row; and the per-profile
 /// outcomes, one of them an `account-email-changed` stop.
 fn write_hbr7_store(path: &Path, donor: &Path) {
-    // The donor: today's store writes the sealed blobs and the blind index
-    // under the device's key, each session under a staging conversation id.
+    // The donor: today's store writes the sealed blobs under the device's
+    // key, each session under a staging conversation id.
     block_on(async {
         let db = Database::open_sqlite_path(donor, &PoolConfig::default())
             .await
@@ -747,9 +754,7 @@ fn write_hbr7_store(path: &Path, donor: &Path) {
          source_compressed_bytes";
     db.execute_batch(&format!(
         "INSERT INTO chat_history_meta SELECT * FROM donor.chat_history_meta;
-         INSERT INTO chat_sessions ({columns}) SELECT {columns} FROM donor.chat_sessions;
-         INSERT INTO chat_blind_index (token_hmac, token_kind, session_id) \
-             SELECT token_hmac, token_kind, session_id FROM donor.chat_blind_index;"
+         INSERT INTO chat_sessions ({columns}) SELECT {columns} FROM donor.chat_sessions;"
     ))
     .expect("copy the donor's sessions");
     db.execute("DETACH DATABASE donor", []).expect("detach");

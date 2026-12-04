@@ -340,6 +340,24 @@ installation that configures one account needs. `AH_MANAGED_CONFIG` is for a
 tool that cannot write there (Home Manager), which sets it both in the
 session environment and in the daemon's service environment.
 
+#### Host layers under a test run
+
+The system file and the per-account managed file are the **host's**: on a
+fleet host its deployment writes them, and they declare the production
+server with the daemon's API key. Neither `AH_HOME` nor `HOME` moves them. So
+under a test run (`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a
+non-empty `AH_TEST_SUITE_RUN_ID`) the loader does not read the machine's
+real system file, nor the managed file derived from it
+(`config_core::paths::host_layers_withheld`). A test that wants a host layer
+points the system file into a temporary tree (the per-account managed path
+follows it) or names its managed file with `AH_MANAGED_CONFIG`, which is
+honoured as always. The test suite also points `AH_MANAGED_CONFIG` at a file
+that does not exist; this rule is what holds when a test scrubs `AH_*` from
+the `ah` it starts, since a scrub keeps `NEXTEST`. On 2026-12-03 test daemons
+that had lost the suite's variable that way signed in to the production hub
+with the host's API key and asked it to enroll the host's device
+(`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+
 ### Configuration Layers and Precedence
 
 Configuration values are resolved from multiple sources. Every source is a
@@ -711,6 +729,15 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     key is a ladder from `open` (the default) to `ask`: any scope may turn the
     confirmation on, and none can turn off a stricter value
     ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
+  - the security-critical `[agent-config]` values — `agent-config.hooks`,
+    `agent-config.permissions` (`allow`, `ask`, `deny`, `approval-mode`,
+    `strict`), `agent-config.env`, `agent-config.mcp-servers.<name>.command` and
+    `.url`, and `agent-config.commands.<name>.prompt` when it uses `!{…}`. A
+    repository or workspace layer may add `deny` and `ask` rules, choose a
+    stricter mode and turn `strict` on freely; its other values of these keys
+    need the user's consent, recorded in the store `branch.post-create` uses,
+    and under a third-party grant they are refused
+    ([Shared Agent Configuration § Security](Shared-Agent-Configuration/README.md#security)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1630,6 +1657,7 @@ exclude = ["~/scratch", "~/.claude/projects/*-private-*/**"]
 concurrency = 2                        # default; 1 to 16
 max-upload-bytes-per-second = 4194304  # default (4 MiB/s); 0 is unlimited
 low-priority = true                    # default
+conversion-time-limit-secs = 600       # default; 0: no limit
 ```
 
 - `upload`: `false` makes `ah session import --upload` upload nothing and
@@ -1647,6 +1675,12 @@ low-priority = true                    # default
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth
   may go at once.
+- `conversion-time-limit-secs`: the longest one session's conversion may
+  take, in seconds; default 600, 0 for no limit. A session still converting
+  then is reported `unconvertible`, and later runs retry it once before they
+  skip it until its file changes
+  ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+  "Limits").
 - `low-priority`: run the import at the idle IO scheduling class and nice 10
   on Linux, throttled disk IO and nice 10 on macOS, and the background
   processing mode on Windows, so it does not starve the agents running on
@@ -2009,6 +2043,48 @@ as `extensions`, and `ah config` warns of each one, naming the file and the
 key and saying to rename it; an entry that sets both keys is a fault of its
 layer. The old key is read for one release
 (`issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org`).
+
+### `[agent-config]` Section
+
+`[agent-config]` declares, once, the configuration that the third-party agents
+Agent Harbor launches share: slash commands, instructions and scoped rules,
+skills, MCP servers, subagents, lifecycle hooks, permission rules and the
+approval mode, model and reasoning effort, the session environment, context
+exclusion, telemetry, auto-memory, commit attribution and terminal
+presentation. At launch the effective values are translated into each agent's
+native form. The design, every key and its merge rule are in
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) (concept
+index there); this section does not restate them.
+
+```toml
+[agent-config.commands.review]
+description = "Review a file for correctness bugs"
+arguments = ["file", "focus"]
+prompt = "Review $file for correctness bugs. Focus on: $focus."
+```
+
+- **Scope.** Every key is task-scoped
+  ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)).
+- **Merge.** The section has its own merge, applied over every layer by
+  `ah_config_types::agent_config::resolve_agent_config` rather than by the
+  generic deep merge: named items are replaced whole by a higher layer's
+  definition and removed by `enabled = false`, some lists accumulate, and
+  permissions are monotonic
+  ([The model](Shared-Agent-Configuration/README.md#the-model)).
+- **Validation.** Names, prompt-template placeholders, permission-rule syntax,
+  neutral tool names and the enums are checked when a layer loads; a fault
+  names its key, and the layer is reported as
+  [a layer that does not load](#a-layer-that-does-not-load).
+- **Security.** Hooks, permissions, `env`, an MCP server's `command` and `url`,
+  and a command template using `!{…}` are security-critical (listed
+  [below](#security-critical-keys-and-the-monotonic-policy-floor)). A
+  repository or workspace layer's value of one needs the user's consent, as a
+  [`branch.post-create`](#branch-section) hook does
+  ([Security](Shared-Agent-Configuration/README.md#security)).
+  `ah config <key> --explain` names the layer each item came from, and
+  `ah config --explain-security` lists every such value and its consent state.
+- **CLI.** [`ah agent-config preview`](CLI/agent-config.md) and
+  `ah <agent> --show-agent-config` show what a launch delivers.
 
 ### `[manager]` Section
 
@@ -2478,6 +2554,59 @@ example `upgrades.agents.grok.policy:`) and names the policies it accepts. A
 value of another type (`wait-for-background = 0`, not `"0"`), or an unknown
 key, fails the section. An agent name under `[upgrades.agents]` is not
 checked: a misspelled one applies to no agent.
+
+### `[supervision]` Section
+
+Agent Session Supervision's launch and runner keys
+([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
+operator decision 2026-11-26: every knob of §3.3 is a configuration key).
+Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
+`host`, `task` and `invocation` scopes of "Key scopes: daemon-wide and
+task-scoped keys", proposed on 2026-11-24 and not yet merged into this
+document's branch).
+
+```toml
+[supervision]
+launch = false                    # ah <agent> --supervised
+report-spool = false
+report-spool-max-bytes = 65536
+report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner manifest
+heartbeat-interval = "5s"
+stale-after = "15s"               # default: three heartbeat intervals
+report-spool-retention = "7d"
+```
+
+| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                           |
+| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. |
+| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                |
+| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                    |
+| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                 |
+| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                      |
+| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                              |
+| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                    |
+
+The `host` keys are read by the daemon, once, when it starts, from the host's
+own layers (system, managed and user files), never a workspace, repository or
+database layer; a change takes effect at the next daemon start. They admit no
+process input of their own: the runner flags in the table are how the daemon
+hands a runner the values it resolved, not a way to set them, and the runner
+reads nothing else (no environment variable configures a runner). The host
+loader the daemon uses today (`load_host_config`) still merges the
+environment layer for every key it reads (`AH_SUPERVISION_*` here), as for
+`daemon.idle-timeout-secs`; refusing it for `host` keys is the scope
+enforcement CKS-M1 builds. A value that is malformed or out of bounds is
+logged by key and its default kept. The execution epoch a runner reports is
+not a key: the daemon passes it as `ah agent record --execution-epoch`, from
+the launch fence it consumed.
+
+`supervision.launch` is `task`-scoped: a workspace may turn it on for its
+own launches. It changes how a launch is started, not what it may do: the
+supervised launch runs under the same admission as `POST /api/v1/tasks`.
+
+The section is not in the configuration schema's root (like `[daemon]` and
+`[network]`), so its readers validate it: `ah_session_supervision::runner_settings`
+for the `host` keys and `ah_cli::supervised_cli_launch` for `launch`.
 
 ### `[notifications]` Section
 
@@ -3709,13 +3838,17 @@ from its own configuration:
 Both servers apply the section through one method (`ServerConfig::apply_llm_proxy_section`),
 so they read the same keys. The configuration is read once, at start.
 
-| Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
-| ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `llm-proxy.allow-plain-http` | boolean | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself. | `false` |
+| Key                              | Type          | Purpose                                                                                                                                                                                                                                                                                                                    | Default |
+| -------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `llm-proxy.allow-plain-http`     | boolean       | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself.                                                                                                           | `false` |
+| `llm-proxy.persist-usage`        | boolean       | Commit each usage record the remote proxy posts as a database row before answering the post, so a hub restart, or a session no recorder reads, loses none ([LLM-Request-Capture.md LRC-AREQ7](LLM-Request-Capture.md#lrc-areq7)). Off, the records are kept in memory only, as before. A highly available hub needs it on. | `false` |
+| `llm-proxy.usage-retention-days` | integer (≥ 1) | With `persist-usage` on, how many days a stored usage record is kept after it was written; a session's records also go with the session.                                                                                                                                                                                   | `30`    |
 
 ```toml
 [llm-proxy]
 allow-plain-http = true   # the hub is reached over an encrypted overlay only
+persist-usage = true      # keep the proxy's usage records across a hub restart
+# usage-retention-days = 30
 ```
 
 ### `[experimental]` Section
@@ -4585,10 +4718,13 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
-which today includes every task the REST server launches and every launch on a
-remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
-patterns to a proxy
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused.
+Every launch path derives the patterns from the session's own Extension selection
+and hands them to the session's proxy: the local launch and a task the REST server
+launches itself do so; as of 2026-11-30 a task an image starting point hands off,
+a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
+Extension set refuse such connectors instead, until their hand-off delivers the
+selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the
@@ -5088,6 +5224,13 @@ approval-inputs = [
 ### Sandbox Configuration
 
 Control Linux local sandboxing behavior and resource limits. These options apply to `ah sandbox` commands.
+
+Every sandbox setting follows the approved sandbox principles: tool
+neutrality, under which integrations that change behaviour (a resource
+governor, for example) are opt‑in, configured through generic settings with
+presets for well‑known systems; and the principle that the sandbox never
+blocks development progress
+([Agent Harbor Sandboxing Strategies § Principles](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#principles)).
 
 TOML keys (top-level section):
 

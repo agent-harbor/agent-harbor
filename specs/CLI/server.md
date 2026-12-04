@@ -2285,6 +2285,43 @@ EXIT STATUS
   reported, never hidden.
 ```
 
+### Proposed: handing a command to a person (`ah agent ask-user`)
+
+Proposed (2026-12-03; not built, so its heading does not yet name the command for
+`cli_doc_flag_parity`, which holds every `ah …` heading to the binary;
+[Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
+```text
+ah agent ask-user <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Hand a backgrounded command to a person: it becomes an `interactive_command` item in
+  the inbox, showing the command's terminal, and its auto-termination timer is suspended
+  while the item waits. Returns at once; it does not wait for the person. The agent keeps
+  working or ends its turn.
+
+  When the person is done (the command exits, or they choose "Hand back to the agent"),
+  `ah agent monitor` reports it with the command's last output and exit status, and the
+  command is the agent's again (its timer restarts when handed back).
+
+  Use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, or a choice that is the user's to make. Never type a secret with
+  `send-keys`.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --reason <TEXT>              Why a person is needed, one line; the inbox card's first
+                               line. Default: the command's last output line.
+  --json                       Output as JSON: the resolved id and the inbox item's id.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder
+  refuses (the command has ended, or was taken over without a terminal), or when the
+  command is already with a person.
+```
+
 ### ah sandbox
 
 ```text
@@ -2731,7 +2768,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
-   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:

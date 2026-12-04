@@ -659,7 +659,7 @@ function SpecSummaries(props: {
                   {/* The whole card opens the document; its path is the title (RSB-24). */}
                   <button
                     type="button"
-                    class="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left hover:bg-surface-hover/50 focus-visible:outline-2 focus-visible:outline-brand-primary"
+                    class="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left hover:bg-surface-hover/50 focus-ring"
                     data-testid={`spec-open-${row.doc.key}`}
                     aria-label={`Open ${row.doc.key}`}
                     onClick={() => props.onOpen(row.group, row.doc)}

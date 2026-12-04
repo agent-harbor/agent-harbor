@@ -109,6 +109,46 @@ escrow is missing, when it lies inside the database's directory, and when it
 holds another key; with a matching escrow outside the directory it runs.
 _Approved 2026-12-01 by ZK (key custody; relayed by agent-upgrades)._
 
+**Workstations.** A workstation's daemon key is escrowed the same way as the
+hub's: as an agenix secret in the infra repository, encrypted to the host's
+and the devops keys, never in dotfiles. `ah` exports the key age-encrypted to
+given recipients, and the conversion accepts a _declared_ escrow (the
+committed agenix secret, which the workstation cannot decrypt), so a
+workstation converts only after its key has been committed to infra.
+Observed: the export writes nothing but ciphertext and a fingerprint; the
+conversion refuses a declared escrow whose fingerprint is another key's, or
+that is not committed and published in its repository.
+_Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
+infra)._
+
+### SDS-AREQ16: Chat-history and coding-session search rank by one rule, read from the index
+
+A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
+and the structured search) and a coding-session search (the session index
+behind `GET /api/v1/search/sessions` and `ah search --sessions`) rank their
+hits by one rule, read from the search index rather than from decompressed
+transcripts. The filters on plaintext columns apply first, so a record they
+exclude is never decompressed. Every query word must be found by the index,
+as a word of the stemmed word table or as a quoted substring of the trigram
+table; a record missing one is not a hit. A record's score is the sum over
+the query words of its best FTS5 `bm25()`, with the title weighted 3 and a
+substring-only match at half weight; ties go to the most recently updated
+record, then the id; the score is the hit's `bm25_score`. Only the hits
+returned are decompressed, for their snippet and matched turn. The losses
+stated in [One ranking for chat-history and coding-session
+search](#one-ranking-for-chat-history-and-coding-session-search) are
+accepted. This replaces the session index's tiered rank
+(`index_rank`, `(2 × tier + phrase + ½ × event) / 8`). Rationale: verifying
+and ranking every candidate against its decompressed transcript grows with
+the candidates (seconds on 173 sessions, Fleet-Session-Archive.md §4), and
+two rankings for one index would make the same query order differently in
+`ah chat-history search` and session search. Observed: a search whose filters
+exclude a record, or whose limit leaves it out, succeeds although that
+record's payload cannot be decompressed; a record missing a query word is not
+returned; a title match ranks above the same word in a body, and a word match
+above a substring-only one; equal scores order by recency, then id.
+_Approved 2026-12-03 by ZK (one ranking for chat and coding-session search)._
+
 ---
 
 ## 1. Executive Summary & Goals
@@ -1491,7 +1531,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix chiv phraseto -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan spellfix chiv phraseto dbstat -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -1554,6 +1594,37 @@ data; what SDS30 removes is what the blind-index design left beside it:
   writes the segment tables only: no blind tokens are computed or stored, so
   an imported session costs one payload and its segments.
 
+**As implemented (2026-12-01, SQLite).**
+
+- `Fts5HistoryStore::record_candidates` returns the segment lookup's
+  records with no second check against the blind index's tokens: a word
+  past the old per-session cap (`MAX_WORDS_PER_SESSION`, 4,096 distinct
+  words) is found, and no payload is decompressed to choose candidates.
+  The ranking over the candidates is still `SearchProbes::rank` (BM25 over
+  the decrypted candidates); ranking from the index is the next step.
+- The SDS8 stores (`EncryptedChatHistoryStore`, its session index,
+  `EncryptedHistoryStore`) serve only in-memory databases (tests, and the
+  `HistoryBackend::Sealed` fallback) and the sync state. They keep their
+  interfaces without an index: a search takes the newest
+  `MAX_SEARCH_CANDIDATES` (1,000) sessions, and the session index the
+  tenant's newest entries, and verification on the decrypted text decides
+  the hits. So an in-memory store misses a match older than its newest
+  1,000 sessions, finds substring matches the blind index did not (stop
+  words, secret-shaped strings are still blanked by the tokenizer for
+  ranking), and scores BM25 over every candidate.
+- No HMAC token is computed or stored. `K_idx` keeps two roles: it mints
+  adapter conversation ids and keys the model-facet cache's store
+  identity. `K_fts` is no longer derived. `save_fts_snapshot` writes
+  nothing, and `ah chat-history status` reports the sessions and their
+  latest `updated_at` for both stores.
+- The session-file audit (`ah-cli` `session_file_audit`) counts the
+  distinct words a session yields instead of blind-index tokens: its
+  report field is `index_distinct_words`, its failure class
+  `text-without-words`.
+- Opening the store drops the retired tables when they are small and
+  reports them otherwise (`chat_history::retired_tables`; § "Converting an
+  existing database is a gated step").
+
 **Query operators the FTS5 store supports** (for Hub-Synced Session Search,
 HSS2 to HSS8, which query only through `SessionIndexStore` and
 `ChatSessionStore`). The language is `history::query`'s, on SQLite and
@@ -1580,6 +1651,82 @@ PostgreSQL blind index needs that store's search design, which this section
 does not invent. Decided 2026-12-01 (fsa-mgr, relaying the operator): it is
 out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
 `pg_trgm`; SDS30 removes the SQLite side.
+
+#### One ranking for chat-history and coding-session search
+
+Serves: SDS-AREQ16 (_Approved 2026-12-03 by ZK (one ranking for chat and
+coding-session search)._). Cited by the session index's ranking (§ "Search
+ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
+it replaces. Before it, the FTS5 store found a chat-history search's
+candidates from the index and then decompressed every candidate to verify and
+rank it with BM25 over its words (`rank_decrypted_candidates`), the ranker the
+blind index needed; the session index ranked by tiers of text classes.
+
+- **Filters first.** The kind, origin, provider and profile filters of
+  `ChatSessionStore::search`, and the column filters of the structured search
+  (kind, provider, account, profile, origin, the update window), apply to the
+  plaintext columns of `chat_sessions` in `history.sqlite`, so a record they
+  exclude is never decompressed. The structured search's content filters
+  (`model`, `has`) need the record: the records are read in rank order and
+  only until `limit` pass them.
+- **Verification by the index.** Each query word (`tokenize_words`: two or
+  more characters, stop words and high-entropy strings dropped) must be found
+  in the record: as a word of the stemmed word table (`history_words`, a
+  quoted term, so `porter` stems it), else (with `full-trigrams`, three or
+  more characters) as an exact substring, a quoted term of the `trigram` table
+  (`history_subs`), which FTS5 matches as a contiguous run
+  (<https://www.sqlite.org/fts5.html#the_trigram_tokenizer>). A record missing
+  a word is not a hit. A query with no such word (stop words or one-letter
+  words only) must be a substring of the record as a whole. Without
+  `full-trigrams` a substring-only word finds nothing.
+- **Score.** For each word, the record's best FTS5 `bm25()` over its
+  segments (<https://www.sqlite.org/fts5.html#the_bm25_function>), negated so
+  that higher is better, with the title column weighted 3 (the weight the
+  decrypted ranker gave a title): the word table's, else the trigram table's
+  at half weight (`fts_segments::best_scores`, `TITLE_BM25_WEIGHT`,
+  `SUBSTRING_SCORE_WEIGHT`). The record's score is the sum over the words
+  (`Fts5HistoryStore::index_scores`). Ties go to the most recently updated
+  record, then the id (`chat_history::order_index_ranked`).
+  `ChatSearchHit::bm25_score` carries the score: still BM25, now FTS5's over
+  the index's statistics rather than over the candidate set, so its values
+  change.
+- **Details for the hits returned only.** The `limit` hits returned are
+  decompressed for their snippet and matched turn
+  (`chat_history::index_search_hit`): the first turn holding the whole query,
+  else the first holding every word, else the first holding any word; with
+  none (the words are in the title only, or only a stemmed form matched) the
+  session's preview. Unlike the decrypted ranker, a word in the title does
+  not make a turn without it the match.
+- **What changes, accepted.** Occurrence counts within a record and the
+  candidate set's document frequencies no longer rank (FTS5's `bm25()` uses
+  the segments' statistics); a word that a turn holds only across a segment
+  boundary is not verified; the phrase-in-title bonus of the decrypted ranker
+  is gone; a stemmed match is a hit (`pelicans` finds `pelican`).
+- **Unchanged.** The SDS8 store (in-memory databases, `daemon.sqlite`) keeps
+  the decrypted ranking, so `tests/sds3_chat_session_seam.rs` compares the two
+  stores' hit sets, not their scores or order.
+- **Coding sessions** (the session index, `SessionIndexStore`): moving them to
+  this rule is the next step of SDS30. Two points went back to the operator on
+  2026-12-03 before it is built: how the created-first preference of
+  Fleet-Session-Archive.md §4 and the tier of a federated hit
+  (Federated-Session-Search.md, "Ordering across sources") are kept, and how
+  the PostgreSQL session index, which has no `bm25()`, scores.
+- **The PostgreSQL chat-history store** (`PgContentStore`, FSA12) has no
+  index of its own: it applies the same rule over the records the reader may
+  see, in an in-memory FTS5 index of them, one row per session, with the
+  segment tables' tokenizers and weights
+  (`chat_history::rank_by_index_rule_in_memory`). It still reads those
+  records to build that index; only the statistics `bm25()` reads differ
+  from the SQLite store's. FHA-M3's `tests/history_store_conformance.rs`
+  requires the two backends to return the same chat hits in the same order,
+  which this keeps.
+- **Tests.** `tests/sds30_ranking_from_index.rs`: the filters apply before a
+  record is decompressed; only the hits returned are decompressed; a record
+  missing a word is not a hit; a title match ranks above a body match, a word
+  match above a substring-only one; without `full-trigrams` a substring-only
+  word finds nothing; ties order by recency, then id. "Not decompressed" is
+  observed by overwriting a record's payload frame with bytes that do not
+  decompress.
 
 ### ☐ Page-level encryption of the history database (SDS2, SDS3)
 
@@ -3448,8 +3595,30 @@ remove it; a path-preserving view (`ah branch exec`/`enter`) is not a sandbox
 and does not get it. `container=agent-harbor-sandbox`, which the same helper
 has always set, is also read as the marker. The marker only spares a
 sandboxed process a futile keystore call; the protection is that the key's
-storage is out of reach. The macOS launcher does not set it yet (Outstanding
-Tasks of SDS3); Windows is below.
+storage is out of reach. macOS sets it as Linux does (below, 2026-12-01);
+Windows is below.
+
+**Built on macOS (2026-12-01, SDS3 macOS driver, m3).** Every macOS sandbox
+launch path sets the marker after the caller's environment, at the step that
+starts the workload, so no caller can drop it: `ah_macos_launcher`'s
+`stand_in_command` (the `sandbox-exec` child that `ah agent start` and `ah
+sandbox`'s approach 2 run) sets it on the command over the inherited
+environment; `launch_in_sandbox` (the in-place `exec`) passes this process's
+environment without any earlier value and with the marker last, through
+`execve`; and the root snapshots daemon's sandbox launch
+(`handle_launch_agentharborfs_sandbox`, approach 1) adds it last to the
+request's environment, which is the workload's whole environment after the
+daemon clears its own. All three use
+`ah_domain_types::agent_harbor_state::mark_agent_sandbox_env` or the same
+constant. The daemon's elevated-command path (`handle_run_elevated`, the sudo
+broker) is not a sandbox and does not set it. Tests: `ah-macos-launcher`
+`tests/sandbox_marker.rs` (both paths, over an inherited `0` and a cleared
+environment); `ah-fs-snapshots-daemon`
+`the_sandboxed_workload_is_marked_over_the_requests_environment`; `ah-cli`
+`macos_sandbox_agent_harbor_state`
+`every_macos_launch_path_marks_its_workload_as_sandboxed` (`ah claude` and
+`ah sandbox`, both network postures, over a caller's `0`; `--no-sandbox` is
+the control).
 
 **The key file was not hidden (found by the measurement, fixed).**
 `daemon-db.key` was not in the sensitive-state set, so a sandboxed agent
@@ -3755,8 +3924,51 @@ operator runs.
   `/run/agenix/…`) serves. For the fleet hub, infra escrows `daemon-db.key`
   as an agenix secret encrypted to the host's and the devops keys, and the
   hub module installs the key from that secret (agent-upgrades' deploy
-  lane). A workstation whose key is in the OS keystore has no escrow file
-  yet; how one is made for it is an open question of SDS30.
+  lane).
+- **Workstation escrow: export, then declare (SDS-AREQ15, operator decision
+  2026-12-01).** A workstation's key lives in the OS keystore (or its
+  `daemon-db.key`), and its escrow is an agenix secret in the infra
+  repository, encrypted to the host's and the devops keys; it is never kept
+  in dotfiles.
+  - `ah server export-key --db-path <daemon.sqlite> --age <recipient>
+[--age <recipient>…] --out <file>` loads the daemon key as the daemon
+    does and writes it age-encrypted (<https://age-encryption.org/v1>) to
+    the recipients, X25519 (`age1…`) or SSH (`ssh-ed25519 …`, `ssh-rsa …`,
+    the keys agenix encrypts to), as the 32 raw bytes a `daemon-db.key`
+    holds, so the secret agenix installs is a key file. It writes
+    `<file>.fingerprint` beside it: `ah-daemon-key-v1:` and the hexadecimal
+    SHA-256 of the label `AH/daemon-db/escrow-fingerprint/v1` followed by
+    the key. The fingerprint names the key without revealing it (the key is
+    256 random bits). Neither file may exist. The key itself is never
+    printed or written in the clear.
+  - The operator commits both files to infra (the agenix secret and its
+    `secrets.nix` entry) and pushes them.
+  - `ah server encrypt-database … --key-escrow-declared <file>` (instead of
+    `--key-escrow`) accepts that secret without decrypting it. It refuses
+    unless the file lies outside the database's directory (resolved), is an
+    age file (its first line is `age-encryption.org/v1`), its
+    `<file>.fingerprint` is the fingerprint of the key the conversion uses,
+    and both files are tracked, unmodified, and in a commit that a
+    remote-tracking branch of their git checkout contains (committed and
+    published). The fingerprint is the export's claim about the
+    ciphertext, which the workstation cannot check; both are written by
+    the one export, and the commit is the review point.
+  - `ConversionRequest::key_escrow` is a `KeyEscrow`: `File` (the escrowed
+    key, compared) or `Declared` (the export, checked as above).
+- **Dropping the blind-index tables follows the same rule (SDS-AREQ14,
+  SDS30; operator decision 2026-12-01, relayed by fsa-mgr).** No code
+  creates, writes or reads `chat_blind_index`, `chat_fts_snapshots` or
+  `history_blind_index` any more. Opening `daemon.sqlite` drops them only
+  when they are small: their pages total under 64 MiB, measured with
+  SQLite's `dbstat` (<https://www.sqlite.org/dbstat.html>), reading each
+  table's pages only until the total passes the threshold, so the measure
+  itself is bounded. A drop walks every page of a table, so a larger set
+  would stretch the start. Larger ones are left in place, and the start
+  logs once (at INFO, not as an error) the command that drops them,
+  `ah server maintenance drop-legacy-history --db-path <daemon.sqlite>`, and
+  that their size is at least the threshold. An operator runs it in a
+  planned window, with the server stopped and a backup taken; for the fleet
+  hub that is agent-upgrades, after SDS30 lands.
 - **Library form.** The step is `ah_local_db::daemon_db_conversion::convert_database`
   (`ConversionRequest`: database, backup, escrow, key, progress sink); the
   command is a thin wrapper, so a hub module or a test drives the same code.

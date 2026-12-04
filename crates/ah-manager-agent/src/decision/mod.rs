@@ -80,6 +80,7 @@ pub(crate) mod autonomy;
 mod boundary;
 mod channel;
 mod context;
+mod draft_inputs;
 mod framework;
 mod llm;
 mod personal_assistant;
@@ -99,6 +100,10 @@ pub use channel::{
 };
 pub use context::{
     DecisionContext, DecisionPoint, ImplementerState, OutstandingRequest, QuestionGate,
+};
+pub use draft_inputs::{
+    DEFAULT_OPERATOR_ANSWERS, DraftInputError, OperatorAnswer, answered_by_operator,
+    read_operator_answers, session_status_of,
 };
 pub use framework::{DecisionError, DecisionFramework, DecisionOutcome};
 pub use llm::{ConversationReply, HttpManagerLlm, ManagerLlm, ManagerLlmError, ScriptedManagerLlm};

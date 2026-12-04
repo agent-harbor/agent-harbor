@@ -70,6 +70,7 @@ pub mod session_writer;
 pub(crate) mod shutdown;
 pub(crate) mod startup_progress;
 pub mod status;
+pub mod supervision_settings;
 pub mod test_run_binding;
 pub mod upgrade;
 // The activation coordinator's fork of an overlapping successor: not on

@@ -147,6 +147,7 @@ impl MockRestClient {
             activity: vec![],        // Would be populated from events
             delivery_status: vec![], // Would be populated based on status
             working_dir: None,
+            handle: None,
         }
     }
 
@@ -328,6 +329,7 @@ impl TaskManager for MockRestClient {
                 ],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             });
 
             tasks.push(TaskExecution {
@@ -343,6 +345,7 @@ impl TaskManager for MockRestClient {
                 activity: vec!["Reviewing current database schema".to_string()],
                 delivery_status: vec![],
                 working_dir: None,
+                handle: None,
             });
 
             // Add 1 completed task
@@ -370,6 +373,7 @@ impl TaskManager for MockRestClient {
                     },
                 ],
                 working_dir: None,
+                handle: None,
             });
 
             // Add 1 merged task
@@ -399,6 +403,7 @@ impl TaskManager for MockRestClient {
                     DeliveryStatus::PullRequestMerged { pr_number: 456 },
                 ],
                 working_dir: None,
+                handle: None,
             });
         }
 
