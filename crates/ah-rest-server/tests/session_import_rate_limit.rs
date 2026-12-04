@@ -656,7 +656,10 @@ async fn owner_devices_have_their_own_buckets_under_a_tenant_backstop() {
 async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malformed_one_is_refused()
 {
     let clock = LimiterClock::manual();
-    let h = spawn_server(lowered(&clock, 100, 100)).await;
+    // Backstops of 6 registrations and 1 lookup: exactly what the admitted
+    // requests below use, so a refused request counted in a backstop would
+    // turn a later admission into a `429`.
+    let h = spawn_server(lowered(&clock, 6, 1)).await;
 
     // Without the header, every request is the unknown device, whatever its
     // body names.
@@ -736,9 +739,15 @@ async fn a_request_without_the_device_header_is_the_unknown_device_and_a_malform
             &format!("device d's registration {n}: the 400s were not counted"),
         );
     }
+    // The backstop of 1 lookup: the malformed lookups were not counted in it.
+    assert_admitted(
+        send(&h, &Auth::device(&d), HELD, Ok(&lookup(&["d-1"], Some(&d)))).await,
+        "device d's lookup: the 400s were not counted in the backstop",
+    );
 
     // A token's request is counted under its executor; the device header,
-    // even a malformed one, is not read.
+    // even a malformed one, is not read, and the full backstop (6 of 6) does
+    // not refuse it.
     let Auth::Token(token, _) = import_token("limit-executor-h") else {
         unreachable!("a token")
     };
