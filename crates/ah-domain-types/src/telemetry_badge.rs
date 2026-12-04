@@ -676,6 +676,13 @@ pub struct BadgeOrgInclusion {
     pub opted_out: bool,
     /// The user hid it from their badge.
     pub hidden: bool,
+    /// The user had sessions in it and is no longer a member of it (the
+    /// hosted plane's memberships). Their sessions there still feed the badge
+    /// unless the organization opted out or the user hid it. Always `false`
+    /// where the deployment knows no memberships (a single-database
+    /// deployment); absent from what an older build stored or sent.
+    #[serde(default)]
+    pub former_member: bool,
 }
 
 impl BadgeOrgInclusion {
@@ -788,6 +795,7 @@ mod tests {
             org_id: "a".into(),
             opted_out: false,
             hidden: true,
+            former_member: false,
         };
         assert!(!listed.included());
     }

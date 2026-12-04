@@ -43,7 +43,14 @@
 //! `20261107000400_telemetry_badge_orgs`) is the organization of its first
 //! recorded observation, kept for the builds that predate the observations.
 //!
-//! **Hosted posture.** On the hosted plane these seven relations are class B
+//! [`BadgeOwnerOrgStore`] — `badge_owner_orgs` (migration
+//! `20261204000200_telemetry_badge_owner_orgs`), the owner-scoped projection
+//! of the organizations an owner has had a session in while a member of
+//! them. The hosted badge service reads the owner's sessions in each of them,
+//! so a former member's sessions keep feeding their badge (§ "Badge Scope
+//! Across Organizations"). Its rows are never deleted.
+//!
+//! **Hosted posture.** On the hosted plane these eight relations are class B
 //! of `specs/Hosted-Tenant-Isolation.md`: the request login holds nothing on
 //! them, and only the badge service role ([`hosted_badge_service_role`])
 //! reaches them, through a pool whose connections assume that role
@@ -140,10 +147,11 @@ pub struct HostedBadgeRelation {
 }
 
 /// The badge relations (class B): the four of the badge milestone M2, the
-/// organization opt-out, and the per-organization observations behind each
-/// ledger row (badge milestone M8). The request login holds nothing on any of
-/// them.
-pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 7] = [
+/// organization opt-out, the per-organization observations behind each
+/// ledger row (badge milestone M8), and the organizations each owner has had
+/// a session in (badge milestone M9). The request login holds nothing on any
+/// of them.
+pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 8] = [
     HostedBadgeRelation {
         table: "badge_attributed_commits",
         scope: HostedBadgeScope::Org,
@@ -163,6 +171,13 @@ pub const HOSTED_BADGE_RELATIONS: [HostedBadgeRelation; 7] = [
         table: "badge_pr_org_observations",
         scope: HostedBadgeScope::Org,
         service_privileges: "SELECT, INSERT, UPDATE",
+    },
+    // Insert-only: a row records when the organization was first seen and is
+    // never changed or deleted, so a former member keeps it.
+    HostedBadgeRelation {
+        table: "badge_owner_orgs",
+        scope: HostedBadgeScope::Org,
+        service_privileges: "SELECT, INSERT",
     },
     HostedBadgeRelation {
         table: "badge_user_rollups",
@@ -1894,6 +1909,64 @@ enum MergeOutcome {
     NothingToMerge,
     /// The holder vanished meanwhile; the caller starts over.
     Raced,
+}
+
+/// The owner-scoped projection of the organizations a badge owner has had a
+/// session in (`badge_owner_orgs`, § "Badge Scope Across Organizations").
+///
+/// The hosted badge service records an organization here when it reads or
+/// records one of the owner's sessions there while the owner is a member of
+/// it, and reads the owner's sessions in every organization listed here
+/// whether or not the membership is still live. A row is never changed or
+/// deleted: leaving an organization keeps it, and only the organization's
+/// opt-out or the owner's hide stops its sessions from feeding the badge.
+/// A single-database deployment reads the owner's sessions without a
+/// membership gate and does not use this store.
+pub struct BadgeOwnerOrgStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> BadgeOwnerOrgStore<'a> {
+    /// A store over `pool` (on the hosted plane, the badge service pool).
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Record that `user_id` had a session in `org_id` while a member of it,
+    /// first seen at `seen_at` (Unix seconds). Idempotent: an organization
+    /// already recorded keeps its first time, so concurrent or repeated
+    /// writes leave one unchanged row.
+    pub async fn record(&self, user_id: &str, org_id: &str, seen_at: u64) -> Result<()> {
+        if user_id.trim().is_empty() || org_id.trim().is_empty() {
+            return Err(Error::generic(
+                "a badge owner's organization needs a user and an organization",
+            ));
+        }
+        let sql = portable(
+            self.pool,
+            "INSERT INTO badge_owner_orgs (user_id, org_id, first_recorded_at) VALUES (?, ?, ?) \
+             ON CONFLICT (user_id, org_id) DO NOTHING",
+        )
+        .await?;
+        sqlx::query(&sql)
+            .bind(user_id)
+            .bind(org_id)
+            .bind(to_i64(seen_at, "first_recorded_at")?)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// The organizations recorded for `user_id`, sorted.
+    pub async fn org_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let sql = portable(
+            self.pool,
+            "SELECT org_id FROM badge_owner_orgs WHERE user_id = ? ORDER BY org_id",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(user_id).fetch_all(self.pool).await?;
+        rows.iter().map(|row| Ok(row.try_get("org_id")?)).collect()
+    }
 }
 
 /// Read / save operations over `org_telemetry_badge_settings`, an

@@ -544,6 +544,7 @@ impl Harness {
                 "badge_pr_org_observations",
                 "user_id, repo_fingerprint, forge_kind, pr_number, org_id, first_observed_at",
             ),
+            ("badge_owner_orgs", "user_id, org_id, first_recorded_at"),
             (
                 "badge_user_rollups",
                 "user_id, bucket_start, config_revision, rollup",

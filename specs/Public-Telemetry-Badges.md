@@ -774,11 +774,16 @@ ran in or their ledger counts under, and every organization they hid, each marke
 included, hidden by the user, or opted out by the organization, with the option to hide or
 show it. An opted-out organization cannot be shown by the user. Organization ids and names
 appear only in this authenticated, owner-only list, never on the badge or in
-`telemetry-badge.json`.
+`telemetry-badge.json`. As implemented (amended in M9, approval: pending): on the hosted
+platform the list is the owner's badge projection (below) and the organizations their ledger
+names, plus those they hid; an organization the owner had sessions in and is no longer a
+member of is marked as a former one (`former_member`), whatever its other marks. A
+single-database deployment knows no memberships, so it marks none.
 
 On the hosted platform the badge relations (`user_telemetry_badge_configs`,
 `badge_attributed_commits`, `badge_attributed_prs`, the per-organization observations
 `badge_commit_org_observations` and `badge_pr_org_observations` (§2 "Organization of a row"),
+the owner's badge projection `badge_owner_orgs`,
 `badge_user_rollups` and `org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
 spans organizations, and a public badge is resolved from a handle, not from a signed user.
 Only the dedicated badge service path reads or writes them
@@ -788,9 +793,32 @@ service reads the owner's sessions in every organization the owner has had a ses
 leave), each in that organization's signed request transaction, and reads their events there;
 the badge service role holds nothing on `sessions`, `tasks` or `session_events`. A former
 member's sessions keep feeding their badge until the organization opts out or the owner hides
-it (_Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._). No attribution row grants a session read by itself. ☐ Not built: the read covers only the
-organizations `user_memberships` names and those the owner's ledger rows count under (M9 in
-the [milestones](../milestones/2026-10-22-Public-Telemetry-Badges.milestones.org)).
+it (_Approved 2026-12-04 by ZK (badges M9: a former member's sessions keep feeding their badge)._). No attribution row grants a session read by itself.
+
+As implemented (amended in M9, approval: pending):
+
+- The projection is `badge_owner_orgs` (`user_id`, `org_id`, `first_recorded_at`), keyed by
+  owner and organization. `first_recorded_at` is when the badge service first recorded the
+  organization for the owner (Unix seconds), not the start of a session: a session's stored
+  start time has no one portable form, and nothing is counted by it. Rows are only inserted,
+  never changed or deleted, so the badge service role holds `SELECT` and `INSERT` on it alone.
+- The badge service records an organization when a materialization or the settings' list
+  finds one of the owner's sessions there while `user_memberships` names it, and when the
+  recording ingest records a session's commits or requests there while it does. A membership
+  the projection lacks is read for this even when the organization opted out or the owner hid
+  it (its sessions are not replayed), so leaving such an organization keeps it should it opt
+  back in or be shown again.
+- The service reads the owner's sessions in the organizations of the projection, those
+  `user_memberships` names now, and those the owner's ledger rows or observations name. The
+  ledger organizations stand in for the migration's seed, which reads every organization an
+  owner's tasks ran sessions in and every one their ledger names, but on a converged hosted
+  database reads nothing: forced row security admits no row of `sessions`, `tasks` or the
+  ledger to the migration login. A member who left an organization before this build, with no
+  ledger row there, is therefore not recovered.
+- A single-database deployment lists an owner's sessions in every organization with no
+  membership gate, so its former members' sessions already count; it neither writes nor
+  reads the projection, which its migration still creates and seeds so both backends keep one
+  schema.
 
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
@@ -977,7 +1005,9 @@ organization's opt-out through an authenticated organization-scoped endpoint of 
 milestone.
 
 - Both answer `{...TelemetryBadgeConfig, revision, organizations, public_origin}`, where each
-  organization is `{org_id, included, hidden, opted_out}` and `public_origin` is the server's
+  organization is `{org_id, included, hidden, opted_out, former_member}` (`former_member`
+  added in M9, approval: pending: the owner is no longer a member of it; absent from an older
+  server's answer, read as `false`) and `public_origin` is the server's
   public origin (`public_base_url`, else the hosted canonical origin) with its scheme and
   without a trailing `/`, or `null` when neither is configured: the origin the embed snippet
   names (§ "Embed Snippet"), so a client that reached the server at another address still
@@ -1158,3 +1188,5 @@ revision it was loaded at (§ 3); a `400` or `409` shows the server's reason. Be
 - **Included organizations**: the included-organizations list, each marked included, hidden
   or opted out by the organization, with a button that hides or shows it (saved with the
   configuration); an opted-out organization's button is disabled and says it cannot be shown.
+  An organization the user is no longer a member of also says so, and that its sessions still
+  count unless it is hidden or opts out (amended in M9, approval: pending).
