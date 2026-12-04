@@ -822,9 +822,10 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (Q94): it is left out of the earliest release. A named session is never
   switched.
 - **Removed or inactive** (not a health state, decision Q118): an account
-  the operator removed from the pool, or that is not active, serves nothing
-  at all; an unnamed session bound to it is moved when its next `CONNECT`
-  resolves it, before anything reaches the provider
+  the operator removed from the pool, or that is not active, is given to no
+  new `CONNECT`; an unnamed session bound to it is moved when its next
+  `CONNECT` resolves it, before anything reaches the provider, and a tunnel
+  already open keeps its credential until it closes
   ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
   An unhealthy account's `CONNECT` is still answered, and its session moves
   at its first request, as above.

@@ -493,9 +493,9 @@ agentic` sits inside.
 
 **Session**
 
-- **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
-- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
-- **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+- **Definition**: The unit of agent work, under one session id, that contributes to task progress. Belongs to exactly one task. A session runs one or more executions: `stopped` and `interrupted` end only the current one (**Terminal Status**), and resuming starts the next under the same id. Each execution has a monotonic execution epoch, and only reports of the current epoch are stored ([Agent Session Supervision](Agent-Session-Supervision.md) § 3, § 3.3).
+- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths; the execution epoch in `crates/ah-local-db/src/session_fence.rs`.
+- **Notes**: Multiple sessions per task. An execution is bounded by the context window and execution time. Not the **Execution ID**, which names a tool or shell execution inside a session.
 
 **Session Subset**
 

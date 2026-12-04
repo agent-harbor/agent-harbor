@@ -1116,7 +1116,14 @@ layer, not left to org-level RLS.
 ## Loop driver patterns the SDK supports
 
 Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
-composes from the SDK primitives above:
+composes from the SDK primitives above. A driver that must survive its own
+restart, or a second Manager invocation, dispatches each unit as a keyed
+`session` operation (`startOperation`, keyed by campaign, milestone, phase and
+attempt; [Graph-Workflows.md](Graph-Workflows.md)) or submits the plan as a
+[task graph](#task-graphs). A retried or repeated dispatch then returns the
+operation already started; `spawnSession` carries no key, so a repeated call
+launches again. A new attempt is a new key, never a retry. The `spawnSession`
+calls below name the unit each step launches:
 
 - **ONE-OFF.** `spawnSession(role: "implementation", prompt)`. Wait.
   Done.
@@ -1293,8 +1300,9 @@ sub-session's `requires`, preferring the executor the task already runs on:
 the workspace it inherits is a path on that executor. It never runs on the
 hosted server. A fleet with nothing connected refuses the same way, with
 `executor.connected` as the unmet name. A placed sub-session's outcome ends
-its own session, never its task: the task is final once all of its
-sessions are. The hosted task graph is refused with `501` for now: the graph
+its own session, never its task; when the task ends is
+[Hosted-Tenant-Isolation.md §Execution, finalization and recovery](Hosted-Tenant-Isolation.md#execution-finalization-and-recovery).
+The hosted task graph is refused with `501` for now: the graph
 document is task state the server kept at the task's workspace path, which in
 a hosted deployment is on the executor; a node would be placed exactly like
 a sub-session
