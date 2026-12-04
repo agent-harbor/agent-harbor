@@ -4847,39 +4847,6 @@ fn recorded_status_row_facts(
     }
 }
 
-/// The recorded session's workspace: the `--repo` path, else the working
-/// directory, canonicalized. It is the workspace tools' `{workspace}` and
-/// working directory (`specs/TUI-PRD.md` § Task Window and Workspace Tools:
-/// "the task's workspace"), in the live recorder and in its post-record
-/// viewer alike, so both open a tool in the same directory, and the root the
-/// post-record viewer resolves clicked paths against.
-fn recorded_session_workspace(repo: Option<&str>) -> Option<PathBuf> {
-    repo.map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .and_then(|path| path.canonicalize().ok())
-}
-
-#[cfg(test)]
-mod recorded_session_workspace_tests {
-    use super::recorded_session_workspace;
-
-    /// `--repo` names the workspace even when the recorder runs elsewhere;
-    /// without it the working directory does. Both canonicalized.
-    #[test]
-    fn the_repo_flag_names_the_workspace_before_the_working_directory() {
-        let repo = tempfile::tempdir().expect("tempdir");
-        let dotted = repo.path().join(".");
-        assert_eq!(
-            recorded_session_workspace(Some(&dotted.to_string_lossy())),
-            Some(repo.path().canonicalize().expect("canonical"))
-        );
-        assert_eq!(
-            recorded_session_workspace(None),
-            std::env::current_dir().ok().and_then(|cwd| cwd.canonicalize().ok())
-        );
-    }
-}
-
 /// Whether this recording is non-interactive, logged once with the reason.
 ///
 /// The decision belongs here rather than inside the recorder: this is the
@@ -13517,7 +13484,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         switchable.set_workspace_tools(crate::workspace_tools::workspace_tools_for_session(
             &deps.settings,
             args.session_id.as_deref(),
-            recorded_session_workspace(args.repo.as_deref()),
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref()),
         ));
         // The status row's gutter matches the agent's own rows and its
         // changes segment follows the launch's snapshot mode
@@ -16713,7 +16680,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // here because the earlier `workspace_root` binding is moved into the
         // session-event forwarding task above.
         let viewer_workspace_root: Option<PathBuf> =
-            recorded_session_workspace(args.repo.as_deref());
+            crate::workspace_tools::recorded_session_workspace(args.repo.as_deref());
         let terminal_state = recording_terminal_state.clone();
         let viewer_config = activity_viewer_config.unwrap_or(ViewerConfig {
             terminal_cols: outer_cols,

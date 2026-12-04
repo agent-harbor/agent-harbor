@@ -612,6 +612,39 @@ impl WorkspaceTools for SessionWorkspaceTools {
     }
 }
 
+/// The recorded session's workspace: the `--repo` path, else the working
+/// directory, canonicalized. It is the workspace tools' `{workspace}` and
+/// working directory (`specs/TUI-PRD.md` § Task Window and Workspace Tools:
+/// "the task's workspace"), in the live recorder and in its post-record
+/// viewer alike, so both open a tool in the same directory, and the root the
+/// post-record viewer resolves clicked paths against.
+pub(crate) fn recorded_session_workspace(repo: Option<&str>) -> Option<PathBuf> {
+    repo.map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| path.canonicalize().ok())
+}
+
+#[cfg(test)]
+mod recorded_session_workspace_tests {
+    use super::recorded_session_workspace;
+
+    /// `--repo` names the workspace even when the recorder runs elsewhere;
+    /// without it the working directory does. Both canonicalized.
+    #[test]
+    fn the_repo_flag_names_the_workspace_before_the_working_directory() {
+        let repo = tempfile::tempdir().expect("tempdir");
+        let dotted = repo.path().join(".");
+        assert_eq!(
+            recorded_session_workspace(Some(&dotted.to_string_lossy())),
+            Some(repo.path().canonicalize().expect("canonical"))
+        );
+        assert_eq!(
+            recorded_session_workspace(None),
+            std::env::current_dir().ok().and_then(|cwd| cwd.canonicalize().ok())
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
