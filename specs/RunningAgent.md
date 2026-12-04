@@ -180,7 +180,12 @@ pub struct InputAck {
 - **Concurrent calls.** Concurrent `input`/`model`/`permissions` calls on one session
   are **serialized by `input_seq`** into a single deterministic order; the
   `respond_to_permission` for a given `req_id` is idempotent on `req_id` as well, so a
-  duplicated approval does not double-resolve the prompt.
+  duplicated approval does not double-resolve the prompt. A `req_id` is the agent
+  process's own and starts again in a resumed execution, so the ledger keys it with
+  the session's execution epoch
+  ([Agent-Session-Supervision.md § 3](Agent-Session-Supervision.md#3-durable-supervision-record)):
+  a response that names an earlier epoch's `req_id` is refused, never matched to the
+  current execution's prompt of the same id.
 
 ## How the hybrid ACP server consumes the trait
 

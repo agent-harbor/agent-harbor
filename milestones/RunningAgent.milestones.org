@@ -88,7 +88,9 @@
       never dispatched again.
     - [ ] Serialize concurrent =input=/=model=/=permissions= calls into a single
       deterministic order by =input_seq=; make =respond_to_permission= idempotent
-      on =req_id= so a duplicated approval does not double-resolve the prompt.
+      on =req_id= so a duplicated approval does not double-resolve the prompt, and key
+      =req_id= with the session's execution epoch so a response for an earlier
+      execution's prompt is refused.
 
 *** Verification
     - test_name: test_duplicate_idempotency_key_not_reapplied
@@ -108,6 +110,9 @@
       status: pending
     - test_name: test_concurrent_inputs_serialized_by_input_seq
       description: Concurrent input/model/permissions calls are serialized into a single deterministic input_seq order.
+      status: pending
+    - test_name: test_permission_response_of_an_earlier_execution_is_refused
+      description: After a resume whose agent reuses native permission id 1, a response naming the earlier epoch's req_id 1 is refused and does not resolve the new prompt; the control, a response for the current epoch, resolves it.
       status: pending
     - test_name: test_respond_to_permission_idempotent_on_req_id
       description: A duplicated approval for a req_id does not double-resolve the permission prompt.
