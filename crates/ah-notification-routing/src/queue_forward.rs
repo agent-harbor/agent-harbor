@@ -587,8 +587,12 @@ pub async fn execute_queue_read(
     // costs no read of the queue, only the held request. The session's end is
     // not a queue change (its status is written outside the queue), so the
     // record is read first, and an ended session is answered at once, as the
-    // drain endpoint's held wait answers it.
-    if let (Some(since), false) = (since_version, wait.is_zero()) {
+    // drain endpoint's held wait answers it. With no wait (a peer past its
+    // share of held waits) the same check is made at once: unchanged, or the
+    // page. Answering it with the page regardless told a reader that nothing
+    // had happened as if something had, and one that waits again on a change
+    // looped (ra-cli-start's review of the readers, 3a).
+    if let Some(since) = since_version {
         match session_lifecycle(queue, org_id, session_id).await {
             Ok(ReadLifecycle::Live) => {}
             Ok(_) => {

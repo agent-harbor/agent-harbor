@@ -251,6 +251,12 @@ pub struct ScopedSessionQueue<'a> {
     pub waits: ChangeWaits<'a>,
 }
 
+/// How long a launcher's endpoint pauses before answering a wait the daemon
+/// could not hold ([`ChangeWaits::Daemon`]): the session monitor's own poll
+/// interval, so a monitor whose launcher is past its share of held reads polls
+/// as it would with no held wait at all.
+pub const UNHELD_WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Where a host holds a reader's wait ([`ReaderPhase::Wait`],
 /// [`ReaderPhase::Watch`]) until the session's queue changes.
 #[derive(Clone, Copy)]
@@ -455,6 +461,7 @@ async fn hold(
             })
         }
         ChangeWaits::Daemon(forwarder) => {
+            let asked = std::time::Instant::now();
             // Past every event: a change ends the hold and the reader reads
             // it with its own request, as after a held wait on signals.
             let answer = crate::forward_read(
@@ -472,6 +479,16 @@ async fn hold(
                  PostgreSQL; retry"
                     .to_string()
             })?;
+            // Unchanged before the wait ran out: the daemon held none, because
+            // this process already holds its share of held reads
+            // (`READ_MAX_WAITS_PER_PEER`). The reader would ask again at once,
+            // so the answer waits [`UNHELD_WAIT_PAUSE`] first: its reader
+            // polls at that rate, not at the round trip's (ra-cli-start's
+            // review of the readers, 3a).
+            let elapsed = asked.elapsed();
+            if answer.unchanged && elapsed < max {
+                tokio::time::sleep(UNHELD_WAIT_PAUSE.min(max - elapsed)).await;
+            }
             Ok(DrainResponse::Waited {
                 changed: !answer.unchanged,
                 version: answer.version,

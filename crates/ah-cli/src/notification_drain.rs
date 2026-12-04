@@ -1858,6 +1858,78 @@ mod postgres_hub_endpoint_tests {
         assert!(reads.iter().all(|events| *events == 0), "{reads:?}");
     }
 
+    /// A wait at the endpoint when its process already holds its share of
+    /// held reads (`READ_MAX_WAITS_PER_PEER`) is answered unchanged, not as a
+    /// change, and no faster than the monitor's poll interval
+    /// (ra-cli-start's review of the readers, 3a): before, it came back
+    /// "changed" at once, and its monitor read and waited again in a loop
+    /// bound only by the round trip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_past_the_peers_share_is_not_a_change_and_not_a_loop() {
+        let (writer, _queue, _dir, daemon_db) = hub().await;
+        // The launcher's other waits: its share, held on this session.
+        let peer = || InProcess::of(Arc::clone(&writer), &daemon_db);
+        let version = ah_notification_routing::forward_read(
+            &peer(),
+            ORG,
+            SESSION,
+            ah_notification_routing::EventId::MAX,
+            None,
+            Duration::ZERO,
+        )
+        .await
+        .expect("read")
+        .expect("served")
+        .version;
+        let held: Vec<_> = (0..ah_notification_routing::READ_MAX_WAITS_PER_PEER)
+            .map(|_| {
+                let forwarder = peer();
+                tokio::spawn(async move {
+                    ah_notification_routing::forward_read(
+                        &forwarder,
+                        ORG,
+                        SESSION,
+                        ah_notification_routing::EventId::MAX,
+                        Some(version),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // The monitor's waits at the endpoint, from the same process, for 1 s.
+        let counting = Arc::new(CountingReads::of(peer()));
+        let endpoint = monitor_endpoint(&daemon_db, Arc::clone(&counting) as _);
+        let request =
+            serde_json::to_string(&DrainRequest::wait(3, version, Duration::from_secs(8)))
+                .expect("encode");
+        let started = std::time::Instant::now();
+        let mut answers = 0usize;
+        while started.elapsed() < Duration::from_secs(1) {
+            let answer = endpoint.answer(&request).await;
+            assert_eq!(
+                answer,
+                DrainResponse::Waited {
+                    changed: false,
+                    version
+                },
+                "a wait the daemon could not hold is not a change"
+            );
+            answers += 1;
+        }
+        let reads = counting.events_per_read();
+        assert!(
+            answers <= 5,
+            "{answers} waits answered in 1 s: the monitor polls, it does not loop"
+        );
+        assert!(reads.iter().all(|events| *events == 0), "{reads:?}");
+        for task in held {
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn a_launcher_endpoint_on_a_postgres_hub_serves_from_the_daemon() {
         let (writer, _queue, dir, daemon_db) = hub().await;

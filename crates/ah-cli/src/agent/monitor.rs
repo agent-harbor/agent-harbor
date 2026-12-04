@@ -378,8 +378,14 @@ impl AgentMonitorArgs {
             }
         }
         let forwarder = crate::queue_forwarder::DaemonQueueForwarder::for_database(database);
-        let target = resolve_through_daemon(&forwarder, authenticated_org, session_id).await?;
-        let state = std::sync::Mutex::new(DaemonReadState::new());
+        let target = resolve_through_daemon(
+            &forwarder,
+            authenticated_org,
+            session_id,
+            DaemonReadState::for_database(database),
+        )
+        .await?;
+        let state = std::sync::Mutex::new(DaemonReadState::for_database(database));
         let since = self.since.unwrap_or(NO_EVENT_SEEN);
         let mut stdout = std::io::stdout().lock();
         stream_from(
@@ -1444,15 +1450,40 @@ struct DaemonReadState {
     retry: Duration,
     /// Whether "no daemon answers" has been said for the current outage.
     warned: bool,
+    /// Why the monitor reads through the daemon, for that warning.
+    why: String,
 }
+
+/// Why a monitor on a hub reads through the daemon, as the warning says it.
+const POSTGRES_HUB: &str =
+    "this hub keeps the notification queue in PostgreSQL and the daemon database holds none of it";
 
 impl DaemonReadState {
     fn new() -> Self {
+        Self::because(POSTGRES_HUB.to_string())
+    }
+
+    /// The state of a monitor that reads through the daemon for `why`.
+    fn because(why: String) -> Self {
         Self {
             version: None,
             last_full_read: std::time::Instant::now(),
             retry: Duration::from_secs(1),
             warned: false,
+            why,
+        }
+    }
+
+    /// The state for the daemon whose database is `database`, saying why by
+    /// its queue-location marker: a PostgreSQL hub, or a marker it cannot use
+    /// (fail closed), such as a state directory that is not there.
+    fn for_database(database: &Path) -> Self {
+        match ah_notification_routing::queue_location::read(database) {
+            Err(unreadable) => Self::because(format!(
+                "it cannot tell where the notification queue is ({})",
+                unreadable.reason
+            )),
+            Ok(_) => Self::new(),
         }
     }
 
@@ -1476,9 +1507,9 @@ impl DaemonReadState {
                 component = "ah-cli",
                 operation = "agent_monitor",
                 session_id = %session_id,
-                "the daemon does not answer; this hub keeps the notification queue in \
-                 PostgreSQL, so the monitor waits for it rather than reading the daemon \
-                 database, which holds none of the queue"
+                "the daemon does not answer; {}, so the monitor waits for it rather than \
+                 reading the daemon database",
+                self.why
             );
             self.warned = true;
         }
@@ -1637,7 +1668,8 @@ impl QueueSource<'_> {
 }
 
 /// Resolve `session_id` within `org_id` through the daemon's forwarded read,
-/// waiting (and saying so once) while no daemon answers: the resolution of a
+/// waiting (and saying so once, with `state`'s reason) while no daemon
+/// answers: the resolution of a
 /// reader on a hub whose queue is in PostgreSQL, which never reads the daemon
 /// database. The organization is the authenticated one, which the daemon
 /// resolves the session within, as [`resolve_target`] does.
@@ -1645,9 +1677,9 @@ async fn resolve_through_daemon(
     forwarder: &dyn ah_notification_routing::QueueWriteForwarder,
     org_id: &str,
     session_id: &str,
+    mut state: DaemonReadState,
 ) -> Result<ResolvedAgentSession> {
     use ah_notification_routing::ReadLifecycle;
-    let mut state = DaemonReadState::new();
     loop {
         let answer = ah_notification_routing::forward_read(
             forwarder,
@@ -4362,7 +4394,9 @@ mod postgres_hub_monitor_tests {
     /// Stream `FOLLOWED` through `forwarder` as a supervisor would, and the
     /// lines it wrote.
     async fn follow(forwarder: &dyn QueueWriteForwarder) -> Vec<String> {
-        let target = resolve_through_daemon(forwarder, ORG, FOLLOWED).await.expect("resolve");
+        let target = resolve_through_daemon(forwarder, ORG, FOLLOWED, DaemonReadState::new())
+            .await
+            .expect("resolve");
         let state = std::sync::Mutex::new(DaemonReadState::new());
         let mut out = Vec::new();
         tokio::time::timeout(
@@ -4416,7 +4450,9 @@ mod postgres_hub_monitor_tests {
     async fn resolving_through_the_daemon_reads_no_events() {
         let (writer, _dir, database) = hub("running").await;
         let counting = CountingReads::of(InProcess::of(writer, &database));
-        let target = resolve_through_daemon(&counting, ORG, FOLLOWED).await.expect("resolve");
+        let target = resolve_through_daemon(&counting, ORG, FOLLOWED, DaemonReadState::new())
+            .await
+            .expect("resolve");
         assert_eq!(target.lifecycle, SessionLifecycle::Live);
         assert_eq!(
             counting.events_per_read(),
@@ -4438,6 +4474,25 @@ mod postgres_hub_monitor_tests {
             None,
             "the first request after an outage is a full read"
         );
+    }
+
+    /// A monitor that reads through the daemon because it cannot use the
+    /// marker says that, not that the hub keeps its queue in PostgreSQL
+    /// (ra-cli-start's review of the readers, 4b).
+    #[test]
+    fn the_daemon_outage_warning_says_why_the_monitor_waits() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let unbound = dir.path().join("state").join("daemon.sqlite");
+        let why = DaemonReadState::for_database(&unbound).why;
+        assert!(
+            why.starts_with("it cannot tell where the notification queue is (")
+                && why.contains("not visible"),
+            "{why}"
+        );
+        let database = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("marker");
+        assert_eq!(DaemonReadState::for_database(&database).why, POSTGRES_HUB);
     }
 
     /// The monitor's choice of route follows the queue-location marker beside

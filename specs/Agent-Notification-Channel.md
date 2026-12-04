@@ -1791,14 +1791,18 @@ database route reads them, the lifecycle first.
   changes, and in full once per the monitor's wait backstop at most
   (`WAIT_BACKSTOP`, 90 s, the one value a local monitor's held waits use),
   against a change the signals do not carry. At most 4 waits per peer process are held at once; a fifth is
-  answered at once. A version never repeats across a daemon restart: versions
+  answered at once, and one that sends its version is still answered
+  `unchanged` unless the queue changed. A version never repeats across a daemon restart: versions
   are compared by order, and a daemon's count starts at the microseconds since
   the epoch at its start. A version above the daemon's count can only come from
   an earlier daemon (a clock that stepped back), and is answered as a change, so
   the reader reads. A reader that finds no daemon forgets the version it held.
   A launcher's monitor endpoint on such a hub holds its monitor's wait the
   same way: as a `read` past the newest event, sending the version the
-  monitor saw, so a sandboxed monitor there is idle while its queue is.
+  monitor saw, so a sandboxed monitor there is idle while its queue is. When
+  the daemon could not hold it (the launcher already holds its 4), the
+  endpoint answers after the monitor's poll interval (250 ms), so the monitor
+  polls rather than asking again at once.
 - _Version skew._ An older daemon answers `unsupported`. On a SQLite host the
   reader then reads the file, as before. On a hub whose queue is in
   PostgreSQL (by its queue-location marker) it retries and says why once, and
