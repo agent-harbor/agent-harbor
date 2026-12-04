@@ -2284,14 +2284,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       approval: approved 2026-11-24 by operator (relayed by agent-upgrades)
     - spec: specs/Active-Proxy.md
       sections: Journal-feed turns (The seed script (the seeded start): its rules)
-      summary: Proposed, beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
+      summary: Beyond the 2026-11-24 decision: the script only on role baseline, a launch failing on an invalid script or one over 64 KiB; the step read from the request (positional ids =toolu_ahseed_<step>_<call>=, a retry gets the same turn, a request offering no tools gets the fixed reply); a failure on an error, a missing result, a tool not offered or an interrupted turn, answered once and then refused with =400=; the hand-off and failure kept in =state_dir=, an unreadable state counting as failed; the fed blocks set at the hand-off; the ledger records =manager_seed_turn=, =manager_seed_handoff=, =manager_seed_failed=; seed turns never warmed; =watches= refused.
       commits: 85c20fb079 e2edbd5286
-      approval: pending
+      approval: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
     - spec: specs/Manager-Agent.md
       sections: The seed script (Which request gets which step; Failure; What the launcher reads)
-      summary: Proposed, beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
+      summary: Beyond the 2026-11-24 decision: the proxy's step and failure rules as the launcher sees them (the step read from the request, a failed S refused with =400= and never fed or forked, S forked only after =manager_seed_handoff=). Written by FM21 (mgr-seed-launch), which FM20 implements; FM20 made no commit to this spec.
       commits: 3d8f72959e
-      approval: pending
+      approval: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
 
 *** Deliverables
     - [X] The feed spec carries the seed script inline (fleet mode included); a spec with a script that does not parse or validate fails the launch. Shown in local mode; fleet mode is a follow-up (Follow-ups 1).
