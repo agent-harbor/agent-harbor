@@ -309,7 +309,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedRequests()}
                       onChange={e => setUnlimitedRequests(e.currentTarget.checked)}
-                      class="rounded border-bdr text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -337,7 +337,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedStorage()}
                       onChange={e => setUnlimitedStorage(e.currentTarget.checked)}
-                      class="rounded border-bdr text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -366,7 +366,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedSessions()}
                       onChange={e => setUnlimitedSessions(e.currentTarget.checked)}
-                      class="rounded border-bdr text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -394,7 +394,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedExecutors()}
                       onChange={e => setUnlimitedExecutors(e.currentTarget.checked)}
-                      class="rounded border-bdr text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -418,7 +418,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             <button
               type="button"
               onClick={handleReset}
-              class="rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
+              class="rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus-ring"
             >
               Reset
             </button>

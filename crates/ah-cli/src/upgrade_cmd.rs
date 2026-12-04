@@ -44,13 +44,18 @@ pub enum UpgradeCommands {
     /// running session's runner build and agent version.
     Status(UpgradeStatusArgs),
     /// What a host runs after a new version is installed: hand the daemon
-    /// over to it when the daemon is older. Viewer upgrades and the agent
-    /// policy follow in later builds.
+    /// over to it when the daemon is older, then apply the agent upgrade
+    /// policy to the running sessions. Viewer upgrades follow in a later
+    /// build.
     Apply(UpgradeApplyArgs),
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct UpgradeApplyArgs {
+    /// The agent upgrade policy for this run, over the configured
+    /// `[upgrades]` one.
+    #[arg(long, value_name = "new-sessions|eager")]
+    pub policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
@@ -81,10 +86,22 @@ impl UpgradeArgs {
                 Ok(())
             }
             UpgradeCommands::Apply(args) => {
+                let pid_file = resolve_active_pid_file_path();
+                let daemon = apply_daemon_step(&pid_file);
+                // Read after the daemon step, from the daemon it left running,
+                // once its PID file advertises where to reach it.
+                let agents = apply_agents_step(pid_file, APPLY_REST_WAIT, || async {
+                    agents_step(
+                        &gather_status(config).await,
+                        &UpgradePolicies::from_resolved(&config.resolved_json),
+                        args.policy,
+                    )
+                })
+                .await;
                 let report = ApplyReport {
-                    daemon: apply_daemon_step(&resolve_active_pid_file_path()),
+                    daemon,
                     viewers: PendingStep::NotAvailable,
-                    agents: PendingStep::NotAvailable,
+                    agents,
                 };
                 let text = if json || args.json {
                     format!("{}\n", serde_json::to_string_pretty(&report)?)
@@ -96,7 +113,7 @@ impl UpgradeArgs {
                 {
                     print!("{text}");
                 }
-                if report.daemon.failed() {
+                if report.failed() {
                     anyhow::bail!("ah upgrade apply: the daemon step failed");
                 }
                 Ok(())
@@ -395,8 +412,16 @@ impl DaemonStep {
     }
 }
 
+impl ApplyReport {
+    /// Whether `apply` exits non-zero: only the daemon step fails it in this
+    /// build, since step (3) asks nothing yet.
+    fn failed(&self) -> bool {
+        self.daemon.failed()
+    }
+}
+
 /// A step of `ah upgrade apply` that this build cannot run yet: viewer
-/// upgrades (LU-M4) and the agent policy (LU-M6).
+/// upgrades (LU-M4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PendingStep {
@@ -408,7 +433,239 @@ pub enum PendingStep {
 pub struct ApplyReport {
     pub daemon: DaemonStep,
     pub viewers: PendingStep,
-    pub agents: PendingStep,
+    pub agents: AgentsStep,
+}
+
+/// Step (3) of `ah upgrade apply` as this build runs it: what the policy in
+/// force makes of each running session whose agent upgrade is pending. The
+/// daemon cannot be asked yet, so an `eager` session is reported, not asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum AgentsStep {
+    /// No daemon runs, so no session was judged: runners outlive their
+    /// daemon, so this is not "no session".
+    NoDaemon,
+    /// The daemon's session list could not be read, so no session was judged.
+    SessionsUnreadable { reason: String },
+    /// One entry per running session whose agent upgrade is pending.
+    Planned { sessions: Vec<AgentStepSession> },
+    /// The daemon advertised no REST endpoint within [`APPLY_REST_WAIT`],
+    /// so it cannot be read or asked, as a daemon without the route cannot.
+    NotAvailableOnDaemon { reason: String },
+}
+
+/// One session of [`AgentsStep::Planned`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgentStepSession {
+    pub session_id: String,
+    /// The agent the daemon's own session row names.
+    pub agent: String,
+    #[serde(flatten)]
+    pub plan: AgentPlan,
+    /// The policy in force for the session; `None` when it cannot be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
+    pub policy_source: PolicySource,
+}
+
+/// Where the policy in force for a session of step (3) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicySource {
+    /// `--policy` for this run.
+    Flag,
+    /// `[upgrades]`.
+    Config,
+}
+
+/// How long step (3) waits for the daemon's PID file to advertise its REST
+/// endpoint: after a hand-over, the successor that step (1) waited for has
+/// taken over the PID file, and may advertise the endpoint a moment later.
+const APPLY_REST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`wait_for_rest_endpoint`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonEndpoint {
+    /// No PID file, or one naming a process that has exited: no daemon runs.
+    NoDaemon,
+    /// A running daemon that advertises its REST endpoint (boxed: the PID
+    /// file is large beside the unit variant).
+    Ready(Box<DaemonPidFile>),
+}
+
+/// The daemon of `pid_file` once its PID file advertises a REST endpoint,
+/// read every 100 ms for at most `timeout`. `Err` says why its sessions
+/// cannot be read: the file cannot be read, the daemon seen running exits
+/// during the wait, or it advertises no endpoint in time.
+fn wait_for_rest_endpoint(
+    pid_file: &Path,
+    timeout: std::time::Duration,
+) -> std::result::Result<DaemonEndpoint, String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut seen: Option<u32> = None;
+    loop {
+        let read = crate::daemon::read_pid_file_opt(pid_file).map_err(|error| {
+            format!(
+                "the daemon's PID file {} cannot be read: {error:#}",
+                pid_file.display()
+            )
+        })?;
+        let daemon = read.filter(|daemon| is_pid_alive(daemon.pid));
+        match (daemon, seen) {
+            (None, None) => return Ok(DaemonEndpoint::NoDaemon),
+            (None, Some(pid)) => {
+                return Err(format!(
+                    "daemon pid {pid} exited while waiting for its REST endpoint in {}",
+                    pid_file.display()
+                ));
+            }
+            (Some(daemon), _) if daemon.rest.is_some() => {
+                return Ok(DaemonEndpoint::Ready(Box::new(daemon)));
+            }
+            (Some(daemon), _) => {
+                seen = Some(daemon.pid);
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "daemon pid {} advertised no REST endpoint in {} within {} s",
+                        daemon.pid,
+                        pid_file.display(),
+                        timeout.as_secs_f32()
+                    ));
+                }
+                std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(100)));
+            }
+        }
+    }
+}
+
+/// Step (3) as `apply` runs it: wait for the daemon of `pid_file` to
+/// advertise its endpoint (at most `wait`), then `plan` its sessions.
+async fn apply_agents_step<F, Fut>(
+    pid_file: PathBuf,
+    wait: std::time::Duration,
+    plan: F,
+) -> AgentsStep
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AgentsStep>,
+{
+    let endpoint = tokio::task::spawn_blocking(move || wait_for_rest_endpoint(&pid_file, wait))
+        .await
+        .unwrap_or_else(|error| Err(format!("waiting for the daemon failed: {error}")));
+    match endpoint {
+        Err(reason) => AgentsStep::NotAvailableOnDaemon { reason },
+        Ok(DaemonEndpoint::NoDaemon) => AgentsStep::NoDaemon,
+        Ok(DaemonEndpoint::Ready(_)) => plan().await,
+    }
+}
+
+/// Step (3) for the sessions of `status`, under `run_policy` (`--policy`)
+/// when given, else `policies`.
+pub(crate) fn agents_step(
+    status: &UpgradeStatus,
+    policies: &UpgradePolicies,
+    run_policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
+) -> AgentsStep {
+    if let Some(reason) = &status.sessions_unreadable {
+        return AgentsStep::SessionsUnreadable {
+            reason: reason.clone(),
+        };
+    }
+    let pending: Vec<(String, String)> = status
+        .sessions
+        .iter()
+        .filter(|session| session.agent_upgrade.is_some())
+        .map(|session| (session.session_id.clone(), session.agent.clone()))
+        .collect();
+    let policy_source = match run_policy {
+        Some(_) => PolicySource::Flag,
+        None => PolicySource::Config,
+    };
+    let sessions = plan_agents_step(&pending, policies, run_policy)
+        .into_iter()
+        .zip(pending)
+        .map(|((session_id, plan), (_, agent))| AgentStepSession {
+            session_id,
+            policy: run_policy.or_else(|| policies.policy_for(&agent).ok()),
+            agent,
+            plan,
+            policy_source,
+        })
+        .collect();
+    AgentsStep::Planned { sessions }
+}
+
+/// The `agents` lines of `apply`, tab-separated: one per session.
+fn render_agents(step: &AgentsStep) -> String {
+    match step {
+        AgentsStep::SessionsUnreadable { reason } => {
+            format!("agents\tnot judged (the daemon's sessions could not be read: {reason})\n")
+        }
+        AgentsStep::NoDaemon => "agents\tnot judged (no daemon runs)\n".to_string(),
+        AgentsStep::NotAvailableOnDaemon { reason } => {
+            format!("agents\tnot available on this daemon ({reason})\n")
+        }
+        AgentsStep::Planned { sessions } if sessions.is_empty() => {
+            "agents\tno agent upgrade pending\n".to_string()
+        }
+        AgentsStep::Planned { sessions } => sessions
+            .iter()
+            .map(|session| {
+                let outcome = match &session.plan {
+                    AgentPlan::Ask => "eager: not asked (not available in this build)".to_string(),
+                    AgentPlan::Kept => "kept (new-sessions)".to_string(),
+                    AgentPlan::PolicyUnreadable { reason } => {
+                        format!("not asked (policy unreadable: {reason})")
+                    }
+                };
+                format!(
+                    "agents\t{}\t{}\t{outcome}\n",
+                    session.session_id, session.agent
+                )
+            })
+            .collect(),
+    }
+}
+
+/// What step (3) of `ah upgrade apply` does with one running session whose
+/// agent upgrade is pending (`specs/Live-Upgrades.md` § CLI, `apply`): the
+/// policy in force for its agent, which is `--policy` for this run when given,
+/// else `[upgrades]` (§ Policy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "action")]
+pub enum AgentPlan {
+    /// The policy is `eager`: ask the daemon to upgrade the session now.
+    Ask,
+    /// The policy is `new-sessions`: the session keeps its executable.
+    Kept,
+    /// The configuration cannot tell the policy, so nothing is asked.
+    PolicyUnreadable { reason: String },
+}
+
+/// Plan step (3) for `pending`, each a session id and the agent the daemon's
+/// own session row names.
+pub(crate) fn plan_agents_step(
+    pending: &[(String, String)],
+    policies: &UpgradePolicies,
+    run_policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
+) -> Vec<(String, AgentPlan)> {
+    use ah_config_types::upgrades::AgentUpgradePolicy;
+    pending
+        .iter()
+        .map(|(session, agent)| {
+            let policy = match run_policy {
+                Some(policy) => Ok(policy),
+                None => policies.policy_for(agent),
+            };
+            let step = match policy {
+                Ok(AgentUpgradePolicy::Eager) => AgentPlan::Ask,
+                Ok(AgentUpgradePolicy::NewSessions) => AgentPlan::Kept,
+                Err(reason) => AgentPlan::PolicyUnreadable { reason },
+            };
+            (session.clone(), step)
+        })
+        .collect()
 }
 
 /// What the daemon step must do, from what `ah upgrade status` reads.
@@ -533,9 +790,9 @@ pub fn render_apply(report: &ApplyReport) -> String {
         PendingStep::NotAvailable => "not available in this build",
     };
     format!(
-        "daemon\t{daemon}\nviewers\t{}\nagents\t{}\n",
+        "daemon\t{daemon}\nviewers\t{}\n{}",
         pending(report.viewers),
-        pending(report.agents)
+        render_agents(&report.agents)
     )
 }
 /// `runner behind` as the daemon marks it, from one read of the activation
@@ -1179,6 +1436,420 @@ pub(crate) fn agent_upgrade_label(session: &SessionBuild) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_plans_the_agent_step_from_the_policy_in_force() {
+        use ah_config_types::upgrades::AgentUpgradePolicy;
+        let pending = vec![
+            ("s-1".to_string(), "claude".to_string()),
+            ("s-2".to_string(), "codex".to_string()),
+        ];
+        let plan = |config: serde_json::Value, run: Option<AgentUpgradePolicy>| {
+            plan_agents_step(&pending, &UpgradePolicies::from_resolved(&config), run)
+        };
+        let kept = vec![
+            ("s-1".to_string(), AgentPlan::Kept),
+            ("s-2".to_string(), AgentPlan::Kept),
+        ];
+        let asked = vec![
+            ("s-1".to_string(), AgentPlan::Ask),
+            ("s-2".to_string(), AgentPlan::Ask),
+        ];
+        assert_eq!(
+            plan(serde_json::json!({}), None),
+            kept,
+            "new-sessions by default"
+        );
+        assert_eq!(
+            plan(
+                serde_json::json!({
+                    "upgrades": {"agent-policy": "eager", "agents": {"codex": {"policy": "new-sessions"}}}
+                }),
+                None
+            ),
+            vec![
+                ("s-1".to_string(), AgentPlan::Ask),
+                ("s-2".to_string(), AgentPlan::Kept)
+            ],
+            "the configured policy, per agent"
+        );
+        assert_eq!(
+            plan(
+                serde_json::json!({"upgrades": {"agents": {"codex": {"policy": "new-sessions"}}}}),
+                Some(AgentUpgradePolicy::Eager)
+            ),
+            asked,
+            "--policy eager is the policy of this run, over every configured one"
+        );
+        assert_eq!(
+            plan(
+                serde_json::json!({"upgrades": {"agent-policy": "eager"}}),
+                Some(AgentUpgradePolicy::NewSessions)
+            ),
+            kept,
+            "--policy new-sessions asks nothing"
+        );
+        let unreadable = plan(
+            serde_json::json!({"upgrades": {"agent-policy": "sometimes"}}),
+            None,
+        );
+        assert!(
+            unreadable
+                .iter()
+                .all(|(_, step)| matches!(step, AgentPlan::PolicyUnreadable { .. })),
+            "a policy that cannot be read asks nothing: {unreadable:?}"
+        );
+        assert_eq!(
+            plan(
+                serde_json::json!({"upgrades": {"agent-policy": "sometimes"}}),
+                Some(AgentUpgradePolicy::Eager)
+            ),
+            asked,
+            "--policy does not need the configured one"
+        );
+    }
+
+    /// `--policy` names the policy of one `apply` run; a word that is not a
+    /// policy is refused before anything runs.
+    #[test]
+    fn apply_takes_the_policy_for_this_run() {
+        use ah_config_types::upgrades::AgentUpgradePolicy;
+        use clap::Parser;
+        #[derive(Parser, Debug)]
+        struct Cli {
+            #[command(subcommand)]
+            command: UpgradeCommands,
+        }
+        let policy = |args: &[&str]| -> Result<Option<AgentUpgradePolicy>, String> {
+            let cli = Cli::try_parse_from(std::iter::once("upgrade").chain(args.iter().copied()))
+                .map_err(|error| error.to_string())?;
+            match cli.command {
+                UpgradeCommands::Apply(apply) => Ok(apply.policy),
+                other => panic!("parsed as {other:?}"),
+            }
+        };
+        assert_eq!(
+            policy(&["apply"]),
+            Ok(None),
+            "the configured policy by default"
+        );
+        assert_eq!(
+            policy(&["apply", "--policy", "eager"]),
+            Ok(Some(AgentUpgradePolicy::Eager))
+        );
+        assert_eq!(
+            policy(&["apply", "--policy", "new-sessions", "--json"]),
+            Ok(Some(AgentUpgradePolicy::NewSessions))
+        );
+        assert!(policy(&["apply", "--policy", "sometimes"]).is_err());
+    }
+
+    /// Step (3) reads the sessions from the daemon's published PID file,
+    /// which a successor may fill in with its REST endpoint a moment after a
+    /// hand-over: it waits for the endpoint, but only so long, and a daemon
+    /// that never advertises one is `not available on this daemon`, as a
+    /// daemon without the route is, not a failure.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn apply_waits_a_bounded_time_for_the_daemons_rest_endpoint() {
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        assert_eq!(
+            wait_for_rest_endpoint(&pid_file, Duration::from_millis(200)),
+            Ok(DaemonEndpoint::NoDaemon),
+            "no daemon: nothing to wait for"
+        );
+
+        let mut contents = crate::daemon::DaemonPidFile {
+            pid: std::process::id(),
+            ..crate::daemon::DaemonPidFile::default()
+        };
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        let started = Instant::now();
+        let reason = wait_for_rest_endpoint(&pid_file, Duration::from_millis(300)).unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(300) && waited < Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        assert!(reason.contains("no REST endpoint"), "{reason}");
+        let line = render_agents(&AgentsStep::NotAvailableOnDaemon {
+            reason: reason.clone(),
+        });
+        assert_eq!(
+            line,
+            format!("agents\tnot available on this daemon ({reason})\n")
+        );
+
+        let writer = {
+            let pid_file = pid_file.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                contents.rest = Some(crate::daemon::RestEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                });
+                crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+            })
+        };
+        let found = match wait_for_rest_endpoint(&pid_file, Duration::from_secs(5)) {
+            Ok(DaemonEndpoint::Ready(daemon)) => daemon,
+            other => panic!("the endpoint published late was not found: {other:?}"),
+        };
+        writer.join().unwrap();
+        assert_eq!(found.rest.map(|rest| rest.port), Some(1));
+    }
+
+    /// What step (3) makes of the daemon's PID file, through the wiring
+    /// `apply` runs (`apply_agents_step`): sessions are read only from a
+    /// daemon that runs and advertises its REST endpoint. Nothing that cannot
+    /// be read is reported as an all-clear: with no daemon, its runners may
+    /// still run sessions, so they are `not judged`. A file that cannot be read,
+    /// or a daemon that exits during the wait, is `not available on this
+    /// daemon`. None of these fails the command.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn apply_reads_sessions_only_from_a_daemon_that_advertises_its_endpoint() {
+        use std::time::Duration;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let marker = AgentsStep::Planned {
+            sessions: Vec::new(),
+        };
+        let step = |pid_file: &Path, wait: Duration| {
+            let marker = marker.clone();
+            runtime.block_on(apply_agents_step(pid_file.to_path_buf(), wait, || async {
+                marker
+            }))
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+
+        let none = step(&pid_file, Duration::from_millis(200));
+        assert_eq!(none, AgentsStep::NoDaemon);
+        assert_eq!(
+            render_agents(&none),
+            "agents\tnot judged (no daemon runs)\n"
+        );
+
+        // A stale file naming a process that does not run: no daemon runs.
+        // `i32::MAX` is a pid no platform hands out (Linux's pid_max is at most
+        // 2^22, macOS's 99998), so a busy host cannot reuse it under the test,
+        // as it could the pid of an exited child. Not above it:
+        // `is_pid_alive` casts to `pid_t`, and a negative pid names a process
+        // group.
+        let exited_pid = i32::MAX as u32;
+        let mut contents = crate::daemon::DaemonPidFile {
+            pid: exited_pid,
+            ..crate::daemon::DaemonPidFile::default()
+        };
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        assert_eq!(
+            step(&pid_file, Duration::from_millis(200)),
+            AgentsStep::NoDaemon
+        );
+
+        // A file that cannot be read is not "no daemon".
+        std::fs::write(&pid_file, "not a pid file").unwrap();
+        match step(&pid_file, Duration::from_millis(200)) {
+            AgentsStep::NotAvailableOnDaemon { reason } => {
+                assert!(reason.contains("cannot be read"), "{reason}")
+            }
+            other => panic!("an unreadable PID file read as {other:?}"),
+        }
+
+        // A daemon seen running that exits during the wait.
+        contents.pid = std::process::id();
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        let writer = {
+            let pid_file = pid_file.clone();
+            let mut gone = contents.clone();
+            gone.pid = exited_pid;
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                crate::daemon::write_pid_file_atomic(&pid_file, &gone).unwrap();
+            })
+        };
+        match step(&pid_file, Duration::from_secs(5)) {
+            AgentsStep::NotAvailableOnDaemon { reason } => {
+                assert!(reason.contains("exited"), "{reason}")
+            }
+            other => panic!("a daemon that exited during the wait read as {other:?}"),
+        }
+        writer.join().unwrap();
+
+        // A running daemon that advertises its endpoint: its sessions are read.
+        contents.pid = std::process::id();
+        contents.rest = Some(crate::daemon::RestEndpoint {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+        });
+        crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
+        assert_eq!(step(&pid_file, Duration::from_millis(200)), marker);
+
+        // Only the daemon step fails `apply`; step (3) never does yet.
+        for agents in [
+            AgentsStep::NoDaemon,
+            AgentsStep::NotAvailableOnDaemon {
+                reason: "r".to_string(),
+            },
+            AgentsStep::SessionsUnreadable {
+                reason: "r".to_string(),
+            },
+            marker.clone(),
+        ] {
+            let report = |daemon| ApplyReport {
+                daemon,
+                viewers: PendingStep::NotAvailable,
+                agents: agents.clone(),
+            };
+            assert!(!report(DaemonStep::NotRunning).failed(), "{agents:?}");
+            assert!(
+                report(DaemonStep::Failed {
+                    reason: "refused".to_string()
+                })
+                .failed()
+            );
+        }
+    }
+
+    /// Step (3) has one `agents` line per running session whose agent
+    /// upgrade is pending, under the policy in force for this run: `--policy`
+    /// over `[upgrades]`. Until the daemon can be asked, an `eager` session
+    /// is reported as not asked, and nothing fails the command.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn apply_reports_each_pending_session_under_the_policy_in_force() {
+        use ah_config_types::upgrades::AgentUpgradePolicy;
+        let mut claude = sample_session();
+        claude.id = "c".to_string();
+        let mut codex = sample_session();
+        codex.id = "x".to_string();
+        codex.agent.agent.software = ah_domain_types::AgentSoftware::Codex;
+        let mut idle = sample_session();
+        idle.id = "z".to_string();
+        let mut status = compose_status(&CurrentLookup::None, None, &[claude, codex, idle], &[]);
+        let config = serde_json::json!({
+            "upgrades": {"agent-policy": "eager", "agents": {"codex": {"policy": "new-sessions"}}}
+        });
+        let pending_upgrade = PendingAgentUpgrade {
+            executable: PathBuf::from("/nix/store/new/bin/agent"),
+            version: Some("2.0".to_string()),
+        };
+        let pending = std::collections::HashMap::from([
+            ("c".to_string(), pending_upgrade.clone()),
+            ("x".to_string(), pending_upgrade),
+        ]);
+        attach_agent_upgrades(
+            &mut status,
+            &ah_config_types::upgrades::UpgradesConfig::from_resolved(&config),
+            &pending,
+        );
+        let policies = UpgradePolicies::from_resolved(&config);
+        let lines = |run: Option<AgentUpgradePolicy>| {
+            render_apply(&ApplyReport {
+                daemon: DaemonStep::NotRunning,
+                viewers: PendingStep::NotAvailable,
+                agents: agents_step(&status, &policies, run),
+            })
+            .lines()
+            .filter(|line| line.starts_with("agents\t"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(None),
+            [
+                "agents\tc\tclaude\teager: not asked (not available in this build)",
+                "agents\tx\tcodex\tkept (new-sessions)",
+            ],
+            "the configured policy, per agent; a session with nothing pending has no line"
+        );
+        assert_eq!(
+            lines(Some(AgentUpgradePolicy::NewSessions)),
+            [
+                "agents\tc\tclaude\tkept (new-sessions)",
+                "agents\tx\tcodex\tkept (new-sessions)",
+            ],
+            "--policy new-sessions over the configured eager"
+        );
+        assert_eq!(
+            lines(Some(AgentUpgradePolicy::Eager)),
+            [
+                "agents\tc\tclaude\teager: not asked (not available in this build)",
+                "agents\tx\tcodex\teager: not asked (not available in this build)",
+            ],
+            "--policy eager over the configured new-sessions"
+        );
+        let unreadable = UpgradePolicies::from_resolved(
+            &serde_json::json!({"upgrades": {"agent-policy": "sometimes"}}),
+        );
+        let step = agents_step(&status, &unreadable, None);
+        assert!(
+            render_apply(&ApplyReport {
+                daemon: DaemonStep::NotRunning,
+                viewers: PendingStep::NotAvailable,
+                agents: step.clone(),
+            })
+            .contains("agents\tc\tclaude\tnot asked (policy unreadable: "),
+            "{step:?}"
+        );
+        // The JSON names the policy in force for each session and where it
+        // came from.
+        assert_eq!(
+            serde_json::to_value(agents_step(&status, &policies, None)).unwrap(),
+            serde_json::json!({
+                "outcome": "planned",
+                "sessions": [
+                    {"session_id": "c", "agent": "claude", "action": "ask",
+                     "policy": "eager", "policy_source": "config"},
+                    {"session_id": "x", "agent": "codex", "action": "kept",
+                     "policy": "new-sessions", "policy_source": "config"},
+                ]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(agents_step(
+                &status,
+                &policies,
+                Some(AgentUpgradePolicy::NewSessions)
+            ))
+            .unwrap()["sessions"][0],
+            serde_json::json!({"session_id": "c", "agent": "claude", "action": "kept",
+                               "policy": "new-sessions", "policy_source": "flag"})
+        );
+        let unreadable_entry = serde_json::to_value(agents_step(&status, &unreadable, None))
+            .unwrap()["sessions"][0]
+            .clone();
+        assert_eq!(
+            unreadable_entry["action"], "policy_unreadable",
+            "{unreadable_entry}"
+        );
+        assert_eq!(
+            unreadable_entry["policy_source"], "config",
+            "{unreadable_entry}"
+        );
+        assert!(
+            unreadable_entry.get("policy").is_none(),
+            "{unreadable_entry}"
+        );
+
+        status.sessions_unreadable = Some("refused".to_string());
+        assert_eq!(
+            agents_step(&status, &policies, Some(AgentUpgradePolicy::Eager)),
+            AgentsStep::SessionsUnreadable {
+                reason: "refused".to_string()
+            }
+        );
+        status.sessions_unreadable = None;
+        status.sessions.retain(|session| session.agent_upgrade.is_none());
+        assert_eq!(
+            render_agents(&agents_step(&status, &policies, None)),
+            "agents\tno agent upgrade pending\n"
+        );
+    }
     use crate::session_cmd::tests::sample_session;
 
     fn runner_reference(session_id: &str, root: &Path) -> LiveReference {
@@ -1530,7 +2201,9 @@ mod tests {
         let report = |daemon| ApplyReport {
             daemon,
             viewers: PendingStep::NotAvailable,
-            agents: PendingStep::NotAvailable,
+            agents: AgentsStep::Planned {
+                sessions: Vec::new(),
+            },
         };
         assert_eq!(
             render_apply(&report(DaemonStep::HandedOver {
@@ -1541,7 +2214,7 @@ mod tests {
             })),
             "daemon\thanded over to /nix/store/new (pid 7 -> 8)\n\
              viewers\tnot available in this build\n\
-             agents\tnot available in this build\n"
+             agents\tno agent upgrade pending\n"
         );
         let unpinned = render_apply(&report(DaemonStep::HandedOver {
             from_pid: 7,
@@ -1568,7 +2241,7 @@ mod tests {
             serde_json::json!({
                 "daemon": {"outcome": "current", "pid": 3},
                 "viewers": "not_available",
-                "agents": "not_available",
+                "agents": {"outcome": "planned", "sessions": []},
             })
         );
     }

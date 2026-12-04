@@ -1,0 +1,76 @@
+#+TITLE: Narrow-package `cargo clippy -p X -p Y --no-deps` gives false-positive dead-code findings on eli-pc that `just lint-rust` does not
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ sds3-windows (SDS3 Windows driver, eli-pc)
+  :area: cargo feature unification under a narrow `-p` selection vs. `just lint-rust`'s whole-workspace `--workspace --exclude unified-e2e --exclude cgroup-enforcement-tests`
+  :END:
+
+* Observed
+
+  While checking a two-file change (=crates/ah-cli/src/agent/start.rs=,
+  =crates/ah-cli/src/sandbox.rs=) for the SDS3 Windows driver, the fastest
+  "clippy on the crates I changed" command one would reach for —
+  =cargo clippy -p ah-cli -p ah-local-db --tests -- -D warnings=, and also
+  with =--no-deps= and without =--tests= — reported =-D warnings= failures
+  in files this change never touched: =ah-account-limits/src/screens/text.rs=
+  (two =question_mark= lints), and inside =ah-cli= itself:
+  =agent/monitor.rs= (=WatchedOutput=, =CountingRecords= "never constructed"),
+  =branch_interpose.rs= (=PRELOAD_VAR= "never used"),
+  =credentials/device_enrollment.rs= (a whole =TestLog= helper and several
+  functions "never used"), =daemon/status.rs= (=large_enum_variant= on
+  =StatusOutcome=), =daemon/runtime.rs= (=drop_run= "never used").
+
+  None of these reproduced under the actual CI-equivalent command,
+  =just lint-rust= (which resolves on Windows to
+  =cargo clippy --locked --workspace --exclude unified-e2e --exclude
+  cgroup-enforcement-tests=): that ran clean, exit 0, zero warnings, across
+  the whole workspace and the =platform= submodule, with the same two
+  changed files included. Grepping every narrow-clippy run's output for the
+  changed files' paths found nothing either — the false positives are
+  entirely in code this change never touched.
+
+  This points at Cargo's feature unification: =cargo clippy -p A -p B=
+  resolves features only across the dependency graph those exact root
+  packages need for this exact invocation, which differs from what gets
+  unified when the whole workspace (every member, every dev-dependency) is
+  requested together. Some =#[cfg(test)]=/helper code in the files above is
+  apparently only reachable (hence not "dead") when some other workspace
+  member's feature selection pulls in a code path that narrow selection
+  does not. Not root-caused further (would need bisecting which specific
+  package's feature flips which =cfg=, across a large workspace).
+
+  Running =just lint-rust= itself needed its own workaround on Windows:
+  it is a shebang recipe
+  (=lint-rust:\n    #!/usr/bin/env bash=), so it bypasses the =just=
+  =windows-shell := ["repro", "exec", "--", ...]= wrapper every ordinary
+  line recipe gets, and therefore misses the dev-env's own
+  =OPENSSL_SRC_PERL= auto-detection (needed for =ah-local-db='s
+  =openssl-src= build) that =repro exec= would otherwise set. It had to be
+  run as =repro exec -- bash -c 'OPENSSL_SRC_PERL=<path to
+  .repro/diy-strawberry-perl/perl/bin/perl.exe> just lint-rust'= to get a
+  clean build at all; without that wrapping it fails to compile
+  =openssl-sys= under the ambient MSYS perl, which looks like an unrelated
+  failure (a missing Perl module) rather than "wrong invocation path."
+
+* Expected
+
+  Either narrow =cargo clippy -p ...= invocations are a reliable
+  "lint only what I changed" signal on this host (so feature unification
+  does not make them noisier than the real gate), or the documented guidance
+  for a quick clippy check on a small change on Windows names the
+  =OPENSSL_SRC_PERL=-wrapped =just lint-rust= (or an equivalent that goes
+  through the dev-env) explicitly, so the next session does not spend time
+  re-diagnosing either the false positives or the shebang-recipe/dev-env
+  mismatch.
+
+* Notes
+
+  - No code change follows from this by itself; it is a tooling-ergonomics
+    gap on this host, recorded so the next Windows session does not
+    re-discover both halves of it cold.
+  - This driver's own two changed files produced zero clippy findings under
+    every invocation, narrow or whole-workspace; the false positives above
+    are unrelated to this change's correctness.

@@ -112,6 +112,13 @@ into a trampoline / hook page. This was required because real grok's musl
 - **Fail-loud:** a displacement that no longer fits (rel32 > ±2 GB, or a rel8
   target moved out of ±127) returns UNSUPPORTED_INSTRUCTION rather than emitting
   a silently-wrong branch.
+- **Internal targets are refused:** the rebase preserves a branch's original
+  target, which is right only for a target outside the patch window. A relative
+  branch whose target lies inside the copied window
+  `[orig_addr, orig_addr + window_len)` would jump back into bytes the body
+  patch has overwritten, so the decoder refuses such a window with
+  UNSUPPORTED_INSTRUCTION before any code is written, whether the branch points
+  forward or backward and whatever its displacement width.
 
 ## SBI-A aarch64 sibling (`stackable_linux_bodypatch_aarch64.c`)
 
@@ -148,7 +155,8 @@ into a trampoline / hook page. This was required because real grok's musl
   branches copied into a trampoline: `b`/`bl` (imm26), `b.cond`/`cbz`/`cbnz`
   (imm19), `tbz`/`tbnz` (imm14); fails loudly (UNSUPPORTED_INSTRUCTION) if a
   rebased target no longer fits its field — the A64 analogue of the x86_64
-  rel32/rel8 fit-check.
+  rel32/rel8 fit-check. A branch whose target lies inside the copied window is
+  refused the same way, as for x86_64.
 - `stackable_linux_aarch64_measure_original_trampoline` /
   `…_build_original_trampoline` — measure/build the relocated
   original-instruction trampoline (mmap + memcpy + relocate + 16-byte jump-back);

@@ -1408,8 +1408,13 @@ pub(crate) async fn reexec_in_bound_view(
 /// unmounts reach the view, so a long-running command does not pin every mount
 /// the host had when it started. Process isolation remains the separate
 /// `ah sandbox` layer that stacks on top of this one.
+///
+/// `ah session run` enters a snapshot session's workspace through this same
+/// view (`crate::session_run`): the session's clone bound over its source
+/// path, with the caller's rights and environment, so a workspace tool sees
+/// the agent's files at the agent's paths.
 #[cfg(target_os = "linux")]
-async fn run_in_bound_view(
+pub(crate) async fn run_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
@@ -1523,7 +1528,7 @@ async fn run_in_bound_view(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn run_in_bound_view(
+pub(crate) async fn run_in_bound_view(
     _branch_id: &str,
     exec_path: &Path,
     source_path: &Path,

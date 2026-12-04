@@ -8,7 +8,8 @@ Quick setup guide for Agent Harbor PostgreSQL backup and recovery system.
 2. [Local Development Setup](#local-development-setup)
 3. [Production Kubernetes Setup](#production-kubernetes-setup)
 4. [Docker Compose Setup](#docker-compose-setup)
-5. [Verification](#verification)
+5. [Base Backups and WAL](#base-backups-and-wal)
+6. [Verification](#verification)
 
 ---
 
@@ -160,14 +161,20 @@ kubectl create namespace agent-harbor
 
 ### 2. Create Secrets
 
+Run steps 2 and 3 in the same shell: the backup user's password is generated
+once, stored in the Secret here and given to the database role in step 3.
+
 ```bash
+# One password for the Secret and the database role (step 3)
+BACKUP_PASSWORD="$(openssl rand -base64 32)"
+
 # PostgreSQL backup credentials
 kubectl create secret generic postgres-backup-credentials \
     --from-literal=PGHOST=postgres \
     --from-literal=PGPORT=5432 \
     --from-literal=PGDATABASE=agent_harbor \
     --from-literal=PGUSER=backup_user \
-    --from-literal=PGPASSWORD="$(openssl rand -base64 32)" \
+    --from-literal=PGPASSWORD="$BACKUP_PASSWORD" \
     -n agent-harbor
 
 # AWS S3 credentials
@@ -187,17 +194,18 @@ kubectl patch secret postgres-backup-credentials \
 ### 3. Create Backup User in PostgreSQL
 
 ```bash
-# Connect to PostgreSQL
-kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -d agent_harbor
-
-# Create backup user
-CREATE USER backup_user WITH PASSWORD 'secure_password';
+# Create the backup user with the password stored in the Secret (step 2)
+kubectl exec -i postgres-0 -n agent-harbor -- \
+    psql -U postgres -d agent_harbor -v ON_ERROR_STOP=1 \
+    -v backup_password="$BACKUP_PASSWORD" <<'SQL'
+CREATE USER backup_user WITH PASSWORD :'backup_password';
 GRANT CONNECT ON DATABASE agent_harbor TO backup_user;
 GRANT USAGE ON SCHEMA public TO backup_user;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO backup_user;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO backup_user;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO backup_user;
-\q
+SQL
+unset BACKUP_PASSWORD
 ```
 
 ### 4. Create S3 Bucket
@@ -441,6 +449,27 @@ sudo systemctl start postgres-backup.timer
 sudo systemctl status postgres-backup.timer
 sudo systemctl list-timers
 ```
+
+---
+
+## Base Backups and WAL
+
+☐ Not built: [record](../../issues/2026-11-30-postgresql-point-in-time-recovery-has-no-physical-base-backup-to-replay-archived-wal-onto.org).
+
+Point-in-time recovery starts from a physical base backup and replays archived
+WAL up to a recovery target. A base backup is taken with
+`pg_basebackup -D - -Ft -X none` daily, and its label, start and stop LSN and
+timeline are stored beside it. WAL is kept from the start LSN of the oldest
+retained base backup; deleting a base backup releases the WAL before the next
+one, never by age alone. SQL dumps (`pg-backup.sh --type=full|tenant`) are
+exports: they restore a database as of the dump and cannot be the base for WAL
+replay. A restore test unpacks the newest base backup into an empty data
+directory with `restore_command` and `recovery_target_time` set to a time after
+the base backup, and checks a row written after it.
+
+The bucket's age-based expiry ([step 4 of the Kubernetes setup](#4-create-s3-bucket))
+covers SQL dumps only. Base backups and WAL are retained by chain, as above, and
+the WAL archive is never pruned by age.
 
 ---
 

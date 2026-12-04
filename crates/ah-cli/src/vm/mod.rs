@@ -427,7 +427,7 @@ pub fn resolve_orchestrators(orchestrator_flag: &str) -> Result<Vec<Box<dyn VmOr
                 // `[cloud.aws]` supplies the launch parameters, as for the
                 // daemon's launches.
                 "aws-ec2" => Box::new(
-                    ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain_with_config(
+                    crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(
                         crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?,
                     )
                     .context("Failed to initialize AWS EC2 orchestrator")?,
@@ -622,7 +622,7 @@ fn pick_primary_for_recipe(
         // SC13: cloud orchestrators. Construct from env per the
         // CredentialSource::Auto chain in `agent::start::create_vm_orchestrator`.
         "aws-ec2" => Arc::new(
-            ah_cloud_vm::aws::AwsEc2Orchestrator::from_default_chain_with_config(
+            crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(
                 crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?,
             )
             .context("re-init aws-ec2 orchestrator")?,

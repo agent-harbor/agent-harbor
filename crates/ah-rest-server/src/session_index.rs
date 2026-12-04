@@ -43,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_local_db::chat_history::session_index::{
-    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
+    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_MAX_URLS, SESSION_INDEX_WRITE_BATCH_ROWS,
+    extract_urls, truncate_for_index,
 };
 use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
@@ -383,8 +384,10 @@ pub type IndexStore = Arc<dyn SessionIndexStore>;
 /// creates the segment and FTS5 tables, takes 0.2-0.45 s, and longer in a
 /// debug build or on a loaded host. A bound of 2 s covers that first start
 /// and still answers "not ready" well before a client times out; a store
-/// that is migrating or rebuilding its segments (minutes on a large store)
-/// stays "not ready" for its whole run.
+/// that is migrating, or rebuilding its segment tables for other index
+/// features (minutes on a large store), stays "not ready" for its whole run.
+/// An upgrade from the previous segment format does not: the store serves at
+/// once and rebuilds in the background ([`start_segment_upgrade`]).
 const OPEN_GRACE: Duration = Duration::from_secs(2);
 
 /// An open that failed, as kept for the callers that follow it.
@@ -591,7 +594,44 @@ async fn open_index_store(state: &AppState) -> Result<IndexStore, ChatHistoryErr
     let backend =
         ah_local_db::history::open_history_backend_with(store, state.config.history_index_features)
             .await?;
+    if let ah_local_db::history::HistoryBackend::Paged(store) = &backend {
+        start_segment_upgrade(store.clone());
+    }
     Ok(backend.into_index_with(state.config.history_index_features))
+}
+
+/// Rebuild, in the background, the records of a `history.sqlite` that is
+/// being upgraded from the previous segment format
+/// (`specs/Encrypted-Chat-History-Database.md`, "A segment-format upgrade
+/// keeps search available"). The store already serves: a search reads both
+/// formats until the rebuild ends, so it never answers "still opening"
+/// because of it. Nothing when there is no upgrade. A rebuild that fails or
+/// stops (the process ends) resumes on the next open.
+fn start_segment_upgrade(store: ah_local_db::history::Fts5HistoryStore) {
+    tokio::spawn(async move {
+        match store.segment_upgrade_pending().await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(error = %error, "session index: could not read the segment upgrade state");
+                return;
+            }
+        }
+        let started = Instant::now();
+        info!("session index: rebuilding the records of the previous segment format");
+        match store.finish_segment_upgrade().await {
+            Ok(done) => info!(
+                records = done.records,
+                segments = done.segments,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "session index: segment format upgrade finished"
+            ),
+            Err(error) => warn!(
+                error = %error,
+                "session index: the segment format upgrade stopped; the next open resumes it"
+            ),
+        }
+    });
 }
 
 /// The store for eager indexing, or `None` when eager indexing is off or the
@@ -647,6 +687,18 @@ pub struct IndexedFrame {
 }
 
 /// What a recording says, rendered for the index.
+///
+/// Bounded whatever the recording's length (`specs/Fleet-Session-Archive.md`
+/// §4 "What an entry holds"): it holds at most
+/// [`SESSION_INDEX_MAX_TEXT_BYTES`] of text in the entries before that bound,
+/// at most [`SESSION_INDEX_MAX_URLS`] URLs, and of the events past the text
+/// bound only the newest one's position ([`Self::past_text_bound`]). The
+/// store keeps no more than that of an entry, so nothing it would keep is
+/// lost. It used to keep one empty entry per event past the bound and every
+/// distinct URL: an 11.6 GB recording grew a daemon's rebuild past 5 GB,
+/// which was killed before it wrote the entry, so every later daemon started
+/// the same rebuild again
+/// (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`).
 #[derive(Debug, Default)]
 pub struct IndexAccumulator {
     metadata: SessionIndexMetadata,
@@ -655,6 +707,11 @@ pub struct IndexAccumulator {
     url_set: HashSet<String>,
     text_bytes: usize,
     first_user_message: Option<String>,
+    /// The newest event past the text bound, as an entry without text: the
+    /// store still learns from it how far the recording was indexed (an
+    /// event past the bound counts as indexed but leaves no text), so the
+    /// entry is not taken for one older than its recording.
+    past_text_bound: Option<SessionIndexEntry>,
 }
 
 impl IndexAccumulator {
@@ -673,7 +730,13 @@ impl IndexAccumulator {
             let mut strings = Vec::new();
             collect_strings(raw, &mut strings);
             for text in strings {
+                if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                    break;
+                }
                 for url in extract_urls(text) {
+                    if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                        break;
+                    }
                     if self.url_set.insert(url.clone()) {
                         self.urls.push(url);
                     }
@@ -723,12 +786,25 @@ impl IndexAccumulator {
         if text.trim().is_empty() {
             return;
         }
-        // The store bounds the entry; stop holding text it would drop anyway.
-        let text = if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
-            String::new()
-        } else {
-            truncate_for_index(kind, &text)
-        };
+        // The store bounds the entry's text; past the bound an event leaves
+        // only its position, and of those only the newest is held.
+        if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
+            let newer = self
+                .past_text_bound
+                .as_ref()
+                .and_then(|held| held.event_idx)
+                .is_none_or(|held| held <= event_idx);
+            if newer {
+                self.past_text_bound = Some(SessionIndexEntry {
+                    event_idx: Some(event_idx),
+                    kind,
+                    text: String::new(),
+                    created_at,
+                });
+            }
+            return;
+        }
+        let text = truncate_for_index(kind, &text);
         self.text_bytes += text.len();
         self.entries.push(SessionIndexEntry {
             event_idx: Some(event_idx),
@@ -736,6 +812,14 @@ impl IndexAccumulator {
             text,
             created_at,
         });
+    }
+
+    /// The entries, for the store: those within the text bound, then the
+    /// newest event past it (without text) when there is one.
+    fn take_entries(&mut self) -> Vec<SessionIndexEntry> {
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(self.past_text_bound.take());
+        entries
     }
 
     /// Merge what the session row and the import registration state.
@@ -1241,7 +1325,7 @@ async fn write_whole_entry(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata,
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq,
     };
@@ -1255,7 +1339,6 @@ async fn write_whole_entry(
     debug!(
         session_id,
         turns = prepared.turn_count(),
-        tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
     Ok(())
@@ -1432,7 +1515,7 @@ pub async fn index_appended_frames(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata: acc.metadata.clone(),
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq: i64::try_from(acknowledged_seq).unwrap_or(i64::MAX),
     };
@@ -2185,6 +2268,137 @@ mod tests {
         );
     }
 
+    /// An upgrade of `history.sqlite` from the previous segment format never
+    /// makes the session index answer "still opening"
+    /// (Encrypted-Chat-History-Database.md, "A segment-format upgrade keeps
+    /// search available"): the store is ready within the open's grace while
+    /// records are still in the previous format, every search meanwhile
+    /// finds every record, and the server rebuilds them in the background
+    /// until the previous tables are gone. The store is a real SQLCipher
+    /// `history.sqlite` beside a real `daemon.sqlite`, written in the
+    /// previous format by that format's kept writer; the sessions are
+    /// invented.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_segment_format_upgrade_never_makes_the_index_still_opening() {
+        use ah_local_db::history::{Fts5HistoryStore, HISTORY_DATABASE_FILE_NAME};
+        // Five rebuild batches (`UPGRADE_BATCH_RECORDS` is 64), each after a
+        // pause of `SQLITE_WRITER_YIELD`: the rebuild outlasts the first
+        // look at the store by several hundred milliseconds.
+        const ENTRIES: usize = 300;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("daemon.sqlite"),
+        );
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let history_key = ah_local_db::history::history_database_key(
+            &ah_local_db::SymmetricKey::from_bytes([0x23; 32]),
+        );
+        let history_path = dir.path().join(HISTORY_DATABASE_FILE_NAME);
+        {
+            let previous = Fts5HistoryStore::open(&history_path, history_key.clone())
+                .await
+                .expect("history.sqlite");
+            let mut conn = db.pool().acquire().await.expect("conn");
+            for n in 0..ENTRIES {
+                let doc = SessionIndexDocument {
+                    org_id: org.clone(),
+                    session_id: format!("7a0c5e1e-0000-4000-8000-{n:012}"),
+                    metadata: ah_local_db::SessionIndexMetadata {
+                        title: format!("Fixture {n}"),
+                        agent: "codex".to_string(),
+                        created_at: "2026-11-27T10:00:00Z".to_string(),
+                        updated_at: "2026-11-27T11:00:00Z".to_string(),
+                        ..ah_local_db::SessionIndexMetadata::default()
+                    },
+                    entries: vec![ah_local_db::SessionIndexEntry {
+                        event_idx: Some(1),
+                        kind: ah_local_db::IndexedTurnKind::UserMessage,
+                        text: format!("the okapi grazed by the river, fixture {n}"),
+                        created_at: None,
+                    }],
+                    urls: Vec::new(),
+                    source_seq: 1,
+                };
+                previous.replace_session_index(&mut conn, &doc).await.expect("entry");
+            }
+            previous
+                .rewrite_in_previous_segment_format_for_tests()
+                .await
+                .expect("the previous format");
+            previous.pool().close().await;
+        }
+
+        let config = crate::ServerConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = Arc::new(FixedKey);
+        state.db = Arc::clone(&db);
+        let store = match index_store_when_ready(&state, OPEN_GRACE).await {
+            Ok(store) => store,
+            Err(error) => panic!("the index was not ready within the open's grace: {error}"),
+        };
+        // A second connection to the same file, as another process would
+        // open it, to watch the rebuild.
+        let probe = Fts5HistoryStore::open(&history_path, history_key).await.expect("probe");
+        let previous_left = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM history_segments WHERE format = 2")
+                .fetch_one(probe.pool())
+                .await
+                .expect("segments left")
+        };
+        assert!(
+            previous_left().await > 0,
+            "the index served before the rebuild ended"
+        );
+        let query = ah_local_db::SessionIndexQuery {
+            query: "okapi".to_string(),
+            agent: None,
+            limit: ENTRIES,
+        };
+        let mut conn = db.pool().acquire().await.expect("conn");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut searched_during = 0usize;
+        loop {
+            let pending = probe.segment_upgrade_pending().await.expect("pending");
+            if let Err(error) = index_store(&state).await {
+                panic!("the index answered {error} during the upgrade");
+            }
+            let found = store.search_session_index(&mut conn, &org, &query).await.expect("search");
+            assert_eq!(found.hits.len(), ENTRIES, "every record is found");
+            if !pending {
+                break;
+            }
+            searched_during += 1;
+            assert!(
+                Instant::now() < deadline,
+                "the background rebuild never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(searched_during > 0, "searched while the upgrade ran");
+        assert_eq!(previous_left().await, 0);
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'history_words_v2'",
+        )
+        .fetch_one(probe.pool())
+        .await
+        .expect("tables");
+        assert_eq!(left, 0, "the previous word table is dropped");
+        drop(conn);
+        probe.pool().close().await;
+    }
+
     #[test]
     fn pull_request_creation_is_recognized_from_the_command() {
         assert!(is_pull_request_creation(
@@ -2204,6 +2418,63 @@ mod tests {
             "command: gh pr list --state open"
         ));
         assert!(!is_pull_request_creation("Bash", "command: gh pr view 7"));
+    }
+
+    /// A recording far past the entry's text bound keeps the accumulator
+    /// bounded: the entries within the bound, one entry for the newest event
+    /// past it (so the store knows how far the recording was indexed), and
+    /// at most the store's number of URLs, however many events follow. It
+    /// used to hold one entry per event and every distinct URL, which grew a
+    /// daemon past 5 GB on an 11.6 GB recording.
+    #[test]
+    fn a_recording_far_past_the_text_bound_keeps_the_accumulator_bounded() {
+        let native = |idx: u32, message: String| {
+            frame(
+                idx,
+                serde_json::json!({
+                    "type": "log", "level": "debug", "message": message, "timestamp": idx,
+                    "ah_import": {"record": "native", "native_type": "x", "reason": "no_session_event"}
+                }),
+            )
+        };
+        let mut acc = IndexAccumulator::default();
+        // Enough text to pass the bound (each log turn holds up to 2 KiB).
+        let body = "w".repeat(1_500);
+        let filling = u32::try_from(SESSION_INDEX_MAX_TEXT_BYTES / body.len() + 2).unwrap();
+        for idx in 1..=filling {
+            acc.push_frame(&native(idx, body.clone()));
+        }
+        let within_bound = acc.entries.len();
+        assert!(within_bound > 0 && within_bound <= filling as usize);
+        // Then many more events, each naming a URL of its own.
+        let past: u32 = 500_000;
+        for offset in 1..=past {
+            let idx = filling + offset;
+            acc.push_frame(&native(idx, format!("see https://example.test/p/{idx}")));
+        }
+        assert_eq!(
+            acc.entries.len(),
+            within_bound,
+            "no entry is held past the text bound"
+        );
+        assert!(
+            acc.urls.len() <= SESSION_INDEX_MAX_URLS,
+            "{} URLs held",
+            acc.urls.len()
+        );
+        assert!(acc.url_set.len() <= SESSION_INDEX_MAX_URLS);
+        let entries = acc.take_entries();
+        assert_eq!(entries.len(), within_bound + 1);
+        let last = entries.last().expect("the newest event past the bound");
+        assert_eq!(
+            last.event_idx,
+            Some(filling + past),
+            "the newest event's position is kept"
+        );
+        assert!(
+            last.text.is_empty(),
+            "past the bound an event leaves no text"
+        );
     }
 
     #[test]

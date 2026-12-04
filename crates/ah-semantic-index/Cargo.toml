@@ -10,8 +10,12 @@ license = "AGPL-3.0-only"
 [dependencies]
 # SDS2: a Dash/Zeal docset (`docSet.dsidx`) is a SQLite database downloaded
 # from a third party, so it is opened with the untrusted-database hardening.
+# The `[semantic-index]` section and its trusted-scope rules (`settings.rs`).
+ah-config-types = { workspace = true }
 ah-foreign-helper = { workspace = true }
 ah-foreign-sqlite = { workspace = true }
+# Where the local model is cached (`embedding::default_model_cache_dir`).
+dirs = { workspace = true }
 fastembed = { version = "5", optional = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
@@ -20,6 +24,10 @@ sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# The OpenAI-compatible embeddings client: blocking, so it can be called from
+# the index's synchronous code inside a tokio runtime (`embedding.rs`).
+ureq = { workspace = true }
+url = { workspace = true }
 
 [features]
 default = ["fastembed"]
@@ -50,3 +58,5 @@ ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, fea
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
+# Writing configuration layers in the settings tests.
+toml = { workspace = true }

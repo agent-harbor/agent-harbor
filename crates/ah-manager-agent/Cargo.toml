@@ -21,8 +21,12 @@ ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-running-agent = { workspace = true }
 ah-spend-gate = { workspace = true }
+# A focused seed scope classifies journal entries by the entry schema
+# (`seed::FocusedScope`), whose compiled form is an `oq_core::Schema`.
+org-query = { workspace = true }
 
 async-trait = { workspace = true }
+chrono = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

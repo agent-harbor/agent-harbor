@@ -179,6 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+            FollowerUpdate::Intent(intent) => session.apply_viewer_intent(intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -1535,6 +1536,10 @@ fn run_agent_activity_loop_sync(
                             &mut agent_grid_resizes,
                             &chan::never(),
                         );
+                        needs_redraw = true;
+                    }
+                    Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
+                        session.apply_viewer_intent(intent);
                         needs_redraw = true;
                     }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {

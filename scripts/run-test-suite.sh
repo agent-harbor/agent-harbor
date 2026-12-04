@@ -78,6 +78,10 @@
 #                           (exported as AH_LOG_FILE; default: `ah-logs/
 #                           agent-harbor.log` in the per-run temp root). An
 #                           inherited AH_LOG_FILE is never kept.
+#   AH_MANAGED_CONFIG       Exported, when unset, to `no-managed-config.toml`
+#                           in the per-run temp root, a file that does not
+#                           exist, so no test loads the host's managed
+#                           configuration layer. A caller's value is kept.
 #   AH_TEST_MIN_FREE_DISK_GB
 #                           Minimum free space, in GiB, required on the volumes
 #                           holding the Cargo target directory and the test temp
@@ -187,60 +191,18 @@ _inherited_daemon_control_sock="${AH_DAEMON_CONTROL_SOCK:-}"
 _inherited_webui_pid_file="${AH_WEBUI_PID_FILE:-}"
 _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
+_inherited_managed_config="${AH_MANAGED_CONFIG:-}"
 
 # ── Ambient Agent Harbor identity the suite must not inherit ─────────────
 # Two classes of `AH_*` variable reach a developer's shell without naming the
-# build under test, and every `ah` a test starts would act on them. This is a
-# denylist, not an allowlist: the suite's own knobs (`AH_TEST_*`,
-# `AH_REQUIRE_*`, `AH_*_FIXTURE_BIN`, the workspace `AH_*_SIBLING` paths and
-# what this script exports below) must still reach the tests. Tests that need
-# any variable named here set it on the child they start.
-#
-# 1. An installed Agent Harbor (the home-manager and nix-darwin modules,
-#    `nix/home-manager-module.nix` `home.sessionVariables`, and the wrapper in
-#    `nix/lib/agent-harbor-wrapper.nix`) exports its own identity for every
-#    login shell: `AH_BIN` is what `ah` reports as its own executable
-#    (`ah_cli::daemon::identity_executable`), so a test's `ah` computed its
-#    daemon payload identity for the INSTALLED binary, found the test's
-#    daemon "of another build" and terminated it (on m3 that killed the test
-#    process hosting the daemon in desktop_daemon_boundary). The activation
-#    store, runtime root and GC-root variables likewise point at the
-#    installed deployment, not at this checkout's `target/`.
-_installed_ah_vars=(
-  AH_BIN AH_ACTIVATION_STORE AH_RUNTIME_ROOT AH_RUNTIME_ROOT_CHANNEL
-  AH_RUNTIME_GC_ROOT AH_NIX_GC_ROOTS_DIR AH_NIX_STORE_BIN
-)
-# 2. A suite started by an agent that Agent Harbor launched (`ah claude` and
-#    the like, the normal way agents develop this repository) inherits that
-#    agent's session (`ah agent start` builds it; its inherited-variable list
-#    is `crates/ah-cli/src/agent/start.rs`): the session id and tenant, its
-#    recorder's, command-trace, notification, fork and takeover sockets, its
-#    report file and artifacts directory, its monitoring and interception
-#    mode, its daemon-spawn hand-off, and the agent binary it pinned
-#    (`AH_CLAUDE_BINARY` naming the real `claude`). A test's `ah` then
-#    reports into the developer's live session, or runs the real agent where
-#    the test expected none to be configured. `AH_LOG_FILE` is on this list
-#    too: `ah agent start` hands its own log file to the agent it launches
-#    (specs/Logging-Guidelines.md § "`AH_LOG_FILE` in a helper `ah` starts"),
-#    and that is the developer's real `~/Library/Logs/agent-harbor.log` (or
-#    the platform's equivalent). Kept, it outranked every test's `HOME` and
-#    `AH_HOME`: a test that faked both still started a daemon with
-#    `--log-file ~/Library/Logs/agent-harbor.log`, which
-#    scripts/check-test-daemons.sh then failed the run for. The run's own log
-#    is exported below; `AH_TEST_LOG_FILE` names another.
-_session_ah_vars=(
-  AH_LOG_FILE
-  AH_SESSION_ID AH_TENANT_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
-  AH_CMDTRACE_SOCKET AH_CMDTRACE_LOG AH_NOTIFICATION_SOCKET
-  AH_NOTIFICATION_SINK_SOCKET AH_ANTI_HALT_TAKEOVER AH_SESSION_FORK_SOCKET
-  AH_SESSION_REPORT_FILE AH_SESSION_ARTIFACTS_DIR
-  AH_DAEMON_SPAWN_PID_FILE AH_DAEMON_SPAWN_OWNER_PID AH_DAEMON_SPAWN_SOCKET
-  AH_REQUEST_CAPTURE_ACTIVE AH_MONITORING AH_MONITORING_CAPABILITIES
-  AH_COMMAND_RELAY AH_CONTINUOUS_SNAPSHOTS AH_STATIC_INTERCEPT
-  AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY
-)
-unset "${_installed_ah_vars[@]}" "${_session_ah_vars[@]}"
-unset _installed_ah_vars _session_ah_vars
+# build under test, and every `ah` a test starts would act on them: an
+# installed Agent Harbor's identity (`AH_BIN` and its deployment paths) and
+# the session of an agent `ah` launched. The lists, and why each variable is
+# on them, are in scripts/lib/ambient-ah-vars.sh, which the nextest guard
+# shares to refuse a run that skipped this script and kept them.
+# shellcheck source=lib/ambient-ah-vars.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/ambient-ah-vars.sh"
+unset "${AH_INSTALLED_AH_VARS[@]}" "${AH_SESSION_AH_VARS[@]}"
 
 # ── The test snapshots daemon ─────────────────────────────────────────────
 # Select this checkout's per-worktree snapshots daemon (the test daemon
@@ -770,6 +732,23 @@ if [[ -n "${_wt_root:-}" ]]; then
   export XDG_CACHE_HOME="${AH_TEST_XDG_CACHE_HOME:-$AH_TEST_TMPDIR/xdg-cache}"
   export XDG_DATA_HOME="${AH_TEST_XDG_DATA_HOME:-$AH_TEST_TMPDIR/xdg-data}"
   export XDG_STATE_HOME="${AH_TEST_XDG_STATE_HOME:-$AH_TEST_TMPDIR/xdg-state}"
+  # The managed configuration layer (specs/Configuration.md § "The managed
+  # layer"), which neither `AH_HOME` nor `HOME` moves either: with
+  # `AH_MANAGED_CONFIG` unset, every `ah` a test starts loads the host's
+  # per-account file beside the system file (`/etc/agent-harbor/users/
+  # <account>.toml`). A NixOS fleet host's file declares a real server with an
+  # API key and `enroll = true`, and test daemons signed in to it and asked to
+  # enroll. A named file that does not exist is no layer and no error, so the
+  # run names one in its own temp root that nothing creates. A value the
+  # caller set is kept (a test that wants a managed layer names its own file
+  # on the child it starts); one an enclosing run exported is replaced, like
+  # the paths above. A test of the default per-account derivation unsets the
+  # variable itself and points the system file into a temporary tree.
+  if [[ -z "${AH_MANAGED_CONFIG:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_managed_config" == "$_inherited_test_tmpdir/no-managed-config.toml") ]]; then
+    export AH_MANAGED_CONFIG="$AH_TEST_TMPDIR/no-managed-config.toml"
+  fi
   # Windows keeps per-user state under `%LOCALAPPDATA%` and `%APPDATA%`, which
   # `AH_HOME` and the XDG variables do not move: the shared AgentHarborFS mount
   # (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`, served by a host that outlives
@@ -843,6 +822,7 @@ if [[ -n "${_wt_root:-}" ]]; then
   echo "XDG_CACHE_HOME=$XDG_CACHE_HOME"
   echo "XDG_DATA_HOME=$XDG_DATA_HOME"
   echo "XDG_STATE_HOME=$XDG_STATE_HOME"
+  echo "AH_MANAGED_CONFIG=$AH_MANAGED_CONFIG"
   if ((_is_windows)); then
     echo "LOCALAPPDATA=$LOCALAPPDATA"
     echo "APPDATA=$APPDATA"

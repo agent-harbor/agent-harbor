@@ -1049,6 +1049,7 @@
     - [ ] Implicit auto-creation still creates a keepalive-only instance (per-command Electron); decide whether it should become durable too.
     - [ ] Per-command =--viewport-size= on a durable instance is ignored with a warning; resizing the live window is not implemented.
     - [ ] =ah.requestHumanAttention= (M11) and the BRW-AREQ2 measured handoff can now resume on the same page; wiring them is AQ6's (Agent-Driven-Acquisition-Gaps).
+    - [ ] On a deployment that defines no person credential for handoffs (multi-tenant), =requestHumanAttention= and =solveCaptcha='s person route reject at once with =HANDOFF_UNAVAILABLE= and raise nothing (=specs/Browser-Automation/Browser-Command.md= § Handing the page to a person). Nothing in =crates/ah-cli/src/browser_handoff.rs= or =browser_host.rs= reads the deployment mode today, so the handoff is raised and every answer to it is refused.
 
 *** Verification
     - test_name: e2e_browser_instance_new_headed_reaches_session_options

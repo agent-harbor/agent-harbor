@@ -6,17 +6,22 @@
 //! This crate provides the [`SemanticIndex`] trait and a default SQLite+FTS5
 //! backend. See `specs/Semantic-Index.md` for the full specification.
 
+pub mod chunking;
 pub mod docset_ingester;
 pub mod embedding;
+pub mod evaluation;
 #[cfg(feature = "fastembed")]
 mod onnx_runtime;
 pub mod scanner;
+pub mod settings;
 mod sqlite_backend;
+pub mod workspace;
 
-pub use embedding::EmbeddingProvider;
+pub use chunking::{ChunkConfig, Section};
 #[cfg(feature = "fastembed")]
 pub use embedding::FastEmbedProvider;
-pub use sqlite_backend::SqliteSemanticIndex;
+pub use embedding::{EmbeddingProvider, EmbeddingSettings, HttpEmbeddingProvider};
+pub use sqlite_backend::{FusionMethod, FusionWeights, SCHEMA_VERSION, SqliteSemanticIndex};
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -60,6 +65,23 @@ pub struct RankedResult {
     pub snippet: String,
     /// How this result was matched.
     pub match_type: MatchType,
+    /// The section of the document the result is in (SI-AREQ3), so that
+    /// `source_path#anchor` opens it. `None` for the text before a
+    /// document's first heading, and for a result that is not from the index
+    /// (absent from the JSON then).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<Section>,
+}
+
+impl RankedResult {
+    /// Where the result is, as a link target relative to the repository root:
+    /// `source_path#anchor` for a section, else the path alone.
+    pub fn location(&self) -> String {
+        match &self.section {
+            Some(section) => format!("{}#{}", self.document.source_path, section.anchor),
+            None => self.document.source_path.clone(),
+        }
+    }
 }
 
 /// How a search result was matched.
@@ -84,6 +106,84 @@ pub struct QueryOptions {
     pub min_score: Option<f64>,
     /// Search mode.
     pub mode: SearchMode,
+}
+
+/// Why a query ranked by keywords alone although vector ranking was asked
+/// for (SI-AREQ1: search never silently drops to keywords).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum KeywordOnly {
+    /// No embedding provider is configured (`embedding-provider = "none"`).
+    NoProvider,
+    /// The provider failed: the model would not load, or the endpoint
+    /// refused or failed the request.
+    ProviderFailed { error: String },
+    /// No chunk has a vector of the configured model yet.
+    NoVectors { model: String },
+}
+
+impl std::fmt::Display for KeywordOnly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoProvider => write!(f, "keyword-only: no embedding provider is configured"),
+            Self::ProviderFailed { error } => {
+                write!(f, "keyword-only: the embedding provider failed: {error}")
+            }
+            Self::NoVectors { model } => write!(
+                f,
+                "keyword-only: no document has vectors of {model} yet; run `ah search reindex`"
+            ),
+        }
+    }
+}
+
+/// How much of the index has vectors of the configured model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorCoverage {
+    /// The configured model ([`EmbeddingProvider::model_id`]).
+    pub model: String,
+    /// Chunks with a vector of that model and its dimension.
+    pub embedded: usize,
+    /// All chunks.
+    pub chunks: usize,
+    /// Chunks the provider refused (counted in `chunks`, not in `embedded`).
+    #[serde(default)]
+    pub rejected: usize,
+    /// Why one of them was refused, when some were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+}
+
+impl VectorCoverage {
+    /// Whether some chunks lack a vector of the model.
+    pub fn is_partial(&self) -> bool {
+        self.embedded < self.chunks
+    }
+}
+
+/// What [`SqliteSemanticIndex::refresh_embeddings`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshReport {
+    /// Chunks that got a vector.
+    pub embedded: usize,
+    /// Chunks the provider refused; each keeps the reason.
+    pub rejected: usize,
+    /// Why one of them was refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+}
+
+/// A query's results, and how they were ranked.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueryReport {
+    pub results: Vec<RankedResult>,
+    /// Set when vector ranking was asked for and keyword ranking alone was
+    /// used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword_only: Option<KeywordOnly>,
+    /// The vectors of the configured model, when there is a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorCoverage>,
 }
 
 /// Search mode controlling which scoring mechanisms are used.
@@ -114,6 +214,11 @@ pub enum SemanticIndexError {
     Json(#[from] serde_json::Error),
     #[error("Index not found at {0}")]
     IndexNotFound(String),
+    /// The embedding provider refused this input (an endpoint's 400, 413 or
+    /// 422: typically longer than the model accepts), as opposed to failing
+    /// altogether. The index embeds the other chunks and reports this one.
+    #[error("{0}")]
+    EmbeddingRejected(String),
     #[error("{0}")]
     Other(String),
 }
@@ -131,6 +236,21 @@ pub trait SemanticIndex: Send + Sync {
 
     /// Query the index with natural language.
     async fn query(&self, text: &str, options: &QueryOptions) -> Result<Vec<RankedResult>>;
+
+    /// [`SemanticIndex::query`], with how the results were ranked. A backend
+    /// without vectors reports nothing beyond the results.
+    async fn query_with_report(&self, text: &str, options: &QueryOptions) -> Result<QueryReport> {
+        Ok(QueryReport {
+            results: self.query(text, options).await?,
+            ..Default::default()
+        })
+    }
+
+    /// Whether an embedding provider is attached, so that semantic and
+    /// hybrid queries can rank by vectors.
+    fn has_embedding_provider(&self) -> bool {
+        false
+    }
 
     /// Remove a document by ID.
     async fn remove(&self, id: &str) -> Result<()>;
@@ -163,6 +283,10 @@ pub struct IndexQueryRequest {
     pub query: Option<String>,
     /// The query options.
     pub options: QueryOptions,
+    /// The embedding provider to rank with, from the trusted configuration
+    /// of the process that asks; `None` ranks by keywords and says so.
+    #[serde(default)]
+    pub embedding: Option<EmbeddingSettings>,
 }
 
 /// What [`query_index`] answers.
@@ -172,6 +296,12 @@ pub struct IndexQueryAnswer {
     pub results: Vec<RankedResult>,
     /// The number of indexed documents.
     pub document_count: usize,
+    /// Why the query ranked by keywords alone, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword_only: Option<KeywordOnly>,
+    /// The vectors of the configured model, when there is a provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vectors: Option<VectorCoverage>,
 }
 
 /// Read a workspace's semantic index.
@@ -205,14 +335,32 @@ pub async fn query_index(
 ///
 /// The index cannot be opened or read.
 pub async fn query_index_in_process(request: IndexQueryRequest) -> Result<IndexQueryAnswer> {
-    let index = SqliteSemanticIndex::open(&request.db_path).await?;
-    let results = match &request.query {
-        Some(text) => index.query(text, &request.options).await?,
-        None => Vec::new(),
+    let mut index = SqliteSemanticIndex::open(&request.db_path).await?;
+    // A provider that cannot be built is reported like one that fails a
+    // request: the query still runs, by keywords, and says why.
+    let mut build_failure = None;
+    if let Some(settings) = &request.embedding {
+        match settings.build() {
+            Ok(provider) => index = index.with_embeddings(provider),
+            Err(e) => {
+                build_failure = Some(KeywordOnly::ProviderFailed {
+                    error: e.to_string(),
+                })
+            }
+        }
+    }
+    let mut report = match &request.query {
+        Some(text) => index.query_with_report(text, &request.options).await?,
+        None => QueryReport::default(),
     };
+    if build_failure.is_some() && request.options.mode != SearchMode::Keyword {
+        report.keyword_only = build_failure;
+    }
     let document_count = index.document_count().await?;
     Ok(IndexQueryAnswer {
-        results,
+        results: report.results,
         document_count,
+        keyword_only: report.keyword_only,
+        vectors: report.vectors,
     })
 }

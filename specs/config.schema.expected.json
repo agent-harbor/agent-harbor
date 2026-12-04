@@ -2,6 +2,1127 @@
   "$schema": "https://json-schema.org/draft/2019-09/schema",
   "description": "The root configuration schema",
   "properties": {
+    "agent-config": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[agent-config]`: configuration that every third-party agent Agent Harbor launches shares, declared once and translated into each agent's native form at launch. See `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped.",
+      "properties": {
+        "agents": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.agents.<agent>`: settings for one agent.",
+            "properties": {
+              "effort": {
+                "anyOf": [
+                  {
+                    "description": "A reasoning effort level.",
+                    "oneOf": [
+                      {
+                        "description": "Low.",
+                        "enum": [
+                          "low"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Medium.",
+                        "enum": [
+                          "medium"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "High.",
+                        "enum": [
+                          "high"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Extra high.",
+                        "enum": [
+                          "xhigh"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The most the agent offers.",
+                        "enum": [
+                          "max"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Overrides `agent-config.effort` for the agent."
+              },
+              "model": {
+                "description": "Default model for the agent when the launch names none.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Per-agent session settings, keyed by the `--agent` spelling.",
+          "type": "object"
+        },
+        "auto-memory": {
+          "description": "Whether the agent keeps its own memory between sessions.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "commands": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.commands.<name>`: a user-defined slash command.\n\nA table that sets only `enabled` toggles the definition a lower layer made; any other table is a complete definition that replaces a lower layer's.",
+            "properties": {
+              "agents": {
+                "description": "Deliver only to these agents (`--agent` spellings). Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "argument-hint": {
+                "description": "Shown while typing, e.g. `<file> [focus]`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "arguments": {
+                "description": "Names of the positional arguments, in order (`[a-z][a-z0-9_]*`).",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "description": {
+                "description": "One line shown in the agent's command list. Required in a definition.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "description": "`false` removes a command a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "model": {
+                "description": "Run the command on this model (an agent-neutral model name or tier).",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "description": "The prompt template: inline text, a path relative to the layer's file, an `ah-lib://` asset or an `ah-db://` virtual file. Exactly one of `prompt` and `prompt-file`. Placeholders: `$ARGUMENTS`, `$1`…`$9`, `$<name>` (from `arguments`), `$$`, `!{<command>}` (security-critical), `@{<path>}`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt-file": {
+                "description": "The prompt template, from a file reference.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "required": {
+                "description": "Fail the launch when the command cannot be delivered. Default `false`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "subagent": {
+                "description": "Run the command in this subagent instead of the main conversation.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "User-defined slash commands (prompt templates), by name (`specs/Shared-Agent-Configuration/Commands.md`). A name is lowercase letters, digits and `-`, optionally namespaced with `:`.",
+          "type": "object"
+        },
+        "commit-attribution": {
+          "anyOf": [
+            {
+              "description": "`agent-config.commit-attribution`.",
+              "oneOf": [
+                {
+                  "description": "Whatever the agent does by default.",
+                  "enum": [
+                    "agent-default"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "No co-author trailers or \"Generated with\" lines.",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whether the agent adds itself to the commits it makes."
+        },
+        "context": {
+          "additionalProperties": false,
+          "description": "Files the agent must not read or index, and whether it honours `.gitignore`.",
+          "properties": {
+            "ignore": {
+              "description": "Gitignore-syntax patterns the agent must not read or index. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "respect-gitignore": {
+              "description": "Whether the agent skips git-ignored files when searching.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "description": "A reasoning effort level.",
+              "oneOf": [
+                {
+                  "description": "Low.",
+                  "enum": [
+                    "low"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Medium.",
+                  "enum": [
+                    "medium"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "High.",
+                  "enum": [
+                    "high"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Extra high.",
+                  "enum": [
+                    "xhigh"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "The most the agent offers.",
+                  "enum": [
+                    "max"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Reasoning effort for every agent that has a setting for it."
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables set in the agent process's environment. Security-critical.",
+          "type": "object"
+        },
+        "hooks": {
+          "description": "Lifecycle hooks (`specs/Shared-Agent-Configuration/Hooks.md`), concatenated across layers. Security-critical.",
+          "items": {
+            "additionalProperties": false,
+            "description": "One `[[agent-config.hooks]]` entry.",
+            "properties": {
+              "agents": {
+                "description": "Register only in these agents. Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "command": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "description": "Run by the configured command execution shell.",
+                        "type": "string"
+                      },
+                      {
+                        "description": "Run directly, without a shell.",
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    ],
+                    "description": "A hook's command: a string run by the command execution shell, or an argv array run without a shell."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The command. Required in a definition."
+              },
+              "enabled": {
+                "description": "`false` (with `id`) removes a lower layer's entry. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "event": {
+                "anyOf": [
+                  {
+                    "description": "A neutral lifecycle event.",
+                    "oneOf": [
+                      {
+                        "description": "The session started.",
+                        "enum": [
+                          "session-start"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The session ended.",
+                        "enum": [
+                          "session-end"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The user submitted a prompt.",
+                        "enum": [
+                          "user-prompt-submit"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "A tool is about to run (can block it).",
+                        "enum": [
+                          "pre-tool-use"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "A tool ran.",
+                        "enum": [
+                          "post-tool-use"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "A tool failed.",
+                        "enum": [
+                          "post-tool-use-failure"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The agent is about to ask for permission.",
+                        "enum": [
+                          "permission-request"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The agent stopped.",
+                        "enum": [
+                          "stop"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "A subagent started.",
+                        "enum": [
+                          "subagent-start"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "A subagent stopped.",
+                        "enum": [
+                          "subagent-stop"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The conversation is about to be compacted.",
+                        "enum": [
+                          "pre-compact"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The agent posted a notification.",
+                        "enum": [
+                          "notification"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The neutral event. Required in a definition."
+              },
+              "id": {
+                "description": "Stable identifier, unique within a layer. An entry with the `id` of a lower layer's entry replaces it. Default: a hash of the entry.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "matcher": {
+                "description": "For tool events: a neutral tool name or a glob over them. Absent: every tool.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "on-failure": {
+                "anyOf": [
+                  {
+                    "description": "What a crash or timeout of a hook's command means on a blocking event.",
+                    "oneOf": [
+                      {
+                        "description": "The action proceeds.",
+                        "enum": [
+                          "allow"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The action is blocked.",
+                        "enum": [
+                          "block"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What a crash or timeout means on a blocking event. Default `allow`."
+              },
+              "timeout-secs": {
+                "description": "Seconds before the command is stopped. Default 60.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "instructions": {
+          "additionalProperties": false,
+          "description": "Instructions added to every session (`specs/Shared-Agent-Configuration/Instructions-and-Rules.md`).",
+          "properties": {
+            "agents-md": {
+              "description": "Make every agent read the workspace's `AGENTS.md` files. Default `true`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "files": {
+              "description": "More instruction files, concatenated after `text` in order.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "inherit": {
+              "description": "`false` drops the `text` and `files` of every lower layer. Default `true`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "Instructions added to every session (a file-reference string).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "mcp-servers": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.mcp-servers.<name>`: an MCP server.",
+            "properties": {
+              "args": {
+                "description": "The command's arguments.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "command": {
+                "description": "The command to run (`stdio`, `local`). Security-critical.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "description": "`false` removes a server a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "env": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "The server process's environment.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "headers": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "HTTP headers (`http`, `sse`).",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "required": {
+                "description": "Fail the launch when the server cannot be delivered. Default `false`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "type": {
+                "anyOf": [
+                  {
+                    "description": "An MCP server's transport, as an Extension's `[[mcp_servers]]` names it.",
+                    "oneOf": [
+                      {
+                        "description": "A local process over standard input and output (`command`).",
+                        "enum": [
+                          "stdio"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The same as `stdio`, in the spelling some agents use.",
+                        "enum": [
+                          "local"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Streamable HTTP (`url`).",
+                        "enum": [
+                          "http"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Server-sent events (`url`).",
+                        "enum": [
+                          "sse"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The transport. Required in a definition."
+              },
+              "url": {
+                "description": "The endpoint (`http`, `sse`). Security-critical.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "MCP servers, by name, with the fields of an Extension's `[[mcp_servers]]` entry. `command` and `url` are security-critical.",
+          "type": "object"
+        },
+        "model-tiers": {
+          "additionalProperties": false,
+          "description": "What the model tiers `fast`, `balanced` and `strongest` mean for each agent.",
+          "properties": {
+            "balanced": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The `balanced` tier.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "fast": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The `fast` tier.",
+              "type": [
+                "object",
+                "null"
+              ]
+            },
+            "strongest": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The `strongest` tier.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "permissions": {
+          "additionalProperties": false,
+          "description": "Permission rules and approval mode (`specs/Shared-Agent-Configuration/Permissions.md`). Security-critical and monotonic.",
+          "properties": {
+            "allow": {
+              "description": "Rules for calls that run without asking (`<tool>(<pattern>)` or a bare neutral tool name). From a repository or workspace layer, each needs consent.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "approval-mode": {
+              "anyOf": [
+                {
+                  "description": "The approval mode for calls no rule matches.",
+                  "oneOf": [
+                    {
+                      "description": "Ask for every call no rule allows.",
+                      "enum": [
+                        "ask"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Edit files without asking; ask for the rest.",
+                      "enum": [
+                        "accept-edits"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Plan only; change nothing.",
+                      "enum": [
+                        "plan"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The agent's automatic review decides.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Never ask.",
+                      "enum": [
+                        "never-ask"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The mode for calls no rule matches. Absent: the launcher's choice."
+            },
+            "ask": {
+              "description": "Rules for calls that always ask. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deny": {
+              "description": "Rules for calls that are refused. A union over every layer.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "strict": {
+              "description": "Fail the launch when a `deny` or `ask` rule cannot be expressed in the launched agent. Default `false`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "rules": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.rules.<name>`: a scoped instruction rule.",
+            "properties": {
+              "agents": {
+                "description": "Deliver only to these agents. Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "apply": {
+                "anyOf": [
+                  {
+                    "description": "When a rule is in the model's context.",
+                    "oneOf": [
+                      {
+                        "description": "Always.",
+                        "enum": [
+                          "always"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "When the session touches a path matching `paths`.",
+                        "enum": [
+                          "paths"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "When the model judges it relevant, by its `description`.",
+                        "enum": [
+                          "model-decision"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "When the user names it.",
+                        "enum": [
+                          "manual"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the rule is in context. Default `always`."
+              },
+              "description": {
+                "description": "What the model or the user selects the rule by; required with `model-decision` and `manual`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "enabled": {
+                "description": "`false` removes a rule a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "file": {
+                "description": "The rule, from a file reference.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "paths": {
+                "description": "Workspace-relative globs; required with `apply = \"paths\"`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "required": {
+                "description": "Fail the launch when the rule cannot be delivered. Default `false`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "text": {
+                "description": "The rule's text (a file-reference string). Exactly one of `text` and `file`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Scoped instruction rules, by name.",
+          "type": "object"
+        },
+        "skills": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.skills.<name>`: a skill.",
+            "properties": {
+              "enabled": {
+                "description": "`false` removes a skill a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "path": {
+                "description": "A file reference to a directory holding `SKILL.md`. Required in a definition.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "required": {
+                "description": "Fail the launch when the skill cannot be delivered. Default `false`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Skills, by name (a directory holding `SKILL.md`).",
+          "type": "object"
+        },
+        "subagents": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "`agent-config.subagents.<name>`: a custom subagent.",
+            "properties": {
+              "agents": {
+                "description": "Deliver only to these agents. Absent: every agent.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "description": {
+                "description": "When the main agent should delegate to it. Required in a definition.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "disallowed-tools": {
+                "description": "Neutral tool names removed from `tools`.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "effort": {
+                "anyOf": [
+                  {
+                    "description": "A reasoning effort level.",
+                    "oneOf": [
+                      {
+                        "description": "Low.",
+                        "enum": [
+                          "low"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Medium.",
+                        "enum": [
+                          "medium"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "High.",
+                        "enum": [
+                          "high"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "Extra high.",
+                        "enum": [
+                          "xhigh"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "description": "The most the agent offers.",
+                        "enum": [
+                          "max"
+                        ],
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Reasoning effort."
+              },
+              "enabled": {
+                "description": "`false` removes a subagent a lower layer declared. Default `true`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "max-turns": {
+                "description": "A turn limit, where the agent has one.",
+                "format": "uint32",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "mcp-servers": {
+                "description": "MCP servers it may use.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "model": {
+                "description": "`inherit` (default), a tier (`fast`, `balanced`, `strongest`) or an exact model.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt": {
+                "description": "The subagent's system prompt. Exactly one of `prompt` and `prompt-file`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prompt-file": {
+                "description": "The system prompt, from a file reference.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "read-only": {
+                "description": "Shorthand for `disallowed-tools = [\"edit\", \"write\", \"shell\"]`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "required": {
+                "description": "Fail the launch when the subagent cannot be delivered. Default `false`.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "skills": {
+                "description": "Skills preloaded for it.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "tools": {
+                "description": "The neutral tool names it may use. Absent: the main agent's tools.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "description": "Custom subagents, by name (`specs/Shared-Agent-Configuration/Subagents.md`).",
+          "type": "object"
+        },
+        "telemetry": {
+          "description": "`false` turns off the agent's own usage telemetry where it has a switch.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ui": {
+          "additionalProperties": false,
+          "description": "The agent's terminal presentation. Read from the user's own layers only.",
+          "properties": {
+            "notifications": {
+              "description": "Whether the agent rings the terminal or posts desktop notifications.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "status-line": {
+              "description": "A command (argv) whose output the agent shows as its status line.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "theme": {
+              "anyOf": [
+                {
+                  "description": "`agent-config.ui.theme`.",
+                  "oneOf": [
+                    {
+                      "description": "Follow the terminal.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Dark.",
+                      "enum": [
+                        "dark"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "Light.",
+                      "enum": [
+                        "light"
+                      ],
+                      "type": "string"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The colour theme, mapped to the agent's nearest theme."
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "badges": {
       "additionalProperties": false,
       "description": "Minimal badges section for schema generation (mirrors `ah_config_types::badges::BadgesConfig`, field for field and with the same descriptions). Both keys are security-critical (`TrustedScopesOnly`).",
@@ -991,6 +2112,15 @@
         "concurrency": {
           "description": "Sessions converted and uploaded at once, 1 to 16 (default 2).",
           "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "conversion-time-limit-secs": {
+          "description": "The longest one session's conversion may take, in seconds (default 600; 0 is no limit).",
+          "format": "uint64",
           "minimum": 0.0,
           "type": [
             "integer",
@@ -2476,6 +3606,144 @@
         "null"
       ]
     },
+    "semantic-index": {
+      "additionalProperties": false,
+      "description": "Minimal Semantic Index section for schema generation (mirrors `ah_config_types::semantic_index::SemanticIndexConfig`). `embedding-endpoint` and the `embedding-api-key-*` references are honoured only from trusted scopes.",
+      "properties": {
+        "backend": {
+          "description": "The index backend; only \"sqlite\" is implemented.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bm25-weight": {
+          "description": "The weight of keyword ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "chunk-overlap": {
+          "description": "Words repeated between the windows of a long section (default 64).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chunk-size": {
+          "description": "Words per chunk (default 512).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "db-path": {
+          "description": "The index database, relative to the repository root.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-env": {
+          "description": "The environment variable holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-api-key-file": {
+          "description": "The file holding the endpoint's bearer token. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-dim": {
+          "description": "The model's vector dimension; required with an endpoint.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "embedding-endpoint": {
+          "description": "The OpenAI-compatible API base URL. Honoured only from trusted scopes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-model": {
+          "description": "The model: a local model name, or the model an endpoint is asked for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "embedding-provider": {
+          "anyOf": [
+            {
+              "description": "`semantic-index.embedding-provider` values (mirrors `ah_config_types::semantic_index::EmbeddingProviderKind`).",
+              "oneOf": [
+                {
+                  "description": "The local ONNX model, run in-process (the default).",
+                  "enum": [
+                    "local"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "An OpenAI-compatible embeddings endpoint named by `embedding-endpoint` in a trusted scope.",
+                  "enum": [
+                    "openai-compatible"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "No embeddings: keyword search only, and `ah search` says so.",
+                  "enum": [
+                    "none"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where embeddings come from (default local)."
+        },
+        "max-results": {
+          "description": "Results `ah search` returns without --limit (default 10).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "vector-weight": {
+          "description": "The weight of vector ranking in hybrid fusion (default 0.5).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "server": {
       "default": [],
       "items": {
@@ -2824,16 +4092,6 @@
                 "null"
               ]
             },
-            "drop-order": {
-              "description": "The order in which widgets give up their space on a narrow row, replacing steps 7 to 12 of \"When the row is too narrow\"; a widget it does not list drops before every listed one.",
-              "items": {
-                "type": "string"
-              },
-              "type": [
-                "array",
-                "null"
-              ]
-            },
             "gutter": {
               "anyOf": [
                 {
@@ -2874,7 +4132,7 @@
               "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
             },
             "template": {
-              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces; up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14). Unset: each view's default template.",
+              "description": "The widgets the status row shows, in order, in every view: widget names in braces separated by spaces, each optionally with its priority after a colon (`{cost:80}`, 0 to 99, a higher priority kept longer); up to two `{spacer}`s split it into the left, centre and right groups (SVSB-AREQ8, SVSB-AREQ14, SVSB-AREQ15). Unset: each view's default template.",
               "type": [
                 "string",
                 "null"
@@ -2900,20 +4158,6 @@
                 "string",
                 "null"
               ]
-            },
-            "tiers": {
-              "additionalProperties": {
-                "description": "A shortcut widget's tier in `tui.status-bar.tiers`: 1 (dropped last) to 3 (dropped first).",
-                "format": "uint8",
-                "maximum": 3.0,
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              "description": "A shortcut widget's tier, overriding its default (SVSB-AREQ14): `{ tools = 2 }`. Tier 3 widgets drop first, tier 1 last; a contributed widget given a tier is a shortcut. `drop-order` wins for the widgets it lists.",
-              "type": [
-                "object",
-                "null"
-              ]
             }
           },
           "type": [
@@ -2934,6 +4178,13 @@
       ]
     },
     "tui-font-style": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tui-user-shell": {
+      "description": "Deprecated alias of `workspace-tools.terminal` (`tui-user-shell`): the terminal workspace tool's command when `workspace-tools.terminal` is unset; an explicit `workspace-tools.terminal` wins.",
       "type": [
         "string",
         "null"
@@ -3074,6 +4325,65 @@
             "null"
           ]
         },
+        "forge-import": {
+          "description": "Ask GitHub and GitLab for the accounts and public signing keys of the authors counted and for the user's own verified emails, once a day and when a pass finds an unknown email (default false). The one part of VCS activity metrics that calls a network API; it takes effect only with enabled = true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "forge-import-github-api-url": {
+          "description": "The GitHub REST API base URL (default https://api.github.com); https, or http to a loopback host only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-github-token-env": {
+          "description": "The environment variable holding the GitHub import's token (a reference, never the token); without one the import is unauthenticated and skips the user's own emails.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-github-token-file": {
+          "description": "The absolute path (or ~/ path) of the file holding the GitHub import's token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-api-url": {
+          "description": "The GitLab REST API base URL (default https://gitlab.com/api/v4); https, or http to a loopback host only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-token-env": {
+          "description": "The environment variable holding the GitLab import's token (a reference, never the token).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-gitlab-token-file": {
+          "description": "The absolute path (or ~/ path) of the file holding the GitLab import's token.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forge-import-max-requests": {
+          "description": "The most requests one import run sends each forge, 1 to 5000 (default 100); a forge's rate-limit headers stop a run sooner.",
+          "format": "uint32",
+          "maximum": 5000.0,
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "include-authors": {
           "description": "Author labels exported, as globs (`*` matches any characters); default [\"*\"].",
           "items": {
@@ -3166,6 +4476,62 @@
         "object",
         "null"
       ]
+    },
+    "workspace-tools": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[workspace-tools]`: the tools the session TUI opens in a task's workspace. Every key is optional; an unset key takes its default.",
+      "properties": {
+        "changes": {
+          "description": "The VCS changes viewer's command template, e.g. `lazygit` (`keys:open-workspace-changes`, leader `g`). Default: none, and the tool is not configured.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "editor": {
+          "description": "The editor's command template (`keys:open-workspace-editor`, leader `e`). Default: `{editor} .`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "placement": {
+          "anyOf": [
+            {
+              "description": "`workspace-tools.placement`.",
+              "oneOf": [
+                {
+                  "description": "A new multiplexer window named after the session and the tool (or a full-screen view with no external multiplexer).",
+                  "enum": [
+                    "new-window"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "description": "Beside the session, through the viewer's one split routine.",
+                  "enum": [
+                    "split"
+                  ],
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where a tool opens: `new-window` (default) or `split` (the viewer's one split routine, `specs/Clickable-Identifiers.md` § Split routine)."
+        },
+        "terminal": {
+          "description": "The terminal's command template (`keys:open-workspace-terminal`, leader `t`). Default: the login shell. `tui-user-shell` is its deprecated alias.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
     }
   },
   "title": "SchemaRoot",

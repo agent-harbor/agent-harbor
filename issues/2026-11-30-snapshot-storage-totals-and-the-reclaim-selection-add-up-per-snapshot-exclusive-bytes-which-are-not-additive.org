@@ -1,0 +1,92 @@
+#+TITLE: Snapshot storage totals and the reclaim selection add up per-snapshot exclusive bytes, which are not additive
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ f3138169ef
+  :area: crates/ah-rest-server/src/handlers/analytics.rs, crates/ah-fs-snapshots-traits/src/lib.rs (=SessionSnapshotFootprint=), crates/ah-tui/src/view_model/changes_modal.rs, specs/Session-Analytics.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the usage-limits-and-telemetry cluster, batch d063), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Session-Analytics.md= at =f3138169ef=, before the change that
+  accompanies this record: the snapshot footprint's rollup was "summed to
+  project and global to show storage cost per project and across the
+  caller's organization"; the reclaim modal reports "the **reclaimable**
+  bytes (what is actually freed if deleted)" per snapshot; "Project/global
+  tiers present total snapshot storage".
+
+  Exclusive ("reclaimable") bytes are not additive. Two snapshots that are
+  the only references to the same 1 GiB of blocks have 0 exclusive bytes
+  each, yet deleting both frees 1 GiB; their nominal sizes sum to 2 GiB.
+  Neither sum is the physical allocation or what deleting a set frees. The
+  code does both sums: the analytics handler adds per-session nominal and
+  reclaimable totals across the scope, the footprint adds per-snapshot
+  reclaimable bytes, and the TUI modal's "Selected: N · frees X MB" adds the
+  selected rows' reclaimable bytes.
+
+* Expected
+
+  =specs/Session-Analytics.md= (changed with this record): nominal bytes sum
+  as referenced bytes; project/global show the provider's physical snapshot
+  allocation or "unknown", never a sum of exclusive bytes; a selection shows
+  the provider's estimate for deleting it together (ZFS: a dry-run destroy
+  of the set) or the sum of exclusive bytes labelled "frees at least".
+
+* Evidence
+
+  Demonstrated by a search of the code at =f3138169ef= (branch =agents=) and
+  the copy-on-write arithmetic above. Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n "total_reclaimable_bytes\|total_nominal_bytes" f3138169ef -- crates/ah-rest-server/src/handlers/analytics.rs
+  crates/ah-rest-server/src/handlers/analytics.rs:148:            footprint.total_nominal_bytes += f.total_nominal_bytes;
+  crates/ah-rest-server/src/handlers/analytics.rs:149:            footprint.total_reclaimable_bytes += f.total_reclaimable_bytes;
+  $ git grep -n "total_reclaimable_bytes" f3138169ef -- crates/ah-fs-snapshots-traits/src/lib.rs
+  crates/ah-fs-snapshots-traits/src/lib.rs:295:    pub total_reclaimable_bytes: u64,
+  crates/ah-fs-snapshots-traits/src/lib.rs:323:                    footprint.total_reclaimable_bytes =
+  crates/ah-fs-snapshots-traits/src/lib.rs:324:                        footprint.total_reclaimable_bytes.saturating_add(reclaimable);
+  $ git grep -n -A2 "fn selected_reclaimable_bytes" f3138169ef -- crates/ah-tui/src
+  crates/ah-tui/src/view_model/changes_modal.rs:152:    pub fn selected_reclaimable_bytes(&self) -> u64 {
+  crates/ah-tui/src/view_model/changes_modal.rs-153-        self.rows.iter().filter(|r| r.selected).map(|r| r.effective_reclaimable()).sum()
+  $ git grep -n -i "frees" f3138169ef -- crates/ah-tui/src
+  crates/ah-tui/src/view/session_viewer.rs:383:                format!("Selected: {sel} · frees {frees_mb} MB"),
+  #+end_example
+
+  =SessionSnapshotFootprint= carries a =reclaimable_reportable= flag that
+  marks the sum a lower bound only when a provider cannot report exclusive
+  bytes, not for blocks shared between snapshots. An independent reader (a
+  fresh sub-agent that saw only the claim and the repository) upheld the
+  finding as written.
+
+  Searched =issues/= at =f3138169ef= (live records, and the names of the 544
+  deleted ones) for =reclaim=, =snapshot= with =bytes=, =exclusive= and
+  =footprint=: no record of this. =milestones/Session-Analytics.milestones.org=
+  marks the reclaimable-bytes and reclaim deliverables done.
+
+* Suggested direction
+
+  Report physical snapshot usage per dataset where ZFS (=usedbysnapshots=) or
+  btrfs (qgroups) gives it; estimate a selection with =zfs destroy -nvp= over
+  the set; elsewhere label the summed exclusive bytes as a lower bound and
+  the scope total as unknown.
+
+* Related
+
+  - [[file:../specs/Session-Analytics.md][Session-Analytics.md]] § "Snapshots & disk footprint per session", § "Snapshot Disk Accounting & Reclamation".
+  - [[file:../milestones/Session-Analytics.milestones.org][Session-Analytics.milestones.org]] (reclaim deliverables).
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. A test is owed with the
+  fix, in =crates/ah-fs-snapshots-traits/tests/reclaimable.rs= on ZFS: two
+  snapshots that alone share a 1 MiB file report 0 exclusive bytes each; the
+  selection of both reports at least 1 MiB freed and the scope total reports
+  the dataset's =usedbysnapshots=, not 0. The control is two snapshots with
+  disjoint blocks, where the sum is exact. No expected-failure test was
+  added: Rust has no such marker, and this host has neither a Rust
+  toolchain outside the dev shell nor a ZFS pool for the test.

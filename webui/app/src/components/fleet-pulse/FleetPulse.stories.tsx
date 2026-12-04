@@ -16,9 +16,12 @@
  * one.
  */
 
-import { For, onMount } from 'solid-js';
+import { For, onCleanup, onMount, type JSX } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, waitFor, within } from 'storybook/test';
+
+import { setMotionSetting, type MotionSetting } from '@agent-harbor/webui-shared/lib/motion';
+import { readMotionSetting } from '@agent-harbor/webui-shared/lib/ui-settings';
 
 import { StorybookProviders } from '../../stories/MockProviders';
 import { createStandInWorkspaceSidebarServices } from '../../stand-ins/sidebar';
@@ -276,6 +279,110 @@ export const DialogUnavailable: Story = {
 
 /** Every read still in flight. */
 export const DialogLoading: Story = { render: () => sidebar('loading', { open: 'overview' }) };
+
+// ---- The dialog resizes smoothly ------------------------------------------
+
+/** Shows `motion` while the story is mounted (not saved), then the saved choice again. */
+function WithMotion(props: { motion: MotionSetting; children: JSX.Element }): JSX.Element {
+  setMotionSetting(props.motion, { fromAccount: true });
+  onCleanup(() => setMotionSetting(readMotionSetting(), { fromAccount: true }));
+  return <>{props.children}</>;
+}
+
+const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+
+/** The dialog's size animations (`animateHeightChanges`), its own height only. */
+function sizeAnimations(panel: HTMLElement): Animation[] {
+  return panel
+    .getAnimations()
+    .filter(a => (a.effect as KeyframeEffect | null)?.getKeyframes().some(k => 'height' in k));
+}
+
+/** The dialog panel, once its top edge is pinned (the frame after it opened). */
+async function openedPanel(canvasElement: HTMLElement) {
+  const body = within(canvasElement.ownerDocument.body);
+  const panel = await body.findByTestId('fleet-dialog');
+  await nextFrame();
+  await nextFrame();
+  return { body, panel };
+}
+
+/**
+ * Opening and closing a node resizes the dialog smoothly (Fleet-Summary.md
+ * § The dialog → Size changes; Design-System.md "Motion" → Size changes):
+ * the top edge stays put, the height animates over the base token, and a
+ * second click mid-way reverses from the height on screen.
+ */
+export const DialogResizes: Story = {
+  render: () => <WithMotion motion="on">{sidebar('above', { open: 'overview' })}</WithMotion>,
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { body, panel } = await openedPanel(canvasElement);
+    const top = () => panel.getBoundingClientRect().top;
+    const height = () => panel.getBoundingClientRect().height;
+    const top0 = top();
+    const h0 = height();
+    const node = await body.findByTestId('fleet-node-changes');
+    // A viewport too short for the dialog to grow (it is at its 85 % cap):
+    // nothing animates, the body scrolls.
+    if (h0 >= canvasElement.ownerDocument.defaultView!.innerHeight * 0.85 - 1) {
+      node.click();
+      await nextFrame();
+      await nextFrame();
+      await expect(sizeAnimations(panel)).toHaveLength(0);
+      await expect(Math.abs(height() - h0)).toBeLessThan(1);
+      return;
+    }
+    await userEvent.click(node);
+    await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(1));
+    await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(0));
+    const h1 = height();
+    await expect(h1).toBeGreaterThan(h0);
+    // Grows downward: the top moves only if the bottom margin stops it.
+    await expect(top()).toBeLessThanOrEqual(top0 + 0.5);
+    const top1 = top();
+    // Close, and open again mid-way: the second animation starts between
+    // the two sizes, where the first one was, never at either end.
+    node.click();
+    await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(1));
+    await nextFrame();
+    node.click();
+    await nextFrame();
+    const [reversal] = sizeAnimations(panel);
+    await expect(reversal).toBeDefined();
+    const first = (reversal!.effect as KeyframeEffect).getKeyframes()[0]!;
+    const from = parseFloat(String(first['height']));
+    await expect(from).toBeGreaterThan(h0 + 0.5);
+    await expect(from).toBeLessThan(h1 - 0.5);
+    await waitFor(() => expect(sizeAnimations(panel)).toHaveLength(0));
+    await expect(Math.abs(height() - h1)).toBeLessThan(1);
+    // Closing keeps the top where it is on screen.
+    node.click();
+    await waitFor(() => expect(Math.abs(height() - h0)).toBeLessThan(1));
+    await expect(Math.abs(top() - top1)).toBeLessThan(1);
+  },
+};
+
+/** With motion off (`ui.motion` Off, or System and the OS's reduced motion) the size changes at once. */
+export const DialogResizesReducedMotion: Story = {
+  render: () => <WithMotion motion="off">{sidebar('above', { open: 'overview' })}</WithMotion>,
+  play: async ({ canvasElement }: { canvasElement: HTMLElement }) => {
+    const { body, panel } = await openedPanel(canvasElement);
+    const top0 = panel.getBoundingClientRect().top;
+    const h0 = panel.getBoundingClientRect().height;
+    const node = await body.findByTestId('fleet-node-changes');
+    node.click();
+    await nextFrame();
+    await expect(sizeAnimations(panel)).toHaveLength(0);
+    // At once to its new height (unless the dialog is already at its 85 % cap).
+    const capped = h0 >= canvasElement.ownerDocument.defaultView!.innerHeight * 0.85 - 1;
+    if (!capped) await expect(panel.getBoundingClientRect().height).toBeGreaterThan(h0);
+    await expect(panel.getBoundingClientRect().top).toBeLessThanOrEqual(top0 + 0.5);
+    node.click();
+    await nextFrame();
+    await expect(sizeAnimations(panel)).toHaveLength(0);
+    await expect(Math.abs(panel.getBoundingClientRect().height - h0)).toBeLessThan(1);
+  },
+};
 
 // ---- The drill-downs ------------------------------------------------------
 

@@ -4,7 +4,8 @@
 
 ---
 
-> **Status:** ☐ Proposed (2026-10-23). `ah inbox list` is implemented (Inbox
+> **Status:** ☐ Proposed (2026-10-23), except `answer` and `approve`, approved 2026-11-26
+> (below). `ah inbox list` is implemented (Inbox
 > Prioritization M4, 2026-11-04) without `--executor` and `--launched-by`;
 > `watch`, `next` and `prev` are not. Behaviour is specified in
 > [Inbox-Prioritization.md](../Inbox-Prioritization.md); this page is the command
@@ -31,20 +32,52 @@ names its hub.
 > [Fleet-Monitoring.md](../Fleet-Monitoring.md) (draft) writes `--hub` for
 > `ah agent monitor` and relies on the three commands taking the same option.
 
-## ah inbox answer, route and approve
+## ah inbox answer and approve
 
-☐ Proposed (2026-11-25), not approved
-([Manager-Agent.md → FM-AREQ54](../Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)).
-The commands a Manager (or a script) uses to act on an item, each a client of an existing route:
+Approved 2026-11-26 (decided 2026-11-26 by operator, relayed by fm-mgr: B32;
+[Manager-Agent.md → FM-AREQ54](../Manager-Agent.md#fm-areq54-the-manager-answers-and-approves-inbox-items-with-ah-inbox)).
+The commands a Manager (or a script) uses to act on an item. Each reads the inbox
+(`GET /api/v1/inbox`), finds the item by its id, and is a client of an existing route; neither adds a
+server route:
 
 ```text
 ah inbox answer <ITEM_ID> <TEXT>     POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond
-ah inbox approve <ITEM_ID>           POST /api/v1/sessions/{id}/permissions/{reqId}
-ah inbox route <ITEM_ID> <SESSION>   POST /api/v1/sessions/{id}/prompt
+                                     body {"response": {"text": TEXT}}
+ah inbox approve <ITEM_ID>           POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond
+                                     body {"response": {"confirm": true}}
 ```
 
-☐ Open: what `route` means. No route re-assigns an inbox item today, so it is only a prompt to
-another session unless the operator specifies more. `--hub <NAME>` as for `list`.
+`approve` uses the question-answer route, not `POST /sessions/{id}/permissions/{reqId}`: a
+permission gate is a held agent question whose options carry ACP permission kinds, and answering it
+with `confirm` selects its `allow_once` option (else another allowing option), which releases the
+agent ([Agent-Question-Automation.md → Answering a permission gate](../Agent-Question-Automation.md#answering-a-permission-gate)).
+The `/permissions/{reqId}` route only records the decision in the session's log and releases
+nothing, so it would approve silently without effect. A sandbox privilege gate or an egress gate has its
+own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is not an inbox item.
+
+- `{sessionId}` is the item's session and `{requestId}` the request the item's agent parked
+  under (the item's `requestId`). An item that names none cannot be answered or approved by the
+  command and is refused, as is an unknown item id.
+- `answer` takes a `blocked_question` or an `async_feedback` item. `approve` takes a
+  `permission_gate` item only. An approval request (`approval_request`, an AREQ) and a
+  `budget_approval_required` item are decided by the operator: `ah inbox approve` refuses them with a
+  message saying so and sends nothing, and the server refuses the routes that decide them
+  (`/approval-requests/{id}/decision`, `/areqs/{key}/approve|reject`, `/proposals/{id}/approve`,
+  `/conversation-dispatches/{id}/approve|reject`) to a Manager's token.
+- The server and the credential resolve as for every REST command (`--hub`/`--server`, or
+  `AH_API_BASE_URL` with `AH_JWT`, as in a Manager session).
+- Under a Manager's token the route enforces the target session's consent
+  ([Manager-Agent.md → FM-AREQ8](../Manager-Agent.md#fm-areq8-drafted-and-automatic-answers-on-a-timeline)):
+  `answer` needs `questions` (or `all`), `approve` needs `permissions` (or `all`). The server decides
+  by what the request is, not by the command: a held permission gate answered on this route, by
+  `approve`, by `confirm` or by text such as "Allow once", needs `permissions`. Otherwise the
+  server answers `403` naming consent and the command fails with that reason; a session without
+  auto-answer takes no Manager act at all. An item of another tenant is `404`.
+
+**`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33): to hand an item
+to another session, brief it with `ah agent command message id:<SESSION_ID> --message <TEXT>` (a
+Manager's token may send it to any session of its tenant, with no consent check: approved 2026-11-28
+by operator, relayed by fm-mgr); that session fetches and answers the question if it wishes.
 
 ## ah inbox list
 
@@ -100,12 +133,13 @@ DESCRIPTION
   Stream inbox changes, one JSON object per line on stdout:
   `item.added`, `item.updated` (its priority, boost, position or draft
   changed) and `item.resolved` (answered, withdrawn, or its session ended).
-  Starts with one `item.added` per current item unless `--since` is given.
-  Exits when the connection ends, with a non-zero status the caller can restart
-  on.
+  Starts with one `item.added` per current item. Exits when the connection
+  ends, with a non-zero status the caller can restart on. The server keeps no
+  history of a reader's inbox ([REST-Service/API.md → The inbox stream](../REST-Service/API.md#the-inbox-stream)),
+  so a restarted watch starts again from the current items: an item that
+  entered and left while no watch ran is not reported.
 
 OPTIONS
-  --since <EVENT_ID>         Resume after an event id; nothing in the gap is lost
   --until-event              Exit after printing the next change (or batch):
                              the blocking-wait form, for a background command
                              whose exit wakes its caller
@@ -118,8 +152,7 @@ OPTIONS
 `--executor`, `--status` and `--launched-by` mean the same here as on `ah session list`
 and `ah agent monitor` ([Fleet-Monitoring.md](../Fleet-Monitoring.md), draft, awaiting
 operator approval). `--executor` is repeatable and takes globs on names, which extends
-`ah session attach --executor <ID>`, and `--since` here takes an inbox event id, while
-`ah agent monitor --since` also takes a cursor its own lines carry.
+`ah session attach --executor <ID>`.
 
 Event shape (the item object is the same as `ah inbox list --json`):
 
@@ -174,8 +207,9 @@ DESCRIPTION
   when the inbox is empty.
 
 OPTIONS
-  --cursor <NAME>            The cursor to move (default: one per user and
-                             client device). A tool that keeps its own place
+  --cursor <NAME>            The cursor to move (default: the user's `default`
+                             cursor, shared by all of the user's devices and
+                             front-ends). A tool that keeps its own place
                              names its own cursor
   --focus                    Also bring the item's session to the front in the
                              enclosing terminal multiplexer: focus the window or

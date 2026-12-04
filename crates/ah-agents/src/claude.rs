@@ -138,9 +138,10 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
 // (otherwise it is dead code on macOS and `-D warnings` fails the crate).
 #[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
-    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SecurityCli};
-    let KeyringLookup::Found(secret) =
-        SecurityCli::system().read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
+    // Through `SystemKeyring`, so a test run reads the developer's Keychain
+    // only when it opted in (`AH_TEST_OS_KEYRING`), like every other read.
+    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SystemKeyring};
+    let KeyringLookup::Found(secret) = SystemKeyring.read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
     else {
         return None;
     };

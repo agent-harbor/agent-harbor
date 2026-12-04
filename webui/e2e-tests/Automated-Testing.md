@@ -182,9 +182,13 @@ grep "\[BROWSER_CONSOLE_ERROR\]" "$LATEST_RUN"/*.log
 
 The `start-servers.sh` script automatically:
 
-- Builds and starts the mock API server (port 3001)
-- Builds and starts the SSR server (port 3002)
-- Waits for both ports to be ready
+- Builds and starts the mock API server on a port the operating system assigns (it binds
+  port 0 and announces the port it got), and exports `MOCK_API_BASE_URL`
+- Builds and starts the SSR server, which takes port 3002 or the next free one, and exports
+  the URL it actually listens on as `BASE_URL`
+- Waits until each server it started answers as itself: the mock must serve its
+  `/__mock__` API, and the process it launched must still be alive. A port that answers
+  without that identity, or a server that exits, fails the run
 - Runs Playwright tests with any arguments you pass
 - Cleans up both servers on exit
 
@@ -278,7 +282,7 @@ Debug tests are **designed to "fail"** but provide extensive diagnostic output f
 
 ## Benefits of This Approach
 
-1. **No Port Conflicts**: Servers are started fresh for each run
+1. **No Port Conflicts**: Each run starts its own servers on free ports and tests only the servers it started
 2. **No Hangs**: Timeout ensures tests complete or abort cleanly
 3. **Comprehensive Logging**: Captures browser console, network requests, page errors, and server logs
 4. **Minimal Console Output**: Clean test runs with full details saved to files

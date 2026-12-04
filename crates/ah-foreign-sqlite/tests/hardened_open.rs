@@ -707,3 +707,54 @@ fn test_bounded_quick_check_checks_the_schema_table() {
         "{error}"
     );
 }
+
+/// `IntegrityScan::QuickCheckOncePerFileState`: a file that passed the scan in
+/// this process is not scanned again while its device, inode, length and
+/// modification time are the same, and is scanned again once one changes; a
+/// failed scan is never remembered. The proof that the second open skipped
+/// the scan is a page corrupted in place with the modification time put back,
+/// which the default scan refuses (the negative control) and the remembered
+/// pass lets through. That blind spot is the documented trade: only a writer
+/// that sets the time back can produce it.
+#[test]
+fn test_a_file_that_passed_the_scan_is_scanned_again_only_once_it_changes() {
+    let mut log = TestLog::new("test_scan_once_per_file_state");
+    let dir = temp_dir();
+    let path = write_cookie_fixture(dir.path(), 400);
+    let once = ForeignOpenOptions::new().checked_once_while_unchanged();
+    drop(open_foreign_sqlite(&path, once).expect("a valid file passes the scan"));
+
+    let modified = std::fs::metadata(&path).expect("metadata").modified().expect("mtime");
+    let set_modified = |time: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(time))
+            .expect("set the modification time");
+    };
+    let leaf_page = corrupt_one_cookies_leaf_page(&path);
+    set_modified(modified);
+    log.record(format!(
+        "corrupted leaf page {leaf_page}, modification time kept"
+    ));
+
+    assert!(
+        matches!(
+            open_foreign_sqlite(&path, ForeignOpenOptions::new()),
+            Err(ForeignSqliteError::IntegrityCheckFailed { .. })
+        ),
+        "negative control: the default open scans and refuses the corrupt page"
+    );
+    open_foreign_sqlite(&path, once).expect("the unchanged file is not scanned again");
+
+    set_modified(modified + std::time::Duration::from_secs(1));
+    for attempt in 1..=2 {
+        assert!(
+            matches!(
+                open_foreign_sqlite(&path, once),
+                Err(ForeignSqliteError::IntegrityCheckFailed { .. })
+            ),
+            "attempt {attempt}: a changed file is scanned again, and a failure is not remembered"
+        );
+    }
+}

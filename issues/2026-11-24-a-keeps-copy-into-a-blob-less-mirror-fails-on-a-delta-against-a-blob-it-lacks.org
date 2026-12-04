@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-29
   :recorded: 2026-11-24
   :observed_in: agent-harbor rsf-d1-blobless (RSF-M1 amendment 35 work); git 2.54.0
   :area: =crates/ah-repository-fetcher/src/keeps.rs= (=pin=, =repin=); =specs/Repository-State-Fetcher.md= § "Reprobuild clone-cache mode", rules 5 and 7; § "Reading and subscribing" (keep)
@@ -72,6 +73,67 @@
     without =--thin= does), then set the staging ref with =update-ref=;
   - and in any case, treat a commit that a failed copy left loose as absent:
     check the copied closure, not only the commit object.
+
+* Decision
+
+  Decided 2026-11-29 by operator, relayed by fm-mgr: as robust as possible.
+  The operator's words: "I'm happy with any combination of both that would
+  make this as robust as possible. 'Works when there are internet
+  connectivity' issues and 'doesn't spend bandwith' are definitely nice
+  bonuses." So:
+  1. copy the commit's full contents from the checkout first (a pack that is
+     not thin, so it works offline and spends no bandwidth);
+  2. fetch missing contents from the upstream only when the checkout cannot
+     supply them;
+  3. always verify the result: the copied closure, not only the commit
+     object, so that a commit a failed copy left loose is not pinned.
+
+  This combines the second and first candidates above with the third. It
+  is built in RSF-M1.
+
+* Resolution (2026-11-29, RSF-M1 amendment 37)
+
+  Built on =rsf-m1-keep-copy= over =badges-launchers= =0d9f71cdc8= and
+  committed as =7efd12b724=, as decided above:
+
+  - The copy is =git fetch-pack= without =--thin=, with =--keep= and
+    =-c fetch.unpackLimit=0= (=copy_from= in
+    =crates/ah-repository-fetcher/src/keeps.rs=). No delta of the pack
+    needs a base the mirror lacks, so it works offline; =index-pack=
+    writes nothing until the whole pack is in, and no =.keep= file is
+    left. The staging ref is gone: =fetch-pack= writes no ref.
+  - When that copy fails or leaves the closure incomplete, a mirror whose
+    promisor remote is =origin= fetches the commit from it
+    (=fetch_from_upstream=), blob-less with
+    =-c remote.origin.partialclonefilter=blob:none= when the mirror is
+    blob-less, with the round's transport, under the lock already held.
+    Nothing is recorded in a pool's configuration. It is a negotiated
+    fetch of the commit rather than a literal lazy fetch, because a lazy
+    fetch of a missing commit sends no "have" lines and so brings its
+    whole history of commits and trees. =GIT_NO_LAZY_FETCH= stays 1 in
+    every process.
+  - A commit counts as held only when the commit object is present and
+    =rev-list --objects --missing=allow-promisor= finds every object it
+    reaches beyond the fetched branches (=holds_closure=), before the
+    copy and after each step. A commit a failed copy left loose is copied
+    again, or the keep fails; it is never pinned. Re-pinning copies and
+    verifies the same way.
+
+  Tests (=crates/ah-repository-fetcher/tests/reprobuild_clones.rs=),
+  written first and red on the previous code:
+  =keep_copies_a_commit_that_changes_a_file_into_a_blob_less_mirror_without_the_network=
+  (this issue's reproduction, pool and daemon-owned mirror, upstream
+  unreachable), =keep_fetches_only_what_the_checkout_cannot_supply=,
+  =a_commit_a_failed_copy_left_loose_is_not_kept= and
+  =a_copy_from_a_shallow_checkout_is_completed_from_the_upstream_or_not_kept=.
+  The spec's keep paragraph and rules 5 and 7 describe the design; the
+  wording is pending the operator's review (RSF-M1 Spec Changes,
+  amendment 37).
+
+  Left open: a commit the upstream does not hold, in a checkout that
+  lacks part of what it reaches (a blob-less checkout's own commit whose
+  tree reuses blobs it never fetched, from history the mirror lacks),
+  cannot be kept; the keep fails and pins nothing.
 
 * Related
 

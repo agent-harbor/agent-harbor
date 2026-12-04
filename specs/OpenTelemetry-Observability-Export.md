@@ -177,11 +177,13 @@ ah.campaign (ah-server's REST executor)
    environment as `AH_TRACEPARENT=00-<trace_id>-<session_span_id>-01` (W3C Trace
    Context §3.2, <https://www.w3.org/TR/trace-context/>). The campaign is the root
    session of the spawn DAG, found by following each session's first parent. The
-   128-bit `trace_id` and the 64-bit campaign and session `span_id`s are **derived**
-   (SHA-256 of the campaign key or session id, truncated; `ah_otel::SessionTraceIds`)
-   rather than minted and persisted: every launch of every session of one campaign —
-   a sub-session spawned hours later, or a relaunch after a daemon restart — lands in
-   the same trace without a stored id. The keys are random UUIDs/ULIDs, so derived
+   128-bit `trace_id` and the 64-bit campaign `span_id` are **derived** from the
+   campaign key, and the session `span_id` from the session id and its execution
+   epoch (SHA-256, truncated; `ah_otel::SessionTraceIds`), rather than minted and
+   persisted: every launch of every session of one campaign — a sub-session spawned
+   hours later, or a relaunch after a daemon restart — lands in the same trace without
+   a stored id, and each execution of a session has span ids of its own, because the
+   [execution epoch](Agent-Session-Supervision.md) advances on every relaunch. The keys are random UUIDs/ULIDs, so derived
    ids stay unpredictable to anyone who does not know them, which is what W3C
    §3.2.2.3's randomness advice protects. (`RuntimeConfig` is the REST wire type and
    does not carry the context.)
@@ -333,21 +335,22 @@ How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
 Every span emitted by `ah-server`, `ah-recorder`, and `llm-api-proxy` carries the
 common resource and session context attributes:
 
-| Attribute                        | Type     | Description & Source                                                                                                                               |
-| -------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                       |
-| `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                            |
-| `ah.campaign_id`                 | `string` | Task / campaign ID (`task_id` / `LoopDriver.campaign_id`)                                                                                          |
-| `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                      |
-| `ah.session_id`                  | `string` | Canonical session ID                                                                                                                               |
-| `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                      |
-| `ah.role`                        | `string` | Agent role (`"implementer"`, `"reviewer"`, `"manager"`, `"researcher"`, `"verifier"`)                                                              |
-| `ah.agent.harness`               | `string` | Underlying CLI harness (`"claude"`, `"codex"`, `"gemini"`, `"cursor"`, `"opencode"`, `"grok"`)                                                     |
-| `ah.sandbox_type`                | `string` | Active isolation posture (`"incus-vm"`, `"lima-vm"`, `"linux-sandbox"`, `"macos-seatbelt"`, `"windows-sandbox"`, `"unrestricted"`)                 |
-| `ah.snapshot_provider`           | `string` | CoW filesystem snapshot backend (`"agentharborfs-fskit"`, `"agentharborfs-fuse"`, `"agentharborfs-winfsp"`, `"zfs"`, `"btrfs"`, `"git"`, `"none"`) |
-| `ah.anti_halting.recoveries`     | `int64`  | Cumulative prevented-halts count on the session (`PreventedHaltsDerivation`)                                                                       |
-| `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                       |
-| `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                  |
+| Attribute                        | Type     | Description & Source                                                                                                                                         |
+| -------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.org_id`                      | `string` | Organization ID (`TenantId`)                                                                                                                                 |
+| `ah.team_id`                     | `string` | Team / department ID (`TeamId`, omitted when org-level)                                                                                                      |
+| `ah.campaign_id`                 | `string` | Campaign key: the root session id of the spawn DAG (§ "W3C Trace Context Propagation Across Process Boundaries"; the campaign key of `AH_TELEMETRY_SESSION`) |
+| `ah.task_id`                     | `string` | Task ID; the key the spend ledger records as `campaign_id` ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md) § "Database Tables")                      |
+| `ah.milestone_id`                | `string` | Active milestone ID (e.g., `"M3"`, `"AL2"`) when running a milestone campaign                                                                                |
+| `ah.session_id`                  | `string` | Canonical session ID                                                                                                                                         |
+| `ah.parent_session_id`           | `string` | Parent session ID for sub-sessions spawned via `spawnSession`                                                                                                |
+| `ah.role`                        | `string` | Agent role (`"implementer"`, `"reviewer"`, `"manager"`, `"researcher"`, `"verifier"`)                                                                        |
+| `ah.agent.harness`               | `string` | Underlying CLI harness (`"claude"`, `"codex"`, `"gemini"`, `"cursor"`, `"opencode"`, `"grok"`)                                                               |
+| `ah.sandbox_type`                | `string` | Active isolation posture (`"incus-vm"`, `"lima-vm"`, `"linux-sandbox"`, `"macos-seatbelt"`, `"windows-sandbox"`, `"unrestricted"`)                           |
+| `ah.snapshot_provider`           | `string` | CoW filesystem snapshot backend (`"agentharborfs-fskit"`, `"agentharborfs-fuse"`, `"agentharborfs-winfsp"`, `"zfs"`, `"btrfs"`, `"git"`, `"none"`)           |
+| `ah.anti_halting.recoveries`     | `int64`  | Cumulative prevented-halts count on the session (`PreventedHaltsDerivation`)                                                                                 |
+| `ah.snapshot.pre_id` / `post_id` | `string` | Pre-command and post-command snapshot identifiers on `ah.command_exec` spans                                                                                 |
+| `ah.snapshot.reclaimable_bytes`  | `int64`  | Reclaimable CoW bytes reported by `SnapshotUsage`                                                                                                            |
 
 ##### Recorder spans (`crates/ah-recorder`, `telemetry.rs`)
 
@@ -459,7 +462,7 @@ over OTLP (and optional Prometheus `/metrics` scrape on the daemon/server):
 | `ah.spend.budget.utilization`      | `Gauge`     | `1` (ratio)  | `ah.spend.scope`, `ah.spend.window`, `ah.spend.unit`                                                                                                                                   |
 | `ah.session.cpu.utilization`       | `Gauge`     | `1`          | `ah.session_id`, `ah.role`, `ah.sandbox_type`                                                                                                                                          |
 | `ah.session.io.bytes`              | `Counter`   | `By`         | `ah.session_id`, `ah.io.direction` (`read`, `write`)                                                                                                                                   |
-| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`)                                                                                    |
+| `ah.otel.exporter.dropped_items`   | `Counter`   | `{item}`     | `ah.otel.signal` (`spans`, `metrics`), `ah.otel.reason` (`queue_full`, `timeout`, `upstream_error`, `rejected`)                                                                        |
 
 How the metrics are derived (`crates/ah-analytics/src/otel.rs`,
 `SessionMetricsBridge`, behind the crate's optional `otel` feature — which the
@@ -469,6 +472,13 @@ records):
 
 - Points are cumulative from the exporter's start; a counter is a monotonic OTLP
   `Sum`, a gauge an OTLP `Gauge`, a histogram an explicit-bucket OTLP `Histogram`.
+- Every exporter is one cumulative writer and its resource names it uniquely:
+  `service.instance.id` is the daemon's device id for the daemon, and for a
+  recorder the session id and its execution epoch, so two recorders of one role,
+  model and campaign, on one host or not, never publish the same series, and a
+  restart is a new writer whose points start again from its own start time. A
+  fleet total is the sum over writers; no session attribute is added to the
+  metrics' own dimensions for this.
 - `ah.prevented_halts.count` counts the episodes `PreventedHaltsDerivation` counts —
   each dedup key of the [Prevented-Halts-Metric.md](Prevented-Halts-Metric.md)
   Counted-Events table once, through the same `first_sighting` rule the Analytics
@@ -486,6 +496,13 @@ records):
   provider host (shared mapping, `ah_otel::semconv`), omitted when unknown.
 - `ah.llm.cost.usd` prices the same tokens with the built-in price table on the
   request's date; an unpriced model adds nothing (never a false `0.0`).
+- `ah.spend.budget.utilization` is observed by the server at every metric export,
+  one point per row of `GET /api/v1/spend/status`
+  ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md)): the row's `usedPercent`
+  / 100, committed spend over the row's `limit`, reservations excluded.
+  `ah.spend.scope`, `ah.spend.window` and `ah.spend.unit` are the row's `scope`,
+  `window` and `unit`; a cap of 0 has no point. A series that stops arriving means
+  the producer stopped, never that spend is low.
 - `ah.session.cpu.utilization` is the CPU time over the wall-clock time of one
   sampling window (two cumulative `ah_analytics::ResourceSample`s; `1.0` is one core
   busy throughout) and `ah.session.io.bytes` adds the window's bytes read and written,
@@ -873,7 +890,7 @@ exists between them.
   through its host emitter (`DaemonTelemetry::emitter`: the recorder's shield, no
   content), the VCS activity metrics consumer under a series budget of its own
   ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Cardinality") (amended in
-  VAM-M2, approval pending operator review). The daemon's only span is the
+  VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr). The daemon's only span is the
   `ah.campaign` span its REST executor emits (below, "The campaign span"), and it
   does not go through this exporter.
   Its REST executor (`TaskExecutor::session_telemetry_env`) adds to every session
@@ -910,8 +927,7 @@ exists between them.
   session ends — the executor observes its process exit, or stops or cancels it — and covers
   the root's lifetime, from its creation (`created_at`) to its end (`ended_at`).
   A sub-session that outlives the root still belongs to the trace (OpenTelemetry
-  lets a child end after its parent). Attributes: `ah.campaign_id` (the root
-  session id, the campaign key of `AH_TELEMETRY_SESSION`), `ah.session_id` of the
+  lets a child end after its parent). Attributes: `ah.campaign_id`, `ah.task_id`, `ah.session_id` of the
   root, `ah.org_id`, `ah.team_id` when the root runs under a team, and an error
   status when the root failed; no `ah.milestone_id` (the executor knows none). It
   is exported with the **root session's own** `[telemetry.otel]` table — the table
@@ -1025,6 +1041,11 @@ thread with its own runtime, in batches of at most `max_export_batch_size` every
 (`upstream_error`, or `timeout` past `export_timeout_ms`), and the worker backs off
 exponentially (from `scheduled_delay_ms`, capped at 60 s) while the queue keeps
 absorbing and dropping; the next accepted export ends the back-off.
+A transport success (2xx, gRPC `OK`) whose response carries an OTLP
+`partial_success` with `rejected_spans` (`rejected_data_points` for metrics) above
+zero is accepted only in part: the rejected count is dropped and counted
+(`ah.otel.reason = "rejected"`), the collector's `error_message` is logged and kept
+as the status file's last error, and only the rest count as exported.
 `ah.otel.exporter.dropped_items` is exported as a cumulative, monotonic OTLP `Sum`
 whenever it changed. The worker also wakes at least once a second to refresh the
 process's status file (see "CLI Diagnostic Surface"); the hot path never touches it.
@@ -1052,7 +1073,7 @@ out the other (a measurement past a budget is dropped and counted as `queue_full
 like one past the shared limit). A gauge series its producer no longer reports is
 **retired** (`TelemetryEmitter::retire_metric`): it is exported once more with its
 last value and removed once that export is accepted, and while it waits it counts
-against no limit (amended in VAM-M2, approval pending operator review; the VCS
+against no limit (amended in VAM-M2, approved 2026-11-29 by operator, relayed by fm-mgr; the VCS
 activity metrics consumer is the one user,
 [VCS-Activity-Metrics.md](VCS-Activity-Metrics.md) § "Series").
 
@@ -1131,7 +1152,10 @@ shields the trace with a scanner that knows the canary as a session secret
 (replacement `[REDACTED]`); exports the prompt event for this trace only, so the
 replacement is visible at the collector; records the token and cost metrics inside
 the LLM span; flushes; and succeeds when the shield replaced the canary and the
-collector accepted all three spans with nothing dropped. The self-test is
+collector accepted all three spans: every export of the self-test's own pipeline
+was a transport success with no spans rejected in its `partial_success`, and
+nothing was dropped. A partial rejection fails the self-test with the collector's
+message. The self-test is
 `ah_otel::self_test::test_export`, which the REST route below runs too.
 
 ### REST and WebUI Diagnostic Surface

@@ -4,6 +4,7 @@
 //! Document scanner for discovering project files to index.
 
 use crate::{DocType, DocumentMeta};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use tracing::debug;
 
@@ -18,6 +19,10 @@ pub struct ScannerConfig {
     pub ignore_patterns: Vec<String>,
     /// Directory containing Dash/Zeal docsets (e.g., $DASHT_DOCSETS_DIR).
     pub docsets_dir: Option<PathBuf>,
+    /// The roots of the workspace's other repositories: a file whose real
+    /// path is inside one of them is that repository's document, and is not
+    /// listed here (SI-AREQ4).
+    pub other_repositories: Vec<PathBuf>,
 }
 
 impl ScannerConfig {
@@ -32,6 +37,7 @@ impl ScannerConfig {
                 ".yarn".to_string(),
             ],
             docsets_dir: None,
+            other_repositories: vec![],
         }
     }
 }
@@ -44,63 +50,141 @@ pub struct ScannedDocument {
 }
 
 /// Scan project directories for indexable documents.
+///
+/// Each document is listed once, under its real path (SI-AREQ4): a file reached
+/// through a symbolic link to a directory of the repository, such as
+/// `specs/Public` pointing back at `specs/`, is the file it links to, and a
+/// directory is read once however many links reach it, so a link that points
+/// at one of its own ancestors does not recurse. A file outside the root
+/// reached through a link keeps the path it was found at. Directories are read
+/// in name order, so the result does not depend on the filesystem.
 pub fn scan_documents(config: &ScannerConfig) -> Vec<ScannedDocument> {
-    let mut docs = Vec::new();
-
-    // Scan specs/ directory
-    let specs_dir = config.root.join("specs");
-    if specs_dir.is_dir() {
-        scan_directory(&specs_dir, &config.root, &config.ignore_patterns, &mut docs);
-    }
-
-    // Scan .ah/memory/ directory
-    let memory_dir = config.root.join(".ah/memory");
-    if memory_dir.is_dir() {
-        scan_directory(
-            &memory_dir,
-            &config.root,
-            &config.ignore_patterns,
-            &mut docs,
-        );
-    }
-
-    // Scan extra paths
-    for path in &config.extra_paths {
-        let full_path = config.root.join(path);
-        if full_path.is_dir() {
-            scan_directory(&full_path, &config.root, &config.ignore_patterns, &mut docs);
-        }
-    }
-
-    debug!(count = docs.len(), "Scanned documents");
-    docs
+    scan(config).docs
 }
 
-fn scan_directory(
-    dir: &Path,
-    root: &Path,
-    ignore_patterns: &[String],
-    docs: &mut Vec<ScannedDocument>,
-) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
+/// The walk of [`scan_documents`], with its counters.
+fn scan(config: &ScannerConfig) -> Scan<'_> {
+    let mut scan = Scan {
+        root: &config.root,
+        canonical_root: config.root.canonicalize().ok(),
+        ignore_patterns: &config.ignore_patterns,
+        other_roots: config
+            .other_repositories
+            .iter()
+            .filter_map(|root| root.canonicalize().ok())
+            .collect(),
+        visited_dirs: HashSet::new(),
+        seen_files: HashSet::new(),
+        dirs_read: 0,
+        docs: Vec::new(),
     };
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-
-        // Skip ignored patterns
-        if ignore_patterns.iter().any(|p| file_name.contains(p.as_str())) {
-            continue;
+    // specs/, then the memory directory, then the configured extra paths.
+    let dirs = [PathBuf::from("specs"), PathBuf::from(".ah/memory")]
+        .into_iter()
+        .chain(config.extra_paths.iter().cloned());
+    for dir in dirs {
+        let full_path = config.root.join(dir);
+        if full_path.is_dir() {
+            scan.directory(&full_path);
         }
+    }
 
-        if path.is_dir() {
-            scan_directory(&path, root, ignore_patterns, docs);
-        } else if let Some(doc) = try_scan_file(&path, root) {
-            docs.push(doc);
+    debug!(
+        count = scan.docs.len(),
+        dirs_read = scan.dirs_read,
+        "Scanned documents"
+    );
+    scan
+}
+
+/// The state of one [`scan_documents`] walk.
+struct Scan<'a> {
+    root: &'a Path,
+    /// `None` when the root cannot be resolved; paths then stay as found.
+    canonical_root: Option<PathBuf>,
+    ignore_patterns: &'a [String],
+    /// The real roots of the workspace's other repositories.
+    other_roots: Vec<PathBuf>,
+    /// Canonical paths of the directories already read.
+    visited_dirs: HashSet<PathBuf>,
+    /// Canonical paths of the files already listed.
+    seen_files: HashSet<PathBuf>,
+    /// Directories listed: each real directory once, however many links reach
+    /// it.
+    dirs_read: usize,
+    docs: Vec<ScannedDocument>,
+}
+
+impl Scan<'_> {
+    fn directory(&mut self, dir: &Path) {
+        // A directory that cannot be resolved (a dangling link) is skipped,
+        // like one that cannot be read.
+        let Ok(canonical) = dir.canonicalize() else {
+            return;
+        };
+        if self.belongs_elsewhere(&canonical) || !self.visited_dirs.insert(canonical) {
+            return; // another repository's, or reached again through a link
         }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        self.dirs_read += 1;
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+
+        for path in paths {
+            let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+
+            // Skip ignored patterns
+            if self.ignore_patterns.iter().any(|p| file_name.contains(p.as_str())) {
+                continue;
+            }
+
+            if path.is_dir() {
+                self.directory(&path);
+            } else if let Some(doc) = self.file(&path) {
+                self.docs.push(doc);
+            }
+        }
+    }
+
+    fn file(&mut self, path: &Path) -> Option<ScannedDocument> {
+        let canonical = path.canonicalize().ok()?;
+        if self.belongs_elsewhere(&canonical) {
+            return None; // listed by the repository it is in
+        }
+        // The real path when the file is inside the repository, else the path
+        // it was found at.
+        let listed = match &self.canonical_root {
+            Some(root) if canonical.starts_with(root) => {
+                self.root.join(canonical.strip_prefix(root).ok()?)
+            }
+            _ => path.to_path_buf(),
+        };
+        let doc = try_scan_file(&listed, self.root)?;
+        // Marked seen only once it is a document, so that a file skipped for
+        // its name under one path is not hidden under another.
+        self.seen_files.insert(canonical).then_some(doc)
+    }
+
+    /// Whether the real path `canonical` is in another repository of the
+    /// workspace: the repository whose root is the longest prefix of it is
+    /// not this one. So a repository checked out inside another is its own,
+    /// and this repository's files are its own when it is inside another.
+    fn belongs_elsewhere(&self, canonical: &Path) -> bool {
+        let depth = |root: &Path| root.components().count();
+        let own = self
+            .canonical_root
+            .as_deref()
+            .filter(|root| canonical.starts_with(root))
+            .map(depth);
+        self.other_roots
+            .iter()
+            .filter(|root| canonical.starts_with(root))
+            .map(|root| depth(root))
+            .max()
+            .is_some_and(|other| own.is_none_or(|own| other > own))
     }
 }
 
@@ -320,5 +404,53 @@ mod tests {
 
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].meta.title, "Good");
+    }
+
+    /// SIE2: the `specs/Public` link of this repository points back at
+    /// `specs/`. Followed naively it lists every document once per level of
+    /// recursion until the OS refuses the path.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_link_lists_each_document_once_under_its_real_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("specs/sub")).unwrap();
+        fs::write(root.join("specs/a.md"), "# A\n").unwrap();
+        fs::write(root.join("specs/sub/b.md"), "# B\n").unwrap();
+        // A link back at an ancestor (a loop) and a second link to a sibling.
+        std::os::unix::fs::symlink(".", root.join("specs/Public")).unwrap();
+        std::os::unix::fs::symlink("sub", root.join("specs/also-sub")).unwrap();
+        // A second name for a file.
+        std::os::unix::fs::symlink("a.md", root.join("specs/Alias.md")).unwrap();
+
+        let config = ScannerConfig::new(root);
+        let walk = scan(&config);
+        let mut paths: Vec<String> = walk.docs.into_iter().map(|d| d.meta.source_path).collect();
+        paths.sort();
+        assert_eq!(paths, ["specs/a.md", "specs/sub/b.md"]);
+        // specs/ and specs/sub/, each read once: without the check of visited
+        // directories the loop is walked until the OS refuses the path, and
+        // only the deduplication of files hides it.
+        assert_eq!(walk.dirs_read, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_outside_the_root_keeps_the_path_it_was_found_at() {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("ext.md"), "# Ext\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("specs")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("ext.md"),
+            dir.path().join("specs/ext.md"),
+        )
+        .unwrap();
+        // A dangling link is skipped, not an error.
+        std::os::unix::fs::symlink("missing", dir.path().join("specs/gone")).unwrap();
+
+        let docs = scan_documents(&ScannerConfig::new(dir.path()));
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].meta.source_path, "specs/ext.md");
     }
 }

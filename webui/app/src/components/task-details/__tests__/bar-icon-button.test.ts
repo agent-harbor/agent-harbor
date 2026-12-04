@@ -19,7 +19,7 @@ describe('the bar icon buttons share one look (the operator, 2026-11-19)', () =>
     const rest = barIconButtonClass();
     expect(rest).toContain('text-secondary');
     expect(rest.split(/\s+/)).not.toContain('text-muted');
-    expect(rest).toContain('focus-visible:ring-brand/60');
+    expect(rest).toContain('focus-ring');
     // Pressed (an open menu, a toggled panel) is a fill (a brand tint) with
     // the heading text, never only a ring nor brand-coloured text, so it
     // never reads as the focus ring (modals-and-popups.md POP-13, WUI-HF-8).

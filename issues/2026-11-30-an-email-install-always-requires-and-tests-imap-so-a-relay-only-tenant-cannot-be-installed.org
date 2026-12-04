@@ -1,0 +1,71 @@
+#+TITLE: An email install always requires and tests IMAP, so a relay-only tenant cannot be installed and is never given its webhook secret
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 49d1f1222
+  :area: crates/ah-rest-server/src/handlers/email_oauth.rs, docs/operations/email-cutover.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d014), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  =email_oauth.rs= =install()= refuses an empty =imap_host= ("imap_host and
+  smtp_host are required") and calls
+  =RealEmailApiClient::validate_imap_credentials= before it writes any row.
+  The request has no transport or relay field, and the response carries
+  only =install_id= and =validated_at=, not the minted =webhook_secret=
+  that the relay's destination URL needs. The relay test
+  (=email_m3.rs= =email_sendgrid_relay_webhook=) seeds its install straight
+  into the store.
+
+* Expected
+
+  =docs/operations/email-cutover.md= § 4.1: a relay-mode install
+  (=transport: "relay"=, the relay provider and its signing secret, SMTP
+  only) attempts no IMAP connection; every install response returns the
+  =webhook_secret= once; § 6 switches an existing install to relay mode by
+  =PATCH /api/v1/chat/email/install/<id>=.
+
+* Evidence
+
+  Measured by search: the commands below were run on 2026-11-30 against
+  the source at =49d1f1222= (=origin/agents=), and their output shows the
+  code doing what =* Observed= says. No build and no test ran; where the
+  defect is a disagreement with a vendor's protocol, that half rests on
+  the vendor documentation quoted under =* Observed=. An independent
+  reader, given only the finding and the documents, upheld it before this
+  record was filed, and its corrections are applied here. The document
+  was corrected to the intended design in =2679801a1= (branch
+  =campaign/spec-review-d014=).
+
+  #+begin_example
+  $ git grep -n 'imap_host\|validate_imap_credentials\|transport\|webhook_secret' -- crates/ah-rest-server/src/handlers/email_oauth.rs | head -12
+  crates/ah-rest-server/src/handlers/email_oauth.rs:56:    pub imap_host: String,
+  crates/ah-rest-server/src/handlers/email_oauth.rs:80:    pub webhook_secret_override: Option<String>,
+  crates/ah-rest-server/src/handlers/email_oauth.rs:147:    if req.imap_host.trim().is_empty() || req.smtp_host.trim().is_empty() {
+  crates/ah-rest-server/src/handlers/email_oauth.rs:149:            "imap_host and smtp_host are required".to_string(),
+  crates/ah-rest-server/src/handlers/email_oauth.rs:154:    if let Err(err) = RealEmailApiClient::validate_imap_credentials(
+  crates/ah-rest-server/src/handlers/email_oauth.rs:155:        &req.imap_host,
+  crates/ah-rest-server/src/handlers/email_oauth.rs:192:    let webhook_secret =
+  crates/ah-rest-server/src/handlers/email_oauth.rs:193:        req.webhook_secret_override.clone().unwrap_or_else(ah_bot_manager::fresh_jti);
+  crates/ah-rest-server/src/handlers/email_oauth.rs:210:                transport: None,
+  crates/ah-rest-server/src/handlers/email_oauth.rs:225:        "imap_host": req.imap_host,
+  crates/ah-rest-server/src/handlers/email_oauth.rs:236:        "webhook_secret": webhook_secret,
+  #+end_example
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under =* Evidence=. The regression test owed
+  by the fix, in =crates/ah-rest-server/tests= beside =email_m3.rs=: a
+  relay install request with no IMAP fields against a mock with no IMAP
+  server succeeds, returns a =webhook_secret=, and a relay delivery to
+  =/relay-webhook/<that secret>= is accepted. Control: an IMAP install
+  with bad credentials is still refused.

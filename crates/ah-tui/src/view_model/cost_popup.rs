@@ -4,7 +4,9 @@
 //! The cost popup's content (`specs/Session-Viewer-Status-Bar.md` § Cost
 //! popup, SVSB-AREQ6, SVSB-AREQ10), built from a view's usage source
 //! ([`SessionUsage`]): the two figures, the shown one first, each with its
-//! basis; the breakdown by model, role, token kind and account; the lineage
+//! basis (for the real figure, each plan-cost estimate's state and interval,
+//! `specs/Credentials-Management.md` § Plan cost); the breakdown by model,
+//! role, token kind and account; the lineage
 //! total and the agent's own total when known; the spending rate in both
 //! figures with its 1-minute history; and the **Show real cost** checkbox.
 //!
@@ -12,7 +14,9 @@
 //! session over the native or the Activity view, and the standalone `.ahr`
 //! replay viewer), so they never disagree.
 
-use ah_llm_cost::session_cost::{CostChoice, CostPair, RealCostBasis, SessionCost};
+use ah_llm_cost::session_cost::{
+    CostChoice, CostFigure, CostPair, PlanCostGroup, PlanSeries, RealCostBasis, SessionCost,
+};
 
 use crate::view_model::context_breakdown::{BreakdownRow, SessionUsage, format_usd};
 
@@ -35,14 +39,14 @@ pub fn figure_name(choice: CostChoice) -> &'static str {
     }
 }
 
-/// A figure written as the row writes it: `~$1.20` when approximate.
+/// A figure written as the row writes it, with its mark: `≈$1.20` when it
+/// holds a plan-cost estimate, `~$1.20` when approximate.
+fn marked(figure: CostFigure) -> String {
+    format!("{}{}", figure.mark().text(), format_usd(figure.usd))
+}
+
 fn figure_text(pair: &CostPair, choice: CostChoice) -> String {
-    let figure = pair.figure(choice);
-    format!(
-        "{}{}",
-        if figure.approximate { "~" } else { "" },
-        format_usd(figure.usd)
-    )
+    marked(pair.figure(choice))
 }
 
 /// The popup's content at one moment.
@@ -83,11 +87,7 @@ impl CostPopupViewModel {
                     lineage.sessions,
                     if lineage.sessions == 1 { "" } else { "s" }
                 ),
-                format!(
-                    "{}{}",
-                    if total.approximate { "~" } else { "" },
-                    format_usd(total.usd)
-                ),
+                marked(total),
             ));
             if lineage.partial {
                 rows.push(BreakdownRow::note(
@@ -113,12 +113,11 @@ impl CostPopupViewModel {
             "Spending rate (last {window} min)"
         )));
         for choice in [shown, shown.other()] {
-            let approximate = choice == CostChoice::Real && cost.total(choice).approximate;
             rows.push(BreakdownRow::figure(
                 figure_name(choice),
                 format!(
                     "{}{}/h",
-                    if approximate { "~" } else { "" },
+                    cost.total(choice).mark().text(),
                     format_usd(usage.rate_per_hour(choice))
                 ),
             ));
@@ -212,7 +211,25 @@ fn basis_rows(cost: &SessionCost, choice: CostChoice) -> Vec<BreakdownRow> {
                     ))
                 })
                 .collect();
-            if cost.by_basis().keys().any(|basis| *basis != RealCostBasis::ApiKey) {
+            // Each plan series' estimate: its state and the interval of `K`.
+            for (series, group) in cost.by_plan() {
+                rows.extend(plan_rows(series, group));
+            }
+            if let Some((low, high)) = cost.real_interval() {
+                rows.push(BreakdownRow::note(format!(
+                    "  90% interval: {}-{}",
+                    format_usd(low),
+                    format_usd(high)
+                )));
+            }
+            if cost.by_basis().contains_key(&RealCostBasis::PlanEstimate) {
+                rows.push(BreakdownRow::note("  \u{2248}: plan cost estimated from K"));
+            }
+            if cost
+                .by_basis()
+                .keys()
+                .any(|basis| !matches!(basis, RealCostBasis::ApiKey | RealCostBasis::PlanEstimate))
+            {
                 rows.push(BreakdownRow::note(
                     "  ~: API-equivalent where no real cost is known",
                 ));
@@ -220,6 +237,52 @@ fn basis_rows(cost: &SessionCost, choice: CostChoice) -> Vec<BreakdownRow> {
             rows
         }
     }
+}
+
+/// The unit of `K` for a window: `/week` for the weekly window.
+fn per_window(window: &str) -> String {
+    match window {
+        "weekly" => "/week".to_string(),
+        "rolling_5h" => "/5h".to_string(),
+        other => format!("/{other}"),
+    }
+}
+
+/// The basis rows of one plan series (§ Cost popup: "the estimate's state
+/// (assumed, blended or measured) and its interval"): the account, class and
+/// mode with the state, `unrescaled` on a prior that is not rescaled to the
+/// account's cache mix, and `assumed tier` on an unconfirmed plan mapping;
+/// then `K` with its 90% interval. Each line fits the popup's 56 columns for
+/// an account name of up to 20 characters.
+fn plan_rows(series: &PlanSeries, group: &PlanCostGroup) -> [BreakdownRow; 2] {
+    let estimate = &group.estimate;
+    let mode = if series.mode == ah_llm_cost::plan_priors::STANDARD_MODE {
+        String::new()
+    } else {
+        format!(" {}", series.mode)
+    };
+    let mut marks = vec![estimate.state.popup_word()];
+    if estimate.unrescaled {
+        marks.push("unrescaled");
+    }
+    if estimate.assumed_tier {
+        marks.push("assumed tier");
+    }
+    let unit = per_window(&estimate.window);
+    [
+        BreakdownRow::note(format!(
+            "  {} {}{mode}: {}",
+            series.account,
+            series.class,
+            marks.join(", ")
+        )),
+        BreakdownRow::note(format!(
+            "    K {}{unit}, 90% {}-{}",
+            format_usd(estimate.k_usd),
+            format_usd(estimate.k_interval_90_usd.0),
+            format_usd(estimate.k_interval_90_usd.1),
+        )),
+    ]
 }
 
 fn group_rows<'a>(

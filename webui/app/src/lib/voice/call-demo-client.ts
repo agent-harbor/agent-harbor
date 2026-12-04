@@ -99,6 +99,11 @@ export interface CallDemoWarming {
   talker: CallDemoTalker;
   secs?: number;
   error?: string;
+  /** The call's opening, made while it rings (Voice-Channel.md, "The prepared opening"):
+   * 'none' for a talker that opens live (MiniCPM-o). */
+  opening?: 'preparing' | 'ready' | 'failed' | 'none';
+  /** Seconds from staging until the opening was made. */
+  opening_secs?: number;
 }
 
 export type CallDemoEvent =
@@ -389,7 +394,8 @@ export function createCallDemoClient(
   return {
     phase: () => phase,
     ring: () => ring,
-    stage: ({ kind, delaySeconds = 0, talker = 'minicpm', arm }) =>
+    // The cascade is the default talker (the operator after window 4b, 2026-11-28).
+    stage: ({ kind, delaySeconds = 0, talker = 'cascade', arm }) =>
       sendJson({ type: 'stage', kind, delay_s: delaySeconds, talker, ...(arm ? { arm } : {}) }),
     answer: async () => {
       if (phase !== 'ringing' || !ring) return;

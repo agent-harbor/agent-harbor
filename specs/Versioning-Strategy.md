@@ -143,6 +143,10 @@ These are computed at build time and don't need manual updates:
 
 - **Git tags**: `vX.Y.Z` format, created via `just create-version-tag`
 - **Package versions**: Derived from git tags via `git describe --tags`
+- **Server role image tags**: `X.Y.Z`, `X.Y` and `latest` (prereleases `X.Y.Z-<pre>` and
+  `next`), with `-<variant>` appended last for an image with variants, pushed by the release
+  from the tag ([Packaging.md § Server role images](Packaging.md#server-role-images)).
+  Approved by Zahary Karadjov, 2026-11-28 (bpp-answers-2026-11-29-si.md).
 
 ## Version Bump Commands
 

@@ -111,7 +111,9 @@ or VM, on the same remote executor. It runs with the user's own rights, not unde
 agent's sandbox policy: it is the user's tool, opened next to the agent's work. Every
 tool runs through one entry, `ah session run <SESSION_ID> -- <command>`
 ([CLI/session.md → ah session run](CLI/session.md#ah-session-run)), which knows the
-session's runtime: a local session runs the command in its workspace directly, a
+session's runtime: a local session runs the command in its workspace directly (a snapshot
+session — its workspace a clone bound over the source path — in a path-preserving view of
+that workspace, where `sudo` is unavailable), a
 devcontainer or VM session inside the container or VM, and a remote session on its
 executor over the session's existing terminal channel (the attach WebSocket of
 [Self-Hosted-Fleet.md §3.5](Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)),
@@ -1034,7 +1036,7 @@ become the `task_spec` reused on each scheduled run.
   presets (UTC, host local, `Europe/Berlin`, `America/New_York`,
   `Asia/Tokyo`) plus a free-text autocomplete.
 - **Concurrency Policy**: `Allow` (default) | `Forbid` | `Replace`.
-- **Misfire Policy**: `RunOnce` (default) | `RunAll`. When `RunAll`
+- **Misfire Policy**: `RunOnce` (default) | `RunAll` | `Skip`. When `RunAll`
   is selected, a `Catch-up Window (secs)` field appears (default
   21600).
 - **Jitter (secs)**: Integer 0..`scheduled_tasks.jitter_cap_secs`.

@@ -171,8 +171,7 @@ format = "markdown"
 # and only `affects_sessions = true` Extensions are eligible per-role (a
 # [[ui_plugins]]-only Extension named for a role is a reported error). Selections
 # also arrive at launch via `--role-with ROLE:EXTRA` / `--role-without ROLE:EXTRA`
-# (CLI) and `extras.roles.<role>` (REST; the request field keeps its `extras`
-# spelling). See specs/Extensions.md §"Per-Role & Sub-Agent Extensions" and
+# (CLI) and `extensions.roles.<role>` (REST). See specs/Extensions.md §"Per-Role & Sub-Agent Extensions" and
 # specs/Configuration.md §"[extensions]".
 
 # General per-role Extensions for the session-loop sub-agents (planning /
@@ -189,7 +188,7 @@ format = "markdown"
 # blocking = true
 # prompt_file = ".agents/reviewers/migrations.md"
 # trigger = "path:migrations/**"
-# extras = ["schema-lint"]        # the reviewer's own Extension set (key still `extras`)
+# extensions = ["schema-lint"]    # the reviewer's own Extension set
 # with = ["spec-review"]          # unioned onto the role set
 # without = ["legacy-linter"]     # removed from the role's union
 

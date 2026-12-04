@@ -536,28 +536,12 @@ pub enum UnitEnvironment<'a> {
     Exact(&'a [(OsString, OsString)]),
 }
 
-/// The variables the service manager sets for each unit it starts
-/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment%20Variables%20Set%20or%20Propagated%20by%20the%20Service%20Manager>).
-///
-/// A process hosted in a unit holds its own unit's. Passed on in an
-/// `EnvironmentFile`, they would override the ones the manager sets for the new
-/// unit, which would then name the old unit's invocation, journal stream and
-/// notification socket.
+/// The variables the service manager sets for each unit it starts: a process
+/// hosted in a unit holds its own unit's, and passed on they would name the old
+/// unit's invocation, journal stream and notification socket
+/// (`ah_proc_contain::runner_env::SERVICE_MANAGER_UNIT_VARIABLES`).
 #[cfg(unix)]
-const SERVICE_MANAGER_UNIT_VARIABLES: &[&str] = &[
-    "INVOCATION_ID",
-    "JOURNAL_STREAM",
-    "SYSTEMD_EXEC_PID",
-    "MANAGERPID",
-    "NOTIFY_SOCKET",
-    "WATCHDOG_PID",
-    "WATCHDOG_USEC",
-    "LISTEN_PID",
-    "LISTEN_FDS",
-    "LISTEN_FDNAMES",
-    "MEMORY_PRESSURE_WATCH",
-    "MEMORY_PRESSURE_WRITE",
-];
+use ah_proc_contain::runner_env::is_service_manager_unit_variable;
 
 /// The environment a child started in a user unit gets from `inherited` (this
 /// process's): what a [`spawn_detached_with_output`] child gets, less the
@@ -572,9 +556,7 @@ where
 {
     sanitized_detached_daemon_env(inherited, explicit.iter().cloned())
         .into_iter()
-        .filter(|(name, _)| {
-            !SERVICE_MANAGER_UNIT_VARIABLES.iter().any(|unit_variable| name == unit_variable)
-        })
+        .filter(|(name, _)| !is_service_manager_unit_variable(name))
         .collect()
 }
 
@@ -594,6 +576,10 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["--user", "--quiet", "--collect"].map(OsString::from).into();
     args.push(with("--unit=", OsStr::new(spawn.unit)));
     args.push(OsString::from("--property=Type=exec"));
+    // The runner's cgroup subtree is its own: it creates the session cgroup
+    // its agent runs in (specs/Agent-Session-Supervision.md §5;
+    // `ah_proc_contain::linux::delegation`).
+    args.push(OsString::from("--property=Delegate=yes"));
     args.push(with("--working-directory=", spawn.working_dir.as_os_str()));
     args.push(with(
         "--property=StandardOutput=append:",
@@ -615,30 +601,10 @@ fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
     args
 }
 
-/// `argument` as the service manager must be given it to run it unchanged:
-/// it expands `$NAME` and `${NAME}` in a unit's command line from the unit's
-/// environment, and `$$` is its escape for one `$`
-/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Command%20lines>).
-/// Unescaped, an argument such as a prompt naming `$HOME` reached the program
-/// expanded, and a shell's `$$` reached it as `$` (systemd 260, 2026-11-25).
-/// `systemd-run` sets the command over D-Bus, so `%` specifiers are not
-/// expanded and need no escape.
-fn escape_unit_argument(argument: &OsStr) -> OsString {
-    let bytes = argument.as_encoded_bytes();
-    if !bytes.contains(&b'$') {
-        return argument.to_os_string();
-    }
-    let mut escaped = Vec::with_capacity(bytes.len() + 4);
-    for &byte in bytes {
-        if byte == b'$' {
-            escaped.push(b'$');
-        }
-        escaped.push(byte);
-    }
-    // SAFETY: only ASCII `$` bytes were added, each next to an existing one,
-    // so the result is valid in the same encoding as `argument`.
-    unsafe { OsString::from_encoded_bytes_unchecked(escaped) }
-}
+/// `argument` as the service manager must be given it to run it unchanged
+/// (`$` escaped as `$$`): `ah_proc_contain::runner_env::escape_unit_argument`.
+#[cfg(unix)]
+use ah_proc_contain::runner_env::escape_unit_argument;
 
 /// Start `spawn` as a transient user service and return its main pid.
 ///
@@ -916,6 +882,7 @@ mod user_unit_tests {
                 "--collect",
                 "--unit=ah-runner-sess-9-2",
                 "--property=Type=exec",
+                "--property=Delegate=yes",
                 "--working-directory=/w",
                 "--property=StandardOutput=append:/run/r.log",
                 "--property=StandardError=append:/run/r.log",

@@ -659,3 +659,41 @@ describe('TLINK-AREQ9: session handles', () => {
     expect(calls.lookupSession).toEqual(['nixos-ci-bare-002:webui-term@agent-upgrades']);
   });
 });
+
+describe('links in plain text (a feedback option description)', () => {
+  it('resolves URLs and paths in the named session, leaving the rest out', async () => {
+    const { resolver, calls } = harness();
+    const text =
+      'See src/lib.rs:3 and https://example.com/a?b=1, not missing.rs or 6c1e2a4f-0000-4000-8000-00000000000b.';
+    const links = await resolver.linksInText(text, OTHER);
+    expect(links.map(link => [link.text, link.action.kind])).toEqual([
+      ['src/lib.rs:3', 'file'],
+      ['https://example.com/a?b=1', 'url'],
+    ]);
+    expect(links[0]!.action).toEqual({
+      kind: 'file',
+      targets: [{ path: 'src/lib.rs', exists: true, line: 3 }],
+    });
+    expect(text.slice(links[0]!.start, links[0]!.end)).toBe('src/lib.rs:3');
+    // Paths resolve in the session that wrote the text, not the viewed one.
+    expect(calls.resolvePath.every(call => call.sessionId === OTHER)).toBe(true);
+  });
+
+  it('tries resolve-path for another session even when the viewed one withholds its workspace', async () => {
+    const { resolver, calls } = harness({ canResolvePaths: () => false });
+    await resolver.linksInText('src/lib.rs', OTHER);
+    expect(calls.resolvePath.map(call => call.sessionId)).toEqual([OTHER]);
+  });
+
+  it('leaves a path whose lookups fail as plain text', async () => {
+    const { resolver } = harness({
+      resolvePath: async () => {
+        throw new Error('offline');
+      },
+      fileExists: async () => {
+        throw new Error('offline');
+      },
+    });
+    expect(await resolver.linksInText('read src/lib.rs')).toEqual([]);
+  });
+});

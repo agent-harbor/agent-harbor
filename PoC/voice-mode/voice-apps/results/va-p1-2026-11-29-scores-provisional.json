@@ -1,0 +1,257 @@
+{
+ "thresholds": {
+  "recall_clean": 0.9,
+  "recall_snr5": 0.8,
+  "false_accepts_s_max": 2,
+  "false_alarms_per_hour_max": 2.0,
+  "latency_p90_max_s": 1.5,
+  "cpu_pct_max": 25.0
+ },
+ "u_hours": 0.824,
+ "candidates": {
+  "c1": {
+   "recall": {
+    "clean": {
+     "k": 1,
+     "n": 76,
+     "rate": 0.013,
+     "ci95": [
+      0.002,
+      0.071
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr5": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": true,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 0,
+    "note": "needs the alignment"
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c1",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 30.0,
+    "pct_of_one_core": 1.0,
+    "peak_rss_mb_bench_process": 102.8,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "load_start": 6.04,
+    "load_end": 5.45,
+    "when": "2026-11-29T15:37:00+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": true
+    },
+    "viable": false
+   }
+  },
+  "c2": {
+   "recall": {
+    "clean": {
+     "k": 64,
+     "n": 76,
+     "rate": 0.842,
+     "ci95": [
+      0.744,
+      0.907
+     ]
+    },
+    "snr0": {
+     "k": 0,
+     "n": 76,
+     "rate": 0.0,
+     "ci95": [
+      0.0,
+      0.048
+     ]
+    },
+    "snr10": {
+     "k": 45,
+     "n": 76,
+     "rate": 0.592,
+     "ci95": [
+      0.48,
+      0.696
+     ]
+    },
+    "snr5": {
+     "k": 12,
+     "n": 76,
+     "rate": 0.158,
+     "ci95": [
+      0.093,
+      0.256
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": true,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 0,
+    "note": "needs the alignment"
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c2",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 190.0,
+    "pct_of_one_core": 6.4,
+    "peak_rss_mb_bench_process": 1957.0,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "load_start": 5.45,
+    "load_end": 6.34,
+    "when": "2026-11-29T15:40:11+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": true
+    },
+    "viable": false
+   }
+  },
+  "c3": {
+   "recall": {
+    "clean": {
+     "k": 51,
+     "n": 76,
+     "rate": 0.671,
+     "ci95": [
+      0.559,
+      0.766
+     ]
+    },
+    "snr0": {
+     "k": 3,
+     "n": 76,
+     "rate": 0.039,
+     "ci95": [
+      0.014,
+      0.11
+     ]
+    },
+    "snr10": {
+     "k": 37,
+     "n": 76,
+     "rate": 0.487,
+     "ci95": [
+      0.378,
+      0.597
+     ]
+    },
+    "snr5": {
+     "k": 18,
+     "n": 76,
+     "rate": 0.237,
+     "ci95": [
+      0.155,
+      0.344
+     ]
+    }
+   },
+   "false_accepts_s": {
+    "clean": 0,
+    "snr0": 0,
+    "snr10": 0,
+    "snr5": 0
+   },
+   "provisional_recall": true,
+   "false_alarms_u": {
+    "hits": 0,
+    "hours": 0.824,
+    "per_hour": 0.0
+   },
+   "latency_s": {
+    "n": 0,
+    "note": "needs the alignment"
+   },
+   "cost": {
+    "schema": "voice-apps.va-p1.cost.v1",
+    "candidate": "c3",
+    "host": "m4",
+    "audio_secs": 2964.9,
+    "cpu_secs": 4742.8,
+    "pct_of_one_core": 160.0,
+    "peak_rss_mb_bench_process": 77.6,
+    "note": "c3's CPU includes whisper-server's; its memory is not in the RSS figure",
+    "whisper_cpu_only": true,
+    "load_start": 5.57,
+    "load_end": 9.81,
+    "when": "2026-11-29T16:03:43+0200"
+   },
+   "verdict": {
+    "judged": true,
+    "checks": {
+     "recall_clean": false,
+     "recall_snr5": false,
+     "false_accepts_s": true,
+     "false_alarms_u": true,
+     "latency_p90": false,
+     "cpu": false
+    },
+    "viable": false
+   }
+  }
+ }
+}

@@ -31,14 +31,32 @@
 //! authenticated it — rather than being read from the proxy's own environment.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::agent_version::{check_version_in_range, user_agent_product_version};
 
-/// The assistant text of the synthesized turn, verbatim from the spec.
-pub const BOOTSTRAP_ASSISTANT_TEXT: &str =
-    "I'm working in Agent Harbor, so I must launch the event notification monitor.";
+/// The assistant text of the synthesized turn, verbatim from the spec
+/// (`specs/Agent-Notification-Channel.md` ANC-AREQ6).
+pub const BOOTSTRAP_ASSISTANT_TEXT: &str = "I'll enable all agent-harbor notifications.";
+
+/// The assistant texts earlier releases gave the synthesized turn. A
+/// conversation recorded by one of them and resumed under this release
+/// replays its turn with that text, and the fold removes it just as it
+/// removes [`BOOTSTRAP_ASSISTANT_TEXT`], so the provider is sent the same
+/// request either way (`specs/Agent-Notification-Channel.md` § "What the
+/// provider is sent: the fold"). Append to it whenever the text changes;
+/// never remove an entry, since old transcripts never go away.
+pub const EARLIER_BOOTSTRAP_ASSISTANT_TEXTS: &[&str] =
+    &["I'm working in Agent Harbor, so I must launch the event notification monitor."];
+
+/// Whether `text` is the synthesized turn's assistant text, current or from an
+/// earlier release.
+#[must_use]
+pub fn is_bootstrap_assistant_text(text: &str) -> bool {
+    text == BOOTSTRAP_ASSISTANT_TEXT || EARLIER_BOOTSTRAP_ASSISTANT_TEXTS.contains(&text)
+}
 
 /// The `description` the synthesized tool call gives the monitor; Claude Code
 /// shows it in every notification the monitor raises.
@@ -64,6 +82,53 @@ pub const SYNTHESIZED_RESPONSE_HEADER: &str = "x-agent-harbor-synthesized";
 
 /// [`SYNTHESIZED_RESPONSE_HEADER`]'s value for the monitor bootstrap.
 pub const SYNTHESIZED_MONITOR_BOOTSTRAP: &str = "monitor-bootstrap";
+
+/// [`SYNTHESIZED_RESPONSE_HEADER`]'s value for a re-arm of an ended monitor
+/// watch (`specs/Agent-Notification-Channel.md` § "Keeping the monitor armed:
+/// proxy re-arm after expiry").
+pub const SYNTHESIZED_MONITOR_REARM: &str = "monitor-rearm";
+
+/// Every tool-use id of a synthesized re-arm starts with this, followed by
+/// the re-arm's ordinal in the session (`toolu_agentharbor_monitor_rearm_<n>`).
+/// It carries [`SYNTHETIC_TOOL_USE_ID_PREFIX`], so the fold and every reader
+/// keyed on that prefix treat a re-arm exactly as the bootstrap's turn.
+pub const SYNTHETIC_REARM_TOOL_USE_ID_PREFIX: &str = "toolu_agentharbor_monitor_rearm_";
+
+/// The default of `[notifications] monitor-rearm-min-interval`: the proxy
+/// never re-arms a session's monitor twice within this interval.
+pub const DEFAULT_MONITOR_REARM_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The default of `[notifications] monitor-rearm-max`: the most re-arms one
+/// session gets — enough for four days of 30-minute watches.
+pub const DEFAULT_MONITOR_REARM_MAX: u32 = 200;
+
+/// The bounds on the proxy's re-arms of one session's monitor
+/// (`specs/Agent-Notification-Channel.md` § "Keeping the monitor armed",
+/// step 4), resolved by the launcher from the two `[notifications]` keys.
+/// A spec written before re-arm existed carries none and gets the defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorRearmBounds {
+    /// `monitor-rearm-min-interval`, in whole seconds.
+    pub min_interval_secs: u64,
+    /// `monitor-rearm-max`.
+    pub max: u32,
+}
+
+impl Default for MonitorRearmBounds {
+    fn default() -> Self {
+        Self {
+            min_interval_secs: DEFAULT_MONITOR_REARM_MIN_INTERVAL.as_secs(),
+            max: DEFAULT_MONITOR_REARM_MAX,
+        }
+    }
+}
+
+impl MonitorRearmBounds {
+    /// `monitor-rearm-min-interval` as a duration.
+    pub fn min_interval(&self) -> Duration {
+        Duration::from_secs(self.min_interval_secs)
+    }
+}
 
 /// The file name the proxy's synthesized-turn audit ledger takes inside a
 /// request-capture directory when the spec names no ledger of its own.
@@ -202,6 +267,10 @@ pub struct MonitorBootstrapSpec {
     /// it to [`SYNTHESIZED_TURN_LEDGER_FILE`] in its capture directory; a
     /// proxy with no ledger does not synthesize.
     pub ledger: Option<PathBuf>,
+    /// The bounds on re-arming the monitor after its watch ends
+    /// ([`MonitorRearmBounds`]); the defaults when the spec names none.
+    #[serde(default)]
+    pub rearm: MonitorRearmBounds,
 }
 
 /// Why a [`MonitorBootstrapSpec`] cannot be used.
@@ -375,6 +444,7 @@ mod tests {
             database: None,
             command: "ah agent monitor".into(),
             ledger: None,
+            rearm: MonitorRearmBounds::default(),
         }
     }
 
@@ -429,9 +499,18 @@ mod tests {
         let object = bare.as_object_mut().expect("object");
         object.remove("tool_deferral");
         object.remove("conversation");
+        object.remove("rearm");
         let parsed: MonitorBootstrapSpec = serde_json::from_value(bare.clone()).expect("decode");
         assert_eq!(parsed.tool_deferral, None);
         assert_eq!(parsed.conversation, None);
+        assert_eq!(
+            parsed.rearm,
+            MonitorRearmBounds {
+                min_interval_secs: 300,
+                max: 200
+            },
+            "a spec written before re-arm existed gets the [notifications] defaults"
+        );
         object_without(&mut bare, "org_id");
         assert!(
             serde_json::from_value::<MonitorBootstrapSpec>(bare).is_err(),

@@ -124,9 +124,9 @@ outside `UsageBreakdown` and outside this spec.
   Only inference requests are exchanges, as for the usage record (LRC-AREQ1): a `count_tokens` call is none,
   replayed or not. An answer the proxy makes itself in place of an upstream fault (a switch's local answer) is
   not an upstream response and is not counted; the fault it replaced is. A Gemini answer whose last chunk has no
-  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. _Not yet counted:_ the
-  Codex overload retries (`send_upstream_absorbing_overload`) are upstream responses the proxy does not count
-  (issues/2026-11-24-the-remote-proxy-usage-metrics-do-not-count-the-codex-overload-retries.org).
+  candidate with a `finishReason` was cut, and is `estimated` like a cut Anthropic stream. An answer the proxy
+  absorbs and retries without the agent seeing it (an overload answer, or a stream that failed before any output)
+  is an upstream response too, counted under the account it was sent on.
 - _Measure_: [RUM-T-2](#rum-tests): a cut stream counts `estimated` and adds no estimated output; a 429 counts
   `absent`.
 - _Rationale_: a total shown without its coverage is a guess; the dashboard shows the share beside every
@@ -226,6 +226,10 @@ outside `UsageBreakdown` and outside this spec.
 - **RUM-INV3.** A token counter holds only wire-reported numbers; the dollar counter holds only list-price or
   provider-reported dollars; neither is derived from the other in the proxy's output.
 - **RUM-INV4.** No credential, token, prompt text or response text reaches a label or a value.
+- **RUM-INV5.** A rate-limit reading (RUM-AREQ4) holds only until its own reset: once
+  `..._ratelimit_reset_timestamp_seconds` is in the past, the provider's window has restarted and a consumer
+  treats that resource's `limit` and `remaining` as unknown, not as the current headroom, until a newer response
+  sets them again.
 
 <a id="rum-code"></a>
 

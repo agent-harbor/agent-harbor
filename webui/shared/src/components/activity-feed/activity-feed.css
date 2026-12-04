@@ -52,12 +52,10 @@
    * across entries. An avatar (24, the 20 px mark inside) is drawn only
    * where the author or model changes, floated at its entry's top-right
    * with an 8 px gap (32 in all) the text wraps around; continuation
-   * entries run to the column's edge. `t2` (Slack's slot) is the one
-   * exception: a 40 px slot on every entry. Times take no width (below).
+   * entries run to the column's edge. Times take no width (below).
    */
   --af-rail: 24px;
   --af-rail-gap: 8px;
-  --af-slot: 40px;
   /* Work-line metadata: one right-aligned tabular column. */
   --af-meta: 132px;
 
@@ -160,7 +158,7 @@
 }
 
 .af:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -219,38 +217,6 @@
   min-width: 0;
 }
 
-/* T2 (Slack's avatar slot): a 40 px slot on every entry, the avatar or the hover time in it. */
-.af-feed[data-time-variant='t2'] {
-  --af-text-right: var(--af-slot);
-}
-
-.af-feed[data-time-variant='t2'] .af-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) calc(var(--af-slot) - var(--af-rail-gap));
-  column-gap: var(--af-rail-gap);
-  align-items: start;
-}
-
-.af-feed[data-time-variant='t2'] .af-grid > .af-rail {
-  grid-column: 2;
-  grid-row: 1;
-  margin-left: 0;
-}
-
-.af-feed[data-time-variant='t2'] .af-grid > :not(.af-rail) {
-  grid-column: 1;
-}
-
-.af-feed[data-time-variant='t2'] .af-rail {
-  position: relative;
-  width: calc(var(--af-slot) - var(--af-rail-gap));
-}
-
-.af-feed[data-time-variant='t2'] .af-line > .af-rail,
-.af-feed[data-time-variant='t2'] .af-reply > .af-rail {
-  margin-left: calc(var(--af-rail-gap) - 6px);
-}
-
 /* Prose lines are 21.7 px: centre the rail's 24 px on the first one. */
 .af-rail[data-at='prose'] {
   margin-top: -1px;
@@ -271,7 +237,7 @@
  * an avatar (a continuation message that is the newest) the time takes
  * the avatar's place.
  */
-.af-feed:not([data-time-variant='t2']) .af-grid > .af-rail[data-at='bubble'][data-flow] {
+.af-feed .af-grid > .af-rail[data-at='bubble'][data-flow] {
   flex-direction: column-reverse;
   align-items: flex-end;
   justify-content: flex-end;
@@ -280,16 +246,11 @@
   margin-left: 12px;
 }
 
-.af-feed:not([data-time-variant='t2'])
-  .af-rail[data-at='bubble'][data-flow][data-marked]
-  > .af-time {
+.af-feed .af-rail[data-at='bubble'][data-flow][data-marked] > .af-time {
   height: 16px;
 }
 
-.af-feed:not([data-time-variant='t2'])
-  .af-rail[data-at='bubble'][data-flow][data-marked]
-  > .af-time
-  .af-d-time {
+.af-feed .af-rail[data-at='bubble'][data-flow][data-marked] > .af-time .af-d-time {
   line-height: 16px;
 }
 
@@ -325,8 +286,8 @@
 }
 
 .af-disclosure.af-d-disclosure:focus-visible {
-  outline: 2px solid var(--af-d-focus);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--border-active);
+  outline-offset: calc(-1 * var(--focus-ring-width));
 }
 
 /* The disclosure shows while its row is hovered or focused, and while open. */
@@ -349,12 +310,11 @@
 
 /*
  * FST-B-28/37: `HH:MM` (the TUI Control Box's format; seconds and the date
- * in its tooltip), 11 px. In the flow it sits left of the avatar (`t1` run
- * headers, the newest, `t4`). Off the flow (`t1` continuation entries) it
+ * in its tooltip), 11 px. In the flow it sits left of the avatar (run
+ * headers, the newest). Off the flow (continuation entries) it
  * is an opaque chip on the entry's top-right corner, over the header
  * line's metadata end (never its disclosure or pipe counters, which sit
- * left of the metadata), shown on hover / keyboard focus. In `t2` it sits
- * in the slot (under the avatar when the entry has one). Revealing it is
+ * left of the metadata), shown on hover / keyboard focus. Revealing it is
  * an opacity change only (0 px shift).
  */
 .af-time {
@@ -390,47 +350,13 @@
 }
 
 /* The chip: the popup surface and edge; 11 px text-secondary on it is 6.9:1 dark, 7.6:1 light. */
-.af-feed:not([data-time-variant='t2']) .af-rail[data-time-chip]:not([data-at='bubble']) .af-d-time,
-.af-feed:not([data-time-variant='t2']) .af-rail:not([data-flow]) .af-d-time {
+.af-feed .af-rail[data-time-chip]:not([data-at='bubble']) .af-d-time,
+.af-feed .af-rail:not([data-flow]) .af-d-time {
   padding: 0 6px;
   line-height: 18px;
   border-radius: 6px;
   background: var(--surface-popup);
   border: 1px solid var(--border-popup);
-}
-
-.af-feed[data-time-variant='t2'] .af-rail > .af-time {
-  top: 0;
-  height: 24px;
-}
-
-.af-feed[data-time-variant='t2'] .af-rail[data-marked] > .af-time {
-  top: 24px;
-}
-
-/* `t4`: after a human's name, part of the bubble's first line. */
-.af-time-inline.af-d-time {
-  margin-right: 6px;
-}
-
-/* `t3`: a quiet centred divider where more than 5 min pass between entries. */
-.af-time-divider {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 20px;
-  margin-top: 8px;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-secondary);
-}
-
-.af-time-divider::before,
-.af-time-divider::after {
-  content: '';
-  flex: 1 1 0;
-  height: 1px;
-  background: var(--af-edge);
 }
 
 /*
@@ -664,7 +590,7 @@
   max-width: none;
 }
 
-/* `t4`: the time and the first paragraph share one line (FST-B-38). */
+/* A bubble's first paragraph runs inline (its width is its text's, FST-B-14). */
 .af-bubble > .af-prose,
 .af-bubble > .af-prose > .ah-markdown,
 .af-bubble > .af-prose > .ah-markdown > p:first-child {
@@ -1350,7 +1276,7 @@ button.af-divider-label:hover {
 }
 
 .af-menu-item:focus-visible {
-  box-shadow: inset 0 0 0 2px var(--brand-primary);
+  box-shadow: inset 0 0 0 var(--focus-ring-width) var(--border-active);
 }
 
 .af-menu-icon {
@@ -1521,7 +1447,7 @@ button.af-divider-label:hover {
 }
 
 .af-exec-expand:focus-visible {
-  outline: 2px solid var(--af-d-focus);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 
@@ -1667,7 +1593,7 @@ button.af-divider-label:hover {
 }
 
 .af-running-stop:focus-visible {
-  outline: 2px solid var(--af-d-focus, var(--brand-primary));
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 1px;
 }
 
@@ -1707,7 +1633,7 @@ button.af-divider-label:hover {
 }
 
 .af-jump:focus-visible {
-  outline: 2px solid var(--brand-primary);
+  outline: var(--focus-ring-width) solid var(--border-active);
   outline-offset: 2px;
 }
 

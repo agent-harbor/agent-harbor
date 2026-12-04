@@ -1068,7 +1068,7 @@ test.describe('ClaudeAdapter - Selectors', () => {
     const adapter = new ClaudeAdapter();
     const selector = adapter.inputSelector();
 
-    expect(selector.primary).toBe('[data-testid="prompt-textarea"]');
+    expect(selector.primary).toBe('[data-testid="chat-input"]');
     expect(selector.fallbacks).toContain('div[contenteditable="true"]');
     expect(selector.fallbacks).toContain('.ProseMirror');
   });
@@ -1077,7 +1077,7 @@ test.describe('ClaudeAdapter - Selectors', () => {
     const adapter = new ClaudeAdapter();
     const selector = adapter.submitSelector();
 
-    expect(selector.primary).toBe('[data-testid="send-button"]');
+    expect(selector.primary).toBe('[data-testid="chat-input-send"]');
     expect(selector.fallbacks.length).toBeGreaterThan(0);
   });
 
@@ -1093,7 +1093,7 @@ test.describe('ClaudeAdapter - Selectors', () => {
     const adapter = new ClaudeAdapter();
     const selector = adapter.responseContainerSelector();
 
-    expect(selector.primary).toBe('[data-message-role="assistant"]');
+    expect(selector.primary).toBe('[data-testid="assistant-message"]');
   });
 
   test('sidebarSelector returns valid selector', () => {

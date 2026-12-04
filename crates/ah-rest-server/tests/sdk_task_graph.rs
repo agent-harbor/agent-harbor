@@ -179,7 +179,7 @@ async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

@@ -192,6 +192,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest: args.no_rest,
+        rest_tls_dir: None,
+        rest_allow_plain_http: false,
         webui_pid_file: args.webui_pid_file.clone(),
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),
@@ -330,6 +332,37 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
 /// (`specs/Inbox-Prioritization.md` § "Configuration"). A section or value
 /// that cannot be used is reported, naming the key, and the defaults apply:
 /// a typo in an ordering preference must not keep the daemon from starting.
+/// The embedding provider the daemon's semantic searches rank with
+/// (`specs/Semantic-Index.md` § Configuration), from the host's own layers:
+/// the daemon serves every repository, so no repository's configuration
+/// decides where document text is sent (SI-AREQ6). `None`, with a warning,
+/// when it cannot be configured; searches then rank by keywords and say so.
+pub(super) fn configured_semantic_index_embedding() -> Option<ah_semantic_index::EmbeddingSettings>
+{
+    let config = match crate::config::load_host_config() {
+        Ok(config) => config,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; semantic search ranks by keywords");
+            return None;
+        }
+    };
+    match crate::search::search_settings(&config) {
+        Ok(settings) => {
+            for line in &settings.ignored {
+                warn!("{line}");
+            }
+            if let Some(why) = &settings.embedding_unavailable {
+                warn!("semantic search ranks by keywords: {why}");
+            }
+            settings.embedding
+        }
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "[semantic-index]: semantic search ranks by keywords");
+            None
+        }
+    }
+}
+
 pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSettings {
     // The host's own layers: the daemon's inbox orders every repository's
     // sessions, so the directory it was started in decides nothing.

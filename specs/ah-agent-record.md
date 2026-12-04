@@ -694,7 +694,7 @@ the recorded-changes management modal.
 ### 6.0.5 Leader Key, Command Palette and Mouse in the Live Recorder
 
 The live recorder is the third-party agent's terminal first. An interactive
-`ai --ah-lite claude` session in tmux (2026-11-01) showed three ways Agent
+host-home `ah claude` session in tmux (2026-11-01) showed three ways Agent
 Harbor got in the agent's way: the mouse wheel started tmux's own scrolling
 (copy mode) instead of reaching Claude Code, which scrolls its own UI on wheel
 events; a `?` typed in the middle of a prompt opened Agent Harbor's shortcut
@@ -870,7 +870,8 @@ search field. While the palette is open:
 #### LRK-AREQ5: The status bar names the leader
 
 The native view's status bar always names the resolved leader in its
-rightmost item, `Ctrl+6 then key` (compact `Ctrl+6 …`), and clicking that
+leftmost item (operator, 2026-12-02), `Ctrl+6 then key` (compact `Ctrl+6 …`),
+the post-leader keys following it, and clicking that
 caption enters leader mode. Each command in the row shows only its
 post-leader key before its label (`n New conversation`, `? All shortcuts`,
 `t Shell`); keys that need no leader are written whole
@@ -879,8 +880,10 @@ leader. While leader mode is active the status bar lists the most prominent
 followers instead. The bare-key hints of earlier versions (`F4 Switch to AH
 TUI`, `F10 Close session`) are not shown: their keys are followers now. The
 caption is shown while any leader command is shown and drops after all of
-them; shortcuts drop before the session indicators, by tier
-([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14)). The caption's forms,
+them; by default shortcuts drop before the session indicators, by the
+priorities the template gives them
+([SVSB-AREQ14](Session-Viewer-Status-Bar.md#svsb-areq14),
+[SVSB-AREQ15](Session-Viewer-Status-Bar.md#svsb-areq15)). The caption's forms,
 its place, the leader-mode row and the drop order are in
 [Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md#leader-mode).
 
@@ -1015,7 +1018,7 @@ The session viewer draws the agent's terminal itself, from its
 `TerminalState`, so the agent's cursor movements never reach the outer
 terminal as such: the viewer has to put the outer terminal's one hardware
 cursor where the agent's cursor is, the way tmux does for each of its panes.
-An `ai --ah-lite claude` session in tmux (2026-11-03) showed the cursor away
+A host-home `ah claude` session in tmux (2026-11-03) showed the cursor away
 from Claude Code's input line; the reproduction and the cause are in
 `issues/2026-11-03-the-live-viewer-shows-the-cursor-away-from-the-agents-input-line.org`.
 The requirements below (CUR = cursor) hold for the live recorder and

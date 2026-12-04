@@ -17,10 +17,10 @@ Automate the Codex WebUI to initiate coding sessions for both local and cloud ag
    - Electron sets `userData` to `<profile>/browsers/chromium`.
    - A hidden automation window is created with `show: false`.
    - Playwright attaches to this window and drives navigation and interactions.
-7. If the expected login is not present:
-   - The same automation window is made visible (attached to a dedicated Browser Automation panel in the Electron UI).
-   - The user completes the login flow.
-   - Once login expectations pass, control returns to automation and the window can be hidden again if no further user interaction is needed.
+7. If the expected login is not present, automation raises a login request and parks ([Interactive-Login-Requests.md](../Interactive-Login-Requests.md)):
+   - The user signs in on the request's surface, a real system Chromium, never in the automation window.
+   - The session is carried into the automation profile and verified there; automation then resumes in the same hidden window.
+   - A carry that fails leaves the request pending and automation parked.
 8. Navigate to Codex, select workspace and branch, enter the task description, and press "Code":
    - Workspace comes from `--codex-workspace` or `config: codex-workspace` (see [Configuration.md](../Configuration.md)).
    - Branch comes from the `ah task --branch` value.
@@ -33,8 +33,7 @@ If the automation code fails to execute due to potential changes in the Codex We
 
 - Runs in a hidden Electron automation window by default:
   - When login is known good, the window remains hidden and automation proceeds without user intervention.
-  - When login is unknown/expired or a login probe fails, the same window is shown in the Electron UI so the user can authenticate.
-  - After successful login, the window may be hidden again while automation continues in the same session (no browser restart).
+  - When login is unknown/expired or a login probe fails, the window stays hidden and automation waits on a login request (step 7).
 
 ### Configuration
 

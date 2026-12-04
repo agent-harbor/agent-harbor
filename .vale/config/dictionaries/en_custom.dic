@@ -1,4 +1,4 @@
-3730
+3737
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -446,6 +446,7 @@ CKPT
 cksum
 clangarm
 classmethod
+claudeai
 Cleura
 Clickability
 clickjacking
@@ -1504,6 +1505,7 @@ kinfo
 Kiro
 kmem
 kmod
+kmsg
 Kojima
 Kokoro
 Kokoros
@@ -2538,6 +2540,7 @@ relid
 relname
 reloadable
 relogin
+relogs
 remarshals
 remediations
 remint

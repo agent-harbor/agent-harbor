@@ -1,0 +1,51 @@
+#+TITLE: The platform pin =2052c5d9f9= carries a stale =platform/Cargo.lock=, so =just lint-rust= fails on =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-25
+  :resolved: 2026-11-27
+  :resolved_in: e0e8dfa4ed (the platform pin moved to ff3ae0f)
+  :observed_in: agent-harbor =origin/agents= =12309fb9cc= and =fc9a98c407= (platform pin =2052c5d9f9=, checked out at the pin), a fresh clone on high-mem-server
+  :area: the =platform= gitlink; =platform/Cargo.lock=; =crates/ah-vault/Cargo.toml=
+  :spec: AGENTS.md "Testing your changes" (=just lint-rust= lints both workspaces with =--locked=)
+  :END:
+
+* Observed
+
+  =just lint-rust= passes clippy on this workspace, then fails on the
+  platform leg before it lints anything:
+
+  #+begin_example
+  error: cannot update the lock file .../platform/Cargo.lock because --locked was passed to prevent this
+  error: Recipe `lint-rust` failed with exit code 101
+  #+end_example
+
+  The same happens with =cargo metadata --locked --manifest-path
+  platform/Cargo.toml= on a clean checkout of =12309fb9cc=. Resolving the
+  platform workspace without =--locked= adds the =ah-proc-contain= package
+  and makes =ah-vault= (and the platform crate that depends on it) depend
+  on it: =ah-vault= gained =ah-proc-contain= in =e1c50b230f= (2026-11-22,
+  "feat(proc-contain): take the daemon's secrets out of its environment"),
+  and the platform pin's lock predates it.
+
+* Expected
+
+  The platform commit =agents= pins has a =Cargo.lock= that resolves the
+  agent-harbor path crates it compiles, so both workspaces lint and build
+  with =--locked=. The same class as
+  issues/2026-11-04-the-platform-pin-74819ee-has-a-stale-cargo-lock-so-every-cargo-lock-commit-on-agents-is-refused.org.
+
+* Fix
+
+  Regenerate =platform/Cargo.lock= on the platform's mainline with the
+  agent-harbor crates =agents= pins, and move the =platform= gitlink to that
+  commit.
+
+* Resolution
+
+  =e0e8dfa4ed= moved the =platform= gitlink to =ff3ae0f=, whose
+  =Cargo.lock= lists =ah-proc-contain=. Checked on 2026-11-27 on the M6b
+  branch merged with =origin/agents= =800af2ad17=: =cargo metadata --locked
+  --offline= in =platform/= at =ff3ae0f= resolves. =just lint-rust= itself
+  was not run again.
