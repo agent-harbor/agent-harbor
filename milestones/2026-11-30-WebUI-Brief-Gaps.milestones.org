@@ -301,3 +301,27 @@
 
 *** Outstanding Tasks
     - [ ] Make the test above pass and change its =it.fails= to =it=.
+
+** WBG-M14: A workspace's index page names its own workspace in the crumb
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=: its name and its two counters, though another workspace is selected ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73). Its ▾ still opens the selector popup, whose current row stays the selected workspace. Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [ ] Opening such a page (a counter link, a new tab, a pasted URL, Back) never changes the selected workspace; a workspace the operator can no longer read shows the page's error state and still leaves the selection alone.
+
+*** Verification
+    - test_name: a workspace's index page shows its own workspace in the crumb and leaves the selection alone
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
+      description: Workspace A selected; the route =/workspaces/B/issues= mounts (as a new tab would); the crumb names B and shows B's counters, and the persisted selection is still A. Then Back to a shell page shows A in the crumb. Then B's index answers =404=: the crumb does not fall back to A's counters as B's, and A stays selected. Control: =/workspaces/A/issues= with A selected shows A, as today.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/browse-page/BrowsePageFrame.tsx - =PageTitleCrumbs= from =shell.workspaceSwitcher=.
+    - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=, =PageWorkspaceSwitcher=.
+    - webui/app/src/routes/(app)/workspaces/[id]/[tab].tsx - the route's =workspaceId=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, whose crumb shows the selected workspace.
