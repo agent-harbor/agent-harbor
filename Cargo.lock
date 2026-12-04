@@ -3533,6 +3533,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-msi-guard"
+version = "0.6.18"
+dependencies = [
+ "ah-windows-updater",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-mutagen-sync"
 version = "0.6.18"
 dependencies = [
@@ -5665,6 +5673,17 @@ dependencies = [
 name = "ah-win-short-names"
 version = "0.6.18"
 dependencies = [
+ "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "ah-windows-updater"
+version = "0.6.18"
+dependencies = [
+ "ah-process-output",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "windows-sys 0.60.2",
 ]
 
