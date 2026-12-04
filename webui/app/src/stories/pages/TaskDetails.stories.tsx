@@ -1386,9 +1386,15 @@ export const PhoneKeyboardLiveCall: Story = {
   ...RingAnsweredCallPanel,
   ...phoneStory('phone360'),
   beforeEach: withKeyboardUp,
-  play: async (context: Parameters<NonNullable<Story['play']>>[0]) => {
-    await RingAnsweredCallPanel.play!(context);
-    await expect(screen.getByTestId('call-bar')).toBeVisible();
+  // Not RingAnsweredCallPanel's play: below the narrow breakpoint the panel
+  // is the call page's full-size layout, not the right sidebar's place
+  // (WCALL-AREQ7), so only the answer and the collapse are shared.
+  play: async () => {
+    const toast = await screen.findByTestId('call-ring-toast', {}, SLOW);
+    await userEvent.click(within(toast).getByRole('button', { name: /^Answer/ }));
+    await expect(await screen.findByTestId('active-call-panel', {}, SLOW)).toBeVisible();
+    await userEvent.click(screen.getByTestId('call-collapse'));
+    await expect(await screen.findByTestId('call-bar', {}, SLOW)).toBeVisible();
     await expect(
       within(screen.getByTestId('call-bar')).getByRole('button', { name: /Hang up/ }),
     ).toBeVisible();
