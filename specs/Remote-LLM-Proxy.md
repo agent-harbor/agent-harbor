@@ -28,7 +28,8 @@
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> their verification on a Mac; ⚠ RLP-AREQ6 is implemented except for provider
+> restrictions on Goose and Qwen Code accounts; 🚧 RLP-AREQ5 is
 > implemented for host-network devcontainers and local QEMU VMs through a
 > per-session guest relay on the host (decisions Q63-Q66), verified in a real
 > container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
@@ -233,7 +234,10 @@ real provider credential enters the guest.
 
 ### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
 
-✓ Implemented (G12 closed). Design:
+⚠ Partial: a policy that restricts providers refuses every Goose and Qwen
+Code account, whose provider is per account
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Not served](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#not-served));
+every other agent is served (G12 closed). Design:
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
 and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
 (decisions Q35-Q36).

@@ -90,3 +90,23 @@
 
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
+
+** RLPG-M4: A provider-restricting policy serves the Goose and Qwen Code accounts it permits
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The portable policy's provider check reads a Goose account's provider from its descriptor (=provider=) and a Qwen Code account's from the provider its base URL serves, instead of from the agent (=routing::provider_for_agent=), at selection and on every switch, so RLP-AREQ6 holds for these agents ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § RLP-AREQ6; [[file:../specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md][Remote-LLM-Proxy-Goose-Qwen-Copilot.md]] § Not served). The ⚠ of RLP-AREQ6 and the "Not served" bullet go when it lands.
+
+*** Verification
+    - test_name: a_provider_policy_serves_a_goose_account_of_a_permitted_provider
+      description: A repository policy allowing only openai, and a proxy host holding a Goose OpenAI key and a Goose Anthropic key; a Goose session is bound to the OpenAI key, and refused only when the OpenAI key is removed. Today it is refused with both present. Control: a policy restricting accounts only serves the OpenAI key today.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-credentials/src/routing.rs - =provider_for_agent=, per agent.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code.
