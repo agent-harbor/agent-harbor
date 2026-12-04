@@ -2115,4 +2115,52 @@ mod tests {
             "the Keychain user interface is back on after the load"
         );
     }
+
+    /// `ah-vault` keeps its own copy of the test-run keyring refusal (it
+    /// cannot depend on `ah-domain-types`); the two must refuse the same
+    /// environments with the same message, or the vault and the agents'
+    /// keyring reads would disagree about whether a test may reach the
+    /// developer's keyring.
+    #[test]
+    fn the_vaults_keyring_refusal_is_the_shared_one() {
+        let names = [
+            "NEXTEST",
+            "AH_TEST_HARNESS",
+            "AH_TEST_SUITE_RUN_ID",
+            "AH_TEST_OS_KEYRING",
+            "AH_TEST_ISOLATED_OS_STORE",
+        ];
+        let values = [
+            None,
+            Some(""),
+            Some("0"),
+            Some("1"),
+            Some("yes"),
+            Some("run-7"),
+        ];
+        // Every combination of the four variables over the six values.
+        for index in 0..values.len().pow(names.len() as u32) {
+            let mut digits = index;
+            let assignment: Vec<Option<&str>> = names
+                .iter()
+                .map(|_| {
+                    let value = values[digits % values.len()];
+                    digits /= values.len();
+                    value
+                })
+                .collect();
+            let env = |name: &str| {
+                names
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|at| assignment[at])
+                    .map(std::ffi::OsString::from)
+            };
+            assert_eq!(
+                ah_vault::os_keyring_refusal_with(env),
+                ah_domain_types::test_harness::os_keyring_refusal_with(env),
+                "{assignment:?}"
+            );
+        }
+    }
 }

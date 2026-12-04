@@ -352,7 +352,27 @@ pub enum TaskManagerMessage {
     /// restart)", "Delivery acknowledgements"). Appended last to keep every
     /// prior SSZ union selector stable.
     EventsAcknowledged(EventsAcknowledgedPayload),
+    /// Daemon → a session: interrupt the agent's current turn and keep the
+    /// session, as "Esc to interrupt" in the agent's own terminal does
+    /// (`specs/REST-Service/API.md` § Interrupt the Current Turn). Sent on
+    /// the session's turn-control link ([`Self::RegisterTurnControl`]), whose
+    /// ACP client sends the agent `session/cancel`, or else on its recorder's
+    /// control link, whose recorder types the agent's interrupt keys. The
+    /// value is a version byte, [`INTERRUPT_TURN_CURRENT`]. A recorder that
+    /// predates it ignores it as a frame not addressed to it. Appended last to
+    /// keep every prior SSZ union selector stable.
+    InterruptTurn(u8),
+    /// ACP client → task manager: the opening frame of a turn-control link
+    /// for the session it names (UTF-8). The task manager sends
+    /// [`Self::InterruptTurn`] on it and nothing else; the link carries no
+    /// prompts, so a launcher that takes none (the one-turn REST launcher)
+    /// registers it too. Appended last to keep every prior SSZ union selector
+    /// stable.
+    RegisterTurnControl(Vec<u8>),
 }
+
+/// The only version of [`TaskManagerMessage::InterruptTurn`] defined today.
+pub const INTERRUPT_TURN_CURRENT: u8 = 1;
 
 /// The version of the native-watch payloads this build sends and
 /// understands. A payload of another version is refused as unknown.
@@ -1061,6 +1081,36 @@ pub fn runner_generation_manifest_file_name(session_id: &str, generation: u64) -
     let first = runner_manifest_file_name(session_id);
     let stem = first.strip_suffix(".json").unwrap_or(&first);
     format!("{stem}.{generation}.json")
+}
+
+/// The transient user service the runner of `session_id`'s `generation` is
+/// started as: `ah-runner-<session id>-<generation>` (`specs/Live-Upgrades.md`
+/// § Who starts the runner, rule 1). The generation is part of the name
+/// because the old and the new runner of one session run side by side during
+/// a hand-over; a runner that adopts no predecessor is generation 1.
+pub fn runner_unit_name(session_id: &str, generation: u64) -> String {
+    format!("ah-runner-{session_id}-{generation}")
+}
+
+/// Whether `session_id` can be part of a unit name as it is: ASCII letters,
+/// digits, `-`, `_` and `.`, short enough that [`runner_unit_name`] with its
+/// `.service` suffix stays under systemd's 255-byte limit
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#Description>).
+pub fn session_id_names_a_unit(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 200
+        && session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// The log a runner of `session_id` started as a unit appends its output to,
+/// in the runners directory `run_dir`: `<encoded id>.runner.log`, shared by
+/// every generation of the session.
+pub fn runner_log_path(run_dir: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    let manifest = runner_manifest_file_name(session_id);
+    let stem = manifest.strip_suffix(".json").unwrap_or(&manifest);
+    run_dir.join(format!("{stem}.runner.log"))
 }
 
 /// `session_id`'s agent file: `{session_id}.agent.json` in
@@ -2746,6 +2796,43 @@ mod tests {
             "the capability leaked into Debug output: {printed}"
         );
         assert!(printed.contains("ses-1"), "{printed}");
+    }
+
+    /// The turn-interrupt frames (`specs/REST-Service/API.md` § Interrupt the
+    /// Current Turn) are APPENDED after `NativeFilesChanged`, so every earlier
+    /// selector keeps its byte, and each round-trips.
+    ///
+    /// @tag ah-core task-manager-wire
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn turn_interrupt_frames_are_appended_and_round_trip() {
+        use ssz::Encode;
+        let mut log = WireFailureLog::new("turn-interrupt-frames");
+        let last_before = TaskManagerMessage::EventsAcknowledged(EventsAcknowledgedPayload {
+            last_written_seq: 1,
+        });
+        let interrupt = TaskManagerMessage::InterruptTurn(INTERRUPT_TURN_CURRENT);
+        let register = TaskManagerMessage::RegisterTurnControl(b"session-1".to_vec());
+        let base = last_before.as_ssz_bytes()[0];
+        log.record(format!(
+            "events_acknowledged={base} interrupt={} register={}",
+            interrupt.as_ssz_bytes()[0],
+            register.as_ssz_bytes()[0]
+        ));
+        assert_eq!(
+            interrupt.as_ssz_bytes()[0],
+            base + 1,
+            "appended after every frame that exists"
+        );
+        assert_eq!(register.as_ssz_bytes()[0], base + 2);
+        for frame in [interrupt, register] {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            frame.write_to(&mut writer).await.expect("write frame");
+            let decoded = TaskManagerMessage::read_from(&mut reader).await.expect("read frame");
+            log.record(format!("frame={frame:?} decoded={decoded:?}"));
+            assert_eq!(decoded, frame);
+        }
     }
 
     /// The upgrade frames of Live-Upgrades "Stop and resume" (steps 1 and 2) are

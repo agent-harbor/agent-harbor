@@ -2092,8 +2092,14 @@ trait, with three implementations:
     reading, and its first limited reading (and each later flip of
     `limited`). Any other reading of the instance is replaced by the newer
     one. A reset change starts a new instance, so the old instance's newest
-    reading and the new one's first both stay. The loss detector reads the
-    same windows from the delivered readings as from every reading.
+    reading and the new one's first both stay. Two details keep that exact:
+    the newest reading is kept apart for readings with and without a
+    utilization (the detector's `u_end` reads only readings with one), and
+    when the reset an instance reports drifts more than the detector's
+    5-minute tolerance from the last reading kept for good, the reading
+    before the drift stays too, so the delivered readings chain into one
+    instance as every reading does. The loss detector reads the same windows
+    from the delivered readings as from every reading.
   - **Cadence.** One flush task posts what is pending every 15 seconds,
     earlier once 200 observations or 1 MiB are pending, and within
     2 seconds of a limited flip, a reset change or a recorded binding
