@@ -5678,15 +5678,14 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 ##### The held prompt
 
-☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
-js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
-`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
-([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._ Requirement:
+[AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4); where each agent stands:
+[Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md).
 
 Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
 approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
-one shape for every kind and every agent. The fields after `options` are new and optional, so an
-older event reads as before.
+one shape for every kind and every agent. The fields after `options` are optional, so an
+event without them reads as a question or a permission prompt.
 
 ```json
 {
@@ -5713,8 +5712,8 @@ older event reads as before.
 
 - `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
   `free_form`, `confirmation`.
-- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
-  an older event: options that carry `permission` make it `permission`, else `question` (a
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. When it is
+  absent, options that carry `permission` make it `permission`, else `question` (a
   recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
 - `options`: every option the agent offers, in its order and wording. Each has:
   - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
