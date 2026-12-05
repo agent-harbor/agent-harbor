@@ -535,6 +535,7 @@ fn aws_launch_refuses_a_deadline_beyond_the_cap() {
     // A configured `limits.max_deadline` replaces the default.
     let tight = world.shared_adapter(AwsLimits {
         max_deadline: Duration::from_secs(30 * 60),
+        ..AwsLimits::default()
     });
     let ec2_before = world.ec2.requests().len();
     let err = tight
@@ -651,6 +652,7 @@ fn aws_launch_without_a_deadline_takes_the_cap_as_its_deadline() {
     let tight_span = launch_without_deadline(
         AwsLimits {
             max_deadline: Duration::from_secs(30 * 60),
+            ..AwsLimits::default()
         },
         "lease-awp2-default-2",
     );
