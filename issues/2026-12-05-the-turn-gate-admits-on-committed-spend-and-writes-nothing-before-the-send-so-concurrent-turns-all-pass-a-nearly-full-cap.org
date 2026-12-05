@@ -1,0 +1,80 @@
+#+TITLE: The turn gate admits on committed spend and writes nothing before the send, so concurrent turns all pass a nearly full cap
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0190b401c8
+  :area: crates/llm-api-proxy/src/spend_gate.rs (admit), crates/ah-llm-cost/src/spend.rs (SpendEnforcer::check_turn_admission), specs/Spend-Circuit-Breakers.md § Boundary 1
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the usage-limits-and-telemetry cluster, batch u001), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =admit= in =crates/llm-api-proxy/src/spend_gate.rs= reads the ledger and
+  decides, and nothing is written until =settle= after the response:
+
+  #+begin_example
+  pub async fn admit(gate: &SpendGate, model: &str) -> crate::Result<Option<TurnRefusal>> {
+      ...
+      let admission = gate.admit(&turn, now_ms).await.map_err(...)?;
+      Ok(admission.refusal().map(|refusal| refusal_of(refusal, gate)))
+  }
+  #+end_example
+
+  =SpendEnforcer::check_turn_admission= (=crates/ah-llm-cost/src/spend.rs=)
+  is documented as deciding "given the committed =spend= of the scopes it
+  falls under". So N turns that start while a scope is at $99 of a $100 cap
+  each read $99, each pass, and the scope settles at $99 plus N turns. Only
+  the session's next turn is refused. Interactive and root sessions, asks
+  and Manager turns hold no dispatch reservation while they run
+  (Spend-Circuit-Breakers.md § Boundary 2, "Which reservations count"), so
+  the turn gate is the only bound on them.
+
+* Expected
+
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "Boundary 1", item 1 (Proposed, campaign batch u001): the check reads the
+  rollups, which hold committed turns and the pending entries of turns in
+  flight, and the check and the insert of the admitted turn's pending entry
+  are one transaction under the organization's admission lock, so "a scope's
+  spend exceeds its hard limit by at most the cost of the last turn admitted
+  below it". [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]]
+  § "Admitted work stays under the ceiling" relies on it.
+
+* Evidence
+
+  Inferred from reading at =0190b401c8=; nothing was run. An independent
+  checker upheld the claim with one correction (dispatch admission is
+  serialized by a database lock, not process-local; only the turn gate is
+  unbounded) and rated it medium. The pending entry the proxy should record
+  before the send is not built either: see the related record. Searched
+  =issues/= for in-flight, reservation, concurrent and spend: no record of
+  the concurrent overshoot.
+
+* Related
+
+  - [[file:2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org]]:
+    the pre-send pending entry is not written; this record's fix needs it and
+    adds the locked check-and-insert.
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend-Circuit-Breakers.milestones.org]].
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. Drive the real
+  =llm-api-proxy= base-URL path against a mock upstream that holds each
+  response open until released, with a migrated SQLite ledger whose
+  organization daily USD cap is $100 and whose committed spend is $99.
+  Start 20 turns of one priced model at once (each costs $1 at settlement),
+  release the upstream, then read the rollup.
+  - Assertion 1: at most one turn beyond the first refused is forwarded
+    upstream (the mock counts requests); today all 20 are.
+  - Assertion 2: the daily rollup's =spent_microdollars= is at most $100 plus
+    one turn's estimate; today it is $119.
+  - Control: the same 20 turns one after another forward one turn and refuse
+    the rest.
+  The test belongs with the proxy's spend-gate integration tests
+  (=crates/llm-api-proxy/tests/=), exact comparison of the request count, on
+  Linux; the same test against PostgreSQL covers the multi-server case.
