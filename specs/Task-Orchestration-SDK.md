@@ -1061,11 +1061,9 @@ drops it before it reaches the API, and the API re-checks so a direct
 call cannot bypass the supervisor). The check is role-based, and the role
 is the caller's own: a sub-session's calls carry its own token's role, never
 the Manager's. Conformance: a prompt-injected
-`implementation` session that inherited `AH_SDK_SOCK` and calls
-`spawnSession` / `channels.notify` / `writeLoopState` — or
-`appendMilestoneEntry` with a privileged type
-(`supervisor_decision` / `milestone_completed` / `milestone_started` /
-`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+`implementation` session that inherited `AH_SDK_SOCK` and calls any
+capability of the role-gated list above (for `appendMilestoneEntry`, with a
+privileged type) MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 
