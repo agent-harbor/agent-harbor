@@ -522,13 +522,18 @@ pub struct ChatSummary {
 /// stream stops the observer on the page; it does not stop the service's
 /// generation. `messages` is the snapshot taken when the chat was loaded or by
 /// the last `refresh_messages`; a submission does not change it.
+///
+/// The fields the check compares against are private and fixed when the
+/// session is opened; `id` is set by the session alone, when it adopts the
+/// assigned conversation ID. A caller reads them through the accessors and
+/// cannot point an open session at another conversation or account.
 pub struct ChatSession {
-    pub id: Option<String>,
-    pub title: Option<String>,
-    pub service_id: String,
+    id: Option<String>,
+    title: Option<String>,
+    service_id: String,
     /// The provider account the session was opened under
-    pub account: String,
-    pub url: String,
+    account: String,
+    url: String,
     /// The page this session is bound to
     page: Page,
     /// Messages loaded from the chat
@@ -539,6 +544,26 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// Get loaded messages
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
@@ -780,6 +805,26 @@ pub struct TokenUsage {
 }
 ```
 
+**How a stream ends.** Every stream ends with exactly one terminal item, and
+nothing follows it: `Completed`, `Stopped` or `Failed`, or on a session stream
+an `Err`. `Started` and the content events never end a stream. The two
+channels report different things:
+
+- **`Failed`** reports what the page or the service shows about this
+  response: no response before the timeout, a signed-out page, an error
+  message from the service, a page automation failure. It is the same event on
+  `ChatInterface::submit_prompt` and on `ChatSession::submit`, which forwards
+  the interface's events unchanged.
+- **`Err(ChatError)`** is yielded only by a session stream, and only as
+  `ConversationMismatch`: the page shows another conversation, or another
+  signed-in account, a condition only the session can check. A signed-out page
+  is a `Failed`, as above. Errors before the
+  first event (`PageInUse`, a failed submission) are the `Err` of the call
+  itself, not stream items.
+
+Dropping a stream before its terminal item stops the observer, as § 3 states,
+and yields nothing further.
+
 ### 5. Service-Specific Interfaces
 
 Each service has a strongly-typed interface for its unique features:
@@ -985,12 +1030,18 @@ For streaming observation, implementations use a MutationObserver on the one
 response element that belongs to this submission, and emit text by comparing
 that element's whole text with what has already been emitted:
 
-- **Which element.** Before submitting, the adapter marks the response
-  containers already on the page (a per-submission attribute set on each). The
-  response element is the first `response_selector` match that carries no
-  mark. Observation starts on it, not on the first match of the selector in the
-  document, and never on a match found by its position: earlier turns may be
-  removed, inserted or virtualized while the response streams.
+- **Which element.** Before submitting, the adapter marks the user turns
+  (`message_selector(MessageRole::User)`) and the response containers already
+  on the page (a per-submission attribute set on each). The submission's turn
+  is the last user turn in document order, and it must carry no mark. The
+  response element is the first `response_selector` match without a mark that
+  follows that turn in document order. An unmarked element before the turn (an
+  earlier turn re-mounted by virtualization) is never chosen. While the
+  submission's turn is missing or marked, the observer has no element and
+  emits nothing, so the stream ends with `Failed` at the timeout, never with
+  another turn's text. Observation never starts on a match found by its
+  position: earlier turns may be removed, inserted or virtualized while the
+  response streams.
 - **Detachment.** When the observed element leaves the document (the page
   re-rendered the turn), the observer resolves the response element again by
   the same rule and re-reads its whole text, which the next rule then emits as
@@ -1010,17 +1061,24 @@ that element's whole text with what has already been emitted:
 
 ```rust
 /// Observe the response element of one submission and emit text events.
-/// `mark` names the attribute set on the containers that existed before it.
+/// `mark` names the attribute set on the user turns and response containers
+/// that existed before it.
 async fn observe_streaming(
     page: &Page,
+    user_turn_selector: &str,
     response_selector: &str,
     mark: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
     const OBSERVE_JS: &str = r#"
-        ({ selector, mark }) => {
-            const resolve = () => [...document.querySelectorAll(selector)]
-                .find((el) => !el.hasAttribute(mark));
+        ({ userSelector, selector, mark }) => {
+            const resolve = () => {
+                const turn = [...document.querySelectorAll(userSelector)].at(-1);
+                if (!turn || turn.hasAttribute(mark)) return null;
+                return [...document.querySelectorAll(selector)].find((el) =>
+                    !el.hasAttribute(mark) &&
+                    (turn.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+            };
             let target = null;
             let emitted = '';
             const flush = () => {
@@ -1041,7 +1099,10 @@ async fn observe_streaming(
             return observer;
         }
     "#;
-    page.evaluate(OBSERVE_JS, json!({ "selector": response_selector, "mark": mark }))
+    page.evaluate(
+        OBSERVE_JS,
+        json!({ "userSelector": user_turn_selector, "selector": response_selector, "mark": mark }),
+    )
         .await?;
     // Forward callbacks as TextDelta / TextReplace
     // ...
@@ -1121,7 +1182,9 @@ Each implementation must provide:
    - a re-render that replaces the response element or rewrites earlier text:
      the `TextDelta`s since the last `TextReplace` concatenate to the final
      text, with nothing lost or repeated;
-   - earlier turns removed or inserted while the response streams;
+   - earlier turns removed or inserted while the response streams, including
+     an earlier turn re-mounted without its mark before the new response
+     element appears: only the new turn's text is emitted;
    - navigation to another conversation, or a different signed-in account,
      during streaming: the stream ends with `ConversationMismatch`;
    - a signed-out page during streaming: `Failed`;

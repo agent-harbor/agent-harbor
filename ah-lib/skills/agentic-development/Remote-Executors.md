@@ -116,10 +116,17 @@ Each part of the launch line was measured:
   with weaker protection") to create a task whose sandbox policy it cannot forward
   faithfully. If the server does not know the executor's platform you get the
   capability gate's refusal first (`sandbox=local needs one of: sandbox.local`).
+  The flag withdraws only this client's local sandbox request. What confines the
+  remote session is the executor: its session identity domain
+  ([Executor-Enrollment.md §3.1.1](../../../specs/Executor-Enrollment.md#311-identity-domains))
+  and the isolation its deployment chose
+  ([Durable-Execution-State-and-HA.md](../../../specs/Durable-Execution-State-and-HA.md#multi-tenant-executors-isolation-is-a-deployment-choice-finding-from-review)).
 
 With those, it returns in well under a second and prints `session_ids`. For a
-comparison across platforms: one branch per executor, one session per branch, the
-same prompt to each, then compare.
+comparison across platforms: one session per executor, the same prompt to each,
+then compare. Each session works in the workspace its executor provisions; a
+branch from `ah branch create --executor` lives on the server (see
+[Limits](#limits)), so do not hand it to a remote session.
 
 ## Limits
 
@@ -128,12 +135,14 @@ same prompt to each, then compare.
   branch is provisioned on the server's own filesystem; remote branch provisioning
   is not built. What a remote session's workspace is provisioned on is the executor
   gateway's business.
-- **Only a hosted deployment with BYO executors enabled honours `--executor`, and
-  one that does not will not tell you.** The placement label is read behind a gate
-  that needs multi-tenant mode with the platform and BYO executors on. Anywhere else
-  — including a single-user `ah server start` or `ah webui` — the target is
-  accepted, validated, recorded on the task and then **ignored**: the session runs on
-  the server's machine with no warning. To know where a session went, read it back
+- **Only a server with BYO executors enabled honours `--executor`, and one that
+  does not will not tell you.** A hosted deployment needs multi-tenant mode with the
+  platform and BYO executors on. A single-user hub with BYO executors enabled places
+  a native task (`ah agent start --api-base-url …`) that names an executor, and
+  refuses an orchestrated one ([Self-Hosted-Fleet.md](../../../specs/Self-Hosted-Fleet.md)
+  §3.4). Anywhere else — including a default `ah server start` or `ah webui`, where
+  BYO executors are off — the target is accepted, validated, recorded on the task
+  and then **ignored**: the session runs on the server's machine with no warning. To know where a session went, read it back
   (`runtime` and `workspace.mountPath` on `GET /api/v1/sessions/{id}`). Tracked as
   Agent Harbor issue
   `2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments`.
