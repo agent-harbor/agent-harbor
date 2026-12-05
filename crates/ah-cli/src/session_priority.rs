@@ -341,6 +341,21 @@ pub struct AdoptedRowLocation {
 }
 
 impl AdoptedRowLocation {
+    /// The row a recorded foreground launch registered, for the stop-signal
+    /// handling it installed before the registration to settle
+    /// (`crate::agent::launch_wait::PendingStopSignals::watch`) until its
+    /// recorder handles stop signals itself (G5).
+    pub(crate) fn of_registered_row(
+        sessions: &crate::run_sessions::RunSessions,
+        session_id: &str,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            database_path: sessions.database_path().to_path_buf(),
+            stop_signals: None,
+        }
+    }
+
     /// The row of `session_id` in the daemon database at `database_path`, with
     /// no stop-signal handling: what a test that settles a real row needs.
     #[cfg(all(test, unix))]

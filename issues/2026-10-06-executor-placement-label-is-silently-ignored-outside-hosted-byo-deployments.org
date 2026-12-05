@@ -65,6 +65,15 @@
 
   Not recorded as a separate section; the measured request/response pair quoted under * Observed is the evidence.
 
+  2026-12-01 (spec review d122, read at =agents= 89eb266f22a, nothing run):
+  the scope has narrowed. Since 22768800ed6 (2026-10-17, Self-Hosted-Fleet M4)
+  a SingleUser hub with BYO executors enabled places a native task that names
+  an executor and refuses an orchestrated one (=specs/Self-Hosted-Fleet.md=
+  §3.4). The silent drop remains on any server with
+  =platform.byo_executor_enabled= off, which is the default
+  (=crates/ah-rest-server/src/config.rs= =PlatformConfig::byo_executor_enabled=:
+  "Disabled by default"). The guide's § Limits now says so.
+
 * Related
 
   None.

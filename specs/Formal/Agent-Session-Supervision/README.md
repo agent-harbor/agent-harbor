@@ -57,8 +57,11 @@ and commits the target. Its source assignment cannot retire until its resources
 are confirmed absent. A fork uses the same write-ahead target-intent ordering
 and durable consistent-cut checkpoint, but deliberately bypasses source
 preparation/fencing. It creates exactly one child obligation before allocation
-and proves that the parent's obligation, execution epoch, and assignment were
-unchanged at commit. Once committed, parent and child leave the
+and proves that no step of the fork changes the parent's obligation, its extant
+executions, or the source assignment: a history variable compares that frame
+before and after each continuation step, so a change made by the environment
+(suspension, an authorized terminal request, a crash) is not attributed to the
+fork. Once committed, parent and child leave the
 operation machine and independently use the ordinary recovery, completion,
 assignment-retirement, and resource-cleanup actions. An acknowledged in-process
 `set_model` changes profile metadata but does not allocate or replace a modeled

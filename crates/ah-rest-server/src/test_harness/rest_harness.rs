@@ -228,7 +228,17 @@ impl RestHarness {
             Some(database) => database,
             None => Arc::new(ah_local_db::Database::open_in_memory().await.expect("db")),
         };
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        // As the server's own dependencies do: a single-user server keeps a
+        // durable record of the sessions it deleted.
+        let session_store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_store = Arc::new(if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .expect("the record of deleted sessions");
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        });
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(
             Arc::clone(&db),
