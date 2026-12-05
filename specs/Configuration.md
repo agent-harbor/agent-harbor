@@ -732,7 +732,13 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
   - the security-critical `[agent-config]` values — `agent-config.hooks`,
     `agent-config.permissions` (`allow`, `ask`, `deny`, `approval-mode`,
     `strict`), `agent-config.env`, `agent-config.mcp-servers.<name>.command` and
-    `.url`, and `agent-config.commands.<name>.prompt` when it uses `!{…}`. A
+    `.url`, `agent-config.commands.<name>.prompt` when it uses `!{…}`,
+    `agent-config.agent-sandbox` (monotonic), `agent-config.lsp.servers.<name>`,
+    `agent-config.{shell,tool-environment,additional-directories,dangerous-command-guard}`,
+    the agent-specific keys
+    [Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md) marks SC,
+    every `agent-config.agents.<agent>.native` leaf, and each of these in its
+    per-agent form `agent-config.agents.<agent>.<key>`. A
     repository or workspace layer may add `deny` and `ask` rules, choose a
     stricter mode and turn `strict` on freely; its other values of these keys
     need the user's consent, recorded in the store `branch.post-create` uses,
@@ -2130,7 +2136,14 @@ Agent Harbor launches share: slash commands, instructions and scoped rules,
 skills, MCP servers, subagents, lifecycle hooks, permission rules and the
 approval mode, model and reasoning effort, the session environment, context
 exclusion, telemetry, auto-memory, commit attribution and terminal
-presentation. At launch the effective values are translated into each agent's
+presentation, the agent's own sandbox, language servers, and the session
+behaviour and tool settings two or more agents share. Every shared key also has
+a per-agent form under `agent-config.agents.<agent>`, which beats the shared
+value for that agent; a concept of one agent only, and any native setting, is
+set there too
+([Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md)). Which
+value works in which agent version is the configuration facet of the
+[Agent Capability Model](Agent-Capability-Model.md#configuration-facet). At launch the effective values are translated into each agent's
 native form. The design, every key and its merge rule are in
 [Shared Agent Configuration](Shared-Agent-Configuration/README.md) (concept
 index there); this section does not restate them.
@@ -2155,7 +2168,10 @@ prompt = "Review $file for correctness bugs. Focus on: $focus."
   names its key, and the layer is reported as
   [a layer that does not load](#a-layer-that-does-not-load).
 - **Security.** Hooks, permissions, `env`, an MCP server's `command` and `url`,
-  and a command template using `!{…}` are security-critical (listed
+  a command template using `!{…}`, the agent's own sandbox, language servers,
+  `shell`, `tool-environment`, `additional-directories`,
+  `dangerous-command-guard`, the agent-specific keys marked SC and every
+  `native` leaf are security-critical, in shared and per-agent form (listed
   [below](#security-critical-keys-and-the-monotonic-policy-floor)). A
   repository or workspace layer's value of one needs the user's consent, as a
   [`branch.post-create`](#branch-section) hook does
@@ -3846,14 +3862,16 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                          | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
-| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`              | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
-| `llm-proxy.server`           | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
-| `llm-proxy.ca-sha256`        | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
-| `llm-proxy.allow-plain-http` | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
-| `llm-proxy.direct-agents`    | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
-| `llm-proxy.unserved-agents`  | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
+| Key                              | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
+| -------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`                  | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
+| `llm-proxy.server`               | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`            | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
+| `llm-proxy.allow-plain-http`     | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
+| `llm-proxy.persist-usage`        | boolean          | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                 | `false`                        |
+| `llm-proxy.usage-retention-days` | integer (≥ 1)    | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                               | `30`                           |
+| `llm-proxy.direct-agents`        | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
+| `llm-proxy.unserved-agents`      | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
 
 ```toml
 [llm-proxy]
@@ -3889,6 +3907,11 @@ server = "home"
 service-token mint` and launches, whether or not remote mode is on; setting only this key
   does not turn remote mode on. On a host that runs `ah server start`, the server reads the
   same key as its own ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
+- `llm-proxy.persist-usage` and `llm-proxy.usage-retention-days` are read only by a server
+  `ah server start` runs, from the layers it takes `allow-plain-http` from; a value another
+  layer sets is ignored with a warning. In the environment they are
+  `AH_LLM_PROXY_PERSIST_USAGE` and `AH_LLM_PROXY_USAGE_RETENTION_DAYS`
+  ([Mapping Rules](#mapping-rules-flags--config--envjson)).
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
   [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
@@ -4386,18 +4409,27 @@ behaviour is specified in
 `provider`, every captcha goes to the person. Only the user's, the
 organization's, the system's, the environment's and the command line's layers
 may set it; a repository or workspace layer's section is ignored and
-reported. A later layer's section replaces an earlier one as a whole.
+reported. A later layer's section replaces an earlier one as a whole, except
+the caps, which are read from their own layers whichever section is in effect:
+`monthly-cap-minor` in the organization's layer is the organization's cap and
+in the user's layer the user's own cap, and `monthly-cap-per-user-minor`,
+which only the organization's layer sets, caps each member of the
+organization. The server checks each cap on its own
+([Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha),
+step 5). A cap in any other layer, and a per-member cap outside the
+organization's layer, is ignored and reported.
 
-| Key                                       | Type    | Purpose                                                                                                 | Default |
-| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- | ------- |
-| `captcha-solver.provider`                 | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger        | none    |
-| `captcha-solver.adapter`                  | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                       | none    |
-| `captcha-solver.url`                      | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment | none    |
-| `captcha-solver.credential`               | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value               | none    |
-| `captcha-solver.currency`                 | string  | ISO 4217 currency of the cap and of the costs the provider reports                                      | none    |
-| `captcha-solver.monthly-cap-minor`        | integer | The most spent per calendar month (UTC), in minor units; required                                       | none    |
-| `captcha-solver.max-cost-per-solve-minor` | integer | Reserved against the cap before each solve, from 1 to the cap; required                                 | none    |
-| `captcha-solver.timeout-secs`             | integer | How long one solve may take (1 to 600)                                                                  | 120     |
+| Key                                         | Type    | Purpose                                                                                                             | Default |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- | ------- |
+| `captcha-solver.provider`                   | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger                    | none    |
+| `captcha-solver.adapter`                    | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                                   | none    |
+| `captcha-solver.url`                        | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment             | none    |
+| `captcha-solver.credential`                 | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value                           | none    |
+| `captcha-solver.currency`                   | string  | ISO 4217 currency of the cap and of the costs the provider reports                                                  | none    |
+| `captcha-solver.monthly-cap-minor`          | integer | The most spent per calendar month (UTC), in minor units: the organization's or the user's cap, by layer             | none    |
+| `captcha-solver.monthly-cap-per-user-minor` | integer | The most each member of the organization spends per calendar month (UTC), in minor units; organization's layer only | none    |
+| `captcha-solver.max-cost-per-solve-minor`   | integer | Reserved against each cap before each solve, from 1 to the smallest cap; required                                   | none    |
+| `captcha-solver.timeout-secs`               | integer | How long one solve may take (1 to 600)                                                                              | 120     |
 
 ```toml
 [captcha-solver]
@@ -4410,7 +4442,7 @@ monthly-cap-minor = 2000
 max-cost-per-solve-minor = 300
 ```
 
-A configured provider with a missing cap, a reservation above the cap, a URL
+A configured provider with no cap in any layer, a reservation above a cap, a URL
 that is not allowed or a credential that is not a vault reference is an error
 (the captcha then goes to the person), never a provider without a cap.
 

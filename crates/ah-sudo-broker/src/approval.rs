@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -131,7 +131,14 @@ struct PendingSlot<R> {
     request: R,
     /// Set once the surface resolves the request; the blocked `decide` reads it.
     outcome: Option<ApprovalOutcome>,
+    /// When the request was parked: when a person was first asked.
+    parked_at: SystemTime,
 }
+
+/// Called whenever the set of pending requests changes: a request parks, is
+/// resolved, times out or is dropped. It must not block; it is called with
+/// no lock of the registry held.
+pub type PendingChangeHook = Arc<dyn Fn() + Send + Sync>;
 
 /// A real in-broker pending-request registry. The blocking [`ApprovalDecider`]
 /// implementation parks on a condition variable until an out-of-process surface
@@ -158,6 +165,8 @@ struct RegistryInner<R> {
     cv: Condvar,
     /// Optional bound on how long `decide` parks before failing closed.
     timeout: Option<Duration>,
+    /// Called when the pending requests change ([`PendingChangeHook`]).
+    on_change: Mutex<Vec<PendingChangeHook>>,
 }
 
 impl<R: ApprovalRequest> PendingRegistry<R> {
@@ -168,6 +177,7 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
                 pending: Mutex::new(HashMap::new()),
                 cv: Condvar::new(),
                 timeout: None,
+                on_change: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -180,6 +190,7 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
                 pending: Mutex::new(HashMap::new()),
                 cv: Condvar::new(),
                 timeout: Some(timeout),
+                on_change: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -201,14 +212,47 @@ impl<R: ApprovalRequest> PendingRegistry<R> {
     /// `id` was waiting (and is now resolved), `false` if it was unknown/already
     /// resolved. Wakes the blocked `decide` call.
     pub fn resolve(&self, id: u64, outcome: ApprovalOutcome) -> bool {
-        let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.get_mut(&id) {
-            Some(slot) if slot.outcome.is_none() => {
-                slot.outcome = Some(outcome);
-                self.inner.cv.notify_all();
-                true
+        let resolved = {
+            let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get_mut(&id) {
+                Some(slot) if slot.outcome.is_none() => {
+                    slot.outcome = Some(outcome);
+                    self.inner.cv.notify_all();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
+        };
+        if resolved {
+            self.changed();
+        }
+        resolved
+    }
+
+    /// The pending requests, as [`Self::list_pending`], each with when it was
+    /// parked.
+    pub fn list_pending_since(&self) -> Vec<(R, SystemTime)> {
+        let guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reqs: Vec<(R, SystemTime)> = guard
+            .values()
+            .filter(|slot| slot.outcome.is_none())
+            .map(|slot| (slot.request.clone(), slot.parked_at))
+            .collect();
+        reqs.sort_by_key(|(r, _)| r.id());
+        reqs
+    }
+
+    /// Calls `hook` whenever the pending requests change (see
+    /// [`PendingChangeHook`]). A surface that lists them elsewhere, such as
+    /// a server's inbox, refreshes on it.
+    pub fn on_change(&self, hook: PendingChangeHook) {
+        self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()).push(hook);
+    }
+
+    fn changed(&self) {
+        let hooks = self.inner.on_change.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hook in hooks {
+            hook();
         }
     }
 }
@@ -229,11 +273,26 @@ impl<R: ApprovalRequest> ApprovalDecider<R> for PendingRegistry<R> {
                 PendingSlot {
                     request: request.clone(),
                     outcome: None,
+                    parked_at: SystemTime::now(),
                 },
             );
             self.inner.cv.notify_all();
         }
+        self.changed();
+        let outcome = self.wait_for(request);
+        // A resolved request was announced by `resolve`; a timed-out or
+        // dropped one leaves the pending set only here.
+        if outcome.is_err() {
+            self.changed();
+        }
+        outcome
+    }
+}
 
+impl<R: ApprovalRequest> PendingRegistry<R> {
+    /// Blocks until `request`, parked by [`ApprovalDecider::decide`], has an
+    /// outcome, times out or is dropped.
+    fn wait_for(&self, request: &R) -> std::io::Result<ApprovalOutcome> {
         // Park until resolved (or timed out → fail closed).
         let mut guard = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
         loop {

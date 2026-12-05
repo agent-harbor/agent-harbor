@@ -9239,7 +9239,8 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            extensions: None,
+            // Unresolved; see `start_direct_remote_extensions.rs`.
+            extensions: self.direct_remote_extensions_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -9344,8 +9345,13 @@ impl AgentStartArgs {
     /// helper (same auth resolution as every other REST-backed command) and
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
+    ///
+    /// It refuses a session under a third-party grant first, then caps the
+    /// launch's Extension selection (`start_direct_remote_extensions.rs`).
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        Self::refuse_direct_remote_under_third_party_grant(base_url)?;
         let mut request = self.build_direct_remote_task_request()?;
+        Self::cap_direct_remote_extensions(base_url, &mut request)?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -18751,6 +18757,11 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
+
         if let Err(error) = session.start().await {
             session.detach_sinks();
             drop(session);
@@ -19032,6 +19043,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -19040,6 +19054,8 @@ impl AgentStartArgs {
                 }
             }
         };
+
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
@@ -22359,6 +22375,10 @@ mod host_home_projection;
 // A relaunch's lost-execution recovery and the launch transcript's attribution.
 #[path = "start_launch_transcript.rs"]
 mod launch_transcript;
+
+// The Extension selection a Direct API `agent start` delivers to its server.
+#[path = "start_direct_remote_extensions.rs"]
+mod direct_remote_extensions;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

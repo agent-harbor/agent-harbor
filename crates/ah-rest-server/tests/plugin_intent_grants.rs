@@ -171,6 +171,7 @@ fn outcome_logged(
         }
         IntentLine::Deliver { .. } => "deliver".to_string(),
         IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
+        IntentLine::SwitchAccount { .. } => "switch".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }

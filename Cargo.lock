@@ -1571,6 +1571,7 @@ dependencies = [
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",
@@ -1841,6 +1842,7 @@ name = "ah-cloud-vm"
 version = "0.6.18"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault",
  "ah-vm",
@@ -2605,6 +2607,7 @@ dependencies = [
  "nix 0.30.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
@@ -5390,6 +5393,21 @@ name = "ah-unix-image"
 version = "0.6.18"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "ah-url-handler"
+version = "0.6.18"
+dependencies = [
+ "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
