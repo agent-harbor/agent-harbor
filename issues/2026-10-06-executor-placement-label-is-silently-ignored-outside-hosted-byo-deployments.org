@@ -74,6 +74,13 @@
   (=crates/ah-rest-server/src/config.rs= =PlatformConfig::byo_executor_enabled=:
   "Disabled by default"). The guide's § Limits now says so.
 
+  2026-12-06 (spec review r29d001, read at =agents= 4afa6f7b5c2c, nothing
+  run): unchanged. =create_task= in =crates/ah-rest-server/src/handlers/tasks.rs=
+  refuses an executor-naming task only under
+  =DeploymentMode::SingleUser && platform.byo_executor_enabled= (the
+  orchestrated-task refusal, l. 1646-1656); with BYO executors off no placement path
+  reads the label, so the task runs on the server.
+
 * Related
 
   None.
