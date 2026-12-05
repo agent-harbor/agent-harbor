@@ -906,19 +906,21 @@ STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Manage
 
 The supervisor selects one action from durable and substrate evidence.
 
-| Evidence                                                           | Required action                                                                                        | Recovery input                                            |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Completion proof or authorized terminal action                     | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
-| Awaiting input or suspended                                        | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
-| Same current-epoch execution reconnects during salvage             | Validate and adopt it.                                                                                 | None                                                      |
-| Planned daemon upgrade with a surviving execution                  | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
-| Provider proves the same remote job or thread is active            | Reconnect or poll that identity.                                                                       | None                                                      |
-| Host boot identity changed and a local execution could not survive | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
-| Kernel, cgroup, Job Object, or provider evidence proves OOM        | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
-| Crash signal, panic evidence, or explicit abnormal process result  | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
-| Process vanished without stronger evidence                         | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
-| Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
-| Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| Evidence                                                                                       | Required action                                                                                        | Recovery input                                            |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Completion proof or authorized terminal action                                                 | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
+| Awaiting input or suspended                                                                    | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
+| Same current-epoch execution reconnects during salvage                                         | Validate and adopt it.                                                                                 | None                                                      |
+| Planned daemon upgrade with a surviving execution                                              | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
+| Provider proves the same remote job or thread is active                                        | Reconnect or poll that identity.                                                                       | None                                                      |
+| Host boot identity changed and a local execution could not survive                             | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
+| Kernel, cgroup, Job Object, or provider evidence proves OOM                                    | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
+| Crash signal, panic evidence, or explicit abnormal process result                              | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
+| Process vanished without stronger evidence                                                     | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
+| Planned maintenance checkpoint stopped the execution                                           | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
+| Liveness or request outcome is ambiguous                                                       | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| An admitted in-place continuation operation fenced the source generation (§7.8)                | Recover nothing for the fenced generation; the operation launches its target or rolls back durably.    | None; the target consumes the operation's launch spec     |
+| A completion proof names a generation a transition superseded, or a fork child's parent (§7.8) | Refuse the proof and record it; it closes nothing.                                                     | None                                                      |
 
 Every "restore and resume" row above (crash, OOM, vanished process, host
 reboot, maintenance) resumes with the binaries
@@ -956,6 +958,39 @@ to the execution counts:
   a daemon restart observe nothing of the process itself.
 
 A deliberate stop is decided by its stop record (SS-6), before any of these.
+
+**Transition and fork evidence.** Two evidence classes record the races of
+§7.8, so the supervisor and the terminal write judge them from the same typed
+record as every other row:
+
+- **Continuation source fenced** (`ContinuationSourceFenced`). An admitted
+  in-place continuation operation (§7.5) fenced the session's source
+  generation. Its execution ending, vanishing or being lost is not a
+  recovery incident: the operation owns the session until it commits its
+  target or rolls back durably (a cancellation after fencing, §7.8), and
+  the record names the operation and the fenced generation. It proves no
+  `RecoveryCause` and selects no instruction.
+- **Stale continuation proof** (`StaleContinuationProof`). A completion
+  proof, or a terminal end observed of an execution, names a generation that
+  an admitted transition superseded, or names the parent's identities for a
+  fork child (§7.6). It is refused and recorded with the generation or child
+  it was presented for; it never closes the transitioned generation or the
+  child, and it proves no `RecoveryCause`.
+
+A terminal proof committed before an operation's admission is not one of
+these classes: it is an ordinary completion proof, and the operation's
+admission is what it rejects (§7.8).
+
+**Persistence.** Every `RecoveryEvidence` the supervisor acts on is stored as
+its own durable, append-only record of the session (its class, epoch or
+generation, the identities it names and its source), before the action it
+selects is taken, whether or not that action has an instruction; a
+`RecoveryInstruction` refers to the record instead of carrying the only copy.
+A supervisor that lost its memory then reads the evidence behind a dormant,
+blocked, refused or fenced outcome as well as behind a resume.
+
+_Amendment (M3 closure, 2026-12-03), approved by the operator on 2026-12-05:
+the two classes above, their rows in the table, and the persistence rule._
 
 **Implementation.** The evidence classes and the classification are
 `RecoveryEvidence` and `classify_termination` in
@@ -1974,7 +2009,9 @@ A transition/fork racing completion uses the committed session generation and
 AHR cut: a terminal proof committed before operation admission rejects the
 transition; an admitted current-head operation fences the source generation
 before its target can publish; and a stale completion proof cannot close either
-the transitioned session generation or a child fork. Cancellation before
+the transitioned session generation or a child fork. The fenced source and the stale proof are
+recorded as the `ContinuationSourceFenced` and `StaleContinuationProof`
+evidence classes (§5). Cancellation before
 source fencing leaves an in-place source unchanged. Cancellation after fencing
 is itself a durable rollback/terminal-control operation and may not discard the
 open session or executor cleanup obligations.
