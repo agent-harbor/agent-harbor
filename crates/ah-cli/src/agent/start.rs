@@ -11459,13 +11459,14 @@ impl AgentStartArgs {
                 // directory (`crate::sandbox::agent_exec_dirs`).
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = agent_exec_dirs;
 
+                // The resolved spec's writable paths (`--mount-rw` and
+                // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
-                // carve-out like `--mount-rw`.
+                // carve-out like them.
                 let macos_mount_rw: Vec<PathBuf> = self
-                    .mount_rw
-                    .iter()
-                    .chain(self.directory_exposure.read_write.iter())
-                    .cloned()
+                    .sandbox_rw_paths()
+                    .into_iter()
+                    .chain(self.directory_exposure.read_write.iter().cloned())
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
