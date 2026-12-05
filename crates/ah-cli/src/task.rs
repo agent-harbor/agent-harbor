@@ -1213,16 +1213,10 @@ impl TaskCreateArgs {
         let with = self
             .with_extras
             .iter()
-            .map(|entry| match ah_extensions::parse_with_selector(entry) {
-                Ok(selector) => {
-                    let mut parsed =
-                        ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
-                    if !selector.options.is_empty() {
-                        parsed.options = Some(selector.options);
-                    }
-                    parsed
-                }
-                Err(_) => ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str()),
+            .map(|entry| {
+                rest_extensions_with_entry(entry).unwrap_or_else(|_| {
+                    ah_rest_api_contract::ExtensionsWithEntry::from(entry.as_str())
+                })
             })
             .collect();
         Some(ah_rest_api_contract::ExtensionsRequest {
@@ -10773,4 +10767,20 @@ fn compare_with_golden_snapshot(
     }
 
     Ok(())
+}
+
+/// One `--with` selector (`name[@version][:key=value,…]`) as the structured
+/// `with` entry of a REST `extensions` request: the reference, its pinned
+/// version, and its per-task options. Shared by `ah task create --with` and
+/// `ah agent start --with` against a server, so both send a selector in the
+/// same form. An entry that does not parse is the parser's error.
+pub(crate) fn rest_extensions_with_entry(
+    selector: &str,
+) -> std::result::Result<ah_rest_api_contract::ExtensionsWithEntry, String> {
+    let selector = ah_extensions::parse_with_selector(selector)?;
+    let mut parsed = ah_rest_api_contract::ExtensionsWithEntry::from(selector.reference);
+    if !selector.options.is_empty() {
+        parsed.options = Some(selector.options);
+    }
+    Ok(parsed)
 }

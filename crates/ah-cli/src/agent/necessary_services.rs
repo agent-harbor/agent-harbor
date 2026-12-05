@@ -209,3 +209,85 @@ pub fn carry_session_telemetry(
         }
     }
 }
+
+// The sandbox's uplink and egress allowlist, which the necessary services
+// above extend (moved from `start.rs`, which is at the large-file limit).
+
+/// EG3: assemble the sandbox's deny-by-default base egress allowlist.
+///
+/// The list is the third-party-Extension-declared MCP hosts (`extras_hosts`) plus —
+/// whenever the egress firewall will actually be active — the agent's own LLM
+/// endpoint host(s) (`llm_hosts`). When the firewall is inactive the LLM hosts
+/// are NOT added, so a plain open-network launch is never silently forced onto
+/// the deny-by-default dynamic path (a non-empty host list is one of the two
+/// triggers for that path; see `sandbox_core::process` `dynamic` gating).
+///
+/// `firewall_active` mirrors that gate: true when a resolver control channel is
+/// wired (`--allow-dynamic-domains`) or an Extension already declared egress hosts.
+#[cfg(target_os = "linux")]
+pub(crate) fn assemble_base_egress_allowlist(
+    extras_hosts: &[String],
+    llm_hosts: &[String],
+    firewall_active: bool,
+) -> Vec<String> {
+    let mut hosts: Vec<String> = extras_hosts.to_vec();
+    if firewall_active {
+        for llm_host in llm_hosts {
+            if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(llm_host)) {
+                hosts.push(llm_host.clone());
+            }
+        }
+    }
+    hosts
+}
+
+/// Resolve the uplink and deny-by-default allowlists for a Linux agent sandbox.
+///
+/// A network-isolated coding agent still needs to reach its own model endpoint.
+/// Giving the namespace an unrestricted slirp uplink would also let agent tools
+/// reach arbitrary hosts, so restricted launches enable the uplink only together
+/// with an nftables allowlist. Hostnames use the DNS-informed dynamic allowlist;
+/// IP-literal endpoints (notably hermetic test proxies) use the static IP list
+/// because an IP-literal connection performs no DNS lookup that could populate
+/// the dynamic sets.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SandboxEgressPlan {
+    pub(crate) allow_internet: bool,
+    pub(crate) allowlist_hosts: Vec<String>,
+    pub(crate) allowlist_ips: Vec<std::net::IpAddr>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn sandbox_egress_plan(
+    unrestricted_network: bool,
+    resolver_control_active: bool,
+    extras_hosts: &[String],
+    llm_hosts: &[String],
+) -> SandboxEgressPlan {
+    let firewall_active =
+        !unrestricted_network || resolver_control_active || !extras_hosts.is_empty();
+    let combined = assemble_base_egress_allowlist(extras_hosts, llm_hosts, firewall_active);
+
+    let mut allowlist_hosts = Vec::new();
+    let mut allowlist_ips = Vec::new();
+    for host in combined {
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) if !allowlist_ips.contains(&ip) => allowlist_ips.push(ip),
+            Ok(_) => {}
+            Err(_) => allowlist_hosts.push(host),
+        }
+    }
+
+    // A resolver control channel itself activates the dynamic firewall even
+    // before the first domain grant. Otherwise a restricted launch only gets a
+    // slirp uplink when at least one concrete destination can be enforced.
+    let enforceable_firewall =
+        resolver_control_active || !allowlist_hosts.is_empty() || !allowlist_ips.is_empty();
+
+    SandboxEgressPlan {
+        allow_internet: unrestricted_network || enforceable_firewall,
+        allowlist_hosts,
+        allowlist_ips,
+    }
+}

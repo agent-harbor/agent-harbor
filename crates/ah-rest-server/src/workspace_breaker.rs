@@ -302,7 +302,7 @@ fn window_kind(window: BreakerWindow) -> SpendWindowKind {
 
 /// USD as whole microdollars (a configured ceiling is a whole number of
 /// cents at most, so rounding loses nothing).
-fn microdollars_of(usd: f64) -> u64 {
+pub(crate) fn microdollars_of(usd: f64) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
@@ -320,6 +320,12 @@ pub(crate) struct WorkspaceGovernance {
     /// the organization's `[spend]` policy (the trip escalation's timeout,
     /// `[spend] breaker_escalation_after_secs`, is resolved from it).
     pub(crate) team_id: Option<String>,
+    /// The workspace's organization context when its configuration has an
+    /// `[org]`, `None` for a workspace with none: whose `spend.approve`
+    /// authority an approval of the breaker's window is checked against
+    /// (`crate::workspace_breaker_approval`), the context whose chain a trip
+    /// pages.
+    pub(crate) org: Option<OrgContext>,
 }
 
 /// The workspace's configured breaker policy, applied template and trip
@@ -374,11 +380,13 @@ pub(crate) async fn workspace_policy(
                 "the spend circuit breaker of workspace {uid} is misconfigured: {error}"
             ))
         })?;
+        let has_org = resolved.json.get("org").is_some_and(|org| !org.is_null());
         Ok(WorkspaceGovernance {
             policy: ctx.circuit_breaker_policy().cloned().unwrap_or_default(),
             template: ctx.governance().and_then(|governance| governance.template.clone()),
             escalation: TripEscalation::of(&ctx),
             team_id,
+            org: has_org.then_some(ctx),
         })
     })
     .await
@@ -448,6 +456,7 @@ pub(crate) async fn measure(
         template,
         escalation,
         team_id: _,
+        org: _,
     } = workspace_policy(state, org_id, workspace_uid).await?;
     let ledger = SpendLedgerStore::new(state.db.pool());
     let daily = window_ledger(&ledger, org_id, SpendWindowKind::Daily, now_ms).await?;

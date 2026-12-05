@@ -40,6 +40,9 @@ available attention bandwidth using two live runtime signals injected by Agent H
        with the project's `AREQs`, unblock the session, and log the decision with file/commit
        coordinates in `.ah/manager-journal/`.
 
+   When the latency is `(not measured)` (no answered request in the sample window), use
+   **Moderate**.
+
 2. **`concurrent_user_sessions` (Secondary Scale Signal — How many sessions the developer runs)**
    - **Single or Few Sessions (`3` or fewer concurrent sessions)**:
      The developer is working closely on a small number of tasks and likely wants input into

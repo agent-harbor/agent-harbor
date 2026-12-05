@@ -2379,8 +2379,14 @@ These are recorded in the milestone file.
 > decisions (D1, X2, X3, D2 to D4 and D6 to D10 in M8; platform decisions 15
 > to 25), each approved 2026-11-29 by operator (relayed by fm-mgr) and marked
 > where it applies. Nothing here is built except the launch predicate of
-> item 6 (✓, M8 slice A, 2026-11-29) and the connector tool gateway's hold
-> of item 7 (✓, M8 slice C, 2026-11-29). The governing text is the platform's
+> item 6 (✓, M8 slice A, 2026-11-29), the connector tool gateway's hold
+> of item 7 (✓, M8 slice C, 2026-11-29), and, of item 8, the remote REST
+> hand-off and `ah agent start` against a server delivering the Extension
+> selection, capping the bundle at 1 MiB (D4), and refusing a session under
+> a third-party grant a remote REST target, with or without `--executor`
+> (D2) (✓, M8 slice B1, 2026-12-02); the hosted placement's delivery (D3) is not built, so a
+> start with `--executor` sends its selection to the server, whose hosted
+> placement still uses it only for the assembled prompt. The governing text is the platform's
 > [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
 > approved with this subsection, which lands through the platform
 > repository's own process. This subsection states what it means for this
@@ -2527,6 +2533,12 @@ that a first-party user approved (operator, 2026-11-28 (relayed by fm-mgr)).
    ([Sandbox-Profiles.md → Named, versioned confinement profiles](Sandbox-Profiles.md#named-versioned-confinement-profiles),
    approved with this subsection). In that confinement the connector's server
    receives `HTTPS_PROXY` and the table's CA as with the launcher broker.
+   ✓ The profile, its own conformance artifact and the router's rule are built
+   (M8 slice D, 2026-12-04): `ah_sandbox::grant_router::select_third_party_confinement`
+   selects `_v2` only for an approved call whose frozen binding list is not
+   empty, the gate matches `profile_name` exactly, and an approved call without
+   a passing `_v2` artifact is refused, never fallen back. ☐ No approved call
+   runs in a `_v2` confinement yet (slice I).
 6. **Approved calls.** For a session under a third-party grant, the
    approved-call executor binds through the service, and its approved calls
    are the only connector requests the session can cause. The REST server's
@@ -5905,7 +5917,23 @@ matched on the validated `CONNECT` host, then:
 
 The most specific route wins (a literal beats `{name}`, which beats `*`, which
 beats `**`); two routes of the same specificity that can match one request are
-a manifest error, found at load, never at request time.
+a manifest error, found at load, never at request time. Two routes that can
+match one request and are more specific in different segments (`/{a}/x` and
+`/y/{b}`) have no winner and are the same error (agent-proposed). A route with a
+`body_match` declares a `body_format` of `json` or `form`: a `multipart` body is
+read differently by the gate and the vendor, and a route with no body has no
+member to match (agent-proposed).
+
+**Resource templates** (agent-proposed). In a `resource` template, `{name}` is a
+path capture, `{query.x}` is the query parameter `x` and `{body.x}` is the member
+`x` of the request body; a name that is none of these is a manifest error on a
+route, and a template that is not well formed (an unclosed or empty `{}`) is a
+manifest error on every table. A
+`{body.x}` template on a `multipart` route is refused (rule 9).
+
+**Path B is entered by the map** (agent-proposed). A service takes Path B when any
+entry of its maps carries `action` or `risk`. From then on every entry needs both
+(rule 8), so a half-converted map is a manifest error, not a silent mix of paths.
 
 **Fail-closed rules** (each refusal is a local `403`, with an
 `ah-connector-broker-refusal` id and no body from the vendor, as the broker
@@ -5978,7 +6006,8 @@ array in field order) only when none of its operations declares an
 separately. A
 subscription, an unknown directive, an introspection field the table does not
 map, a batch array of operations and a persisted-query request whose hash the
-table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`) are
+table does not list (`persisted = [{ sha256 = "...", operation = "..." }]`, which on a Path B
+service also carries `action` and `risk`, agent-proposed) are
 refused. The arguments are the field's arguments with the variables resolved
 and inline literals taken as written, so an `amount_field` reads the value the
 vendor will see. A `200` answer whose body has an `errors` member is a failed
@@ -5987,7 +6016,9 @@ effect (`failure_when = "/errors"`).
 **Batch endpoints.** A route that carries several operations in one request (a
 JSON array of calls, a `/batch` endpoint, a JSON-RPC batch) is refused unless the
 manifest declares `[[gate_batches]]`: `items` (a JSONPath to the array), the
-`item_route` each element is classified by, and `max_items` (at most 100). The
+`item_route` each element is classified by (agent-proposed: three JSON pointers
+into the element, `method`, `path` and `body`, defaulting to `/method`, `/path`
+and `/body`), and `max_items` (at most 100). The
 request's tier is the strictest among its items, it is held as one proposal
 that lists them (refused when more than one item's operation declares an
 `amount_field`), and the replay sends the canonical re-serialization. A
@@ -6353,7 +6384,12 @@ named):
    `placeholder_shape` has exactly one `{ref}`; a mode-S `[[gate_clis]]` entry
    declares `no_local_credentials = true`.
 7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
-   Extension cannot make the matching cost a denial of service.
+   Extension cannot make the matching cost a denial of service. The same holds
+   for the other tables (agent-proposed): at most 50 `gate_graphql` tables with
+   500 fields and 2,000 persisted queries each, and 50 `gate_batches` tables. The
+   members that hold a JSON pointer (`body_match.pointer`, `failure_when`, the
+   `item_route` members) start with `/` or are empty, and `items` is a JSONPath
+   starting with `$`; a malformed one is an error at load.
 8. **Risk tags agree with tiers.** On a service that takes Path B every route, command
    and tool entry has a `risk` tag from the seven of the standard; an unknown or missing
    tag is refused. An operation listed `read_only` has the tag `read` on every entry
@@ -6364,6 +6400,25 @@ named):
 9. **A `resource` template never reads a `multipart` body**, because the gate and the
    vendor can disagree on the parts. A route whose resource lives there cannot take
    Path B and stays on the per-call hold, where the whole request is what is approved.
+
+**Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
+carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
+belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
+wrapped-server work rather than in the map tables. It is the field `tools_digest` of
+the `[[mcp_servers]]` entry, `sha256:` and 64 lowercase hex digits over the
+server's tool names and input schemas in name order (not the descriptions); a
+server no `[[gate_mcp_tools]]` entry names may not carry one (agent-proposed,
+approval pending).
+
+The choices marked agent-proposed in this section (the resource-template names,
+Path B entered by the map, `item_route` as three JSON pointers, `tools_digest` in
+the wrapped server's entry) and the validation rules that came from the review
+of the first M9 commit (route ambiguity across segments, `body_match` and body
+format, template syntax, the GraphQL and batch path grammar, and the Path B
+`action` and `risk` of a persisted query) are approved. The counts and the JSON
+pointer and JSONPath checks of rule 7 are not yet.
+
+_Approved 2026-12-04 by ZK (SaaS M9 gate-manifest choices)._
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair
@@ -6947,7 +7002,9 @@ the built-ins) and the same expansion
    cross-service (item 7). Their calls reach a SaaS account only as approved
    calls, which bind the connector's credentials in that service (item 6;
    operator, 2026-11-28 (relayed by fm-mgr)). M8 also makes every hand-off that starts the session elsewhere
-   deliver the selection or refuse the task (item 8), so the selection is
+   deliver the selection or refuse the task (item 8; ✓ built for the remote
+   REST hand-off and `ah agent start` against a server, with D2 and D4 on
+   them, M8 slice B1; the hosted placement is not), so the selection is
    never dropped on the way, for a connector or any other Extension: a hosted
    placement sends it unresolved for the executor to resolve at
    `ExecuteAgent`, a delivered bundle is at most 1 MiB, and a session under a

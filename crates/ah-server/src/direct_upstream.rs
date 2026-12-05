@@ -180,6 +180,15 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Stop the Manager's activity on the item `item_id` of the session, a
+    /// stop a server relays for the user: the status and body this machine's
+    /// own `POST /api/v1/inbox/items/{itemId}/stop-manager` answers it with
+    /// for a local caller that presents no credential, in this machine's own
+    /// claims, never relayed further. The default serves none.
+    async fn stop_manager(&self, _session_id: &str, _item_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// List an attachment a server relays among the session's attachments,
     /// for as long as the returned guard lives. The default lists nothing.
     fn relayed_attachment(
@@ -2948,6 +2957,23 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::StopManager {
+            id,
+            session_id,
+            item_id,
+        } => {
+            // A stop decides who may deliver to the session, as a claim does,
+            // so it follows the claim's rule: only for a session this machine
+            // sends to this server.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "stop manager", async move {
+                prompt_for_server(sent_there, async move {
+                    local.stop_manager(&session_id, &item_id).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2979,9 +3005,10 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem` or
-/// `releaseClaim` (specs/REST-Service/API.md, daemon-channel kinds `prompt`,
-/// `managerDecision`, `claimItem` and `releaseClaim`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
+/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
+/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
+/// `stopManager`): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
@@ -3663,6 +3690,26 @@ impl LocalSessions for AppStateLocalSessions {
             claimant,
         )
         .await))
+        .await
+    }
+
+    /// A relayed stop, as this machine's own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// that presents no credential, in its own claims (specs/REST-Service/API.md
+    /// § Stop the Manager's activity on an item).
+    async fn stop_manager(&self, session_id: &str, item_id: &str) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::inbox::stop_inbox_item_manager_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                item_id,
+            )
+            .await,
+        ))
         .await
     }
 

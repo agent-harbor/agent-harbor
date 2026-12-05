@@ -417,6 +417,7 @@ members = [
   # ELF/Mach-O image inspection shared by `ah branch exec` and the
   # AgentHarborFS interpose shim (which images a bound process may start)
   "crates/ah-unix-image",
+  "crates/ah-url-handler",
   "crates/ah-user-presence",
   # Local single-user vault (M1 — Platform-Login-and-Credential-Sync)
   "crates/ah-vault",
@@ -442,6 +443,8 @@ members = [
   # 8.3 short-name resolution for path classification, shared by the
   # AgentHarborFS interpose shim and the WinFsp adapter
   "crates/ah-win-short-names",
+  "crates/ah-windows-updater",
+  "crates/ah-windows-updater/msi-guard",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
   "crates/ah-workspace-template",
@@ -762,6 +765,7 @@ ah-transparency-log = { path = "./crates/ah-transparency-log" }
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }
 ah-unix-image = { path = "./crates/ah-unix-image" }
+ah-url-handler = { path = "./crates/ah-url-handler" }
 ah-user-presence = { path = "./crates/ah-user-presence" }
 ah-vault = { path = "./crates/ah-vault" }
 ah-vault-crypto = { path = "./crates/ah-vault-crypto" }

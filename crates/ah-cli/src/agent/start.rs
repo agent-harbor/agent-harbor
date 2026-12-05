@@ -3392,84 +3392,8 @@ fn egress_agent_software(
         .unwrap_or(agent_software)
 }
 
-/// EG3: assemble the sandbox's deny-by-default base egress allowlist.
-///
-/// The list is the third-party-Extension-declared MCP hosts (`extras_hosts`) plus —
-/// whenever the egress firewall will actually be active — the agent's own LLM
-/// endpoint host(s) (`llm_hosts`). When the firewall is inactive the LLM hosts
-/// are NOT added, so a plain open-network launch is never silently forced onto
-/// the deny-by-default dynamic path (a non-empty host list is one of the two
-/// triggers for that path; see `sandbox_core::process` `dynamic` gating).
-///
-/// `firewall_active` mirrors that gate: true when a resolver control channel is
-/// wired (`--allow-dynamic-domains`) or an Extension already declared egress hosts.
 #[cfg(target_os = "linux")]
-fn assemble_base_egress_allowlist(
-    extras_hosts: &[String],
-    llm_hosts: &[String],
-    firewall_active: bool,
-) -> Vec<String> {
-    let mut hosts: Vec<String> = extras_hosts.to_vec();
-    if firewall_active {
-        for llm_host in llm_hosts {
-            if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(llm_host)) {
-                hosts.push(llm_host.clone());
-            }
-        }
-    }
-    hosts
-}
-
-/// Resolve the uplink and deny-by-default allowlists for a Linux agent sandbox.
-///
-/// A network-isolated coding agent still needs to reach its own model endpoint.
-/// Giving the namespace an unrestricted slirp uplink would also let agent tools
-/// reach arbitrary hosts, so restricted launches enable the uplink only together
-/// with an nftables allowlist. Hostnames use the DNS-informed dynamic allowlist;
-/// IP-literal endpoints (notably hermetic test proxies) use the static IP list
-/// because an IP-literal connection performs no DNS lookup that could populate
-/// the dynamic sets.
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-struct SandboxEgressPlan {
-    allow_internet: bool,
-    allowlist_hosts: Vec<String>,
-    allowlist_ips: Vec<std::net::IpAddr>,
-}
-
-#[cfg(target_os = "linux")]
-fn sandbox_egress_plan(
-    unrestricted_network: bool,
-    resolver_control_active: bool,
-    extras_hosts: &[String],
-    llm_hosts: &[String],
-) -> SandboxEgressPlan {
-    let firewall_active =
-        !unrestricted_network || resolver_control_active || !extras_hosts.is_empty();
-    let combined = assemble_base_egress_allowlist(extras_hosts, llm_hosts, firewall_active);
-
-    let mut allowlist_hosts = Vec::new();
-    let mut allowlist_ips = Vec::new();
-    for host in combined {
-        match host.parse::<std::net::IpAddr>() {
-            Ok(ip) if !allowlist_ips.contains(&ip) => allowlist_ips.push(ip),
-            Ok(_) => {}
-            Err(_) => allowlist_hosts.push(host),
-        }
-    }
-
-    // A resolver control channel itself activates the dynamic firewall even
-    // before the first domain grant. Otherwise a restricted launch only gets a
-    // slirp uplink when at least one concrete destination can be enforced.
-    let enforceable_firewall =
-        resolver_control_active || !allowlist_hosts.is_empty() || !allowlist_ips.is_empty();
-
-    SandboxEgressPlan {
-        allow_internet: unrestricted_network || enforceable_firewall,
-        allowlist_hosts,
-        allowlist_ips,
-    }
-}
+use super::necessary_services::{SandboxEgressPlan, sandbox_egress_plan};
 
 #[derive(Debug, Clone)]
 struct ProxyCredentialSessionMaterials {
@@ -9191,7 +9115,8 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            extensions: None,
+            // Unresolved; see `start_direct_remote_extensions.rs`.
+            extensions: self.direct_remote_extensions_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -9296,8 +9221,13 @@ impl AgentStartArgs {
     /// helper (same auth resolution as every other REST-backed command) and
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
+    ///
+    /// It refuses a session under a third-party grant first, then caps the
+    /// launch's Extension selection (`start_direct_remote_extensions.rs`).
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        Self::refuse_direct_remote_under_third_party_grant(base_url)?;
         let mut request = self.build_direct_remote_task_request()?;
+        Self::cap_direct_remote_extensions(base_url, &mut request)?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -10347,8 +10277,9 @@ impl AgentStartArgs {
         // to the proxy below (managed proxy) or by the capture wrapper.
         //
         // The agent is launched for it too: the adapter starts the conversation
-        // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // under the id the spec pinned and allows the bootstrapped command,
+        // alone or with further arguments such as the re-arm's `--since`
+        // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()
@@ -18739,6 +18670,11 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
+
         if let Err(error) = session.start().await {
             session.detach_sinks();
             drop(session);
@@ -19020,6 +18956,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -19028,6 +18967,8 @@ impl AgentStartArgs {
                 }
             }
         };
+
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
@@ -22357,6 +22298,10 @@ mod sandbox_spec;
 // A relaunch's lost-execution recovery and the launch transcript's attribution.
 #[path = "start_launch_transcript.rs"]
 mod launch_transcript;
+
+// The Extension selection a Direct API `agent start` delivers to its server.
+#[path = "start_direct_remote_extensions.rs"]
+mod direct_remote_extensions;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

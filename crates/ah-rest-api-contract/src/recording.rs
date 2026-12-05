@@ -206,6 +206,15 @@ pub struct SessionImportResponse {
 /// bounded number of point lookups however large the archive is.
 pub const SESSION_IMPORT_HELD_MAX_KEYS: usize = 500;
 
+/// The request header in which the import routes' caller names its device id
+/// (`POST /api/v1/sessions/import` and `/import/held`;
+/// Fleet-Session-Archive.md §3, "Request limits of the import routes"). The
+/// same header the direct-session and account-limits routes read
+/// ([`crate::DIRECT_SESSION_ORIGIN_HEADER`]). The server counts an owner
+/// credential's requests per device by it, before it reads the body, so the
+/// client sends the body's `device_id` in it too.
+pub const SESSION_IMPORT_DEVICE_ID_HEADER: &str = "x-ah-device-id";
+
 /// One import key a host asks about: an agent and the native session id the
 /// host registered it under. The origin node is the caller's own.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

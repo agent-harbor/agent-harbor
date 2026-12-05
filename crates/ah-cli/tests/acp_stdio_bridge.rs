@@ -211,12 +211,21 @@ fn agent_start_acp_stdio_hands_the_caller_the_agents_stdio() {
 }
 
 /// `--acp-stdio` is refused for a launch it cannot serve, before anything
-/// starts.
+/// starts: with a prompt or a model (the caller sends its own prompts and
+/// chooses its own models), or for an agent that is not an ACP one.
 #[test]
 fn agent_start_refuses_acp_stdio_with_a_prompt_or_another_agent() {
     let dir = tempfile::tempdir().expect("tempdir");
     for args in [
         &["--agent", "acp", "--acp-agent-cmd", "cat", "--prompt", "hi"][..],
+        &[
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            "cat",
+            "--model",
+            "opus",
+        ][..],
         &["--agent", "codex"][..],
     ] {
         let output = isolated_ah(dir.path())
@@ -235,5 +244,154 @@ fn agent_start_refuses_acp_stdio_with_a_prompt_or_another_agent() {
         assert!(!output.status.success(), "{args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--acp-stdio"), "{args:?}: {stderr}");
+    }
+}
+
+/// A stand-in agent that ignores the end of its input and leaves a helper in
+/// its process group, as a distribution wrapper's payload does. It writes
+/// "<its pid> <the helper's pid>" to `pids` once both run.
+fn stubborn_agent(dir: &Path, pids: &Path) -> PathBuf {
+    let program = dir.join("acp-stubborn");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'acp-stubborn 1.0.0'; exit 0;; esac\n\
+             sleep 600 &\necho \"$$ $!\" > '{tmp}' && mv '{tmp}' '{pids}'\nexec sleep 600\n",
+            tmp = pids.with_extension("tmp").display(),
+            pids = pids.display(),
+        ),
+    )
+    .expect("write the stand-in");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+    }
+    program
+}
+
+/// Whether `pid` is a live process: it exists and, on Linux, is not a zombie
+/// waiting for a parent to reap it.
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().next());
+        if state == Some("Z") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a group watchdog runs in process group `group`. Linux reads
+/// `/proc`; elsewhere there is no portable listing, so the caller waits.
+#[cfg(target_os = "linux")]
+fn group_has_watchdog(group: libc::pid_t) -> bool {
+    let argument = ah_agents::agent_process_group::watchdog::ARGUMENT.as_bytes();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let cmdline = std::fs::read(path.join("cmdline")).unwrap_or_default();
+        if !cmdline.split(|byte| *byte == 0).any(|word| word == argument) {
+            return false;
+        }
+        let stat = std::fs::read_to_string(path.join("stat")).unwrap_or_default();
+        // Fields after the command's closing parenthesis: state, ppid, pgrp.
+        let pgrp = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
+            .and_then(|field| field.parse::<libc::pid_t>().ok());
+        pgrp == Some(group)
+    })
+}
+
+/// The bridge's caller may stop it with `SIGKILL` (`specs/ACP.md` § "Adapter
+/// Process Lifetime", "The ACP stdio bridge"), which runs no code in it. The
+/// agent's group watchdog then ends the agent, which ignores the end of its
+/// input, and the helper it left in its group, within the specified 4 s
+/// (20 s are allowed here for a loaded host).
+#[test]
+fn a_killed_bridge_leaves_no_agent_or_helper_behind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pids = dir.path().join("pids");
+    let agent = stubborn_agent(dir.path(), &pids);
+    let mut child = isolated_ah(dir.path())
+        .args(["tui", "acp-client", "--stdio-bridge", "--acp-agent-cmd"])
+        .arg(&agent)
+        .spawn()
+        .expect("start ah tui acp-client");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (agent_pid, helper_pid) = loop {
+        if let Ok(text) = std::fs::read_to_string(&pids) {
+            let mut fields = text.split_whitespace().map(|field| field.parse::<libc::pid_t>());
+            if let (Some(Ok(agent)), Some(Ok(helper))) = (fields.next(), fields.next()) {
+                break (agent, helper);
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("the stand-in never started: {}", stderr_of(dir.path()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The processes this test started, killed if the bridge leaks them so a
+    // failed run leaves nothing behind either.
+    let reap = |pids: &[libc::pid_t]| {
+        for pid in pids {
+            // SAFETY: a signal to a process this test started.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+    };
+    // Anti-vacuity: both run before the kill.
+    assert!(
+        alive(agent_pid) && alive(helper_pid),
+        "the stand-in and its helper run"
+    );
+
+    // Wait for the watchdog to join the agent's group: a kill before that
+    // falls in the start-up window the spec allows, not what is tested here.
+    #[cfg(target_os = "linux")]
+    {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !group_has_watchdog(agent_pid) {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                reap(&[agent_pid, helper_pid]);
+                panic!(
+                    "no group watchdog joined the agent's group {agent_pid}: {}",
+                    stderr_of(dir.path())
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::thread::sleep(Duration::from_secs(2));
+
+    child.kill().expect("SIGKILL the bridge");
+    let _ = child.wait();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while alive(agent_pid) || alive(helper_pid) {
+        if std::time::Instant::now() > deadline {
+            let left = [agent_pid, helper_pid]
+                .into_iter()
+                .filter(|pid| alive(*pid))
+                .collect::<Vec<_>>();
+            reap(&left);
+            panic!(
+                "still running 20 s after the bridge was killed: {left:?}: {}",
+                stderr_of(dir.path())
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

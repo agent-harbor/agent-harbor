@@ -320,27 +320,62 @@ export interface CallBarProps {
   microphone?: CallMicrophoneState | undefined;
   /** Reopens the call panel. */
   onOpen: () => void;
+  /**
+   * Mutes or unmutes: the compact bar's microphone button. Absent (no media
+   * here): the compact bar shows no button.
+   */
+  onToggleMute?: (() => void) | undefined;
 }
 
-/** The call bar: the panel collapsed into one row of the shell's bottom band (WCALL-AREQ4). */
+/**
+ * The call bar: the panel collapsed into one row of the shell's bottom band
+ * (WCALL-AREQ4). It has two forms, marked for the band to choose between:
+ * `data-call-bar-full` parts (the title, the microphone indicator, the time)
+ * show in the full bar, and the `data-call-bar-compact` microphone button,
+ * hidden by default, replaces the indicator in the compact form the phone's
+ * band shows above the on-screen keyboard (WUI-PHONE-AREQ1): the state, the
+ * microphone as a mute toggle, Open call, and Hang up last. `data-call-live`
+ * marks a call that hasn't ended, which is the only bar the keyboard spares.
+ */
 export function CallBar(props: CallBarProps): JSX.Element {
+  const microphone = (): CallMicrophoneState => props.microphone ?? 'live';
   return (
     <div
       class="flex h-9 items-center gap-3 border-t border-default bg-surface-popup px-3 text-[13px]"
       role="region"
       aria-label={`Call: ${props.vm.title}`}
       data-testid="call-bar"
-      // A live call's bar stays above the on-screen keyboard while the rest
-      // of the bottom band steps aside (app.css, WUI-PHONE-AREQ1); an ended
-      // call's bar hides with the band.
       data-call-live={props.vm.endedReason() === undefined ? '' : undefined}
     >
-      <span class="min-w-0 flex-1 truncate font-medium text-primary">{props.vm.title}</span>
+      <span class="min-w-0 flex-1 truncate font-medium text-primary" data-call-bar-full>
+        {props.vm.title}
+      </span>
       <span class="text-xs text-secondary" data-testid="call-bar-state">
         {callStateLabel(props.vm.state())}
       </span>
-      <MicrophoneState state={props.microphone ?? 'live'} />
-      <span class="text-xs tabular-nums text-secondary" data-testid="call-bar-elapsed">
+      <span class="contents" data-call-bar-full>
+        <MicrophoneState state={microphone()} />
+      </span>
+      <Show when={props.onToggleMute}>
+        {toggle => (
+          <button
+            type="button"
+            class={`${button} hidden h-7 border border-default text-primary`}
+            aria-label="Mute the microphone"
+            aria-pressed={microphone() === 'muted'}
+            onClick={() => toggle()()}
+            data-testid="call-bar-mute"
+            data-call-bar-compact
+          >
+            {microphone() === 'muted' ? 'Muted' : 'Mic on'}
+          </button>
+        )}
+      </Show>
+      <span
+        class="text-xs tabular-nums text-secondary"
+        data-testid="call-bar-elapsed"
+        data-call-bar-full
+      >
         {formatElapsed(props.vm.elapsedSecs())}
       </span>
       <button

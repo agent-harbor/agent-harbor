@@ -5,16 +5,23 @@
  * The call panel and the call bar (WebUI-PRD.md WCALL-AREQ4) in each call
  * state, fed from the call's stand-in (stand-ins/calls.ts; never the network,
  * never a microphone): a call in progress with the assistant's finding and a
- * decision, connecting, the timings shown, a muted microphone, ended by a
- * hang-up, a hang-up that failed, and the call bar.
+ * decision, connecting, each of Voice-Channel.md's other states (you're
+ * speaking, thinking, speaking, interrupted, reconnecting, error), the timings
+ * shown, a muted microphone, ended by a hang-up, a hang-up that failed, and
+ * the call bar.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { expect, userEvent, within } from 'storybook/test';
 
-import { createCallVM } from '~/lib/voice/calls/call';
+import { createCallVM, type CallState } from '~/lib/voice/calls/call';
 import { createCallActivation } from '~/lib/voice/calls/activation';
-import { STORY_ANSWERED_AT, createStandInCall, type StandInCallOptions } from '~/stand-ins/calls';
+import {
+  STORY_ANSWERED_AT,
+  STORY_CALL_EVENTS,
+  createStandInCall,
+  type StandInCallOptions,
+} from '~/stand-ins/calls';
 import { CallBar, CallPanel, type CallMicrophoneState } from './CallPanel';
 
 const meta: Meta<typeof CallPanel> = {
@@ -71,6 +78,31 @@ export const InProgress: Story = {
 export const Connecting: Story = {
   render: () => panel({ events: [], elapsedSecs: 0 }),
 };
+
+/** The call in one of Voice-Channel.md's states, after the in-progress call's frames. */
+function inState(state: CallState, label: string): Story {
+  return {
+    render: () => panel({ events: [...STORY_CALL_EVENTS, { event: 'state', state }] }),
+    play: async ({ canvasElement }) => {
+      await expect(within(canvasElement).getByTestId('call-state')).toHaveTextContent(
+        new RegExp(`^${label}`),
+      );
+    },
+  };
+}
+
+/** The user is speaking. */
+export const UserSpeaking: Story = inState('user_speaking', "You're speaking");
+/** The turn is being answered. */
+export const Thinking: Story = inState('thinking', 'Thinking');
+/** The talker is speaking. */
+export const Speaking: Story = inState('speaking', 'Speaking');
+/** The user cut the talker off. */
+export const Interrupted: Story = inState('interrupted', 'Interrupted');
+/** The call's connection is being made again. */
+export const Reconnecting: Story = inState('reconnecting', 'Reconnecting');
+/** The call failed. */
+export const Errored: Story = inState('error', 'Error');
 
 /** Settings → Calls → Show call timings: the per-turn latencies, the prepared opening's first audio. */
 export const WithTimings: Story = {

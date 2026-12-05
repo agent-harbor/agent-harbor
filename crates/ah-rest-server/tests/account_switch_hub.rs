@@ -769,3 +769,97 @@ async fn account_switch_serializes_a_session_and_needs_a_serving_proxy() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], "holder_unreachable");
 }
+
+// ---------------------------------------------------------------------------
+// A granted Extension's switch (M9i deliverable 3)
+// ---------------------------------------------------------------------------
+
+/// The result a granted intent is answered with when it ran.
+fn granted_result() -> ah_plugin_protocol::messages::IntentResultParams {
+    ah_plugin_protocol::messages::IntentResultParams {
+        request_id: "p:t1:switch".to_string(),
+        plugin: "ci-status".to_string(),
+        ok: true,
+        error: None,
+        extra: serde_json::Map::new(),
+    }
+}
+
+/// M9i: an Extension's granted account switch switches the session at once,
+/// with no confirmation (`specs/Intents.md` § Switch a session's account,
+/// "From `extension` with the grant"): the core hands it to the session's
+/// proxy as the operator's switch is, records it, and answers the Extension
+/// `ok`; with no proxy serving the session it is `unavailable`, naming why,
+/// and nothing moves. The agent-qualified `to` reaches the proxy as the bare
+/// account name; with no `to` the proxy picks (the default strategy).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m9i_a_granted_extension_switch_switches_at_once() {
+    use ah_rest_server::plugin_intents::{answer_switch, switch_target};
+    let mut log = TestLog::new("m9i_granted_extension_switch");
+    let s = served(Script::Switched {
+        picked: "acct-picked",
+    })
+    .await;
+    let tenant = ah_rest_server::plugin_sessions::tenant_of_org(ah_local_db::DEFAULT_TENANT_ID);
+
+    let answer = answer_switch(
+        tenant,
+        &s.session,
+        Some(switch_target("claude:acct-b").to_string()),
+        granted_result(),
+    )
+    .await;
+    log.line(format!("named: {answer:?}"));
+    assert!(answer.ok, "{answer:?}");
+    let asked = s.proxy.seen().pop().expect("the proxy was asked");
+    assert_eq!(asked["target_account"], "acct-b", "{asked}");
+    assert_eq!(asked["ah_session_id"], s.session.as_str());
+
+    let answer = answer_switch(tenant, &s.session, None, granted_result()).await;
+    log.line(format!("picked: {answer:?}"));
+    assert!(answer.ok, "{answer:?}");
+    let asked = s.proxy.seen().pop().expect("the proxy was asked");
+    assert_eq!(asked["strategy"], "balanced", "{asked}");
+
+    let events = s.fx.harness.session_store.get_session_events(&s.session).await.expect("events");
+    let moved: Vec<String> = events
+        .iter()
+        .filter_map(|event| event.account_event())
+        .filter_map(|event| match event {
+            ah_domain_types::SessionAccountEvent::SessionAccountSwitched { to_account, .. } => {
+                Some(to_account.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    log.line(format!("recorded: {moved:?}"));
+    assert_eq!(
+        moved,
+        ["acct-b", "acct-picked"],
+        "both switches are recorded"
+    );
+
+    // A session no proxy serves: unavailable, with the reason, and nothing
+    // is asked.
+    let before = s.proxy.seen().len();
+    let answer = answer_switch(
+        tenant,
+        "01JM9INOPROXY",
+        Some("acct-b".to_string()),
+        granted_result(),
+    )
+    .await;
+    log.line(format!("unserved: {answer:?}"));
+    assert!(!answer.ok);
+    let error = answer.error.expect("a reason");
+    assert_eq!(
+        error.code,
+        ah_plugin_protocol::messages::INTENT_ERROR_UNAVAILABLE
+    );
+    assert!(
+        error.message.contains("holder_unreachable"),
+        "{}",
+        error.message
+    );
+    assert_eq!(s.proxy.seen().len(), before, "nothing is asked");
+}

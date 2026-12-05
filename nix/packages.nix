@@ -548,6 +548,11 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        # ah-search-query embeds the session-search catalogue it shares with
+        # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
+        # Select only that file: the rest of webui/ is not a Rust build input,
+        # and without it rustc fails with "couldn't read ...".
+        ../webui/shared/src/lib/session-search-catalogue.json
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),

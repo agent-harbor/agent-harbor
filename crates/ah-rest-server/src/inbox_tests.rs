@@ -1181,6 +1181,12 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -2666,4 +2672,47 @@ async fn test_list_and_detail_agree_on_a_login_waits_source() {
         in_list.activity.awaiting_input_source.as_deref(),
         Some("login-req-1")
     );
+}
+
+/// Every wait that names a request carries it as the item's `requestId`
+/// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+/// daemon", "What an item carries"): a login request and an approval
+/// request as well as a question, so a card or a scheduler can answer the
+/// request it shows.
+#[test]
+fn a_login_or_approval_wait_carries_its_request() {
+    let login = WaitFold::of(&[SessionEvent::login_required(
+        "login-7",
+        "anthropic",
+        "claude",
+        at(10),
+    )]);
+    let waiting = login.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-7"));
+
+    let approval = WaitFold::of(&[SessionEvent::approval_required(
+        "approval-3",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    )]);
+    let waiting = approval.waiting().expect("an approval wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::ApprovalRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("approval-3"));
+
+    // A question that arrives while the login is pending does not take its
+    // place on the login item.
+    let both = WaitFold::of(&[
+        SessionEvent::login_required("login-8", "anthropic", "claude", at(10)),
+        question(11, "Rebase?"),
+    ]);
+    let waiting = both.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-8"));
+
+    // A question's request is kept, as before.
+    let asked = WaitFold::of(&[question(10, "Rebase?")]);
+    let waiting = asked.waiting().expect("a question");
+    assert!(waiting.request_id.is_some(), "{waiting:?}");
 }

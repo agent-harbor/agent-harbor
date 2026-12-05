@@ -76,6 +76,11 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// The version of the fold's rules and of what a row holds. Raise it when
 /// [`WaitFold::apply`], [`WaitFold::project`] or the row's columns change:
 /// the backfill then refolds every row of an older version.
+///
+/// Not raised when a login or approval wait began keeping its request
+/// (2026-12-05): a refold replays every session's history and keeps the
+/// inbox's backfill count on the hot path until it finishes, and the field
+/// is only shown; a stored row gains it at its session's next park.
 pub const WAIT_FOLD_VERSION: i64 = 2;
 
 /// The event stream an event came from; each has its own high-water mark.

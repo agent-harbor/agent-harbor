@@ -733,6 +733,15 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
+# The isolated-server end-to-end test (REST-Service API.md § Answer a held
+# question) starts a real `ah server` and waits up to 60 s for it to serve,
+# up to 120 s for the scripted agent's held permission gate, and up to 120 s
+# for the turn to end once the gate is answered. Its own deadlines add up to
+# more than the default budget, so it gets a budget that covers them.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=isolated_server_drives_scripted_agent)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
 # requests over that window), after starting a hub and a workstation daemon:
@@ -1821,6 +1830,13 @@ test-group = 'host-interactive-e2e'
 # shared test server, so it contends with every other tmux-driving test.
 filter = 'package(ah-agent-activity) & binary(probe_tmux)'
 test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# FM20's fleet-mode seed e2e runs the real Claude Code four times through the
+# real fleet proxy (a seeded start, a fork, a failing seed and its refused
+# resume); one launch takes about 40 s on a loaded host.
+filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e) & test(=e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code)'
+slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 # Opens a `native_pty_system` pair AND launches `ah agent record
