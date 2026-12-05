@@ -1010,12 +1010,18 @@ For streaming observation, implementations use a MutationObserver on the one
 response element that belongs to this submission, and emit text by comparing
 that element's whole text with what has already been emitted:
 
-- **Which element.** Before submitting, the adapter marks the response
-  containers already on the page (a per-submission attribute set on each). The
-  response element is the first `response_selector` match that carries no
-  mark. Observation starts on it, not on the first match of the selector in the
-  document, and never on a match found by its position: earlier turns may be
-  removed, inserted or virtualized while the response streams.
+- **Which element.** Before submitting, the adapter marks the user turns
+  (`message_selector(MessageRole::User)`) and the response containers already
+  on the page (a per-submission attribute set on each). The submission's turn
+  is the last user turn in document order, and it must carry no mark. The
+  response element is the first `response_selector` match without a mark that
+  follows that turn in document order. An unmarked element before the turn (an
+  earlier turn re-mounted by virtualization) is never chosen. While the
+  submission's turn is missing or marked, the observer has no element and
+  emits nothing, so the stream ends with `Failed` at the timeout, never with
+  another turn's text. Observation never starts on a match found by its
+  position: earlier turns may be removed, inserted or virtualized while the
+  response streams.
 - **Detachment.** When the observed element leaves the document (the page
   re-rendered the turn), the observer resolves the response element again by
   the same rule and re-reads its whole text, which the next rule then emits as
@@ -1035,17 +1041,24 @@ that element's whole text with what has already been emitted:
 
 ```rust
 /// Observe the response element of one submission and emit text events.
-/// `mark` names the attribute set on the containers that existed before it.
+/// `mark` names the attribute set on the user turns and response containers
+/// that existed before it.
 async fn observe_streaming(
     page: &Page,
+    user_turn_selector: &str,
     response_selector: &str,
     mark: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
     const OBSERVE_JS: &str = r#"
-        ({ selector, mark }) => {
-            const resolve = () => [...document.querySelectorAll(selector)]
-                .find((el) => !el.hasAttribute(mark));
+        ({ userSelector, selector, mark }) => {
+            const resolve = () => {
+                const turn = [...document.querySelectorAll(userSelector)].at(-1);
+                if (!turn || turn.hasAttribute(mark)) return null;
+                return [...document.querySelectorAll(selector)].find((el) =>
+                    !el.hasAttribute(mark) &&
+                    (turn.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING));
+            };
             let target = null;
             let emitted = '';
             const flush = () => {
@@ -1066,7 +1079,10 @@ async fn observe_streaming(
             return observer;
         }
     "#;
-    page.evaluate(OBSERVE_JS, json!({ "selector": response_selector, "mark": mark }))
+    page.evaluate(
+        OBSERVE_JS,
+        json!({ "userSelector": user_turn_selector, "selector": response_selector, "mark": mark }),
+    )
         .await?;
     // Forward callbacks as TextDelta / TextReplace
     // ...
@@ -1146,7 +1162,9 @@ Each implementation must provide:
    - a re-render that replaces the response element or rewrites earlier text:
      the `TextDelta`s since the last `TextReplace` concatenate to the final
      text, with nothing lost or repeated;
-   - earlier turns removed or inserted while the response streams;
+   - earlier turns removed or inserted while the response streams, including
+     an earlier turn re-mounted without its mark before the new response
+     element appears: only the new turn's text is emitted;
    - navigation to another conversation, or a different signed-in account,
      during streaming: the stream ends with `ConversationMismatch`;
    - a signed-out page during streaming: `Failed`;
