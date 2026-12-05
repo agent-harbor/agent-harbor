@@ -495,7 +495,10 @@ responder:
   `cli/rollout/`.
 - **Even in a synthetic home the CLI fetches its built-in catalogue from the
   CDN at startup** (stderr: `ZCode Built-in updated revision=48 source=CDN`).
-  M17 must route or block that host, and offline tests must not depend on it.
+  Under restricted egress the CDN host is reached only through the M17
+  capture route, or not at all. M17 measures, per pinned version, whether a
+  launch with the host unreachable still runs its turn; offline tests run with
+  it unreachable only where it does.
 - `ZCODE_HTTP_PROXY` carries the **model requests, even to a loopback
   endpoint** (`POST http://127.0.0.1:<port>/v1/messages` arrives at the proxy;
   `NO_PROXY` is ignored), and a refused or reset request is retried for
