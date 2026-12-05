@@ -100,6 +100,13 @@ Every forced relation carries the same floor:
 4. Any further policy is named and scoped `TO` one role. Examples are the
    platform `ah_worker_cross_org` policies, the delivery worker's policies and
    the gateway's policies.
+5. A role whose own policy is constant `true` (`ah_executor_gateway`,
+   `ah_badge_service`) holds EXECUTE on `ah_security.current_org_id()` and
+   `current_user_id()`, and on no other `ah_security` function (never
+   `set_org_context` or `set_user_context`), so the PUBLIC floor evaluates for
+   it whatever plan PostgreSQL chooses; its own policy is what admits its rows.
+   The platform's audited EXECUTE ACL of the two accessors is exactly the
+   request, worker, maintenance, executor gateway and badge service roles.
 
 In ah-migrate this is `converge_forced_tenant_isolation`
 (`crates/ah-migrate/src/lib.rs`), which takes the tenant column as a
@@ -336,9 +343,8 @@ table or column privilege, and the floor admits no row to any other principal.
 The badge service is a **path**, not a login. `ah_badge_service` is NOLOGIN; the request
 login is its only member, with SET but without INHERIT, so an ordinary request statement
 gets "permission denied" on every badge relation, and only the badge service's own pool,
-whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
-executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+whose connections run `SET ROLE ah_badge_service` when they open, reaches them. The role
+holds the floor accessors as § "The forced tenant floor" item 5 says. The badge service reads a user's
 sessions in the organizations
 [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
 Organizations" names, each in that organization's signed transaction on the request login
@@ -651,15 +657,9 @@ These are known and scheduled
   scope, or a revoke.
 - The `audit_events` sequence ACL is converged against
   `acldefault('S', owner)`; the sequence object type is `'s'`.
-- The gateway's constant-`true` policies on relations that also carry the
-  PUBLIC tenant floor (those shared with tenant traffic, and since Batch 11d
-  its own `executor_gateways`) rely on the planner folding away the PUBLIC
-  tenant predicate. The
-  gateway has no EXECUTE on `current_org_id()`. The policies fail closed, and
-  the gateway's startup probe catches a regression, but the dependency is on
-  an undocumented optimisation. Either the gateway gets audited EXECUTE on
-  `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
-  sign.
+- The floor-accessor grants of § "The forced tenant floor" item 5 are not
+  issued yet, so the gateway's and the badge service's statements still
+  depend on the planner folding `floor_predicate OR true`.
 
 - **What a hosted workspace does not do yet (Batches E1, E2).** Task state,
   snapshots, seek, branches and the workspace inspections are served by the
