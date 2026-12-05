@@ -944,7 +944,11 @@ operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
 
 ### PKG-AREQ11: The macOS app runs Node.js programs on a bundled, separately signed Node.js runtime that the key-custody service does not trust `[status:proposed]`
 
-☐ Proposed 2026-12-05, pending operator approval (BPP-M5).
+☐ Proposed 2026-12-05, pending operator approval (BPP-M5). **Interim:** the
+operator decided on 2026-12-06 (ZK) that Agent Harbor builds its own Electron, whose
+`ah-node` gate starts the framework's own Node.js for one separately signed
+executable; this separate
+runtime ships until that Electron does, and is then removed.
 
 The macOS app (the DMG and the fleet bundle) carries a Node.js runtime of its
 own, `Contents/Resources/cli/node-runtime/bin/node`, and runs its Node.js
@@ -982,7 +986,9 @@ two V8 entitlements; the automatic Node.js choice selecting the bundled runtime
 on a Mac with no `node` on `PATH`; and, once the key-custody service exists, the
 service refusing a connection from the runtime.
 
-The runtime adds roughly 100 MB to the app (to be measured in BPP-M5).
+The runtime adds 122.8 MB to the installed app and about 39 MB to the download
+(Node.js 24.23.0 `bin/node` for darwin-arm64, 39.4 MB under `gzip -9`; measured
+2026-12-06).
 
 ## Public Release Channels
 

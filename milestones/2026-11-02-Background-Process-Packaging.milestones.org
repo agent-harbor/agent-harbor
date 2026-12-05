@@ -3801,13 +3801,14 @@
     - [ ] K1 (b): =NodejsInterpreter::Auto= (=crates/ah-core/src/nodejs_interpreter.rs=) and =ah ask= use the app's bundled runtime and never the Electron executable; the release's Node.js probe evidence for PKG-AREQ5 is taken again on the DMG's app.
     - [ ] K1 (b): the native addons in the workflows' dependencies are listed, to settle whether the runtime's entitlements need disable-library-validation (PKG-AREQ11 keeps library validation on).
     - [ ] A macOS release job passes "Check bundled claude-code-acp (app)".
+    - [ ] When Agent Harbor's own Electron ships ah-node (AHE plan), the separate runtime, its entitlements file and its staging are removed, and PKG-AREQ11 is superseded.
 
 *** Spec Changes
     - spec: specs/Packaging.md
       sections: PKG-AREQ11 (new); PKG-AREQ5 (amendment note); PKG-AREQ7 (Observed by); PKG-AREQ8 item 9; macOS App Bundle Structure (the automatic Node.js choice, the layout and "Bundled AI agents"); Entitlements ("Bundled Node.js runtime")
       summary: K1 (b) replaces K1 (a). The macOS app runs its Node.js programs (claude-code-acp and the ah-lib workflows) on a bundled, separately signed official Node.js 24 runtime with only the V8 entitlements and its own signing identifier, which the key-custody service does not accept; it never runs its Electron executable as Node.js, whose RunAsNode fuse stays off. PKG-AREQ5's evidence came from a bundle without fuses, so the DMG's app never passed its probe; the workflows move to the bundled runtime. PKG-AREQ7's Observed by reads the Electron version from the framework's Info.plist instead of running Electron as Node.js.
       commits: (this change)
-      approval: proposed 2026-12-05, pending operator approval (on the Sensitive-Data-Sources owner's decision of 2026-11-25, relayed by voice-mgr)
+      approval: proposed 2026-12-05, pending operator approval (on the Sensitive-Data-Sources owner's decision of 2026-11-25, relayed by voice-mgr). Interim by the operator's decision of 2026-12-06 (ZK): Agent Harbor's own Electron (AHE plan) replaces the separate runtime with its ah-node gate; Computer-Use.md § Electron Node.js Runtime is aligned in the same change, as the operator agreed (2026-12-06).
     - spec: specs/Packaging.md
       sections: macOS App Bundle Structure (the layout and "Bundled AI agents"); Entitlements ("Bundled Claude Code"); PKG-AREQ8 item 9
       summary: Records K1 (a) and how it is built. Amendments where the decision was silent: the bundle runs the pinned claude-code-default (the executable the Nix wrapper names), not the SDK's own per-platform Claude Code, which is left out; the launcher sets CLAUDE_CODE_EXECUTABLE, DISABLE_AUTOUPDATER and DISABLE_INSTALLATION_CHECKS as the Nix wrappers do; a bootstrap removes ELECTRON_RUN_AS_NODE before the adapter runs; the bundled Claude Code is signed with the five entitlements upstream signs it with; the adapter's terminal-auth _meta methods name the app's executable and would open the app (Agent Harbor does not run them).
