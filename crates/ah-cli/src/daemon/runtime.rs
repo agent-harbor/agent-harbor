@@ -2306,9 +2306,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         record_queue_location(&daemon_db_path, hub_database.is_single_owner_postgres());
 
         // Account limits (AL1): import the accounts.toml usage snapshot into
-        // the daemon database's limit store, in the background. Idempotent,
-        // so it runs on every start; it never fails the daemon.
-        crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
+        // the hub database's limit store (PostgreSQL on a single-owner
+        // PostgreSQL hub, never the per-host file there; FHA-M4), in the
+        // background. Idempotent, so it runs on every start; it never fails
+        // the daemon.
+        crate::daemon::account_limits_import::spawn_legacy_import(hub_database.clone());
 
         startup.step("marking stale persisted sessions interrupted");
         if let Some(live_runners) = startup_reconciliation.as_ref() {

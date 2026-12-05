@@ -24,16 +24,21 @@
 //! serves on, and `accounts.toml` is only changed after the store recorded
 //! the snapshots.
 
-use std::path::{Path, PathBuf};
-
 use anyhow::{Context as _, Result};
 use tracing::{debug, info, warn};
 
-/// Run the import in the background against the daemon database at
-/// `database_path`. The returned task never fails.
-pub fn spawn_legacy_import(database_path: PathBuf) -> tokio::task::JoinHandle<()> {
+/// Run the import in the background against the hub's own database, as
+/// `database` resolves it: the daemon's SQLite file, or on a hub in the
+/// single-owner PostgreSQL mode the hub's PostgreSQL database, which holds the
+/// account limits store there (FHA-M4; `specs/Auto-Daemonization.md` § "Work
+/// that runs once per host"), so the per-host file is never opened for it.
+/// The import is idempotent, so every replica of a hub may run it. The
+/// returned task never fails.
+pub fn spawn_legacy_import(
+    database: crate::daemon::hub_database::HubDatabase,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        match run_legacy_import(&database_path).await {
+        match run_legacy_import(&database).await {
             Ok(Some(report)) => info!(
                 windows_recorded = report.windows_recorded,
                 windows_already_recorded = report.windows_already_recorded,
@@ -101,7 +106,9 @@ struct LegacyImportReport {
 /// Read the registry this daemon's configuration names, record its snapshot
 /// as observations of this device, then remove the recorded snapshots from
 /// `accounts.toml`. `None` when there is nothing to import.
-async fn run_legacy_import(database_path: &Path) -> Result<Option<LegacyImportReport>> {
+async fn run_legacy_import(
+    hub_database: &crate::daemon::hub_database::HubDatabase,
+) -> Result<Option<LegacyImportReport>> {
     let config = crate::config::load_config(None, None, None)
         .context("load configuration for the account limits import")?;
     let credentials = credentials_config_of(&config)?;
@@ -115,10 +122,11 @@ async fn run_legacy_import(database_path: &Path) -> Result<Option<LegacyImportRe
         return Ok(None);
     }
 
-    let database = ah_local_db::Database::open_sqlite_path(database_path, &Default::default())
+    let database = hub_database
+        .open()
         .await
-        .with_context(|| format!("open the daemon database at {}", database_path.display()))?;
-    let store = ah_local_db::AccountLimitStore::new(database.pool());
+        .with_context(|| format!("open the hub database ({})", hub_database.redacted_url()))?;
+    let store = ah_local_db::AccountLimitStore::for_database(&database);
     let report = store
         .record_import(
             ah_local_db::DEFAULT_TENANT_ID,

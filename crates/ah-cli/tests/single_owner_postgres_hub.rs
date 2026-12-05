@@ -1064,6 +1064,132 @@ fn hit_titles(body: &Value) -> Vec<String> {
 /// hub's own writers do; the routes read it back. Only the `session-history`
 /// source is read through the routes, the one an owner credential reads with
 /// no data-source grant.
+/// A registry whose one account carries the `accounts.toml` usage snapshot the
+/// daemon's start imports (milestone AL1).
+const LEGACY_ACCOUNTS_TOML: &str = r#"
+[[accounts]]
+name = "work-a"
+agent = "Claude"
+aliases = []
+encrypted = false
+created = "2026-06-18T00:00:00Z"
+last_used = "2026-06-18T00:00:00Z"
+status = "active"
+
+[accounts.telemetry]
+last-verified = "2026-06-19T06:00:00Z"
+last-verify-result = "success"
+consecutive-failures = 0
+plan-tier = "max"
+
+[accounts.telemetry.rate-limits]
+requests-used = 45
+requests-limit = 50
+requests-remaining = 5
+reset-at = "2026-06-19T12:00:00Z"
+window-seconds = 18000
+observed-at = "2026-06-19T07:00:00Z"
+usage-percent = 90
+"#;
+
+/// FHA-M4 (`specs/Auto-Daemonization.md` § "Work that runs once per host"):
+/// on a hub in the single-owner PostgreSQL mode, the start's import of the
+/// `accounts.toml` usage snapshot records into the hub's PostgreSQL account
+/// limits store, never the per-host SQLite file. A real `ah server start` on a
+/// real PostgreSQL, with a snapshot in its registry: the observations appear in
+/// PostgreSQL's `account_limit_observations`, and the per-host file, which other
+/// stores may still open in this mode, holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn postgres_mode_imports_the_accounts_snapshot_into_postgres() -> Result<()> {
+    let mut log = TestLog::create(
+        SUITE,
+        "postgres_mode_imports_the_accounts_snapshot_into_postgres",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+    let state_dir = root.join("hub-state");
+    let runtime_dir = root.join("hub-run");
+    let database = HubDatabase::create().await?;
+    log.record(format!("hub database {}", database.name));
+    // The hub's registry: `AH_HOME` is the hub's home, and the registry is
+    // `$AH_HOME/credentials/accounts.toml`.
+    let credentials = root.join("server-home").join("credentials");
+    std::fs::create_dir_all(&credentials).context("create the credentials dir")?;
+    std::fs::write(credentials.join("accounts.toml"), LEGACY_ACCOUNTS_TOML)
+        .context("write accounts.toml")?;
+
+    let init = run_bootstrap_token(&root, &state_dir, &runtime_dir, &["--init"])?;
+    assert!(
+        init.status.success(),
+        "--init: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let platform = start_platform_bootstrap_hub(
+        &root,
+        &mut log,
+        &BootstrapHub {
+            state_dir: &state_dir,
+            runtime_dir: &runtime_dir,
+            extra_env: &[("AH_HUB_POSTGRES_URL", database.url.as_str())],
+        },
+    )
+    .await
+    .with_context(|| format!("start the hub on PostgreSQL; database {}", database.name))?;
+
+    // The import runs in the background at start: wait for its rows.
+    let pg = database.pool().await?;
+    let started = std::time::Instant::now();
+    let mut observations = 0i64;
+    while started.elapsed() < Duration::from_secs(60) {
+        observations = sqlx::query("SELECT count(*) FROM account_limit_observations")
+            .fetch_one(&pg)
+            .await?
+            .try_get(0)?;
+        if observations > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    pg.close().await;
+    log.record(format!("observations in PostgreSQL: {observations}"));
+    assert!(
+        observations > 0,
+        "the snapshot's observations are in the hub's PostgreSQL {}",
+        log.context()
+    );
+
+    // The per-host file holds none of them (it may exist for other stores
+    // until FHA-M4's read-only state directory round).
+    if platform.db_path.exists() {
+        let sqlite = connect(&format!("sqlite:{}", platform.db_path.display())).await?;
+        let has_table: i64 = sqlx::query(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' \
+             AND name = 'account_limit_observations'",
+        )
+        .fetch_one(&sqlite)
+        .await?
+        .try_get(0)?;
+        if has_table == 1 {
+            let rows: i64 = sqlx::query("SELECT count(*) FROM account_limit_observations")
+                .fetch_one(&sqlite)
+                .await?
+                .try_get(0)?;
+            assert_eq!(
+                rows,
+                0,
+                "the import wrote the per-host file {}",
+                platform.db_path.display()
+            );
+        }
+        sqlite.close().await;
+    }
+
+    drop(platform);
+    database.drop_it().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
@@ -1262,10 +1388,16 @@ async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
         "a hub in PostgreSQL mode must open no history.sqlite; found {stray:?} {}",
         log.context()
     );
+    // The check looked in the right place: the hub's daemon writes its
+    // queue-location marker beside the per-host file's path. (That file
+    // itself need not exist: on a PostgreSQL hub no writer creates it for the
+    // registry, the limits or the ledger any more; FHA-M4.)
+    let marker = platform.db_path.with_file_name("queue-location");
     assert!(
-        platform.db_path.exists(),
-        "the per-host SQLite file is still there (the check looked in the right place): {}",
-        platform.db_path.display()
+        marker.exists(),
+        "the hub's queue-location marker is beside the per-host file's path (the check looked \
+         in the right place): {}",
+        marker.display()
     );
 
     db.pool().close().await;
