@@ -1353,7 +1353,16 @@ fn manager_feed_cli_args_in(
     // The proxy's feed stage, in the launcher's own options, then the Claude
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
-    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    let mut args = Vec::new();
+    // A baseline launched from the command line (its launch configuration,
+    // `ah manager tui`) keeps its conversation in the launching user's own
+    // home (`--home-isolation host`), so each fork of it runs there too, or
+    // Claude Code finds no conversation to resume. The host's own baseline
+    // and its forks stay in the AH-managed agent home they share.
+    if launch.launch_config.is_some() {
+        args.extend(["--home-isolation".to_string(), "host".to_string()]);
+    }
+    args.extend(["--manager-feed".to_string(), serde_json::to_string(&spec)?]);
     args.extend(
         launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
     );

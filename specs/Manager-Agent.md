@@ -1867,7 +1867,11 @@ without executor selection: a resume or a fork finds the baseline's transcript o
 on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
 default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
 one fails the launch, naming the part
-(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
+carries a launch configuration runs in the launching user's own home
+(`--home-isolation host`, `manager_feed_cli_args`), where the command-line launch
+keeps the conversation, so each fork the host starts resumes it there; the host's
+own baseline and its forks run in the AH-managed agent home they share.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
