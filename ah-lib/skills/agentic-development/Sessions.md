@@ -19,7 +19,14 @@ against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (abo
 **649 ms across eight filesystem operations.** A `git worktree` of the same
 repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So do not ration concurrency. Where you would run one subagent and serialize:
+So on a copy-on-write provider, do not ration concurrency for the disk's sake.
+`ah branch create` reports the provider it chose and the working copy it gave you
+(`provider` and `working_copy` under `--json`); a provider without copy-on-write,
+such as Git, gives a `worktree` even when you asked for `cow-overlay`, and then
+every branch costs a full checkout. Inference does not get cheaper either way:
+sessions on accounts that share one subscription share its rate limit
+([Liveness and Failure Modes](Liveness-And-Failure-Modes.md#distinguish-the-failure-modes)).
+Within those limits, where you would run one subagent and serialize:
 
 - **Try competing approaches at once** — two implementations of one change in two
   branches, compared when both finish.
