@@ -229,6 +229,21 @@ skills = true
   registered only while the Extension's enablement comes from configured-tier
   layers alone; an Extension a checkout's own configuration enables contributes
   no materializer.
+- **`[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]`**
+  carry [Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)
+  items: a slash command, a scoped instruction rule, a custom subagent and a
+  lifecycle hook. Each entry has the fields of the configuration key it
+  mirrors (`agent-config.commands.<name>`, `agent-config.rules.<name>`,
+  `agent-config.subagents.<name>`, `[[agent-config.hooks]]`), spelled
+  `snake_case`, plus its `name` (a hook's `id`); a template or prompt may come
+  from an Extension-relative file (`prompt_file`, `file`). The same validation
+  as the configuration's applies (name syntax, the template grammar, neutral
+  tool names, hook matchers). They derive `affects_sessions = true`. A
+  `[[hooks]]` entry, and a `[[commands]]` entry whose template may run a shell
+  command (`!{…}` inline, or a `prompt_file` the manifest check cannot read),
+  are code-bearing and derive the `privileged` warning. The configuration's
+  item of the same name shadows an Extension's, and the launch report names
+  the Extension.
 - **`[[options]]`** is the typed options schema (below); values
   interpolate into any piece via `${options.<key>}`.
 - **`superseded_by`** is an optional author-side deprecation pointer to a
@@ -244,10 +259,11 @@ An Extension's configuration keys are `extensions.<name>.*`, in the same table
 as the `[extensions]` section's own keys. The section's keys are therefore
 **reserved names** that no Extension may take:
 
-| Reserved name | The section key it would collide with                                                 |
-| ------------- | ------------------------------------------------------------------------------------- |
-| `default`     | `extensions.default`, the default-set list                                            |
-| `trust`       | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`) |
+| Reserved name  | The section key it would collide with                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default`      | `extensions.default`, the default-set list                                                                                                                                                                          |
+| `trust`        | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`)                                                                                                                               |
+| `agent-config` | the implicit Extension the `[agent-config]` configuration section becomes at launch ([Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)) |
 
 A name must also be one key segment, so it may not contain `.`. The manifest
 validator refuses a reserved or dotted `name` wherever a manifest is
@@ -1250,6 +1266,15 @@ The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
 that cannot host a piece yields an honest _unsupported_ result, surfaced
 to the user, never a silent no-op.
+
+The Shared Agent Configuration pieces (`[[commands]]`, `[[instructions]]`,
+`[[subagents]]`, `[[hooks]]`) are translated with the implicit `agent-config`
+Extension by `ah_agents::agent_config`, one module per concept, under the
+delivery rules and capability facets of
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go);
+each launch reports them in its launch report. Commands have emitters
+([Commands.md](Shared-Agent-Configuration/Commands.md)); the other three are
+reported `unsupported` until their milestones add them.
 
 ## Site packs (SITE-AREQ1–SITE-AREQ6)
 

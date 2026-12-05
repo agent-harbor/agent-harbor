@@ -386,8 +386,8 @@ pub trait ChatHistoryProvider: ChatCapabilities {
 
     /// Load a specific chat by ID
     ///
-    /// Returns a ChatSession bound to `page`; while it lives, the chat
-    /// operations on that page go through it.
+    /// Returns a ChatSession bound to `page`, which holds the page while it
+    /// lives (see `ChatSession`).
     async fn load_chat(
         &self,
         page: &Page,
@@ -495,11 +495,19 @@ pub struct ChatSummary {
 /// A loaded chat session with message access.
 ///
 /// A session is bound to the page it was opened on: it keeps that page's
-/// handle, and its operations take no other page. Navigation and submission on
-/// that page are serialized through the session while it lives. Before every
-/// operation the session checks that the page still shows its conversation
-/// (the page URL resolves to `id` on `service_id`, and the signed-in account is
-/// `account`), and fails with `ChatError::ConversationMismatch` otherwise; it
+/// handle, and its operations take no other page. Proposed: a page has at most one live
+/// session, and the session holds the page until it is dropped: `load_chat` or
+/// `new_chat` on a held page, and every `ChatInterface` or
+/// `ChatHistoryProvider` operation on it that does not come through its
+/// session, fails with `ChatError::PageInUse` and leaves the page as it was.
+/// The hold belongs to the page, not to the adapter instance or the caller, so
+/// two adapters or two callers sharing one page are refused the same way. A
+/// caller that needs two conversations at once opens a page for each.
+/// Before every operation the session checks that the page still shows its
+/// conversation (the page URL resolves to `id` on `service_id`, and the
+/// signed-in account is `account`, the account identifier `verifyLogin`
+/// reports; see [Agent-Browser-Profiles.md § Login Acquisition Workflow, "The expected account"](../../../specs/Agent-Browsers/Agent-Browser-Profiles.md#login-acquisition-workflow)),
+/// and fails with `ChatError::ConversationMismatch` otherwise; it
 /// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
 /// submission is acknowledged; the session then adopts the conversation ID the
 /// service assigns and checks it from then on.
@@ -1073,6 +1081,10 @@ pub enum ChatError {
     #[error("Navigation failed: {url}")]
     NavigationFailed { url: String },
 
+    /// The page is held by another live `ChatSession`
+    #[error("Page is held by another chat session")]
+    PageInUse,
+
     #[error("Page shows {found:?}, not this session's conversation {expected:?}")]
     ConversationMismatch { expected: Option<String>, found: Option<String> },
 
@@ -1113,7 +1125,13 @@ Each implementation must provide:
    - navigation to another conversation, or a different signed-in account,
      during streaming: the stream ends with `ConversationMismatch`;
    - a signed-out page during streaming: `Failed`;
-   - two consecutive submissions: each stream carries only its own turn.
+   - two consecutive submissions: each stream carries only its own turn;
+   - a second session opened on a page a live session holds, and a
+     `ChatInterface` call on that page from outside the session, each while
+     the first session's response streams: both fail with `PageInUse`, the
+     page is unchanged, and the first stream carries only its own turn to
+     `Completed`; after the first session is dropped, a new session opens on
+     the page.
 
 See individual service design documents for specific test requirements. A
 service's streaming milestone is complete only when its adapter passes the
