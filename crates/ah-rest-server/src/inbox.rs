@@ -768,6 +768,12 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::LoginRequest => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
+        // An AREQ approval does not stop the agent: like an async feedback
+        // request, it never hides a wait that does.
+        ah_inbox::InboxItemKind::AreqApproval => 0,
+        ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
+            3
+        }
     }
 }
 
@@ -1737,6 +1743,9 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
+        ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
+        ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
+        ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
     }
 }
 
@@ -1808,6 +1817,11 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         manager: context.manager,
         manager_role: context.manager_role,
         manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1821,6 +1835,9 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
+        InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
+        InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
+        InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
     }
 }
 

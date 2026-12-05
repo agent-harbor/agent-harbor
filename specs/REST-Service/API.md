@@ -3016,12 +3016,15 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request`, `approval_request`, `async_feedback` or
-  `budget_approval_required`. A blocked question carries its text as
+  `login_request`, `approval_request`, `async_feedback`,
+  `budget_approval_required`, `security_approval`, `areq_approval` or
+  `interactive_command`. A blocked question carries its text as
   `question`; an approval request its step's summary.
-- ☐ Proposed (2026-12-03, not built;
+- ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
-  three more kinds, each with its own block.
+  three more kinds, each with its own block. The kinds and their blocks are
+  in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
+  `.command`), but no server lists an item of them yet.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
@@ -3068,7 +3071,12 @@ and `project_id` query filters.
   `sources` and, for `reframed`, `reframedRequestId`
   ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
-  `reframes` naming it.
+  `reframes` naming it. The field is in the contract
+  (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
+  server fills it yet.
+- ☐ Proposed (2026-12-04, the inbox page's ended-turn card in WebUI-PRD.md; the field is in the contract, no
+  server fills it yet): `lastMessage`, on an `ended_turn` item, the agent's
+  last message of the turn, bounded, which the inbox page's card shows.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `managerComposing`: a Manager is composing an answer for the item now
