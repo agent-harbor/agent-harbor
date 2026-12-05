@@ -2895,6 +2895,71 @@ fn non_empty(value: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// FHA-M4 (ra-cli-start's review of the SessionWrite step): a `--detach`
+    /// launch on a hub whose state is in PostgreSQL, with no daemon
+    /// answering, does not wait for its registry writes. Its registration
+    /// ([`register_launch_session`]) and the owner pid it records once the
+    /// child runs both queue in order off the launch path, so the launch
+    /// returns long before the queue's 60 s deadline, and nothing makes
+    /// `daemon.sqlite`. The daemon database and pid file are a temporary
+    /// directory's, through the variables the daemon resolves them from.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_detached_launch_on_a_hub_with_no_daemon_does_not_wait_for_its_writes() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        let saved: Vec<(&str, Option<String>)> = [
+            "AH_DAEMON_DB_PATH",
+            "AH_DAEMON_PID_FILE",
+            "AH_HUB_POSTGRES_URL",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var(name).ok()))
+        .collect();
+        // SAFETY: `serial(env)`, and nextest runs each test in its own process.
+        unsafe {
+            std::env::set_var("AH_DAEMON_DB_PATH", &database);
+            std::env::set_var("AH_DAEMON_PID_FILE", dir.path().join("no-daemon.pid"));
+            std::env::remove_var("AH_HUB_POSTGRES_URL");
+        }
+        let launch = LaunchSession {
+            unit: "claude",
+            summary: "detached hub launch".to_string(),
+            repo_root: Some(dir.path().to_path_buf()),
+            agent: Some(AgentSoftware::Claude),
+            branch: None,
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: None,
+            manager: None,
+        };
+        let started = std::time::Instant::now();
+        let registration =
+            register_launch_session(&launch, "ses-detach-hub", DETACHED_LAUNCH_ROLE, false)
+                .await
+                .expect("the launch goes on");
+        if let Some(sessions) = registration.registered() {
+            sessions.record_owner_pid(std::process::id()).await;
+        }
+        let took = started.elapsed();
+        for (name, value) in saved {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(
+            took < Duration::from_secs(10),
+            "the launch waited {took:?} for a daemon that is not there"
+        );
+        assert!(!database.exists(), "the launch made {}", database.display());
+    }
+
     /// The viewer pane's place, as tmux prints it, is recorded whole; a line
     /// without a pane id records nothing.
     #[test]

@@ -73,7 +73,7 @@ impl HubDatabase {
             return Ok(Self::Sqlite { path: sqlite_path });
         }
         match lookup(HUB_POSTGRES_URL_ENV) {
-            None => Ok(Self::Sqlite { path: sqlite_path }),
+            None => unreachable!("selects_single_owner_postgres found {HUB_POSTGRES_URL_ENV} set"),
             Some(raw) => {
                 let url = raw.trim();
                 if url.is_empty() {

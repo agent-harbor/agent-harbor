@@ -1449,7 +1449,26 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     result
 }
 
+/// Whether this start selects a hub whose state is in PostgreSQL, by the one
+/// predicate every writer with no daemon asks too
+/// (`ah_domain_types::hub_mode::selects_single_owner_postgres`). A selector
+/// that is set but cannot be honoured is an error, not SQLite mode: the start
+/// stops before anything opens `daemon.sqlite` or touches the queue-location
+/// marker (FHA-M4; ra-cli-start's review of the SessionWrite step).
+fn selected_postgres_hub(lookup: impl Fn(&str) -> Option<String>, database: &Path) -> Result<bool> {
+    if !ah_domain_types::hub_mode::selects_single_owner_postgres(&lookup) {
+        return Ok(false);
+    }
+    super::hub_database::HubDatabase::from_lookup(lookup, database.to_path_buf())
+        .context("resolving the hub database")?;
+    Ok(true)
+}
+
 async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
+    // FHA-M4: a hub selection that cannot be honoured stops the start before
+    // anything below opens the daemon database or rewrites the marker.
+    let postgres_hub_selected =
+        selected_postgres_hub(|name| std::env::var(name).ok(), &opened_daemon_database())?;
     // Install shutdown handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
     // SIGTERM to the test process within ~40 ms of spawning the daemon,
@@ -2111,9 +2130,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let hub_registry: Option<Option<ah_local_db::Database>>;
     let (rest_endpoint, rest_join, rest_started_at, credential_minters, hub_queue) = if no_rest {
         // No server, so no store: on a PostgreSQL hub the queue is not open.
-        let postgres_hub =
-            super::hub_database::HubDatabase::from_process_env(opened_daemon_database())
-                .is_ok_and(|hub| hub.is_single_owner_postgres());
+        let postgres_hub = postgres_hub_selected;
         record_queue_location(&opened_daemon_database(), postgres_hub);
         hub_registry = postgres_hub.then_some(None);
         (None, None, None, None, postgres_hub.then_some(None))
@@ -5415,6 +5432,86 @@ mod reconciliation_logging_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FHA-M4 (ra-cli-start's review): a daemon started without its REST
+    /// server, with the hub selector set to something it cannot use, stops
+    /// the start: it does not come up on SQLite, makes no `daemon.sqlite`, and
+    /// leaves the hub's queue-location marker as it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial(env)]
+    async fn a_hub_selector_it_cannot_use_stops_a_start_without_rest() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let database = dir.path().join("daemon.sqlite");
+        ah_notification_routing::queue_location::write_postgres(&database, "hub-test")
+            .expect("the hub's marker");
+        let marker = ah_notification_routing::queue_location::marker_path(&database);
+        let before = std::fs::read(&marker).expect("read the marker");
+        let saved: Vec<(&str, Option<String>)> = ["AH_DAEMON_DB_PATH", "AH_HUB_POSTGRES_URL"]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
+        // SAFETY: `serial(env)`, and nextest runs each test in its own process.
+        unsafe {
+            std::env::set_var("AH_DAEMON_DB_PATH", &database);
+            std::env::set_var("AH_HUB_POSTGRES_URL", "not a url");
+        }
+        let serve = crate::daemon::ServeArgs {
+            idle_timeout: Some(60),
+            daemon_child: false,
+            pid_file: Some(dir.path().join("daemon.pid")),
+            control_sock: Some(dir.path().join("control.sock")),
+            rest_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port: None,
+            no_rest: true,
+            webui_pid_file: None,
+            acp_sock: None,
+            no_acp: true,
+            task_manager_sock: Some(dir.path().join("task-manager.sock")),
+            no_recording: false,
+            recordings_dir: Some(dir.path().join("recordings")),
+            remote_server: None,
+            target_tokens_per_sec: None,
+            upgrade_from: None,
+        };
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), serve.run()).await;
+        for (name, value) in saved {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "the start was not stopped: {outcome:?}"
+        );
+        assert!(!database.exists(), "the start made {}", database.display());
+        assert_eq!(
+            std::fs::read(&marker).expect("the marker is still there"),
+            before,
+            "the start rewrote the marker"
+        );
+    }
+
+    #[test]
+    fn the_hub_selection_is_the_writers_predicate_and_must_be_usable() {
+        let path = Path::new("/state/daemon.sqlite");
+        let with = |value: &'static str| {
+            move |name: &str| {
+                (name == ah_domain_types::hub_mode::HUB_POSTGRES_URL_ENV).then(|| value.to_string())
+            }
+        };
+        assert!(!selected_postgres_hub(|_| None, path).expect("unset"));
+        assert!(selected_postgres_hub(with("postgresql:///hub"), path).expect("a URL"));
+        for unusable in ["", "not a url"] {
+            assert!(
+                selected_postgres_hub(with(unusable), path).is_err(),
+                "{unusable:?}"
+            );
+        }
+    }
 
     fn assert_send<T: Send>(_: T) {}
 

@@ -111,45 +111,55 @@ struct OnHub {
 static HUB_WAIT_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl OnHub {
-    async fn retry(
+    /// `op` through the daemon, retried with backoff until `deadline_at`:
+    /// the daemon's reply, or `Err` with why it was not performed.
+    async fn retry_until(
         &self,
         route: &SessionWriteRoute,
         run_id: &str,
         reviewers: &[String],
         wait: Option<u64>,
         op: SessionOp,
-    ) -> SessionWriteReply {
-        if !HUB_WAIT_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            warn!(
-                component = "ah-cli",
-                operation = "run_sessions",
-                "no daemon performs the session registry's writes, and {}; retrying for up to \
-                 {:?} rather than writing daemon.sqlite",
-                self.why,
-                self.deadline
-            );
-        }
-        let started = std::time::Instant::now();
+        deadline_at: std::time::Instant,
+    ) -> Result<SessionWriteReply, String> {
         let mut pause = HUB_RETRY_FIRST;
         loop {
-            let left = self.deadline.saturating_sub(started.elapsed());
+            match route.call(run_id, reviewers, wait, op.clone()).await {
+                Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
+                Ok(reply) => return Ok(reply),
+            }
+            let left = deadline_at.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
-                return SessionWriteReply::Failed {
-                    message: format!(
-                        "no daemon performed the write within {:?}, and {}, so it is not \
-                         written to daemon.sqlite",
-                        self.deadline, self.why
-                    ),
-                };
+                return Err(format!(
+                    "no daemon performed it within {:?}, and {}, so it is not written to \
+                     daemon.sqlite",
+                    self.deadline, self.why
+                ));
             }
             tokio::time::sleep(pause.min(left)).await;
             pause = (pause * 2).min(HUB_RETRY_MAX);
-            match route.call(run_id, reviewers, wait, op.clone()).await {
-                Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
-                Ok(reply) => return reply,
-            }
         }
     }
+}
+
+/// A write a registry handle on a hub queued for the daemon ([`OnHub`]).
+struct QueuedWrite {
+    op: SessionOp,
+    reviewers: Vec<String>,
+    wait: Option<u64>,
+}
+
+/// Whether `op` asks for an answer rather than recording something: a query
+/// cannot wait in a queue, so on a hub with no daemon it fails at once.
+fn is_query(op: &SessionOp) -> bool {
+    matches!(
+        op,
+        SessionOp::Hello
+            | SessionOp::RunStatus
+            | SessionOp::RunPriority
+            | SessionOp::SpawnedBy
+            | SessionOp::RefuseAHeldName { .. }
+    )
 }
 
 /// The status a run's session row carries while it is going.
@@ -230,6 +240,10 @@ pub struct RunSessions {
     /// marker cannot be used: no daemon answering never sends this handle to
     /// `daemon.sqlite`. It retries the daemon instead ([`OnHub`]).
     on_hub: Option<OnHub>,
+    /// On a hub with no daemon answering, this handle's writes in order: one
+    /// background task performs them when the daemon answers, within one
+    /// deadline from the first ([`Self::queue_on_hub`]).
+    hub_queue: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<QueuedWrite>>>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -650,66 +664,10 @@ impl RunSessions {
         let op = SessionOp::TryRegisterLaunch {
             descriptor: LaunchWire::from(descriptor),
         };
-        if let (Some(on_hub), Some(route)) = (&self.on_hub, &self.route) {
-            return self.register_launch_on_hub(on_hub, route, op, descriptor).await;
-        }
         match self.routed(op).await {
             Some(reply) => Self::settle_result(reply),
             None => self.try_register_launch_direct(descriptor).await,
         }
-    }
-
-    /// [`Self::try_register_launch`] on a hub: one request to the daemon, and
-    /// when none answers, the retry runs in the background so the launch does
-    /// not wait for it (`specs/Auto-Daemonization.md` § "Work that runs once
-    /// per host"). The row arrives when the daemon does, within the retry's
-    /// deadline, or not at all, with a warning; a `--name` is then not
-    /// checked, and the launch is told so. In a process that exits first (a
-    /// `--detach` launcher), the retry ends with it.
-    async fn register_launch_on_hub(
-        &self,
-        on_hub: &OnHub,
-        route: &SessionWriteRoute,
-        op: SessionOp,
-        descriptor: &LaunchRunDescriptor<'_>,
-    ) -> anyhow::Result<()> {
-        let reviewers = self.reviewers.lock().map(|known| (*known).clone()).unwrap_or_default();
-        let wait = self
-            .launch_baseline_wait
-            .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
-        match route.call(&self.run_id, &reviewers, wait, op.clone()).await {
-            Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
-            Ok(reply) => return Self::settle_result(reply),
-        }
-        warn!(
-            component = "ah-cli",
-            operation = "run_sessions",
-            session_id = %self.run_id,
-            "no daemon answers, and {}; the launch goes on, and its session row is recorded \
-             when the daemon answers (within {:?}){}",
-            on_hub.why,
-            on_hub.deadline,
-            descriptor
-                .name
-                .map(|requested| format!(
-                    "; its name {} is not checked or held until then",
-                    requested.name
-                ))
-                .unwrap_or_default()
-        );
-        let (on_hub, route, run_id) = (on_hub.clone(), route.clone(), self.run_id.clone());
-        tokio::spawn(async move {
-            let reply = on_hub.retry(&route, &run_id, &reviewers, wait, op).await;
-            if let Err(error) = Self::settle_result(reply) {
-                warn!(
-                    component = "ah-cli",
-                    operation = "run_sessions",
-                    session_id = %run_id,
-                    "the launch's session row was not recorded: {error:#}"
-                );
-            }
-        });
-        Ok(())
     }
 
     /// [`Self::register_launch`] for a launch that must not start when its
@@ -2621,6 +2579,7 @@ impl RunSessions {
             pending_baselines: std::sync::Mutex::default(),
             launch_baseline_wait: None,
             on_hub: None,
+            hub_queue: std::sync::Mutex::new(None),
         }
     }
 
@@ -2665,6 +2624,128 @@ impl RunSessions {
         self.db.get().expect("a direct write runs only after `routed` opened the pool")
     }
 
+    /// [`Self::routed`] on a hub ([`OnHub`]): never the file, and never a wait
+    /// on the caller's path. The daemon is asked once. When it does not
+    /// perform the request, a query fails at once and a write joins this
+    /// handle's queue ([`Self::queue_on_hub`]), answered `Done` now. Once a
+    /// write is queued, every later write queues behind it without asking
+    /// the daemon first, so none overtakes another (an owner pid before the
+    /// row that holds it).
+    async fn routed_on_hub(
+        &self,
+        on_hub: &OnHub,
+        route: &SessionWriteRoute,
+        reviewers: Vec<String>,
+        wait: Option<u64>,
+        op: SessionOp,
+    ) -> SessionWriteReply {
+        let queued = self.hub_queue.lock().map(|queue| queue.is_some()).unwrap_or(false);
+        if !queued || is_query(&op) {
+            match route.call(&self.run_id, &reviewers, wait, op.clone()).await {
+                Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
+                Ok(reply) => return reply,
+            }
+        }
+        if is_query(&op) {
+            return SessionWriteReply::Failed {
+                message: format!("no daemon answers, and {}", on_hub.why),
+            };
+        }
+        self.queue_on_hub(on_hub, route, reviewers, wait, op);
+        SessionWriteReply::Done
+    }
+
+    /// Queue `op` behind this handle's earlier writes on a hub with no daemon
+    /// answering (`specs/Auto-Daemonization.md` § "Work that runs once per
+    /// host"). The first write starts one background task that performs them
+    /// in order when the daemon answers, all within one deadline. When the
+    /// deadline passes the remaining writes are dropped with one warning; when
+    /// this process exits first (a `--detach` launcher), they are dropped with
+    /// it, which the warning given when the first was queued says.
+    fn queue_on_hub(
+        &self,
+        on_hub: &OnHub,
+        route: &SessionWriteRoute,
+        reviewers: Vec<String>,
+        wait: Option<u64>,
+        op: SessionOp,
+    ) {
+        if let SessionOp::TryRegisterLaunch { descriptor } = &op {
+            if let Some(requested) = &descriptor.name {
+                warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    session_id = %self.run_id,
+                    "the session's name {} is not checked or held until the daemon records the \
+                     session",
+                    requested.name
+                );
+            }
+        }
+        let Ok(mut queue) = self.hub_queue.lock() else {
+            return;
+        };
+        let sender = queue.get_or_insert_with(|| {
+            if !HUB_WAIT_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "no daemon performs the session registry's writes, and {}; they are queued \
+                     in order and performed when the daemon answers, within {:?}, and dropped \
+                     if this process exits first",
+                    on_hub.why,
+                    on_hub.deadline
+                );
+            }
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<QueuedWrite>();
+            let (on_hub, route, run_id) = (on_hub.clone(), route.clone(), self.run_id.clone());
+            tokio::spawn(async move {
+                let deadline_at = std::time::Instant::now() + on_hub.deadline;
+                while let Some(write) = receiver.recv().await {
+                    match on_hub
+                        .retry_until(
+                            &route,
+                            &run_id,
+                            &write.reviewers,
+                            write.wait,
+                            write.op,
+                            deadline_at,
+                        )
+                        .await
+                    {
+                        Ok(SessionWriteReply::Done) => {}
+                        Ok(reply) => warn!(
+                            component = "ah-cli",
+                            operation = "run_sessions",
+                            session_id = %run_id,
+                            "a queued session-registry write was not performed: {reply:?}"
+                        ),
+                        Err(why) => {
+                            receiver.close();
+                            let mut dropped = 1usize;
+                            while receiver.try_recv().is_ok() {
+                                dropped += 1;
+                            }
+                            warn!(
+                                component = "ah-cli",
+                                operation = "run_sessions",
+                                session_id = %run_id,
+                                "{dropped} queued session-registry write(s) dropped: {why}"
+                            );
+                            return;
+                        }
+                    }
+                }
+            });
+            sender
+        });
+        let _ = sender.send(QueuedWrite {
+            op,
+            reviewers,
+            wait,
+        });
+    }
+
     /// Try to have the daemon perform `op`. `Some(reply)`: the daemon did, or
     /// the file cannot be opened here either (a failure, which the caller
     /// reports as the direct path always did). `None`: no daemon performs it
@@ -2675,15 +2756,10 @@ impl RunSessions {
             let wait = self
                 .launch_baseline_wait
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
-            let first = route.call(&self.run_id, &reviewers, wait, op.clone()).await;
             if let Some(on_hub) = &self.on_hub {
-                return Some(match first {
-                    Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {
-                        on_hub.retry(route, &self.run_id, &reviewers, wait, op).await
-                    }
-                    Ok(reply) => reply,
-                });
+                return Some(self.routed_on_hub(on_hub, route, reviewers, wait, op).await);
             }
+            let first = route.call(&self.run_id, &reviewers, wait, op.clone()).await;
             match first {
                 Ok(SessionWriteReply::Unsupported { message }) => debug!(
                     component = "ah-cli",
@@ -4141,32 +4217,37 @@ mod tests {
     }
 
     /// FHA-M4: a registry handle on a hub whose state is in PostgreSQL, with
-    /// no daemon performing its writes, retries the daemon until its deadline
-    /// and then fails the write, and no write or read makes `daemon.sqlite`
-    /// (`specs/Auto-Daemonization.md` § "Work that runs once per host").
+    /// no daemon performing its writes, never waits on the caller's path: a
+    /// write is queued and answered at once, a query fails at once, and once
+    /// the queue's deadline passes its writes are dropped. No write or read
+    /// makes `daemon.sqlite` (`specs/Auto-Daemonization.md` § "Work that runs
+    /// once per host").
     #[tokio::test]
-    async fn on_a_hub_with_no_daemon_a_write_is_retried_then_fails_and_makes_no_file() {
+    async fn on_a_hub_with_no_daemon_writes_queue_queries_fail_fast_and_no_file_is_made() {
         let dir = tempfile::tempdir().expect("state directory");
         let path = dir.path().join("daemon.sqlite");
         ah_notification_routing::queue_location::write_postgres(&path, "hub-test")
             .expect("the hub's marker");
-        let deadline = Duration::from_secs(3);
+        let deadline = Duration::from_secs(2);
         let runs = RunSessions::with_database_path(&path, "run-hub")
             .await
             .expect("a handle, which opens nothing")
             .with_hub_deadline(deadline);
         let started = std::time::Instant::now();
+        runs.record_owner_pid(std::process::id()).await;
+        runs.record_owner_pid(std::process::id()).await;
         assert_eq!(
             runs.run_status().await,
             None,
-            "no daemon performed the read"
+            "no daemon answered the query"
         );
         assert!(
-            started.elapsed() >= deadline,
-            "the write was retried until its deadline: {:?}",
+            started.elapsed() < Duration::from_secs(1),
+            "the caller waited {:?}",
             started.elapsed()
         );
-        runs.record_owner_pid(std::process::id()).await;
+        // The queue gives up at its deadline and drops what it holds.
+        tokio::time::sleep(deadline + Duration::from_secs(1)).await;
         assert!(!path.exists(), "a write on a hub made {}", path.display());
         assert_eq!(
             std::fs::read_dir(dir.path()).expect("list").count(),
@@ -4176,8 +4257,9 @@ mod tests {
     }
 
     /// FHA-M4: a launch on a hub with no daemon answering does not wait for
-    /// its session row: the retry runs off the launch path, and the launch
-    /// returns long before its deadline, without making `daemon.sqlite`.
+    /// its session row, nor for the owner pid it records next: both queue, in
+    /// order, off the launch path, and the launch returns long before the
+    /// queue's deadline, without making `daemon.sqlite`.
     #[tokio::test]
     async fn a_launch_on_a_hub_with_no_daemon_returns_before_the_retry_deadline() {
         let dir = tempfile::tempdir().expect("state directory");
@@ -4194,6 +4276,9 @@ mod tests {
         runs.try_register_launch(&named_launch(dir.path(), &requested))
             .await
             .expect("the launch goes on");
+        // What a launch writes next queues behind its registration
+        // (`crate::detach`'s owner pid, `ah review`'s dispatch).
+        runs.record_owner_pid(std::process::id()).await;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "the launch waited {:?} for a daemon that is not there",
