@@ -522,13 +522,18 @@ pub struct ChatSummary {
 /// stream stops the observer on the page; it does not stop the service's
 /// generation. `messages` is the snapshot taken when the chat was loaded or by
 /// the last `refresh_messages`; a submission does not change it.
+///
+/// The fields the check compares against are private and fixed when the
+/// session is opened; `id` is set by the session alone, when it adopts the
+/// assigned conversation ID. A caller reads them through the accessors and
+/// cannot point an open session at another conversation or account.
 pub struct ChatSession {
-    pub id: Option<String>,
-    pub title: Option<String>,
-    pub service_id: String,
+    id: Option<String>,
+    title: Option<String>,
+    service_id: String,
     /// The provider account the session was opened under
-    pub account: String,
-    pub url: String,
+    account: String,
+    url: String,
     /// The page this session is bound to
     page: Page,
     /// Messages loaded from the chat
@@ -539,6 +544,26 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    pub fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    pub fn service_id(&self) -> &str {
+        &self.service_id
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
     /// Get loaded messages
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
