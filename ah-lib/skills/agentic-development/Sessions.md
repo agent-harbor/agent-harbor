@@ -28,7 +28,9 @@ So do not ration concurrency. Where you would run one subagent and serialize:
 - **Keep an experiment away from work you care about** — do anything that might
   ruin a workspace in a branch that is cheap to discard.
 
-The agent inside a branch cannot damage the live checkout. `--working-copy` picks
+What the agent writes through its branch never reaches the live checkout, and the
+default sandbox keeps it from reaching that checkout any other way; `--no-sandbox`
+gives up the second half. `--working-copy` picks
 the isolation: `cow-overlay` for the costs above where the provider supports it,
 `worktree` as the portable fallback. `--json` returns the id as `branch_id`.
 

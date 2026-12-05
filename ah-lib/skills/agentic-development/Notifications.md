@@ -14,7 +14,7 @@ have a detector behind them, and each covers less than its name suggests:
 
 | Kind                        | Published today when                                                                                                |
 | :-------------------------- | :------------------------------------------------------------------------------------------------------------------ |
-| `session.finished`          | an `ah review` run, or a detached launch, settles in a terminal state                                               |
+| `session.finished`          | an `ah review` run's work ends, or a detached launch settles in a terminal state                                    |
 | `session.slow`              | an `ah review` run passes its soft threshold — **only `ah review`**                                                 |
 | `issue.confirmed`           | a session below you runs `ah agent issue confirmed` ([Confirmed Issues](Confirmed-Issues.md))                       |
 | `workflow.milestone_landed` | a workflow you launched (`ah implement`) closes a milestone through `ah review milestone` / `ah milestone complete` |
@@ -67,8 +67,11 @@ launched session's own queue.
 - **Inside a session**, watch your own queue: `ah agent monitor` with no
   `--session`. Events about everything you launch arrive there.
 - **Outside a session**, watch the launched session:
-  `ah agent monitor --session <launched-id>`. Its stream ending is itself the
-  signal that the session ended.
+  `ah agent monitor --session <launched-id>`. Act on its `session.finished`
+  line. The stream ends later, when the session is terminal, and a run whose
+  teardown left resources held stays non-terminal until they are released
+  ([Observing Runs](Observing-Runs.md)), so waiting for the stream to end can
+  wait past the report that says how to release them.
 
 ## Who starts it
 
@@ -154,9 +157,14 @@ ah agent monitor --since <event-id>   # resume after an id you already processed
 ah agent monitor --database <path>    # the session's daemon database, when not the default
 ```
 
-`ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent it
-launches. In a session launched under a custom `AH_HOME`, the default database
-`ah agent monitor` opens is not the session's. Pass `--database` to name it.
+Your own monitor finds your queue through your launch. A sandboxed agent's monitor
+never opens the daemon database: it reads through the session-scoped endpoint its
+launch bound, else the daemon's session-queue route with the session's capability
+token. Outside a sandbox it opens the database your launch bound into your
+environment, if it bound one, else the default database. `ah agent start` removes
+`AH_HOME` and `AH_DAEMON_DB_PATH` from the agent it launches, so for a session
+launched under a custom `AH_HOME` the default database is not the session's: pass
+`--database` to name it.
 
 Inside a session, omit `--session`: it defaults to `AH_SESSION_ID`, which your
 launch exported. With neither, it refuses rather than guessing:
@@ -190,7 +198,7 @@ condition.
 The channel is **default-deny**: a kind is admitted only where a detector stands
 behind it. Every registered kind names its follow-up command in `follow_up`:
 
-- **`session.finished`** — a run you spawned reached a terminal state. Run the
+- **`session.finished`** — a run you spawned finished its work. Run the
   `ah session report <id>` it names ([Observing Runs](Observing-Runs.md)); do not
   hunt through panes or logs.
 - **`session.slow`** — an `ah review` run passed its soft threshold. A nudge to look, not a
