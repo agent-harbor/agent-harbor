@@ -1078,6 +1078,37 @@ impl<'a> ExecutorGatewayStore<'a> {
         }
     }
 
+    /// Whether `org_id`'s lease on `executor_id` (that executor's own row,
+    /// never another one of the organization) is held by a gateway and live in
+    /// database time. On a hub of several replicas this is how one replica
+    /// knows an executor is connected to a peer
+    /// (`specs/Durable-Execution-State-and-HA.md` § 4, "Requests for a
+    /// connection another hub replica holds"; FHA-M9 G2).
+    pub async fn lease_is_live(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        org_id: &str,
+    ) -> GatewayResult<bool> {
+        let now = db_now(self.pool).await?;
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT 1 AS live FROM executor_gateways \
+                  WHERE {LEASE_KEY} AND owner_node IS NOT NULL AND lease_deadline >= ?"
+            ),
+        )
+        .await?;
+        Ok(sqlx::query(&sql)
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(org_id)
+            .bind(&now)
+            .fetch_optional(self.pool)
+            .await?
+            .is_some())
+    }
+
     /// The current owner of `org_id`'s lease on `executor_id`, or `None` if the
     /// row is missing / unowned. Used to route a command's dispatch to the
     /// owning gateway.

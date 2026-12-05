@@ -91,11 +91,18 @@ fn build_reconciler(
     deployment_id: &str,
     deployment_mode: ah_rest_server::config::DeploymentMode,
     salvage_window: Duration,
+    with_peers: bool,
 ) -> Reconciler {
     let reattach = presence.cfg().reattach_window;
     let config =
         ReconcileConfig::new(deployment_id, reattach).with_salvage_window(salvage_window, reattach);
-    let liveness = PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+    // FHA-M9 (G2): with peers, an executor that reconnected to another
+    // replica is live while its own gateway row is.
+    let liveness = if with_peers {
+        PresenceLiveness::with_peers(presence, deployment_mode, pool.clone())
+    } else {
+        PresenceLiveness::new(presence, deployment_mode)
+    } as Arc<dyn SessionLiveness>;
     Reconciler::new(pool, orchestrators, liveness, config)
 }
 
@@ -233,6 +240,7 @@ pub async fn crash_recovery_pass_as(
         deployment_id,
         deployment_mode,
         salvage_window,
+        fence.is_some(),
     );
     let (recon, term) = match fence {
         Some(fence) => (

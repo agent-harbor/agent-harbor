@@ -1868,3 +1868,72 @@ async fn a_reconcile_pass_under_a_superseded_term_takes_no_effect() {
     );
     assert!(!cloud.present("vm-orphan-fenced"));
 }
+
+/// FHA-M9 (G2): `reconciler_on_a_does_not_reap_bs_executor`. Replica A runs the
+/// reconciler; two executors of one organization are connected to replica B,
+/// so A's own presence registry sees neither. Only `exec-on-b` still holds its
+/// own `executor_gateways` row live (B renews it); `exec-gone`'s row has
+/// expired. A must keep `exec-on-b`'s session and reap `exec-gone`'s: the
+/// liveness is the executor's own row, never another executor's of the same
+/// organization. The presence rows are the real `executor_gateways` store and
+/// database time; only the cloud is the M3 mock (see this file's header).
+#[tokio::test]
+async fn reconciler_on_a_does_not_reap_bs_executor() {
+    use ah_cli::agent::reconciler::PresenceLiveness;
+    use ah_local_db::{DEFAULT_CELL_ID, ExecutorGatewayStore};
+    use ah_rest_server::config::DeploymentMode;
+    use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    for (lease_id, vm, executor) in [
+        ("lease-on-b", "vm-on-b", "exec-on-b"),
+        ("lease-gone", "vm-gone", "exec-gone"),
+    ] {
+        intend_lease(&store, lease_id, LeaseKind::SessionInstance, "aws-ec2").await;
+        store.record_substrate_id(lease_id, Some(vm), None).await.unwrap();
+        store.mark_running(lease_id, Some(executor)).await.unwrap();
+        cloud.seed_tagged(vm, lease_id, VmState::Running);
+    }
+    let org = store.get("lease-on-b").await.unwrap().unwrap().org_id;
+    // Replica B is a registered node (`executor_gateways.owner_node` names one).
+    ah_local_db::ServerNodeStore::new(&pool)
+        .register("replica-b", "v", "internal")
+        .await
+        .unwrap();
+    let gateways = ExecutorGatewayStore::new(&pool);
+    // B holds exec-on-b's connection; exec-gone's row is B's but expired.
+    gateways
+        .claim(DEFAULT_CELL_ID, "exec-on-b", &org, "replica-b", 30)
+        .await
+        .unwrap();
+    gateways
+        .claim(DEFAULT_CELL_ID, "exec-gone", &org, "replica-b", -60)
+        .await
+        .unwrap();
+
+    // Replica A's registry: neither executor is connected here.
+    let registry = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+    let liveness = PresenceLiveness::with_peers(registry, DeploymentMode::SingleUser, pool.clone())
+        as Arc<dyn SessionLiveness>;
+    let report = reconciler(pool.clone(), cloud.clone(), liveness, config())
+        .reconcile_once()
+        .await;
+
+    assert!(
+        !report.reaped.contains(&"lease-on-b".to_string()),
+        "A must not reap an executor connected to B; report={report:?}"
+    );
+    assert!(cloud.present("vm-on-b"), "exec-on-b's resource stays");
+    assert_eq!(
+        store.get("lease-on-b").await.unwrap().unwrap().state,
+        LeaseState::Running
+    );
+    assert!(
+        report.reaped.contains(&"lease-gone".to_string()),
+        "another executor's live row does not keep exec-gone live; report={report:?}"
+    );
+    assert!(!cloud.present("vm-gone"));
+}

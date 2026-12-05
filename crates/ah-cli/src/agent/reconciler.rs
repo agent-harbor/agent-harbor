@@ -357,7 +357,9 @@ struct ReconcileFence {
 pub struct ReconcileReport {
     /// The pass stopped because this replica no longer held its singleton
     /// lease at the term it started with (FHA-M8 G5): the effects listed here
-    /// were taken under that term, the rest are the new holder's.
+    /// were taken under that term, the rest are the new holder's. The fence is
+    /// check-then-act ([`Reconciler::reconcile_once_as`]): the last effect
+    /// listed may have completed after the lease moved.
     pub fenced_out: bool,
     /// Orchestrators whose inventory returned "state unknown" (exit `47`):
     /// destructive action was deferred for them.
@@ -461,6 +463,13 @@ impl Reconciler {
     /// transaction; it is idempotent and reconciled (§ "Fencing external side
     /// effects"), and a stale holder stops before its next one. A failed check
     /// counts as lost: the holder cannot prove its term.
+    ///
+    /// This is check-then-act, not G5's in-transaction fence: the check's
+    /// transaction is rolled back before the effect, and a VM or resource
+    /// delete cannot share a database transaction. A pass can therefore still
+    /// finish the one effect it began before its lease moved; that window is
+    /// bounded by one effect's duration, and the M3 reapers stay idempotent
+    /// across replicas so a second holder repeating it does no harm.
     async fn fenced_out(&self, term: Option<ah_local_db::LeaseTerm>) -> bool {
         let (Some(fence), Some(term)) = (&self.fence, term) else {
             return false;
@@ -814,7 +823,11 @@ impl Reconciler {
     /// enforcement, each lease it reconciles, each unknown resource, the
     /// operation-ledger hygiene) and stops at the first check a peer's
     /// takeover fails, leaving the rest to the new holder; the report says so
-    /// ([`ReconcileReport::fenced_out`]).
+    /// ([`ReconcileReport::fenced_out`]). The check is check-then-act (see
+    /// `Self::fenced_out`): an effect begun before the lease moved can still
+    /// complete, so every effect of the pass stays idempotent across
+    /// replicas. Every `db-claimed` caller passes `Some(term)`;
+    /// [`Self::reconcile_once`] (no term) is for a single node.
     pub async fn reconcile_once_as(&self, term: Option<ah_local_db::LeaseTerm>) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         // A monotonic per-pass token so the quarantine store counts this as
@@ -1835,6 +1848,9 @@ async fn mark_stopping_if_needed(
 pub struct PresenceLiveness {
     registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
     deployment_mode: ah_rest_server::config::DeploymentMode,
+    /// With peer replicas on the database: the pool whose `executor_gateways`
+    /// rows say an executor is connected to a peer ([`Self::with_peers`]).
+    peer_leases: Option<AnyPool>,
 }
 
 impl PresenceLiveness {
@@ -1846,7 +1862,50 @@ impl PresenceLiveness {
         Arc::new(Self {
             registry,
             deployment_mode,
+            peer_leases: None,
         })
+    }
+
+    /// [`Self::new`] for one replica of several on one database (FHA-M9 G2):
+    /// an executor this replica's registry does not see is still live while
+    /// its own `executor_gateways` row, `(cell_id, executor_id, org_id)`, is
+    /// live in database time on any replica, so a reconciler never reaps an
+    /// executor connected to a peer. Another executor's row, even one of the
+    /// same organization, says nothing about it.
+    pub fn with_peers(
+        registry: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+        deployment_mode: ah_rest_server::config::DeploymentMode,
+        pool: AnyPool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            deployment_mode,
+            peer_leases: Some(pool),
+        })
+    }
+
+    /// Whether a peer replica holds the lease's executor connected: its own
+    /// gateway row is live. A failed read counts as live: a reaper that
+    /// cannot tell must not destroy a session a peer may be serving.
+    async fn connected_to_a_peer(&self, lease: &InstanceLease, executor_id: &str) -> bool {
+        let Some(pool) = &self.peer_leases else {
+            return false;
+        };
+        match ah_local_db::ExecutorGatewayStore::new(pool)
+            .lease_is_live(ah_local_db::DEFAULT_CELL_ID, executor_id, &lease.org_id)
+            .await
+        {
+            Ok(live) => live,
+            Err(error) => {
+                warn!(
+                    lease_id = %lease.lease_id,
+                    executor_id,
+                    %error,
+                    "M3: could not read the executor's gateway lease; counting it live"
+                );
+                true
+            }
+        }
     }
 }
 
@@ -1859,21 +1918,23 @@ impl SessionLiveness for PresenceLiveness {
         };
         // Only the lease's own organization's row (see the type's docs).
         let scope = PresenceScope::for_request(self.deployment_mode, &lease.org_id);
-        self.registry.snapshot_in(executor_id, &scope).await.is_some_and(|record| {
-            // The presence FSM declares an executor `Reaped` only after the
-            // canonical `reattach_window` elapses. The reconciler's
-            // EFFECTIVE salvage window is `>= reattach_window` and may be
-            // EXTENDED for a coordinated upgrade (§6), so the executor is
-            // salvageable while it re-heartbeated within that (possibly
-            // longer) window — even if the FSM has already ticked it to
-            // `Reaped` on the shorter reattach window. A re-heartbeat within
-            // the salvage window therefore wins, so an in-flight session
-            // rides through the upgrade bounce untouched.
-            let recently_seen = std::time::Instant::now()
-                .saturating_duration_since(record.state.last_heartbeat)
-                <= salvage_window;
-            !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
-        })
+        let seen_here =
+            self.registry.snapshot_in(executor_id, &scope).await.is_some_and(|record| {
+                // The presence FSM declares an executor `Reaped` only after the
+                // canonical `reattach_window` elapses. The reconciler's
+                // EFFECTIVE salvage window is `>= reattach_window` and may be
+                // EXTENDED for a coordinated upgrade (§6), so the executor is
+                // salvageable while it re-heartbeated within that (possibly
+                // longer) window — even if the FSM has already ticked it to
+                // `Reaped` on the shorter reattach window. A re-heartbeat within
+                // the salvage window therefore wins, so an in-flight session
+                // rides through the upgrade bounce untouched.
+                let recently_seen = std::time::Instant::now()
+                    .saturating_duration_since(record.state.last_heartbeat)
+                    <= salvage_window;
+                !matches!(record.state.presence, ExecutorPresence::Reaped) || recently_seen
+            });
+        seen_here || self.connected_to_a_peer(lease, executor_id).await
     }
 }
 
@@ -1944,8 +2005,13 @@ pub fn spawn_reconciler(
         )
         .await;
 
-        let presence_liveness =
-            PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+        // FHA-M9 (G2): with peers on the database (a fenced gate), an
+        // executor connected to a peer is live while its own gateway row is.
+        let presence_liveness = if gate.fence().is_some() {
+            PresenceLiveness::with_peers(presence, deployment_mode, pool.clone())
+        } else {
+            PresenceLiveness::new(presence, deployment_mode)
+        } as Arc<dyn SessionLiveness>;
         // AH6: a sandbox-job lease is live exactly while the job ledger has its
         // job live (Direct-Sandbox-Launch.md § The `cloud-vm` substrate).
         let liveness =
