@@ -797,6 +797,11 @@ pub fn build_command(
                 wrap.sandbox_type.clone(),
             ];
             wrapped.extend(wrap.flags.iter().cloned());
+            // The run's private directory (its home, temporary directory,
+            // input and result files) is the one place outside the
+            // workspace the program writes.
+            wrapped.push("--mount-rw".to_string());
+            wrapped.push(files.dir.to_string_lossy().into_owned());
             wrapped.push("--command-status-file".to_string());
             wrapped.push(files.command_status.to_string_lossy().into_owned());
             wrapped.push("--".to_string());
@@ -808,6 +813,18 @@ pub fn build_command(
                 "AH_HOME".to_string(),
                 files.dir.join("home").to_string_lossy().into_owned(),
             ));
+            // The launcher takes a delegated cgroup scope from the user's
+            // service manager before it builds the sandbox (`systemd-run
+            // --user --scope`), which it reaches through the user session's
+            // runtime directory and bus; without them it cannot start the
+            // sandbox at all. Neither names a secret, and the sandbox hides
+            // the runtime directory from the program.
+            #[cfg(target_os = "linux")]
+            for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+                if let Ok(value) = std::env::var(name) {
+                    env.push((name.to_string(), value));
+                }
+            }
             (wrap.ah_binary.clone(), wrapped)
         }
     };
