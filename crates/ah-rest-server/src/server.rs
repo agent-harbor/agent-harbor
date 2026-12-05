@@ -384,6 +384,8 @@ impl Server {
         // park and its decision wake the inbox's readers.
         state.sudo_approvals.wake_on_change(state.inbox.change_signal());
         state.domain_approvals.wake_on_change(state.inbox.change_signal());
+        // So does an AREQ that comes to await approval, or stops awaiting it.
+        state.config.areq_ledger.wake_on_change(state.inbox.change_signal());
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).

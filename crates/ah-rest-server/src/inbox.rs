@@ -631,16 +631,24 @@ impl WaitFold {
         else {
             return;
         };
+        // Every wait that names a request carries it, so a card or a
+        // scheduler can answer the request it shows (Inbox-Prioritization,
+        // "What an item carries for the Manager", `requestId`).
         let request = match event {
             SessionEvent::SessionAwaitingInput(park) => park.request.as_slice(),
             SessionEvent::AgentQuestion(question) => question.request.as_slice(),
+            SessionEvent::LoginRequired(login) => login.request.as_slice(),
+            SessionEvent::ApprovalRequired(approval) => approval.request.as_slice(),
             _ => &[],
         };
         let request_id =
             (!request.is_empty()).then(|| String::from_utf8_lossy(request).into_owned());
         match &mut self.waiting {
             Some(waiting) => {
-                if request_id.is_some() {
+                // A park as specific as the wait, or more, names its request:
+                // a question that arrives while a login is pending leaves the
+                // login's request on the login item.
+                if request_id.is_some() && specificity(kind) >= specificity(waiting.kind) {
                     waiting.request_id = request_id;
                 }
                 // The earliest report starts the wait, whichever arrives
@@ -1128,16 +1136,25 @@ struct ItemContext {
     budget: Option<ah_rest_api_contract::InboxBudgetApproval>,
     /// The gate of a security approval.
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
+    /// The AREQ of an AREQ approval.
+    areq: Option<ah_rest_api_contract::InboxAreqApproval>,
 }
 
-/// A sudo or egress gate parked for a person on one of the caller's
-/// sessions: a `security_approval` item (`specs/Inbox-Prioritization.md`
-/// § Inbox Items). The gates live in the sudo and domain approval bridges
-/// (`crate::sudo_approvals`, `crate::domain_approvals`), not in a session's
-/// timeline, so a gate is listed beside the session's own wait, if it has one.
-struct SecurityGate {
+/// An item that is not a session's own wait, listed beside it on one of the
+/// caller's sessions (`specs/Inbox-Prioritization.md` § Inbox Items):
+///
+/// - a sudo or egress gate parked for a person, a `security_approval`; the
+///   gates live in the sudo and domain approval bridges
+///   (`crate::sudo_approvals`, `crate::domain_approvals`);
+/// - an AREQ the Manager proposed, an `areq_approval`, on the Manager
+///   session behind it; the proposals live in the AREQ ledger.
+struct SideItem {
     session: Session,
-    security: ah_rest_api_contract::InboxSecurityApproval,
+    kind: ah_inbox::InboxItemKind,
+    priority: ah_domain_types::SessionPriority,
+    request_id: Option<String>,
+    security: Option<ah_rest_api_contract::InboxSecurityApproval>,
+    areq: Option<ah_rest_api_contract::InboxAreqApproval>,
     since: DateTime<Utc>,
 }
 
@@ -1234,10 +1251,10 @@ pub async fn item_waits(
         return Ok(false);
     };
     let roster = state.session_store.active_sessions().filter(|topics| topics.roster.is_seeded());
-    // A gate parked on the session is listed beside its own wait, which the
-    // session's row does not hold: only the whole inbox says whether the
-    // item is one of its gates.
-    if has_parked_gate(state, session_id) {
+    // A gate parked on the session, or an AREQ proposed behind it, is listed
+    // beside its own wait, which the session's row does not hold: only the
+    // whole inbox says whether the item is one of those.
+    if has_parked_gate(state, session_id) || behind_a_proposal(state, org_id, session_id).await {
         return whole_inbox().await;
     }
     let (true, Some(topics)) = (crate::wait_state::rows_kept(state), roster) else {
@@ -1315,8 +1332,9 @@ async fn ranked_inbox(
             allow_unscoped,
         ))
         .await?;
-        let gates = security_gates(state, filters, org_id, team, allow_unscoped).await?;
-        let mut ranked = rank_waiting_sessions(state, waiting, gates).await;
+        let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+        side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
+        let mut ranked = rank_waiting_sessions(state, waiting, side).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1331,8 +1349,86 @@ async fn ranked_inbox(
     }
     let waiting =
         waiting_sessions_from_history(state, filters, org_id, team, allow_unscoped).await?;
-    let gates = security_gates(state, filters, org_id, team, allow_unscoped).await?;
-    Ok(rank_waiting_sessions(state, waiting, gates).await)
+    let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+    side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
+    Ok(rank_waiting_sessions(state, waiting, side).await)
+}
+
+/// The AREQs in the ledger's `proposed` stage, each an `areq_approval` item
+/// on the Manager session behind it: the session that answered the
+/// proposal's conversation last (`currentSessionId`), else the first session
+/// the ledger tracks for it, whichever the caller's inbox scopes in. A
+/// proposal with neither is not listed. The item is `normal`, `high` when
+/// that session is high or urgent; it enters when the AREQ became proposed.
+/// A server whose ledger is not configured lists none.
+async fn areq_approvals(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<SideItem>> {
+    use ah_rest_api_contract::areq_ledger::AreqStage;
+    let Ok(ledger) = state.config.areq_ledger.current().await else {
+        return Ok(Vec::new());
+    };
+    let proposals: Vec<(
+        Vec<String>,
+        ah_rest_api_contract::InboxAreqApproval,
+        DateTime<Utc>,
+    )> = ledger
+        .items
+        .iter()
+        .filter(|entry| entry.stage == AreqStage::Proposed)
+        .filter_map(|entry| {
+            // When it was proposed, as its card records it, so its item
+            // keeps one id and one entry time across restarts; the stage
+            // clock only for a card that records none.
+            let since = entry.proposed_at.or(entry.stage_since)?;
+            let candidates = proposal_sessions(state, org_id, entry);
+            let areq = ah_rest_api_contract::InboxAreqApproval {
+                key: entry.key.clone(),
+                title: entry.title.clone(),
+            };
+            Some((candidates, areq, since))
+        })
+        .collect();
+    if proposals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids: Vec<String> = proposals.iter().flat_map(|(ids, _, _)| ids.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    let sessions: HashMap<String, Session> = state
+        .session_store
+        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
+        .await?
+        .into_iter()
+        .filter(|session| !dismisses(&session.status))
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    Ok(proposals
+        .into_iter()
+        .filter_map(|(candidates, areq, since)| {
+            let session = candidates.iter().find_map(|id| sessions.get(id))?.clone();
+            let priority = match session.priority {
+                ah_domain_types::SessionPriority::High
+                | ah_domain_types::SessionPriority::Urgent => {
+                    ah_domain_types::SessionPriority::High
+                }
+                _ => ah_domain_types::SessionPriority::Normal,
+            };
+            Some(SideItem {
+                session,
+                kind: ah_inbox::InboxItemKind::AreqApproval,
+                priority,
+                request_id: None,
+                security: None,
+                areq: Some(areq),
+                since,
+            })
+        })
+        .collect())
 }
 
 /// The sudo and egress gates parked on the caller's sessions (scoped as the
@@ -1344,7 +1440,7 @@ async fn security_gates(
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
-) -> anyhow::Result<Vec<SecurityGate>> {
+) -> anyhow::Result<Vec<SideItem>> {
     use ah_rest_api_contract::{InboxSecurityApproval, InboxSecurityGate};
     let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut parked: Vec<(String, InboxSecurityApproval, std::time::SystemTime)> = state
@@ -1399,13 +1495,50 @@ async fn security_gates(
     Ok(parked
         .into_iter()
         .filter_map(|(session_id, security, parked_at)| {
-            Some(SecurityGate {
-                session: sessions.get(&session_id)?.clone(),
-                security,
+            let session = sessions.get(&session_id)?.clone();
+            Some(SideItem {
+                priority: session.priority,
+                session,
+                kind: ah_inbox::InboxItemKind::SecurityApproval,
+                request_id: Some(security.request_id.to_string()),
+                security: Some(security),
+                areq: None,
                 since: DateTime::<Utc>::from(parked_at),
             })
         })
         .collect())
+}
+
+/// The sessions an AREQ awaiting approval may be listed on, in order: the
+/// session that answered its conversation last, then the ones the ledger
+/// tracks for it ([`areq_approvals`] takes the first the caller's inbox
+/// scopes in).
+fn proposal_sessions(
+    state: &AppState,
+    org_id: &str,
+    entry: &ah_rest_api_contract::areq_ledger::AreqEntry,
+) -> Vec<String> {
+    let answered_by = entry.conversation_id.as_deref().and_then(|conversation| {
+        state
+            .config
+            .manager_conversations
+            .current_session_id(Some(org_id), conversation)
+    });
+    answered_by.into_iter().chain(entry.sessions.iter().cloned()).collect()
+}
+
+/// Whether an AREQ awaiting approval may be listed on `session_id`
+/// ([`proposal_sessions`]), read from the ledger as it last refreshed.
+async fn behind_a_proposal(state: &AppState, org_id: &str, session_id: &str) -> bool {
+    use ah_rest_api_contract::areq_ledger::AreqStage;
+    let Ok(ledger) = state.config.areq_ledger.current().await else {
+        return false;
+    };
+    ledger
+        .items
+        .iter()
+        .filter(|entry| entry.stage == AreqStage::Proposed)
+        .any(|entry| proposal_sessions(state, org_id, entry).iter().any(|id| id == session_id))
 }
 
 /// Whether a sudo or egress gate is parked on `session_id` on this server.
@@ -1639,7 +1772,7 @@ async fn waiting_sessions_from_history(
 async fn rank_waiting_sessions(
     state: &AppState,
     waiting: Vec<WaitingSession>,
-    gates: Vec<SecurityGate>,
+    side: Vec<SideItem>,
 ) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
@@ -1700,6 +1833,7 @@ async fn rank_waiting_sessions(
                 manager,
                 budget: None,
                 security: None,
+                areq: None,
             },
         );
     }
@@ -1718,43 +1852,50 @@ async fn rank_waiting_sessions(
         contexts.insert(candidate.id.clone(), context);
         candidates.push(candidate);
     }
-    for gate in gates {
-        // The item's id names its session and the gate's park, as every
-        // item's does; a gate parked in the millisecond of another item of
-        // its session gets the next free one, in the gates' fixed order. A
-        // gate that leaves can still pass its id on to one parked in the same
-        // millisecond after it; such parks are rare.
-        let mut ms = gate.since.timestamp_millis();
-        while contexts.contains_key(&format!("{}@{ms}", gate.session.id)) {
+    for item in side {
+        // The item's id names its session and when it entered, as every
+        // item's does; an item that entered in the millisecond of another
+        // item of its session gets the next free one, in the side items'
+        // fixed order. One that leaves can still pass its id on to one that
+        // entered in the same millisecond after it; that is rare.
+        let mut ms = item.since.timestamp_millis();
+        while contexts.contains_key(&format!("{}@{ms}", item.session.id)) {
             ms += 1;
         }
-        let id = format!("{}@{ms}", gate.session.id);
+        let id = format!("{}@{ms}", item.session.id);
         candidates.push(InboxCandidate {
             id: id.clone(),
-            session_id: gate.session.id.clone(),
-            kind: ah_inbox::InboxItemKind::SecurityApproval,
-            priority: gate.session.priority,
-            entered_at: gate.since,
-            warmth: state.cache_warmth.estimate(&gate.session.id),
+            session_id: item.session.id.clone(),
+            kind: item.kind,
+            priority: item.priority,
+            entered_at: item.since,
+            // Only a kind whose agent is stopped lets its cache age.
+            warmth: item
+                .kind
+                .agent_stopped()
+                .then(|| state.cache_warmth.estimate(&item.session.id))
+                .flatten(),
         });
         contexts.insert(
             id,
             ItemContext {
-                session: summary(&gate.session),
+                session: summary(&item.session),
                 question: None,
                 cache_warmth: None,
-                request_id: Some(gate.security.request_id.to_string()),
-                status: gate.session.status.clone(),
-                manager_role: gate
+                request_id: item.request_id,
+                status: item.session.status.clone(),
+                manager_role: item
                     .session
                     .task
                     .labels
                     .get(crate::manager_session::MANAGER_ROLE_LABEL)
                     .cloned(),
-                // A gate is a person's decision: no Manager reads it.
+                // A gate and an AREQ's approval are a person's decisions: no
+                // Manager reads them.
                 manager: None,
                 budget: None,
-                security: Some(gate.security),
+                security: item.security,
+                areq: item.areq,
             },
         );
     }
@@ -1835,6 +1976,7 @@ fn budget_item(
         // A budget approval is a person's decision: no Manager reads it.
         manager: None,
         security: None,
+        areq: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -1971,7 +2113,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         manager_role: context.manager_role,
         manager_composing: None,
         security: context.security,
-        areq: None,
+        areq: context.areq,
         command: None,
         last_message: None,
         manager_disposition: None,

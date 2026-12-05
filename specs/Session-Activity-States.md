@@ -775,13 +775,24 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   recording also needs the ledger rebuilt from it (T10) before its classes
   are known.
 
+  They stay known only while the watcher keeps following. A watcher that
+  fails closed after following the main transcript (a second launch-valid
+  session it cannot attribute, a source whose ownership changed, a lost
+  lease or root, a resumed transcript rewritten under it) stops reading it,
+  so the ledger's last counts would go stale: the classes return to
+  unobservable from then on, and are never reported at those counts. They
+  do not become known again while the agent runs: the lines the watcher no
+  longer reads could open or end any task. Once the agent has exited they
+  are known and empty, as T6 says, whichever came first.
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed
   > Monitors, shells, sub-agents and a pending wakeup. They were resumed
   > launches (`ah claude -- --resume <id>`) on builds that left the resumed
   > transcript in the watcher's baseline, so no line reached the ledger
-  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > (issue 2026-11-11, ledger-sourced sessions report no background work
+  > their screens show; closed by 45ac9ee5b9).
   > c628f94e5b6 hands the resumed transcript to the watcher; this rule
   > closes the fail-open state wherever the watcher still follows none.
   > A live upgrade's resume is confirmed on this record unchanged

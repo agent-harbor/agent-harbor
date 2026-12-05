@@ -880,7 +880,8 @@ for each session file:
        `native_prefix`; `created` and `reimport` upload every frame; `append`
        and `unchanged` upload the frames past `acknowledged_seq` (for
        `unchanged`, the rest of an upload a killed run left). It then
-       finalizes at the server's high-water mark. Appends carry at most 256
+       finalizes at the server's high-water mark, except a session that only
+       grew (Finalize of a grown session, below). Appends carry at most 256
        frames and 1 MiB of frames each; a larger frame goes alone, which the
        append route's 64 MiB bound always admits (Upload format above). A `409` naming
        another recording generation stops the upload, and the session is
@@ -890,6 +891,59 @@ for each session file:
        registrations per session. A `429` is waited out and the same
        registration sent again; those waits do not count as registrations
        ("Request limits of the import routes" below).
+  - **Finalize of a grown session** (design choice: session-search-mgr,
+    2026-12-05, at agent-upgrades' request; hub load). Each finalize
+    schedules a rebuild of the session's whole index entry (§4 "When"), and
+    a session still being written grew, and was finalized again, on every
+    hourly run. So the finalize of a session that only grew waits until its
+    native file is quiet:
+    - The frames past `acknowledged_seq` are uploaded as above, but the
+      recording is finalized only once the native file's modification time
+      is at least six hours old (`GROWTH_FINALIZE_QUIET_PERIOD`). The
+      first run after that finalizes it, whether it has new frames to upload
+      (`append`) or none (`unchanged`). A run that defers the finalize
+      reports the session with `finalize_deferred`.
+    - A session only grew when the per-file state says an earlier upload of
+      it was finalized, or its finalize deferred, and the registration
+      answers `append` (or `unchanged`: the rest of such a growth, or
+      nothing new). Only a prefix-stable session is appended to; a store
+      session is re-imported. A first upload
+      (`created`), a re-import (`reimport`, including that of a session
+      whose earlier frames changed after a deferred finalize) and the rest
+      of a first upload a killed run left are finalized at once, whatever
+      the file's age, also when the file grew in between and the
+      registration answers `append`. A session the per-file state does not
+      know is finalized at once too: the state is a cache, and without it
+      the client cannot tell a growth from an unfinished first upload.
+    - The per-file state records why a recording is not finalized
+      (`unfinalized`): absent for a first upload or re-import whose
+      finalize is still due; `growing` while the frames of a growth are
+      being uploaded; `deferred`, with the high-water mark the server
+      acknowledged, once they all are and the finalize waits. The
+      registration's values and the reason are written before the upload
+      starts, so a run killed at any point leaves a reason that the next
+      run follows. A session whose recording the state records as not
+      finalized stays in every run's scope, whatever the cutoff, until it is
+      finalized, so no run, killed or not, leaves a recording that no later
+      run finalizes while the import still takes its session (next item).
+      While a deferred session's fingerprint is unchanged and its file is
+      not yet quiet, a run skips it without converting it or sending a
+      request.
+    - A session the import stops taking while its finalize waits is not
+      finalized by the import: its native file was deleted (discovery no
+      longer finds it), or a later run leaves it out before registering it
+      (`[import] exclude`, the converter now refusing it, or an exclusion
+      verdict of step 4). Its frames are all on the server, which searches
+      them through its catch-up (§4).
+
+    Observed by `a_grown_session_is_finalized_only_once_its_file_is_quiet`,
+    `a_rewritten_session_is_finalized_whatever_its_files_age`,
+    `an_interrupted_first_upload_is_finalized_even_after_its_file_grew` and
+    `a_killed_run_resumes_without_duplicating_events`
+    (`crates/ah-cli/tests/session_import_upload.rs`), and
+    `a_grown_session_whose_finalize_waits_counts_as_growing`
+    (`crates/ah-cli/tests/session_import_count.rs`).
+
   - **Excluded sessions are remembered.** A session step 4 leaves out
     (`empty`, test pollution, listed by the ledger by id) is recorded in the
     per-file state with its reason, the file's fingerprint and the converter
@@ -919,12 +973,15 @@ for each session file:
   - **Scope.** By default, the sessions whose file changed since the last
     run that completed without an upload failure started, less two
     minutes (the quiet period and clock slack); every session when there
-    was no such run. `--all` takes every session; `--since <date>` those
+    was no such run. Sessions whose upload failed and sessions whose
+    recording the per-file state records as not finalized are in scope
+    whatever the cutoff. `--all` takes every session; `--since <date>` those
     changed at or after the date. A session file named on the command line
     is imported alone, whatever its time. `--agents` limits the formats.
   - **`--dry-run`** contacts no server and writes nothing: it reports each
-    session in scope as `would-upload` (`new` or `changed`) or `unchanged`
-    by the per-file state, after the same exclusions. After a complete run
+    session in scope as `would-upload` (`new`, `changed`, or `finalize` for
+    a grown session whose file is now quiet) or `unchanged` by the per-file
+    state, after the same exclusions. After a complete run
     it therefore reports nothing left to import. "Writes nothing" covers
     the native stores too, as §6 "Read-only on native stores" requires of
     every reader, the import's included. Its diagnostics go where every
@@ -978,8 +1035,10 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
   - **Report.** Per session: the action (`created`, `appended`,
     `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
     its reason, `unconvertible`, `failed`), the server's session, the frames
-    and bytes sent and the high-water mark before them; and counts per
-    action, exclusion and left-out reason (JSON schema
+    and bytes sent and the high-water mark before them, and
+    `finalize_deferred` when its recording is left unfinalized while its
+    file is not yet quiet; and counts per action, exclusion and left-out
+    reason, and of the deferred finalizes (`finalize_deferred`; JSON schema
     `ah.session-import-upload.v1`). The exit status is non-zero when an
     upload failed; a session the converter refuses does not fail the run,
     and is not retried before its file changes or `--all`.
@@ -989,6 +1048,7 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     `AH_SESSION_IMPORT_FAULT=stall-conversion:<text>` makes the conversion
     of every session whose path contains `<text>` wait forever, so a test
     reaches the conversion time limit. Inert unless set.
+
 - **The server's census of imports** (`ah server import-census`, FSA8).
   The server side of a backfill's reconciliation: how many sessions each
   origin imported, to compare with each host's own report (a host's
@@ -1078,8 +1138,10 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
       with no index row reports `0` and `false`.
 
     A held session whose recording is not finalized is registered with its
-    upload unfinished: a killed run, or an append registered but not yet
-    finalized.
+    upload unfinished (a killed run), or is a grown session whose finalize
+    waits for its file to be quiet (Finalize of a grown session, above);
+    only the host's per-file state tells them apart, as
+    `ah session import --count` does.
 
   - **Not a recording read.** A session whose `events.ahr` is missing or
     unreadable is answered from its rows alone.
@@ -1346,7 +1408,16 @@ stores, searches and excerpts entries).
     stopped before it ran, leaves the entry as it was: if the recording grew
     meanwhile the entry is older than it, and the next search's catch-up
     rebuilds it; if not, the entry keeps its earlier session metadata (its
-    status and times, say) until the session's next rebuild.
+    status and times, say) until the session's next rebuild;
+  - an imported session's `recording/append` indexes nothing. The new
+    frames of a grown imported session therefore reach its entry at the
+    finalize the import sends once the native file has been quiet for six
+    hours (§3 "Finalize of a grown session"), or earlier through a search's
+    or an excerpt's catch-up, which rebuilds an entry older than its
+    recording whether or not the recording is finalized. Indexing an
+    imported append's frames incrementally, as a live append's are, is the
+    hub side's complement to the deferred finalize, planned on the hub
+    side.
 
   Why the finalize does not wait: on the fleet hub the background catch-up
   after the SDS3 cutover held the one rebuild turn for minutes at a time.

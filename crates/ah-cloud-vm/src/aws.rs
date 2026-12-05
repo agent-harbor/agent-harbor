@@ -40,7 +40,15 @@
 //!   deadline later than `limits.max_deadline` allows before any AWS call
 //!   ([`AwsEc2Orchestrator::with_deadline`], AWC-AREQ5 L5), and clamps a
 //!   session's lifetime deadline to that cap
-//!   ([`AwsEc2Orchestrator::with_session_deadline`]).
+//!   ([`AwsEc2Orchestrator::with_session_deadline`]). It also refuses a
+//!   launch that would take the account's `ah:managed` instances past
+//!   `limits.instances` or their vCPUs past `limits.vcpus`, counted from the
+//!   account before the create call ([`crate::aws_limits`]).
+//! - On such an adapter, appends every resource id a create call made to the
+//!   run's **ledger** ([`crate::aws_ledger`]) and syncs it before the create
+//!   returns, and tears the run down from it
+//!   ([`AwsEc2Orchestrator::teardown_run`]), recording what it removed
+//!   (AWC-AREQ5 L1).
 //!
 //! # SDK choice
 //!
@@ -87,6 +95,8 @@ use crate::aws_images::{
     BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
     plain_base_name_prefix, select_plain_base_image_at,
 };
+use crate::aws_ledger::{LAYER_TEARDOWN, LedgerRecord, RunLedger, default_ledger_dir};
+use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
@@ -355,6 +365,11 @@ pub struct AwsEc2Config {
     /// among them `limits.max_deadline`
     /// ([`AwsEc2Orchestrator::with_deadline`]).
     pub limits: AwsLimits,
+    /// The directory of the run ledgers ([`crate::aws_ledger`]); `None` is
+    /// the documented default, `<state>/cloud/aws/ledger`
+    /// ([`crate::aws_ledger::default_ledger_dir`]). Tests point it at a
+    /// temporary directory.
+    pub ledger_dir: Option<PathBuf>,
 }
 
 impl Default for AwsEc2Config {
@@ -368,6 +383,7 @@ impl Default for AwsEc2Config {
             credential: AwsCredentialConfig::default(),
             session: None,
             limits: AwsLimits::default(),
+            ledger_dir: None,
         }
     }
 }
@@ -424,6 +440,11 @@ pub struct Ec2Instance {
     pub launch_time: Option<String>,
     /// `tagSet`.
     pub tags: BTreeMap<String, String>,
+    /// The `volumeId` of every `blockDeviceMapping` item's `ebs` (empty while
+    /// a `RunInstances` response's instance is still `pending`).
+    pub volume_ids: Vec<String>,
+    /// The `networkInterfaceId` of every `networkInterfaceSet` item.
+    pub network_interface_ids: Vec<String>,
 }
 
 impl AwsEc2Orchestrator {
@@ -743,6 +764,18 @@ impl AwsEc2Orchestrator {
     /// ([`Self::mints_sessions`]).
     pub fn max_deadline(&self) -> Duration {
         self.config.limits.max_deadline
+    }
+
+    /// `limits.instances` and `limits.vcpus` with the account's current
+    /// `ah:managed` instances and their vCPUs, counted from the account the
+    /// way a launch counts them ([`crate::aws_limits`]); what the doctor
+    /// (AWP3) reports.
+    pub fn limit_usage(&self) -> Result<AwsLimitUsage, VmError> {
+        crate::aws_limits::limit_usage(
+            &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+            &self.config.limits,
+            &self.config.credential.tag_prefix,
+        )
     }
 
     /// The lifetime deadline [`Self::with_session_deadline`] set.
@@ -1187,19 +1220,35 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         Ok(())
     }
 
+    /// `TerminateInstances`. On an adapter with a run ledger, the instance
+    /// and what `RunInstances` created with it (its volumes and network
+    /// interface, which EC2 deletes with it) are closed in the ledger
+    /// ([`Self::close_in_ledger`]); a failure is recorded there.
     fn delete_vm(&self, vm: &VmId, _force: bool) -> Result<(), VmError> {
-        self.call("TerminateInstances", &[("InstanceId.1", vm.clone())])?;
-        Ok(())
+        let outcome = match self.call("TerminateInstances", &[("InstanceId.1", vm.clone())]) {
+            Ok(_) => Ok(()),
+            Err(VmError::OperationFailed(message))
+                if message.contains("InvalidInstanceID.NotFound") =>
+            {
+                Err(VmError::NotFound(vm.clone()))
+            }
+            Err(err) => Err(err),
+        };
+        self.close_in_ledger("instance", vm, "TerminateInstances", &outcome);
+        outcome
     }
 
+    /// `DeregisterImage`; closed in the run ledger like [`Self::delete_vm`].
     fn delete_image(&self, image: &str) -> Result<(), VmError> {
-        match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
+        let outcome = match self.call("DeregisterImage", &[("ImageId", image.to_string())]) {
             Ok(_) => Ok(()),
             Err(VmError::OperationFailed(message)) if message.contains("InvalidAMIID.NotFound") => {
                 Err(VmError::NotFound(image.to_string()))
             }
             Err(err) => Err(err),
-        }
+        };
+        self.close_in_ledger("image", image, "DeregisterImage", &outcome);
+        outcome
     }
 
     /// Always a `DescribeInstances` call: the public IP appears only once
@@ -1284,15 +1333,25 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         if !contract.is_empty() {
             push_tag_specification(&mut params, 2, "snapshot", &tags);
         }
+        // The ledger must be writable before AWS creates anything.
+        let ledger = self.prepared_ledger()?;
         let body = self.call_owned("CreateImage", params)?;
         // Extract the new AMI id.
-        if let Some(start) = body.find("<imageId>") {
-            let after = &body[start + "<imageId>".len()..];
-            if let Some(end) = after.find("</imageId>") {
-                return Ok(after[..end].to_string());
-            }
-        }
-        Ok(image_name.to_string())
+        let image_id = body
+            .find("<imageId>")
+            .map(|start| &body[start + "<imageId>".len()..])
+            .and_then(|after| after.find("</imageId>").map(|end| after[..end].to_string()));
+        let Some(image_id) = image_id else {
+            return Ok(image_name.to_string());
+        };
+        // `CreateImage` returns the image id only; its snapshots' ids are
+        // not in the response (the contract's "The ledger").
+        self.record_created(
+            ledger.as_ref(),
+            "CreateImage",
+            &[("image", image_id.as_str(), Some(vm.as_str()))],
+        )?;
+        Ok(image_id)
     }
 }
 
@@ -1310,19 +1369,7 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
             return self.delete_image(image);
         };
 
-        // The same credentials (and their re-resolution), another region.
-        let regional = Self {
-            creds: self.creds.clone(),
-            region_override: Some(region.to_string()),
-            config: self.config.clone(),
-            http: self.http.clone(),
-            minter: self.minter.clone(),
-            credential_source: self.credential_source,
-            deadline: self.deadline,
-            session_deadline: self.session_deadline,
-            requested_at: self.requested_at,
-        };
-        regional.delete_image(image)
+        self.in_region(region).delete_image(image)
     }
 
     fn create_vm_with_bootstrap(
@@ -1422,6 +1469,292 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         }
         let body = self.call_owned("DescribeInstances", params)?;
         Ok(parse_describe_instances(&body))
+    }
+}
+
+/// What [`AwsEc2Orchestrator::teardown_run`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunTeardown {
+    /// The instances terminated (or already gone).
+    pub terminated: Vec<String>,
+    /// The images deregistered (or already gone).
+    pub deregistered: Vec<String>,
+    /// Each removal that failed, as `<kind> <id>: <error>`; each is recorded
+    /// in the ledger as `teardown-failed`.
+    pub failed: Vec<String>,
+    /// The ledger's entries still open after the teardown.
+    pub still_open: Vec<LedgerRecord>,
+    /// Torn lines the ledger reader skipped.
+    pub skipped_lines: usize,
+}
+
+impl RunTeardown {
+    /// Whether every removal succeeded.
+    pub fn succeeded(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+impl AwsEc2Orchestrator {
+    /// This adapter, calling `region` instead of the credentials' region:
+    /// the same credentials (and their re-resolution), configuration, run
+    /// and ledger.
+    fn in_region(&self, region: &str) -> Self {
+        Self {
+            creds: self.creds.clone(),
+            region_override: Some(region.to_string()),
+            config: self.config.clone(),
+            http: self.http.clone(),
+            minter: self.minter.clone(),
+            credential_source: self.credential_source,
+            deadline: self.deadline,
+            session_deadline: self.session_deadline,
+            requested_at: self.requested_at,
+        }
+    }
+
+    /// The region this adapter's calls go to.
+    fn current_region(&self) -> Result<String, VmError> {
+        if let Some(region) = &self.region_override {
+            return Ok(region.clone());
+        }
+        self.creds
+            .current()
+            .map(|creds| creds.region.clone())
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))
+    }
+
+    /// The ledger of this adapter's run ([`crate::aws_ledger`]): in
+    /// [`AwsEc2Config::ledger_dir`], else the documented default under the
+    /// state directory. `None` on an adapter that mints no session (the
+    /// legacy chain, fixed credentials): such an adapter names no run, tags
+    /// nothing of the contract's and is not contract-conformant, so it keeps
+    /// no ledger either. Performs no I/O.
+    pub fn run_ledger(&self) -> Result<Option<RunLedger>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        let dir = match &self.config.ledger_dir {
+            Some(dir) => dir.clone(),
+            None => default_ledger_dir().ok_or_else(|| {
+                VmError::OperationFailed(
+                    "the AWS resource ledger has no location: the platform has no state \
+                     directory (set AH_HOME)"
+                        .to_string(),
+                )
+            })?,
+        };
+        Ok(Some(RunLedger::new(&dir, &minter.context().run_id)))
+    }
+
+    /// The run's ledger, its directory created, and the region the create
+    /// goes to: called before a create call, so a ledger that cannot be
+    /// written refuses the launch before AWS creates anything.
+    fn prepared_ledger(&self) -> Result<Option<(RunLedger, String)>, VmError> {
+        let Some(ledger) = self.run_ledger()? else {
+            return Ok(None);
+        };
+        ledger.prepare().map_err(|e| {
+            VmError::OperationFailed(format!(
+                "the AWS resource ledger {} cannot be written: {e}; nothing was created",
+                ledger.path().display()
+            ))
+        })?;
+        let region = self.current_region()?;
+        Ok(Some((ledger, region)))
+    }
+
+    /// Append what `call` created (`(kind, id, parent)`) to the run's ledger
+    /// and sync it: called after the create call answered and before it
+    /// returns control (AWC-AREQ5 L1). When the append fails, the resources
+    /// exist and carry the run's tags, but the create fails, naming them, so
+    /// no caller goes on as if the ledger held them.
+    fn record_created(
+        &self,
+        ledger: Option<&(RunLedger, String)>,
+        call: &str,
+        created: &[(&str, &str, Option<&str>)],
+    ) -> Result<(), VmError> {
+        let (Some((ledger, region)), Some(minter)) = (ledger, &self.minter) else {
+            return Ok(());
+        };
+        let context = minter.context();
+        let records: Vec<LedgerRecord> = created
+            .iter()
+            .map(|(kind, id, parent)| {
+                LedgerRecord::created(
+                    &context.run_id,
+                    &context.session_id,
+                    kind,
+                    id,
+                    region,
+                    call,
+                    *parent,
+                )
+            })
+            .collect();
+        ledger.append(&records).map_err(|e| {
+            let ids: Vec<&str> = created.iter().map(|(_, id, _)| *id).collect();
+            tracing::error!(
+                run = %context.run_id,
+                ids = ?ids,
+                ledger = %ledger.path().display(),
+                error = %e,
+                "{call} created resources the AWS resource ledger could not record"
+            );
+            VmError::OperationFailed(format!(
+                "{call} created {ids:?} (tagged with run {}) but the ledger {} could not record \
+                 them: {e}",
+                context.run_id,
+                ledger.path().display()
+            ))
+        })
+    }
+
+    /// Close `kind` `id` in the run's ledger after a delete: on success (or
+    /// when AWS no longer knows it) the entry, and for an instance the
+    /// volumes and network interfaces `RunInstances` created with it (EC2
+    /// deletes them with the instance; the teardown's describe by run tag is
+    /// what proves it), are appended to the closed list; on failure a
+    /// `teardown-failed` record is. A resource the ledger does not hold as
+    /// open is left alone, and no file is created for it. A ledger that
+    /// cannot be read or written is logged as an error: the delete itself
+    /// happened, and its outcome is returned as it is.
+    fn close_in_ledger(&self, kind: &str, id: &str, call: &str, outcome: &Result<(), VmError>) {
+        let ledger = match self.run_ledger() {
+            Ok(Some(ledger)) => ledger,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(kind, id, error = %e, "the AWS resource ledger has no location");
+                return;
+            }
+        };
+        let contents = match ledger.read() {
+            Ok(contents) => contents,
+            Err(e) => {
+                tracing::error!(
+                    kind, id, ledger = %ledger.path().display(), error = %e,
+                    "the AWS resource ledger could not be read to close an entry"
+                );
+                return;
+            }
+        };
+        let open = contents.open();
+        let Some(entry) = open.iter().find(|r| r.kind == kind && r.id == id) else {
+            return;
+        };
+        let records: Vec<LedgerRecord> = match outcome {
+            Ok(()) | Err(VmError::NotFound(_)) => open
+                .iter()
+                .filter(|r| {
+                    (r.kind == kind && r.id == id)
+                        || (kind == "instance"
+                            && r.parent.as_deref() == Some(id)
+                            && (r.kind == "volume" || r.kind == "network-interface"))
+                })
+                .map(|r| LedgerRecord::closed(r, call, LAYER_TEARDOWN))
+                .collect(),
+            Err(e) => vec![LedgerRecord::teardown_failed(entry, call, &e.to_string())],
+        };
+        if let Err(e) = ledger.append(&records) {
+            tracing::error!(
+                kind, id, ledger = %ledger.path().display(), error = %e,
+                "the AWS resource ledger could not record a teardown"
+            );
+        }
+    }
+
+    /// Tear the run down from its ledger (AWC-AREQ5 L1): terminate every
+    /// instance the ledger holds open, and each of `known_instances` (what
+    /// the caller tracks itself, such as the lease's instance id) it does
+    /// not, then deregister every open image, each in the region it was
+    /// created in. Each removal is closed in the ledger, or recorded there
+    /// as `teardown-failed` and in [`RunTeardown::failed`]; every removal is
+    /// attempted whatever an earlier one did. An instance or image AWS no
+    /// longer knows counts as removed.
+    ///
+    /// On an adapter with no run ledger ([`Self::run_ledger`]) only
+    /// `known_instances` are terminated. Proving that nothing of the run
+    /// remains (a describe by run tag) is the teardown verification's, not
+    /// this call's.
+    pub fn teardown_run(&self, known_instances: &[VmId]) -> Result<RunTeardown, VmError> {
+        let mut report = RunTeardown::default();
+        let ledger = self.run_ledger()?;
+        let contents = match &ledger {
+            Some(ledger) => ledger.read().map_err(|e| {
+                VmError::OperationFailed(format!(
+                    "the AWS resource ledger {} cannot be read: {e}",
+                    ledger.path().display()
+                ))
+            })?,
+            None => Default::default(),
+        };
+        report.skipped_lines = contents.skipped_lines;
+        if contents.skipped_lines > 0 {
+            tracing::warn!(
+                skipped = contents.skipped_lines,
+                "the AWS resource ledger has torn lines; they were never acknowledged and are skipped"
+            );
+        }
+        let open = contents.open();
+        let mut instances: Vec<(String, Option<String>)> = open
+            .iter()
+            .filter(|r| r.kind == "instance")
+            .map(|r| (r.id.clone(), Some(r.region.clone())))
+            .collect();
+        for known in known_instances {
+            if !instances.iter().any(|(id, _)| id == known) {
+                instances.push((known.clone(), None));
+            }
+        }
+        let images: Vec<(String, String)> = open
+            .iter()
+            .filter(|r| r.kind == "image")
+            .map(|r| (r.id.clone(), r.region.clone()))
+            .collect();
+        let here = if instances.iter().any(|(_, r)| r.is_some()) || !images.is_empty() {
+            Some(self.current_region()?)
+        } else {
+            None
+        };
+        let regional = |region: Option<&str>| -> Option<Self> {
+            region.filter(|r| Some(*r) != here.as_deref()).map(|r| self.in_region(r))
+        };
+        for (id, region) in instances {
+            let other = regional(region.as_deref());
+            match other.as_ref().unwrap_or(self).delete_vm(&id, true) {
+                Ok(()) | Err(VmError::NotFound(_)) => report.terminated.push(id),
+                Err(e) => report.failed.push(format!("instance {id}: {e}")),
+            }
+        }
+        for (id, region) in images {
+            let other = regional(Some(region.as_str()));
+            match other.as_ref().unwrap_or(self).delete_image(&id) {
+                Ok(()) | Err(VmError::NotFound(_)) => report.deregistered.push(id),
+                Err(e) => report.failed.push(format!("image {id}: {e}")),
+            }
+        }
+        if let Some(ledger) = &ledger {
+            report.still_open = ledger
+                .read()
+                .map(|c| c.open().into_iter().cloned().collect())
+                .unwrap_or_default();
+        }
+        if report.succeeded() {
+            tracing::info!(
+                terminated = ?report.terminated,
+                deregistered = ?report.deregistered,
+                still_open = report.still_open.len(),
+                "the run's teardown removed what its ledger holds"
+            );
+        } else {
+            tracing::error!(
+                failed = ?report.failed,
+                still_open = report.still_open.len(),
+                "the run's teardown failed to remove resources; they stay open in its ledger"
+            );
+        }
+        Ok(report)
     }
 }
 
@@ -1645,6 +1978,23 @@ impl AwsEc2Orchestrator {
                 .clone()
                 .unwrap_or_else(|| self.config.default_instance_type.clone())
         };
+        // AWC-AREQ5 L5 (amended): the instance and vCPU limits, counted from
+        // the account, refuse the launch before its create call. Under the
+        // contract only (an adapter that mints sessions), like the tags.
+        if !contract.is_empty() {
+            let usage = crate::aws_limits::admit_launch(
+                &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+                &self.config.limits,
+                &self.config.credential.tag_prefix,
+                &instance_type,
+            )?;
+            tracing::debug!(
+                instances = usage.instance_count(),
+                vcpus = usage.vcpu_count(),
+                instance_type = %instance_type,
+                "the launch is within limits.instances and limits.vcpus"
+            );
+        }
 
         let mut params: Vec<(String, String)> = vec![
             ("ImageId".to_string(), image_id.clone()),
@@ -1700,18 +2050,44 @@ impl AwsEc2Orchestrator {
         if let Some(token) = idempotency_token.filter(|t| !t.is_empty()) {
             params.push(("ClientToken".to_string(), token.to_string()));
         }
+        // The run's ledger must be writable before AWS creates anything, so
+        // a ledger that cannot be written refuses the launch here.
+        let ledger = self.prepared_ledger()?;
         let body = self.call_owned("RunInstances", params)?;
 
         // 4. Extract instance id from the response.
-        let instance_id = match parse_instances(&body) {
-            Ok(instances) if !instances.is_empty() => instances[0].instance_id.clone(),
+        let (instance_id, volumes, interfaces) = match parse_instances(&body) {
+            Ok(mut instances) if !instances.is_empty() => {
+                let first = instances.swap_remove(0);
+                (
+                    first.instance_id,
+                    first.volume_ids,
+                    first.network_interface_ids,
+                )
+            }
             _ => {
                 // Fall back to vm_id for tests where the mock returns a
                 // canned response without `<instanceId>`.
                 let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
-                format!("i-{}", &seed[..8.min(seed.len())])
+                (
+                    format!("i-{}", &seed[..8.min(seed.len())]),
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
         };
+        // 5. The ledger, synced before control returns (AWC-AREQ5 L1): the
+        // instance and every volume and network interface the response
+        // names, as one append.
+        let mut created: Vec<(&str, &str, Option<&str>)> =
+            vec![("instance", instance_id.as_str(), None)];
+        created.extend(volumes.iter().map(|v| ("volume", v.as_str(), Some(instance_id.as_str()))));
+        created.extend(
+            interfaces
+                .iter()
+                .map(|n| ("network-interface", n.as_str(), Some(instance_id.as_str()))),
+        );
+        self.record_created(ledger.as_ref(), "RunInstances", &created)?;
         Ok(instance_id)
     }
 }
@@ -1915,6 +2291,16 @@ pub fn parse_instances(body: &str) -> Result<Vec<Ec2Instance>, String> {
                     tags.insert(key, child_text(tag, "value").unwrap_or_default());
                 }
             }
+            let volume_ids = items(item, "blockDeviceMapping")
+                .into_iter()
+                .filter_map(|mapping| {
+                    child(mapping, "ebs").and_then(|ebs| child_text(ebs, "volumeId"))
+                })
+                .collect();
+            let network_interface_ids = items(item, "networkInterfaceSet")
+                .into_iter()
+                .filter_map(|eni| child_text(eni, "networkInterfaceId"))
+                .collect();
             out.push(Ec2Instance {
                 instance_id,
                 state,
@@ -1924,6 +2310,8 @@ pub fn parse_instances(body: &str) -> Result<Vec<Ec2Instance>, String> {
                 private_ip: child_text(item, "privateIpAddress"),
                 launch_time: child_text(item, "launchTime"),
                 tags,
+                volume_ids,
+                network_interface_ids,
             });
         }
     }

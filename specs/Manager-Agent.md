@@ -2329,7 +2329,11 @@ through agent-upgrades, 2026-11-16):
 
 - **The wrapper's role.** For claude-code-acp the wrapper is launched with
   `--manager-feed '{"role":"host","state_dir":"<abs>"}'`: a role `host` with
-  no conversation, one state directory per process. agy's wrapper takes
+  no conversation, one state directory per process, under the `acp-host`
+  directory of the Manager's `feed_state`. A process's directory is removed
+  once the process has stopped, and when its launch fails or is abandoned;
+  the directories a previous run left are removed when the Manager is
+  installed, before the host starts a process. agy's wrapper takes
   `--prefix-normalization` with rules `agy_conversation_id` and
   `agy_fork_notice` instead, and registers nothing.
 - **Registration, not first-seen.** After `session/new` and before the

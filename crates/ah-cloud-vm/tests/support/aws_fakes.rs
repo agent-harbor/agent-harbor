@@ -571,22 +571,227 @@ fn handle_iam(state: &IamState, req: &CapturedRequest) -> CannedResponse {
     }
 }
 
+/// One instance the fake EC2 account holds.
+#[derive(Debug, Clone)]
+pub struct FakeInstance {
+    /// `instanceId`.
+    pub id: String,
+    /// `instanceType`.
+    pub instance_type: String,
+    /// `instanceState/name`.
+    pub state: String,
+    /// `tagSet`.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// The `defaultVCpus` the fake's `DescribeInstanceTypes` reports (the
+/// published values of these types).
+pub const FAKE_INSTANCE_TYPES: &[(&str, u32)] = &[
+    ("t3.micro", 2),
+    ("t3.small", 2),
+    ("t3.medium", 2),
+    ("m5.large", 2),
+    ("m5.xlarge", 4),
+    ("m5.2xlarge", 8),
+    ("c5.4xlarge", 16),
+];
+
+/// The fake EC2 account's state.
+#[derive(Default)]
+struct Ec2Account {
+    /// The instances the account holds, in creation order.
+    instances: Vec<FakeInstance>,
+    /// The most instances one `DescribeInstances` page returns, whatever
+    /// `MaxResults` asks for (to exercise pagination); `None` is no cap.
+    page_size: Option<usize>,
+    /// Whether a `RunInstances` adds its instance (with the request's type
+    /// and instance tags) to [`Self::instances`].
+    record_launches: bool,
+    launched: u32,
+}
+
 /// The fake EC2: records every request and verifies its signature against the
-/// shared key store. Answers `DescribeInstances` with no instances,
-/// `DescribeImages` with one image, `RunInstances` with one instance and
-/// `CreateImage` with one image id.
+/// shared key store. Answers `DescribeInstances` with the instances the
+/// account holds (none unless seeded), honouring the `tag:<key>`,
+/// `instance-state-name` and `instance-id` filters and `InstanceId.N`, and
+/// paginating with `MaxResults` and `NextToken` as EC2 does;
+/// `DescribeInstanceTypes` with [`FAKE_INSTANCE_TYPES`]; `DescribeImages`
+/// with one image, `RunInstances` with one instance and `CreateImage` with
+/// one image id.
+///
+/// [`Ec2Fake::start`] answers every `RunInstances` with the same instance and
+/// every `CreateImage` with the same image, as the AWP1 tests expect.
+/// [`Ec2Fake::start_numbered`] (the AWP2 ledger tests) answers each create
+/// with fresh ids, as EC2 does: `RunInstances` returns an instance with a
+/// root volume and a network interface (`i-`, `vol-` and `eni-0awp2l<n>`),
+/// `CreateImage` an image (`ami-0awp2l<n>`); every id it returned is kept
+/// ([`Ec2Fake::created_ids`]), and `DeregisterImage` of an image named by
+/// [`Ec2Fake::refuse_deregister`] fails.
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
     signers: Arc<Mutex<Vec<Result<String, String>>>>,
+    created: Arc<Mutex<Vec<(String, String)>>>,
+    refused_images: Arc<Mutex<BTreeSet<String>>>,
+    account: Arc<Mutex<Ec2Account>>,
+}
+
+/// EC2's filter semantics: an instance matches when, for every filter, one
+/// of its values matches (values OR-ed, filters AND-ed).
+fn instance_matches(form: &BTreeMap<String, String>, instance: &FakeInstance) -> bool {
+    let ids: Vec<&String> = (1..).map_while(|n| form.get(&format!("InstanceId.{n}"))).collect();
+    if !ids.is_empty() && !ids.contains(&&instance.id) {
+        return false;
+    }
+    for f in 1.. {
+        let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
+            break;
+        };
+        let values: Vec<&String> =
+            (1..).map_while(|n| form.get(&format!("Filter.{f}.Value.{n}"))).collect();
+        let actual = if let Some(key) = name.strip_prefix("tag:") {
+            instance.tags.get(key)
+        } else if name == "instance-state-name" {
+            Some(&instance.state)
+        } else if name == "instance-id" {
+            Some(&instance.id)
+        } else {
+            // Refused up front by `describe_instances`.
+            None
+        };
+        if !actual.is_some_and(|a| values.contains(&a)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn describe_instances(account: &Ec2Account, form: &BTreeMap<String, String>) -> CannedResponse {
+    for f in 1.. {
+        let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
+            break;
+        };
+        if !name.starts_with("tag:") && name != "instance-state-name" && name != "instance-id" {
+            return error_response(
+                400,
+                "InvalidParameterValue",
+                &format!("the fake EC2 does not know the filter {name}"),
+            );
+        }
+    }
+    let matching: Vec<&FakeInstance> =
+        account.instances.iter().filter(|i| instance_matches(form, i)).collect();
+    let start: usize = form.get("NextToken").map_or(0, |t| {
+        t.strip_prefix("fake-page-")
+            .and_then(|n| n.parse().ok())
+            .expect("a NextToken the fake issued")
+    });
+    let mut size = form.get("MaxResults").map_or(usize::MAX, |m| m.parse().unwrap());
+    if let Some(cap) = account.page_size {
+        size = size.min(cap);
+    }
+    let end = start.saturating_add(size).min(matching.len());
+    let items: String = matching[start.min(end)..end]
+        .iter()
+        .map(|i| {
+            let tags: String = i
+                .tags
+                .iter()
+                .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
+                .collect();
+            format!(
+                "<item><reservationId>r-{id}</reservationId><instancesSet><item>\
+                 <instanceId>{id}</instanceId><instanceType>{ty}</instanceType>\
+                 <instanceState><code>16</code><name>{state}</name></instanceState>\
+                 <tagSet>{tags}</tagSet></item></instancesSet></item>",
+                id = i.id,
+                ty = i.instance_type,
+                state = i.state,
+            )
+        })
+        .collect();
+    let next = if end < matching.len() {
+        format!("<nextToken>fake-page-{end}</nextToken>")
+    } else {
+        String::new()
+    };
+    CannedResponse::ok_xml(format!(
+        "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+         <reservationSet>{items}</reservationSet>{next}</DescribeInstancesResponse>"
+    ))
+}
+
+fn describe_instance_types(form: &BTreeMap<String, String>) -> CannedResponse {
+    let mut items = String::new();
+    for n in 1.. {
+        let Some(name) = form.get(&format!("InstanceType.{n}")) else {
+            break;
+        };
+        // EC2 refuses the whole request for a type it does not offer.
+        let Some((_, vcpus)) = FAKE_INSTANCE_TYPES.iter().find(|(t, _)| t == name) else {
+            return error_response(
+                400,
+                "InvalidInstanceType",
+                &format!("The following supplied instance types do not exist: [{name}]"),
+            );
+        };
+        items.push_str(&format!(
+            "<item><instanceType>{name}</instanceType><vCpuInfo>\
+             <defaultVCpus>{vcpus}</defaultVCpus></vCpuInfo></item>"
+        ));
+    }
+    CannedResponse::ok_xml(format!(
+        "<DescribeInstanceTypesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+         <instanceTypeSet>{items}</instanceTypeSet></DescribeInstanceTypesResponse>"
+    ))
+}
+
+/// The tags of the request's `instance` `TagSpecification`.
+fn instance_tags(form: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut tags = BTreeMap::new();
+    for spec in 1.. {
+        let Some(kind) = form.get(&format!("TagSpecification.{spec}.ResourceType")) else {
+            break;
+        };
+        if kind != "instance" {
+            continue;
+        }
+        for n in 1.. {
+            let Some(key) = form.get(&format!("TagSpecification.{spec}.Tag.{n}.Key")) else {
+                break;
+            };
+            let value = form
+                .get(&format!("TagSpecification.{spec}.Tag.{n}.Value"))
+                .cloned()
+                .unwrap_or_default();
+            tags.insert(key.clone(), value);
+        }
+    }
+    tags
 }
 
 impl Ec2Fake {
     /// Start a fake EC2 that verifies signatures against `keys`.
     pub fn start(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, false)
+    }
+
+    /// Like [`Self::start`], answering each create with fresh ids.
+    pub fn start_numbered(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, true)
+    }
+
+    fn start_with(keys: KeyStore, events: EventLog, numbered: bool) -> Self {
         let server = MockServer::start();
         let signers: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let created: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let refused_images: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        let account: Arc<Mutex<Ec2Account>> = Arc::default();
         let recorded = signers.clone();
+        let issued = created.clone();
+        let refused = refused_images.clone();
+        let counter = Arc::new(AtomicU32::new(0));
+        let state = account.clone();
         let base_url = server.base_url.clone();
         server.route(Method::Post, "/", move |req: &CapturedRequest| {
             let form = parse_form(&req.body);
@@ -604,23 +809,135 @@ impl Ec2Fake {
                      <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
                      </item></imagesSet></DescribeImagesResponse>",
                 ),
-                "RunInstances" => CannedResponse::ok_xml(
-                    "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <instancesSet><item><instanceId>i-0awp1launched</instanceId>\
-                     <instanceState><code>0</code><name>pending</name></instanceState></item>\
-                     </instancesSet></RunInstancesResponse>",
-                ),
+                "RunInstances" if numbered => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (instance, volume, eni) = (
+                        format!("i-0awp2l{n:04}"),
+                        format!("vol-0awp2l{n:04}"),
+                        format!("eni-0awp2l{n:04}"),
+                    );
+                    let mut account = state.lock().unwrap();
+                    if account.record_launches {
+                        account.instances.push(FakeInstance {
+                            id: instance.clone(),
+                            instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
+                            state: "pending".into(),
+                            tags: instance_tags(&form),
+                        });
+                    }
+                    drop(account);
+                    let mut ids = issued.lock().unwrap();
+                    ids.push(("instance".into(), instance.clone()));
+                    ids.push(("volume".into(), volume.clone()));
+                    ids.push(("network-interface".into(), eni.clone()));
+                    // The shape of the API reference's example
+                    // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html).
+                    CannedResponse::ok_xml(format!(
+                        "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                         <instancesSet><item><instanceId>{instance}</instanceId>\
+                         <instanceState><code>0</code><name>pending</name></instanceState>\
+                         <blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>\
+                         <ebs><volumeId>{volume}</volumeId><status>attaching</status>\
+                         <deleteOnTermination>true</deleteOnTermination></ebs></item></blockDeviceMapping>\
+                         <networkInterfaceSet><item><networkInterfaceId>{eni}</networkInterfaceId>\
+                         <privateIpAddress>10.0.0.{n}</privateIpAddress></item></networkInterfaceSet>\
+                         </item></instancesSet></RunInstancesResponse>"
+                    ))
+                }
+                "DescribeInstanceTypes" => describe_instance_types(&form),
+                "RunInstances" => {
+                    let mut account = state.lock().unwrap();
+                    let id = if account.record_launches {
+                        account.launched += 1;
+                        let id = format!("i-0awp1launched{:04}", account.launched);
+                        account.instances.push(FakeInstance {
+                            id: id.clone(),
+                            instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
+                            state: "pending".into(),
+                            tags: instance_tags(&form),
+                        });
+                        id
+                    } else {
+                        "i-0awp1launched".to_string()
+                    };
+                    CannedResponse::ok_xml(format!(
+                        "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                         <instancesSet><item><instanceId>{id}</instanceId>\
+                         <instanceState><code>0</code><name>pending</name></instanceState></item>\
+                         </instancesSet></RunInstancesResponse>"
+                    ))
+                }
+                "CreateImage" if numbered => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let image = format!("ami-0awp2l{n:04}");
+                    issued.lock().unwrap().push(("image".into(), image.clone()));
+                    CannedResponse::ok_xml(format!(
+                        "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                         <imageId>{image}</imageId></CreateImageResponse>"
+                    ))
+                }
                 "CreateImage" => CannedResponse::ok_xml(
                     "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
                      <imageId>ami-0awp2created</imageId></CreateImageResponse>",
                 ),
+                "DeregisterImage"
+                    if form
+                        .get("ImageId")
+                        .is_some_and(|id| refused.lock().unwrap().contains(id)) =>
+                {
+                    error_response(503, "Unavailable", "the fake refuses this image")
+                }
+                "DescribeInstances" => describe_instances(&state.lock().unwrap(), &form),
                 _ => CannedResponse::ok_xml(
                     "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
                      <reservationSet/></DescribeInstancesResponse>",
                 ),
             }
         });
-        Self { server, signers }
+        Self {
+            server,
+            signers,
+            created,
+            refused_images,
+            account,
+        }
+    }
+
+    /// Put an instance in the account, as another run or another workload
+    /// launched it (no local state of the code under test knows it).
+    pub fn seed_instance(&self, id: &str, instance_type: &str, state: &str, tags: &[(&str, &str)]) {
+        self.account.lock().unwrap().instances.push(FakeInstance {
+            id: id.to_string(),
+            instance_type: instance_type.to_string(),
+            state: state.to_string(),
+            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        });
+    }
+
+    /// Move an instance the account holds to `state`.
+    pub fn set_state(&self, id: &str, state: &str) {
+        let mut account = self.account.lock().unwrap();
+        let instance = account
+            .instances
+            .iter_mut()
+            .find(|i| i.id == id)
+            .unwrap_or_else(|| panic!("the fake account holds no {id}"));
+        instance.state = state.to_string();
+    }
+
+    /// The instances the account holds.
+    pub fn instances(&self) -> Vec<FakeInstance> {
+        self.account.lock().unwrap().instances.clone()
+    }
+
+    /// Cap each `DescribeInstances` page at `size` instances.
+    pub fn set_page_size(&self, size: usize) {
+        self.account.lock().unwrap().page_size = Some(size);
+    }
+
+    /// Make each `RunInstances` add its instance to the account.
+    pub fn record_launches(&self) {
+        self.account.lock().unwrap().record_launches = true;
     }
 
     /// The endpoint URL.
@@ -637,5 +954,21 @@ impl Ec2Fake {
     /// The requests received.
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.server.captured()
+    }
+
+    /// Every `(resource type, id)` a numbered fake's creates returned, in
+    /// order.
+    pub fn created_ids(&self) -> Vec<(String, String)> {
+        self.created.lock().unwrap().clone()
+    }
+
+    /// Make `DeregisterImage` of `image` fail (`true`) or succeed again.
+    pub fn refuse_deregister(&self, image: &str, refuse: bool) {
+        let mut refused = self.refused_images.lock().unwrap();
+        if refuse {
+            refused.insert(image.to_string());
+        } else {
+            refused.remove(image);
+        }
     }
 }

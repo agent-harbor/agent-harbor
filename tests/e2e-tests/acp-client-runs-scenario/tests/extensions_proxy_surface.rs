@@ -405,7 +405,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 /// - **Claude Code** (mcp Supported → `.mcp.json`, loaded from the session cwd):
 ///   asserts the fixture MCP tool surfaces in `tools` — the real Claude MCP
 ///   client spawns the hermetic stdio fixture and forwards `extensions_fixture_probe`.
-/// - **Codex** (skills Supported → `.codex/skills/<name>/SKILL.md`, loaded from
+/// - **Codex** (skills Supported → the launcher's `$CODEX_HOME/skills/<name>/SKILL.md`, loaded from
 ///   `CODEX_HOME`): asserts the skill name surfaces in `system`.
 /// - **OpenCode** (facet Unverified): asserts **honest absence** of both the
 ///   tool and the skill — the translator materializes nothing for an agent it
@@ -442,7 +442,7 @@ async fn e2e_extra_surfaced_in_agent_llm_requests_via_proxy() -> Result<()> {
                     tool: Some(true),
                     skill: None,
                 },
-                // Skill-capable (`.codex/skills/<name>/SKILL.md` loaded from
+                // Skill-capable (`$CODEX_HOME/skills/<name>/SKILL.md` loaded from
                 // CODEX_HOME): assert the skill name surfaces in `system`.
                 AgentType::Codex => CellExpectation {
                     tool: None,
