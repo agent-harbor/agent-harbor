@@ -1,5 +1,7 @@
 # TUI Color Theme Specification
 
+<!-- cspell:words COLORFGBG -->
+
 This document defines the shared color theme and semantic color mappings used across all Agent Harbor TUI components (Dashboard, Agent Activity, SessionViewer).
 
 ## Notation
@@ -12,18 +14,77 @@ Example: `color:primary`, `color:success`, `color:error`.
 
 The mapping from Semantic roles to actual colors is defined in the [Color Palette](#color-palette-catppuccin-mocha) section.
 
-## Custom Color Themes
+## Choosing a Theme
 
-Color themes can be distributed as TOML files. Users can specify their preferred theme through the `tui-theme` configuration setting.
+<a id="tct-areq1-themes-are-chosen-by-name-or-by-file"></a>
 
-Example configuration:
+### TCT-AREQ1: Themes are chosen by name or by file `[status:proposed]`
+
+The `theme` setting of the `[tui]` table names a bundled theme or a TOML file:
 
 ```toml
 [tui]
-tui-theme = "path/to/my-theme.toml"
+theme = "solarized-dark"            # a bundled theme
+# theme = "path/to/my-theme.toml"   # or a file: its roles override the default theme's
 ```
 
-The TOML file should define the RGB values for each semantic role.
+| Name                              | What it is                                                                         |
+| :-------------------------------- | :--------------------------------------------------------------------------------- |
+| `catppuccin-mocha`                | The default ([below](#color-palette-catppuccin-mocha)).                            |
+| `solarized-dark`                  | The WebUI's `solar-dark` theme, from its tokens (the table below), so both match.  |
+| `solarized-light`                 | The WebUI's `solar-light` theme, the same way.                                     |
+| `high-contrast`                   | The existing high-contrast palette (also `high_contrast = true`).                  |
+| `terminal`                        | Every role is one of the terminal's 16 colours or its default colours (TCT-AREQ2). |
+| `terminal-dark`, `terminal-light` | `terminal` with its dark or light mapping forced.                                  |
+
+A TOML file's roles override the default theme's, as before. The Solarized
+themes map the WebUI tokens of `webui/app/src/app.css` to the roles:
+`base` ← `--surface-page`, `surface` ← `--surface-card`, `surface_selected` ←
+`--surface-hover`, `surface_raised` ← `--surface-elevated`, `code_bg` ←
+`--surface-inset`, `text` ← `--text-primary`, `muted` ← `--text-muted`,
+`border` ← `--border-default`, and the status roles from the status tokens; a
+test compares the two so the pair cannot drift.
+
+- _Observed by:_ a unit test that each bundled name resolves and a file still
+  overrides; the Solarized token comparison; the TUI stories' theme picker
+  ([WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)).
+
+<a id="tct-areq2-the-terminal-theme-paints-with-the-terminals-own-palette"></a>
+
+### TCT-AREQ2: The terminal theme paints with the terminal's own palette `[status:proposed]`
+
+Operator, 2026-12-05: a theme selector for the terminal palette as well as
+our own themes. With `theme = "terminal"` the TUI emits no RGB colour: each
+role is an ANSI colour index (0–15), the terminal's default foreground or
+background, or the default foreground with the dim attribute, so the
+terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
+
+| Role                                 | Dark mapping            | Light mapping           |
+| :----------------------------------- | :---------------------- | :---------------------- |
+| `base`                               | default background      | default background      |
+| `surface`                            | 0 (black)               | 7 (white)               |
+| `surface_selected`, `surface_raised` | 8 (bright black)        | 15 (bright white)       |
+| `code_bg`, `output_bg`               | default background      | default background      |
+| `text`, `terminal:stdout`            | default foreground      | default foreground      |
+| `muted`, `dim_text`                  | default foreground, dim | default foreground, dim |
+| `primary`, `terminal:command`        | 4 (blue)                | 4 (blue)                |
+| `accent`, `success`                  | 2 (green)               | 2 (green)               |
+| `warning`                            | 3 (yellow)              | 3 (yellow)              |
+| `error`, `terminal:stderr`           | 1 (red)                 | 1 (red)                 |
+| `border`                             | default foreground, dim | default foreground, dim |
+| `syntax:keyword`                     | 5 (magenta)             | 5 (magenta)             |
+| `syntax:type`                        | 6 (cyan)                | 6 (cyan)                |
+
+- `terminal` picks the dark or light mapping from the terminal's background:
+  the reply to an OSC 11 query when one comes within 100 ms, else
+  `COLORFGBG`, else dark. `terminal-dark` and `terminal-light` skip the query.
+- Muted text uses the dim attribute rather than colour 8, because several
+  palettes (Solarized among them) make colour 8 the background.
+- On a palette whose colour 0 (dark) or 7 (light) equals its background,
+  cards fall back to the separating row and the header label of AAT-AREQ1.
+- _Observed by:_ a TestBackend test that no cell of any view carries an RGB
+  colour under `terminal`; and the TUI stories, whose terminal palette
+  picker repaints the `terminal` captures (WTA-AREQ15).
 
 ## Color Palette (Catppuccin Mocha)
 
@@ -33,6 +94,9 @@ The default theme is based on **Catppuccin Mocha**, optimized for dark terminal 
 | :--------------------------- | :-------- | :---------------------------------------------- |
 | **base**                     | `#14141E` | Main application background                     |
 | **surface**                  | `#1E1E2D` | Card and panel backgrounds                      |
+| **surface_selected**         | `#2B2C40` | The selected card's band (AAT-AREQ1)            |
+| **surface_raised**           | `#313244` | Chips, the Hero Card, the docked bars           |
+| **surface_attention**        | `#2E2630` | A card that blocks on the user (AGENT QUESTION) |
 | **text**                     | `#CDD6F4` | Primary content text                            |
 | **muted**                    | `#7F849C` | Secondary text, dim borders, metadata           |
 | **primary**                  | `#89B4FA` | Primary actions, focused states, tool execution |

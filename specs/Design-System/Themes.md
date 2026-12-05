@@ -380,13 +380,13 @@ and the Desktop App's onboarding wizard
   The next account to sign in on the device wins (THM-8b, 3): a pending
   mark made under the previous account is never sent to it (THM-8b, 2).
 - **THM-8j The TUI.** The TUI has its own palette
-  ([TUI-Color-Theme.md](../TUI-Color-Theme.md): the Catppuccin Mocha
-  default, `high-contrast`, and a TOML override file named by
-  `tui-theme`), not the WebUI's themes, and it draws on the terminal's own
-  background. It neither reads nor writes the account's `theme`, and
-  `ah onboard` (the TUI wizard) has no theme step. If the TUI gains named
-  palettes, a mapping from the WebUI ids (or at least their dark/light
-  base) is specified then.
+  ([TUI-Color-Theme.md → TCT-AREQ1](../TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file):
+  named themes, Catppuccin Mocha by default, `high-contrast`, `terminal`
+  (the terminal's own palette), and `solarized-dark`/`solarized-light`, which
+  take their colours from the WebUI's `solar-dark`/`solar-light` tokens; or a
+  TOML override file), set by the `[tui]` `theme` setting, and it draws on the
+  terminal's own background. It neither reads nor writes the account's
+  `theme`, and `ah onboard` (the TUI wizard) has no theme step.
 - **THM-8k Implementation.** The rules above are not the theme's own: they
   are `webui/app/src/lib/account-preference-sync.ts`, generic over a `ui.*`
   setting (`createAccountPreferenceSync<T>`: a service that reads and writes

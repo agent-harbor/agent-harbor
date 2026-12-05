@@ -65,48 +65,103 @@ They bind this view as follows:
 
 ## Timeline Activity Layout
 
-The Agent Activity interface moves beyond a simple log stream to a structured **Timeline View**. This design uses a vertical line metaphor to connect related events, providing a clear visual narrative of the agent's execution path.
+The Agent Activity interface is a structured **Timeline View**: one column of
+cards, oldest at the top, with the Instructions Card and the status row
+docked at the bottom. Cards are separated by **background colour, not by
+lines** (AAT-AREQ1 below): each card is a band of `color:surface` rows on the
+`color:base` screen, with one `color:base` row between two cards, and its
+details are collapsed until the user opens them (AAT-AREQ2).
 
 ```
-    │ │  error: something went wrong                                      │ │
-    │ │  error: another failure                                           │ │
-    │ ╰───────────────────────────────────────────────────────────────────╯ │
-    │   ╭────────────────╮         [click here to fork] ╭───┬───┬───────╮   │
-    │ ╭─┤ TASK COMPLETED ├──────────────────────────────┤ ❐ │ ▼ │ 14:24 ├─╮ │
-    │ │ ╰────────────────╯                              ╰───┴───┴───────╯ │ │
-    │ │  Summary                                                          │ │
-    │ │  I have fixed the issue.                                          │ │
-    │ │  • Updated permissions                                            │ │
-    │ │                                                                   │ │
-    │ │   rust                                                       ❐    │ │
-    │ │                                                                   │ │
-    │ │   fn fix() {                                                      │ │
-    │ │       // code...                                                  │ │
-    │ │   }                                                               │ │
-    │ │                                                                   │ │
-    │ ╰───────────────────────────────────────────────────────────────────╯ │
-    │ ╭───────────────────────────────────────────────────────────────────╮ │
-    │ │ Describe your task...                                             │ │
-    │ │                                                                   │ │
-    │ │                                                                   │ │
-    │ │ ╭────────╮                                   ╭──────┬───────────╮ │ │
-    │ ╰─┤ AGENTS ├───────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯ │
-    │   ╰────────╯                                   ╰──────┴───────────╯   │
-    │   ╭──────╮                                        ╭───┬───┬───────╮   │
-    │ ╭─┤ READ ├────────────────────────────────────────┤ ❐ │ ▼ │ 14:22 ├─╮ │
-    │ │ ╰──────╯                                        ╰───┴───┴───────╯ │ │
-    │ │  src/interpose.rs (lines 40-50)                                   │ │
-    │ │  src/main.rs (lines 10-20)                                        │ │
-    │ ╰───────────────────────────────────────────────────────────────────╯ │
-    │   ╭───────────╮                                   ╭───┬───┬───────╮   │
-    │ ╭─┤ RAN cargo ├───────────────────────────────────┤ ❐ │ ▼ │ 14:25 ├─╮ │
-    │ │ ╰───────────╯                                   ╰───┴───┴───────╯ │ │
-    │ │ $ cargo test                                                      │ │
-    │ ╰─... (Dimmed Future Event)                                     ...─╯ │
-    │                                                                       │
-    │    Ctrl+C Stop   Ctrl+D Detach   Ctrl+L Clear   Shift+Enter New Line  │
-    └───────────────────────────────────────────────────────────────────────┘
+ Agent Activity · Claude session · Compact                         ? help   <- surface
+                                                                              <- base
+  YOU WROTE  Fix the failing permissions test                         14:20   <- surface
+                                                                              <- base
+  READ  src/interpose.rs 40–50 · src/main.rs 10–20                 14:22 ▸   <- surface
+                                                                              <- base
+  RAN  $ cargo test -p interpose | ~1.2 KB grep FAIL         0:42 · 14:23 ▾   <- surface_selected
+      test interpose::mode ... FAILED                                         <- (open: the body)
+     ┃ thread 'mode' panicked at src/interpose.rs:44                          <- output on code_bg
+      … +38 lines                                                             <- (the clamp, AFP-AREQ5)
+                                                                              <- base
+  THOUGHT  The test asserts a mode the sandbox does not grant…    14:24 ▸   <- surface
+                                                                              <- base
+  Describe your task…                                                         <- surface (Instructions Card)
+
+   AGENTS claude ▾                                          ⏎ GO   OPTIONS    <- chips: surface_raised / primary
+ ? All shortcuts  F4 Switch to Claude TUI    0 halts prevented · 0 MB          <- status row
 ```
+
+(The `┃` above marks the stderr gutter of the terminal output, a coloured
+cell, not a card border.)
+
+### Card Design `[status:proposed]`
+
+Operator, 2026-12-05: "rework the current design and aim for something that
+uses less borders, more background colors as logic separators of
+cards/content. We should follow the principle of having collapsed, but
+expandable event details like in the WebUI version."
+
+<a id="aat-areq1-cards-are-bands-of-background-colour-not-boxes"></a>
+
+#### AAT-AREQ1: Cards are bands of background colour, not boxes
+
+- A card is a run of full-width rows painted `color:surface`, inset by the
+  layout margin; one row of `color:base` separates it from the next card. No
+  card has a box-drawing border, a floating title box or a segmented control
+  box.
+- The **header row** reads: the kind label (bold, in its role colour: RAN by
+  exit status, EDITED/READ/DELETED/THOUGHT as below, YOU WROTE in
+  `color:primary`), one space, the summary (the command, the files, the first
+  line of the thought), and right-aligned the duration (for timed events),
+  the time `HH:MM` (dimmed), and the disclosure mark: `▸` closed, `▾` open,
+  none when the card has nothing more to show.
+- The **selected card** is the whole band painted `color:surface_selected`;
+  nothing else marks it (no border, no left bar, no inverse label). Copy is
+  `y` on the selected card and the mouse's right-click menu, not an icon.
+- **Inside an open card**, the body rows keep the card's background. Terminal
+  output, code blocks and diffs sit on an inset band of `color:code_bg`
+  (2 columns in from the card's text); a code block's language and copy hint
+  are on its first row in `color:code_header_bg`.
+- The **Instructions Card** is a `color:surface` band too; its buttons are
+  chips: one space of padding each side on a background (`color:primary` with
+  `color:base` text for GO, `color:surface_raised` for the others), not boxes.
+- The **frame** of the view is the screen itself: the title row and the
+  status row are `color:surface` bands, with no outer border.
+- Borders stay where an overlay must separate from what is under it: modals
+  and popups (the Output Inspection Modal, the help modal, the share popup)
+  keep a thin `color:border` line.
+- When the theme's `surface` equals its `base` (a theme that cannot tell them
+  apart, e.g. the terminal theme on a palette whose colour 0 is its
+  background), the separating row is kept and the header row's kind label
+  carries the card's start.
+- _Observed by:_ TestBackend goldens of every card kind, closed and open,
+  selected and not, in which no cell of a card is a box-drawing character
+  (a golden check over the cells); and the TUI stories of
+  [WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts).
+
+<a id="aat-areq2-details-are-collapsed-and-open-in-place"></a>
+
+#### AAT-AREQ2: Details are collapsed and open in place, as in the WebUI
+
+The view follows the WebUI feed's presentation rules
+([Activity-Feed-Presentation.md](Activity-Feed-Presentation.md)): the same
+four styles (AFP-AREQ4) and the same two-step disclosure (AFP-AREQ1: **rest**,
+then **open**).
+
+- At rest a card shows its header row and at most the style's clamp of
+  body lines, ending in `… +N lines` (AFP-AREQ5); a coalesced group shows
+  its one summary row.
+- `Enter` or `Space` on the selected card opens it in place (its full output,
+  text, diff, a group's members, a pipeline's stages); `Escape` or `Enter`
+  again closes it. Opening moves no text that was already on screen
+  (AFP-AREQ8): the header row and the rest lines keep their rows.
+- A click on a card's header row toggles it.
+- The style knob (the four styles) sets the defaults everywhere at once;
+  opening a card is local and outlives a style change.
+- _Observed by:_ TestBackend tests of rest and open for each card kind, the
+  AFP-AREQ8 no-move check on the open, and the TUI stories' `open-one` and
+  `full` steps (WTA-AREQ15).
 
 ### Visual Structure
 
@@ -117,19 +172,13 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
    - **Purpose**: Displays the **current, ongoing activity** of the agent (e.g. "Running tests...", "Thinking..."). It acts as a "Now Playing" indicator, ensuring the user always knows what the agent is doing right now, regardless of where they are in the history.
    - **Position**: Always docked immediately above the Instructions Card, outside the scrollable timeline area. Not rendered inline in the timeline.
    - **Forking Behavior**: When the Instructions Card is moved up into the timeline to fork the session, the Hero Card remains docked at the very bottom of the view.
-   - **Style**: Minimal left accent border (`color:accent`). No status bar or "ACTIVE" badge — the card's position outside the scroll area is sufficient to indicate it's the current action.
-   - **Time Indicator**: Elapsed duration (e.g. `00:45`) shown on hover in the card's control area alongside copy button and timestamp. Not always visible — appears with other controls on mouse hover. Upon completion, freezes to show the static **end time**.
+   - **Style**: A band of `color:surface_raised` (AAT-AREQ1), with no border, no left bar and no "ACTIVE" badge — the card's position outside the scroll area and its spinner are sufficient to indicate it's the current action.
+   - **Time Indicator**: Elapsed duration (e.g. `00:45`) at the right end of its header row (AAT-AREQ1). Upon completion, freezes to show the static **end time**.
 
-3. **Activity Cards**: Events are encapsulated in "Cards" (using box drawing characters).
-   - **Borders**: Borders use a neutral/dim color (e.g., `color:border` or `color:muted`) to reduce visual noise.
-   - **Background**: The entire screen uses a controlled background color (e.g., `color:base`). This background is applied to **entire rows**, filling margins and empty spaces, ensuring a seamless, non-boxy appearance.
-   - **Header**: The top line of the card shows the Event Type (RAN, EDITED, THOUGHT, READ, DELETED, TASK COMPLETED) using a "Floating Box" style.
-     - **Title Box**: The title is enclosed in a box that straddles the border line:
-       ```
-          ╭─────────╮
-        ╭─┤ THOUGHT ├─
-        │ ╰─────────╯
-       ```
+3. **Activity Cards**: Events are shown as cards, bands of background colour
+   (AAT-AREQ1), not boxes.
+   - **Background**: The entire screen uses a controlled background color (`color:base`), applied to **entire rows**, filling margins and empty spaces; each card is a band of `color:surface`.
+   - **Header**: The card's first row shows the Event Type (RAN, EDITED, THOUGHT, READ, DELETED, TASK COMPLETED) as a bold label in its role colour, followed by the summary (AAT-AREQ1).
      - **Categories**: Uses specialized category labels.
      - **Tool Execution**:
        - **Title**: "RAN" label, colored by final exit code (`color:success` for 0, `color:failure` for non-zero).
@@ -171,23 +220,7 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
          - When the user submits instructions, a card is immediately created in an **Unconfirmed** state.
          - **Indicator**: A small spinner indicator appears in the lower-right corner of the card.
          - **Confirmation**: Once the server acknowledges the input (via a `TaskEvent`), the card transitions to the **Confirmed** state, and the indicator is removed.
-   - **Control Box**: The right side of the header features a tightly segmented control box that also straddles the border line:
-
-   ```
-     ╭───┬───┬───────╮
-   ──┤ ❐ │ ▼ │ 14:22 ├──
-     ╰───┴───┴───────╯
-   ```
-
-   - **Structure**: It is divided into segments by vertical lines `│` without extra padding.
-     - The vertical delimiters connect to the top and bottom caps using `┬` and `┴` characters.
-   - **Segments**:
-     1. **Copy Icon**: `❐` (with padding: `❐`).
-     2. **Expand Icon**: `▼` (with padding: `▼`).
-     3. **Timestamp**: `HH:MM` (dimmed, with padding: `HH:MM`).
-   - **Interaction**:
-     - **Mouse**: Icons are clickable to trigger their respective actions (Copy, Expand/Collapse).
-     - **Keyboard**: When a card is selected, pressing `keys:navigate-right` moves focus to the Control Box buttons. `keys:activate-current-item` triggers the focused button.
+   - **Header controls**: The right end of the header row holds the duration, the time (`HH:MM`, dimmed) and the disclosure mark (`▸`/`▾`) as plain text on the card's background (AAT-AREQ1). The mark and the header row are clickable (open/close); copy is `y` on the selected card.
    - **Body**: Content is nested within the card.
      - **Commands**: For tools, the full command is displayed on the first line, prefixed with `$`.
        - **Syntax Highlighting**:
@@ -290,9 +323,9 @@ answerable card in the activity timeline** when the question's category is **not
 that is a modal prompt; this card is **inline in the timeline**, in place, keyed off the
 proposed `SessionEvent::AgentQuestion` event:
 
-- Header label **"AGENT QUESTION"**, drawn with the **blocked** accent (`color:warning` /
-  `color:failure` left border) rather than a normal-activity border — the agent is **stopped**
-  waiting for this answer, not merely reporting progress.
+- Header label **"AGENT QUESTION"** in the **blocked** accent (`color:warning`), on a band of
+  `color:surface_attention` rather than `color:surface` (AAT-AREQ1: no border, no left bar) —
+  the agent is **stopped** waiting for this answer, not merely reporting progress.
 - The card body renders the prompt and, per the question kind, a selectable option list
   (single/multi-choice with the cursor/selection model used elsewhere in the TUI), a free-text
   input line, or a y/n confirmation.
@@ -315,9 +348,8 @@ session if dormant.
 
 When a session is forked (by moving the Instructions Card up), events below the fork point are rendered in a "Dimmed" state:
 
-- **Border**: `color:dim-border`.
-- **Text/Icons**: `color:dim-text`.
-- **Background**: Standard background, but content lacks vibrant coloring.
+- **Text/Icons**: `color:dim-text`, kind labels included.
+- **Background**: The card keeps its `color:surface` band (AAT-AREQ1), but content lacks vibrant coloring.
 - **Purpose**: Visualizes that these events are part of a discarded timeline branch.
 
 ### Theme Colors
@@ -572,9 +604,7 @@ Since the "Up" and "Down" keys are reserved for cycling through the prompt histo
 - **Card Selection**:
   - **keys:navigate-up / keys:navigate-down**: Move selection focus between Activity Cards.
     - **Off-screen Behavior**: If the currently selected card is outside the visible viewport, pressing `keys:navigate-down` selects the **topmost visible card**, and pressing `keys:navigate-up` selects the **bottommost visible card**. This ensures the selection "enters" the screen from the appropriate edge.
-  - **keys:navigate-right**: When a card is selected, move focus to the Control Box buttons (Copy -> Expand).
-  - **keys:navigate-left**: Return focus from Control Box to the Card.
-  - **keys:activate-current-item**: Trigger the default action for the selected card or focused button.
+  - **keys:activate-current-item** (Enter) or Space: Open or close the selected card in place (AAT-AREQ2); Escape closes it.
 
 - **Forking (Instructions Card)**:
   - **keys:move-to-previous-snapshot / keys:move-to-next-snapshot**: Move the **Instructions Input Card** up or down in the timeline to select a fork point.
@@ -604,8 +634,9 @@ Active when the activity timeline is focused (default state).
   - `keys:scroll-up-one-screen`, `keys:scroll-down-one-screen`: Scroll the timeline view page by page.
   - `keys:move-to-beginning-of-document`, `keys:move-to-end-of-document`: Jump to the first/last activity event.
   - `keys:move-to-previous-snapshot`, `keys:move-to-next-snapshot`: Move the Instructions Card up/down to select a fork point.
-- **Selection**:
-  - `keys:navigate-right`: Move focus from the card to its Control Box (right).
+- **Disclosure** (AAT-AREQ2):
+  - `keys:activate-current-item` (Enter), Space: Open or close the selected card in place.
+  - Escape: Close the selected card.
 - **Search**:
   - `keys:incremental-search-forward`: Open the forward direction incremental search overlay.
   - `keys:incremental-search-backward`: Open the backward direction incremental search overlay.
@@ -634,13 +665,11 @@ Shared with Task Entry. Active when an Action Bar button is focused.
 
 > **Reference**: See [`Task-Entry-TUI-PRD.md`](Task-Entry-TUI-PRD.md#43-draft_button_navigation_mode).
 
-### 4.5 `CONTROL_BOX_MODE`
+### 4.5 `CONTROL_BOX_MODE` (removed)
 
-Active when focus is within a card's Control Box (e.g., on the "Copy" or "Expand" buttons).
-
-- `keys:navigate-left`: Return focus from Control Box to the Card (Left).
-- `keys:navigate-right`: Cycle focus between Control Box buttons (Right).
-- `keys:activate-current-item`: Trigger the focused button (Copy, Expand, etc.).
+Cards have no control box since AAT-AREQ1 (2026-12-05); their disclosure and
+copy are keys of `ACTIVITY_STREAM_MODE`. The section number is kept so the
+modes below keep theirs.
 
 ### 4.6 `SEARCH_MODE`
 

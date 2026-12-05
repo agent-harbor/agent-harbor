@@ -1,5 +1,7 @@
 # WebUI Testing Architecture
 
+<!-- cspell:words pallete -->
+
 <!-- cspell:words lightbox -->
 
 ## Overview
@@ -617,6 +619,68 @@ the replay.
     specific thing keep a fixed scenario.
   - _Observed:_ a test that a second resolution of the same scenario runs
     nothing, and that editing the scenario changes the cache key.
+
+<a id="wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts"></a>
+
+#### WTA-AREQ15: The TUI's own views are captured into Storybook from recorded sessions by key scripts
+
+☐ Proposed (operator, 2026-12-05): "Is it possible to bring our Terminal
+designs in StoryBook? One way for this to work is the same way we used to
+bring the third-party agent views. Our own agent activity TUIs can be
+powered by real third-party session driven by scenarios served by the LLM
+proxy. We'll get the terminal output from them and visualize it in
+StoryBook. The existing scenarios that showcase all possible event types are
+well suited for this. We can add a theme selector for the terminal pallete
+as well." The operator chose recorded key scripts over a live terminal, and
+both kinds of theme (our TUI themes and the terminal's palette).
+
+- **Source.** A TUI story names a scenario, as the WTA-AREQ13 stories do. Its
+  session is the scenario's recording: the same run of the real agent
+  against the scenario's mock LLM, through the proxy and `ah agent record`.
+  The recording's `.ahr` file is kept in its cache directory, so capturing
+  the TUI records nothing again.
+- **Capture.** The real `ah` replays the `.ahr` in its viewer, in a PTY of a
+  fixed size (120×36 by default, a story may set its own), in the Agent
+  Activity UI, with the theme the capture names
+  ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+  The replay opens at the recording's end, with a fixed clock (the
+  recording's end time) and with animations frozen, so a capture is
+  deterministic.
+- **Key scripts.** A story's states are the steps of a key script, data
+  beside the stories (`webui/app/src/stories/tui/scripts/<name>.json`): each
+  step has a name, the keys it sends, and the text its screen must contain.
+  A capture whose screen lacks a step's expected text fails with the step
+  and the screen, so a script cannot silently capture the wrong card. The
+  default script captures `rest` (the default style, every card closed),
+  `open-one` (one card of each kind with a body opened), `full` (the Full
+  style) and `top` (scrolled to the first card).
+- **What is kept.** Each step's screen as ANSI text (one row per line, SGR
+  colours and attributes, no cursor motion) and as plain text. The cache key
+  adds to WTA-AREQ13's the `ah` binary, the key script and the theme files,
+  so a TUI change, a script change or a theme change captures again; as in
+  WTA-AREQ13, nothing falls back to stale data.
+- **Stories.** `TUI/Agent Activity` renders each step's ANSI screen in
+  xterm.js at the capture's size. Two toolbar pickers:
+  - **TUI theme**: catppuccin-mocha, solarized-dark, solarized-light,
+    high-contrast, terminal-dark, terminal-light (one capture each, made on
+    first use);
+  - **Terminal palette**: the xterm.js palette the screen is drawn with
+    (Catppuccin Mocha and Latte, Solarized dark and light, xterm's default).
+    It changes only what the TUI paints with ANSI colours: the `terminal`
+    captures as a whole, and nothing of an RGB theme. The same picker
+    applies to the third-party agent terminals of the TUI view
+    (WTA-AREQ13).
+- **Scenarios.** The default is the session-format parity scenarios that
+  show every event type (`claude_code_all_events`, `codex_all_events`), with
+  the scenario picker of WTA-AREQ13 for the others.
+- **Where it runs.** Capturing needs an `ah` that contains the TUI under
+  review: the installed one, or the one `AH` names (a worktree's build). The
+  capture never builds `ah` itself.
+- _Observed:_ a test that a second resolution of the same capture runs
+  nothing; that editing the key script, the theme file or naming another `ah`
+  changes the key; that a step whose expected text is missing fails the
+  capture naming the step; and a story smoke test that renders every step of
+  the default script in each TUI theme.
 
 ## Storybook Testing Layer
 

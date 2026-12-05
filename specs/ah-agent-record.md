@@ -83,6 +83,22 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - Replay stops at the first record later than `TIME`, so a clock that stepped back mid-recording cannot apply later output after a gap. `--at` does not combine with `--viewer`.
 - The LLM traffic views use the same replay for their Terminal tab ([LLM-Traffic-Visualizer.md § Terminal at an exchange](LLM-Traffic-Visualizer.md#terminal-at-an-exchange)).
 
+#### `--viewer` with `--ui`, `--theme` and `--frozen` `[status:proposed]`
+
+For the Storybook captures of the TUI
+([WebUI-Testing-Architecture.md → WTA-AREQ15](WebUI-Testing-Architecture.md#wta-areq15-the-tuis-own-views-are-captured-into-storybook-from-recorded-sessions-by-key-scripts)),
+proposed 2026-12-05:
+
+- `--ui native|activity` (with `--viewer`): the view the viewer opens in;
+  default `native`. The runtime switch between them still works.
+- `--theme <NAME|FILE>`: the theme for this run, overriding the `[tui]`
+  `theme` setting ([TUI-Color-Theme.md → TCT-AREQ1](TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file)).
+- `--frozen` (with `--viewer`): the viewer opens with the whole recording
+  applied, its clock stopped at the recording's last record (relative times
+  and durations read from it), animations shown at their first frame, and no
+  OSC 11 query; keys still work. A capture of the same recording with the
+  same keys is then the same screen byte for byte.
+
 #### `--no-colors`
 
 Don't emit ANSI color codes when replaying or emitting the final state. With `--fast`, each line is the plain text the colored line shows on a terminal, with no escape sequence and no trailing reset; cells the agent never wrote between two written ones are spaces.
