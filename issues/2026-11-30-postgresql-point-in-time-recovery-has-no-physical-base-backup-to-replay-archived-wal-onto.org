@@ -102,3 +102,6 @@
      a second assertion lists =wal_archive/= after the lifecycle rule has
      been applied with a 0-day expiry to a test bucket and finds the
      segments still present.
+  8. The pruning step of step 2 runs as the chain-pruner identity of
+     § "4. Create S3 Bucket" (=s3:DeleteObject= on =base/= and
+     =wal_archive/= only), not as the backup writer.
