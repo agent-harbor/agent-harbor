@@ -3358,9 +3358,11 @@ Serves BRW-AREQ3 through specs/Browser-Automation/Browser-Command.md
 § "Solving a captcha" step 5 and specs/Configuration.md § =[captcha-solver]=.
 Operator decision of 2026-11-30: an organization and a user can each set a
 monthly cap, both enforced on the server in one transactional ledger, so a
-solve is reserved only when it fits both. The overcharge rule (a reported
-cost above =max-cost-per-solve-minor= suspends the provider for the rest of
-the month) is marked Proposed in the spec: the operator did not address it.
+solve is reserved only when it fits both. Operator decisions of 2026-12-03:
+the organization may also cap each member (=monthly-cap-per-user-minor=),
+the lower of that and the user's own cap applying; and the overcharge rule
+(a reported cost above =max-cost-per-solve-minor= suspends the provider for
+the organization until an administrator re-enables it) is approved.
 
 Today the cap is one daemon's: =SpendLedger= in
 =crates/ah-cli/src/browser_captcha.rs= is a file beside the daemon's
@@ -3375,16 +3377,19 @@ a cost above the reservation without any further effect.
   the server that holds the session's grant (=reserve_captcha_cover=,
   =crates/ah-rest-server/src/handlers/session_capabilities.rs=), so the
   grant check and the reservation can be one call.
-- [ ] The caps: the organization's =monthly-cap-minor= read from the org
-  configuration's layer and the user's from the requesting user's layer,
+- [ ] The caps: the organization's =monthly-cap-minor= and its per-member
+  =monthly-cap-per-user-minor= read from the org configuration's layer and
+  the user's own =monthly-cap-minor= from the requesting user's layer, the
+  user's cap being the lower of the user's own and the per-member cap;
   carried with the reservation as the server resolves them, never as the
-  session states them; a cap in another layer ignored and reported;
-  =max-cost-per-solve-minor= validated against the smaller cap.
+  session states them; a cap in another layer (and a per-member cap outside
+  the org layer) ignored and reported; =max-cost-per-solve-minor= validated
+  against the smallest cap.
 - [ ] =ah browser internal-run= reserves and settles through the server; it
   refuses with =cap_unavailable= when the server cannot be reached; the
   local =SpendLedger= file is removed. The refusal audit names the cap it
   would pass.
-- [ ] Proposed (pending the operator): a reported cost above
+- [ ] Approved 2026-12-03: a reported cost above
   =max-cost-per-solve-minor= is counted, audited as =captcha_overcharged=,
   and suspends the provider for the organization (=provider_suspended=)
   until an administrator re-enables it; the re-enable route and its CLI
@@ -3393,6 +3398,9 @@ a cost above the reservation without any further effect.
 *** Verification
 - test_name: captcha_reservation_fits_both_the_organization_and_the_user_cap
   description: Two users of one organization, on two daemons against one server, reserve concurrently; a solve that would pass the user's cap or the organization's cap is refused with cap_reached naming that cap; the sums never pass either cap.
+  status: pending
+- test_name: captcha_reservation_applies_the_lower_of_the_member_and_the_user_cap
+  description: An organization sets monthly-cap-per-user-minor below one user's own monthly-cap-minor and above another's; each user's solves stop at the lower of the two, and a per-member cap in a user layer is ignored and reported.
   status: pending
 - test_name: captcha_reservation_refuses_when_the_server_is_unreachable
   description: With the server stopped, a solve is refused with cap_unavailable and the provider is not called.
