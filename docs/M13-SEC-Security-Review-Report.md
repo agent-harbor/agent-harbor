@@ -10,6 +10,20 @@
 
 **Status:** PASS WITH RECOMMENDATIONS ✅
 
+> **Correction.** No migration creates partitioned parents, and the schema keeps
+> tenants in shared tables (per-tenant partitions are not created by default:
+> `specs/Durable-Execution-State-and-HA.md`, production database requirements).
+> `create_tenant_partition` returns success without creating anything on that
+> schema and cannot create a partition on a partitioned one, and the replication
+> setup creates a passwordless role. Appendix B's "IMPLEMENTED" and the injection
+> and replication assessments below do not hold. The replica examples fail as
+> written: `replica-01` is not a slot name (lowercase letters, digits and
+> underscores only), the name validators proposed below accept it, and a host
+> name rendered as `<host>/32` stops PostgreSQL loading `pg_hba.conf`. Open:
+> `issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org`,
+> `issues/2026-11-30-postgresql-replication-setup-creates-a-passwordless-replication-role-under-scram-and-reports-success.org`,
+> `issues/2026-12-05-ah-postgresql-accepts-replica-names-that-are-not-slot-names-and-renders-a-host-name-replica-as-an-hba-address-postgresql-refuses.org`.
+
 ## Executive Summary
 
 This security review evaluates the Database Partitioning implementation (M13), which provides PostgreSQL native partitioning for tenant data isolation and read replica connection pooling for horizontal read scaling. The implementation demonstrates **excellent security practices** with proper SQL injection prevention, tenant ID sanitization, and secure replication configuration. The partition management code is well-designed with appropriate safeguards, and the read replica pool implements secure round-robin load balancing without exposing cross-tenant data.

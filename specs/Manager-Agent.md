@@ -1821,7 +1821,10 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - An entry counts as fed when the feed session's turn has ended and the
   synthesized-turn ledger in that session's capture directory records a feed turn of
   S made since the feed was launched (a capture directory shared by every session,
-  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). ☐ Not yet shown: that
+  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). The feed stage writes
+  a turn's ledger record before it answers the turn, and refuses a turn it cannot
+  record, so the record of an answered turn is there once the turn has ended.
+  ☐ Not yet shown: that
   the capture directory is keyed by the session id task creation returns (the live
   end-to-end run checks it). ☐ In fleet mode the ledger is in the fleet proxy's capture-session directory,
   which the host does not read yet. A start or feed whose turn has not ended within
@@ -2303,12 +2306,17 @@ already drive against both agents' mocks.
   timeout, a failed feed, a seed that no longer extends its baseline) is
   stopped, and its Manager session ended, when the last of its forks ends,
   counting a fork still being opened; a process with no forks is stopped at
-  once. Every request other than a fork's
+  once. A fork whose turn has ended and that its evaluation has not ended
+  within the feed limit is ended by the host, its session `completed`, so a
+  fork an evaluation lost does not keep a retired process running. Every
+  request other than a fork's
   turn (starting the process, registering, closing a fork, stopping it) is
   bounded by the feed limit, so a hung agent cannot hold up the spawns or the
   shutdown.
 - **Shutdown.** The server ends the forks and every process when it stops and
   when the Manager is reinstalled, and no spawn starts a process after it; a
+  spawn under way when it begins fails at once and its process is retired, so
+  the shutdown does not wait for that spawn's feeds; a
   process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 
@@ -2329,7 +2337,11 @@ through agent-upgrades, 2026-11-16):
 
 - **The wrapper's role.** For claude-code-acp the wrapper is launched with
   `--manager-feed '{"role":"host","state_dir":"<abs>"}'`: a role `host` with
-  no conversation, one state directory per process. agy's wrapper takes
+  no conversation, one state directory per process, under the `acp-host`
+  directory of the Manager's `feed_state`. A process's directory is removed
+  once the process has stopped, and when its launch fails or is abandoned;
+  the directories a previous run left are removed when the Manager is
+  installed, before the host starts a process. agy's wrapper takes
   `--prefix-normalization` with rules `agy_conversation_id` and
   `agy_fork_notice` instead, and registers nothing.
 - **Registration, not first-seen.** After `session/new` and before the
@@ -3394,6 +3406,15 @@ choose the action that best keeps the campaign moving:
 4. **Make a product decision.** At higher autonomy (below), the Manager may decide an open
    product question itself rather than wait, as long as the decision aligns with the user's
    stated goals.
+5. **Leave it waiting.** ☐ Proposed; not built. When the question must stay with the user (the
+   consent boundary does not let the Manager answer it) and no work is independent of it, or
+   when the campaign is not running, the Manager sends nothing: an open request stays open and
+   the evaluation is [one that defers](#the-evaluation-scheduler). Every Manager prompt that
+   chooses among these cases offers this one, and the Manager's typed action has a kind for it.
+
+The Manager is told the campaign's lifecycle state (running, paused by the operator,
+cancelled, finished or failed) beside the implementer's turn state. Only a running campaign
+receives cases 1–4; any other is left waiting until the operator changes its state.
 
 Cases 1–3 all apply whether the agent **ended its turn with a report** or **parked on a
 question**: in either case the session would otherwise **sit awaiting user action** to

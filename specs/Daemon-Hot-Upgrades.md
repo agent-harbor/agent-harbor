@@ -1180,27 +1180,47 @@ start --no-access-point-loop --at-startup`). So the first step of every
      databases without migrating them: it opens the file, converts a
      plaintext file under the daemon key and sets WAL (none of which the
      previous build refuses), and records the migrations it owes. Its
-     startup steps run against the schema as the previous build left it; a
-     step a new migration breaks fails there, and the previous build runs
-     again. The REST server does not serve and the accept loops do not start
-     before the commit, so no request reaches the schema; connections wait
-     in the listen queue.
+     startup steps before the commit run against the schema as the previous
+     build left it, so none of them may read or write the rows of a table a
+     migration of a later build can change: such a query fails on a column
+     the previous build lacks, the start falls back, and the build can never
+     be handed over in place (FES-M2's `sessions.origin_front_end`, which
+     0.6.17 lacks, failed every 0.6.17 → 0.6.20 hand-over this way). The start-up
+     reconciliation of the sessions the previous daemon left (settling the
+     `running` rows whose event log ended, marking active VM sessions failed
+     and the other running rows interrupted, and reconciling the image
+     artifacts) therefore runs at the commit point, below, not where a fresh
+     start runs it. The REST server does not serve and the accept loops do
+     not start before the commit, so no request reaches the schema;
+     connections wait in the listen queue.
    - **The commit point** is the last step of the new image's start before
      it serves: after every step that can fall back (the test fault of
      `AH_TEST_EXEC_HANDOVER_FAULT` included) and immediately before it
      spawns its accept loops and publishes its PID file. There it records
      `committed` in `<pid file>.exec-record`, disarms the readiness watchdog,
-     applies the owed migrations under each database's migration lock, and
-     then serves and records `serving`. From `committed` on nothing runs the
-     previous build: a failure of the image is not replaced by a fallback,
-     and a start after a crash finds no `exec-pending` record.
+     applies the owed migrations under each database's migration lock, runs
+     the start-up reconciliation of the persisted sessions against the
+     migrated schema, and then serves and records `serving`. From
+     `committed` on nothing runs the previous build: a failure of the image,
+     the reconciliation's included, is not replaced by a fallback (as a
+     fresh start's reconciliation failure is not), and a start after a crash
+     finds no `exec-pending` record.
    - A fresh start, and a fallback or restart image, migrate as they open,
-     as before.
+     and reconcile the persisted sessions right after, as before.
 
-   Test: `a_fallback_finds_the_database_as_the_previous_build_left_it`
+   Tests: `a_fallback_finds_the_database_as_the_previous_build_left_it`
    (`crates/ah-cli/tests/daemon_exec_in_place.rs`), with the test-only
    extra migration of `AH_TEST_EXEC_HANDOVER_EXTRA_MIGRATION`, which only
-   the image started as the new build owes.
+   the image started as the new build owes; and
+   `a_new_build_that_adds_a_session_column_settles_the_previous_builds_sessions_after_its_commit`
+   (same file), which hands over in place a daemon whose database has the
+   schema before FES-M2 (its later migrations reverted by their own down
+   migrations) and holds a `running` session whose event log ended: the new
+   build serves, the column exists, and the session is settled. The previous
+   build there is the test's own build, so the test-only hook
+   `AH_TEST_EXEC_HANDOVER_HOLD_MIGRATIONS` (a file; while it exists, the
+   daemon's opens hold pending migrations back, as a build that does not know
+   them leaves them) keeps it from migrating the database before the exec.
 
 7. **State is private.** The request, the state and the record are this user's
    private files: written atomically with mode `0600`, honoured only as a

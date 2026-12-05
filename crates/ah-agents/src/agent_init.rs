@@ -347,6 +347,14 @@ async fn start_group_watchdog(
     let Some(program) = &config.group_watchdog else {
         return Ok(None);
     };
+    // SAFETY: a PID query.
+    if !group_watchdog_serves(unsafe { libc::getpid() }) {
+        tracing::debug!(
+            "this process is its PID namespace's init: the kernel ends the agent's group with \
+             it, so no group watchdog is started"
+        );
+        return Ok(None);
+    }
     match crate::agent_process_group::watchdog::GroupWatchdog::spawn(program, process_group) {
         Ok(watchdog) => Ok(Some(watchdog)),
         Err(error) => {
@@ -357,6 +365,18 @@ async fn start_group_watchdog(
             )))
         }
     }
+}
+
+/// Whether a group watchdog can and need watch an owner whose PID is `owner`.
+/// Not when the owner is PID 1, the init of its PID namespace (the local
+/// sandbox runs `ah tui acp-client --stdio-bridge` as one): the watchdog
+/// takes reparenting to PID 1 as its owner's death, so it refuses such an
+/// owner, and it is not needed, since the kernel kills every process of a
+/// PID namespace when its init exits (`pid_namespaces(7)`,
+/// <https://man7.org/linux/man-pages/man7/pid_namespaces.7.html>).
+#[cfg(unix)]
+fn group_watchdog_serves(owner: libc::pid_t) -> bool {
+    owner > 1
 }
 
 /// Wait for a started watchdog to report itself armed
@@ -1293,5 +1313,22 @@ mod server_secret_tests {
             "{seen}"
         );
         assert!(!seen.contains("planted"), "{seen}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod group_watchdog_owner_tests {
+    use super::group_watchdog_serves;
+
+    /// A PID namespace's init (PID 1, the local sandbox's
+    /// `ah tui acp-client --stdio-bridge`) gets no group watchdog: the
+    /// watchdog refuses that owner and the kernel ends the namespace's
+    /// processes with it. Any other owner gets one.
+    #[test]
+    fn no_group_watchdog_watches_a_pid_namespaces_init() {
+        assert!(!group_watchdog_serves(1));
+        assert!(!group_watchdog_serves(0));
+        assert!(group_watchdog_serves(2));
+        assert!(group_watchdog_serves(30_000));
     }
 }

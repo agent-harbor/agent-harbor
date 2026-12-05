@@ -38,6 +38,7 @@ pub mod history;
 pub mod screen_activity;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
+pub mod approval_front_ends;
 pub mod approval_surfaces;
 pub mod approvals;
 pub mod areqs;

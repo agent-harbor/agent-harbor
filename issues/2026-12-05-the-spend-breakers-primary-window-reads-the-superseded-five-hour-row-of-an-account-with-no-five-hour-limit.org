@@ -1,0 +1,92 @@
+#+TITLE: The spend breaker's primary window reads the superseded five-hour row of an account with no five-hour limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0190b401c8
+  :area: crates/ah-local-db/src/account_limits.rs (AccountLimitStore::subscription_window_used_percent), specs/Spend-Circuit-Breakers.md § Precision and Accounting Rules
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the usage-limits-and-telemetry cluster, batch u001), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =AccountLimitStore::subscription_window_used_percent= takes the account's
+  latest account-wide rows of kind =Rolling5h=, =Daily=, =Weekly= or
+  =Monthly= and returns =ah_account_limits::peak_used_percent= over them. It
+  does not read the account's five-hour-limit marker:
+
+  #+begin_example
+  .filter(|window| {
+      window.scope.is_empty()
+          && matches!(
+              window.window_kind,
+              WindowKind::Rolling5h
+                  | WindowKind::Daily
+                  | WindowKind::Weekly
+                  | WindowKind::Monthly
+          )
+  })
+  #+end_example
+
+  An account whose five-hour limit is =absent= keeps its =rolling_5h= row in
+  the store, and "The headers keep recording the superseded 5-hour row
+  meanwhile" (Account-Limits-Dashboard.md § "Accounts with no 5-hour limit").
+  With a 95 % row there and a 20 % weekly reading, a
+  =subscription_window_max_percent= of 90 refuses the account.
+
+* Expected
+
+  [[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]]
+  § "Accounts with no 5-hour limit (AL48, operator 2026-11-03)": "When the
+  state is absent, the account-wide =rolling_5h= row is superseded. The row
+  stays in the store and its history, but nothing serves it or reads it."
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "Precision and Accounting Rules", item 3, "The primary window" (campaign
+  batch u001) now says the same of the breaker.
+
+* Evidence
+
+  First inferred from reading at =0190b401c8=, then demonstrated by the
+  test under * Confirmation. An independent checker upheld the
+  claim narrowed to this cross-spec contradiction (the presumed-0 reading of
+  a rolled-over window and admitting on no reading are stated design
+  choices). Account selection reads the same row for a different consumer:
+  [[file:2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org]],
+  which does not mention the spend breaker.
+
+* Related
+
+  - [[file:2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org]]:
+    the same superseded row, read by account selection (AL52).
+
+* Confirmation
+
+  Confirmed 2026-12-05 by an adversarial test, on Linux (nixos-ci-bare-003),
+  at agent-harbor =0190b401c8= (=agents=) plus the test:
+  =test_subscription_window_skips_a_superseded_five_hour_row= in
+  =crates/ah-local-db/tests/account_limits_store.rs=, on branch
+  =provisional/spend-window-skips-a-superseded-five-hour-row= (commit
+  =8d917e505=, one commit on =0190b401c8=). On SQLite it stores a 95 % =rolling_5h= row, a 20 % weekly
+  row and a five-hour marker, then reads
+  =AccountLimitStore::subscription_window_used_percent= five minutes later.
+  The control (marker =present=) runs first and reads 95 %, as it should.
+  The case under test (marker =absent=) must read 20 %:
+
+  #+begin_example
+  $ scripts/run-test-suite.sh cargo nextest run -p ah-local-db --test account_limits_store \
+      -E 'test(test_subscription_window_skips_a_superseded_five_hour_row)'
+  thread 'test_subscription_window_skips_a_superseded_five_hour_row' panicked at crates/ah-local-db/tests/account_limits_store.rs:4314:9 (before rustfmt):
+  assertion `left == right` failed: 5-hour marker absent: the primary window must read 20 %
+    left: Some(95.0)
+   right: Some(20.0)
+  Summary [   2.091s] 1 test run: 0 passed, 1 failed, 29 skipped
+  #+end_example
+
+  Run inside =repro exec= under the heavy-build lock, =CARGO_BUILD_JOBS=8=.
+  Not covered: PostgreSQL (the same store code), and the turn gate's use of
+  the reading (=SpendEnforcer::check_turn_admission=), which takes the value
+  this function returns. The fix makes the test pass; it then lands on
+  =agents= with the fix as the regression test.
