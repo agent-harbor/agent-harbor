@@ -2223,7 +2223,11 @@ impl LiveCommands {
             Some(prepared) => {
                 // Adopted under the id the block just printed, so every
                 // `ah agent …` command the agent was told to run resolves it.
-                self.background.adopt_prepared_as(prepared, block.command, command_id);
+                let key = self.background.adopt_prepared_as(prepared, block.command, command_id);
+                // The classification the block printed is what an inbox item
+                // shows if the command is later handed to a person
+                // (`ah agent ask-user`).
+                self.background.set_classification(key, &block.classification);
                 true
             }
             None => self.adopt_unreserved(pid, command_id, block.command),
@@ -7578,6 +7582,18 @@ mod tests {
         );
         assert_eq!(live.background.taken_over_count(), 1, "{log}");
         let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        // The manager keeps the classification the block printed, for the
+        // inbox item of a later `ah agent ask-user`.
+        let printed = returned
+            .lines()
+            .find_map(|line| line.strip_prefix("CLASSIFICATION: "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the block prints a classification");
+        assert_eq!(
+            live.background.get(id).and_then(|entry| entry.classification.as_deref()),
+            Some(printed),
+            "{log}"
+        );
         let events = queue
             .read_from(
                 "org-m11p2",

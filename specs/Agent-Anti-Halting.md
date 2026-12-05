@@ -1916,6 +1916,71 @@ the recorder exports into every process it launches, so inside a session these w
 no flag; otherwise, for a command that names a process, whichever recorder on this host
 holds that id — refused when more than one does.
 
+#### Handing a command to a person
+
+☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
+the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and the CLI, the
+inbox item, the monitor event and the REST routes are not.
+
+A taken-over command is **the agent's** or **with a person**. The manager keeps the second
+state beside the command's containment handle and terminal:
+
+- **Hand-over** (`ask-user`) suspends the auto-termination deadline. The watchdog never
+  terminates a command with a person, and `list-background` reports the full timeout as
+  the time left, which is what the command gets back.
+- **Hand-back** makes the command the agent's again, with the **full** timeout counted from
+  the hand-back. The time it spent with the person is not held against it.
+- **Ending while with a person.** The command exits by itself, which the watchdog notices on
+  its next tick when no member of the tree is still running. Or Agent Harbor terminates it
+  (`kill`, removal, session end). Either way the command leaves the manager and its item
+  closes.
+
+A hand-over is refused, each reason with its own code, when the id names no background
+process (`unknown`) or more than one (`ambiguous`), when the command has ended (`ended`:
+no member of its tree is running, or its exit was recorded), when it has no terminal
+(`no_terminal`), and when it is already with a person (`already_with_person`, naming the
+open item). A command has no terminal when it was taken over without one, when it was
+registered rather than taken over, and when it runs on pipes. A pipe-backed command can be
+driven by `send-keys`, but a person cannot answer it: `sudo` and `ssh` prompt on
+`/dev/tty`, which it does not have, and the inbox card attaches to a PTY stream. A
+hand-back is refused for `unknown`, `ambiguous`, and a command that is not with a person
+(`not_with_person`).
+
+The hand-over records what the `interactive_command` item carries
+([REST-Service/API.md § Inbox](REST-Service/API.md)), so nothing has to be reconstructed
+later:
+
+- the item id `<session_id>@<handed_over_at_ms>`. This is the form of every inbox item id
+  (the session and the start of its wait), and the inbox reads the session back by
+  splitting at the last `@`, so the id carries no command id. A session can have several
+  commands with a person at once, so no two hand-overs of a session are recorded in the
+  same millisecond. A hand-over that falls in the millisecond of the previous one, or
+  before it, is recorded at the millisecond after it, and the item's time of hand-over is
+  that same value. A second hand-over after a hand-back is a new wait with a new id.
+- the command id, the command line, and the classification the takeover was made under.
+- the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
+  with control characters removed. Without one it is the command's last output line, and
+  "The agent asked for a person" when the command printed nothing.
+- the last 10 non-empty screen lines.
+- the time of the hand-over.
+
+The control endpoint takes the two operations as `ask_user {id, reason?}` and
+`hand_back {id}`. Both are steering operations, refused to a sandboxed peer like `send-keys`
+and `kill`. Each is one request answered at once, and nothing waits for the person. The
+answers are `handed_to_person {id, item}`, `handed_back {id, item_id,
+auto_terminate_in_secs}` and `handover_refused {refusal, message}`, where `refusal` is one
+of the codes above. `list_background` gives each entry `with_person`, the open item's id,
+while it has one.
+
+The manager reports each transition to its owner through one observer
+(`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
+at_ms}`, and `Ended {item, exit_code, terminated, last_output, at_ms}`. Every `HandedOver`
+is followed for the same item by exactly one of the other two, so a consumer that turns
+them into inbox events and monitor events (ICH1 D0, D5) never leaves an item open for a
+command that is no longer with a person. `exit_code` is known only when the owner recorded
+the exit. The manager does not reap the command's root, so a tree it finds gone reports
+`None`.
+
 #### Configuration
 
 ```toml

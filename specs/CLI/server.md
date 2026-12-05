@@ -2256,8 +2256,10 @@ OPTIONS
                                `AH_SESSION_ID`, else whichever recorder on this host holds
                                the id.
   --reason <TEXT>              Why a person is needed, one line; the inbox card's first
-                               line. Default: the command's last output line.
-  --json                       Output as JSON: the resolved id and the inbox item's id.
+                               line. Default: the command's last output line, or "The
+                               agent asked for a person" when it printed none.
+  --json                       Output as JSON: the resolved id and the inbox item's id
+                               (`<session_id>@<handed_over_at_ms>`).
 
 EXIT STATUS
   Non-zero when no session has the id, when more than one does, when the recorder
