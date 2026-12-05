@@ -63,7 +63,7 @@ pub(crate) fn default_autocomplete_dependencies() -> Arc<AutocompleteDependencie
     Arc::new(deps)
 }
 
-pub(crate) fn build_session_viewer_view_model(
+pub fn build_session_viewer_view_model(
     recording_terminal_state: Rc<RefCell<TerminalState>>,
     config: &ViewerConfig,
     autocomplete_dependencies: Option<Arc<AutocompleteDependencies>>,
@@ -856,6 +856,8 @@ impl ReplayViewer {
                     .then(|| self.context.version_popup().item_version()),
             });
         self.context.render(frame, &mut self.view_model, &self.theme);
+        // A `terminal` theme's dim roles (TCT-AREQ2).
+        self.theme.finish_frame(frame.buffer_mut());
     }
 
     /// Route one key event (see the type's documentation for the order).

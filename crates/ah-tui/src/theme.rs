@@ -34,6 +34,11 @@ pub enum ThemeLoadError {
     },
     #[error("invalid color for field '{field}': {details}")]
     InvalidColor { field: String, details: String },
+    #[error(
+        "unknown theme {name:?}: name a bundled theme (catppuccin-mocha, solarized-dark, \
+         solarized-light, high-contrast, terminal, terminal-dark, terminal-light) or a TOML file"
+    )]
+    UnknownTheme { name: String },
 }
 
 /// A single frame of a spinner animation
@@ -128,6 +133,12 @@ fn visual_len(s: &str) -> usize {
 pub struct Theme {
     pub bg: Color,
     pub surface: Color,
+    /// The selected card's band (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ1).
+    pub surface_selected: Color,
+    /// Chips, the Hero Card, the docked bars.
+    pub surface_raised: Color,
+    /// A card that blocks on the user (an agent question).
+    pub surface_attention: Color,
     pub text: Color,
     pub muted: Color,
     pub primary: Color,
@@ -189,6 +200,49 @@ pub struct Theme {
 
     // Spinners
     pub spinners: HashMap<String, Spinner>,
+
+    /// Whether this theme paints only with the terminal's own palette
+    /// (`terminal`, `specs/TUI-Color-Theme.md` TCT-AREQ2): every role is an
+    /// ANSI index 0-15 or the default colours, and the dim roles are
+    /// [`TERMINAL_DIM`], which [`Theme::finish_frame`] turns into the default
+    /// foreground with the dim attribute.
+    pub terminal_palette: bool,
+}
+
+/// The colour the `terminal` themes give their dim roles (`muted`,
+/// `dim_text`, `border`): a stand-in that [`Theme::finish_frame`] replaces
+/// with the terminal's default foreground and the dim attribute, so the
+/// 227 places that style text with `fg(theme.muted)` need no attribute of
+/// their own. An index outside the 16 colours, so it is never a real role.
+pub const TERMINAL_DIM: Color = Color::Indexed(244);
+
+/// The bundled themes, by the names `[tui] theme` and `--theme` accept
+/// (`specs/TUI-Color-Theme.md` TCT-AREQ1).
+pub const BUNDLED_THEMES: &[&str] = &[
+    "catppuccin-mocha",
+    "solarized-dark",
+    "solarized-light",
+    "high-contrast",
+    "terminal",
+    "terminal-dark",
+    "terminal-light",
+];
+
+/// Whether the terminal's background is dark or light: the mapping the
+/// `terminal` theme uses (TCT-AREQ2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalBackground {
+    Dark,
+    Light,
+}
+
+/// How plain `terminal` learns the terminal's background (TCT-AREQ2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundProbe {
+    /// Ask the terminal (OSC 11, a 100 ms wait), then `COLORFGBG`, else dark.
+    Query,
+    /// `COLORFGBG`, else dark: no query is written (`--frozen`, tests).
+    Environment,
 }
 
 impl Default for Theme {
@@ -222,8 +276,11 @@ impl Default for Theme {
 
         Self {
             // Colors aligned with the Agent Harbor TUI dashboard mockup palette.
-            bg: Color::Rgb(19, 18, 27),                // #13121b
-            surface: Color::Rgb(30, 29, 46),           // #1e1d2e
+            bg: Color::Rgb(19, 18, 27),      // #13121b
+            surface: Color::Rgb(30, 29, 46), // #1e1d2e
+            surface_selected: Color::Rgb(0x2B, 0x2C, 0x40),
+            surface_raised: Color::Rgb(0x31, 0x32, 0x44),
+            surface_attention: Color::Rgb(0x2E, 0x26, 0x30),
             text: Color::Rgb(232, 232, 232),           // #e8e8e8
             muted: Color::Rgb(153, 153, 153),          // #999
             primary: Color::Rgb(121, 151, 220),        // #7997dc
@@ -283,6 +340,7 @@ impl Default for Theme {
             logo_dot: "⬤", // U+2B24 — overridden to "●" for kitty via apply_terminal_quirks()
 
             spinners,
+            terminal_palette: false,
         }
     }
 }
@@ -295,6 +353,9 @@ impl Theme {
         Self {
             bg: Color::Rgb(3, 7, 18),                  // slate-950
             surface: Color::Rgb(15, 23, 42),           // slate-900
+            surface_selected: Color::Rgb(30, 41, 59),  // slate-800
+            surface_raised: Color::Rgb(51, 65, 85),    // slate-700
+            surface_attention: Color::Rgb(69, 26, 3),  // amber-950
             text: Color::Rgb(226, 232, 240),           // slate-200
             muted: Color::Rgb(148, 163, 184),          // slate-400
             primary: Color::Rgb(59, 130, 246),         // blue-500
@@ -338,28 +399,254 @@ impl Theme {
             logo_dot: default.logo_dot,
 
             spinners: default.spinners,
+            terminal_palette: false,
         }
     }
 
-    /// Resolve a theme from configuration (optional custom file + high contrast).
+    /// The Catppuccin Mocha theme, the default (`catppuccin-mocha`).
+    pub fn catppuccin_mocha() -> Self {
+        Self::default()
+    }
+
+    /// The WebUI's `solar-dark` theme (`solarized-dark`), from its tokens
+    /// ([`SOLAR_DARK_TOKENS`], `specs/TUI-Color-Theme.md` TCT-AREQ1).
+    pub fn solarized_dark() -> Self {
+        Self::from_webui_tokens(SOLAR_DARK_TOKENS, TerminalBackground::Dark)
+    }
+
+    /// The WebUI's `solar-light` theme (`solarized-light`), from its tokens
+    /// ([`SOLAR_LIGHT_TOKENS`]).
+    pub fn solarized_light() -> Self {
+        Self::from_webui_tokens(SOLAR_LIGHT_TOKENS, TerminalBackground::Light)
+    }
+
+    /// A theme from a WebUI theme's tokens: each role of [`WEBUI_TOKEN_ROLES`]
+    /// takes its token's value, and the roles the WebUI has no token for are
+    /// mixed from those (a dimmed role is its colour towards the page).
+    fn from_webui_tokens(tokens: &[(&str, &str)], background: TerminalBackground) -> Self {
+        let token = |name: &str| -> Color {
+            let value = tokens
+                .iter()
+                .find(|(token, _)| *token == name)
+                .map(|(_, value)| *value)
+                .unwrap_or_else(|| panic!("the WebUI token table has no {name}"));
+            parse_hex(value, name).unwrap_or_else(|error| panic!("{error}"))
+        };
+        let mut theme = Self::default();
+        for (role, name) in WEBUI_TOKEN_ROLES {
+            theme.set_role(role, token(name));
+        }
+        let base = theme.bg;
+        let ink = match background {
+            TerminalBackground::Dark => Color::Rgb(0, 0, 0),
+            TerminalBackground::Light => Color::Rgb(0x58, 0x6e, 0x75),
+        };
+        theme.surface_attention = mix(token("--status-waiting"), theme.surface, 0.16);
+        theme.dim_text = mix(theme.muted, base, 0.6);
+        theme.dim_border = mix(theme.border, base, 0.5);
+        theme.dim_error = mix(theme.error, base, 0.45);
+        theme.code_header_bg = theme.surface_raised;
+        theme.command_bg = theme.surface;
+        theme.output_bg = base;
+        theme.tooltip_bg = theme.surface_raised;
+        theme.tooltip_text = theme.text;
+        theme.gutter_stderr_bg = theme.error;
+        theme.gutter_stderr_fg = base;
+        theme.shadow = mix(ink, base, 0.4);
+        theme.diff_add_bg = mix(theme.success, base, 0.2);
+        theme.diff_remove_bg = mix(theme.error, base, 0.2);
+        theme.diff_add_hl = mix(theme.success, base, 0.4);
+        theme.diff_remove_hl = mix(theme.error, base, 0.4);
+        theme.search_match_bg = mix(theme.warning, base, 0.35);
+        theme.search_match_fg = theme.text;
+        theme.search_current_match_bg = theme.warning;
+        theme.search_current_match_fg = base;
+        theme.logo_text = theme.text;
+        theme.with_role_spinners()
+    }
+
+    /// The `terminal` theme with its dark or light mapping
+    /// (`specs/TUI-Color-Theme.md` TCT-AREQ2): every role is an ANSI colour
+    /// 0-15, the default colours ([`Color::Reset`]) or [`TERMINAL_DIM`].
+    pub fn terminal(background: TerminalBackground) -> Self {
+        let dark = background == TerminalBackground::Dark;
+        let surface = if dark { Color::Black } else { Color::Gray };
+        let raised = if dark { Color::DarkGray } else { Color::White };
+        let mut theme = Self {
+            bg: Color::Reset,
+            surface,
+            surface_selected: raised,
+            surface_raised: raised,
+            surface_attention: raised,
+            text: Color::Reset,
+            muted: TERMINAL_DIM,
+            primary: Color::Blue,
+            accent: Color::Green,
+            success: Color::Green,
+            warning: Color::Yellow,
+            error: Color::Red,
+            border: TERMINAL_DIM,
+            border_focused: Color::Blue,
+            dim_text: TERMINAL_DIM,
+            dim_border: TERMINAL_DIM,
+            dim_error: Color::Red,
+            code_bg: Color::Reset,
+            code_header_bg: surface,
+            command_bg: Color::Reset,
+            output_bg: Color::Reset,
+            tooltip_bg: raised,
+            tooltip_text: Color::Reset,
+            gutter_stderr_bg: Color::Red,
+            gutter_stderr_fg: Color::Black,
+            shadow: if dark { Color::Black } else { Color::Gray },
+            diff_add_bg: Color::Reset,
+            diff_remove_bg: Color::Reset,
+            diff_add_hl: Color::Green,
+            diff_remove_hl: Color::Red,
+            search_match_bg: Color::Yellow,
+            search_match_fg: Color::Black,
+            search_current_match_bg: Color::LightYellow,
+            search_current_match_fg: Color::Black,
+            logo_gradient: [
+                Color::LightCyan,
+                Color::Cyan,
+                Color::LightCyan,
+                Color::LightBlue,
+                Color::Cyan,
+                Color::LightCyan,
+                Color::LightBlue,
+                Color::Blue,
+                Color::LightCyan,
+                Color::LightBlue,
+                Color::Blue,
+                Color::LightBlue,
+            ],
+            logo_text: Color::Reset,
+            logo_dot: "⬤",
+            spinners: HashMap::new(),
+            terminal_palette: true,
+        };
+        theme.spinners = Self::default().spinners;
+        theme.with_role_spinners()
+    }
+
+    /// The default spinners, coloured from this theme's roles rather than
+    /// the default palette's.
+    fn with_role_spinners(mut self) -> Self {
+        if let Some(spinner) = self.spinners.get_mut("awaiting_confirmation") {
+            spinner.color = self.muted;
+        }
+        if let Some(spinner) = self.spinners.get_mut("idle_pause") {
+            spinner.color = self.warning;
+        }
+        self
+    }
+
+    /// Set one colour role by the name [`Theme::get_color`] reads.
+    fn set_role(&mut self, role: &str, color: Color) {
+        let slot = match role {
+            "base" => &mut self.bg,
+            "surface" => &mut self.surface,
+            "surface_selected" => &mut self.surface_selected,
+            "surface_raised" => &mut self.surface_raised,
+            "code_bg" => &mut self.code_bg,
+            "text" => &mut self.text,
+            "muted" => &mut self.muted,
+            "border" => &mut self.border,
+            "border_focused" => &mut self.border_focused,
+            "primary" => &mut self.primary,
+            "accent" => &mut self.accent,
+            "success" => &mut self.success,
+            "warning" => &mut self.warning,
+            "error" => &mut self.error,
+            other => panic!("no theme role {other}"),
+        };
+        *slot = color;
+    }
+
+    /// The bundled theme `name` names (TCT-AREQ1), or `None`. Plain
+    /// `terminal` learns the terminal's background through `probe`.
+    pub fn bundled(name: &str, probe: BackgroundProbe) -> Option<Self> {
+        Some(match name {
+            "catppuccin-mocha" => Self::catppuccin_mocha(),
+            "solarized-dark" => Self::solarized_dark(),
+            "solarized-light" => Self::solarized_light(),
+            "high-contrast" => Self::high_contrast(),
+            "terminal" => Self::terminal(detect_terminal_background(probe)),
+            "terminal-dark" => Self::terminal(TerminalBackground::Dark),
+            "terminal-light" => Self::terminal(TerminalBackground::Light),
+            _ => return None,
+        })
+    }
+
+    /// The theme `choice` names: a bundled theme by name, or a TOML file whose
+    /// roles override the default theme (the high-contrast one when
+    /// `high_contrast`). Without a choice, the default or high-contrast theme.
+    /// A choice that is neither a bundled name nor a readable file is an
+    /// error naming the bundled themes. No terminal quirk is applied.
+    pub fn resolve(
+        choice: Option<&str>,
+        high_contrast: bool,
+        probe: BackgroundProbe,
+    ) -> Result<Self, ThemeLoadError> {
+        let base = || {
+            if high_contrast {
+                Theme::high_contrast()
+            } else {
+                Theme::default()
+            }
+        };
+        let Some(choice) = choice.map(str::trim).filter(|choice| !choice.is_empty()) else {
+            return Ok(base());
+        };
+        if let Some(theme) = Self::bundled(choice, probe) {
+            return Ok(theme);
+        }
+        let path = Path::new(choice);
+        if !path.exists() && !choice.contains(['/', '\\', '.']) {
+            return Err(ThemeLoadError::UnknownTheme {
+                name: choice.to_string(),
+            });
+        }
+        base().merge_overrides_from_file(path)
+    }
+
+    /// Resolve a theme from configuration: `[tui] theme` names a bundled
+    /// theme or a TOML file (TCT-AREQ1), and `high_contrast` picks the
+    /// high-contrast palette when no theme is named or as a file's base.
     ///
     /// This is the standard production entry point. It applies terminal quirks
     /// (e.g. kitty logo-dot override) so that the rendered UI matches the
     /// current terminal's capabilities. Test code should use [`Theme::default()`]
     /// directly to keep snapshot output deterministic.
     pub fn from_tui_config(config: &TuiConfig) -> Result<Self, ThemeLoadError> {
-        let mut theme = if config.high_contrast.unwrap_or(false) {
-            Theme::high_contrast()
-        } else {
-            Theme::default()
-        };
-
-        if let Some(path) = config.theme.as_ref() {
-            theme = theme.merge_overrides_from_file(path)?;
-        }
-
+        let mut theme = Self::resolve(
+            config.theme.as_deref(),
+            config.high_contrast.unwrap_or(false),
+            BackgroundProbe::Query,
+        )?;
         theme.apply_terminal_quirks();
         Ok(theme)
+    }
+
+    /// Finish a frame drawn with this theme: under a `terminal` theme every
+    /// cell coloured [`TERMINAL_DIM`] becomes the default foreground with the
+    /// dim attribute (and the default background where it was a
+    /// background), so the frame carries ANSI colours 0-15 and the default
+    /// colours only (TCT-AREQ2). Every other theme leaves the frame as it is.
+    pub fn finish_frame(&self, buffer: &mut ratatui::buffer::Buffer) {
+        if !self.terminal_palette {
+            return;
+        }
+        for cell in buffer.content.iter_mut() {
+            if cell.fg == TERMINAL_DIM {
+                cell.fg = Color::Reset;
+                cell.modifier.insert(Modifier::DIM);
+            }
+            if cell.bg == TERMINAL_DIM {
+                cell.bg = Color::Reset;
+            }
+        }
     }
 
     /// Adjust theme fields to work around terminal-specific rendering quirks.
@@ -414,6 +701,21 @@ impl Theme {
 
         apply(&mut theme.bg, overrides.base, "base")?;
         apply(&mut theme.surface, overrides.surface, "surface")?;
+        apply(
+            &mut theme.surface_selected,
+            overrides.surface_selected,
+            "surface-selected",
+        )?;
+        apply(
+            &mut theme.surface_raised,
+            overrides.surface_raised,
+            "surface-raised",
+        )?;
+        apply(
+            &mut theme.surface_attention,
+            overrides.surface_attention,
+            "surface-attention",
+        )?;
         apply(&mut theme.text, overrides.text, "text")?;
         apply(&mut theme.muted, overrides.muted, "muted")?;
         apply(&mut theme.primary, overrides.primary, "primary")?;
@@ -543,6 +845,9 @@ impl Theme {
         match role.to_lowercase().as_str() {
             "base" => Some(self.bg),
             "surface" => Some(self.surface),
+            "surface-selected" | "surface_selected" => Some(self.surface_selected),
+            "surface-raised" | "surface_raised" => Some(self.surface_raised),
+            "surface-attention" | "surface_attention" => Some(self.surface_attention),
             "text" => Some(self.text),
             "muted" => Some(self.muted),
             "primary" => Some(self.primary),
@@ -676,6 +981,9 @@ impl Theme {
 struct ThemeOverrides {
     base: Option<ColorValue>,
     surface: Option<ColorValue>,
+    surface_selected: Option<ColorValue>,
+    surface_raised: Option<ColorValue>,
+    surface_attention: Option<ColorValue>,
     text: Option<ColorValue>,
     muted: Option<ColorValue>,
     primary: Option<ColorValue>,
@@ -781,4 +1089,437 @@ fn parse_hex(hex: &str, field: &str) -> Result<Color, ThemeLoadError> {
     })?;
 
     Ok(Color::Rgb(r, g, b))
+}
+
+/// The roles a WebUI theme's tokens set, as `(role, token)`
+/// (`specs/TUI-Color-Theme.md` TCT-AREQ1). The other roles are mixed from
+/// these ([`Theme::solarized_dark`]).
+pub const WEBUI_TOKEN_ROLES: &[(&str, &str)] = &[
+    ("base", "--surface-page"),
+    ("surface", "--surface-card"),
+    ("surface_selected", "--surface-hover"),
+    ("surface_raised", "--surface-elevated"),
+    ("code_bg", "--surface-inset"),
+    ("text", "--text-primary"),
+    ("muted", "--text-muted"),
+    ("border", "--border-default"),
+    ("primary", "--status-active"),
+    ("border_focused", "--status-active"),
+    ("accent", "--status-success"),
+    ("success", "--status-success"),
+    ("warning", "--status-warning"),
+    ("error", "--status-error"),
+];
+
+/// The WebUI's `solar-dark` tokens (`webui/app/src/app.css`,
+/// `[data-theme='solar-dark']`) the `solarized-dark` theme is made from. A
+/// test compares them with app.css, so the two cannot drift.
+pub const SOLAR_DARK_TOKENS: &[(&str, &str)] = &[
+    ("--surface-page", "#00212b"),
+    ("--surface-card", "#002630"),
+    ("--surface-hover", "#073642"),
+    ("--surface-elevated", "#032f3b"),
+    ("--surface-inset", "#001c24"),
+    ("--text-primary", "#eee8d5"),
+    ("--text-muted", "#8fa1a3"),
+    ("--border-default", "#0d4351"),
+    ("--status-active", "#268bd2"),
+    ("--status-success", "#5fa83c"),
+    ("--status-warning", "#e7782f"),
+    ("--status-error", "#e8504c"),
+    ("--status-waiting", "#b58900"),
+];
+
+/// The WebUI's `solar-light` tokens (`[data-theme='solar-light']`), as
+/// [`SOLAR_DARK_TOKENS`].
+pub const SOLAR_LIGHT_TOKENS: &[(&str, &str)] = &[
+    ("--surface-page", "#fdf6e3"),
+    ("--surface-card", "#f6efdb"),
+    ("--surface-hover", "#eee8d5"),
+    ("--surface-elevated", "#fbf4e1"),
+    ("--surface-inset", "#f3ecd7"),
+    ("--text-primary", "#073642"),
+    ("--text-muted", "#53686f"),
+    ("--border-default", "#e4ddc8"),
+    ("--status-active", "#2888dd"),
+    ("--status-success", "#3d7f2a"),
+    ("--status-warning", "#b25a00"),
+    ("--status-error", "#c8283a"),
+    ("--status-waiting", "#977a00"),
+];
+
+/// `a` mixed into `b`: `weight` of `a`, the rest `b` (RGB colours; any other
+/// colour is `a`).
+fn mix(a: Color, b: Color, weight: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+            let channel = |x: u8, y: u8| -> u8 {
+                (x as f32 * weight + y as f32 * (1.0 - weight)).round().clamp(0.0, 255.0) as u8
+            };
+            Color::Rgb(channel(ar, br), channel(ag, bg), channel(ab, bb))
+        }
+        _ => a,
+    }
+}
+
+/// The terminal's background for plain `terminal` (TCT-AREQ2): the reply to
+/// an OSC 11 query when `probe` allows one and it comes within 100 ms, else
+/// `COLORFGBG`, else dark.
+pub fn detect_terminal_background(probe: BackgroundProbe) -> TerminalBackground {
+    if probe == BackgroundProbe::Query {
+        if let Some(background) = query_terminal_background(std::time::Duration::from_millis(100)) {
+            return background;
+        }
+    }
+    std::env::var("COLORFGBG")
+        .ok()
+        .and_then(|value| background_from_colorfgbg(&value))
+        .unwrap_or(TerminalBackground::Dark)
+}
+
+/// The background `COLORFGBG` (`fg;bg` or `fg;default;bg`) names: its last
+/// field is an ANSI index, light for 7 and 9-15, dark for the others; `None`
+/// when that field is not a number.
+pub fn background_from_colorfgbg(value: &str) -> Option<TerminalBackground> {
+    let index: u8 = value.rsplit(';').next()?.trim().parse().ok()?;
+    Some(if index == 7 || (9..=15).contains(&index) {
+        TerminalBackground::Light
+    } else {
+        TerminalBackground::Dark
+    })
+}
+
+/// The background an OSC 11 reply (`ESC ] 11 ; rgb:RRRR/GGGG/BBBB` ended by
+/// BEL or ST) reports: light when its relative luminance is above one half.
+pub fn background_from_osc11_reply(reply: &[u8]) -> Option<TerminalBackground> {
+    let text = String::from_utf8_lossy(reply);
+    let start = text.find("rgb:")? + 4;
+    let body: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit() || *c == '/')
+        .collect();
+    let mut channels = body.split('/').map(|hex| {
+        let value = u32::from_str_radix(hex, 16).ok()?;
+        let max = (1u32 << (4 * hex.len().clamp(1, 4))) - 1;
+        Some(value as f32 / max as f32)
+    });
+    let (r, g, b) = (channels.next()??, channels.next()??, channels.next()??);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    Some(if luminance > 0.5 {
+        TerminalBackground::Light
+    } else {
+        TerminalBackground::Dark
+    })
+}
+
+/// Ask the terminal for its background colour (OSC 11) and wait up to
+/// `timeout` for the reply. `None` when stdin or stdout is not a terminal,
+/// the terminal does not answer in time, or the answer does not parse.
+#[cfg(unix)]
+fn query_terminal_background(timeout: std::time::Duration) -> Option<TerminalBackground> {
+    use std::io::Write;
+    // SAFETY: isatty only inspects the descriptors.
+    if unsafe { libc::isatty(0) } != 1 || unsafe { libc::isatty(1) } != 1 {
+        return None;
+    }
+    let was_raw = crossterm::terminal::is_raw_mode_enabled().unwrap_or(false);
+    if !was_raw && crossterm::terminal::enable_raw_mode().is_err() {
+        return None;
+    }
+    let mut stdout = std::io::stdout();
+    let wrote = stdout.write_all(b"\x1b]11;?\x1b\\").and_then(|()| stdout.flush()).is_ok();
+    let mut reply = Vec::new();
+    if wrote {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let mut poll = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd for the duration of the call.
+            let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis() as libc::c_int) };
+            if ready <= 0 {
+                break;
+            }
+            let mut chunk = [0u8; 64];
+            // SAFETY: reads into a local buffer of the given length.
+            let n = unsafe { libc::read(0, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                break;
+            }
+            reply.extend_from_slice(&chunk[..n as usize]);
+            if reply.ends_with(b"\x07") || reply.ends_with(b"\x1b\\") {
+                break;
+            }
+        }
+    }
+    if !was_raw {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+    background_from_osc11_reply(&reply)
+}
+
+#[cfg(not(unix))]
+fn query_terminal_background(_timeout: std::time::Duration) -> Option<TerminalBackground> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The colours a `terminal` theme may paint with: the default colours,
+    /// the 16 ANSI colours, and the dim stand-in [`TERMINAL_DIM`] that
+    /// [`Theme::finish_frame`] resolves.
+    fn is_ansi_role(color: Color) -> bool {
+        match color {
+            Color::Rgb(..) => false,
+            Color::Indexed(index) => index < 16 || color == TERMINAL_DIM,
+            _ => true,
+        }
+    }
+
+    /// Every bundled name resolves to a theme, `catppuccin-mocha` is the
+    /// default, and an unknown bare name is refused naming the bundled ones.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file
+    #[test]
+    fn every_bundled_name_resolves() {
+        for name in BUNDLED_THEMES {
+            let theme = Theme::resolve(Some(name), false, BackgroundProbe::Environment)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                theme.terminal_palette,
+                name.starts_with("terminal"),
+                "{name}: only the terminal themes paint with the terminal's palette"
+            );
+        }
+        let mocha = Theme::resolve(
+            Some("catppuccin-mocha"),
+            false,
+            BackgroundProbe::Environment,
+        )
+        .expect("catppuccin-mocha");
+        assert_eq!(mocha.bg, Theme::default().bg);
+        assert_eq!(mocha.surface_selected, Color::Rgb(0x2B, 0x2C, 0x40));
+        assert_eq!(mocha.surface_raised, Color::Rgb(0x31, 0x32, 0x44));
+        assert_eq!(mocha.surface_attention, Color::Rgb(0x2E, 0x26, 0x30));
+        let hc = Theme::resolve(Some("high-contrast"), false, BackgroundProbe::Environment)
+            .expect("high-contrast");
+        assert_eq!(hc.bg, Theme::high_contrast().bg);
+        match Theme::resolve(Some("solarised"), false, BackgroundProbe::Environment) {
+            Err(ThemeLoadError::UnknownTheme { name }) => assert_eq!(name, "solarised"),
+            other => panic!("an unknown name must be refused, got {other:?}"),
+        }
+        assert!(
+            ThemeLoadError::UnknownTheme { name: "x".into() }
+                .to_string()
+                .contains("solarized-dark"),
+            "the refusal names the bundled themes"
+        );
+    }
+
+    /// A TOML file still overrides the default theme's roles, the new ones
+    /// included, and `high_contrast` is still its base.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file
+    #[test]
+    fn a_theme_file_overrides_the_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("mine.toml");
+        std::fs::write(
+            &path,
+            "base = \"#010203\"\nsurface-selected = \"#040506\"\n",
+        )
+        .expect("write theme");
+        let theme =
+            Theme::resolve(path.to_str(), false, BackgroundProbe::Environment).expect("file theme");
+        assert_eq!(theme.bg, Color::Rgb(1, 2, 3));
+        assert_eq!(theme.surface_selected, Color::Rgb(4, 5, 6));
+        assert_eq!(theme.text, Theme::default().text);
+        let hc = Theme::resolve(path.to_str(), true, BackgroundProbe::Environment)
+            .expect("file theme over high contrast");
+        assert_eq!(hc.text, Theme::high_contrast().text);
+        assert_eq!(hc.bg, Color::Rgb(1, 2, 3));
+    }
+
+    /// The `[data-theme='<id>']` block of app.css as `token -> value`.
+    fn css_tokens(css: &str, id: &str) -> HashMap<String, String> {
+        let opener = format!("[data-theme='{id}'] {{");
+        let start = css.find(&opener).unwrap_or_else(|| panic!("app.css has no {opener}"));
+        let body = &css[start + opener.len()..];
+        let body = &body[..body.find('}').expect("the block ends")];
+        body.lines()
+            .filter_map(|line| {
+                let (name, value) = line.trim().split_once(':')?;
+                let value = value.trim().trim_end_matches(';').trim();
+                name.starts_with("--").then(|| (name.to_string(), value.to_lowercase()))
+            })
+            .collect()
+    }
+
+    /// The Solarized themes are the WebUI's `solar-dark` and `solar-light`:
+    /// every token they are made from has app.css's value, and every mapped
+    /// role is its token's colour. Editing either side alone fails here.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq1-themes-are-chosen-by-name-or-by-file
+    #[test]
+    fn solarized_themes_match_the_webui_tokens() {
+        let css_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../webui/app/src/app.css");
+        let css = fs::read_to_string(&css_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", css_path.display()));
+        for (id, tokens, theme) in [
+            ("solar-dark", SOLAR_DARK_TOKENS, Theme::solarized_dark()),
+            ("solar-light", SOLAR_LIGHT_TOKENS, Theme::solarized_light()),
+        ] {
+            let webui = css_tokens(&css, id);
+            for (token, value) in tokens {
+                assert_eq!(
+                    webui.get(*token).map(String::as_str),
+                    Some(*value),
+                    "{id} {token}: the TUI's value differs from app.css"
+                );
+            }
+            for (role, token) in WEBUI_TOKEN_ROLES {
+                let expected = parse_hex(&webui[*token], token).expect("a hex token");
+                assert_eq!(
+                    theme.get_color(role),
+                    Some(expected),
+                    "{id}: role {role} must be {token}"
+                );
+            }
+        }
+    }
+
+    /// Under `terminal` every role is the default colour, an ANSI colour
+    /// 0-15 or the dim stand-in, in both mappings, the spinners included.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq2-the-terminal-theme-paints-with-the-terminals-own-palette
+    #[test]
+    fn terminal_theme_roles_are_ansi() {
+        for background in [TerminalBackground::Dark, TerminalBackground::Light] {
+            let theme = Theme::terminal(background);
+            let mut roles: Vec<(&str, Color)> = [
+                "base",
+                "surface",
+                "surface_selected",
+                "surface_raised",
+                "surface_attention",
+                "text",
+                "muted",
+                "primary",
+                "accent",
+                "success",
+                "warning",
+                "error",
+                "border",
+                "border_focused",
+                "dim_text",
+                "dim_border",
+                "dim_error",
+                "code_bg",
+                "code_header_bg",
+                "command_bg",
+                "output_bg",
+                "tooltip_bg",
+                "tooltip_text",
+                "gutter_stderr_bg",
+                "gutter_stderr_fg",
+                "shadow",
+                "diff_add_bg",
+                "diff_remove_bg",
+                "diff_add_hl",
+                "diff_remove_hl",
+                "search_match_bg",
+                "search_match_fg",
+                "search_current_match_bg",
+                "search_current_match_fg",
+                "logo_text",
+            ]
+            .into_iter()
+            .map(|role| (role, theme.get_color(role).expect(role)))
+            .collect();
+            roles.extend(theme.logo_gradient.iter().map(|color| ("logo-gradient", *color)));
+            roles.extend(theme.spinners.values().map(|spinner| ("spinner", spinner.color)));
+            for (role, color) in roles {
+                assert!(is_ansi_role(color), "{background:?} {role} is {color:?}");
+            }
+            assert_eq!(theme.bg, Color::Reset);
+            assert_eq!(theme.muted, TERMINAL_DIM, "muted is dim, not colour 8");
+        }
+        assert_eq!(
+            Theme::terminal(TerminalBackground::Dark).surface,
+            Color::Black
+        );
+        assert_eq!(
+            Theme::terminal(TerminalBackground::Light).surface,
+            Color::Gray
+        );
+    }
+
+    /// `finish_frame` turns the dim stand-in into the default foreground with
+    /// the dim attribute under `terminal`, and changes nothing otherwise.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq2-the-terminal-theme-paints-with-the-terminals-own-palette
+    #[test]
+    fn finish_frame_resolves_the_dim_role() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
+        buffer[(0, 0)].set_fg(TERMINAL_DIM).set_bg(TERMINAL_DIM);
+        buffer[(1, 0)].set_fg(Color::Blue);
+        let untouched = buffer.clone();
+        Theme::default().finish_frame(&mut buffer);
+        assert_eq!(buffer, untouched, "an RGB theme's frame is left alone");
+        Theme::terminal(TerminalBackground::Dark).finish_frame(&mut buffer);
+        assert_eq!(buffer[(0, 0)].fg, Color::Reset);
+        assert_eq!(buffer[(0, 0)].bg, Color::Reset);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(buffer[(1, 0)].fg, Color::Blue);
+        assert!(!buffer[(1, 0)].modifier.contains(Modifier::DIM));
+    }
+
+    /// Plain `terminal` reads the background from an OSC 11 reply (BEL or ST
+    /// ended, 1-4 hex digits a channel), else `COLORFGBG`.
+    ///
+    /// @spec specs/TUI-Color-Theme.md#tct-areq2-the-terminal-theme-paints-with-the-terminals-own-palette
+    #[test]
+    fn background_detection_parses_osc11_and_colorfgbg() {
+        assert_eq!(
+            background_from_osc11_reply(b"\x1b]11;rgb:0000/2b2b/3636\x07"),
+            Some(TerminalBackground::Dark)
+        );
+        assert_eq!(
+            background_from_osc11_reply(b"\x1b]11;rgb:fdfd/f6f6/e3e3\x1b\\"),
+            Some(TerminalBackground::Light)
+        );
+        assert_eq!(
+            background_from_osc11_reply(b"\x1b]11;rgb:ff/ff/ff\x07"),
+            Some(TerminalBackground::Light)
+        );
+        assert_eq!(background_from_osc11_reply(b""), None);
+        assert_eq!(background_from_osc11_reply(b"garbage"), None);
+        assert_eq!(
+            background_from_colorfgbg("15;0"),
+            Some(TerminalBackground::Dark)
+        );
+        assert_eq!(
+            background_from_colorfgbg("0;15"),
+            Some(TerminalBackground::Light)
+        );
+        assert_eq!(
+            background_from_colorfgbg("0;default;7"),
+            Some(TerminalBackground::Light)
+        );
+        assert_eq!(
+            background_from_colorfgbg("12;8"),
+            Some(TerminalBackground::Dark)
+        );
+        assert_eq!(background_from_colorfgbg("default"), None);
+    }
 }

@@ -42,8 +42,14 @@ themes map the WebUI tokens of `webui/app/src/app.css` to the roles:
 `base` ← `--surface-page`, `surface` ← `--surface-card`, `surface_selected` ←
 `--surface-hover`, `surface_raised` ← `--surface-elevated`, `code_bg` ←
 `--surface-inset`, `text` ← `--text-primary`, `muted` ← `--text-muted`,
-`border` ← `--border-default`, and the status roles from the status tokens; a
-test compares the two so the pair cannot drift.
+`border` ← `--border-default`, and the status roles from the status tokens
+(`primary` and `border_focused` ← `--status-active`, `accent` and `success`
+← `--status-success`, `warning` ← `--status-warning`, `error` ←
+`--status-error`); a test compares the two so the pair cannot drift. The
+roles the WebUI has no token for are mixed from these: `surface_attention`
+is `--status-waiting` at 16% over `--surface-card`, the dim roles are their
+colour towards `--surface-page`, and the diff and search backgrounds are
+their status colour over the page.
 
 - _Observed by:_ a unit test that each bundled name resolves and a file still
   overrides; the Solarized token comparison; the TUI stories' theme picker
@@ -59,27 +65,32 @@ role is an ANSI colour index (0–15), the terminal's default foreground or
 background, or the default foreground with the dim attribute, so the
 terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
 
-| Role                                 | Dark mapping            | Light mapping           |
-| :----------------------------------- | :---------------------- | :---------------------- |
-| `base`                               | default background      | default background      |
-| `surface`                            | 0 (black)               | 7 (white)               |
-| `surface_selected`, `surface_raised` | 8 (bright black)        | 15 (bright white)       |
-| `code_bg`, `output_bg`               | default background      | default background      |
-| `text`, `terminal:stdout`            | default foreground      | default foreground      |
-| `muted`, `dim_text`                  | default foreground, dim | default foreground, dim |
-| `primary`, `terminal:command`        | 4 (blue)                | 4 (blue)                |
-| `accent`, `success`                  | 2 (green)               | 2 (green)               |
-| `warning`                            | 3 (yellow)              | 3 (yellow)              |
-| `error`, `terminal:stderr`           | 1 (red)                 | 1 (red)                 |
-| `border`                             | default foreground, dim | default foreground, dim |
-| `syntax:keyword`                     | 5 (magenta)             | 5 (magenta)             |
-| `syntax:type`                        | 6 (cyan)                | 6 (cyan)                |
+| Role                                                      | Dark mapping            | Light mapping           |
+| :-------------------------------------------------------- | :---------------------- | :---------------------- |
+| `base`                                                    | default background      | default background      |
+| `surface`                                                 | 0 (black)               | 7 (white)               |
+| `surface_selected`, `surface_raised`, `surface_attention` | 8 (bright black)        | 15 (bright white)       |
+| `code_bg`, `output_bg`                                    | default background      | default background      |
+| `text`, `terminal:stdout`                                 | default foreground      | default foreground      |
+| `muted`, `dim_text`                                       | default foreground, dim | default foreground, dim |
+| `primary`, `terminal:command`                             | 4 (blue)                | 4 (blue)                |
+| `accent`, `success`                                       | 2 (green)               | 2 (green)               |
+| `warning`                                                 | 3 (yellow)              | 3 (yellow)              |
+| `error`, `terminal:stderr`                                | 1 (red)                 | 1 (red)                 |
+| `border`                                                  | default foreground, dim | default foreground, dim |
+| `syntax:keyword`                                          | 5 (magenta)             | 5 (magenta)             |
+| `syntax:type`                                             | 6 (cyan)                | 6 (cyan)                |
 
 - `terminal` picks the dark or light mapping from the terminal's background:
   the reply to an OSC 11 query when one comes within 100 ms, else
   `COLORFGBG`, else dark. `terminal-dark` and `terminal-light` skip the query.
 - Muted text uses the dim attribute rather than colour 8, because several
   palettes (Solarized among them) make colour 8 the background.
+  The theme gives the dim roles (`muted`, `dim_text`, `border`,
+  `dim_border`) a stand-in colour that the frame's last pass turns into the
+  default foreground with the dim attribute, so no view styles them itself.
+- The agent's own terminal, shown in the native view, keeps the agent's
+  colours: the theme governs what Agent Harbor paints.
 - On a palette whose colour 0 (dark) or 7 (light) equals its background,
   cards fall back to the separating row and the header label of AAT-AREQ1.
 - _Observed by:_ a TestBackend test that no cell of any view carries an RGB

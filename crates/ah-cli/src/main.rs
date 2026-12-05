@@ -1175,6 +1175,9 @@ async fn run() -> Result<()> {
                 // binary's version (`specs/Session-Viewer-Status-Bar.md`
                 // § Version popup, "In a replay").
                 args.ah_version = Some(ah_cli::long_version_string());
+                // The `[tui]` settings' theme, which `--theme` overrides
+                // (`specs/TUI-Color-Theme.md` TCT-AREQ1).
+                args.tui_config = Some(config_result.config.tui().clone());
                 ah_tui::replay::execute(args).await
             }
             AgentCommands::BranchPoints(args) => {

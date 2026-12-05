@@ -676,6 +676,27 @@ both kinds of theme (our TUI themes and the terminal's palette).
 - **Where it runs.** Capturing needs an `ah` that contains the TUI under
   review: the installed one, or the one `AH` names (a worktree's build). The
   capture never builds `ah` itself.
+- **Interface.** `scripts/capture-tui-stories.sh --ahr <session.ahr> --theme
+<name|file> --script <script.json> --out <capture.json>` (also `just
+capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
+  `tests/e2e-tests/acp-client-runs-scenario`, which replays the recording
+  with `ah agent replay --viewer --ui activity --frozen --theme <name>` in a
+  PTY with an empty configuration directory. The key script is
+  `{"size":{"cols":120,"rows":36},"steps":[{"name":"rest","keys":[],
+"expect":"<regex>"}]}`, the keys named `Enter`, `Escape`, `Space`, `Tab`,
+  `BackTab`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`,
+  `PageDown`, `F1`–`F12`, `C-<char>`, `A-<char>` and `text:<literal>`. The
+  capture starts once the viewer has drawn a screen with text (a fresh `ah`
+  home is migrated first, up to 3 minutes on a loaded host); after each key
+  it waits for the screen to change (up to 3 s; a key that changes nothing
+  settles then), and then until no output came for 300 ms.
+  The capture is `{"theme","ui":"activity","cols","rows","ah":"<ah
+--version>","script":"<sha256 of the script file>","steps":[{"name",
+"keys","ansi","text"}]}`, `ansi` the screen's rows joined by `\n` with SGR
+  sequences only (each change sets every attribute from defaults; a row
+  that sets any ends in a reset) and `text` the same rows as plain text,
+  trailing spaces removed. The recording script keeps each recording's
+  `.ahr` as `session.ahr` in its output directory.
 - _Observed:_ a test that a second resolution of the same capture runs
   nothing; that editing the key script, the theme file or naming another `ah`
   changes the key; that a step whose expected text is missing fails the

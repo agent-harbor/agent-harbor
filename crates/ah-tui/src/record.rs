@@ -16776,6 +16776,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             },
             shared_view_banner: None,
             has_native_view: true,
+            recorded_replay: None,
         };
         // Best-effort playback; don't fail the recording if the viewer errors.
         if let Err(err) = run_session_viewer(deps).await {

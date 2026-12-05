@@ -98,6 +98,18 @@ proposed 2026-12-05:
   and durations read from it), animations shown at their first frame, and no
   OSC 11 query; keys still work. A capture of the same recording with the
   same keys is then the same screen byte for byte.
+- With `--ui` or `--frozen` the replay runs in the session viewer that
+  `ah agent record` opens after a recording: the native view's terminal as
+  the recording left it, and the Agent Activity view folded from the
+  recording's session events (its `AgentEvent` records; the recorder's own
+  `session_activity_observation` records and debug- and trace-level lines,
+  such as captured LLM traffic, are left out, as the WebUI's export leaves
+  them out), with `F4` and the
+  status row's switch between them and no composer. The events are folded
+  on a clock that steps with their record times, so a card's start, end and
+  duration are the recorded ones and the clock ends at the recording's last
+  record. Without either flag `--viewer` is the replay viewer of the native
+  view alone, as before; `--theme` applies to both.
 
 #### `--no-colors`
 

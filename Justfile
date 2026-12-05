@@ -6736,6 +6736,10 @@ replay-mock-agent-sessions:
 record-webui-fixtures *names:
     scripts/record-webui-fixtures.sh {{names}}
 
+[doc('Capture the TUI Agent Activity view from a recording for Storybook (WTA-AREQ15): just capture-tui-stories --ahr <session.ahr> --theme <name> --script <script.json> --out <capture.json>')]
+capture-tui-stories *args:
+    scripts/capture-tui-stories.sh {{args}}
+
 # Replay the most recent mock-agent session recording
 replay-last-mock-agent-session:
     tests/tools/mock-agent/replay-recording.sh --latest

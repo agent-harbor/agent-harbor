@@ -1,0 +1,9 @@
+{
+  "size": { "cols": 120, "rows": 36 },
+  "steps": [
+    { "name": "rest", "keys": [], "expect": "Agent Activity[\\s\\S]*(THOUGHT|RAN|READ|EDITED|WROTE)" },
+    { "name": "open-one", "keys": ["Up", "Enter"], "expect": "Agent Activity" },
+    { "name": "full", "keys": ["A-v", "A-v"], "expect": "· (Everything|Full)" },
+    { "name": "top", "keys": ["Home"], "expect": "Agent Activity" }
+  ]
+}

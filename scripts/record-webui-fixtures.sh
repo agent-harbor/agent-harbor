@@ -384,6 +384,9 @@ export_one() {
   # The terminal's keyframes over the exported frames, for the stand-in's
   # scrub of the TUI view (TDP-AREQ7): built here, never when a story renders.
   "$KEYFRAMES" "$out/pty-sse.json" "$out/keyframes.json"
+  # The recording itself, which the TUI stories replay in the real viewer
+  # (WTA-AREQ15, scripts/capture-tui-stories.sh) without recording again.
+  cp "$dir/session.ahr" "$out/session.ahr"
 }
 
 # The keyframes builder (crates/ah-recorder/src/bin/ahr_keyframes.rs), the

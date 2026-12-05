@@ -2331,6 +2331,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
@@ -2380,6 +2382,8 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(palette_cursor), None);
                     }
                     apply_frame_cursor(f, cursor);
+                    // A `terminal` theme's dim roles (TCT-AREQ2).
+                    theme.finish_frame(f.buffer_mut());
                     *frame_cursor = cursor;
                 })?;
             }
