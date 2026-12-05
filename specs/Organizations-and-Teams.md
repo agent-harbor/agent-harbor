@@ -70,8 +70,11 @@ Two registers of one entity, split by interpretation (see
   (`crates/ah-local-db/src/tenant.rs`) are **kept** — the isolation mechanism is
   where "tenant" is the right word; they carry the org id in its isolation role,
   so no ~1300-site rename. Never used as a noun for the entity.
-- **Team** — the intra-org owner of workspaces/dashboards/sessions. `team_id` is a
-  **nullable sub-scope**, never an isolation key.
+- **Team** — the intra-org owner of workspaces/dashboards/sessions. `team_id` is
+  an ownership **sub-scope**, never an isolation key.
+- **Personal profile** — a member's own place in an organization: the owner of the
+  resources that member places there rather than in a team (`owner_user_id`). See
+  [Resource Ownership](#resource-ownership).
 
 ## Current State
 
@@ -98,7 +101,9 @@ and there is no teams table.
   organization's teams.
 - **Team**: a first-class entity that belongs to exactly one organization. Owns
   workspaces, dashboards, the repository catalog, and sessions/tasks (via their
-  workspace). Team membership determines access to these resources.
+  workspace). Team membership determines access to these resources. A member may
+  instead place a resource in their personal profile
+  ([Resource Ownership](#resource-ownership)).
 - **User**: global. A user may hold organization membership in several
   organizations and team membership in several teams across them.
 
@@ -110,13 +115,48 @@ organizations.
 The organization (`org_id`, scoped in code by the `TenantContext` isolation
 primitive) stays the hard RLS/isolation boundary. **Team is an intra-org
 ownership/access sub-scope**, expressed as a `team_id` column on team-owned
-resources (nullable ⇒ organization-level). This preserves the existing
+resources (a resource that is not a team's belongs to a personal profile; see
+[Resource Ownership](#resource-ownership)). This preserves the existing
 defense-in-depth organization isolation and avoids re-keying RLS, while making
 "team resources" real.
 
 Team membership is an access check _within_ an organization, never a cross-org
 grant: a user may only reach a team's resources when they are a member of that
 team, and the team's organization is the one whose isolation boundary applies.
+
+## Resource Ownership
+
+Every working resource (workspace, repository, session, task, draft, starting
+point) is owned **either by a team or by one member's personal profile** in the
+organization, chosen when it is created, as an organization's and a user's
+repositories are on GitHub. There is no team-less organization resource.
+
+- **Choosing the owner.** A create names its owner: a team the caller is an active
+  member of, or the caller's own personal profile. A create that names neither is
+  refused (`400`); one that names a team the caller cannot use is refused (`403`),
+  as an explicit team selection is ([Identity and Active Team](#identity-and-active-team)).
+  Clients offer the choice, preselecting the active team (or the personal profile
+  when there is none). A resource created from another one (a task's sessions, a
+  continuation, a fork, an imported session placed under a session) takes its
+  parent's owner unless the create names one.
+- **Who reaches it.** A team-owned resource is reached through membership of that
+  team ([Membership and Access](#membership-and-access)). A personal-profile
+  resource is reached by its owner, and by **organization operators** (the
+  organization roles `owner` and `operator`, or a custom role that may operate the
+  organization); any other member reaches it only through a share
+  ([Session-Sharing.md](Session-Sharing.md)). Org-context grants and the share/RBAC
+  checks compose with both, as for team resources.
+- **Lists.** A list returns the rows of the caller's active team and the caller's
+  own personal-profile rows: `AND (team_id = ? OR owner_user_id = ?)` (the second
+  term alone when there is no active team). An organization operator's list adds
+  other members' personal-profile rows only when it asks for them (an explicit
+  owner filter); they are never mixed into a team's list.
+- **Moving.** Transferring a resource to another team or to a personal profile is
+  an explicit action by someone who reaches it at the destination too, as a
+  GitHub transfer is; nothing moves a resource implicitly.
+
+In a single-user deployment with no teams, every resource is the local owner's
+personal-profile resource, so nothing is hidden there.
 
 ## Membership and Access
 
@@ -135,8 +175,9 @@ team, and the team's organization is the one whose isolation boundary applies.
   org-context authority; it gates which team's resources are reachable.
 - **The viewer-or-above gate.** Observing a team's sessions (the fleet monitoring stream,
   `list`, `show`; [Fleet-Monitoring.md](Fleet-Monitoring.md) § Session visibility) requires
-  membership of the session's team at `viewer` or above. A session with no team (a personal
-  workspace) passes the gate for its own user. For a team with custom roles, a role counts as
+  membership of the session's team at `viewer` or above. A session in a personal profile passes
+  the gate for its owner and for organization operators
+  ([Resource Ownership](#resource-ownership)). For a team with custom roles, a role counts as
   "viewer or above" when it grants at least the access of the built-in `viewer`. The gate is
   the first of three: the org-context grant `session.observe` and the `data_sources` scope
   follow it.
@@ -168,20 +209,20 @@ default active team from membership; the client can switch among the user's team
 Most dashboard and list queries — workspaces, repositories, sessions/tasks — are
 **scoped to the active team**. The TUI and WebUI dashboards fetch on the basis of
 the currently-selected team and offer a team switcher for users who belong to
-several teams. Organization-level (unassigned) resources remain accessible to
-organization operators.
+several teams. Resources in the user's personal profile are listed with the active
+team's ([Resource Ownership](#resource-ownership)).
 
 A request with **no active team** (the user has no team in the resolved
-organization, or none that passes the live membership check) addresses
-organization-level resources only: lists return rows whose `team_id` is NULL and
-never another team's rows, and a create leaves `team_id` NULL. In a deployment
-with no teams every row is organization-level, so nothing is hidden there.
+organization, or none that passes the live membership check) addresses the
+caller's personal profile only: lists return the caller's personal-profile rows
+and never a team's rows, and a create may name only the caller's personal
+profile.
 
 An **explicit selection** is never a hint. A request whose `X-AH-Team` header or
 `?team=` parameter names a team the caller is not an active member of is refused
 `403`, whatever credential it carries, as a different `X-AH-Tenant` is
-([Plugin-Framework.md](Plugin-Framework.md)); it is not narrowed to
-organization-level rows or moved to another team. Only the stored
+([Plugin-Framework.md](Plugin-Framework.md)); it is not narrowed to the caller's
+personal profile or moved to another team. Only the stored
 `acting_team_id` hint and a signed team claim fall back (to the user's first
 team in the resolved organization, else to no active team), so a script never
 acts in a team it did not name.
@@ -218,14 +259,22 @@ with an OSS stub.
 
 ## Migration
 
-**No data migration.** There are no production deployments, so existing local
+**The schema is authored, not migrated.** There are no production deployments, so existing local
 databases are discarded and the migration history is **flattened** rather than
 extended. The `orgs` / `teams` / `team_members` tables, the `org_id` ownership
-columns (renamed from the legacy product `tenant_id`), and the nullable `team_id`
-sub-scope are authored **directly** into the flattened schema. There is no
+columns (renamed from the legacy product `tenant_id`), and the owner columns
+(`team_id`, `owner_user_id`) are authored **directly** into the flattened schema. There is no
 default-team backfill, no `vault_team_members` / `instance_leases` reconciliation,
 and no in-place column rename to sequence — the schema is simply written in its
 target shape.
+
+**Placing rows that have no owner.** Unlike the schema above, rows that have
+neither owner column set are migrated forward, not discarded: each such row moves
+to its creator's personal profile (`owner_user_id` from the row's recorded
+creator, such as `tasks.created_by_user_id` for a task and its sessions). A row
+with no recorded creator is marked `placement_pending` and listed for an
+organization owner to place in a team or a personal profile; until then only
+organization operators reach it.
 
 The **spec vocabulary migration** (a documentation sweep, not a data migration) is
 described under [Implementation Scope → Spec vocabulary migration](#spec-vocabulary-migration).
@@ -233,12 +282,12 @@ described under [Implementation Scope → Spec vocabulary migration](#spec-vocab
 ## Implementation Scope
 
 This section pins the concrete work, grounded in the current code. The guiding
-shape: **team is a nullable `team_id` sub-scope added alongside the organization
+shape: **team is a `team_id` ownership sub-scope added alongside the organization
 isolation key (`org_id`, carried in code by the unchanged `TenantContext`)**,
 resolved into an active-team request context and applied as an application-layer
-filter — never as a new RLS boundary. Because there are no deployments, the schema
-is authored in its target shape (flattened migrations); there is no data
-migration.
+filter — never as a new RLS boundary. The schema is authored in its target shape
+(flattened migrations); the one data migration is the placement of rows that have
+no owner ([Migration](#migration)).
 
 ### Core model and request plumbing
 
@@ -286,7 +335,9 @@ use), and the platform schema (`platform/crates/ah-platform-api/src/schema/`).
 user_id → users(id), role, status, …)`, partial-unique `(team_id, user_id)
 WHERE status='active'` — modeled on `org_members`. Distinct from the crypto-only
   `vault_team_members` (which FKs its `team_id` to `teams(id)`).
-- **Nullable `team_id`** on the team-owned tables (NULL ⇒ org-level): `workspaces`,
+- **Owner columns** `team_id` and `owner_user_id` on the owned tables, exactly
+  one of them set unless the row is `placement_pending` (a `CHECK`; see
+  [Resource Ownership](#resource-ownership) and [Migration](#migration)): `workspaces`,
   `repos`, `repository_catalog`, `sessions`, `tasks`, `drafts`, `starting_points`,
   session/task satellites, the scheduling/delegated tables, and the executor
   tables (see Executors). Org/billing/isolation tables (`orgs`, `org_members`,
@@ -303,9 +354,8 @@ WHERE status='active'` — modeled on `org_members`. Distinct from the crypto-on
 
 ### Resource scoping and dashboards
 
-Add `team_id` to the filter/params and an `AND (team_id = ? OR team_id IS NULL)`
-predicate (NULL = org-level, visible to org operators), stamping the active
-`team_id` on create.
+Add the owner to the filter/params with the list predicate of
+[Resource Ownership](#resource-ownership), and stamp the owner the create names.
 
 - **REST list/create** — sessions (`handlers/sessions.rs` `list_sessions`/
   `create_session`), tasks (`handlers/tasks.rs` `list_tasks`/`create_task` — the
