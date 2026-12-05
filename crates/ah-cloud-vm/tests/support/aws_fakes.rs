@@ -582,6 +582,8 @@ pub struct FakeInstance {
     pub state: String,
     /// `tagSet`.
     pub tags: BTreeMap<String, String>,
+    /// `launchTime` (empty: not reported).
+    pub launch_time: String,
 }
 
 /// The `defaultVCpus` the fake's `DescribeInstanceTypes` reports (the
@@ -611,8 +613,51 @@ pub struct FakeResource {
     /// An instance's type (`InstanceType`); empty for the others.
     pub instance_type: String,
     /// A security group's name; an instance's or a volume's attachment
-    /// (the instance for a volume or interface, the groups for an instance).
+    /// (the instance for a volume or interface, the groups for an instance);
+    /// an image's snapshots; a key pair's name.
     pub links: Vec<String>,
+    /// When EC2 says it was created (`launchTime`, `createTime`,
+    /// `startTime`, `creationDate`; empty: not reported, as for addresses,
+    /// interfaces and groups).
+    pub created: String,
+    /// The region it lives in; empty: whichever region a request is signed
+    /// for (every resource a launch creates). EC2 is regional: a request
+    /// signed for another region neither lists nor deletes it.
+    pub region: String,
+    /// The account that owns it; empty: the caller's. Another account's
+    /// image or snapshot (a public or shared one) is listed only by a
+    /// describe that does not restrict `Owner` to `self`; no other describe
+    /// lists another account's resources, and no delete reaches them.
+    pub owner: String,
+}
+
+/// The region a request was signed for (its SigV4 credential scope,
+/// `<key>/<date>/<region>/<service>/aws4_request`).
+fn signing_region(req: &CapturedRequest) -> String {
+    req.headers
+        .get("authorization")
+        .and_then(|auth| auth.split("Credential=").nth(1))
+        .and_then(|credential| credential.split('/').nth(2))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether a request signed for `region` reaches `r` (to delete it, or to
+/// list it other than as a public image or snapshot): it is in that region
+/// and the caller's account owns it.
+fn reachable(r: &FakeResource, region: &str) -> bool {
+    (r.region.is_empty() || r.region == region) && r.owner.is_empty()
+}
+
+/// Whether a describe of `form`, signed for `region`, lists `r`: what it
+/// [`reachable`]s, and another account's image or snapshot in the region
+/// unless `Owner.N=self` restricts the describe to the caller's own.
+fn listed(r: &FakeResource, region: &str, form: &BTreeMap<String, String>) -> bool {
+    let own_only = numbered(form, "Owner").iter().any(|o| o == "self");
+    reachable(r, region)
+        || ((r.region.is_empty() || r.region == region)
+            && matches!(r.kind.as_str(), "image" | "snapshot")
+            && !own_only)
 }
 
 /// What the fake EC2 holds, and how it misbehaves on request.
@@ -658,6 +703,7 @@ impl Ec2Inventory {
                 instance_type: r.instance_type.clone(),
                 state: r.state.clone(),
                 tags: r.tags.clone(),
+                launch_time: r.created.clone(),
             })
             .collect()
     }
@@ -768,7 +814,11 @@ fn instance_matches(form: &BTreeMap<String, String>, instance: &FakeInstance) ->
     true
 }
 
-fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> CannedResponse {
+fn describe_instances(
+    inv: &Ec2Inventory,
+    form: &BTreeMap<String, String>,
+    region: &str,
+) -> CannedResponse {
     for f in 1.. {
         let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
             break;
@@ -781,9 +831,17 @@ fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> Ca
             );
         }
     }
+    let reachable_ids: BTreeSet<&String> = inv
+        .resources
+        .iter()
+        .filter(|r| r.kind == "instance" && reachable(r, region))
+        .map(|r| &r.id)
+        .collect();
     let instances = inv.instances();
-    let matching: Vec<&FakeInstance> =
-        instances.iter().filter(|i| instance_matches(form, i)).collect();
+    let matching: Vec<&FakeInstance> = instances
+        .iter()
+        .filter(|i| reachable_ids.contains(&i.id) && instance_matches(form, i))
+        .collect();
     let start: usize = form.get("NextToken").map_or(0, |t| {
         t.strip_prefix("fake-page-")
             .and_then(|n| n.parse().ok())
@@ -806,7 +864,12 @@ fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> Ca
                 "<item><reservationId>r-{id}</reservationId><instancesSet><item>\
                  <instanceId>{id}</instanceId><instanceType>{ty}</instanceType>\
                  <instanceState><code>16</code><name>{state}</name></instanceState>\
-                 <tagSet>{tags}</tagSet></item></instancesSet></item>",
+                 {launch}<tagSet>{tags}</tagSet></item></instancesSet></item>",
+                launch = if i.launch_time.is_empty() {
+                    String::new()
+                } else {
+                    format!("<launchTime>{}</launchTime>", i.launch_time)
+                },
                 id = i.id,
                 ty = i.instance_type,
                 state = i.state,
@@ -849,20 +912,99 @@ fn describe_instance_types(form: &BTreeMap<String, String>) -> CannedResponse {
     ))
 }
 
+/// `DeleteVolume`, `DeleteSnapshot`, `DeleteNetworkInterface`,
+/// `ReleaseAddress` and `DeleteKeyPair` against `inv`, refused as EC2 refuses
+/// them: a volume or an interface attached to an instance that is not
+/// terminated (`VolumeInUse`, `InvalidNetworkInterface.InUse`), a snapshot
+/// a registered image is backed by (`InvalidSnapshot.InUse`), and an id the
+/// account does not hold (the kind's `NotFound` code).
+fn delete_resource(
+    inv: &mut Ec2Inventory,
+    action: &str,
+    form: &BTreeMap<String, String>,
+    region: &str,
+) -> CannedResponse {
+    let (kind, key, not_found) = match action {
+        "DeleteVolume" => ("volume", "VolumeId", "InvalidVolume.NotFound"),
+        "DeleteSnapshot" => ("snapshot", "SnapshotId", "InvalidSnapshot.NotFound"),
+        "DeleteNetworkInterface" => (
+            "network-interface",
+            "NetworkInterfaceId",
+            "InvalidNetworkInterfaceID.NotFound",
+        ),
+        "ReleaseAddress" => ("address", "AllocationId", "InvalidAllocationID.NotFound"),
+        _ => ("key-pair", "KeyPairId", "InvalidKeyPair.NotFound"),
+    };
+    let by_name = kind == "key-pair" && form.contains_key("KeyName");
+    let wanted = if by_name {
+        form.get("KeyName").cloned().unwrap_or_default()
+    } else {
+        form.get(key).cloned().unwrap_or_default()
+    };
+    // Another region's or another account's resource is not found: EC2 is
+    // regional, and an account deletes only what it owns.
+    let matches = |r: &FakeResource| {
+        r.kind == kind
+            && reachable(r, region)
+            && if by_name {
+                r.links.first() == Some(&wanted)
+            } else {
+                r.id == wanted
+            }
+    };
+    let Some(target) = inv.resources.iter().find(|r| matches(r)).cloned() else {
+        return ec2_error(not_found, &format!("The {kind} '{wanted}' does not exist"));
+    };
+    let live_instance = |id: &String| {
+        inv.resources
+            .iter()
+            .any(|r| r.kind == "instance" && &r.id == id && r.state != "terminated")
+    };
+    let refusal = match kind {
+        "volume" if target.links.first().is_some_and(live_instance) => Some("VolumeInUse"),
+        "network-interface" if target.links.first().is_some_and(live_instance) => {
+            Some("InvalidNetworkInterface.InUse")
+        }
+        "snapshot"
+            if inv.resources.iter().any(|r| r.kind == "image" && r.links.contains(&target.id)) =>
+        {
+            Some("InvalidSnapshot.InUse")
+        }
+        _ => None,
+    };
+    if let Some(code) = refusal {
+        return ec2_error(code, &format!("{} is in use", target.id));
+    }
+    inv.resources.retain(|r| !matches(r));
+    ec2_ok(action, "<return>true</return>")
+}
+
 /// Answer one EC2 request against `inv`.
 fn ec2_answer(
     inv: &mut Ec2Inventory,
     action: &str,
     form: &BTreeMap<String, String>,
+    region: &str,
 ) -> CannedResponse {
     let describe = |inv: &Ec2Inventory, kind: &str, set: &str, id_tag: &str| {
         let items: String = inv
             .resources
             .iter()
-            .filter(|r| r.kind == kind && matches_filters(form, r))
+            .filter(|r| r.kind == kind && listed(r, region, form) && matches_filters(form, r))
             .map(|r| {
+                let created = match (kind, r.created.is_empty()) {
+                    (_, true) => String::new(),
+                    ("volume" | "key-pair", _) => format!("<createTime>{}</createTime>", r.created),
+                    ("snapshot", _) => format!("<startTime>{}</startTime>", r.created),
+                    ("image", _) => format!("<creationDate>{}</creationDate>", r.created),
+                    _ => String::new(),
+                };
+                let name = match (kind, r.links.first()) {
+                    ("key-pair", Some(name)) => format!("<keyName>{name}</keyName>"),
+                    _ => String::new(),
+                };
                 format!(
-                    "<item><{id_tag}>{}</{id_tag}>{}</item>",
+                    "<item><{id_tag}>{}</{id_tag}>{name}{created}{}</item>",
                     r.id,
                     tag_set(&r.tags)
                 )
@@ -921,6 +1063,9 @@ fn ec2_answer(
                 state: "running".into(),
                 instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
                 links: groups,
+                created: String::new(),
+                region: String::new(),
+                owner: String::new(),
             });
             for (kind, id) in [
                 ("volume", volume.clone()),
@@ -933,6 +1078,9 @@ fn ec2_answer(
                     state: String::new(),
                     instance_type: String::new(),
                     links: vec![instance_id.clone()],
+                    created: String::new(),
+                    region: String::new(),
+                    owner: String::new(),
                 });
             }
             ec2_ok(
@@ -961,14 +1109,22 @@ fn ec2_answer(
                 "ami-0awp2created".to_string()
             };
             let snapshot = inv.next_id("snap");
-            for (kind, id) in [("image", image.clone()), ("snapshot", snapshot)] {
+            // The image is backed by its snapshot: `DeleteSnapshot` is
+            // refused while the image is registered.
+            for (kind, id, links) in [
+                ("image", image.clone(), vec![snapshot.clone()]),
+                ("snapshot", snapshot, Vec::new()),
+            ] {
                 inv.resources.push(FakeResource {
                     kind: kind.into(),
                     id,
                     tags: tags_for(form, kind),
                     state: String::new(),
                     instance_type: String::new(),
-                    links: Vec::new(),
+                    links,
+                    created: String::new(),
+                    region: String::new(),
+                    owner: String::new(),
                 });
             }
             ec2_ok(action, &format!("<imageId>{image}</imageId>"))
@@ -978,7 +1134,8 @@ fn ec2_answer(
             if inv.refused_images.contains(&image) {
                 return error_response(503, "Unavailable", "the fake refuses this image");
             }
-            inv.resources.retain(|r| !(r.kind == "image" && r.id == image));
+            inv.resources
+                .retain(|r| !(r.kind == "image" && r.id == image && reachable(r, region)));
             ec2_ok(action, "<return>true</return>")
         }
         "CreateSecurityGroup" => {
@@ -1001,6 +1158,9 @@ fn ec2_answer(
                 state: String::new(),
                 instance_type: String::new(),
                 links: vec![name],
+                created: String::new(),
+                region: String::new(),
+                owner: String::new(),
             });
             ec2_ok(
                 action,
@@ -1020,7 +1180,8 @@ fn ec2_answer(
                 );
             }
             let before = inv.resources.len();
-            inv.resources.retain(|r| !(r.kind == "security-group" && r.id == group));
+            inv.resources
+                .retain(|r| !(r.kind == "security-group" && r.id == group && reachable(r, region)));
             if inv.resources.len() == before {
                 return ec2_error(
                     "InvalidGroup.NotFound",
@@ -1030,10 +1191,12 @@ fn ec2_answer(
             ec2_ok(action, "<return>true</return>")
         }
         "TerminateInstances" => {
-            let ids = numbered(form, "InstanceId");
+            let named = numbered(form, "InstanceId");
+            let mut ids = Vec::new();
             for r in inv.resources.iter_mut() {
-                if r.kind == "instance" && ids.contains(&r.id) {
+                if r.kind == "instance" && named.contains(&r.id) && reachable(r, region) {
                     r.state = "terminated".into();
+                    ids.push(r.id.clone());
                 }
             }
             let keep_volumes = inv.keep_volumes_after_termination;
@@ -1044,7 +1207,12 @@ fn ec2_answer(
             });
             ec2_ok(action, "<instancesSet/>")
         }
-        "DescribeInstances" => describe_instances(inv, form),
+        "DeleteVolume"
+        | "DeleteSnapshot"
+        | "DeleteNetworkInterface"
+        | "ReleaseAddress"
+        | "DeleteKeyPair" => delete_resource(inv, action, form, region),
+        "DescribeInstances" => describe_instances(inv, form, region),
         "DescribeInstanceTypes" => describe_instance_types(form),
         "DescribeVolumes" => describe(inv, "volume", "volumeSet", "volumeId"),
         "DescribeNetworkInterfaces" => describe(
@@ -1077,7 +1245,17 @@ fn ec2_answer(
 /// `DescribeInstances` also honours the `instance-state-name` and
 /// `instance-id` filters and `InstanceId.N`, and paginates with `MaxResults`
 /// and `NextToken` as EC2 does; `DescribeInstanceTypes` answers
-/// [`FAKE_INSTANCE_TYPES`].
+/// [`FAKE_INSTANCE_TYPES`]. The `Describe*` answers carry each resource's
+/// creation time when it has one ([`FakeResource::created`]).
+/// `DeleteVolume`, `DeleteSnapshot`, `DeleteNetworkInterface`,
+/// `ReleaseAddress` and `DeleteKeyPair` remove a resource, refused as EC2
+/// refuses them while an instance or a registered image still uses it; a
+/// test puts resources in the account with [`Ec2Fake::seed_resource`].
+/// Regions and accounts are modelled for seeded resources
+/// ([`Ec2Fake::seed_resource_at`]): a request signed for another region
+/// neither lists nor deletes a resource of one region, and another
+/// account's resource is listed only as a public image or snapshot by a
+/// describe without `Owner.1=self`, and never deleted.
 ///
 /// [`Ec2Fake::start`] answers the first `RunInstances` with `i-0awp1launched`
 /// and every `CreateImage` with the same image, as the AWP1 tests expect.
@@ -1135,7 +1313,12 @@ impl Ec2Fake {
             if let Err(e) = verified {
                 return error_response(403, "AuthFailure", &e);
             }
-            ec2_answer(&mut held.lock().unwrap(), &action, &form)
+            ec2_answer(
+                &mut held.lock().unwrap(),
+                &action,
+                &form,
+                &signing_region(req),
+            )
         });
         Self {
             server,
@@ -1214,8 +1397,72 @@ impl Ec2Fake {
                 state: state.to_string(),
                 instance_type: instance_type.to_string(),
                 links: Vec::new(),
+                created: String::new(),
+                region: String::new(),
+                owner: String::new(),
             })
         });
+    }
+
+    /// Put a resource of `kind` in the account (another run's, another
+    /// host's, or one no tag marks as managed), with its `links` (see
+    /// [`FakeResource::links`]) and the creation time EC2 reports (empty for
+    /// none). An instance is `running`. It is seen from every region.
+    pub fn seed_resource(
+        &self,
+        kind: &str,
+        id: &str,
+        tags: &[(&str, &str)],
+        created: &str,
+        links: &[&str],
+    ) {
+        self.seed_resource_at("", "", kind, id, tags, created, links);
+    }
+
+    /// [`Self::seed_resource`] in `region` only, owned by `owner` (empty:
+    /// the caller's account; see [`FakeResource::region`] and
+    /// [`FakeResource::owner`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn seed_resource_at(
+        &self,
+        region: &str,
+        owner: &str,
+        kind: &str,
+        id: &str,
+        tags: &[(&str, &str)],
+        created: &str,
+        links: &[&str],
+    ) {
+        self.with_inventory(|inv| {
+            inv.resources.push(FakeResource {
+                kind: kind.to_string(),
+                id: id.to_string(),
+                tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                state: if kind == "instance" {
+                    "running".to_string()
+                } else {
+                    String::new()
+                },
+                instance_type: if kind == "instance" {
+                    "t3.small".to_string()
+                } else {
+                    String::new()
+                },
+                links: links.iter().map(|l| l.to_string()).collect(),
+                created: created.to_string(),
+                region: region.to_string(),
+                owner: owner.to_string(),
+            })
+        });
+    }
+
+    /// Whether the account holds `kind` `id` (an instance: not terminated).
+    pub fn holds(&self, kind: &str, id: &str) -> bool {
+        self.with_inventory(|inv| {
+            inv.resources
+                .iter()
+                .any(|r| r.kind == kind && r.id == id && r.state != "terminated")
+        })
     }
 
     /// Move an instance the account holds to `state`.

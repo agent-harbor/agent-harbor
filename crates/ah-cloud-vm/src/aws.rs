@@ -104,7 +104,7 @@ use crate::aws_images::{
 use crate::aws_launch_contract::{
     AwsNetwork, INGRESS_PORT, check_allowlists, check_volume_size, with_dead_man,
 };
-use crate::aws_ledger::{LAYER_TEARDOWN, LedgerRecord, RunLedger, default_ledger_dir};
+use crate::aws_ledger::{LAYER_TEARDOWN, LedgerEvent, LedgerRecord, RunLedger, default_ledger_dir};
 use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
@@ -1784,6 +1784,64 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
     }
 }
 
+/// Close `kind` `id` in `ledger` after a delete by `layer` (the teardown's
+/// [`LAYER_TEARDOWN`], `ah cloud aws reap`'s
+/// [`crate::aws_ledger::LAYER_REAP`]): on success (or when AWS no longer
+/// knows it) the entry, and for an instance the volumes and network
+/// interfaces `RunInstances` created with it (EC2 deletes them with the
+/// instance), are appended to the closed list; on failure a
+/// `teardown-failed` record is. A resource the ledger does not hold as open
+/// is left alone, and no file is created for it. A ledger that cannot be
+/// read or written is logged as an error: the delete itself happened, and
+/// its outcome is the caller's. Returns the event appended, if any.
+pub(crate) fn close_in_run_ledger(
+    ledger: &RunLedger,
+    kind: &str,
+    id: &str,
+    call: &str,
+    outcome: &Result<(), VmError>,
+    layer: &str,
+) -> Option<LedgerEvent> {
+    let contents = match ledger.read() {
+        Ok(contents) => contents,
+        Err(e) => {
+            tracing::error!(
+                kind, id, ledger = %ledger.path().display(), error = %e,
+                "the AWS resource ledger could not be read to close an entry"
+            );
+            return None;
+        }
+    };
+    let open = contents.open();
+    let entry = open.iter().find(|r| r.kind == kind && r.id == id)?;
+    let records: Vec<LedgerRecord> = match outcome {
+        Ok(()) | Err(VmError::NotFound(_)) => open
+            .iter()
+            .filter(|r| {
+                (r.kind == kind && r.id == id)
+                    || (kind == "instance"
+                        && r.parent.as_deref() == Some(id)
+                        && (r.kind == "volume" || r.kind == "network-interface"))
+            })
+            .map(|r| LedgerRecord::closed(r, call, layer))
+            .collect(),
+        Err(e) => vec![LedgerRecord::failed_in_layer(
+            entry,
+            call,
+            layer,
+            &e.to_string(),
+        )],
+    };
+    if let Err(e) = ledger.append(&records) {
+        tracing::error!(
+            kind, id, ledger = %ledger.path().display(), error = %e,
+            "the AWS resource ledger could not record a removal"
+        );
+        return None;
+    }
+    records.first().map(|r| r.event)
+}
+
 /// What [`AwsEc2Orchestrator::teardown_run`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunTeardown {
@@ -1811,7 +1869,7 @@ impl AwsEc2Orchestrator {
     /// This adapter, calling `region` instead of the credentials' region:
     /// the same credentials (and their re-resolution), configuration, run
     /// and ledger.
-    fn in_region(&self, region: &str) -> Self {
+    pub(crate) fn in_region(&self, region: &str) -> Self {
         Self {
             creds: self.creds.clone(),
             region_override: Some(region.to_string()),
@@ -1846,17 +1904,32 @@ impl AwsEc2Orchestrator {
         let Some(minter) = &self.minter else {
             return Ok(None);
         };
-        let dir = match &self.config.ledger_dir {
-            Some(dir) => dir.clone(),
+        Ok(Some(RunLedger::new(
+            &self.ledger_dir()?,
+            &minter.context().run_id,
+        )))
+    }
+
+    /// The directory of the run ledgers: [`AwsEc2Config::ledger_dir`], else
+    /// the documented default under the state directory
+    /// ([`default_ledger_dir`]). Performs no I/O.
+    pub fn ledger_dir(&self) -> Result<PathBuf, VmError> {
+        match &self.config.ledger_dir {
+            Some(dir) => Ok(dir.clone()),
             None => default_ledger_dir().ok_or_else(|| {
                 VmError::OperationFailed(
                     "the AWS resource ledger has no location: the platform has no state \
                      directory (set AH_HOME)"
                         .to_string(),
                 )
-            })?,
-        };
-        Ok(Some(RunLedger::new(&dir, &minter.context().run_id)))
+            }),
+        }
+    }
+
+    /// `[cloud.aws.limits]`: the regions the audit and the reaper cover
+    /// and `limits.max_deadline` among them.
+    pub fn limits(&self) -> &AwsLimits {
+        &self.config.limits
     }
 
     /// The run's ledger, its directory created, and the region the create
@@ -1949,39 +2022,7 @@ impl AwsEc2Orchestrator {
                 return;
             }
         };
-        let contents = match ledger.read() {
-            Ok(contents) => contents,
-            Err(e) => {
-                tracing::error!(
-                    kind, id, ledger = %ledger.path().display(), error = %e,
-                    "the AWS resource ledger could not be read to close an entry"
-                );
-                return;
-            }
-        };
-        let open = contents.open();
-        let Some(entry) = open.iter().find(|r| r.kind == kind && r.id == id) else {
-            return;
-        };
-        let records: Vec<LedgerRecord> = match outcome {
-            Ok(()) | Err(VmError::NotFound(_)) => open
-                .iter()
-                .filter(|r| {
-                    (r.kind == kind && r.id == id)
-                        || (kind == "instance"
-                            && r.parent.as_deref() == Some(id)
-                            && (r.kind == "volume" || r.kind == "network-interface"))
-                })
-                .map(|r| LedgerRecord::closed(r, call, LAYER_TEARDOWN))
-                .collect(),
-            Err(e) => vec![LedgerRecord::teardown_failed(entry, call, &e.to_string())],
-        };
-        if let Err(e) = ledger.append(&records) {
-            tracing::error!(
-                kind, id, ledger = %ledger.path().display(), error = %e,
-                "the AWS resource ledger could not record a teardown"
-            );
-        }
+        close_in_run_ledger(&ledger, kind, id, call, outcome, LAYER_TEARDOWN);
     }
 
     /// Tear the run down from its ledger (AWC-AREQ5 L1): terminate every
