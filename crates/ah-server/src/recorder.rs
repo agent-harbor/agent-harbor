@@ -1502,18 +1502,26 @@ impl RecordingAggregator {
     /// The first registration of a session this daemon has not seen also
     /// learns the session's recorded status, so the disconnected-recorder
     /// marker can tell when its recorder leaves again.
-    async fn adopt_reconnected_session(&self, session_id: &str) {
+    ///
+    /// This is the one place a reconnecting recorder's session is adopted or
+    /// revived; the caller learns which from the [`AdoptionOutcome`].
+    async fn adopt_reconnected_session(&self, session_id: &str) -> AdoptionOutcome {
         let known = self.known_session_status(session_id);
         // A status this daemon saw that is not `interrupted` (or, written by
         // a daemon before NI-OD5, `stopped`) is current; only an unknown or
         // such a session can need adopting.
-        if known.as_ref().is_some_and(|status| {
-            !matches!(status, SessionStatus::Interrupted | SessionStatus::Stopped)
-        }) {
-            return;
+        if let Some(status) = known
+            .as_ref()
+            .filter(|status| !matches!(status, SessionStatus::Interrupted | SessionStatus::Stopped))
+        {
+            return if is_terminal_status(status) {
+                AdoptionOutcome::Ended
+            } else {
+                AdoptionOutcome::AlreadyLive
+            };
         }
         if !is_regular_recording_candidate(&self.inner.recordings_dir, session_id) {
-            return;
+            return AdoptionOutcome::Ended;
         }
         let _adoption = self.inner.adoption.lock().await;
         let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
@@ -1525,16 +1533,29 @@ impl RecordingAggregator {
                     error = %err,
                     "cannot read the recording of a reconnecting recorder's session"
                 );
-                return;
+                return AdoptionOutcome::Ended;
             }
         };
         let Some(stopped_at) = lifecycle.stopped_by_startup_reconciliation_at else {
-            if known.is_none() {
-                if let Some(status) = lifecycle.latest_status {
-                    self.record_session_status_if_unknown(session_id, status);
-                }
+            let status = known.or(lifecycle.latest_status);
+            if let Some(status) = status.as_ref() {
+                self.record_session_status_if_unknown(session_id, status.clone());
             }
-            return;
+            // An `interrupted` (or pre-NI-OD5 `stopped`) without the start's
+            // mark ended some other way (the disconnect marker, its agent's
+            // exit), and stays as it ended.
+            return match status {
+                Some(status)
+                    if is_terminal_status(&status)
+                        || matches!(
+                            status,
+                            SessionStatus::Interrupted | SessionStatus::Stopped
+                        ) =>
+                {
+                    AdoptionOutcome::Ended
+                }
+                _ => AdoptionOutcome::Adopted,
+            };
         };
         let ts = chrono::Utc::now().timestamp_millis() as u64;
         self.write_event(
@@ -1549,6 +1570,56 @@ impl RecordingAggregator {
             stopped_ms_ago = ts.saturating_sub(stopped_at),
             "adopted a session the daemon's start had stopped: its recorder reconnected, so it runs again"
         );
+        AdoptionOutcome::Revived
+    }
+
+    /// Record, in the recording of each session the start-up's database pass
+    /// interrupted (`specs/Auto-Daemonization.md` § Adoption, step 1), that
+    /// the start interrupted it: the `daemon_restart_stopped` mark, then
+    /// `interrupted`. A recorder that registers for one of them later then
+    /// adopts it (step 3), as it adopts a session the startup grace stopped;
+    /// without the mark such a session stayed interrupted while its agent ran
+    /// on (G7, 2026-12-04). A session with no recording yet (one judged just
+    /// after it was launched) gets one holding these two events.
+    ///
+    /// Left as it is: a session whose recording records its agent's exit or a
+    /// terminal status (it ended; the pass was right), and one that is not a
+    /// safe path component. A session whose recorder is already connected
+    /// again is revived instead of marked.
+    pub async fn mark_sessions_interrupted_by_startup(&self, session_ids: &[String]) {
+        for session_id in session_ids {
+            if !ah_rest_server::ahr_events::is_safe_session_id_component(session_id) {
+                continue;
+            }
+            let _adoption = self.inner.adoption.lock().await;
+            if self.session_has_active_connection(session_id) {
+                drop(_adoption);
+                self.update_session_row(session_id, SessionRowChange::Revived).await;
+                continue;
+            }
+            let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+            if events_path.exists() {
+                let Some(lifecycle) = read_lifecycle_off_worker(events_path).await else {
+                    continue;
+                };
+                if lifecycle.exited
+                    || lifecycle.latest_status.as_ref().is_some_and(is_terminal_status)
+                {
+                    continue;
+                }
+            }
+            let ts = chrono::Utc::now().timestamp_millis() as u64;
+            self.write_event(session_id, &startup_reconciliation_mark(ts));
+            self.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Interrupted, ts),
+            );
+            tracing::info!(
+                event = "daemon_startup_session_interruption_marked",
+                session_id = %session_id,
+                "marked in its recording that the daemon's start interrupted the session, so its recorder can revive it"
+            );
+        }
     }
 
     /// The capability revision of `session_id`'s open managed obligation in
@@ -2836,6 +2907,24 @@ fn log_local_session_registered(session_id: &str, kind: &'static str, reconnect:
             "a session's recorder registered"
         );
     }
+}
+
+/// How [`RecordingAggregator::adopt_reconnected_session`] decided about the
+/// session of a recorder that registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdoptionOutcome {
+    /// Only a daemon's start had stopped it (its recording carries the
+    /// `daemon_restart_stopped` mark): it runs again, in its recording and
+    /// its row.
+    Revived,
+    /// This daemon had not decided about it, and its recording does not say
+    /// it ended: the daemon now follows it as running.
+    Adopted,
+    /// This daemon already knew it as live.
+    AlreadyLive,
+    /// It ended (a terminal status, or a recording that cannot be read or is
+    /// not a session's), and stays as it ended.
+    Ended,
 }
 
 /// A change [`RecordingAggregator::update_session_row`] makes to a session's
