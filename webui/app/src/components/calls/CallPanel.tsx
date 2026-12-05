@@ -17,13 +17,14 @@
  * control that reopens the panel.
  */
 
-import { For, Show, type JSX } from 'solid-js';
+import { createSignal, For, Show, type JSX } from 'solid-js';
 
 import {
   callStateLabel,
   endedReasonText,
   formatElapsed,
   type CallAssistantRow,
+  type CallVerdict,
   type CallVM,
 } from '../../lib/voice/calls/call';
 import {
@@ -148,6 +149,158 @@ function ActivationControls(props: { activation: CallActivation }): JSX.Element 
 }
 
 /** The call panel (WCALL-AREQ4). */
+/** A verdict's words for its state, once it is decided (WCALL-AREQ5). */
+const VERDICT_DECIDED: Record<string, string> = {
+  confirmed: 'Confirmed',
+  discarded: 'Discarded: nothing was relayed',
+  delegated: 'Recorded as decided',
+};
+
+/** Low confidence first (WCALL-AREQ5: "A low confidence is shown first"). */
+function confidenceRank(verdict: CallVerdict): number {
+  return verdict.confidence === 'low' ? 0 : 1;
+}
+
+/**
+ * After the call: "Writing the verdict…", then each verdict with Confirm,
+ * Edit and Discard while it waits (specs/WebUI-PRD.md WCALL-AREQ5). Confirm
+ * hands the decision to the Manager, Edit confirms an edited text, Discard
+ * keeps the record and relays nothing; a delegated decision shows as recorded,
+ * without Confirm.
+ */
+function VerdictReview(props: { vm: CallVM }): JSX.Element {
+  const ordered = () =>
+    [...props.vm.verdicts()].sort((a, b) => confidenceRank(a) - confidenceRank(b));
+  return (
+    <section class="space-y-2" data-testid="call-verdicts">
+      <h3 class="text-[11px] font-semibold uppercase tracking-wide text-secondary">Verdict</h3>
+      <Show
+        when={props.vm.verdicts().length > 0}
+        fallback={
+          <p class="text-xs text-secondary" aria-live="polite" data-testid="call-verdict-writing">
+            Writing the verdict…
+          </p>
+        }
+      >
+        <For each={ordered()}>
+          {verdict => (
+            <VerdictCard vm={props.vm} verdict={verdict} many={props.vm.verdicts().length > 1} />
+          )}
+        </For>
+      </Show>
+      <Show when={props.vm.verdictError()}>
+        {message => (
+          <p class="text-xs text-status-error" role="alert" data-testid="call-verdict-error">
+            Could not answer the verdict: {message()}
+          </p>
+        )}
+      </Show>
+    </section>
+  );
+}
+
+function VerdictCard(props: { vm: CallVM; verdict: CallVerdict; many: boolean }): JSX.Element {
+  const [editing, setEditing] = createSignal(false);
+  const [draft, setDraft] = createSignal('');
+  const n = () => props.verdict.n ?? 1;
+  const busy = () => props.vm.verdictBusy() !== undefined;
+  const answer = async (action: 'confirm' | 'discard', text?: string) => {
+    await props.vm.answerVerdict(n(), action, text);
+    setEditing(false);
+  };
+  return (
+    <article
+      class="space-y-2 rounded-md border border-default p-2 text-[13px]"
+      data-testid="call-verdict"
+      data-state={props.verdict.state}
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <Show when={props.many}>
+          <span class="text-xs font-semibold text-primary">Item {n()}</span>
+        </Show>
+        <Show when={props.verdict.confidence}>
+          {confidence => (
+            <span
+              class={`text-xs font-semibold ${confidence() === 'low' ? 'text-status-error' : 'text-secondary'}`}
+              data-testid="call-verdict-confidence"
+            >
+              {confidence().charAt(0).toUpperCase() + confidence().slice(1)} confidence
+            </span>
+          )}
+        </Show>
+        <Show when={VERDICT_DECIDED[props.verdict.state]}>
+          {words => (
+            <span class="text-xs text-secondary" data-testid="call-verdict-state">
+              {words()}
+            </span>
+          )}
+        </Show>
+      </div>
+      <Show
+        when={props.verdict.state !== 'failed'}
+        fallback={
+          <p class="text-xs text-status-error" data-testid="call-verdict-failed">
+            The verdict could not be written{props.verdict.error ? `: ${props.verdict.error}` : '.'}
+          </p>
+        }
+      >
+        <Show
+          when={editing()}
+          fallback={
+            <p class="whitespace-pre-wrap text-primary" data-testid="call-verdict-text">
+              {props.verdict.text}
+            </p>
+          }
+        >
+          <textarea
+            class="input min-h-24 w-full"
+            aria-label="The verdict's text"
+            value={draft()}
+            onInput={event => setDraft(event.currentTarget.value)}
+            data-testid="call-verdict-editor"
+          />
+        </Show>
+      </Show>
+      <Show when={props.verdict.state === 'to_confirm'}>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class={`${button} bg-brand text-white`}
+            disabled={busy()}
+            onClick={() => void answer('confirm', editing() ? draft() : undefined)}
+            data-testid="call-verdict-confirm"
+          >
+            Confirm
+          </button>
+          <Show when={!editing()}>
+            <button
+              type="button"
+              class={`${button} border border-default text-primary`}
+              disabled={busy()}
+              onClick={() => {
+                setDraft(props.verdict.text ?? '');
+                setEditing(true);
+              }}
+              data-testid="call-verdict-edit"
+            >
+              Edit
+            </button>
+          </Show>
+          <button
+            type="button"
+            class={`${button} border border-default text-primary`}
+            disabled={busy()}
+            onClick={() => void answer('discard')}
+            data-testid="call-verdict-discard"
+          >
+            Discard
+          </button>
+        </div>
+      </Show>
+    </article>
+  );
+}
+
 export function CallPanel(props: CallPanelProps): JSX.Element {
   const microphone = () => props.microphone ?? 'live';
   return (
@@ -196,6 +349,9 @@ export function CallPanel(props: CallPanelProps): JSX.Element {
             {endedReasonText(reason())}
           </p>
         )}
+      </Show>
+      <Show when={props.vm.endedReason() !== undefined}>
+        <VerdictReview vm={props.vm} />
       </Show>
 
       <Show when={props.brief}>

@@ -1091,6 +1091,35 @@ Windows Hello, or passkey) prompt of its own, and the request's record names
 that front-end. The same decision sent without the prompt's signature, or
 with a challenge from another request, is refused with `403`.
 
+_Proposed 2026-12-05 by the FES-M2 driver (Note 983): the wire._
+
+- **Enrolment.** `POST /api/v1/approval-front-ends` with `name` (1..=64 ASCII
+  letters, digits, `-`, `_`, `.`) and `publicKey`, the decision key's public
+  half: a P-256 point, SEC1, base64url. It needs the APR-AREQ6 confirmation
+  (`confirm it is you enrolling the approval front-end <name>`). A name is
+  enrolled once in an organization; a revoked front-end keeps its name.
+  `GET /api/v1/approval-front-ends` lists them, revoked ones included, and
+  `DELETE /api/v1/approval-front-ends/{name}` revokes one, with the same
+  confirmation.
+- **Challenge.** `POST /api/v1/approval-requests/{id}/decision-challenge` with
+  the decision the front-end means to send (`decision`, `editedText`,
+  `reason`) answers `challenge`, `expiresAt` and `signedMessage`: the bytes the
+  platform signs, base64url. They are four lines: `ah-approval-decision-v1`,
+  the request id, the challenge, and the SHA-256 (hex) of the decision's
+  `decision`, `editedText` and `reason`. A challenge is single-use and
+  expires after five minutes.
+- **Decision.** The ordinary decision body to
+  `POST /api/v1/approval-requests/{id}/decision`, with the headers
+  `Ah-Front-End` (the name), `Ah-Decision-Challenge` and
+  `Ah-Decision-Signature`: ECDSA P-256 with SHA-256 over the signed message,
+  DER or the 64-byte `r || s`, base64url. A challenge is used up when it is
+  first presented, whatever comes of it. The decision's audit entry names the
+  front-end and the person who enrolled it.
+- **Not yet:** a passkey front-end's signature (WebAuthn authenticator data
+  and client data) and enrolment on a hosted server, and the platforms'
+  enrolment commands (`ah approvals front-ends enrol`, the Linux decision
+  helper).
+
 ## Cross-References
 
 - [Session-Lifecycle](Session-Lifecycle.md) — the `Session` park/resume seam and

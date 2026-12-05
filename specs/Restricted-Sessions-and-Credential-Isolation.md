@@ -94,7 +94,7 @@ Both are valid; they protect different credential shapes and **compose**.
    the tools and workflows it will run against it), and the user grants it by
    choosing to complete the login. The login surface is the **informed-consent
    point** — it discloses who is asking, the session class and its implications,
-   the egress scope, the actions permitted, and retention/revocation, before any
+   the egress scope, the actions the session permits, and retention/revocation, before any
    credential is entered. The user may instead **reject the proposal with a note**,
    which returns to the agent so it revises or abandons the approach rather than
    re-proposing blindly. (Approve / reject-with-note / leave-pending is the common
@@ -260,8 +260,12 @@ The login surface MUST state, in the user's terms, before login:
   reach {allowlisted origins}"_; for a **full-access** profile, the honest
   converse: _"the agent has full scriptable control and could read this session's
   cookies — grant only if you trust it with this account."_
-- **Actions permitted** — read/export only, or also state-changing (post, pay,
-  transfer). The hook for later action-scoping.
+- **Actions permitted** — what the agent can do inside the allowed origins,
+  stated as the session enforces it. A restricted session does not limit
+  actions (§ "Residual risks and non-goals"), so the screen says that the agent
+  can do whatever the site lets this account do, posting, paying and
+  transferring included, and never offers "read/export only" as a restriction.
+  What the agent says it intends to do belongs under _who & why_.
 - **Retention & re-login** — how long the session persists and when a re-login
   request reappears.
 - **Revocation** — how to revoke (delete the profile; the session dies with it).

@@ -384,6 +384,8 @@ impl Server {
         // park and its decision wake the inbox's readers.
         state.sudo_approvals.wake_on_change(state.inbox.change_signal());
         state.domain_approvals.wake_on_change(state.inbox.change_signal());
+        // So does an AREQ that comes to await approval, or stops awaiting it.
+        state.config.areq_ledger.wake_on_change(state.inbox.change_signal());
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).
@@ -1518,6 +1520,14 @@ impl Server {
                 post(handlers::voice_engine_calls::hang_up_call),
             )
             .route(
+                "/voice/calls/:call_id/verdicts",
+                get(handlers::voice_engine_calls::list_verdicts),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts/:n",
+                post(handlers::voice_engine_calls::answer_verdict),
+            )
+            .route(
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),
             )
@@ -2054,6 +2064,21 @@ impl Server {
             .route(
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
+            )
+            // An operator-trusted front-end decides requests itself
+            // (APR-AREQ12): enrolled once, it signs a decision challenge.
+            .route(
+                "/approval-requests/:id/decision-challenge",
+                post(handlers::approval_front_ends::decision_challenge),
+            )
+            .route(
+                "/approval-front-ends",
+                post(handlers::approval_front_ends::enrol_front_end)
+                    .get(handlers::approval_front_ends::list_front_ends),
+            )
+            .route(
+                "/approval-front-ends/:name",
+                delete(handlers::approval_front_ends::revoke_front_end),
             )
             // The hosted person credential (APR-AREQ6): a passkey assertion
             // with user verification confirms the person on a multi-tenant

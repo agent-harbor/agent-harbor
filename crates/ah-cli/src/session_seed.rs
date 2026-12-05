@@ -43,6 +43,16 @@
 //!    parent's account affinity ([`seed_affinity`]): the launch then re-binds
 //!    the parent's account when its repository policy permits it, as a
 //!    continuation does.
+//!
+//! The parent's affinity is its **account handoff** as the recording carries
+//! it at the cut ([`recorded_handoff`]; FM2 Spec Changes record 20,
+//! `specs/Persistent-Agents.md` § Seeding a session, "A seeded parent's
+//! history exposure"): the seed reads nothing else of the parent's server for
+//! it, so a parent of this machine's daemon and a parent on another server
+//! hand over the same set. A recording written before the recording carried
+//! the handoff has none; for it the seed keeps what it did before (the
+//! parent's row in this machine's daemon database, else the account the
+//! server's session view names), and the spec leaves that case open.
 
 use std::path::{Path, PathBuf};
 
@@ -284,12 +294,18 @@ pub fn session_file_agent_of(software: AgentSoftware) -> Option<SessionFileAgent
 /// The refusal, [`NO_COMPLETED_TURN`], or a recording that cannot be read.
 pub fn plan_seed_from_file(
     ahr: &Path,
-    source: SeedSource,
+    mut source: SeedSource,
     target: SessionFileAgent,
 ) -> Result<SeedPlan> {
     let capability = continuation_target(&target.to_agent_type())?;
     let events = read_ahr_events(ahr)?;
     let (events, covered_event_seq) = cut_to_latest_completed_turn(events)?;
+    if let Some(handoff) = recorded_handoff(&events) {
+        source.affinity = Some(handoff);
+    }
+    // The handoff goes to the seeded row, not to the agent's history, so its
+    // events are consumed here rather than counted as import losses.
+    let events = without_account_handoffs(events);
     let same_agent = source.agent == Some(target);
     let preflight = preflight_continuation_events(ahr, &events, target, capability, |refusal| {
         seed_waives(refusal, same_agent)
@@ -336,7 +352,7 @@ pub async fn plan_seed(
         }
     };
     continuation_target(&target_agent.to_agent_type())?;
-    let source = describe_parent(server, session_id).await?;
+    let (source, served_affinity) = describe_parent(server, session_id).await?;
     let download = tempfile::Builder::new()
         .prefix("ah-seed-download-")
         .tempdir()
@@ -344,16 +360,24 @@ pub async fn plan_seed(
     let ahr = download.path().join(format!("{session_id}.ahr"));
     download_recording(server, session_id, &ahr).await?;
     let mut plan = plan_seed_from_file(&ahr, source, target_agent)?;
+    if plan.source.affinity.is_none() {
+        // A recording without the account handoff (written before the
+        // recording carried it): the behaviour before FM2 Spec Changes
+        // record 20, which leaves this case open.
+        plan.source.affinity = local_parent_affinity(session_id).await.or(served_affinity);
+    }
     plan._download = Some(download);
     Ok(plan)
 }
 
-/// The parent as `server` describes it: its agent and its account affinity.
-/// The affinity is read from this machine's daemon database when the parent
-/// is one of its sessions (the whole persisted affinity, history exposure
-/// included), else from the server's view (`accountAffinity`: the account
-/// and its permitted accounts).
-async fn describe_parent(server: &RestTarget, session_id: &str) -> Result<SeedSource> {
+/// The parent as `server` describes it: its agent, and the account affinity
+/// its session view names (`accountAffinity`: the account and its permitted
+/// accounts), which a seed uses only when the parent's recording carries no
+/// account handoff ([`plan_seed`]).
+async fn describe_parent(
+    server: &RestTarget,
+    session_id: &str,
+) -> Result<(SeedSource, Option<SessionAccountAffinity>)> {
     let route = format!(
         "/api/v1/sessions/{}",
         crate::rest_cli::encode_path_segment_path(session_id)
@@ -381,34 +405,79 @@ async fn describe_parent(server: &RestTarget, session_id: &str) -> Result<SeedSo
         .cloned()
         .and_then(|value| serde_json::from_value::<AgentSoftware>(value).ok())
         .and_then(session_file_agent_of);
-    let local = crate::agent::session_affinity::LaunchAccountAffinity::open(
+    let served = ["accountAffinity", "account_affinity"]
+        .iter()
+        .find_map(|key| view.get(*key))
+        .cloned()
+        .and_then(|value| {
+            serde_json::from_value::<ah_rest_api_contract::SessionAccountAffinity>(value).ok()
+        })
+        .map(|served| SessionAccountAffinity {
+            associated_account: served.associated_account,
+            effective_allowed_accounts: (!served.effective_allowed_accounts.is_empty())
+                .then_some(served.effective_allowed_accounts),
+            ..SessionAccountAffinity::default()
+        });
+    Ok((
+        SeedSource {
+            session_id: session_id.to_string(),
+            agent,
+            affinity: None,
+        },
+        served,
+    ))
+}
+
+/// The parent's persisted affinity in this machine's daemon database, when
+/// the parent is one of its sessions: the fallback, before the server's view,
+/// for a recording that carries no account handoff.
+async fn local_parent_affinity(session_id: &str) -> Option<SessionAccountAffinity> {
+    crate::agent::session_affinity::LaunchAccountAffinity::open(
         crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path().as_deref(),
         Some(session_id),
     )
     .await
     .record()
     .await
-    .map(|record| record.account_affinity());
-    let affinity = local.or_else(|| {
-        ["accountAffinity", "account_affinity"]
-            .iter()
-            .find_map(|key| view.get(*key))
-            .cloned()
-            .and_then(|value| {
-                serde_json::from_value::<ah_rest_api_contract::SessionAccountAffinity>(value).ok()
-            })
-            .map(|served| SessionAccountAffinity {
-                associated_account: served.associated_account,
-                effective_allowed_accounts: (!served.effective_allowed_accounts.is_empty())
-                    .then_some(served.effective_allowed_accounts),
-                ..SessionAccountAffinity::default()
-            })
+    .map(|record| record.account_affinity())
+}
+
+/// The parent's account handoff as `events` (its recording up to the cut)
+/// carry it, as the affinity a seed inherits: the last
+/// `SessionAccountHandoff` with the account of any `SessionAccountSwitched`
+/// after it ([`ah_rest_api_contract::replay_account_handoff`]). `None` for a
+/// recording that carries no handoff.
+#[must_use]
+pub fn recorded_handoff(events: &[AhrEvent]) -> Option<SessionAccountAffinity> {
+    let decoded: Vec<ah_rest_api_contract::SessionEvent> =
+        events.iter().filter_map(account_session_event).collect();
+    ah_rest_api_contract::replay_account_handoff(&decoded).map(|handoff| handoff.policy())
+}
+
+/// The `SessionEvent` an AHR agent event carries, when its payload is one and
+/// may be account-bearing: only payloads that name a `session_account_*`
+/// type are decoded, so the conversation's events are not parsed twice.
+fn account_session_event(event: &AhrEvent) -> Option<ah_rest_api_contract::SessionEvent> {
+    const MARKER: &[u8] = b"session_account_";
+    let AhrEvent::AgentEvent { payload, .. } = event else {
+        return None;
+    };
+    if !payload.windows(MARKER.len()).any(|window| window == MARKER) {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+/// `events` without the account-handoff events, which the seed consumes
+/// ([`recorded_handoff`]) and does not import.
+fn without_account_handoffs(mut events: Vec<AhrEvent>) -> Vec<AhrEvent> {
+    events.retain(|event| {
+        !matches!(
+            account_session_event(event),
+            Some(ah_rest_api_contract::SessionEvent::SessionAccountHandoff(_))
+        )
     });
-    Ok(SeedSource {
-        session_id: session_id.to_string(),
-        agent,
-        affinity,
-    })
+    events
 }
 
 /// The account affinity a seeded session starts with: the parent's, as a
@@ -1129,6 +1198,102 @@ mod tests {
             child.account_lineage[0].reason,
             ah_domain_types::AccountLineageReason::ForkInherited
         );
+    }
+
+    fn handoff_event(
+        account: &str,
+        repositories: &[&str],
+        sources: &[&str],
+    ) -> (SessionEvent, SessionAccountAffinity) {
+        let handoff = ah_rest_api_contract::SwitchOsAccountHandoff {
+            associated_account: Some(account.to_string()),
+            associated_provider: Some("anthropic".to_string()),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: Some(vec!["corp-a".to_string(), "corp-b".to_string()]),
+            history_exposed_repositories: repositories.iter().map(|r| r.to_string()).collect(),
+            governing_data_sources: sources
+                .iter()
+                .map(|source| ah_domain_types::DataSourceGovernance::unrestricted(*source))
+                .collect(),
+        };
+        (
+            SessionEvent::session_account_handoff(&handoff, 1),
+            handoff.policy(),
+        )
+    }
+
+    /// FM2 Spec Changes record 20: a seed takes its parent's account handoff
+    /// from the recording it imports, as of the cut, with no other read of
+    /// the parent's server. The parent here is described only by its AHR
+    /// (no daemon record, no server): its handoff grows during the first
+    /// turn, and a later change in the turn in flight (left out of the cut)
+    /// is not handed over. What the server's view named is replaced. The
+    /// handoff is consumed by the seeded row, not lost from the import, so a
+    /// same-agent structured-context seed stays lossless.
+    #[test]
+    fn test_a_seed_takes_the_parents_handoff_from_its_recording_as_of_the_cut() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let ahr = dir.path().join("parent.ahr");
+        let (at_start, _) = handoff_event("corp-a", &["api"], &[]);
+        let (grown, grown_affinity) =
+            handoff_event("corp-a", &["api", "billing"], &["directory:finance"]);
+        let (later, _) = handoff_event("corp-a", &["api", "billing", "payroll"], &[]);
+        write_ahr(
+            &ahr,
+            Some(&cwd),
+            &[
+                at_start,
+                user(FIRST_TURN),
+                says(FIRST_ANSWER),
+                grown,
+                user(SECOND_TURN),
+                says(SECOND_ANSWER),
+                user(IN_FLIGHT),
+                later,
+                says(IN_FLIGHT_TEXT),
+                call("call-dangling"),
+            ],
+        );
+        // What a parent's server view names (an account, no exposure).
+        let served = SessionAccountAffinity {
+            associated_account: Some("personal".to_string()),
+            ..SessionAccountAffinity::default()
+        };
+        let parent = SeedSource {
+            affinity: Some(served.clone()),
+            ..source(SessionFileAgent::Gemini)
+        };
+        let plan = plan_seed_from_file(&ahr, parent, SessionFileAgent::Gemini)
+            .unwrap_or_else(|error| panic!("the seed is planned: {error:#}"));
+        assert_eq!(
+            plan.source.affinity.as_ref(),
+            Some(&grown_affinity),
+            "the handoff as of the cut, exposure and data sources included"
+        );
+        assert!(
+            plan.preflight.coverage.lossless(),
+            "the handoff is not an import loss: {:?}",
+            plan.preflight.coverage
+        );
+        let child = seed_affinity(plan.source.affinity.as_ref().expect("handed over"), 7);
+        assert_eq!(
+            child.history_exposed_repositories,
+            vec!["api".to_string(), "billing".to_string()]
+        );
+        assert_eq!(child.governing_source_names(), vec!["directory:finance"]);
+
+        // A recording written before the recording carried the handoff keeps
+        // the affinity the caller described (the open case of record 20).
+        let old = dir.path().join("old.ahr");
+        write_ahr(&old, Some(&cwd), &[user(FIRST_TURN), says(FIRST_ANSWER)]);
+        let parent = SeedSource {
+            affinity: Some(served.clone()),
+            ..source(SessionFileAgent::Gemini)
+        };
+        let plan = plan_seed_from_file(&old, parent, SessionFileAgent::Gemini).expect("planned");
+        assert_eq!(plan.source.affinity, Some(served));
     }
 
     /// `--seed-from` is refused with a server target, an ACP launch, or no

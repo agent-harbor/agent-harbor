@@ -1,3 +1,5 @@
+<!-- cspell:words qwenlm qwenignore aiignore agentignore allowedTools approvalMode respectQwenIgnore customIgnoreFiles excludedEnvVars modelProviders fastModel visionModel compactionModel modelFallbacks -->
+
 # Qwen Code — Integration Notes
 
 > Usually this information can be obtained by checking out command-line help screens or man pages for the agent software.
@@ -55,3 +57,47 @@ documentation records the record types and how they were measured.
 
 No source available to Agent Harbor states whether or when Qwen Code compacts
 a session's history by itself.
+
+## Configuration
+
+Read from the vendor documentation on 2026-12-04; `qwen` was not installed on the survey host, so nothing in this section is measured on a binary. Agent Harbor's Qwen launcher delivers none of these today (`supports_skills()` is `false`, no MCP delivery); the Extensions translator's skill and MCP facets for Qwen are **unverified**. Shared Agent Configuration ([Shared-Agent-Configuration/README.md](../Shared-Agent-Configuration/README.md)) adds the emitters.
+
+### Settings scopes
+
+Gemini CLI's scheme under Qwen's names: `~/.qwen/settings.json` (user), `.qwen/settings.json` (workspace), `/etc/qwen-code/` (system). Session environment from `.qwen/.env`; `advanced.excludedEnvVars`. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/>.
+
+### Custom commands
+
+`~/.qwen/commands/` and `.qwen/commands/` (the project wins). **Markdown with optional YAML frontmatter (`description`) is the recommended format; TOML is deprecated** and Qwen offers a migration prompt. Placeholders: `{{args}}`, appended when absent; `@{file}` is expanded first, then `!{cmd}`, then `{{args}}`. A `:` in the name namespaces it. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/commands/>.
+
+### Instruction files
+
+`~/.qwen/QWEN.md`, the project `QWEN.md`, and `.qwen/QWEN.local.md` (personal). **Qwen also reads `AGENTS.md` by default**; `context.fileName` changes the names. `@path` imports resolve relative to the importing file. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/memory/>.
+
+### Skills
+
+`.qwen/skills/` and `.agents/skills/` (project), `~/.qwen/skills/` and `~/.agents/skills/` (user), `skills.directories`, extensions, bundled; `.qwen` beats `.agents`. Frontmatter: `name`, `description`, `priority`, `paths`, `user-invocable`, `disable-model-invocation`, `hooks`, and **`allowedTools`** (the Claude spelling `allowed-tools` is ignored). Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/skills/>.
+
+### Subagents
+
+Markdown with YAML frontmatter; `.qwen/agents/` beats `~/.qwen/agents/` beats extensions. Fields: `name`, `description`, `model` (`inherit`, `fast`, a model ID or `authType:modelId`), `approvalMode` (`default`/`plan`/`auto-edit`/`yolo`/`bubble`), `tools`, `disallowedTools`; the Claude Code fields `permissionMode`, `maxTurns`, `color`, `mcpServers` and `hooks` are accepted too. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/sub-agents/>.
+
+### Hooks
+
+`hooks` in user, workspace or system settings, in skill and subagent frontmatter, and through the SDK. Claude Code's event names and format: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PostToolBatch`, `PermissionRequest`, `UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, `SessionStart`, `SessionEnd`, `Notification`, `FileChanged`. Handler types `command`, `http`, `prompt`; hooks see `QWEN_PROJECT_DIR`, `CLAUDE_PROJECT_DIR` and `GEMINI_PROJECT_DIR`. Project hooks run only after the user approves the exact configuration or trusts the folder. `disableAllHooks` turns them off. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>.
+
+### Permissions and approval
+
+`permissions.allow` and `permissions.deny` (an `ask` list is not confirmed) with Claude Code rule syntax: `Bash(git *)`, `Read(./secrets/**)`, `Edit(/src/**/*.ts)`, `WebFetch(<host>)`. `tools.approvalMode`: `plan`, `default`, `auto-edit`, `auto`, `yolo` (default `auto`). `tools.allowed` and `tools.exclude` are deprecated. Folder trust is `security.folderTrust`, settable only in user or system settings. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/>.
+
+### Model
+
+`model.name`, `modelProviders`, `fastModel`, `visionModel`, `compactionModel`, `modelFallbacks`. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/>.
+
+### MCP servers
+
+`mcpServers` in `settings.json`, as in Gemini CLI. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/>.
+
+### Context exclusion
+
+`.qwenignore` (gitignore syntax); `context.fileFiltering.respectQwenIgnore`; `customIgnoreFiles` defaults to `.agentignore` and `.aiignore`. Source: <https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/>.

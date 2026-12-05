@@ -845,7 +845,7 @@ is `409` and the picker shows the CLI command instead.
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `200`  | Planned (dry run) or planned and applied.                                                                                                              |
 | `400`  | Malformed identity, blank `template`, or an override key that is empty or contains `=`.                                                                |
-| `403`  | The caller lacks `AdministerWorkspaces` (or, with no team, is not an organization owner or operator).                                                  |
+| `403`  | The caller lacks `AdministerWorkspaces` (or, for a workspace in a personal profile, is neither its owner nor an organization operator).                |
 | `404`  | No such workspace in the caller's team or organization.                                                                                                |
 | `409`  | The server does not host this workspace's checkout.                                                                                                    |
 | `422`  | The planner refused: unknown template, refused `--set`/`--with`, pinned key, symlinked managed path, invalid merged organization. Nothing was written. |

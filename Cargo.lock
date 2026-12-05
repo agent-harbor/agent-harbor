@@ -1842,6 +1842,7 @@ name = "ah-cloud-vm"
 version = "0.6.18"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-domain-types",
  "ah-proc-contain",
  "ah-process-output",
  "ah-vault",
@@ -13723,6 +13724,7 @@ dependencies = [
  "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-usage",

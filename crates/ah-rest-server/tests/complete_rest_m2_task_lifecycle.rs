@@ -296,6 +296,7 @@ async fn spawn_m2_server_with_recordings_dir_inline(
         ui_auth: Default::default(),
         data_access: Default::default(),
         person_credentials: Default::default(),
+        approval_front_end_challenges: Default::default(),
         approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),

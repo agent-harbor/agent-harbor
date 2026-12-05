@@ -94,6 +94,7 @@ async fn spawn_test_server(controller: TestTaskController) -> (String, JoinHandl
         ui_auth: Default::default(),
         data_access: Default::default(),
         person_credentials: Default::default(),
+        approval_front_end_challenges: Default::default(),
         approval_surface_hosts: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),

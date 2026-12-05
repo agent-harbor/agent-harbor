@@ -436,7 +436,6 @@ impl FeedStage {
     /// of the session can reach the model.
     pub fn seed_answer(&self, conversation: &str, payload: &Value) -> Option<SeedAnswer> {
         use crate::manager_seed::{SeedDecision, SeedState};
-        let script = self.spec.seed.as_ref()?;
         let kept = crate::manager_seed::read_state(&self.spec.state_dir, conversation);
         let state = {
             let memory = self.seed_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -444,6 +443,15 @@ impl FeedStage {
                 handed_off: kept.handed_off || memory.handed_off,
                 failed: kept.failed || memory.failed,
             }
+        };
+        let Some(script) = self.spec.seed.as_ref() else {
+            // A launch of S whose spec carries no script (a feed turn or a
+            // resume the launcher started without it) still never feeds a
+            // baseline whose seed failed: the kept state says so.
+            return state.failed.then_some(SeedAnswer::Refuse(
+                400,
+                "the Manager seed failed; this session was not handed off",
+            ));
         };
         let decision = crate::manager_seed::decide(script, state, payload);
         let content_and_stop = match &decision {
@@ -970,6 +978,34 @@ mod tests {
         let ledger = SynthesizedTurnLedger::open(&dir.join("synthesized-turns.jsonl"))
             .expect("open the ledger");
         FeedStage::new(spec(role, &dir.join("feed")), Some(Arc::new(ledger))).expect("stage")
+    }
+
+    /// A baseline whose seed failed is refused on every later turn, even by
+    /// a launch whose spec carries no script (`specs/Active-Proxy.md`
+    /// § Journal-feed turns, "The seed script"); an unseeded baseline with no
+    /// kept state is untouched.
+    #[test]
+    fn a_failed_seed_is_refused_without_its_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let baseline = stage(ManagerFeedRole::Baseline, dir.path());
+        let payload = json!({"messages": [{"role": "user", "content": "entry"}]});
+        assert!(
+            baseline.seed_answer(BASELINE, &payload).is_none(),
+            "no script and no kept state: the ordinary feed reply"
+        );
+        crate::manager_seed::write_state(
+            &dir.path().join("feed"),
+            BASELINE,
+            crate::manager_seed::SeedState {
+                handed_off: false,
+                failed: true,
+            },
+        )
+        .expect("keep the failure");
+        assert!(matches!(
+            baseline.seed_answer(BASELINE, &payload),
+            Some(SeedAnswer::Refuse(400, _))
+        ));
     }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

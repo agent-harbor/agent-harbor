@@ -1002,6 +1002,59 @@ mod tests {
         assert!(!persisted_restricts(Some(&again)));
     }
 
+    /// FM2 Spec Changes record 20 ("What the pin is, and when it may
+    /// break"): when a rotation breaks the pin of a seeded session, its
+    /// exposure set decides which accounts may take it over. The seed
+    /// inherits the parent's handoff ([`crate::session_seed::seed_affinity`]):
+    /// repositories whose policy permits `corp-a` and `corp-b`, and a data
+    /// source that permits `corp-a` only. The launch's rotation alternates
+    /// (`persisted_permits`, which `proxy_alternate_credentials` applies) and
+    /// the proxy's switch decision (`SessionAccountBinding::permits`, given
+    /// the persisted allow-list and governing set) both refuse `corp-b`
+    /// (outside the data source) and `personal` (outside the repositories),
+    /// and admit `corp-a`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_seeded_sessions_exposure_decides_who_may_take_it_over() {
+        let mut parent = SessionAccountAffinity {
+            effective_allowed_accounts: Some(vec!["corp-a".to_string(), "corp-b".to_string()]),
+            history_exposed_repositories: vec!["api".to_string()],
+            governing_data_sources: vec![ah_domain_types::DataSourceGovernance {
+                source: "directory:finance".to_string(),
+                allowed_providers: None,
+                allowed_accounts: Some(vec!["corp-a".to_string()]),
+            }],
+            ..SessionAccountAffinity::default()
+        };
+        parent.bind(
+            "corp-a",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        let seeded = crate::session_seed::seed_affinity(&parent, 2);
+        let account = |name: &str| Account::new(name.to_string(), AgentSoftware::Claude);
+        assert!(persisted_permits(Some(&seeded), &account("corp-a")));
+        assert!(
+            !persisted_permits(Some(&seeded), &account("corp-b")),
+            "the data source in the exposure set excludes it"
+        );
+        assert!(
+            !persisted_permits(Some(&seeded), &account("personal")),
+            "the exposed repositories exclude it"
+        );
+        let binding = llm_api_proxy::rate_limit_wait::SessionAccountBinding {
+            associated_account: seeded.associated_account.clone(),
+            provider: seeded.associated_provider.clone(),
+            permitted_accounts: seeded.effective_allowed_accounts.clone(),
+            governing_data_sources: seeded.governing_data_sources.clone(),
+            ..Default::default()
+        };
+        assert!(binding.permits("corp-a"));
+        assert!(!binding.permits("corp-b"));
+        assert!(!binding.permits("personal"));
+    }
+
     /// SDS7: a directory granted at launch narrows which accounts the launch
     /// may run on (the persisted policy the account resolution honours), and a
     /// launch outside it, or on ambient credentials, is refused.

@@ -407,10 +407,13 @@ import {
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
+  readVoiceCallVerdict,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
   voiceRingResponseRequest,
+  type VoiceCallVerdict,
+  type VoiceCallVerdictAction,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
@@ -5120,6 +5123,35 @@ export class ApiClient {
     await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` of an answered call (`POST /api/v1/voice/calls/{callId}/verdicts/{n}`;
+   * specs/WebUI-PRD.md WCALL-AREQ5). Resolves to the verdict as the hub now
+   * keeps it; the same answer again is a no-op there. A verdict already
+   * decided the other way (`409`) or unknown (`404`) rejects.
+   */
+  async answerVoiceCallVerdict(
+    callId: string,
+    n: number,
+    action: VoiceCallVerdictAction,
+    text?: string,
+  ): Promise<VoiceCallVerdict> {
+    const body = await this.request<unknown>(
+      `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text === undefined ? { action } : { action, text }),
+      },
+    );
+    const verdict = readVoiceCallVerdict(
+      typeof body === 'object' && body !== null
+        ? (body as Record<string, unknown>)['verdict']
+        : undefined,
+    );
+    if (!verdict) throw new Error('The hub answered without the verdict.');
+    return verdict;
   }
 
   /**

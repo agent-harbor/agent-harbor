@@ -6851,7 +6851,7 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
-**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approved
+**What the pin is, and when it may break.** ✓ (FM2 Spec Changes record 20, approved
 2026-12-04 by ZK.) The session-to-account pin is a performance optimisation, kept for the warm
 prompt cache; it is not a permission. It survives every move of the session between
 machines (a leadership migration, a resume on another host), and it may be broken when
@@ -6949,7 +6949,7 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage). ☐ The recording also carries the
+  `.ahr` archive reconstructs the full account lineage). ✓ The recording also carries the
   session's account handoff (the associated account and provider, the effective allowed
   providers and accounts, and the exposure record), written at session start and whenever it
   changes, so the exposure travels with the session: a leadership migration binds the handoff
@@ -7004,8 +7004,12 @@ The `associated_account` MUST be preserved across all three session-continuity o
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata
      and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
      `governed_repositories`, and `effective_allowed_accounts`.
-     ☐ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
-     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK).
+     ✓ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
+     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK). The server writes it as a
+     `SessionAccountHandoff` event from the session's row, after each account-bearing lifecycle
+     event and, when it changed, before a user input, a tool result or a turn's end;
+     `ah_rest_api_contract::replay_account_handoff` reconstructs it, and a recording that carries
+     none falls back to the session row.
    - On the target executor, the continuation step materializes that same `associated_account` (via
      a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
      lineage per [Credential-Automation.md](Credential-Automation.md) and
