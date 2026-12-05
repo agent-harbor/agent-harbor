@@ -78,8 +78,8 @@ mod win_transport;
 mod not_unix_stubs;
 
 pub use approval::{
-    ApprovalDecider, ApprovalOutcome, ApprovalRequest, Gate, MockDecider, PendingRegistry,
-    RequestIdSource, SudoApprovalRequest,
+    ApprovalDecider, ApprovalOutcome, ApprovalRequest, Gate, MockDecider, PendingChangeHook,
+    PendingRegistry, RequestIdSource, SudoApprovalRequest,
 };
 pub use audit::{AuditDecision, AuditEntry, AuditLog, default_audit_path};
 pub use domain::{DomainApprovalRequest, EgressGrantSink, RecordingGrantSink, normalize_host};

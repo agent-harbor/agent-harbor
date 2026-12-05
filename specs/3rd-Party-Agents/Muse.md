@@ -486,6 +486,32 @@ login <server>` authorizes a streamable-HTTP entry with OAuth (`--headless`
   dotted path). `mode` stays at its default, `required`, so a configured
   server that fails to start fails the run visibly.
 
+**Agent Harbor's Extensions facets** for Muse: MCP servers **supported**
+through the per-server `-c mcpServers.<name>=…` overrides above (a launch
+argument, so nothing persists in the operator's configuration); skills
+**unverified** (Muse reads skills, but Agent Harbor has no Muse skill writer
+yet); plugins unverified.
+
+### Skills, instructions and custom agents
+
+Muse has no official public documentation; these facts come from the local
+`muse` 1.4.15 (`--help` and strings in the binary), checked 2026-12-04, and
+from the survey
+[Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md](../../docs/research/Agent-Configuration-Survey-2026-12/Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md).
+
+- **Skills:** `$XDG_CONFIG_HOME/muse/skills/`, project `.agents/skills/`,
+  `.claude/skills`, `.codex/skills`, plugin and built-in skills. `muse skills
+list|enable|disable|user-only|install|import --from claude|codex|validate`
+  manages them. Workspace skills load only in a trusted workspace
+  (`--trust-workspace`).
+- **Commands:** skills are the user-invocable commands; plugins may ship
+  `commands/*.md`. The argument syntax is not documented.
+- **Instructions:** `AGENTS.md` (`muse init` writes one) plus rules; Claude
+  and Codex rules and skills are imported as "foreign personal context"
+  unless `--no-foreign-personal-context`.
+- **Custom agents:** only the ephemeral `--agents <JSON>` overlay and presets
+  (`--preset`); there are no agent definition files.
+
 ### Credentials
 
 Facts (no credential file was opened during M0):

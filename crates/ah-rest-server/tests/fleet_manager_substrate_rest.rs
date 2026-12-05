@@ -385,6 +385,38 @@ async fn daemon(
     now: DateTime<Utc>,
     scripted: ScriptedManagerLlm,
 ) -> Fleet {
+    daemon_joining(
+        hub,
+        hub_controller,
+        hub_claims,
+        clock,
+        now,
+        scripted,
+        Join::AtStart,
+    )
+    .await
+}
+
+/// When the daemon's connection to the hub joins its fleet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// Before the daemon's server starts.
+    AtStart,
+    /// After the server started and its scheduler read its inbox with no
+    /// server connected: the daemon's hub connection comes up after the
+    /// scheduler starts.
+    AfterStart,
+}
+
+async fn daemon_joining(
+    hub: RestHarness,
+    hub_controller: Arc<TestTaskController>,
+    hub_claims: InboxClaims,
+    clock: Arc<ManualWarmthClock>,
+    now: DateTime<Utc>,
+    scripted: ScriptedManagerLlm,
+    join: Join,
+) -> Fleet {
     let scripted = Arc::new(scripted);
     let llm = Arc::new(GatedLlm {
         inner: scripted.clone(),
@@ -399,14 +431,18 @@ async fn daemon(
     let hub_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let hub_listed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let hub_taken_before_delivery = Arc::new(std::sync::Mutex::new(None));
-    daemon_config.fleet_upstream.install(Arc::new(OneServer {
+    let upstream: Arc<OneServer> = Arc::new(OneServer {
         name: HUB.to_string(),
         url: hub.rest_url.clone(),
         inbox_down: hub_inbox_down.clone(),
         releases: hub_releases.clone(),
         listed: hub_listed.clone(),
         taken_before_delivery: hub_taken_before_delivery.clone(),
-    }));
+    });
+    let slot = daemon_config.fleet_upstream.clone();
+    if join == Join::AtStart {
+        slot.install(upstream.clone());
+    }
     let daemon_controller = Arc::new(TestTaskController::new());
     let daemon = RestHarness::start_with_config(daemon_controller.clone(), daemon_config).await;
     daemon.cache_warmth.use_clock(clock.clone());
@@ -427,6 +463,12 @@ async fn daemon(
         .await
         .expect("PUT viewing");
     assert_eq!(viewed.status().as_u16(), 204, "the heartbeat is taken");
+    if join == Join::AfterStart {
+        // Let the woken scheduler finish its read with no server connected,
+        // then connect the hub without waking it.
+        tokio::time::sleep(QUIET).await;
+        slot.install(upstream);
+    }
     Fleet {
         hub,
         hub_controller,
@@ -612,9 +654,10 @@ async fn e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub() {
     let hub_claims = InboxClaims::default();
     let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
     let (hub_session, item) = consenting_question(&hub, now).await;
-    // The hub's inbox does not serve the session's `manager` block (a polled
-    // read never reads the sessions for it, HHP-M3); the hub's session does,
-    // and the daemon's scheduler reads it there when it evaluates the item.
+    // The hub's inbox serves the session's `manager` block from its roster
+    // (a polled read never queries the sessions for it, HHP-M3), the same
+    // block its session serves; the daemon's scheduler evaluates the item
+    // under it.
     let client = reqwest::Client::new();
     let inbox: serde_json::Value = client
         .get(format!("{}/api/v1/inbox", hub.rest_url))
@@ -633,8 +676,8 @@ async fn e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub() {
         .clone();
     log.record(format!("the hub's item: {served}"));
     assert!(
-        served.get("manager").is_none(),
-        "the hub's inbox item carries no manager block: {served}"
+        served["manager"].is_object(),
+        "the hub's inbox item carries its session's manager block: {served}"
     );
     let session: serde_json::Value = client
         .get(format!("{}/api/v1/sessions/{hub_session}", hub.rest_url))
@@ -644,9 +687,9 @@ async fn e2e_a_daemons_scheduler_claims_a_hub_item_on_the_hub() {
         .json()
         .await
         .expect("session JSON");
-    assert!(
-        session["manager"].is_object(),
-        "the hub's session carries its manager block: {session}"
+    assert_eq!(
+        session["manager"], served["manager"],
+        "the hub's session carries the same manager block: {session}"
     );
     let fleet = daemon(hub, hub_controller, hub_claims, clock, now, answering()).await;
     assert!(
@@ -1283,6 +1326,56 @@ async fn e2e_a_daemons_manager_answers_a_native_question_of_a_fleet_session() {
         Fleet::frames(&fleet.hub_controller, &hub_session).await,
         the_answer(),
         "one answer, delivered once"
+    );
+}
+
+/// FM25 S4, found by the two-daemon e2e. A daemon's scheduler starts before
+/// its hub connection is up, so its first read of the inbox finds no server
+/// connected. A server joining later changes nothing on the daemon, which
+/// must still poll the hub's inbox once it joined: the Manager is asked about
+/// the hub's question within a poll of the join, with nothing of the
+/// daemon's own waking the scheduler.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_daemons_scheduler_polls_a_hub_that_joined_after_it_started() {
+    let mut log = TestLog::new("hub-joins-late");
+    let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+    let clock = Arc::new(ManualWarmthClock::new(now));
+    let hub_claims = InboxClaims::default();
+    let (hub, hub_controller) = hub(&clock, hub_claims.clone()).await;
+    let (hub_session, item) = consenting_question(&hub, now).await;
+    // Past the acting point before the hub joins: the first read that lists
+    // the item finds it due.
+    clock.set(now + ChronoDuration::minutes(54));
+    let fleet = daemon_joining(
+        hub,
+        hub_controller,
+        hub_claims,
+        clock,
+        now,
+        answering(),
+        Join::AfterStart,
+    )
+    .await;
+    log.record(format!("the hub joined; item {item} of {hub_session}"));
+
+    fleet.llm.gate.add_permits(1);
+    // One period to see the join, one more at most for the read it wakes.
+    let asked = tokio::time::timeout(FLEET_POLL * 2 + DUE, fleet.llm.asked.acquire()).await;
+    assert!(
+        asked.is_ok(),
+        "the Manager is asked about the hub's item after the hub joined; log: {}",
+        log.path.display()
+    );
+    let frames = frames_once(&fleet.hub_controller, &hub_session).await;
+    log.record(format!("frames on the hub: {frames:?}"));
+    assert_eq!(
+        frames,
+        the_answer(),
+        "the hub's session receives the answer; log: {}",
+        log.path.display()
     );
 }
 

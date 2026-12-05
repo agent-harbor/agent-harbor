@@ -3205,11 +3205,17 @@ pub struct DaemonSessionClient {
     /// The number the next registration claims: the last acknowledged (or,
     /// against a daemon without acknowledgements, the last flushed) event.
     confirmed_seq: u64,
-    pending: std::collections::VecDeque<(u64, SessionEvent)>,
-    /// Written but not yet acknowledged, oldest first, with each frame's
-    /// encoded size. Sent again after a reconnect.
-    unacked: std::collections::VecDeque<(u64, SessionEvent, usize)>,
-    /// The encoded bytes `unacked` holds, bounded by [`MAX_UNACKED_BYTES`].
+    /// Numbered but not yet written, oldest first, each kept as the bytes it
+    /// is written as ([`encode_event_frames`]): encoded once, and smaller
+    /// than the event it came from.
+    pending: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// The bytes `pending` holds.
+    pending_bytes: usize,
+    /// Written but not yet acknowledged, oldest first, as written. Sent
+    /// again after a reconnect.
+    unacked: std::collections::VecDeque<(u64, Vec<u8>)>,
+    /// The bytes `unacked` holds. With `pending_bytes`, bounded by
+    /// [`MAX_UNACKED_BYTES`].
     unacked_bytes: usize,
     /// Frames given up past that bound, over the client's life.
     unacked_given_up: u64,
@@ -3262,6 +3268,7 @@ impl DaemonSessionClient {
             next_seq: 0,
             confirmed_seq: 0,
             pending: std::collections::VecDeque::new(),
+            pending_bytes: 0,
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
@@ -3308,6 +3315,7 @@ impl DaemonSessionClient {
             next_seq: 0,
             confirmed_seq: 0,
             pending: std::collections::VecDeque::new(),
+            pending_bytes: 0,
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
@@ -3332,6 +3340,7 @@ impl DaemonSessionClient {
             next_seq: 0,
             confirmed_seq: 0,
             pending: std::collections::VecDeque::new(),
+            pending_bytes: 0,
             unacked: std::collections::VecDeque::new(),
             unacked_bytes: 0,
             unacked_given_up: 0,
@@ -3399,7 +3408,7 @@ impl DaemonSessionClient {
     /// that sends them). The client's own counter moves up to it.
     pub fn enqueue_numbered(&mut self, seq: u64, event: SessionEvent) {
         self.next_seq = self.next_seq.max(seq);
-        self.pending.push_back((seq, event));
+        self.queue(seq, &event);
     }
 
     /// Number `event` and queue it for [`Self::flush_pending`], sending
@@ -3411,8 +3420,17 @@ impl DaemonSessionClient {
     /// number.
     pub fn enqueue(&mut self, event: SessionEvent) -> u64 {
         let seq = self.next_sequence();
-        self.pending.push_back((seq, event));
+        self.queue(seq, &event);
         seq
+    }
+
+    /// Queue `event`, numbered `seq`, as the bytes it is written as, within
+    /// the bound on what this client keeps ([`Self::give_up_past_bound`]).
+    fn queue(&mut self, seq: u64, event: &SessionEvent) {
+        let bytes = encode_event_frames(seq, event);
+        self.pending_bytes += bytes.len();
+        self.pending.push_back((seq, bytes));
+        self.give_up_past_bound();
     }
 
     /// Drain `pending` over the current connection. Reconnects on
@@ -3433,27 +3451,13 @@ impl DaemonSessionClient {
         }
         // Best-effort drain: any write failure aborts the loop and the
         // remaining items stay in `pending`.
-        while let Some((seq, event)) = self.pending.front().cloned() {
+        while let Some((seq, bytes)) = self.pending.front() {
+            let seq = *seq;
             let stream = match self.stream.as_mut() {
                 Some(s) => s,
                 None => return Ok(()),
             };
-            // A usage record's first-usage time, which its shipped SSZ layout
-            // drops, goes just before it in a carrier frame numbered
-            // `USAGE_TIMING_CARRIER_SEQ` (0), never a number of its own: a
-            // daemon that predates the carrier drops that frame unread as a
-            // duplicate, and the record's number stays the next in the
-            // upload. Written with the record in one write, and re-sent
-            // with it on a replay.
-            let mut bytes = SessionEventSeqPayload::usage_timing_carrier(&event)
-                .map(|carrier| {
-                    TaskManagerMessage::SessionEventSeq(carrier).to_length_prefixed_bytes()
-                })
-                .unwrap_or_default();
-            let frame =
-                TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(seq, &event));
-            bytes.extend(frame.to_length_prefixed_bytes());
-            if let Err(err) = stream.writer.write_all(&bytes).await {
+            if let Err(err) = stream.writer.write_all(bytes).await {
                 warn!(
                     session_id = %self.session_id,
                     seq,
@@ -3463,10 +3467,13 @@ impl DaemonSessionClient {
                 self.stream = None;
                 return Ok(());
             }
-            self.pending.pop_front();
+            let Some((_, bytes)) = self.pending.pop_front() else {
+                break;
+            };
+            self.pending_bytes -= bytes.len();
             match self.delivery_mode() {
                 DeliveryMode::Acknowledged | DeliveryMode::Probing => {
-                    self.keep_unacknowledged(seq, event, bytes.len());
+                    self.keep_unacknowledged(seq, bytes);
                 }
                 // A daemon without acknowledgements: a successful write is
                 // all this client will ever know of the frame.
@@ -3486,9 +3493,9 @@ impl DaemonSessionClient {
             return DeliveryMode::Probing;
         };
         if let Some(acknowledged) = *connection.acks.borrow() {
-            while self.unacked.front().is_some_and(|(seq, _, _)| *seq <= acknowledged) {
-                if let Some((_, _, size)) = self.unacked.pop_front() {
-                    self.unacked_bytes -= size;
+            while self.unacked.front().is_some_and(|(seq, _)| *seq <= acknowledged) {
+                if let Some((_, bytes)) = self.unacked.pop_front() {
+                    self.unacked_bytes -= bytes.len();
                 }
             }
             self.confirmed_seq = self.confirmed_seq.max(acknowledged);
@@ -3499,7 +3506,7 @@ impl DaemonSessionClient {
         }
         // The daemon never answered the request: it predates
         // acknowledgements. What it was sent counts as delivered.
-        if let Some((seq, _, _)) = self.unacked.back() {
+        if let Some((seq, _)) = self.unacked.back() {
             self.confirmed_seq = self.confirmed_seq.max(*seq);
         }
         self.unacked.clear();
@@ -3507,17 +3514,32 @@ impl DaemonSessionClient {
         DeliveryMode::FlushIsDelivery
     }
 
-    /// Keep a written frame until its acknowledgement, giving up the oldest
-    /// past [`MAX_UNACKED_BYTES`]: a daemon that stops writing costs a
-    /// bounded, reported loss, not this process's memory.
-    fn keep_unacknowledged(&mut self, seq: u64, event: SessionEvent, size: usize) {
-        self.unacked.push_back((seq, event, size));
-        self.unacked_bytes += size;
-        while self.unacked_bytes > self.unacked_limit {
-            let Some((given_up, _, size)) = self.unacked.pop_front() else {
+    /// Keep a written frame until its acknowledgement, within the bound on
+    /// what this client keeps ([`Self::give_up_past_bound`]).
+    fn keep_unacknowledged(&mut self, seq: u64, bytes: Vec<u8>) {
+        self.unacked_bytes += bytes.len();
+        self.unacked.push_back((seq, bytes));
+        self.give_up_past_bound();
+    }
+
+    /// Give up the oldest frames this client keeps (written and not yet
+    /// acknowledged, then not yet written) while together they hold more
+    /// than [`MAX_UNACKED_BYTES`]: a daemon that stops writing, or cannot be
+    /// reached at all, costs a bounded, reported loss, not this process's
+    /// memory. Oldest first, so what is kept is always the newest run of
+    /// numbers, with no gap inside it; the daemon accepts the jump over the
+    /// given-up ones, as it drops only numbers at or below its cursor.
+    fn give_up_past_bound(&mut self) {
+        while self.unacked_bytes + self.pending_bytes > self.unacked_limit {
+            let given_up = if let Some((seq, bytes)) = self.unacked.pop_front() {
+                self.unacked_bytes -= bytes.len();
+                seq
+            } else if let Some((seq, bytes)) = self.pending.pop_front() {
+                self.pending_bytes -= bytes.len();
+                seq
+            } else {
                 break;
             };
-            self.unacked_bytes -= size;
             // The next registration claims past it: it is not sent again.
             self.confirmed_seq = self.confirmed_seq.max(given_up);
             self.unacked_given_up += 1;
@@ -3526,7 +3548,7 @@ impl DaemonSessionClient {
                     session_id = %self.session_id,
                     seq = given_up,
                     given_up = self.unacked_given_up,
-                    "the daemon has not acknowledged {MAX_UNACKED_BYTES} bytes of events; \
+                    "the daemon has not taken {MAX_UNACKED_BYTES} bytes of events; \
                      the oldest are given up"
                 );
             }
@@ -3537,8 +3559,9 @@ impl DaemonSessionClient {
     /// the head of `pending`, in order, to be sent after the next
     /// registration.
     fn requeue_unacknowledged(&mut self) {
-        while let Some((seq, event, _)) = self.unacked.pop_back() {
-            self.pending.push_front((seq, event));
+        while let Some((seq, bytes)) = self.unacked.pop_back() {
+            self.pending_bytes += bytes.len();
+            self.pending.push_front((seq, bytes));
         }
         self.unacked_bytes = 0;
     }
@@ -3844,12 +3867,35 @@ impl DaemonSessionClient {
     }
 }
 
+/// The bytes a producer writes for `event`, numbered `seq`: its
+/// `SessionEventSeq` frame, preceded by a usage-timing carrier when it has
+/// one.
+///
+/// A usage record's first-usage time, which its shipped SSZ layout drops,
+/// goes just before it in a carrier frame numbered `USAGE_TIMING_CARRIER_SEQ`
+/// (0), never a number of its own: a daemon that predates the carrier drops
+/// that frame unread as a duplicate, and the record's number stays the next
+/// in the upload. Written with the record in one write, and re-sent with it
+/// on a replay.
+fn encode_event_frames(seq: u64, event: &SessionEvent) -> Vec<u8> {
+    let mut bytes = SessionEventSeqPayload::usage_timing_carrier(event)
+        .map(|carrier| TaskManagerMessage::SessionEventSeq(carrier).to_length_prefixed_bytes())
+        .unwrap_or_default();
+    bytes.extend(
+        TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(seq, event))
+            .to_length_prefixed_bytes(),
+    );
+    bytes
+}
+
 /// How long a new connection waits for the daemon's first acknowledgement
 /// before taking it for a daemon without them. A daemon that serves them
 /// answers the request at once.
 pub const ACKNOWLEDGEMENT_PROBE_WINDOW: Duration = Duration::from_secs(2);
 
-/// The most encoded event bytes a producer keeps unacknowledged.
+/// The most encoded event bytes a producer keeps that the daemon has not
+/// acknowledged: written and unacknowledged, and not yet written (queued
+/// while the daemon is slow or away) together.
 pub const MAX_UNACKED_BYTES: usize = 64 * 1024 * 1024;
 
 /// What a producer connection knows of its daemon's acknowledgements.
@@ -8049,6 +8095,86 @@ mod tests {
         );
         drop(client);
         silent.await.unwrap();
+    }
+
+    /// 5b. Events queued while the daemon cannot be reached share the same
+    /// bound (issue 2026-12-04-the-recorders-memory-guard-ends-the-whole-
+    /// agent-session-when-its-agent-builds: a daemon restart relinked one
+    /// recorder 57 times while it reached its memory cap). Past it the oldest
+    /// are given up and counted; the daemon, once back, is asked for what
+    /// follows them and gets the newest, in order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_queued_while_the_daemon_is_away_are_bounded_and_the_oldest_given_up() {
+        let mut log = TestLog::new("pending-bounded");
+        let tmp = tempfile::tempdir().unwrap();
+        let socket = tmp.path().join("tm.sock");
+        let _ = std::fs::remove_file(&socket);
+
+        // Nothing listens yet: every send leaves its event queued.
+        let mut client =
+            DaemonSessionClient::connected_to_for_tests("sess-pending".to_string(), socket.clone());
+        client.set_overall_timeout_for_tests(Duration::from_millis(200));
+        let frame_size =
+            TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(1, &numbered(1)))
+                .to_length_prefixed_bytes()
+                .len();
+        client.set_unacked_limit_for_tests(2 * frame_size);
+        for n in 1..=10 {
+            let sent = client.send(numbered(n)).await;
+            assert!(sent.is_err(), "no daemon: event {n} stays queued");
+        }
+        assert_eq!(client.pending_len(), 2, "two events fit the bound");
+        assert_eq!(client.given_up_for_tests(), 8);
+        assert_eq!(
+            client.confirmed_seq(),
+            8,
+            "the next registration claims past them"
+        );
+
+        // The daemon comes back: it is asked for what follows the given-up
+        // events, and gets the two kept, in order.
+        let mut listener = IpcListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept_with_peer().await.unwrap();
+            let mut registration = None;
+            let mut numbers = Vec::new();
+            while let Ok(frame) = TaskManagerMessage::read_from(&mut stream).await {
+                match frame {
+                    // A producer registers as a runner, an older one as a
+                    // session: both claim the last event it has delivered.
+                    TaskManagerMessage::RegisterRunner(payload) => {
+                        registration = Some(payload.last_event_seq);
+                    }
+                    TaskManagerMessage::RegisterSession(payload) => {
+                        registration = Some(payload.last_event_seq);
+                    }
+                    TaskManagerMessage::SessionEventSeq(frame)
+                        if frame.seq
+                            != ah_core::task_manager_wire::DELIVERY_ACKNOWLEDGEMENTS_REQUEST_SEQ =>
+                    {
+                        numbers.push(frame.seq);
+                    }
+                    _ => {}
+                }
+            }
+            (registration, numbers)
+        });
+        // The client sends only when asked to; past its backoff window the
+        // next flush reconnects.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while client.pending_len() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the queue drains once the daemon is back"
+            );
+            let _ = client.flush_pending().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        client.close().await.ok();
+        let (registration, numbers) = daemon.await.unwrap();
+        log.write(format!("registration {registration:?}, frames {numbers:?}"));
+        assert_eq!(registration, Some(8));
+        assert_eq!(numbers, vec![9, 10]);
     }
 
     /// 6. A registration's count of a long recording holds no other session

@@ -1522,6 +1522,8 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
   /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
   security?: InboxSecurityApproval;
   /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */

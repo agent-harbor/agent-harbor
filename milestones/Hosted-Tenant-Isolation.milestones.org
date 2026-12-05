@@ -475,15 +475,22 @@
       every product relation.
     - [ ] Converge the =audit_events= sequence ACL against =acldefault('s', …)=
       (sequence type), not ='S'=.
-    - [ ] Remove the gateway's reliance on planner folding of the PUBLIC tenant
-      predicate: either audited EXECUTE on =current_org_id()= for the gateway,
-      or =ah_tenant_isolation= scoped =TO= the signing roles.
+    - [ ] Remove the reliance on planner folding of the PUBLIC tenant
+      predicate (owner decision 2026-12-04): grant =ah_executor_gateway= and
+      =ah_badge_service= EXECUTE on =ah_security.current_org_id()= and
+      =current_user_id()= only (ah-migrate =converge_executor_gateway_control_plane=
+      and =badge_service_role_sql=, and platform =rls.sql=, whose audited
+      EXECUTE ACL becomes request, worker, maintenance, executor gateway and
+      badge service), with the boot checks asserting the grants.
     - [ ] =FeedbackRequestStore::update= reads before it writes in one SQLite
       transaction (a =SQLITE_BUSY= hazard); make it write-first.
 
 *** Verification
     - test_name: hosted_boot_refuses_unregistered_tenant_column_table
       description: a tenant-column table that nobody registered or exempted makes hosted boot refuse (tracked as the pending platform M14 entry of the same name)
+      status: pending
+    - test_name: gateway_and_badge_statements_hold_without_planner_folding
+      description: a gateway statement and a badge statement succeed when the planner cannot fold the PUBLIC floor away (a non-constant own policy in a scratch schema), because both roles may call the two floor accessors and no other ah_security function
       status: pending
 
 ** M6: Hosted executor inventory, presence and ownership lease keyed by org

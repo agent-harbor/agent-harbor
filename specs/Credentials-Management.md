@@ -611,9 +611,10 @@ file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
 This matters for every monitored launch, because capture is on by default. A
-launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
-the agent's own base-URL variable) keeps that endpoint and is not wrapped
-unless capture is required
+launch whose endpoint is set explicitly (`--llm-api` or the agent's own
+base-URL variable) is wrapped too and keeps that endpoint: capture forwards its
+traffic there. A launch given `--llm-api-proxy-url` is captured by that proxy
+and not wrapped
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 #### Placeholder credentials and interactive Claude Code
@@ -1929,7 +1930,11 @@ traces exist, on recorded metadata.
     strategy), is never worse than placing sessions by a concurrency cap alone, and does not
     decrease as the error grows. Launches the operator forced (a named
     account, or an explicit override after a warning) and spending outside Agent Harbor are
-    counted and reported apart.
+    counted and reported apart. _Proposed amendment to the measure (`[status:proposed]`, until the
+    operator confirms it):_ the pairs counted are those in which at least one session that Agent
+    Harbor placed by its own choice ran, whether it was launched in that window or carried into it
+    from the window before, so a window that only carried sessions placed earlier, with no new
+    launch, is measured too.
   - _Rationale_: One over-admission stalls every concurrent session on the account (and, if the
     cache hypothesis above holds, their caches), so it is worth more than any scoring preference.
   - _Observation_: a metric of 5-hour limit events per account window, split by cause (placed by
@@ -2352,7 +2357,7 @@ of both agents.
 
 **Eligible pool.** $\text{Pool}(M)$ is the set of accounts with `access = granted` that pass the
 hard exclusions of `Auto` and the repository policy of the session being planned
-(RAR-AREQ1/2: the plan is computed per policy class, see [Placement](#mas-placement)).
+(RAR-AREQ1/2: the policy classes are planned jointly, see [Placement](#mas-placement)).
 
 **Scarce model.** $M$ is _scarce_ when $|\text{Pool}(M)| \le k$ (`scarce-pool-max`, default 2) or
 when the planner's floor $F_M(\text{now}) > 0$. The first test is a cheap pre-filter that decides
@@ -4021,6 +4026,31 @@ burn plus the candidate's must stay under $(1-\mu) R_{\text{eff}}/T$: with 20% o
 2.55 times the average rate $\hat C_5/5$ h, so the account takes more concurrent sessions
 than the cap would allow; with 60% of the time left and 20% of the capacity it takes fewer.
 
+**Spend carried into the next window.** A session that outlives the reset keeps spending in the
+window that follows, and the gate tests only new bindings, so nothing tests it again there. Each
+live session's projected spend beyond the reset is therefore charged to the next window, and the
+candidate is admitted only if that window takes it too. With $T$ the time left and $W_5$ the
+window's length, the **carry** of session $i$ is
+
+$$E^+_i = \min\big(b_i\, W_5,\ \max(0,\ S_i - s_i - b_i\, T)\big)$$
+
+(for the candidate $s = 0$ and $b, S$ the same upper quantiles as in $E_c$): what remains of its
+total once the current window has taken its share, at most one window at its burn; a session with
+no total carries $b_i W_5$. The next window opens with its whole capacity, so its **carry load** is
+
+$$L^+_a = \frac{\sum_{i \in \text{live}(a)} E^+_i + E^+_c + \delta\, W_5}{(1-\mu)\, \hat C_5}$$
+
+and the candidate is admitted iff it passes the test above **and** $L^+_a \le \theta_a$. A denial
+by the carry test is a denial like any other (it sets `closed_since` and ends as "When no account
+passes" below says). When the window has closed or none is open, $T$ is the time left of the window
+the next request opens, and its successor is charged the same way. A window with no reset instant
+(continuously rolling) has no next window and no carry test: its test already projects over
+$W_5$. After the reset the carried sessions are live sessions of the new window and its test counts
+them through $E_i$. Near the reset $T$ goes to 0, so the current window's test admits almost anything
+and the carry test is what decides: a burst admitted in the last minutes of a window cannot
+exhaust the next one. _Status:_ 🚧 not implemented: the gate tests the current window only
+([issue](../issues/2026-12-05-five-hour-admission-charges-no-spend-past-the-reset-so-a-burst-admitted-near-it-can-exhaust-the-next-window.org)).
+
 **Availability and the concurrency cap.** The gate is _available_ when $\hat C_5$ is known (a
 percent-only window's is 100, above), the
 observation is no older than `telemetry-max-age` (default 15 min), and the candidate has an
@@ -4149,7 +4179,8 @@ empty), by launch class:
   ($\theta = 1$ gives $b_c + \mu B$; clamped to $[0, T]$; the window's reset is the upper bound),
   because the left side shrinks faster than the right. The closed form ignores the totals that
   cap a session's projection, so the eta is checked by re-evaluating the gate minute by minute and
-  the re-evaluation wins when they differ. The request
+  the re-evaluation wins when they differ. The closed form covers the current window's test only;
+  when the carry test refuses, the eta is the re-evaluation's, and it can lie past the reset. The request
   waits at most `queue-max-wait` (default 30 min), re-tested each minute and on every session end
   or reset; then, if the eta is later, it is handed back to the scheduler as `deferred` with its
   next attempt at the eta. The scheduler keeps a deferred request durably on its run
@@ -4220,6 +4251,14 @@ _Worked examples_ (invented fixture `agy:a1`, $\hat C_5 = 100\,000$ units, $\mu 
    without the correction the budget is $42\,500$ and $L = 0.988$ would have admitted it.
 5. _Unavailable._ The reading is 20 min old (older than 15): the gate is unavailable and the
    cap applies: an account with 2 live sessions is excluded as today.
+6. _Carry into the next window._ $r_5 = 0.5$, 30 min left, a fresh reading: budget
+   $0.85 \cdot 50\,000 = 42\,500$. A live session at $20\,000$/h with $60\,000$ of its total left
+   projects $10\,000$ here and carries $\min(100\,000,\ 50\,000) = 50\,000$; a candidate at
+   $20\,000$/h with $S_{0.9} = 60\,000$ does the same. The current window gives
+   $L = 20\,000/42\,500 = 0.471$, but the carry load is
+   $L^+ = 100\,000/(0.85 \cdot 100\,000) = 1.176$: denied. Admitted, the two sessions would spend
+   the whole next window in its first 2.5 h. A candidate with $S_{0.9} = 30\,000$ carries
+   $20\,000$: $L^+ = 70\,000/85\,000 = 0.824$, admitted.
 
 <a id="mas-horizon"></a>
 
@@ -4388,7 +4427,9 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
    of that agent over 30 days. An account's **free discretionary quota** is
    $c_a - h_a - \sum_i \max(0, S_i - s_i)$, its discretionary quota less the expected remaining
    draw of the sessions already bound to it (their 0.9 totals less what they have spent, as in
-   [admission](#mas-admission)). For a slot that is not $M$-pinned, an account is a **holder**
+   [admission](#mas-admission)), and $h_a$ the holds of every policy class on the account
+   ([Policy classes](#mas-placement)). For a slot that is not $M$-pinned (or is $M$-pinned in a
+   class the hold was not placed for), an account is a **holder**
    when its free discretionary quota is below $d$; it re-enters the ordinary pool only when that
    quota is at least $1.5\,d$ (a hysteresis band against flapping). A holder is a
    **last-resort** candidate: ranked below every non-holder candidate, whatever the scores. An
@@ -4484,7 +4525,7 @@ host that both hold its credential) has two owners that cannot see each other's 
 with its own demand and the outcome is claimed per site only. The operator can name the owner
 (`planner-owner`), and the plan then excludes the other site's accounts from its holds. It runs on a timer (every 10 minutes) and on events (a window reset, a
 `limited` observation, an access-map change). The result is a `reserve_plan` row set: `org_id`,
-`model_id`, `owner`, `term`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and
+`model_id`, `class_id` (the policy class the hold serves, below), `owner`, `term`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and
 per account the hold path `(from_ms, hold)` breakpoints derived from $F_M(t)$ and its placement.
 A site applies a plan only in the order of `(term, epoch)` (`MAS-INV14`): an owner that takes over
 (after a partition or a rename of `planner-owner`) starts a higher `term`, so a delayed plan of the
@@ -4503,10 +4544,20 @@ fall back to their last plan and then to the current `Auto` as under Staleness.
   and through the proxy and one owner exists (the server, or a named `planner-owner`), that owner
   sums both, so the two sites never plan the same account separately.
 
-**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2), so the
-plan is computed for the full pool and for each distinct policy class seen in the last 7 days
-(`allowed-accounts` sets, kept as opaque class ids, not repository names); a session uses the plan
-of its class, or the full-pool plan with holds restricted to permitted accounts.
+**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2). A
+_policy class_ is a distinct `allowed-accounts` set seen in the last 7 days, kept as an opaque class
+id, not repository names; a session with no restriction is in the full-pool class. The classes
+share accounts, so they are planned **jointly**: one computation places every class's floor, each
+class's holds only on accounts that class permits, and an account that several classes share
+carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what
+the account can hold, as in § Shared windows). The `reserve_plan` rows are keyed by class
+(`class_id`), so the plan says which class each hold protects. **Every selector honours every
+class's holds:** in rule 2 of [Integration](#mas-integration), $h_a$ is the sum of all classes'
+holds on the account, and a hold on model $M$ is drawn only by an $M$-pinned slot of the class it
+was placed for. So a session of one class never spends a hold placed for another, and a class's
+floor is protected on shared accounts as on its own. A session whose class has no rows yet (first
+seen since the last computation) honours every hold and draws none, and its class joins the next
+computation, which the first sighting of a class triggers like an access-map change.
 
 **Concurrency.** The hold is a floor in absolute units, not a lock. Two selectors drawing in
 parallel can overshoot by at most their in-flight draw over the staleness bound; the floor adds a
@@ -4865,7 +4916,8 @@ contributes nothing and the current `Auto` decides.
   redeemable by an API call that Agent Harbor does not read or make yet (S4, S5).
 - **E16 — Planner-owner placement and policy classes** ([placement](#mas-placement)). _Serves_
   AREQ1, CON1. _Hypothesis_: one owner of the limits store avoids two planners drawing the same
-  account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
+  account, and planning the policy classes jointly keeps one class from spending another's holds
+  on a shared account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
   floor at most the margin $m$; overshoot of the 5-hour budget at most $(n_{\text{sel}}-1)\,\hat E_{0.9}$ between sites that see each other, none between sites that do not; a plan of a superseded term is never applied. _Fallback_: each site plans for itself,
   claimed per site only.
 - **E17 — Capture-session hints: `model`, `launch_class`, `burn_hint`, `deferral_age_ms`**
@@ -6799,7 +6851,7 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
-**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approved
+**What the pin is, and when it may break.** ✓ (FM2 Spec Changes record 20, approved
 2026-12-04 by ZK.) The session-to-account pin is a performance optimisation, kept for the warm
 prompt cache; it is not a permission. It survives every move of the session between
 machines (a leadership migration, a resume on another host), and it may be broken when
@@ -6897,7 +6949,7 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage). ☐ The recording also carries the
+  `.ahr` archive reconstructs the full account lineage). ✓ The recording also carries the
   session's account handoff (the associated account and provider, the effective allowed
   providers and accounts, and the exposure record), written at session start and whenever it
   changes, so the exposure travels with the session: a leadership migration binds the handoff
@@ -6952,8 +7004,12 @@ The `associated_account` MUST be preserved across all three session-continuity o
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata
      and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
      `governed_repositories`, and `effective_allowed_accounts`.
-     ☐ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
-     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK).
+     ✓ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
+     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK). The server writes it as a
+     `SessionAccountHandoff` event from the session's row, after each account-bearing lifecycle
+     event and, when it changed, before a user input, a tool result or a turn's end;
+     `ah_rest_api_contract::replay_account_handoff` reconstructs it, and a recording that carries
+     none falls back to the session row.
    - On the target executor, the continuation step materializes that same `associated_account` (via
      a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
      lineage per [Credential-Automation.md](Credential-Automation.md) and

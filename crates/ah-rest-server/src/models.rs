@@ -2903,9 +2903,57 @@ pub struct DatabaseSessionStore {
     /// Federated-Remote-Daemon M2: every lifecycle change this store makes,
     /// for `GET /api/v1/session-lifecycle/events` ([`SessionStore::session_lifecycle`]).
     lifecycle: crate::session_lifecycle::SessionLifecycleJournal,
+    /// The account handoff this process last wrote into each session's
+    /// recording ([`Self::record_account_handoff`]), so an unchanged handoff
+    /// is not written again. Shared with the stores built over the same
+    /// runtime state; an entry goes when its session ends.
+    account_handoffs: Arc<std::sync::Mutex<HashMap<String, SwitchOsAccountHandoff>>>,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
+}
+
+/// When appending an event refreshes the session's account handoff in its
+/// recording ([`DatabaseSessionStore::record_account_handoff`]; FM2 Spec
+/// Changes record 20: written at start and whenever it changes).
+///
+/// The handoff lives on the session's row, which several processes write (the
+/// launch records its binding and repository policy, the proxy switches
+/// accounts, a data-source read joins the governing set), so the store reads
+/// the row at the events where a change can have happened and writes the
+/// handoff only when it differs:
+///
+/// - **after** an account-bearing lifecycle event (`SessionStarted`,
+///   `SessionResumed`, `SessionAccountSwitched`,
+///   `SessionLeadershipMigrated`): the binding it announces is on the row;
+/// - **before** a user input, a tool result and a turn's completion: what
+///   changed during the turn (a launch's policy, a data source the tool read)
+///   is recorded ahead of the content it let into the transcript, so a seed's
+///   cut, which ends at an agent message after them, holds it.
+///
+/// A session's end forgets the process's copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountHandoffRefresh {
+    Before,
+    After,
+    Forget,
+    None,
+}
+
+impl AccountHandoffRefresh {
+    fn of(event: &SessionEvent) -> Self {
+        match event {
+            SessionEvent::SessionStarted(_)
+            | SessionEvent::SessionResumed(_)
+            | SessionEvent::SessionAccountSwitched(_)
+            | SessionEvent::SessionLeadershipMigrated(_) => Self::After,
+            SessionEvent::UserInput(_)
+            | SessionEvent::ToolResult(_)
+            | SessionEvent::TurnComplete(_) => Self::Before,
+            SessionEvent::SessionEnded(_) => Self::Forget,
+            _ => Self::None,
+        }
+    }
 }
 
 /// Test-support seam into the window between writing a session's row and
@@ -3206,6 +3254,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: Arc::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3272,6 +3321,7 @@ impl DatabaseSessionStore {
             repository_nudge: Default::default(),
             inbound_messages: None,
             session_credentials: None,
+            account_handoffs: Arc::default(),
             #[cfg(feature = "test-support")]
             insert_probe: None,
         };
@@ -3315,6 +3365,7 @@ impl DatabaseSessionStore {
             repository_nudge: self.repository_nudge.clone(),
             inbound_messages: self.inbound_messages.clone(),
             session_credentials: self.session_credentials.clone(),
+            account_handoffs: Arc::clone(&self.account_handoffs),
             #[cfg(feature = "test-support")]
             insert_probe: self.insert_probe.clone(),
         }
@@ -4416,6 +4467,71 @@ impl DatabaseSessionStore {
         event
     }
 
+    /// Write the session's account handoff into its recording when it differs
+    /// from the one this process last wrote there (FM2 Spec Changes record
+    /// 20; `specs/Persistent-Agents.md` § Seeding a session, "A seeded
+    /// parent's history exposure"): its account and provider, effective
+    /// allowed providers and accounts, and exposure record, read from the
+    /// session's row, where every writer of the affinity records it. Returns
+    /// whether a handoff was written.
+    ///
+    /// A session with no recorded affinity has no handoff to write. A failure
+    /// to read the row or to append is logged and writes nothing; the next
+    /// refresh tries again.
+    pub async fn record_account_handoff(&self, session_id: &str) -> bool {
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let Ok(tenant) = self.tenant_context_for_session_record(session_id, cached.as_ref()).await
+        else {
+            return false;
+        };
+        let affinity = match DbSessionStore::for_database(&self.db, &tenant)
+            .account_affinity(session_id)
+            .await
+        {
+            Ok(Some(affinity)) if !affinity.is_empty() => affinity,
+            Ok(_) => return false,
+            Err(error) => {
+                warn!(
+                    session_id,
+                    "could not read the session's account affinity for its handoff: {error}"
+                );
+                return false;
+            }
+        };
+        let handoff = SwitchOsAccountHandoff::from_affinity(&affinity);
+        let unchanged = self
+            .account_handoffs
+            .lock()
+            .map(|written| written.get(session_id) == Some(&handoff))
+            .unwrap_or(false);
+        if unchanged {
+            return false;
+        }
+        let event = SessionEvent::session_account_handoff(
+            &handoff,
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        );
+        if let Err(error) = self.push_event(session_id, event).await {
+            warn!(
+                session_id,
+                "could not record the session's account handoff: {error:#}"
+            );
+            return false;
+        }
+        if let Ok(mut written) = self.account_handoffs.lock() {
+            written.insert(session_id.to_string(), handoff);
+        }
+        true
+    }
+
+    /// Drop the session's entry in [`Self::account_handoffs`] (its session
+    /// ended).
+    fn forget_account_handoff(&self, session_id: &str) {
+        if let Ok(mut written) = self.account_handoffs.lock() {
+            written.remove(session_id);
+        }
+    }
+
     /// Publish `event`, the `seq`-th event of `session_id` in this store's
     /// order (its per-session `session_events.seq`; the position a history
     /// read serves it at), to the session's topic (HHP-M4). The caller holds
@@ -4591,6 +4707,17 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+        // A deleted session takes no more events: an agent still flushing
+        // after `DELETE` would otherwise store a new history under the id,
+        // and a server with no recordings directory would find the session
+        // again by it.
+        if self.deleted_sessions.read().await.contains(session_id) {
+            tracing::debug!(
+                session_id = %session_id,
+                "DatabaseSessionStore: dropping an event for a deleted session"
+            );
+            return Ok(false);
+        }
         self.seed_event_cache_for_append(session_id).await?;
 
         // Under the append lock, so two writers of the same terminal status
@@ -6414,6 +6541,11 @@ impl SessionStore for DatabaseSessionStore {
                 None
             })
         };
+        // An event appended after this point is dropped (see
+        // `append_and_broadcast_event`); one in flight finishes first, under
+        // the same lock, so it is deleted with the rest.
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
@@ -6431,11 +6563,24 @@ impl SessionStore for DatabaseSessionStore {
             child_id != session_id && !parent_ids.is_empty()
         });
 
-        let tenant = self
-            .tenant_context_for_session_record(session_id, removed_session.as_ref())
-            .await?;
-        let session_store = self.db_session_store(&tenant);
-        session_store.delete(session_id).await?;
+        let deleted = async {
+            let tenant = self
+                .tenant_context_for_session_record(session_id, removed_session.as_ref())
+                .await?;
+            // Deletes its row and its stored events in one transaction.
+            self.db_session_store(&tenant).delete(session_id).await?;
+            anyhow::Ok(tenant)
+        }
+        .await;
+        let tenant = match deleted {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                // The session is still there: it takes events again, or its
+                // stream would silently stop while it lives on.
+                self.deleted_sessions.write().await.remove(session_id);
+                return Err(error);
+            }
+        };
         if self.wait_state_hook.is_some() {
             if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
                 warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
@@ -6863,7 +7008,21 @@ impl SessionStore for DatabaseSessionStore {
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         let event = self.with_session_account(session_id, event).await;
+        // FM2 Spec Changes record 20: the recording carries the session's
+        // account handoff, written at start and whenever it changes
+        // (`AccountHandoffRefresh`).
+        let refresh = AccountHandoffRefresh::of(&event);
+        if refresh == AccountHandoffRefresh::Before {
+            self.record_account_handoff(session_id).await;
+        }
         self.push_event(session_id, event.clone()).await?;
+        match refresh {
+            AccountHandoffRefresh::After => {
+                self.record_account_handoff(session_id).await;
+            }
+            AccountHandoffRefresh::Forget => self.forget_account_handoff(session_id),
+            AccountHandoffRefresh::Before | AccountHandoffRefresh::None => {}
+        }
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
         // from reading more events. This is critical because snapshot creation can be slow

@@ -1,0 +1,11 @@
+description: Review a file for correctness bugs
+parameters:
+- description: args
+  input_type: string
+  key: args
+  requirement: required
+prompt: |
+  Review {{ args }} for correctness bugs.
+  Report each finding with a line number.
+title: review
+version: 1.0.0

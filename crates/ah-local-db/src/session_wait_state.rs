@@ -103,6 +103,10 @@ pub struct SessionWaitStateRecord {
     /// its latest park that names one. `None` for a row written before the
     /// column existed, whose readers fall back to [`Self::request_id`].
     pub wait_source: Option<String>,
+    /// The agent's last message of the turn an ended-turn wait ended,
+    /// bounded; `None` for any other wait and for a row written before the
+    /// column existed.
+    pub last_message: Option<String>,
     /// JSON `BudgetPauseState` of a budget pause.
     pub budget: Option<String>,
     /// JSON of the last published state's counts.
@@ -160,6 +164,7 @@ impl SessionWaitStateRecord {
             question,
             request_id,
             wait_source,
+            last_message,
             budget,
             counts,
             unobservable,
@@ -189,6 +194,7 @@ impl SessionWaitStateRecord {
             && *question == other.question
             && *request_id == other.request_id
             && *wait_source == other.wait_source
+            && *last_message == other.last_message
             && *budget == other.budget
             && *counts == other.counts
             && *unobservable == other.unobservable
@@ -210,7 +216,7 @@ impl SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, wait_source, version, updated_at";
+    runner_lease_until, manager_due_at, wait_source, last_message, version, updated_at";
 
 /// A first lookup's facts about one session id
 /// ([`SessionWaitStateStore::session_presence`]).
@@ -269,6 +275,7 @@ impl SessionWaitStateStore {
             question: row.try_get("question")?,
             request_id: row.try_get("request_id")?,
             wait_source: row.try_get("wait_source")?,
+            last_message: row.try_get("last_message")?,
             budget: row.try_get("budget")?,
             counts: row.try_get("counts")?,
             unobservable: row.try_get("unobservable")?,
@@ -570,6 +577,7 @@ impl SessionWaitStateStore {
             .bind(&record.runner_lease_until)
             .bind(&record.manager_due_at)
             .bind(&record.wait_source)
+            .bind(&record.last_message)
             .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
@@ -1052,6 +1060,7 @@ mod tests {
                 question: None,
                 request_id: None,
                 wait_source: None,
+                last_message: None,
                 budget: None,
                 counts: None,
                 unobservable: None,
