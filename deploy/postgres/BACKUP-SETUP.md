@@ -665,7 +665,9 @@ EOF
 - `pg_stat_archiver_archived_count` - Number of WAL files archived
 - `pg_stat_archiver_failed_count` - Number of failed archive attempts
 - `pg_stat_archiver_last_archived_age` - Time since last successful archive
-- Backup job completion (via Kubernetes events)
+- `kube_cronjob_status_last_successful_time` (kube-state-metrics) - When each
+  backup CronJob last completed. A backup Job completes only after the dump is
+  written and uploaded, since `pg-backup.sh` exits non-zero on an upload failure.
 - S3 bucket size and object count
 
 ### Set Up Alerts
@@ -698,14 +700,25 @@ EOF
 
 **Alert: No Recent Backup**
 
+The freshness signal is kube-state-metrics' record of the full-backup CronJob's
+last successful run. A CronJob that has never succeeded has no such series, so a
+second rule fires on its absence.
+
 ```yaml
 - alert: PostgreSQLNoRecentBackup
-  expr: time() - pg_last_backup_timestamp > 86400 * 2
+  expr: time() - kube_cronjob_status_last_successful_time{namespace="agent-harbor", cronjob="postgres-backup-full"} > 86400 * 2
   labels:
     severity: warning
   annotations:
     summary: 'No PostgreSQL backup in 48 hours'
     description: 'Last backup was {{ $value | humanizeDuration }} ago'
+- alert: PostgreSQLBackupNeverSucceeded
+  expr: absent(kube_cronjob_status_last_successful_time{namespace="agent-harbor", cronjob="postgres-backup-full"})
+  for: 2d
+  labels:
+    severity: warning
+  annotations:
+    summary: 'The PostgreSQL full-backup CronJob has no successful run on record'
 ```
 
 ---
