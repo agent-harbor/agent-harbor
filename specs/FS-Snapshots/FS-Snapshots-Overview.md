@@ -586,33 +586,64 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
 - FUSE mount: `/run/user/{uid}/agentharborfs`
   - Or: `$XDG_RUNTIME_DIR/agentharborfs`
 
-##### How the daemon resolves the FUSE host binary
+##### How the daemon resolves its helper binaries
 
-The `ah-fs-snapshots-daemon` serves an AgentHarborFS FUSE branch by spawning a
-separate `agentharborfs-fuse-host` process. That helper is **part of the
-installed daemon tooling** and the daemon resolves it **deterministically,
-never through the ambient `PATH`** — a packaged/fleet daemon runs with a
-scrubbed `PATH` (zfs, btrfs, coreutils) that never carries the helper, so a
-bare-name lookup could only ever fail. Resolution order (first existing wins):
+The `ah-fs-snapshots-daemon` serves AgentHarborFS by spawning two separate
+helper processes:
 
-1. `$AGENTHARBORFS_FUSE_HOST_BIN` — an explicit override (set but not naming an
-   executable is an error, not a fall-through).
+| Helper                    | Spawned for                                         | Override variable                     |
+| ------------------------- | --------------------------------------------------- | ------------------------------------- |
+| `agentharborfs-fuse-host` | an `agentharborfs-fuse` mount (Linux)               | `$AGENTHARBORFS_FUSE_HOST_BIN`        |
+| `agentharborfs-daemon`    | an `agentharborfs-interpose` session (Linux, macOS) | `$AGENTHARBORFS_INTERPOSE_DAEMON_BIN` |
+
+Both helpers are **part of the installed daemon tooling**, and the daemon
+resolves each of them the same way: **deterministically, never through the
+ambient `PATH`**. A packaged/fleet daemon runs with a scrubbed `PATH` (zfs,
+btrfs, coreutils) that never carries either helper, so a bare-name lookup could
+only ever fail. Resolution order for a helper named `<helper>` (first existing
+executable wins):
+
+1. The helper's override variable (table above) — an explicit path. Set but not
+   naming an executable file is an error, not a fall-through.
 2. Beside the running daemon — the directory of its own `current_exe()`. On
    Linux `current_exe()` resolves `/proc/self/exe` to the real binary, so this
    is the daemon's build/install directory whether it was reached through a
-   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and
-   `agentharborfs-fuse-host` side by side in the same cargo target directory,
-   and **the packaged daemon MUST ship `agentharborfs-fuse-host` in the same
-   directory as `ah-fs-snapshots-daemon`** (the fleet-server / Nix bundle
-   installs it into the daemon derivation's own `bin/`).
-3. A sibling `../libexec/agentharborfs-fuse-host` (and
-   `../libexec/agent-harbor/agentharborfs-fuse-host`) — the documented install
-   layout the activation-store upgrade tests assume.
+   bundle symlink or not. A dev build places `ah-fs-snapshots-daemon` and both
+   helpers side by side in the same cargo target directory.
+3. A sibling `../libexec/<helper>` (and `../libexec/agent-harbor/<helper>`) —
+   the documented install layout the activation-store upgrade tests assume.
+4. When the daemon is itself a cargo test binary (its directory is `deps/`),
+   the profile directory one level up, where cargo drops the stable copy of a
+   sibling binary.
 
-When the helper cannot be resolved for an explicitly requested
-`agentharborfs-fuse` mount, the daemon fails the mount **immediately** with that
-cause, rather than letting the host-restart backoff loop swallow the error until
-the 15 s mount-readiness wait fires with a blind "mount did not become ready".
+**Packaging rule.** The packaged daemon MUST ship every helper it spawns on
+that platform **in the same directory as `ah-fs-snapshots-daemon`**: on Linux
+the Nix derivation installs both `agentharborfs-fuse-host` and
+`agentharborfs-daemon` into the daemon derivation's own `bin/`, so they are
+true siblings in every bundle that carries the daemon (a symlink next to the
+daemon in a bundle is not enough, because `current_exe()` names the real
+binary).
+
+**Fail fast.** The daemon resolves the helper **up front**, when the mount
+request arrives and before it provisions any runtime state. When the helper
+cannot be resolved, the request fails **immediately** with an error naming the
+helper, its override variable and every searched candidate. A spawn that
+still fails because the executable is missing or not executable (`ENOENT`,
+`EACCES`) is equally terminal: the supervisor reports it as the session's
+failure rather than retrying it with backoff. Neither may surface only as the
+blind readiness timeout ("mount did not become ready within 15s", "daemon did
+not become ready within 5s").
+
+**`fusermount3`.** Both helpers make unprivileged FUSE mounts on Linux: the
+FUSE host its main mount, and the interpose daemon its branch view. An
+unprivileged mount goes through the setuid `fusermount3` (or `fusermount`)
+helper, which the FUSE library runs by name from `PATH`; a daemon's unit `PATH`
+may lack it (NixOS keeps the setuid wrapper in `/run/wrappers/bin`). **Every**
+unprivileged FUSE mount a helper makes therefore goes through one shared
+function that, when `PATH` holds no `fusermount3`/`fusermount`, prepends the
+standard locations that do hold one (`/run/wrappers/bin`, `/usr/bin`, `/bin`,
+`/usr/local/bin`). The ambient `PATH` is left untouched when it already finds
+the helper.
 
 **macOS:**
 

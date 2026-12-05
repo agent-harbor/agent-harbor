@@ -30,7 +30,10 @@ import {
   spendByModelFromSummary,
   type ModelSwitchVMOptions,
 } from './session-models';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  createSessionsSearchSource,
+  type SearchSource,
+} from '@agent-harbor/webui-shared/lib/session-search-results';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
@@ -112,10 +115,8 @@ import type { StatusFilter } from '@agent-harbor/webui-shared/viewmodel/modified
 import { TaskDetailsLayoutVM } from '@agent-harbor/webui-shared/viewmodel/task-details-layout-vm';
 import { centerViewFor, sessionHasTerminal, type CenterView } from '../../viewmodel/center-view-vm';
 import { createApiLlmTrafficServices } from '../../components/llm-traffic/llm-traffic-services';
-import {
-  createLlmTrafficPageVM,
-  type TrafficStateStore,
-} from '../../viewmodel/llm-traffic-page-vm';
+import type { TrafficStateStore } from '../../viewmodel/llm-traffic-page-vm';
+import { createSessionViewModels } from './session-view-models';
 import type { DiffSummaryStats } from '@agent-harbor/webui-shared/viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '@agent-harbor/webui-shared/viewmodel/milestone-progress-vm';
 import {
@@ -332,6 +333,8 @@ import type { SidebarTabId } from '../../components/changes-sidebar/changes-vm';
  * look the way the page they leave does): the Activity or Terminal view they picked and
  * whether the sessions sidebar is open. Pages kept side by side share one of these.
  */
+import type { TaskPagePanel } from './task-page-panel';
+
 export interface TaskDetailsViewerState {
   centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
   taskListVisible: [Accessor<boolean>, Setter<boolean>];
@@ -396,7 +399,7 @@ export interface TaskDetailsPageOptions {
   /** The model dialog opens with the page, at a step (a story's). */
   modelDialog?: ModelSwitchVMOptions;
   /** The centre group's spend or context popup opens with the page (a story's). */
-  usagePopup?: 'cost' | 'context';
+  usagePopup?: TaskPagePanel;
   /**
    * Whether this is the page on screen (TDP-AREQ1). A warm page, kept mounted
    * off-screen so that Next is a visibility swap, answers no window shortcut
@@ -592,13 +595,8 @@ export function createTaskDetailsPageVM(
   const [centerView, setCenterView] = createSignal<CenterView>('activity');
   // TDP-AREQ11: the terminal is created the first time the Terminal view is shown
   // and then kept (hidden, not destroyed) so switching back and forth is a
-  // visibility swap and the xterm instance and its socket survive.
-  const [terminalOpened, setTerminalOpened] = createSignal(false);
-  createEffect(() => {
-    // A warm page (TDP-AREQ1) opens its terminal too, as a follower (the View keeps
-    // its input off until the page is shown), so switching to it is instant.
-    if (centerView() === 'terminal') setTerminalOpened(true);
-  });
+  // visibility swap and the xterm instance and its socket survive. Each
+  // session's terminal is its own (`sessionViews`, below).
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   // This viewer's size (the whole cells its terminal pane holds at the fixed font),
   // reported to the terminal sizing work (TDP-AREQ10). Null until a pane is measured.
@@ -836,26 +834,17 @@ export function createTaskDetailsPageVM(
   // The viewer's own choice to watch a live session's terminal without typing
   // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
   // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
-  const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
-  const terminalEnded = createMemo(() => {
-    const status = String(
-      (task() as { status?: unknown } | null | undefined)?.status ?? '',
-    ).toLowerCase();
-    return [
-      'completed',
-      'failed',
-      'cancelled',
-      'canceled',
-      'stopped',
-      'interrupted',
-      // A session whose work ended has no live agent, so its terminal must be
-      // read-only: opening an interactive socket to it addresses a process
-      // that is gone.
-      'finished',
-      'reclaimed',
-    ].includes(status);
-  });
-  const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
+  // Each session's value is its model's (`sessionViews`); this is the choice
+  // a newly focused session starts with: the last one made for a focused
+  // session, off at first.
+  const [focusedWatchOnlyChoice, setFocusedWatchOnlyChoice] = createSignal(false);
+  // A session whose work ended has no live agent, so its terminal must be
+  // read-only: opening an interactive socket to it addresses a process that is
+  // gone. The focused session's status as its detail was last read, against
+  // the one list of ended statuses (`sse-client`'s `isTerminalStatus`).
+  const focusedSessionEnded = createMemo(() =>
+    isTerminalStatus(String((task() as { status?: unknown } | null | undefined)?.status ?? '')),
+  );
 
   // The view the page shows (see `center-view-vm`), applied with its sidebar
   // transition whenever an input changes: the session, the viewer's choice,
@@ -890,17 +879,6 @@ export function createTaskDetailsPageVM(
   };
   // A link to LLM (`?view=raw-llm`) opens it, whatever the viewer chose last.
   if (services.router.searchParams()['view'] === 'raw-llm') setCenterViewChoice('raw-llm');
-  const terminalWsUrl = createMemo(() => {
-    // Only build the WS URL when the Terminal view is active — avoids opening a
-    // socket for sessions the user never inspects, and keeps the memo inert
-    // (and independent of the rest-client method) until then.
-    if (!terminalOpened()) return '';
-    const sessionId = focusedSessionId();
-    if (!sessionId) return '';
-    const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
-    return build ? build(sessionId, { observer: terminalReadOnly() }) : '';
-  });
-
   const focusedSessionStatus = createMemo<SessionStatus | undefined>(() => {
     const sessionId = focusedSessionId();
     if (!sessionId) return undefined;
@@ -936,17 +914,6 @@ export function createTaskDetailsPageVM(
     const timer = setTimeout(() => void refetchTask(), RECONNECTING_RECHECK_MS);
     onCleanup(() => clearTimeout(timer));
   });
-  // An ended session has no live terminal: the WebSocket answers 409
-  // `no_live_execution` ("use the recording replay endpoints", API.md § "Attach
-  // Session Terminal"). Its `/pty` stream replays the recorded terminal and
-  // ends, so that is what the panel plays back instead.
-  const terminalRecordingUrl = createMemo(() => {
-    if (!terminalOpened()) return '';
-    const sessionId = focusedSessionId();
-    if (!sessionId || !focusedSessionIsTerminal()) return '';
-    return sessionPtyUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId));
-  });
-
   // Do not create any live-session consumer until REST has resolved status.
   // This prevents a terminal page from briefly opening an EventSource that the
   // browser would then retry before the completed status reaches the view.
@@ -1109,6 +1076,7 @@ export function createTaskDetailsPageVM(
     available: accountPopupVm !== null,
     segment: trackAccount(vm => vm.segment()),
     rows: trackAccount(vm => vm.rows()),
+    costRows: trackAccount(vm => vm.costRows()),
     button: trackAccount(vm => vm.switchButton()),
     notes: trackAccount(vm => vm.notes()),
     picker: trackAccount(vm => vm.switchPicker),
@@ -1122,12 +1090,8 @@ export function createTaskDetailsPageVM(
   const llmTraffic = services.llmTraffic ?? createApiLlmTrafficServices(services.api);
   const loadLlmTrafficAvailability = (sessionId: string) =>
     llmTraffic.getLlmTrafficAvailability(sessionId);
-  // Read the first time LLM is shown, then kept for the focused session
-  // while the viewer switches views; its filters and selection live in memory.
-  const [rawLlmOpened, setRawLlmOpened] = createSignal(false);
-  createEffect(() => {
-    if (centerView() === 'raw-llm') setRawLlmOpened(true);
-  });
+  // Read the first time LLM is shown, then kept for the session while the
+  // viewer switches views (each session's own: `sessionViews`, below).
   // The LLM view's query and exchange live in the page URL (LTV-AREQ7):
   // `?x=<exchange>&llmq=<query>` (`q` is the history sidebar's).
   const urlParam = (key: string): string => {
@@ -1142,20 +1106,6 @@ export function createTaskDetailsPageVM(
         { replace: options?.replace ?? false },
       ),
   };
-  // A selected exchange belongs to its session: another focused session
-  // starts on its own newest exchange, its filters kept.
-  createEffect(
-    on(
-      focusedSessionId,
-      () => rawLlmState.write({ query: rawLlmState.read().query, selected: undefined }),
-      { defer: true },
-    ),
-  );
-  const rawLlm = createLlmTrafficPageVM(
-    llmTraffic,
-    () => (rawLlmOpened() ? (focusedSessionId() ?? '') : ''),
-    rawLlmState,
-  );
 
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
@@ -1185,6 +1135,62 @@ export function createTaskDetailsPageVM(
   });
 
   const sessionOptions = createMemo(() => taskSessionGraph()?.sessions ?? []);
+
+  // ── Each session's terminal and LLM traffic (TDP-AREQ11, TDP-AREQ26) ──
+  // The page's session set: the focused session, and the Manager's fork while
+  // its reframed question is shown (its transcript is in the column while the
+  // asker's viewer is in the form). The Manager's session is bound once the
+  // reframed question's state exists, further down.
+  const [managerViewSession, bindManagerViewSession] = createSignal<Accessor<string | undefined>>(
+    () => undefined,
+  );
+  const statusOfSession = (sessionId: string): string | undefined =>
+    sessionOptions().find(session => session.id === sessionId)?.status;
+  const sessionViews = createSessionViewModels({
+    sessionIds: () => [focusedSessionId(), managerViewSession()()],
+    // "No live agent" and "its terminal is the recording" read the same
+    // status list; they differ only for the focused session, whose event
+    // stream may say it ended before its status does.
+    ended: sessionId =>
+      sessionId === focusedSessionId()
+        ? focusedSessionEnded()
+        : isTerminalStatus(statusOfSession(sessionId) ?? ''),
+    recorded: sessionId =>
+      sessionId === focusedSessionId()
+        ? focusedSessionIsTerminal()
+        : isTerminalStatus(statusOfSession(sessionId) ?? ''),
+    // The Manager's terminal starts interactive, like every other terminal
+    // (operator, 2026-12-02, ah-manager-questions q5); its watch-only box is
+    // its own from then on. A focused session starts with the last choice
+    // made for one.
+    watchOnlyDefault: sessionId =>
+      sessionId === managerViewSession()() ? false : focusedWatchOnlyChoice(),
+    terminalWsUrl: (sessionId, options) => {
+      const build = services.api.getSessionTerminalWsUrl?.bind(services.api);
+      return build ? build(sessionId, options) : '';
+    },
+    recordingUrl: sessionId =>
+      sessionPtyUrlFromEventsUrl(services.api.getSessionEventsUrl(sessionId)),
+    llmTraffic,
+    // The focused session's LLM query and exchange are the page URL's
+    // (LTV-AREQ7); another session's are kept in memory, its own.
+    focusedSessionId,
+    urlLlmState: rawLlmState,
+  });
+  /** The focused session's models (the column's viewer, and the form's when it moves there). */
+  const focusedViews = createMemo(() => sessionViews.of(focusedSessionId()));
+  // The focused session's TUI and LLM views open the first time the column
+  // shows them. A warm page (TDP-AREQ1) opens its terminal too, as a follower
+  // (the View keeps its input off until the page is shown), so switching to
+  // it is instant.
+  createEffect(() => focusedViews()?.open(centerView()));
+  const terminalOpened = () => focusedViews()?.terminalOpened() ?? false;
+  const rawLlmOpened = () => focusedViews()?.llmOpened() ?? false;
+  const terminalReadOnly = () => focusedViews()?.terminalReadOnly() ?? focusedSessionEnded();
+  const terminalWsUrl = () => focusedViews()?.terminalWsUrl() ?? '';
+  const terminalRecordingUrl = () => focusedViews()?.terminalRecordingUrl() ?? '';
+  /** The focused session's LLM view model. */
+  const rawLlm = () => focusedViews()?.llm;
 
   onMount(() => {
     setClientMounted(true);
@@ -1397,13 +1403,13 @@ export function createTaskDetailsPageVM(
   /** The feed's LLM-request card: LLM at that exchange (by id when the card has it). */
   const openInRawLlm = (ms: number, exchangeId?: string) => {
     switchCenterView('raw-llm');
-    if (exchangeId) rawLlm.select(exchangeId);
-    else rawLlm.selectAt(ms);
+    if (exchangeId) rawLlm()?.select(exchangeId);
+    else rawLlm()?.selectAt(ms);
   };
   // LLM: a seek selects the exchange of that moment (LTV-AREQ7).
   createEffect(
     on([viewMoment, centerView] as const, ([moment, view]) => {
-      if (moment !== undefined && view === 'raw-llm') rawLlm.selectAt(moment);
+      if (moment !== undefined && view === 'raw-llm') rawLlm()?.selectAt(moment);
     }),
   );
 
@@ -2610,26 +2616,49 @@ export function createTaskDetailsPageVM(
   });
 
   /**
-   * The top bar search's completions (the operator, 2026-11-19: a dropdown
-   * under the box, not a modal): the workspace's semantic index, through the
-   * injected API (the stand-in's index over the fixture in Storybook).
+   * The top bar search box's kinds of item (specs/Hub-Synced-Session-Search.md,
+   * HSS4; its hits drop down under the box, no modal, the operator
+   * 2026-11-19): the hub's sessions, and, for free text, the documents of the
+   * task's workspace from its semantic index (the stand-in's index over the
+   * fixture in Storybook). A document opens in the files view, as a link to
+   * it would.
    */
-  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
-    const path = workspacePath();
-    if (!path) return [];
-    const response = await services.api.semanticSearch({ workspacePath: path, query, limit: 8 });
-    return response.results.map(result => ({
-      id: result.document.id,
-      title: result.document.title ?? result.document.sourcePath,
-      detail: result.snippet
-        ? `${result.document.sourcePath} · ${result.snippet}`
-        : result.document.sourcePath,
-      kind: result.document.docType,
-    }));
+  const sessionsSearchSource = services.search
+    ? createSessionsSearchSource(services.search.searchSessions)
+    : null;
+  const documentsSearchSource: SearchSource = {
+    id: 'documents',
+    items: 'documents',
+    label: 'Docs',
+    search: async request => {
+      const path = workspacePath();
+      if (!path) return [];
+      const response = await services.api.semanticSearch({
+        workspacePath: path,
+        query: request.query,
+        limit: 8,
+      });
+      return response.results.map(result => ({
+        key: `document:${result.document.id}`,
+        kind: result.document.docType,
+        title: result.document.title ?? result.document.sourcePath,
+        excerpt: result.snippet
+          ? `${result.document.sourcePath} · ${result.snippet}`
+          : result.document.sourcePath,
+        badges: [],
+        run: () => handleOpenFileLink({ path: result.document.id }),
+        links: [],
+      }));
+    },
   };
-  /** Opens a completion: its file, as a link to it would. */
-  const openSearchCompletion = (completion: SearchCompletion) =>
-    handleOpenFileLink({ path: completion.id });
+  const searchSources = createMemo((): SearchSource[] => [
+    ...(sessionsSearchSource ? [sessionsSearchSource] : []),
+    ...(workspacePath() ? [documentsSearchSource] : []),
+  ]);
+  /** The values the search box completes after `key:` (hosts, agents, repositories). */
+  const searchValues = services.search?.values;
+  /** Opens a search hit's page. */
+  const openSearchHit = (href: string) => navigate(href);
 
   // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
   // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
@@ -2728,9 +2757,26 @@ export function createTaskDetailsPageVM(
     activeAgents: managerFollowup.activeAgents,
     focusedAgentId: managerFollowup.focusedAgentId,
     setFocusedAgentId: managerFollowup.setFocusedAgentId,
-    openTerminal: () => setTerminalOpened(true),
-    openRawLlm: () => setRawLlmOpened(true),
+    centerView,
+    openView: (sessionId, view) => sessionViews.of(sessionId)?.open(view),
   });
+  bindManagerViewSession(() => reframed.managerSessionId);
+
+  // The terminal the column shows: the Manager's beside its reframed
+  // question, else the focused session's. The column's watch-only box shows
+  // and changes that session's own value.
+  const columnViews = () =>
+    reframed.managerTranscriptShown()
+      ? sessionViews.of(reframed.managerSessionId())
+      : focusedViews();
+  const terminalWatchOnly = () => columnViews()?.watchOnly() ?? focusedWatchOnlyChoice();
+  const setTerminalWatchOnly = (on: boolean) => {
+    const views = columnViews();
+    views?.setWatchOnly(on);
+    if (!views || views.sessionId === focusedSessionId()) setFocusedWatchOnlyChoice(on);
+  };
+  /** Whether the column's terminal has no live agent (no watch-only box then). */
+  const columnTerminalEnded = () => columnViews()?.terminalEnded() ?? focusedSessionEnded();
 
   return {
     composerAutocomplete,
@@ -2782,8 +2828,9 @@ export function createTaskDetailsPageVM(
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,
@@ -2859,6 +2906,7 @@ export function createTaskDetailsPageVM(
     setStreamTerminalSessionId,
     setTaskListVisible,
     setTerminalGrid,
+    /** Changes watch-only for the session whose terminal the column shows. */
     setTerminalWatchOnly,
     sharingPolicy,
     openFeedbackId,
@@ -2888,7 +2936,6 @@ export function createTaskDetailsPageVM(
     taskDetailsLayout,
     taskDetailsResolving,
     taskId,
-    terminalEnded,
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
@@ -2897,8 +2944,13 @@ export function createTaskDetailsPageVM(
     setTerminalViewerSize,
     setPageRoot,
     loadLlmTrafficAvailability,
-    /** The LLM view's model (the session's LLM traffic). */
+    /** The focused session's LLM view model (its LLM traffic). */
     rawLlm,
+    /**
+     * A session's terminal and LLM-traffic models, while it is on the page
+     * (the focused session, and the Manager's fork beside a reframed question).
+     */
+    sessionViews: sessionViews.of,
     showMomentIn,
     openInRawLlm,
     rawLlmOpened,
@@ -2912,7 +2964,9 @@ export function createTaskDetailsPageVM(
       ? (url: string) => services.terminal!.createSocket!(url)
       : undefined,
     terminalViewLayout,
+    /** Watch-only of the session whose terminal the column shows. */
     terminalWatchOnly,
+    columnTerminalEnded,
     terminalWsUrl,
     timelineBusyMoment,
     timelineFocusMoment,

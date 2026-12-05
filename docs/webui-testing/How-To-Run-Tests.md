@@ -87,7 +87,7 @@ Unit tests include service tests, store tests, and integration tests. They run i
 just webui-test-unit
 ```
 
-**Expected output:**
+**Example output** (its shape; the files, counts and times vary):
 
 ```
  ✓ webui/app/src/services/clock.test.ts (2 tests) 45ms
@@ -142,7 +142,7 @@ Scenario tests verify complex E2E flows using YAML scenarios with the Rust mock-
 just webui-test-scenario
 ```
 
-**Expected output:**
+**Example output** (its shape; the files, counts and times vary):
 
 ```
  ✓ webui/app/src/test/__tests__/scenario-infrastructure.test.ts (10 tests) 234ms
@@ -184,7 +184,7 @@ This will:
 3. Run Playwright tests
 4. Clean up servers
 
-**Expected output:**
+**Example output** (its shape; the files, counts and times vary):
 
 ```
 Starting servers...
@@ -273,7 +273,7 @@ just webui-test-a11y
 
 This runs tests tagged with `@accessibility` or in the `accessibility.spec.ts` file.
 
-**Expected output:**
+**Example output** (its shape; the files, counts and times vary):
 
 ```
  ✓ accessibility.spec.ts:10:5 › task feed has no violations (1.2s)
@@ -301,7 +301,7 @@ Run only performance tests:
 just webui-test-perf
 ```
 
-**Expected output:**
+**Example output** (its shape; the files, counts and times vary):
 
 ```
  ✓ performance-tests.spec.ts:15:5 › TTI under 2s on 3G Fast (4.2s)

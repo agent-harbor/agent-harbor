@@ -939,6 +939,67 @@ pub struct WithdrawApprovalRequest {
     pub reason: Option<String>,
 }
 
+/// Response of `POST /api/v1/approval-requests/{id}/decision-challenge`: a
+/// single-use challenge an enrolled front-end has its platform sign to decide
+/// the request (`specs/Interactive-Login-Requests.md` APR-AREQ12). It is bound
+/// to the request and to the decision it was asked for (the body of the
+/// challenge request: `decision`, `editedText`, `reason`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChallenge {
+    /// The challenge, base64url; sent back in `Ah-Decision-Challenge`.
+    pub challenge: String,
+    /// When it stops being accepted (ISO 8601, UTC): five minutes from now.
+    pub expires_at: String,
+    /// The bytes the platform signs (ECDSA P-256 with SHA-256), base64url:
+    /// `ah-approval-decision-v1`, the request id, the challenge and the
+    /// SHA-256 of the decision, one per line. The signature (DER or the
+    /// 64-byte `r || s`, base64url) goes in `Ah-Decision-Signature`.
+    pub signed_message: String,
+}
+
+/// Body of `POST /api/v1/approval-front-ends`: enrol a front-end to decide
+/// approval requests itself (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolApprovalFrontEnd {
+    /// Its name (`codetracer`): 1..=64 ASCII letters, digits, `-`, `_`, `.`.
+    pub name: String,
+    /// The public half of its decision key, held in its platform's key store:
+    /// a P-256 point, uncompressed SEC1, base64url.
+    pub public_key: String,
+}
+
+/// An enrolled approval front-end (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEnd {
+    /// Its name.
+    pub name: String,
+    /// The person who enrolled it; its decisions are that person's.
+    pub enrolled_by: String,
+    /// When it was enrolled.
+    pub enrolled_at: String,
+    /// When it last decided a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// When it was revoked; a revoked front-end's decisions are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// Response of `GET /api/v1/approval-front-ends`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEndList {
+    /// The organization's front-ends, revoked ones included, by name.
+    pub front_ends: Vec<ApprovalFrontEnd>,
+}
+
 /// Response of `GET /api/v1/approval-requests`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -1185,7 +1246,16 @@ pub struct CapabilityPolicyBody {
 /// Body of `PUT /api/v1/capability-policy/{scope}`: a field the body leaves
 /// out keeps its value; a field it sends replaces the stored one, so an empty
 /// list clears it (APR-AREQ11).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+//
+// It is read from the request's JSON by hand (below), so that the keys whose
+// entry names `admitted`, `null` included, are kept
+// (`CapabilityPolicyUpdate::admitted_named`): serde reads an entry's
+// `"admitted": null` as absent, and the two mean different things to a write
+// (`specs/Department-SaaS-Connectors.md` § "Capability sets", "Admitted
+// members": a write that does not name `admitted` keeps or fills it, one that
+// names it `null` admits nothing). This is a plain comment so that the public
+// schema's description of the body stays the body's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityPolicyUpdate {
@@ -1210,6 +1280,59 @@ pub struct CapabilityPolicyUpdate {
     /// The organization cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<std::collections::BTreeMap<String, crate::capability_policy::CapEntry>>,
+    /// Not a field of the body: the keys of `effects` whose entry the request
+    /// names `admitted` for, `null` included
+    /// ([`crate::capability_policy::admitted_named_by`] over the request's
+    /// own `effects`), which the write hands to
+    /// [`crate::capability_policy::fill_admitted_on_create`]. Filled when the
+    /// body is read; never written and not in the schema.
+    #[serde(skip)]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub admitted_named: std::collections::BTreeSet<String>,
+}
+
+/// The fields of [`CapabilityPolicyUpdate`] as the request spells them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilityPolicyUpdateFields {
+    #[serde(default)]
+    ceiling: Option<Vec<CeilingEntry>>,
+    #[serde(default)]
+    defaults: Option<Vec<GrantSpec>>,
+    #[serde(default)]
+    profiles: Option<std::collections::BTreeMap<String, Vec<GrantSpec>>>,
+    #[serde(default)]
+    templates: Option<std::collections::BTreeMap<String, MessageTemplate>>,
+    #[serde(default)]
+    preset: Option<crate::capability_policy::Preset>,
+    #[serde(default)]
+    effects: Option<std::collections::BTreeMap<String, crate::capability_policy::PolicyEntry>>,
+    #[serde(default)]
+    cap: Option<std::collections::BTreeMap<String, crate::capability_policy::CapEntry>>,
+}
+
+impl<'de> Deserialize<'de> for CapabilityPolicyUpdate {
+    /// Read the body as JSON first, note which entries name `admitted`, then
+    /// read the fields from it as the derived reader would.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let admitted_named = raw
+            .get("effects")
+            .map(crate::capability_policy::admitted_named_by)
+            .unwrap_or_default();
+        let fields: CapabilityPolicyUpdateFields =
+            serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            ceiling: fields.ceiling,
+            defaults: fields.defaults,
+            profiles: fields.profiles,
+            templates: fields.templates,
+            preset: fields.preset,
+            effects: fields.effects,
+            cap: fields.cap,
+            admitted_named,
+        })
+    }
 }
 
 impl From<CapabilityPolicyBody> for CapabilityPolicyUpdate {
@@ -1223,6 +1346,7 @@ impl From<CapabilityPolicyBody> for CapabilityPolicyUpdate {
             preset: Some(body.preset),
             effects: Some(body.effects),
             cap: Some(body.cap),
+            admitted_named: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1324,6 +1448,15 @@ pub struct CapabilityPolicyDocument {
     /// The audit trail.
     #[serde(default)]
     pub audit: Vec<ApprovalAuditEntry>,
+    /// Whether the one-time fill of the entries written before `admitted`
+    /// existed has run for this policy (`specs/Department-SaaS-Connectors.md`
+    /// § "Capability sets", "Entries written before `admitted` existed"), or
+    /// the policy was created after it. A record written before capability
+    /// sets carries none, which reads as `false`. Internal to the server's
+    /// record, so it is not in the public schema.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "utoipa", schema(ignore))]
+    pub admitted_upgraded: bool,
 }
 
 /// One use of a grant: a step it covered.

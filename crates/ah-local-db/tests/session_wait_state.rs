@@ -42,6 +42,8 @@ fn record(session_id: &str, org: Option<&str>) -> SessionWaitStateRecord {
         question: None,
         request_id: None,
         wait_source: None,
+        last_message: None,
+        gates: None,
         budget: None,
         counts: None,
         unobservable: None,

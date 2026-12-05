@@ -25,6 +25,11 @@ pub enum RestClientError {
     #[error("Authentication error: {0}")]
     Auth(String),
 
+    /// A test run asked to reach a server that is not on this host
+    /// ([`crate::test_isolation::off_host_refusal`]); nothing was sent.
+    #[error("{0}")]
+    RefusedUnderTest(String),
+
     /// The server refused the request. It reads as the problem document's
     /// title, detail and field errors, with the status the response carried
     /// (which the document may omit), e.g.

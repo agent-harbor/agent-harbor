@@ -2,6 +2,8 @@
 
 # Privileged Daemon (`ah-fs-snapshots-daemon`)
 
+<!-- cspell:words PEERGROUPS -->
+
 ## Purpose
 
 The privileged daemon is a long‑lived `root` process that performs operations requiring elevated privileges on behalf of unprivileged CLI callers. It exists so that users do not need `sudo` for every sandbox invocation or snapshot operation.
@@ -63,12 +65,35 @@ The socket file is currently set to `0o666` (world‑readable/writable) after bi
 
 ### Client authentication
 
-There is **no explicit authentication** of connecting clients beyond Unix file permissions on the socket. Any process that can open the socket can send requests.
+Access to the daemon is gated by Unix file permissions on the socket: any process that can open the socket can send requests. The daemon does not authenticate clients beyond that, but it reads each connection's peer credentials once, when it accepts the connection — `SO_PEERCRED` plus the supplementary groups from `SO_PEERGROUPS` on Linux, `getpeereid(2)` on macOS — and uses them to authorise every request that names an identity (below) and as the owner of the results it creates for the caller.
 
-Future hardening options:
+Future hardening option: restrict the socket to a specific group.
 
-- Restrict socket to a specific group.
-- Validate `SO_PEERCRED` (Linux) or `LOCAL_PEERCRED` (macOS) to verify the calling user's identity and enforce per‑user authorization on sensitive operations.
+### Requested identities are authorised against the peer
+
+A request that names a uid and gid makes the daemon act as that identity: it chowns files and directories to it, or spawns a process that runs as it. Because the daemon runs as root, the identity must never be chosen by the caller beyond what the caller already is. Every such request is authorised by **one** function (`authorize_requested_identity` in `crates/ah-fs-snapshots-daemon/src/server.rs`) against the peer credentials of the connection that sent it:
+
+- A **root peer** (peer uid 0) may name any identity. Root could already act as any user directly, so this grants nothing.
+- **Any other peer** may name only its own uid, and only a gid it holds: its primary gid, or one of its supplementary groups where the platform reports them to the daemon (Linux, `SO_PEERGROUPS`). On macOS only the primary gid is available, so a non-root peer there may name only its primary gid. Naming uid 0, another user's uid, or a group the peer does not hold is refused.
+- A peer whose credentials **could not be read** may name only the daemon's own effective uid, and only a gid the daemon process itself holds, so an unverifiable peer never obtains an identity change relative to the daemon.
+
+The check runs in the request dispatcher, before the handler is called, so a refused request creates no runtime directory, mount point or tmpfs, chowns nothing and spawns nothing. The refusal is returned as an `Error` response naming the request, the peer uid and the requested identity.
+
+The rule applies to these requests, which are every `Request` variant whose payload carries a uid or gid:
+
+| Request                                | Identity fields            | What the daemon does as that identity                                                                                       |
+| -------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `LaunchAgentHarborFsSandbox`           | `uid`, `gid`               | Executes the sandboxed child after `setgid`/`setuid` (macOS).                                                               |
+| `RegisterDecisionToken`                | `run_as_uid`, `run_as_gid` | Binds a single-use elevation capability to the identity.                                                                    |
+| `MountAgentHarborFsFuse`               | `uid`, `gid`               | Chowns the runtime directory, tmpfs backstore and mount point, and runs the FUSE host (privileges dropped to the identity). |
+| `MountAgentHarborFsInterpose`          | `uid`, `gid`               | Chowns the runtime directory and runs `agentharborfs-daemon` as the identity.                                               |
+| `MountAgentHarborFsInterposeWithHints` | `uid`, `gid`               | As `MountAgentHarborFsInterpose`.                                                                                           |
+
+`RunElevated` also carries `run_as_uid`/`run_as_gid`. It is authorised by its single-use decision token, which must bind exactly that identity; the token's registration is the request that passes the rule above, so `RunElevated` cannot reach an identity its registrant could not name. The other requests carry no caller-chosen identity: the owned ZFS requests (`CreateZfsOwned`, `SnapshotZfsOwned`, `CloneZfsOwned`, …) carry a `ZfsResourceIdentity` of ownership labels, not a uid or gid, and the requests that chown a result back to the caller (`CreateZfsOwned`, `CloneBtrfs`, `SnapshotBtrfs`) use the peer credentials themselves.
+
+This is the rule the daemon has always stated for sandbox launches. Before 2026-12-01 it was applied only to `LaunchAgentHarborFsSandbox` and (uid only) `RegisterDecisionToken`; the FUSE and interpose mounts used the requested identity unchecked, so a peer able to open the socket could have the root daemon run a FUSE host as root or an interpose daemon as another user (`issues/2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-whatever-uid-the-request-names.org`).
+
+Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.
 
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
 proposed in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
@@ -269,7 +294,7 @@ If the daemon crashes:
 
 ### Recommendations
 
-1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentharborfs` group). Consider validating `SO_PEERCRED`/`LOCAL_PEERCRED` for per‑user authorization.
+1. **Socket permissions** — Restrict to a dedicated group in production (`0o770` with `agentharborfs` group). Requested identities are already authorised against the peer credentials ([Requested identities are authorised against the peer](#requested-identities-are-authorised-against-the-peer)).
 2. **Path canonicalization** — Canonicalize all paths before performing privileged operations (especially `chroot`). Reject paths containing `..` components or dangling symlinks.
 3. **Rate limiting** — Add connection rate limiting or per‑user concurrency caps to prevent resource exhaustion.
 4. **Orphan cleanup** — Implement a persistent session registry (e.g., PID file directory) so that a restarted daemon can detect and clean up orphaned sessions and chroot environments.

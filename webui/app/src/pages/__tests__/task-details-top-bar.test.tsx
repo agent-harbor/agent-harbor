@@ -224,18 +224,38 @@ describe('the task details top bar', () => {
     expect(screen.queryByTestId('task-progress-viewer')).toBeNull();
   });
 
-  it('drops the search completions under the box from the stand-in index, no modal', async () => {
+  it('drops the search hits under the box, sessions and the workspace documents, no modal', async () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
-    const input = within(header).getByTestId('semantic-search-toggle-input');
-    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
+    const input = within(header).getByTestId('session-search-input') as HTMLInputElement;
+    expect(input.placeholder).toMatch(/Type \? for help$/);
+    input.focus();
+    // "auth" is in a session title of the stand-in session index (OAuth2) and
+    // in the fixture's files of the stand-in semantic index.
     fireEvent.input(input, { target: { value: 'auth' } });
-    const list = await within(header).findByTestId('semantic-search-toggle-results', undefined, {
+    const list = await within(header).findByTestId('session-search-results', undefined, {
       timeout: 3000,
     });
-    await waitFor(() =>
-      expect(within(list).getAllByTestId('top-bar-search-result').length).toBeGreaterThan(0),
+    // The box waits for typing to pause (200 ms), then each source answers
+    // (the stand-in hub after 120 ms) on a page that is heavy in jsdom: give
+    // the hits the same 3 s as the list.
+    await waitFor(
+      () => expect(within(list).getAllByTestId('search-hit').length).toBeGreaterThan(0),
+      { timeout: 3000 },
     );
+    expect(
+      within(list)
+        .getAllByTestId('search-hit')
+        .some(hit => hit.dataset['kind'] === 'session'),
+    ).toBe(true);
+    // The workspace's documents, which this box served before HSS4, are still found.
+    await waitFor(() => {
+      const documents = list.querySelector('[data-source="documents"]');
+      expect(documents).not.toBeNull();
+      expect(within(documents as HTMLElement).getAllByTestId('search-hit').length).toBeGreaterThan(
+        0,
+      );
+    });
     expect(screen.queryByTestId('semantic-search-panel')).toBeNull();
   });
 
@@ -288,7 +308,7 @@ describe('the task details top bar', () => {
     renderPage();
     const header = await screen.findByTestId('task-details-header');
     const controls = within(header).getByTestId('task-details-header-controls');
-    expect(within(controls).getByTestId('semantic-search-toggle')).toBeTruthy();
+    expect(within(controls).getByTestId('session-search')).toBeTruthy();
     expect(within(controls).queryByTestId('share-button')).toBeNull();
     expect(within(controls).queryByTestId('open-ide-button')).toBeNull();
     expect(within(controls).queryByTestId('priority-light')).toBeNull();
@@ -311,12 +331,7 @@ describe('the task details top bar', () => {
     for (const control of order) expect(control.className).toContain('h-6');
     // The priority trigger is styled as the other crumb icons (the bar's icon
     // button): same box, hover, ring and pressed fill.
-    for (const cls of [
-      'rounded-md',
-      'text-secondary',
-      'hover:bg-surface-hover',
-      'focus-visible:ring-brand/60',
-    ]) {
+    for (const cls of ['rounded-md', 'text-secondary', 'hover:bg-surface-hover', 'focus-ring']) {
       expect(light.className.split(/\s+/)).toContain(cls);
     }
     // The editor stays reachable from the IDE icon's own caret.

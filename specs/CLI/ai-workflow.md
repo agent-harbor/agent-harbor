@@ -105,7 +105,31 @@ DESCRIPTION
     3. Stdin (piped): auto-detected when stdin is not a TTY
 
   Default selection: picks the first service in the configured preference
-  list that has an authenticated browser profile.
+  list that has an authenticated browser profile. Among several profiles for
+  one service, the choice follows Agent-Browser-Profiles.md § "Profile Naming
+  and Resolution", including its account-capability cooldowns.
+
+  Missing capabilities: when the signed-in account does not offer the
+  requested level or mode right now (ChatGPT's Pro step, Gemini's retired Deep
+  Think, Grok's DeepSearch), the answer is produced at the highest level
+  offered and the result header names the substitution, e.g.
+  `[Chatgpt] (Extra High (Pro unavailable: quota_exhausted), 41.2s)`. With
+  nothing to fall back to (a usage limit; Deep research in a ChatGPT temporary
+  chat, which does not offer it) the provider fails with a message naming the
+  profile, and the other providers of an `--all` fan-out still answer.
+
+  Deep research and `--incognito` (decided 2026-12-03): ChatGPT offers Deep
+  research only in a normal chat (its temporary chat lists no Deep research),
+  so `--deep-research` with `--incognito` fails for ChatGPT with
+  `CapabilityUnavailable` ("run without --incognito") rather than silently
+  saving the research to the account's history. Inside an agent shell, where
+  `--incognito` is the default, a ChatGPT Deep research run therefore needs an
+  explicit `--incognito=no`. Gemini has no temporary chat in the automation, so
+  `--incognito` does not change it; Claude's incognito chat offers Research.
+  The answer of a Deep research run is the finished report: the plan, the
+  progress lines and the "started working on your request" acknowledgement are
+  never returned as the answer, and the run is awaited for up to `--timeout`
+  (both services quote up to an hour; observed runs took 1 to 15 minutes).
 
   Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
   service's reply as GitHub-flavoured Markdown, keeping headings, lists,
@@ -631,8 +655,9 @@ DESCRIPTION
   iteration, independent reviewer SESSIONS read the working tree through
   distinct lenses and each writes its own findings file for the supervisor.
   AT the milestone boundary, the loop shells out to
-  `ah review milestone <ID> <FILE>`, which runs the integrity + completion gate
-  and closes the milestone only if every gate passes. All four `--loop` modes
+  `ah review milestone <ID> <FILE> --run-tests`, which runs the milestone's
+  verification tests and the integrity + completion gate, and closes the
+  milestone only if every gate passes. All four `--loop` modes
   use that one boundary command; a refusal sends the loop back to the
   implementer and never flips `:status:`.
 

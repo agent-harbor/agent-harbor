@@ -14,16 +14,24 @@ whether scenario files are supplied at startup.
 
 ### 1. Scenario playback
 
-When one or more `--scenario` paths are provided (or discovered via
-`AH_SCENARIO_DIR` / the default `tests/scenarios/webui` directory), the server
-loads the YAML scenario files and uses `ScenarioSessionStore` to drive
-pre-recorded session timelines.
+When scenario files are found, the server loads them and uses
+`ScenarioSessionStore` to drive pre-recorded session timelines. They come from
+the first of these that applies:
+
+1. the `--scenario` paths;
+2. `AH_SCENARIO_DIR`;
+3. `tests/scenarios/webui` under the working directory, when it exists and
+   `--no-default-scenarios` is not given.
 
 **Scenario selection** uses Levenshtein distance matching
 (`ScenarioMatcher::best_match`) between the `prompt` field of the incoming
-`CreateTaskRequest` and each scenario's `initialPrompt` metadata. The scenario
-with the smallest edit distance is selected. If no scenario has an effective
-initial prompt, the first loaded scenario is used as a fallback.
+`CreateTaskRequest` and each scenario's `initialPrompt` metadata, compared as
+given, with no case, whitespace or Unicode normalization. The scenario with the
+smallest edit distance is selected. Scenarios are considered in load order:
+`--scenario` paths in the order given, and the files of a directory in byte
+order of their names. A tie goes to the scenario loaded first, so the choice
+does not depend on how the filesystem lists a directory. If no scenario has an
+effective initial prompt, the first loaded scenario is used as a fallback.
 
 This matching strategy is shared with `llm-api-proxy` and is implemented in the
 `ah-scenario-format` crate (`src/matching.rs`).
@@ -35,15 +43,20 @@ This matching strategy is shared with `llm-api-proxy` and is implemented in the
 3. A background Tokio task replays the scenario timeline, emitting
    `SessionEvent` values (status changes, tool use, logs, file edits, etc.)
    with the recorded inter-event timing scaled by `--scenario-speed`.
-4. SSE subscribers (`GET /api/v1/sessions/:id/events/stream`) receive events
-   in real time as they are emitted.
+4. Playback records each event in the session before publishing it, and SSE
+   subscribers (`GET /api/v1/sessions/:id/events/stream`) are served by the
+   production handler: the recorded events after their cursor, then the live
+   tail, with no gap at the handover
+   ([REST-Service/API.md § Hot-path performance architecture](../../specs/REST-Service/API.md#hot-path-performance-architecture)).
+   A client that subscribes after creating the session, even after the
+   timeline has finished, receives every event.
 5. After the timeline completes, the connection lingers for
    `--scenario-linger-secs` seconds (if set), then the session reaches its
    terminal status.
 
 ### 2. Programmatic control
 
-When no scenario files are supplied, the server uses `MockControlSessionStore`
+When none of these supplies scenario files, the server uses `MockControlSessionStore`
 and exposes the `/__mock__/*` control API for E2E tests to inject state and
 verify behaviour programmatically.
 
@@ -142,15 +155,16 @@ Retrieve captured requests, optionally filtered by URL pattern and/or method.
 
 ## CLI flags
 
-| Flag                            | Default           | Description                                           |
-| ------------------------------- | ----------------- | ----------------------------------------------------- |
-| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address                                          |
-| `--cors`                        | off               | Enable CORS headers                                   |
-| `--log-level <LEVEL>`           | `info`            | Log level (`trace`, `debug`, `info`, `warn`, `error`) |
-| `--scenario <PATH>`             | _(none)_          | Scenario file or directory (repeatable)               |
-| `--scenario-speed <MULTIPLIER>` | `1.0`             | Playback speed multiplier (e.g. `0.2` = 5x faster)    |
-| `--scenario-linger-secs <SECS>` | _(none)_          | Keep connections open after timeline finishes         |
-| `--scenario-define KEY=VAL`     | _(none)_          | Symbol for scenario rule evaluation (repeatable)      |
+| Flag                            | Default           | Description                                                                                  |
+| ------------------------------- | ----------------- | -------------------------------------------------------------------------------------------- |
+| `--bind <ADDR>`                 | `127.0.0.1:38180` | Bind address                                                                                 |
+| `--cors`                        | off               | Enable CORS headers                                                                          |
+| `--log-level <LEVEL>`           | `info`            | Log level (`trace`, `debug`, `info`, `warn`, `error`)                                        |
+| `--scenario <PATH>`             | _(none)_          | Scenario file or directory (repeatable)                                                      |
+| `--scenario-speed <MULTIPLIER>` | `1.0`             | Playback speed multiplier (e.g. `0.2` = 5x faster)                                           |
+| `--scenario-linger-secs <SECS>` | _(none)_          | Keep connections open after timeline finishes                                                |
+| `--scenario-define KEY=VAL`     | _(none)_          | Symbol for scenario rule evaluation (repeatable)                                             |
+| `--no-default-scenarios`        | off               | Do not discover `tests/scenarios/webui`; a harness that needs programmatic control passes it |
 
 ## Environment variables
 

@@ -128,7 +128,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
         ${SESSION_CARD_SURFACE}
         hover:bg-surface-hover
         text-left cursor-pointer
-        focus:outline-none focus-visible:ring-2 focus-visible:ring-brand-primary
+        focus:outline-none focus-ring
       `}
       data-testid={`host-card-${props.host.id}`}
     >

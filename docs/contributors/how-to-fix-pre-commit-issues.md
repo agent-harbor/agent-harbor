@@ -119,9 +119,33 @@ is kept.
 Both hooks run the same entry, so they share every safeguard: the skip inside
 a Nix package build, the command-trace shim stopgap (below), the macOS
 exclusions and features when macFUSE is missing, `CARGO_INCREMENTAL=0`, the toolchain check
-(`scripts/check-cargo-subcommand-toolchain.sh`), and
+(`scripts/check-cargo-subcommand-toolchain.sh`), the dep-info workaround
+(below), and
 `cargo clippy --locked ... --tests --all-targets --all-features --no-deps -- -D warnings`
 with `agent-client-protocol` excluded.
+
+The clippy arguments (`--no-deps` and `-D warnings`) are defined once, in
+`scripts/hooks/clippy-lint-args.sh`, which the entry sources. The same file
+derives a workaround from them for toolchain 1.94.1 (e408947bf): under
+`--no-deps` it records the clippy arguments in the dep-info of a workspace
+path dependency that is not the primary package as the variable `linux`
+instead of `CLIPPY_ARGS`, so cargo re-checked that crate and every crate above
+it on every run, even on a warm target directory
+(`issues/2026-12-04-under-no-deps-clippy-records-clippy-args-as-linux-so-every-run-re-checks-path-dependencies.org`).
+The entry sets `linux` to the recorded value for its one `cargo clippy` only,
+as an `env` prefix; it is never exported. The first run after the workaround
+arrives re-checks those crates once more, because their fingerprint moves from
+`linux` unset to set; later runs re-check nothing that did not change. A
+`cargo clippy --no-deps` you start by hand still has the bug unless you set
+`linux` the same way.
+
+The `clippy-depinfo-workaround-check` hook runs when the toolchain pin or the
+workaround changes. It runs clippy twice, with the hook's arguments and the
+workaround, on a two-crate probe workspace in a temporary directory, and never
+fails; it prints a `WARNING` when the toolchain records `CLIPPY_ARGS` for the
+non-primary crate (remove the workaround) or when the second run still
+re-checks crates (the workaround no longer matches). `just
+test-clippy-depinfo-workaround` (`verify-clippy-depinfo-workaround`) tests it.
 
 The entry runs cargo without Agent Harbor's command-trace shim preloaded, a
 stopgap until the fleet pin carries the shim fixes 6b0c64351b and 27b83fd013.
@@ -314,8 +338,9 @@ read as rule 2 below reads an incoming change.
 - **The hook itself: the whole workspace.** `.pre-commit-config.yaml` (the
   entry, its arguments, features and excluded crates) and the scripts the
   entry runs (`scripts/hooks/clippy-push-gate.py`,
-  `scripts/hooks/clippy-scope.py`, `scripts/check-cargo-subcommand-toolchain.sh`
-  and `dev-bin/cargo`, which the dev shell puts first on `PATH`) decide what
+  `scripts/hooks/clippy-scope.py`, `scripts/hooks/clippy-lint-args.sh`,
+  `scripts/check-cargo-subcommand-toolchain.sh` and `dev-bin/cargo`, which
+  the dev shell puts first on `PATH`) decide what
   clippy checks, but no crate compiles them. A push that changes any of them
   says
   `<path>: the clippy hook's configuration or a script it runs -> whole workspace`
@@ -340,6 +365,10 @@ this way, and the hook says:
 clippy-push-gate: `cargo metadata` failed, so what the push reaches is unknown -> whole workspace, not recorded
 clippy-push-gate: initialise the platform submodule: git submodule update --init platform
 ```
+
+A clone made solely in order to push, because your main checkout cannot, needs
+this step and two others; [how-to-land-from-a-separate-clone.md](how-to-land-from-a-separate-clone.md)
+lists them in order.
 
 A submodule is named when cargo's error quotes a missing path inside it and
 the submodule is not checked out at the commit the superproject records (its

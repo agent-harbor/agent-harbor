@@ -670,6 +670,17 @@ install, the desktop app's data directory, a TUI's state directory), and
 `client_id` one per running client (a tab, a window, a TUI process). Neither
 is derived from hardware identifiers or account names.
 
+On a single-user daemon, which authenticates nobody, the operator's user id is
+`local-user`. Reports that name no user count for it
+([UI-Introspection-and-Steering-Broker.md](UI-Introspection-and-Steering-Broker.md)
+§ Client Attention Reports, "Whose report"). Operator-facing publishers
+address the user they act for, resolved at publish time rather than written
+as a constant: an urgent call addresses `User(<the owning session's user
+id>)`, which on a single-user daemon is `local-user`. Presence, push and the
+reach order then find the operator's devices, and a multi-user daemon rings
+the session's own user.
+_Approved 2026-12-02 by ZK (notif-routing q5)._
+
 The tracker derives, per device:
 
 - **at the screen:** some client on the device is visible, the session is not
@@ -693,7 +704,12 @@ bounds their `last_input_at`. ah-background's camera presence applies to the
 same linked clients. Like their own camera presence, it stands in for input
 and is not bounded by OS idle time. A client that is not linked keeps its own
 signals alone. Where the OS cannot report idle time reliably (Wayland
-sessions, where it can read 0), idle counts as unknown, never as active.
+sessions, where it can read 0), idle counts as unknown, never as active: the
+background report carries `last_input_at: null`, which gives no linked client
+any input (approved 2026-12-04 by ZK, the ah-background owner's request).
+Where it exposes no lock state (Linux without logind's `LockedHint`), the
+lock counts as unknown, never as unlocked (approved 2026-12-04 by ZK, the
+ah-background owner's A.12 condition).
 
 _A.12 approved 2026-11-27 by ZK (notif-routing question 2).
 Camera presence (milestone A.13) approved 2026-11-30 by ZK

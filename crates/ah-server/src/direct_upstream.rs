@@ -180,6 +180,15 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Stop the Manager's activity on the item `item_id` of the session, a
+    /// stop a server relays for the user: the status and body this machine's
+    /// own `POST /api/v1/inbox/items/{itemId}/stop-manager` answers it with
+    /// for a local caller that presents no credential, in this machine's own
+    /// claims, never relayed further. The default serves none.
+    async fn stop_manager(&self, _session_id: &str, _item_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// List an attachment a server relays among the session's attachments,
     /// for as long as the returned guard lives. The default lists nothing.
     fn relayed_attachment(
@@ -346,6 +355,13 @@ pub struct DirectUpstreamConfig {
     pub poll_interval: Duration,
     /// The most records one append carries.
     pub batch_records: usize,
+    /// The most appends one pass sends for one session before it turns to
+    /// the next (G1 f2). A session's whole backlog was once sent in one go,
+    /// so a pass, and every session waiting behind it, lasted as long as the
+    /// largest backlog: about 196 appends for 50,000 records, over an hour
+    /// at a slow hub's 24 s per request. A capped session goes on in the
+    /// next pass, which then starts without waiting for the poll.
+    pub upload_batches_per_pass: usize,
     /// How many times a session the server lost is registered again.
     pub max_reregistrations: u32,
     /// The longest one request to a server may take.
@@ -377,6 +393,7 @@ impl Default for DirectUpstreamConfig {
         Self {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
+            upload_batches_per_pass: 4,
             max_reregistrations: 3,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
@@ -598,6 +615,16 @@ struct Inner {
     /// otherwise reach it only at its next poll; the worker compares this
     /// count before it waits instead (HHP-M5).
     wakes: std::sync::atomic::AtomicU64,
+    /// How many times a session became owed ([`DirectUpstream::session_started`]).
+    /// Unlike `wakes`, which every recorded event bumps, this changes only
+    /// when a session is newly owed: an upload checks it between its
+    /// appends and gives way, so the new session is registered before the
+    /// rest of the backlog (G1 f2).
+    owed: std::sync::atomic::AtomicU64,
+    /// When each (session, server) pair became owed and the server has not
+    /// accepted the session's registration yet: the first accepted one logs
+    /// the wait (`upstream_session_owed_registered`).
+    owed_at: Mutex<HashMap<(String, String), Instant>>,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -724,6 +751,8 @@ impl DirectUpstream {
                 config,
                 wake: Notify::new(),
                 wakes: std::sync::atomic::AtomicU64::new(0),
+                owed: std::sync::atomic::AtomicU64::new(0),
+                owed_at: Mutex::new(HashMap::new()),
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -754,15 +783,72 @@ impl DirectUpstream {
     /// A session registered on the daemon: it is owed to every server the
     /// pool holds (connected or not). Never blocks on a server.
     pub fn session_started(&self, session_id: &str) {
+        let servers = self.owe(session_id, true);
+        // Where this session will be sent, as the pool stands now. A server
+        // that joins while the session runs is owed it too, from then on: its
+        // worker logs `upstream_session_owed_late`.
+        match servers {
+            None => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %"",
+                "the session stays on this machine: no server is configured"
+            ),
+            Some(servers) => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                "the session is owed to these servers"
+            ),
+        }
+        self.inner.owed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_workers();
+    }
+
+    /// The sessions the daemon's start-up reconciliation left running
+    /// (G1 f1): owed to every server now, not only once each recorder
+    /// registers again, which an idle session does with its next event. They
+    /// are tracked but not live (no recorder is connected yet), so the upload
+    /// worker registers them in its pass; a recorder that registers later
+    /// makes the session live as [`Self::session_started`] does. Never blocks
+    /// on a server.
+    pub fn sessions_owed_at_start(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        for session_id in session_ids {
+            let servers = self.owe(session_id, false).unwrap_or_default();
+            info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                reason = "start",
+                "the session the daemon's start left running is owed to these servers"
+            );
+        }
+        // One count per session, as `session_started` makes.
+        self.inner.owed.fetch_add(
+            session_ids.len() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.inner.wake_workers();
+    }
+
+    /// Owe `session_id` to every server the pool holds: write its outboxes,
+    /// track it, and note when each server became owed it. With `live`, the
+    /// session also becomes live, under the same hold of `live` as the
+    /// outboxes are written, so a server's worker never sees it live without
+    /// the outbox (see `owed_outbox`). `None` when no server is configured;
+    /// otherwise the servers whose outbox was written.
+    fn owe(&self, session_id: &str, live: bool) -> Option<Vec<String>> {
         let mut servers: Vec<String> =
             self.inner.pool.status().into_iter().map(|status| status.name).collect();
         servers.sort();
         let configured = !servers.is_empty();
-        // The session becomes live and its outboxes are written under one
-        // hold of `live`, so a server's worker never sees it live without the
-        // outbox this writes for that server (see `owed_outbox`).
-        let mut live = lock(&self.inner.live);
-        live.insert(session_id.to_string());
+        let mut live_sessions = lock(&self.inner.live);
+        if live {
+            live_sessions.insert(session_id.to_string());
+        }
         // Only a server whose outbox was written is owed the session.
         servers.retain(|server| {
             match ensure_outbox(&self.inner.recordings_dir, session_id, server) {
@@ -779,27 +865,22 @@ impl DirectUpstream {
                 }
             }
         });
-        drop(live);
-        // Where this session will be sent, as the pool stands now. A server
-        // that joins while the session runs is owed it too, from then on: its
-        // worker logs `upstream_session_owed_late`.
-        if !configured {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %"",
-                "the session stays on this machine: no server is configured"
-            );
-        } else {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %servers.join(","),
-                "the session is owed to these servers"
-            );
+        drop(live_sessions);
+        {
+            let now = Instant::now();
+            let mut owed_at = lock(&self.inner.owed_at);
+            for server in &servers {
+                owed_at.entry((session_id.to_string(), server.clone())).or_insert(now);
+            }
         }
         lock(&self.inner.tracked).insert(session_id.to_string());
-        self.inner.wake_workers();
+        configured.then_some(servers)
+    }
+
+    /// How many times a session became owed since the start
+    /// ([`Self::session_started`], [`Self::sessions_owed_at_start`]).
+    pub fn sessions_owed(&self) -> u64 {
+        self.inner.owed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The session's recording grew.
@@ -930,6 +1011,15 @@ enum Pass {
     /// sorted after it from the server for as long as it lasted (issue
     /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
     RetrySession,
+    /// The session's upload stopped with records still owed: it sent
+    /// [`DirectUpstreamConfig::upload_batches_per_pass`] appends, or another
+    /// session became owed meanwhile ([`Inner::owed`]). It goes on in the
+    /// next pass, which starts at once (G1 f2).
+    MoreOwed {
+        /// Another session became owed: the pass ends here so the next one
+        /// registers it first.
+        newly_owed: bool,
+    },
 }
 
 /// How to retry a request that failed with `err`. A `5xx` answer the server
@@ -1288,6 +1378,8 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     // reported (once each).
     let mut reported_not_owed: HashSet<String> = HashSet::new();
     let mut backoff = Duration::ZERO;
+    // What this connection knows of the server's bulk registration route.
+    let mut bulk = BulkRoute::Untried;
     // The session the last pass stopped at, if it stopped: the next pass
     // starts after it ([`pass_order`]).
     let mut stopped_at: Option<String> = None;
@@ -1296,10 +1388,13 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     let mut answered = weak.upgrade().map_or(0, |inner| {
         inner.wakes.load(std::sync::atomic::Ordering::SeqCst)
     });
+    // The last pass left a session's upload unfinished on purpose
+    // ([`Pass::MoreOwed`]): the next pass starts without waiting.
+    let mut more_owed = false;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let wait = inner.config.poll_interval + backoff;
-        {
+        if !std::mem::take(&mut more_owed) {
             // Armed before the count is read: a wake after the read is caught
             // by the waiter, one before it (during the last pass, say) by the
             // count, so the worker never waits out the poll for it (HHP-M5).
@@ -1314,6 +1409,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             }
         }
         answered = inner.wakes.load(std::sync::atomic::Ordering::SeqCst);
+        // Read before this pass looks at the sessions: one owed after it
+        // makes an upload give way ([`Pass::MoreOwed`]).
+        let owed_seen = inner.owed.load(std::sync::atomic::Ordering::SeqCst);
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
         let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
@@ -1336,6 +1434,7 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         if connects_seen != Some(status.connects) {
             connects_seen = Some(status.connects);
             forget_connection(&mut sent);
+            bulk = BulkRoute::Untried;
         }
         let Some(client) = inner.pool.client(&server) else {
             continue;
@@ -1352,7 +1451,35 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             .map(|session_id| (session_id, Step::RegisterOnly));
         let uploads = order.iter().map(|session_id| (session_id, Step::Everything));
         stopped_at = None;
-        for (session_id, step) in registrations.chain(uploads) {
+        // The registrations a reconnect owes go first, in bulk where the
+        // server has the route (OBS-M16 (l)): about one request per
+        // connection instead of one per live session.
+        if matches!(
+            register_in_bulk(
+                &inner,
+                &client,
+                &server,
+                &order,
+                &live,
+                &mut sent,
+                &mut reported_not_owed,
+                &mut bulk,
+            )
+            .await,
+            Pass::Retry
+        ) {
+            failed = true;
+        }
+        // Forbidden for this connection: no registration, upload or finalize
+        // would be accepted either, so the pass sends nothing (the next
+        // connection asks again).
+        if bulk == BulkRoute::Forbidden {
+            continue;
+        }
+        // A failure of the whole bulk request ends the pass, as a failed
+        // registration does: the backoff below waits before the next.
+        let stop = failed;
+        for (session_id, step) in registrations.chain(uploads).filter(move |_| !stop) {
             let Some(outbox) = outbox_of(&inner, session_id, &server, &mut reported_not_owed)
             else {
                 continue;
@@ -1364,10 +1491,26 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
-            match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
+            match pay_session(
+                &inner, &client, &server, session_id, outbox, entry, step, owed_seen,
+            )
+            .await
+            {
                 Pass::Done => {
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
+                }
+                Pass::MoreOwed { newly_owed } => {
+                    entry.retry_at = None;
+                    entry.retry_backoff = Duration::ZERO;
+                    more_owed = true;
+                    if newly_owed {
+                        // The next pass registers the new session first, and
+                        // starts after this one: a stream of new sessions
+                        // cannot hold one backlog at the head of every pass.
+                        stopped_at = Some(session_id.clone());
+                        break;
+                    }
                 }
                 Pass::Retry => {
                     failed = true;
@@ -1443,6 +1586,9 @@ fn untrack_settled(inner: &Inner) {
                 read_outbox(&inner.recordings_dir, session_id, server).is_some_and(|s| !s.settled())
             })
     });
+    // A session no longer tracked waits for no registration.
+    let tracked = lock(&inner.tracked).clone();
+    lock(&inner.owed_at).retain(|(session_id, _), _| tracked.contains(session_id));
 }
 
 /// The daemon's start stopped the session less than `window` ago and its
@@ -1665,16 +1811,346 @@ fn server_lost_session(
     Pass::Done
 }
 
-/// Pay what `session_id` owes `server`, as far as possible now.
-async fn pay_session(
+/// `PUT /api/v1/direct-sessions` (`specs/REST-Service/API.md`, branch
+/// `hub-perf-direct-bulk-spec-wip`, ada4c67d2151 and a0fa473cca2b): the bulk form of
+/// the per-session registration, for the sessions a reconnect registers again.
+const BULK_REGISTRATION_PATH: &str = "/api/v1/direct-sessions";
+
+/// The most sessions one bulk request carries until the server says another
+/// number (`413` with its `limit`).
+const BULK_REGISTRATION_LIMIT: usize = 100;
+
+/// What this connection has learnt of the server's bulk route. It starts
+/// untried on every connection and a server without the route is asked once
+/// per connection, not once per chunk (an old hub costs one probe per
+/// reconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkRoute {
+    Untried,
+    /// The route answered; `limit` is how many sessions one request may carry.
+    Available {
+        limit: usize,
+    },
+    /// The route is not there (`404`, `405`) or its answer is unreadable: the
+    /// per-session registrations are used for the rest of the connection.
+    Absent,
+    /// The server called the request malformed (`400`, a bug of this daemon,
+    /// logged as an error): per-session for the rest of the connection only;
+    /// the route is tried again on the next one.
+    Skipped,
+    /// The server answered the whole request `403`: the credential is valid
+    /// and not allowed to register. Nothing is sent to it on this connection
+    /// (no bulk request, no per-session PUT, no upload); the next connection
+    /// asks once more.
+    Forbidden,
+}
+
+/// One session the bulk request registers.
+struct BulkCandidate {
+    session_id: String,
+    outbox: OutboxState,
+    registration: DirectSessionRegistration,
+    wanted: RegistrationKey,
+    local_record: bool,
+}
+
+/// The server's answer to a bulk request.
+#[derive(Deserialize)]
+struct BulkAnswer {
+    sessions: Vec<BulkEntry>,
+}
+
+/// One session's outcome in a bulk answer.
+#[derive(Deserialize)]
+struct BulkEntry {
+    id: String,
+    outcome: String,
+    /// The handle the server gave (a `registered` entry; the per-session
+    /// answer's `handle`, which [`adopt_registered_handle`] reads).
+    #[serde(default)]
+    handle: Option<serde_json::Value>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// The limit a `413` names (`{"code": "too_many_sessions", "limit": N}`).
+fn bulk_limit_of(err: &RestClientError) -> Option<usize> {
+    let RestClientError::ServerError { status, details } = err else {
+        return None;
+    };
+    if *status != reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(&details.detail)
+        .ok()?
+        .get("limit")?
+        .as_u64()
+        .and_then(|limit| usize::try_from(limit).ok())
+}
+
+/// Register the live sessions this connection has not registered yet in as
+/// few requests as the server takes: one per `limit` sessions, in the order of
+/// `order`. What it accepts is remembered as the per-session route does
+/// ([`registration_accepted`]), so [`pay_session`] finds those registered and
+/// sends only what is left (a session the bulk route did not cover, or a
+/// server without the route).
+///
+/// Fewer than two sessions are not worth a request of their own, and a server
+/// without the route is not asked again on this connection. A failure of the
+/// whole request writes nothing (the spec), so the chunk is retried under the
+/// worker's backoff ([`Pass::Retry`]).
+#[allow(clippy::too_many_arguments)]
+async fn register_in_bulk(
     inner: &Inner,
     client: &RestClient,
     server: &str,
-    session_id: &str,
-    mut outbox: OutboxState,
-    sent: &mut Sent,
-    step: Step,
+    order: &[String],
+    live: &HashSet<String>,
+    sent: &mut HashMap<String, Sent>,
+    reported_not_owed: &mut HashSet<String>,
+    route: &mut BulkRoute,
 ) -> Pass {
+    let mut limit = match *route {
+        BulkRoute::Absent | BulkRoute::Skipped | BulkRoute::Forbidden => return Pass::Done,
+        BulkRoute::Available { limit } => limit,
+        BulkRoute::Untried => BULK_REGISTRATION_LIMIT,
+    };
+    let Some(device_id) = inner.device_id.get() else {
+        return Pass::Done;
+    };
+    let headers = origin_headers(device_id);
+    let mut candidates: Vec<BulkCandidate> = Vec::new();
+    for session_id in order.iter().filter(|session_id| live.contains(*session_id)) {
+        let Some(outbox) = outbox_of(inner, session_id, server, reported_not_owed) else {
+            continue;
+        };
+        if outbox.settled() {
+            continue;
+        }
+        let entry = sent.entry(session_id.clone()).or_default();
+        if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
+            continue;
+        }
+        // What the per-session route would meet again is left to it.
+        let Ok(prepared) = prepare_registration(inner, server, session_id, &outbox, entry).await
+        else {
+            continue;
+        };
+        let wanted = registration_key(&prepared.registration);
+        if entry.registration.as_ref() == Some(&wanted) {
+            continue;
+        }
+        candidates.push(BulkCandidate {
+            session_id: session_id.clone(),
+            outbox,
+            registration: prepared.registration,
+            wanted,
+            local_record: prepared.local_record,
+        });
+    }
+    if candidates.len() < 2 {
+        return Pass::Done;
+    }
+    // Each answered chunk is drained from the front, so the next one starts
+    // at 0 again.
+    let at = 0;
+    while at < candidates.len() {
+        let end = (at + limit).min(candidates.len());
+        let body = serde_json::json!({
+            "sessions": candidates[at..end]
+                .iter()
+                .map(|candidate| {
+                    let mut entry = serde_json::to_value(&candidate.registration)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(object) = entry.as_object_mut() {
+                        object.insert("id".to_string(), candidate.session_id.clone().into());
+                    }
+                    entry
+                })
+                .collect::<Vec<_>>(),
+        });
+        let result: Result<serde_json::Value, RestClientError> = with_timeout(
+            inner,
+            client.request_json_with_headers(
+                reqwest::Method::PUT,
+                BULK_REGISTRATION_PATH,
+                headers.clone(),
+                Some(&body),
+            ),
+        )
+        .await;
+        match result {
+            Ok(answer) => {
+                *route = BulkRoute::Available { limit };
+                let Ok(answer) = serde_json::from_value::<BulkAnswer>(answer) else {
+                    // An answer this daemon cannot read: the per-session route
+                    // registers them (nothing was remembered).
+                    warn!(server = %server, "the server's bulk registration answer is not readable");
+                    *route = BulkRoute::Absent;
+                    return Pass::Done;
+                };
+                let mut outcomes: HashMap<String, BulkEntry> =
+                    answer.sessions.into_iter().map(|entry| (entry.id.clone(), entry)).collect();
+                for candidate in candidates.drain(at..end).collect::<Vec<_>>() {
+                    let Some(entry) = outcomes.remove(&candidate.session_id) else {
+                        continue;
+                    };
+                    let BulkCandidate {
+                        session_id,
+                        mut outbox,
+                        registration,
+                        wanted,
+                        local_record,
+                    } = candidate;
+                    match entry.outcome.as_str() {
+                        "registered" => {
+                            let answer = match entry.handle {
+                                Some(handle) => serde_json::json!({ "handle": handle }),
+                                None => serde_json::json!({}),
+                            };
+                            let session_sent = sent.entry(session_id.clone()).or_default();
+                            registration_accepted(
+                                inner,
+                                server,
+                                &session_id,
+                                &mut outbox,
+                                session_sent,
+                                &registration,
+                                wanted,
+                                local_record,
+                                &answer,
+                            )
+                            .await;
+                        }
+                        "gone" => {
+                            deleted_by_server(inner, server, &session_id, outbox, "registration")
+                                .await;
+                        }
+                        "refused" => {
+                            let detail = scrubbed(&format!(
+                                "{}: {}",
+                                entry.code.as_deref().unwrap_or("refused"),
+                                entry.message.as_deref().unwrap_or("")
+                            ));
+                            registration_refused(inner, server, &session_id, outbox, detail);
+                        }
+                        other => {
+                            warn!(
+                                session_id = %session_id,
+                                server = %server,
+                                outcome = %other,
+                                "a bulk registration outcome this daemon does not know; \
+                                 the session is registered on its own"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if let Some(smaller) = bulk_limit_of(&err) {
+                    if smaller >= 1 && smaller < limit {
+                        limit = smaller;
+                        *route = BulkRoute::Available { limit };
+                        continue;
+                    }
+                    *route = BulkRoute::Absent;
+                    return Pass::Done;
+                }
+                match status_of(&err) {
+                    // No route on this hub (it predates it): each session
+                    // registers on its own for this connection, and the next
+                    // connection probes once more.
+                    Some(
+                        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                    ) => {
+                        debug!(server = %server, "no bulk registration here; registering each session");
+                        *route = BulkRoute::Absent;
+                        return Pass::Done;
+                    }
+                    // `401`: the credential is not accepted (expired): the same
+                    // as the per-session path's, which stops the pass and waits
+                    // out the backoff while the credential is renewed. Never a
+                    // fallback: it would be one failing PUT per session.
+                    Some(reqwest::StatusCode::UNAUTHORIZED) => {
+                        warn!(
+                            server = %server,
+                            error = %scrubbed_error(&err),
+                            "the bulk registration was refused for its credential; nothing was written, retrying"
+                        );
+                        return Pass::Retry;
+                    }
+                    // `403`: valid and not allowed. Retrying cannot change it
+                    // (the loop class OBS-M16 removes): nothing more is sent
+                    // on this connection, once at warn with the hub's code.
+                    // The sessions keep their outboxes, so the next connection
+                    // (or a credential change, which reconnects) tries again.
+                    Some(reqwest::StatusCode::FORBIDDEN) => {
+                        warn!(
+                            event = "upstream_bulk_registration_forbidden",
+                            server = %server,
+                            error = %scrubbed_error(&err),
+                            "the server does not let this daemon register sessions; nothing is \
+                             sent to it on this connection"
+                        );
+                        *route = BulkRoute::Forbidden;
+                        return Pass::Done;
+                    }
+                    // `400`: the request is not what the route takes (no device
+                    // id, no `sessions` array): this daemon's own bug. Say so,
+                    // register per session for this connection, and try the
+                    // route again on the next one (it is not marked absent
+                    // for good).
+                    Some(reqwest::StatusCode::BAD_REQUEST) => {
+                        tracing::error!(
+                            event = "upstream_bulk_registration_malformed",
+                            server = %server,
+                            error = %scrubbed_error(&err),
+                            "the server called the bulk registration request malformed; \
+                             registering each session on its own for this connection"
+                        );
+                        *route = BulkRoute::Skipped;
+                        return Pass::Done;
+                    }
+                    _ => {}
+                }
+                warn!(
+                    server = %server,
+                    error = %scrubbed_error(&err),
+                    "the bulk registration failed as a whole; nothing was written, retrying"
+                );
+                return retry_after(&err);
+            }
+        }
+    }
+    Pass::Done
+}
+
+/// What a registration is built from, and what the upload that follows reads.
+struct Prepared {
+    /// The session's `events.ahr`.
+    events: PathBuf,
+    /// The daemon's own recorder still runs.
+    live: bool,
+    /// The registration to send, as a daemon sends it.
+    registration: DirectSessionRegistration,
+    /// The daemon had a record of the session (else it is registered bare).
+    local_record: bool,
+}
+
+/// Read what the registration of `session_id` says: its recording up to now
+/// and the daemon's description of it. `Err` is what the pass does with the
+/// session instead (it owes nothing, or its recording is not readable yet).
+/// Shared by the per-session registration and the bulk one, so both send the
+/// same body for a session.
+async fn prepare_registration(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: &OutboxState,
+    sent: &mut Sent,
+) -> Result<Prepared, Pass> {
     // A session deleted on this machine (locally, or by a server it uploads
     // to) is not uploaded anywhere again: the origin stops uploading a
     // session it no longer holds and does not forward the deletion
@@ -1685,10 +2161,10 @@ async fn pay_session(
             inner,
             server,
             session_id,
-            outbox,
+            outbox.clone(),
             "the session was deleted on this machine".to_string(),
         );
-        return Pass::Done;
+        return Err(Pass::Done);
     }
     let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
     let live = lock(&inner.live).contains(session_id);
@@ -1699,7 +2175,7 @@ async fn pay_session(
     // a long session every half second (PMB-AREQ1, AH-MEM-CAP).
     if let Err(err) = sent.tail.catch_up(&events, len) {
         debug!(session_id = %session_id, error = %err, "the recording is not readable yet");
-        return Pass::Done;
+        return Err(Pass::Done);
     }
     sent.recorded = Some(sent.tail.lifecycle().clone());
     // A session the daemon cannot describe is still registered (AD-AREQ1),
@@ -1728,6 +2204,108 @@ async fn pay_session(
         registration.ended_at = Some(chrono::Utc::now());
     }
     let registration = registration.without_marks_unless_running();
+    Ok(Prepared {
+        events,
+        live,
+        registration,
+        local_record,
+    })
+}
+
+/// The server accepted `registration` of `session_id` (`answer` is its
+/// per-session answer, or the bulk entry's `handle` in that shape): remember
+/// it for this connection, persist that the session is registered, log it, and
+/// adopt the name the server gave (SH-AREQ3). One place for both routes.
+#[allow(clippy::too_many_arguments)]
+async fn registration_accepted(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: &mut OutboxState,
+    sent: &mut Sent,
+    registration: &DirectSessionRegistration,
+    wanted: RegistrationKey,
+    local_record: bool,
+    answer: &serde_json::Value,
+) {
+    sent.registration = Some(wanted);
+    if !outbox.registered {
+        outbox.registered = true;
+        if let Err(err) = write_outbox(&inner.recordings_dir, session_id, server, outbox) {
+            warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
+        }
+    }
+    let recovered = std::mem::take(&mut sent.registration_failing);
+    log_registered(session_id, server, registration, local_record, recovered);
+    log_owed_registered(inner, session_id, server);
+    // SH-AREQ3: the name the server gave the session, when it is another one,
+    // becomes its name here; the next registration (with every server)
+    // carries it.
+    adopt_registered_handle(
+        inner.local.as_ref(),
+        session_id,
+        server,
+        registration,
+        answer,
+    )
+    .await;
+}
+
+/// The first registration `server` accepted for `session_id` since it became
+/// owed: how long that took, at INFO (G1: a session owed while a backlog
+/// uploaded waited for all of it).
+fn log_owed_registered(inner: &Inner, session_id: &str, server: &str) {
+    let owed_at = lock(&inner.owed_at).remove(&(session_id.to_string(), server.to_string()));
+    if let Some(owed_at) = owed_at {
+        info!(
+            event = "upstream_session_owed_registered",
+            session_id = %session_id,
+            server = %server,
+            latency_ms = owed_at.elapsed().as_millis() as u64,
+            "the server registered the session this long after it became owed"
+        );
+    }
+}
+
+/// The server refused the registration of `session_id` for good (`400`,
+/// `403`, `409`, or a bulk entry's `refused`): its upload there ends.
+fn registration_refused(
+    inner: &Inner,
+    server: &str,
+    session_id: &str,
+    outbox: OutboxState,
+    detail: String,
+) {
+    give_up(
+        inner,
+        server,
+        session_id,
+        outbox,
+        format!("registration refused: {detail}"),
+    );
+}
+
+/// Pay what `session_id` owes `server`, as far as possible now.
+#[allow(clippy::too_many_arguments)]
+async fn pay_session(
+    inner: &Inner,
+    client: &RestClient,
+    server: &str,
+    session_id: &str,
+    mut outbox: OutboxState,
+    sent: &mut Sent,
+    step: Step,
+    owed_seen: u64,
+) -> Pass {
+    let Prepared {
+        events,
+        live,
+        registration,
+        local_record,
+    } = match prepare_registration(inner, server, session_id, &outbox, sent).await {
+        Ok(prepared) => prepared,
+        Err(pass) => return pass,
+    };
     let Some(device_id) = inner.device_id.get() else {
         return Pass::Retry;
     };
@@ -1750,25 +2328,15 @@ async fn pay_session(
         .await;
         match result {
             Ok(answer) => {
-                sent.registration = Some(wanted);
-                if !outbox.registered {
-                    outbox.registered = true;
-                    if let Err(err) =
-                        write_outbox(&inner.recordings_dir, session_id, server, &outbox)
-                    {
-                        warn!(session_id = %session_id, server = %server, error = %err, "cannot persist the upload state");
-                    }
-                }
-                let recovered = std::mem::take(&mut sent.registration_failing);
-                log_registered(session_id, server, &registration, local_record, recovered);
-                // SH-AREQ3: the name the server gave the session, when it is
-                // another one, becomes its name here; the next registration
-                // (with every server) carries it.
-                adopt_registered_handle(
-                    inner.local.as_ref(),
-                    session_id,
+                registration_accepted(
+                    inner,
                     server,
+                    session_id,
+                    &mut outbox,
+                    sent,
                     &registration,
+                    wanted,
+                    local_record,
                     &answer,
                 )
                 .await;
@@ -1777,13 +2345,7 @@ async fn pay_session(
                 return deleted_by_server(inner, server, session_id, outbox, "registration").await;
             }
             Err(err) if is_refusal(&err) => {
-                give_up(
-                    inner,
-                    server,
-                    session_id,
-                    outbox,
-                    format!("registration refused: {}", scrubbed_error(&err)),
-                );
+                registration_refused(inner, server, session_id, outbox, scrubbed_error(&err));
                 return Pass::Done;
             }
             Err(err) => {
@@ -1805,9 +2367,21 @@ async fn pay_session(
     }
 
     // Step 1: upload the records past the server's acknowledgement, a batch
-    // at a time, each read from the blocks that hold it.
+    // at a time, each read from the blocks that hold it; at most
+    // `upload_batches_per_pass` of them, and none after another session
+    // became owed (G1 f2). At least one is sent, so every pass advances.
     let total = sent.tail.records();
+    let mut appends = 0usize;
     while outbox.acked < total {
+        if appends > 0 {
+            if inner.owed.load(std::sync::atomic::Ordering::SeqCst) != owed_seen {
+                return Pass::MoreOwed { newly_owed: true };
+            }
+            if appends >= inner.config.upload_batches_per_pass {
+                return Pass::MoreOwed { newly_owed: false };
+            }
+        }
+        appends += 1;
         let start = outbox.acked;
         let end = start.saturating_add(inner.config.batch_records as u64).min(total);
         let batch = match sent.tail.read(&events, start, end) {
@@ -2520,6 +3094,23 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::StopManager {
+            id,
+            session_id,
+            item_id,
+        } => {
+            // A stop decides who may deliver to the session, as a claim does,
+            // so it follows the claim's rule: only for a session this machine
+            // sends to this server.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "stop manager", async move {
+                prompt_for_server(sent_there, async move {
+                    local.stop_manager(&session_id, &item_id).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2551,9 +3142,10 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem` or
-/// `releaseClaim` (specs/REST-Service/API.md, daemon-channel kinds `prompt`,
-/// `managerDecision`, `claimItem` and `releaseClaim`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
+/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
+/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
+/// `stopManager`): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
@@ -3235,6 +3827,26 @@ impl LocalSessions for AppStateLocalSessions {
             claimant,
         )
         .await))
+        .await
+    }
+
+    /// A relayed stop, as this machine's own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// that presents no credential, in its own claims (specs/REST-Service/API.md
+    /// § Stop the Manager's activity on an item).
+    async fn stop_manager(&self, session_id: &str, item_id: &str) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::inbox::stop_inbox_item_manager_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                item_id,
+            )
+            .await,
+        ))
         .await
     }
 

@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# scripts/verify-windows-msi-authenticode.sh, the Linux-side signature check
+# the release's publish job runs on the Windows MSIs before computing their
+# SHA256SUMS, and republish_tag runs on a tag's MSIs before re-uploading them
+# (BPP-M2u row (h); specs/Packaging.md, "Code Signing"): `osslsigncode verify`
+# must confirm the signature (a chain to the given roots, the digest of the
+# bytes), the signer's O= and a verified timestamp.
+#
+# Cases: a valid, timestamped signature by O=Schelling Point Labs Inc passes;
+# an unsigned file, a file changed after signing, a signature by another O=, a
+# signature without a timestamp, and a chain to a root that is not trusted each
+# fail with their reason; one bad file among good ones fails the run; the
+# organization defaults to install/install.ps1's $AhPublisherOrganization.
+#
+# Not a mock: the certificates are made here with openssl (a test root, a
+# code-signing leaf, a timestamping certificate) and the files are signed with
+# the real osslsigncode, timestamped by its built-in test TSA (-TSA-certs), so
+# the verifier reads real Authenticode signatures. The fixture is a signed
+# PowerShell script rather than an MSI because no tool here can write an MSI
+# from scratch; osslsigncode verifies both through the same PKCS#7 path, and
+# the release dry run that signs verifies real MSIs.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+verify="${root}/scripts/verify-windows-msi-authenticode.sh"
+for tool in openssl osslsigncode; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "FAIL: $tool is not on PATH (run inside the dev shell: nix develop -c $0)"
+    exit 1
+  fi
+done
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+fails=0
+checks=0
+ok() {
+  checks=$((checks + 1))
+  if eval "$2"; then echo "ok: $1"; else
+    echo "FAIL: $1"
+    fails=$((fails + 1))
+  fi
+}
+
+cd "$work" || exit 1
+# root CN, then sign a leaf for SUBJECT with EKU list into <name>.pem/.key
+mkroot() { # mkroot NAME CN
+  openssl req -x509 -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.pem" -days 3650 -subj "/CN=$2" \
+    -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" 2>/dev/null
+}
+mkleaf() { # mkleaf NAME ROOT SUBJECT EKU
+  openssl req -newkey rsa:2048 -nodes -keyout "$1.key" -out "$1.csr" -subj "$3" 2>/dev/null
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\n' "$4" >"$1.ext"
+  openssl x509 -req -in "$1.csr" -CA "$2.pem" -CAkey "$2.key" -CAcreateserial -out "$1.pem" -days 365 -extfile "$1.ext" 2>/dev/null
+}
+mkroot root "M2U Test Root"
+mkroot other "M2U Untrusted Root"
+mkleaf leaf root "/C=US/O=Schelling Point Labs Inc/CN=Schelling Point Labs Inc" "codeSigning"
+mkleaf foreign root "/C=US/O=Someone Else LLC/CN=Someone Else LLC" "codeSigning"
+mkleaf stranger other "/C=US/O=Schelling Point Labs Inc/CN=Schelling Point Labs Inc" "codeSigning"
+mkleaf tsa root "/CN=M2U Test TSA" "critical,timeStamping"
+cat tsa.pem root.pem >tsa-chain.pem
+printf 'Write-Output "Agent Harbor"\r\n' >plain.ps1
+
+sign() { # sign LEAF OUT [notimestamp]
+  local ts=(-TSA-certs tsa-chain.pem -TSA-key tsa.key)
+  [[ "${3:-}" == notimestamp ]] && ts=()
+  osslsigncode sign -certs "$1.pem" -key "$1.key" -h sha256 "${ts[@]}" -in plain.ps1 -out "$2" >/dev/null 2>&1
+}
+sign leaf good.ps1
+sign leaf good2.ps1
+sign foreign foreign.ps1
+sign stranger stranger.ps1
+sign leaf nots.ps1 notimestamp
+sed 's/Agent Harbor/Agent Harbxr/' good.ps1 >tampered.ps1
+
+run() { bash "$verify" --ca-file root.pem "$@" >out.log 2>&1; }
+
+run good.ps1
+rc=$?
+ok "valid, timestamped, our O=: passes" '[[ $rc -eq 0 ]] && grep -q "^ok: good.ps1" out.log'
+run plain.ps1
+rc=$?
+ok "unsigned: fails" '[[ $rc -ne 0 ]] && grep -q "^FAIL: plain.ps1: .*not verified" out.log'
+run tampered.ps1
+rc=$?
+ok "changed after signing: fails" '[[ $rc -ne 0 ]] && grep -q "^FAIL: tampered.ps1: .*not verified" out.log'
+run foreign.ps1
+rc=$?
+ok "another publisher: fails, naming its O=" '[[ $rc -ne 0 ]] && grep -q "^FAIL: foreign.ps1: signed by O=Someone Else LLC" out.log'
+run nots.ps1
+rc=$?
+ok "no timestamp: fails" '[[ $rc -ne 0 ]] && grep -q "^FAIL: nots.ps1: .*no verified timestamp" out.log'
+run stranger.ps1
+rc=$?
+ok "a chain to an untrusted root: fails" '[[ $rc -ne 0 ]] && grep -q "^FAIL: stranger.ps1" out.log'
+run good.ps1 foreign.ps1 good2.ps1
+rc=$?
+ok "one bad file among good ones fails the run, every file is reported" \
+  '[[ $rc -ne 0 ]] && grep -q "^ok: good.ps1" out.log && grep -q "^ok: good2.ps1" out.log && grep -q "^FAIL: foreign.ps1" out.log'
+run --organization "Someone Else LLC" foreign.ps1
+rc=$?
+ok "--organization changes the expected O=" '[[ $rc -eq 0 ]]'
+run
+rc=$?
+ok "no file: usage error" '[[ $rc -eq 2 ]]'
+bash "$verify" good.ps1 >out.log 2>&1
+rc=$?
+ok "--ca-file is required" '[[ $rc -eq 2 ]]'
+run --if-signed plain.ps1 a-copy-of-plain.ps1
+rc=$?
+ok "--if-signed with no signed file: exit 3, says so" '[[ $rc -eq 3 ]] && grep -q "^unsigned: " out.log'
+cp plain.ps1 a-copy-of-plain.ps1
+run --if-signed plain.ps1 a-copy-of-plain.ps1
+rc=$?
+ok "--if-signed with no signed file: exit 3" '[[ $rc -eq 3 ]]'
+run --if-signed good.ps1 plain.ps1
+rc=$?
+ok "--if-signed with a signed file: every file is checked, the unsigned one fails" '[[ $rc -eq 1 ]] && grep -q "^FAIL: plain.ps1" out.log'
+run --if-signed good.ps1
+rc=$?
+ok "--if-signed with good files: passes" '[[ $rc -eq 0 ]]'
+ps1_org="$(sed -n "s/^ *\$AhPublisherOrganization = '\(.*\)'\$/\1/p" "${root}/install/install.ps1")"
+sh_org="$(sed -n 's/^DEFAULT_ORGANIZATION="\(.*\)"$/\1/p' "$verify")"
+ok "the default organization is install.ps1's" '[[ -n "$ps1_org" && "$ps1_org" == "$sh_org" ]]'
+
+if [[ $fails -ne 0 ]]; then
+  echo "FAILED: ${fails} of ${checks} checks failed"
+  exit 1
+fi
+echo "ok: ${checks} checks"

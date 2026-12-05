@@ -353,3 +353,49 @@ async fn delivering_here_refuses_an_attribution_a_local_caller_may_not_assert() 
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(opened.requests.try_recv().is_err());
 }
+
+/// FM25 S7 (B35): the origin takes a relayed prompt as the user's send, since
+/// neither the reverse stream nor the fleet connection says who sent it
+/// (`specs/REST-Service/API.md` § Claim an inbox item, "The user's send
+/// wins"). Before it is delivered, the Manager's claim on the session's item
+/// at the origin ends and the session's evaluations there are cancelled,
+/// whatever the delivery then comes to (review of FM25 S7).
+#[tokio::test]
+async fn delivering_here_ends_the_managers_claim_as_the_users_send() {
+    let mut log = TestLog::new("here-user-wins");
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_direct_session(dir.path()).await;
+    let claims = state.config.inbox_claims.clone();
+    let item = format!("{SESSION}@1793826000000");
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+    claims
+        .claim(&item, "evaluation-scheduler:hub", now_ms)
+        .expect("the Manager claims the item");
+    let mut cancelled = claims.cancellations();
+
+    let outcome = sessions::prompt_session_here(
+        &TenantContext::default(),
+        &RequestPrincipal(None),
+        &state,
+        SESSION.to_string(),
+        request("the user's answer", Some("here-op-3")),
+    )
+    .await;
+    log.record(format!(
+        "outcome: {:?}",
+        outcome.as_ref().map(|json| &json.0)
+    ));
+    let holder = claims.holder(&item, now_ms).map(|claim| claim.claimant);
+    log.record(format!("holder after the relayed prompt: {holder:?}"));
+    assert_ne!(
+        holder.as_deref(),
+        Some("evaluation-scheduler:hub"),
+        "the relayed prompt ends the Manager's claim at the origin; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        cancelled.try_recv().as_deref(),
+        Ok(SESSION),
+        "the session's evaluations at the origin are cancelled"
+    );
+}

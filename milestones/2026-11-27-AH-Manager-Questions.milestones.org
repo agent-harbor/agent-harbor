@@ -134,6 +134,25 @@
     - The prompt assembly tests (no unfilled placeholder, a stable cache prefix)
       and the Layer 4 scenarios: an answered, a reframed and a passed-on question.
 
+** MQ4b: The Draft answer's session status and the operator's recent answers
+   :PROPERTIES:
+   :status: planned
+   :depends_on: MQ4
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Two =DecisionContext= fields in =crates/ah-manager-agent=: the asking
+          session's =ah session status=, and the operator's recent answers to
+          that session from the feedback store, each read from its real source.
+    - [ ] Their lines in =ah-lib/agents/manager/Draft-Answer.md=
+          (Manager-Agent-Invocations.md § Draft answer lists both), and the
+          unfilled-placeholder guard covering them.
+
+*** Verification
+    - Prompt-assembly tests: every placeholder filled, the cache prefix stable;
+      a test that each field is read from its source, not invented.
+
 ** MQ5: Related options in feedback requests
    :PROPERTIES:
    :status: planned
@@ -142,9 +161,9 @@
    :END:
 
 *** Deliverables
-    - [ ] Agent-Feedback.md § Related options.
-    - [ ] The server's =requires= check at create and at respond.
-    - [ ] The WebUI rendering (tree, matrix, disabled with the reason), its stories
+    - [x] Agent-Feedback.md § Related options.
+    - [x] The server's =requires= check at create and at respond.
+    - [x] The WebUI rendering (tree, matrix, disabled with the reason), its stories
           and component tests; the CLI's numbered form.
 
 *** Verification
@@ -177,7 +196,7 @@
    :END:
 
 *** Deliverables
-    - [ ] The task page holds a terminal model and an LLM-traffic model per
+    - [x] The task page holds a terminal model and an LLM-traffic model per
           session, not only for the focused one, so the column can show the
           Manager's TUI and LLM views while the asker's viewer is in the
           reframed question (TDP-AREQ26), in place of "Open the Manager".

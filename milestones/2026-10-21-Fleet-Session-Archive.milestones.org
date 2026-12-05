@@ -5833,6 +5833,11 @@ the archived resume).
   needs a host with an enrolled vault; gpu-server-002 has none (=no vault
   on this device=). On vault hosts =home-switch= runs the pull and logs
   =credentials pulled from macbook-2012= or =FAILED=.
+  — 2026-12-01 (later): pending on agent-upgrades' rollout of the client
+  pin (operator, relayed by fsa-mgr). No host's
+  =~/.local/state/agent-harbor/credentials-pull.log= has an entry after the
+  hub's 00:54 restart yet, so the check runs once a vault host's
+  =home-switch= has pulled against the upgraded hub.
 - [x] The session index on FTS5 (operator decision 2026-11-25): coding
   sessions and chat history in one FTS index on both backends, index
   features configurable, identifier parts indexed (Encrypted-Chat-History-Database.md
@@ -5887,6 +5892,31 @@ the archived resume).
   server's session counts reconcile with the host's store census, with
   exclusions accounted for. The reconciliation table and the stored size
   against the native size go in Implementation Details.
+  — 2026-12-01 (status): the server side of the reconciliation is
+  =ah server import-census --db-path <daemon.sqlite> [--json]= (operator
+  decision 2026-12-01: a read-only command, no REST route): imported
+  sessions and native bytes per =org_id=, =origin_node=, =origin_host= and
+  =agent=, opening the file read-only and keyed as =backup-database= does
+  (Fleet-Session-Archive.md §3 "The server's census of imports").
+  agent-upgrades runs it on the hub once a hub pin carries it. Pending
+  outside this milestone's code: the Macs (m1, m3, m4) reach no hub from
+  the hourly import ("No route to host", macOS Local Network privacy,
+  =issues/2026-12-01-the-macos-hourly-session-import-cannot-reach-the-hub-no-route-to-host.org=),
+  routed to agent-upgrades; the Macs stay on the hub's LAN name (operator,
+  2026-12-01). The hub's bulk failures under the fleet's backfill:
+  =issues/2026-12-01-fleet-session-imports-fail-by-the-thousand-with-transport-errors-and-pool-timeouts-on-the-hub.org=.
+  — 2026-12-05 (status): the deferred finalize landed on =agents=
+  (01f6336c4c7e; Fleet-Session-Archive.md §3 step 5 and §4): a session
+  whose native file changed in the last 6 h is uploaded unfinalized, and
+  =ah session import --count= reports it as =growing= (finalize deferred),
+  its own class in the totals, per agent and in the table (schema still
+  =ah.session-import-count.v1=; =local= is now the sum of five classes).
+  The reconciliation counts =growing= as its own class and subtracts it
+  from the host's missing sessions; a session is =growing= only when its
+  deferred record matches the server's =acknowledged_seq=, converter,
+  =native_len= and =sha256=. The fleet's hourly import is paused by
+  operator decision (dotfiles 2c148ba) until hub hff17 is verified, so the
+  backfill resumes only after that.
 
 *** Verification
 - test_name: ah session import --upload --all --dry-run
@@ -5913,10 +5943,10 @@ dry run (=ah session import --upload --all --dry-run --server macbook-2012
 The two =would-upload= are sessions changed after the last hourly run;
 the next run takes them. A dry run contacts no server (=unchanged= is the
 host's own per-file state), so this is the host side of the
-reconciliation. Open: the server side, the hub's =imported_sessions= count
-per origin, which no route or command reports today (put to fsa-mgr
-2026-12-01: a read-only count on the hub, or a reconcile mode in =ah
-session import=); and the other hosts' dry runs.
+reconciliation. The server side is =ah server import-census= (built
+2026-12-01, operator decision: a read-only command, no route), which
+agent-upgrades runs on the hub once a hub pin carries it; then the rows of
+this host's =origin_node= reconcile against the table above.
 
 *2026-10-29, gpu-server-002: no session left =unconvertible=.* A dry run
 (=ah session import --upload --dry-run --all --server hms --json=) of the
@@ -7594,3 +7624,32 @@ integrating session runs; not committed).*
 - test_name: ah search --sessions https://github.com/metacraft-labs/infra/pull/1917 --server macbook-2012
   description: Returns m3:7e1ec050 (creator) and high-mem-server:9c88e054 (closer); the 50-PR comparison table in Implementation Details shows every baseline creator and closer found, or the difference explained
   status: pending
+
+*** Implementation Details
+*2026-12-03, gpu-server-002: the baseline* (operator go-ahead relayed by
+fsa-mgr, read-only, no transcript content kept outside the stores). In
+=~/.local/state/fsa/baseline/= on gpu-server-002:
+- =census.tsv=: =fleet-session-search census= (open PRs and PRs closed
+  without merging, 120 days), 437 PRs.
+- =sample.tsv= and =sample.method=: the 50 PRs, the seven pilot PRs of the
+  dotfiles' =docs/unmerged-pr-triage.md= (none of them is in the census
+  window any more, so they are added by URL) plus 22 open and 21 closed
+  PRs created 2026-10-01..2026-11-25, drawn with a fixed seed.
+- =find/<owner>-<repo>-<n>.tsv=: =fleet-session-search find= for each, over
+  every POSIX and Windows host (this host as =local=), with the operator's
+  forwarded SSH agent (m1, m3, m4 and nixos-ci-bare-002 accept no other
+  key; a first run without it reported them unreachable and is kept aside
+  as =find-incomplete-no-agent/=).
+- =baseline-summary.tsv=: per PR, rows, non-triage rows and the hosts of
+  =LINKED=/=CREATED= sessions. 41 of the 50 have a creator candidate; nine
+  have none (agent-harbor#640, #643, #646, blocktracer#104,
+  devops-modules#847, infra#2032, infra#2435, isonim-tui#12, dotfiles#5);
+  for #643 the pilot already found only later readers.
+- infra#1917 matches the pilot and the Verification entry: creator
+  =m3:7e1ec050= (=LINKED= 1 s after creation), closer
+  =high-mem-server:9c88e054= (=LINKED= at the close).
+
+Gaps: eli-gpu-laptop was unreachable throughout, and m4 for 32 of the 50
+(=m4-rerun.list=; m4 itself stopped answering ssh during the run).
+=rerun-m4.sh= fills m4's rows in once it answers. The comparison with
+=ah search --sessions= waits for FSA8's backfill.

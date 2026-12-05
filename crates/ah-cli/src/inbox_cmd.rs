@@ -132,14 +132,23 @@ pub fn plan_answer(items: &[InboxItem], item_id: &str, text: &str) -> Result<Inb
 }
 
 /// `ah inbox approve`: the route and body that allow `item_id`'s permission
-/// gate (a held agent question whose options are permission kinds; the inbox
-/// lists no sudo or domain approval, which have their own routes). An approval request (AREQ) and a budget approval are the operator's
-/// decisions and are refused here, before anything is sent.
+/// gate (a held agent question whose options are permission kinds). An
+/// approval request, a budget approval, a security approval (a sudo or egress
+/// gate, decided through its own route), an AREQ approval and an interactive
+/// command are a person's decisions and are refused here, before anything is
+/// sent.
 pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
     let item = find_item(items, item_id)?;
     match item.kind {
         InboxItemKind::PermissionGate => {}
-        InboxItemKind::ApprovalRequest | InboxItemKind::BudgetApprovalRequired => anyhow::bail!(
+        InboxItemKind::SecurityApproval => anyhow::bail!(
+            "inbox item {item_id} is a security_approval (a sudo or egress gate): decide it through \
+             the gate's route, POST /api/v1/sessions/{{id}}/sudo-approvals/{{requestId}}/decision \
+             or …/domain-approvals/{{requestId}}/decision, or on the session's page"
+        ),
+        InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AreqApproval => anyhow::bail!(
             "inbox item {item_id} is a {} (an approval request): the operator decides those, `ah inbox approve` only allows a session's permission gate",
             kind_name(item.kind)
         ),
@@ -192,7 +201,8 @@ pub struct InboxListArgs {
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
     /// permission_gate, login_request, approval_request, async_feedback,
-    /// budget_approval_required, browser_handoff
+    /// budget_approval_required, security_approval, areq_approval,
+    /// interactive_command, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
 }
@@ -219,7 +229,8 @@ fn parse_kind(value: &str) -> Result<ListKind, String> {
             format!(
                 "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
                  permission_gate, login_request, approval_request, async_feedback, \
-                 budget_approval_required or browser_handoff"
+                 budget_approval_required, security_approval, areq_approval, \
+                 interactive_command or browser_handoff"
             )
         })
 }
@@ -548,6 +559,14 @@ pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
             let first = question.lines().next().unwrap_or_default();
             lines.push(format!("    ? {first}"));
         }
+        // The session's consent to the Manager, when the item carries it
+        // (G4: the operator could not tell a consenting session's item apart).
+        if let Some(manager) = &item.manager {
+            lines.push(format!(
+                "    manager: {}",
+                crate::session_cmd::format_manager_consent(manager)
+            ));
+        }
     }
     lines
 }
@@ -561,6 +580,9 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
         InboxItemKind::BudgetApprovalRequired => "budget approval",
+        InboxItemKind::SecurityApproval => "security approval",
+        InboxItemKind::AreqApproval => "AREQ approval",
+        InboxItemKind::InteractiveCommand => "interactive command",
     }
 }
 
@@ -678,6 +700,67 @@ mod tests {
         assert_eq!(json["kind"], BROWSER_HANDOFF_KIND);
         assert_eq!(json["session"]["id"], "session-1");
         assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
+    }
+
+    /// G4 of the Bridge Manager step-0 smoke (2026-12-04): two waiting
+    /// questions, one from a session that consented to the Manager and one
+    /// from a session that did not, listed identically. An item that
+    /// carries its session's `manager` block (`InboxItem.manager`) gets an
+    /// indented `manager:` line after its question, in the words of `ah
+    /// session show`; an item without one (no consent, or a fleet item a
+    /// hub's inbox does not annotate) gets none.
+    ///
+    /// Fails if the consenting item has no line or a wrong one, or the other
+    /// item gets one.
+    #[test]
+    fn a_consenting_sessions_item_says_what_the_manager_may_answer() {
+        use ah_rest_api_contract::{InboxSessionSummary, ManagerRequest};
+        let item = |id: &str, position: u32, manager: Option<ManagerRequest>| InboxItem {
+            id: id.to_string(),
+            kind: InboxItemKind::BlockedQuestion,
+            session: InboxSessionSummary {
+                id: format!("session-{id}"),
+                title: Some("a worker".to_string()),
+                host: None,
+                agent: ah_domain_types::AgentSoftware::Claude,
+                status: ah_rest_api_contract::SessionStatus::Running,
+                handle: None,
+                label: String::new(),
+            },
+            priority: ah_domain_types::SessionPriority::Normal,
+            effective_priority: ah_domain_types::SessionPriority::Normal,
+            boost: None,
+            position,
+            explanation: "Normal priority".to_string(),
+            entered_at: chrono::Utc::now(),
+            question: Some("Which color?".to_string()),
+            cache_warmth: None,
+            budget: None,
+            server: None,
+            request_id: None,
+            manager,
+            manager_role: None,
+            manager_composing: None,
+            security: None,
+            areq: None,
+            command: None,
+            last_message: None,
+            manager_disposition: None,
+        };
+        let consenting = item(
+            "a",
+            1,
+            Some(ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                ..ManagerRequest::default()
+            }),
+        );
+        let lines = list_lines(&[consenting, item("b", 2, None)]);
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(lines[1], "    ? Which color?", "{lines:#?}");
+        assert_eq!(lines[2], "    manager: may answer questions", "{lines:#?}");
+        assert!(lines[3].contains("session-b"), "{lines:#?}");
+        assert_eq!(lines[4], "    ? Which color?", "{lines:#?}");
     }
 
     #[test]

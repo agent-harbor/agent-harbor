@@ -126,7 +126,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                         >
                           <button
                             type="button"
-                            class="w-full text-left focus-visible:ring-2 focus-visible:ring-brand-primary"
+                            class="w-full text-left focus-ring"
                             aria-pressed={isSelected('role', role.id)}
                             onClick={() => props.onSelect({ kind: 'role', id: role.id })}
                           >
@@ -171,7 +171,7 @@ export const OrgTopologyGraph = (props: OrgTopologyGraphProps) => {
                                   <li>
                                     <button
                                       type="button"
-                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-visible:ring-2 focus-visible:ring-brand-primary"
+                                      class="rounded-full border border-bdr-subtle px-2 py-0.5 text-xs text-secondary hover:text-heading focus-ring"
                                       classList={{
                                         'bg-brand-primary/20 text-heading': isSelected(
                                           'person',

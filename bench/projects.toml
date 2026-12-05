@@ -261,7 +261,7 @@ description = "Self-host: build + test agentharborfs-core under AH's sandbox; ex
 
 # Full workspace build + test suite — the canonical end-to-end self-hosting
 # benchmark. Runs `just test-rust`, which compiles all rust test binaries
-# through scripts/run-test-suite.sh (cgroup memory limits, worktree-specific
+# through scripts/run-test-suite.sh (the RunQuota lease, worktree-specific
 # tmux sockets), then executes the entire workspace test suite via nextest.
 #
 # Expected runtime: 30–60 minutes per cold run (10–20 min compile + 20–40 min

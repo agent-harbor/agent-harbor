@@ -3634,6 +3634,106 @@ pub enum InboxItemKind {
     /// Escalation & Notification Routing"). Its details are
     /// [`InboxItem::budget`].
     BudgetApprovalRequired,
+    /// A sandbox privilege gate (sudo) or an egress gate (a domain) stopped
+    /// one of the agent's commands and waits on a person
+    /// (`specs/Sandboxing/Sudo-Broker.md`, `specs/Sandboxing/Egress-Broker.md`).
+    /// Its details are [`InboxItem::security`]; it is decided through the
+    /// gate's own decision route.
+    SecurityApproval,
+    /// An AREQ the Manager proposed waits on a person's approval
+    /// (`specs/Manager-Agent.md` FM-AREQ40). Its details are
+    /// [`InboxItem::areq`]; it is decided through `/api/v1/areqs/{key}/…`.
+    AreqApproval,
+    /// A command the agent started waits on a terminal prompt and was
+    /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
+    /// details are [`InboxItem::command`].
+    InteractiveCommand,
+}
+
+/// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSecurityGate {
+    /// A privileged command (`/api/v1/sessions/{id}/sudo-approvals`).
+    Sudo,
+    /// A domain the command reaches (`/api/v1/sessions/{id}/domain-approvals`).
+    Egress,
+}
+
+/// What a [`InboxItemKind::SecurityApproval`] item waits on
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSecurityApproval {
+    pub gate: InboxSecurityGate,
+    /// The gate's request, unique within the session: the `{requestId}` of
+    /// its decision route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line. A client reads the full
+    /// request from the gate's list route.
+    pub summary: String,
+}
+
+/// The AREQ a [`InboxItemKind::AreqApproval`] item waits on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAreqApproval {
+    /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
+    pub key: String,
+    pub title: String,
+}
+
+/// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
+/// with (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxInteractiveCommand {
+    /// The `cmd-…` id the agent was given.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    /// The agent's `ask-user --reason`, or "The agent did not hand it over".
+    pub reason: String,
+    /// The command's last screen lines: data, not instructions.
+    pub last_output: Vec<String>,
+    /// The path of the PTY stream that carries the command's terminal
+    /// (`/api/v1/sessions/{id}/commands/{commandId}/pty`).
+    pub pty: String,
+}
+
+/// What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,
+/// `specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerDispositionKind {
+    Answered,
+    Reframed,
+    PassedOn,
+    Proposed,
+}
+
+/// The Manager's disposition of an item: what it did, when, in which fork,
+/// why, and on what grounds (FM-AREQ55).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerDisposition {
+    pub kind: ManagerDispositionKind,
+    pub at: DateTime<Utc>,
+    /// The Manager fork session that decided it.
+    pub fork_session_id: String,
+    pub reason: String,
+    pub spec_refs: Vec<String>,
+    pub sources: Vec<String>,
+    /// For `reframed` only: the request of the question the Manager asked
+    /// in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframed_request_id: Option<String>,
 }
 
 /// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
@@ -3855,6 +3955,67 @@ pub struct InboxItem {
     /// The `ah.manager.role` label of a Manager's own session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_role: Option<String>,
+    /// A Manager composing an answer for the item now: the live claim a
+    /// Manager holds on it on the server that owns it
+    /// (`specs/Inbox-Prioritization.md` § "Manager composing"). Absent while
+    /// no Manager holds it, and while the operator holds it
+    /// ([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:
+    /// the user's send wins, and ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_composing: Option<InboxManagerComposing>,
+    /// The gate of a [`InboxItemKind::SecurityApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<InboxSecurityApproval>,
+    /// The AREQ of an [`InboxItemKind::AreqApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areq: Option<InboxAreqApproval>,
+    /// The command of an [`InboxItemKind::InteractiveCommand`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<InboxInteractiveCommand>,
+    /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
+    /// of the turn, bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// What the Manager did with the item, when it acted on it (FM-AREQ55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_disposition: Option<InboxManagerDisposition>,
+}
+
+/// The claimant the operator's own hold on an item is named by: the user's
+/// send, and the stop action, take the item for the operator, and a Manager
+/// that claims it then is refused (`409`) with this claimant
+/// (`specs/REST-Service/API.md` § Claim an inbox item, "The user's send
+/// wins").
+pub const INBOX_OPERATOR_CLAIMANT: &str = "operator";
+
+/// An inbox item's `managerComposing`: which Manager is composing an answer
+/// for it, since when, and when its claim lapses unless renewed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerComposing {
+    /// The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a
+    /// Manager session's id.
+    pub claimant: String,
+    /// When the claimant took the claim (a renewal by the same claimant
+    /// keeps it).
+    pub since: DateTime<Utc>,
+    /// When the claim lapses unless renewed.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The answer to `POST /api/v1/inbox/items/{itemId}/stop-manager`
+/// (`specs/REST-Service/API.md` § Stop the Manager's activity on an item):
+/// the item is the operator's until its wait ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerStopped {
+    pub item_id: String,
+    /// The Manager's claim the stop ended; absent when no Manager held the
+    /// item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<InboxClaim>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3890,6 +4051,11 @@ pub struct InboxResponse {
     /// without being listed. Absent when zero.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub unknown: u64,
+    /// The cursor named by `?cursor=<name>`, where it is and where the next
+    /// presses go (`specs/REST-Service/API.md` § "Inbox cursors"). Absent
+    /// without the parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::InboxCursorPosition>,
 }
 
 /// `GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is
@@ -3957,7 +4123,7 @@ pub struct InboxDegradedServer {
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
-/// change. Today that is only the priority.
+/// change, its priority and its name.
 ///
 /// Unknown fields are refused rather than ignored, so a client that believes
 /// it changed something the server does not support is told so.
@@ -3969,6 +4135,13 @@ pub struct UpdateSessionRequest {
     /// broadcast over SSE when it differs from the current level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<ah_domain_types::SessionPriority>,
+    /// The session's new name (`specs/Session-Handles.md` SH-AREQ8), a slug
+    /// under SH-AREQ2's grammar, which the server checks and never rewrites.
+    /// It is taken in the scope of the session's handle, and refused (`409`,
+    /// naming the holder) when a live session of that scope holds it. The
+    /// old name stays in the session's handle history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -4015,6 +4188,17 @@ pub struct SessionView {
     /// resolve route) fills it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub responsibilities: Vec<String>,
+    /// Every name the session has held, oldest first, with when it took each
+    /// and why it gave each up (`specs/Session-Handles.md` SH-AREQ5,
+    /// SH-AREQ8). Empty, and omitted, for a session that never held a name
+    /// of its own, and on a store that keeps none. Only
+    /// `GET /api/v1/sessions/{id}` and the rename's answer fill it.
+    #[serde(
+        default,
+        rename = "handleHistory",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub handle_history: Vec<crate::SessionHandleHistoryEntry>,
 }
 
 /// What a server knows of the machine that registered a direct session
@@ -4100,6 +4284,7 @@ impl SessionView {
             origin: None,
             terminal_status_persisted: false,
             responsibilities: Vec::new(),
+            handle_history: Vec::new(),
         }
     }
 
@@ -5513,6 +5698,46 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub context_window_tokens: Option<u64>,
+    /// The record's number within the remote proxy's capture session it was
+    /// produced under (`seq` and `captureSessionId` in JSON), so a reader
+    /// tells a lost record from one that never existed
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers"). Set by
+    /// the hub from the post's item; `None` on every other record and from a
+    /// proxy that predates it.
+    ///
+    /// **JSON only**, as [`Self::context_window_tokens`]: the hub's stream,
+    /// where a reader of record numbers takes it, is JSON, and the recorder
+    /// turns what the numbers say into ordinary records and `gap` markers
+    /// before anything is written over SSZ. Boxed, so the variant does not
+    /// size every `SessionEvent`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    // The flattened keys are optional ones of the record; as an `Option` the
+    // schema would make the record "null or a number".
+    #[cfg_attr(feature = "utoipa", schema(value_type = UsageRecordNumber))]
+    pub number: Option<Box<UsageRecordNumber>>,
+}
+
+/// A usage record's number within its capture session
+/// ([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the
+/// record's JSON, where they are optional and present together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordNumber {
+    /// The remote proxy's capture session the record was produced under:
+    /// the scope of [`Self::seq`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, required = false))]
+    pub capture_session_id: Vec<u8>,
+    /// The record's number within the capture session, from 1, stamped by
+    /// the remote proxy when it produced the record and kept across a
+    /// re-post.
+    #[cfg_attr(feature = "utoipa", schema(required = false))]
+    pub seq: u64,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5548,6 +5773,9 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
             context_window_tokens: record.context_window_tokens,
+            // The in-process record carries no numbers: they stop at the
+            // recorder (LRC-AREQ1, "Record numbers").
+            number: None,
         }
     }
 }
@@ -7207,6 +7435,30 @@ pub struct SessionAccountSwitchedEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session's account handoff, as it stands when
+/// the event is written ([`SessionEvent::SessionAccountHandoff`]). Account
+/// labels and policy only, never credential material.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAccountHandoffEvent {
+    /// The handoff, a JSON object in the form of
+    /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
+    /// `associated_provider`, `effective_allowed_providers`,
+    /// `effective_allowed_accounts`, `history_exposed_repositories`,
+    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
+    /// a flat list; the JSON surface renders the object.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    #[serde(
+        serialize_with = "session_event_json::serialize_json_bytes",
+        deserialize_with = "session_event_json::deserialize_json_bytes"
+    )]
+    pub handoff: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring
 /// `QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract
 /// timeline event and the scenario-format event agree on the taxonomy:
@@ -8257,6 +8509,50 @@ pub enum SessionEvent {
     /// Appended last so every earlier SSZ union index is unchanged; a reader
     /// that does not know it drops it and shows no count.
     PreventedHalts(SessionPreventedHaltsEvent),
+    /// A session runner's report to its local daemon: a heartbeat or the end
+    /// record of its execution. A carrier of the runner's control
+    /// connection, never a stored, uploaded or served event: it travels in a
+    /// frame of sequence number 0, which a reader that does not know it
+    /// drops. Appended last so every earlier SSZ union index is unchanged.
+    // Agent Session Supervision §3.3 (operator decision 2026-11-25);
+    // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
+    // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
+    RunnerReport(SessionRunnerReportEvent),
+    /// Session-lifecycle: the session's **account handoff** (its associated
+    /// account and provider, effective allowed providers and accounts, and
+    /// exposure record), written when the session starts and again whenever
+    /// it changes, so the recording carries it and a replay reconstructs it
+    /// ([`replay_account_handoff`]). A leadership migration binds the handoff
+    /// of the flushed recording, and a seed takes it from the recording it
+    /// imports (`specs/Persistent-Agents.md` § Seeding a session, "A seeded
+    /// parent's history exposure"). Appended last so every earlier SSZ union
+    /// index is unchanged; a reader that does not know it drops it.
+    SessionAccountHandoff(SessionAccountHandoffEvent),
+}
+
+/// See [`SessionEvent::RunnerReport`].
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRunnerReportEvent {
+    /// The report, as JSON. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub report_json: Vec<u8>,
+    /// Unix timestamp (milliseconds) at which the runner made the report.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -8361,6 +8657,43 @@ pub fn replay_account_lineage<'a>(
         }
     }
     replay
+}
+
+/// Reconstruct a session's account handoff from its recorded events (an
+/// `.ahr` stream, or the server's held history): the last
+/// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
+/// recorded after it. `None` when the events carry no handoff, as a
+/// recording written before the recording carried it does not.
+pub fn replay_account_handoff<'a>(
+    events: impl IntoIterator<Item = &'a SessionEvent>,
+) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
+    let mut handoff: Option<crate::switch_os::SwitchOsAccountHandoff> = None;
+    for event in events {
+        match event {
+            SessionEvent::SessionAccountHandoff(_) => {
+                // A payload this build cannot decode is skipped rather than
+                // dropping the handoff already reconstructed.
+                if let Some(recorded) = event.account_handoff() {
+                    handoff = Some(recorded);
+                }
+            }
+            SessionEvent::SessionAccountSwitched(switched) => {
+                // A conforming writer records a fresh handoff after every
+                // switch; folding the switch keeps the account right for a
+                // recording cut between the two.
+                if let Some(current) = handoff.as_mut() {
+                    current.associated_account =
+                        Some(String::from_utf8_lossy(&switched.to_account).into_owned());
+                    current.associated_provider = switched
+                        .provider
+                        .as_deref()
+                        .map(|provider| String::from_utf8_lossy(provider).into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    handoff
 }
 
 /// The canonical durable form of a session event: its `type` tag as the
@@ -8479,6 +8812,8 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestMergeObserved(event) => event.timestamp,
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
+            SessionEvent::RunnerReport(event) => event.timestamp,
+            SessionEvent::SessionAccountHandoff(event) => event.timestamp,
         }
     }
 
@@ -8979,6 +9314,34 @@ impl SessionEvent {
         })
     }
 
+    /// Create a `SessionAccountHandoff` lifecycle event carrying `handoff`
+    /// (FM2 Spec Changes record 20: the recording carries the handoff).
+    pub fn session_account_handoff(
+        handoff: &crate::switch_os::SwitchOsAccountHandoff,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionAccountHandoff(SessionAccountHandoffEvent {
+            // Encode through a `Value` so the bytes are exactly what a JSON
+            // round-trip (the durable log, the `.ahr` payload) reproduces. A
+            // struct of strings and string lists always serializes.
+            handoff: serde_json::to_value(handoff)
+                .and_then(|value| serde_json::to_vec(&value))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            timestamp,
+        })
+    }
+
+    /// The handoff a `SessionAccountHandoff` event carries; `None` for every
+    /// other event and for a payload this build cannot decode.
+    pub fn account_handoff(&self) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
+        match self {
+            SessionEvent::SessionAccountHandoff(event) => {
+                serde_json::from_slice(&event.handoff).ok()
+            }
+            _ => None,
+        }
+    }
+
     /// The contract event for a domain [`ah_domain_types::SessionAccountEvent`]
     /// (the inverse of [`Self::account_event`]). A `SessionResumed` is
     /// attributed to the `system` deliverer: the account events are produced
@@ -9159,6 +9522,34 @@ impl SessionEvent {
             Self::session_awaiting_input(request.clone(), timestamp),
             Self::session_awaiting_input_kind(request, kind, timestamp),
         ]
+    }
+
+    /// The events that put a supervised session whose execution exited with
+    /// status 0 without a completion proof in the wait for the manager or the
+    /// operator, in order (Agent Session Supervision SS-15, operator decision
+    /// 2026-11-23): the reason as the session's error, which the session shows
+    /// as its failure reason, then the awaiting-input pair under the request
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`] with the kind `turn_ended`.
+    ///
+    /// Every writer that settles such an execution's end publishes these
+    /// before the session's `interrupted` status, never `completed`, so the
+    /// event stream and the session row agree whichever writer it was.
+    ///
+    /// [`ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST`]: ah_domain_types::session_supervision::ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST
+    pub fn zero_exit_without_proof_wait(timestamp: u64) -> Vec<Self> {
+        use ah_domain_types::session_supervision::{
+            ZERO_EXIT_WITHOUT_PROOF_REASON, ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+        };
+        let mut events = vec![Self::error(
+            ZERO_EXIT_WITHOUT_PROOF_REASON.to_string(),
+            timestamp,
+        )];
+        events.extend(Self::awaiting_input_pair(
+            ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST,
+            AwaitingInputKind::TurnEnded,
+            timestamp,
+        ));
+        events
     }
 
     /// An activity observation (LU-M5): `name` is the spec's event name and
@@ -12464,13 +12855,24 @@ pub struct CreateFeedbackRequest {
     #[serde(rename = "type", default)]
     pub feedback_type: FeedbackType,
 
-    /// The question or message to present to the user
-    #[validate(length(min = 1, message = "Question cannot be empty"))]
+    /// The question or message to present to the user. Required except on a
+    /// related-options request (`questions`), whose own questions carry the
+    /// text; there it defaults to the first question's text
+    /// ([`Self::display_question`]).
+    #[serde(default)]
     pub question: String,
 
-    /// Options for multiple choice (required when type is "options")
+    /// Options for multiple choice (an "options" request carries these or
+    /// `questions`, not both)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+
+    /// Up to four related questions asked together, whose options may
+    /// require choices in other questions (`specs/Agent-Feedback.md`
+    /// § "Related options"). Only on an "options" request, instead of
+    /// `options`; answered with `{ "answers": { "<header>": [...] } }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
 
     /// Rich media or external resources to show with the feedback request.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -12536,14 +12938,40 @@ impl CreateFeedbackRequest {
         feedback_derived_mockup(self.attachments.as_deref(), self.options.as_deref())
     }
 
+    /// The text the request is listed under: its `question`, or on a
+    /// related-options request that gives none, its first question's text.
+    #[must_use]
+    pub fn display_question(&self) -> String {
+        if !self.question.trim().is_empty() {
+            return self.question.clone();
+        }
+        self.questions
+            .as_deref()
+            .and_then(<[_]>::first)
+            .map(|first| first.question.clone())
+            .unwrap_or_default()
+    }
+
     /// Validate feedback-type-specific request fields that cannot be expressed
     /// with field-level validators alone.
     pub fn validate_contract(&self) -> Result<(), String> {
-        if self.question.trim().is_empty() {
+        if let Some(questions) = &self.questions {
+            // Related options (specs/Agent-Feedback.md § "Related options"):
+            // the questions replace `options`, and a request in which some
+            // option can never be chosen is refused, naming it.
+            if !matches!(self.feedback_type, FeedbackType::Options) {
+                return Err("Only an options request can carry questions".to_string());
+            }
+            if self.options.as_ref().is_some_and(|options| !options.is_empty()) {
+                return Err("An options request carries options or questions, not both".to_string());
+            }
+            crate::related_options::RelatedOptions::resolve(questions)?;
+        } else if self.question.trim().is_empty() {
             return Err("Question cannot be empty".to_string());
         }
 
         if matches!(self.feedback_type, FeedbackType::Options)
+            && self.questions.is_none()
             && self.options.as_ref().is_none_or(Vec::is_empty)
         {
             return Err("Options feedback requires at least one option".to_string());
@@ -13615,6 +14043,10 @@ pub struct FeedbackResponse {
     /// Options for multiple choice (if type is "options")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<FeedbackOption>>,
+    /// The related questions of a related-options request
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::related_options::FeedbackQuestion>>,
     /// Rich media or external resources attached to the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<FeedbackAttachment>>,
@@ -13722,6 +14154,37 @@ pub struct RespondToFeedbackRequest {
     pub comment: Option<String>,
 }
 
+/// Request body of `POST /api/v1/sessions/{id}/permissions/{req_id}`: the
+/// answer to the permission gate `req_id` the session is held on
+/// (`specs/REST-Service/API.md` § Answer a held question, the proposed
+/// amendment of 2026-11-30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionRequest {
+    /// `true` chooses the gate's allow-once option (or another that allows),
+    /// `false` its reject-once option (or another that rejects).
+    pub allow: bool,
+}
+
+/// Response body of `POST /api/v1/sessions/{id}/permissions/{req_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunningAgentPermissionResponse {
+    pub session_id: String,
+    pub req_id: String,
+    pub allow: bool,
+    /// Whether the session's recorder (or the feedback request) took the
+    /// answer.
+    pub accepted: bool,
+    /// Why nothing took the answer, when `accepted` is `false`:
+    /// `question_not_held` or `no_recorder`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// A sentence for the person who answered, beside `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 impl RespondToFeedbackRequest {
     /// Validate a structured response payload against the feedback type.
     pub fn validate_for_feedback(
@@ -13729,6 +14192,26 @@ impl RespondToFeedbackRequest {
         feedback_type: FeedbackType,
         options: Option<&[FeedbackOption]>,
     ) -> Result<(), String> {
+        self.validate_for_request(feedback_type, options, None)
+    }
+
+    /// Validate a structured response payload against the request it answers,
+    /// including a related-options request's `questions`: its answers must
+    /// name only its questions and options and meet every requirement, and a
+    /// broken one is refused naming the requirement
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub fn validate_for_request(
+        &self,
+        feedback_type: FeedbackType,
+        options: Option<&[FeedbackOption]>,
+        questions: Option<&[crate::related_options::FeedbackQuestion]>,
+    ) -> Result<(), String> {
+        if let Some(questions) = questions.filter(|_| feedback_type == FeedbackType::Options) {
+            crate::related_options::RelatedOptions::resolve(questions)?
+                .check_answers(&self.response)?;
+            self.annotations()?;
+            return Ok(());
+        }
         match feedback_type {
             FeedbackType::Question => {
                 let Some(text) = self.response.get("text").and_then(serde_json::Value::as_str)
@@ -15321,8 +15804,10 @@ pub struct CreateAgentHarborFsBranchTarget {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubSessionLaunchEnvelope {
     /// Whether the launcher sandbox is on. `false` launches with
-    /// `--no-sandbox`, which is also what a sub-session without an envelope
-    /// gets.
+    /// `--no-sandbox`: the creator resolved its own selection to `disabled`.
+    /// A sub-session without an envelope selects nothing, so its launcher
+    /// runs under its default profile, `local` (`specs/CLI/sandbox.md`
+    /// § Sandbox Profile Selection and Shared Flags, decided 2026-12-01).
     #[serde(default)]
     pub sandbox: bool,
     /// `--sandbox-type`, when not the launcher's `local` default.
@@ -15500,9 +15985,10 @@ impl SubSessionLaunchEnvelope {
     /// executor appends exactly this, and `ah review --dry-run` prints exactly
     /// this, so a dry run cannot describe a launch the daemon would not make.
     ///
-    /// `__enable_sandbox` is the executor's sentinel for "remove the
-    /// `--no-sandbox` its baseline command carries" (launchers have no
-    /// `--sandbox` flag; their sandbox is on unless disabled).
+    /// `__enable_sandbox` is the executor's marker for "a sandbox was asked
+    /// for" (it is dropped from the launch, whose default profile is `local`);
+    /// an envelope with the sandbox off says `--no-sandbox` explicitly, since
+    /// a launch that selects nothing is sandboxed.
     pub fn launcher_args(&self, slot: Option<&str>) -> Result<Vec<String>, String> {
         let assignment =
             match slot {
@@ -15528,6 +16014,8 @@ impl SubSessionLaunchEnvelope {
             if let Some(kind) = &self.sandbox_type {
                 args.extend(["--sandbox-type".to_string(), kind.clone()]);
             }
+        } else {
+            args.push("--no-sandbox".to_string());
         }
         let flags = [
             ("--allow-network", self.allow_network),
@@ -18870,10 +19358,13 @@ mod tests {
         let idioms = envelope.launcher_args(Some("idioms")).expect("a declared slot");
         assert!(idioms.windows(2).any(|pair| pair == ["--account", "everyone"]));
         assert!(envelope.launcher_args(Some("undeclared")).is_err());
-        // Sandbox off: no sentinel, so the executor's baseline `--no-sandbox`
-        // stands.
+        // Sandbox off: said explicitly, since a launch that selects nothing
+        // runs under the launcher's default profile, `local`.
         let off = SubSessionLaunchEnvelope::default();
-        assert!(off.launcher_args(None).expect("no slot").is_empty());
+        assert_eq!(
+            off.launcher_args(None).expect("no slot"),
+            vec!["--no-sandbox".to_string()]
+        );
     }
 
     /// A container or VM sandbox, or the agent's cloud variant, runs the agent

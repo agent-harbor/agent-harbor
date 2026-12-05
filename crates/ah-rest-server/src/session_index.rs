@@ -43,7 +43,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_local_db::chat_history::session_index::{
-    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
+    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_MAX_URLS, SESSION_INDEX_WRITE_BATCH_ROWS,
+    extract_urls, truncate_for_index,
 };
 use ah_local_db::history::SessionIndexStore;
 use ah_local_db::{
@@ -686,6 +687,18 @@ pub struct IndexedFrame {
 }
 
 /// What a recording says, rendered for the index.
+///
+/// Bounded whatever the recording's length (`specs/Fleet-Session-Archive.md`
+/// §4 "What an entry holds"): it holds at most
+/// [`SESSION_INDEX_MAX_TEXT_BYTES`] of text in the entries before that bound,
+/// at most [`SESSION_INDEX_MAX_URLS`] URLs, and of the events past the text
+/// bound only the newest one's position ([`Self::past_text_bound`]). The
+/// store keeps no more than that of an entry, so nothing it would keep is
+/// lost. It used to keep one empty entry per event past the bound and every
+/// distinct URL: an 11.6 GB recording grew a daemon's rebuild past 5 GB,
+/// which was killed before it wrote the entry, so every later daemon started
+/// the same rebuild again
+/// (`issues/2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org`).
 #[derive(Debug, Default)]
 pub struct IndexAccumulator {
     metadata: SessionIndexMetadata,
@@ -694,6 +707,11 @@ pub struct IndexAccumulator {
     url_set: HashSet<String>,
     text_bytes: usize,
     first_user_message: Option<String>,
+    /// The newest event past the text bound, as an entry without text: the
+    /// store still learns from it how far the recording was indexed (an
+    /// event past the bound counts as indexed but leaves no text), so the
+    /// entry is not taken for one older than its recording.
+    past_text_bound: Option<SessionIndexEntry>,
 }
 
 impl IndexAccumulator {
@@ -712,7 +730,13 @@ impl IndexAccumulator {
             let mut strings = Vec::new();
             collect_strings(raw, &mut strings);
             for text in strings {
+                if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                    break;
+                }
                 for url in extract_urls(text) {
+                    if self.urls.len() >= SESSION_INDEX_MAX_URLS {
+                        break;
+                    }
                     if self.url_set.insert(url.clone()) {
                         self.urls.push(url);
                     }
@@ -762,12 +786,25 @@ impl IndexAccumulator {
         if text.trim().is_empty() {
             return;
         }
-        // The store bounds the entry; stop holding text it would drop anyway.
-        let text = if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
-            String::new()
-        } else {
-            truncate_for_index(kind, &text)
-        };
+        // The store bounds the entry's text; past the bound an event leaves
+        // only its position, and of those only the newest is held.
+        if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
+            let newer = self
+                .past_text_bound
+                .as_ref()
+                .and_then(|held| held.event_idx)
+                .is_none_or(|held| held <= event_idx);
+            if newer {
+                self.past_text_bound = Some(SessionIndexEntry {
+                    event_idx: Some(event_idx),
+                    kind,
+                    text: String::new(),
+                    created_at,
+                });
+            }
+            return;
+        }
+        let text = truncate_for_index(kind, &text);
         self.text_bytes += text.len();
         self.entries.push(SessionIndexEntry {
             event_idx: Some(event_idx),
@@ -775,6 +812,14 @@ impl IndexAccumulator {
             text,
             created_at,
         });
+    }
+
+    /// The entries, for the store: those within the text bound, then the
+    /// newest event past it (without text) when there is one.
+    fn take_entries(&mut self) -> Vec<SessionIndexEntry> {
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.extend(self.past_text_bound.take());
+        entries
     }
 
     /// Merge what the session row and the import registration state.
@@ -1280,7 +1325,7 @@ async fn write_whole_entry(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata,
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq,
     };
@@ -1294,7 +1339,6 @@ async fn write_whole_entry(
     debug!(
         session_id,
         turns = prepared.turn_count(),
-        tokens = prepared.token_count(),
         "session index: wrote a whole entry"
     );
     Ok(())
@@ -1471,7 +1515,7 @@ pub async fn index_appended_frames(
         org_id: org_id.to_string(),
         session_id: session_id.to_string(),
         metadata: acc.metadata.clone(),
-        entries: std::mem::take(&mut acc.entries),
+        entries: acc.take_entries(),
         urls: std::mem::take(&mut acc.urls),
         source_seq: i64::try_from(acknowledged_seq).unwrap_or(i64::MAX),
     };
@@ -2374,6 +2418,63 @@ mod tests {
             "command: gh pr list --state open"
         ));
         assert!(!is_pull_request_creation("Bash", "command: gh pr view 7"));
+    }
+
+    /// A recording far past the entry's text bound keeps the accumulator
+    /// bounded: the entries within the bound, one entry for the newest event
+    /// past it (so the store knows how far the recording was indexed), and
+    /// at most the store's number of URLs, however many events follow. It
+    /// used to hold one entry per event and every distinct URL, which grew a
+    /// daemon past 5 GB on an 11.6 GB recording.
+    #[test]
+    fn a_recording_far_past_the_text_bound_keeps_the_accumulator_bounded() {
+        let native = |idx: u32, message: String| {
+            frame(
+                idx,
+                serde_json::json!({
+                    "type": "log", "level": "debug", "message": message, "timestamp": idx,
+                    "ah_import": {"record": "native", "native_type": "x", "reason": "no_session_event"}
+                }),
+            )
+        };
+        let mut acc = IndexAccumulator::default();
+        // Enough text to pass the bound (each log turn holds up to 2 KiB).
+        let body = "w".repeat(1_500);
+        let filling = u32::try_from(SESSION_INDEX_MAX_TEXT_BYTES / body.len() + 2).unwrap();
+        for idx in 1..=filling {
+            acc.push_frame(&native(idx, body.clone()));
+        }
+        let within_bound = acc.entries.len();
+        assert!(within_bound > 0 && within_bound <= filling as usize);
+        // Then many more events, each naming a URL of its own.
+        let past: u32 = 500_000;
+        for offset in 1..=past {
+            let idx = filling + offset;
+            acc.push_frame(&native(idx, format!("see https://example.test/p/{idx}")));
+        }
+        assert_eq!(
+            acc.entries.len(),
+            within_bound,
+            "no entry is held past the text bound"
+        );
+        assert!(
+            acc.urls.len() <= SESSION_INDEX_MAX_URLS,
+            "{} URLs held",
+            acc.urls.len()
+        );
+        assert!(acc.url_set.len() <= SESSION_INDEX_MAX_URLS);
+        let entries = acc.take_entries();
+        assert_eq!(entries.len(), within_bound + 1);
+        let last = entries.last().expect("the newest event past the bound");
+        assert_eq!(
+            last.event_idx,
+            Some(filling + past),
+            "the newest event's position is kept"
+        );
+        assert!(
+            last.text.is_empty(),
+            "past the bound an event leaves no text"
+        );
     }
 
     #[test]

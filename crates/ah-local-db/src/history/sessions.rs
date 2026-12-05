@@ -151,15 +151,16 @@ pub trait ChatSessionStore: Send + Sync {
         &self,
     ) -> ChatHistoryResult<Vec<ConflictingConversation>>;
 
-    /// [`EncryptedChatHistoryStore::save_fts_snapshot`]: the SDS8 store seals
-    /// its warm search snapshot and returns how many sessions it holds; the
-    /// SDS3 store, whose index is on disk, writes nothing and returns how
-    /// many sessions it holds.
+    /// [`EncryptedChatHistoryStore::save_fts_snapshot`]: no store keeps a
+    /// search snapshot (SDS30), so it writes nothing and returns how many
+    /// sessions the store holds.
     async fn save_fts_snapshot(&self, snapshot_id: &str) -> ChatHistoryResult<usize>;
 
-    /// What the search index covers, as `ah chat-history status` reports it:
-    /// the SDS8 store's saved snapshot `snapshot_id` (`None` when none was
-    /// saved), or the SDS3 store's on-disk index, which is always current.
+    /// What search covers, as `ah chat-history status` reports it: every
+    /// stored session, and the latest `updated_at` among them. The SDS3
+    /// store's on-disk index is always current, and the SDS8 store keeps no
+    /// index (SDS30), so both answer from the records; `snapshot_id` names
+    /// nothing any more.
     async fn search_index_summary(
         &self,
         snapshot_id: &str,
@@ -442,14 +443,17 @@ impl ChatSessionStore for EncryptedChatHistoryStore {
 
     async fn search_index_summary(
         &self,
-        snapshot_id: &str,
+        _snapshot_id: &str,
     ) -> ChatHistoryResult<Option<SearchIndexSummary>> {
-        Ok(
-            self.load_fts_snapshot(snapshot_id).await?.map(|snapshot| SearchIndexSummary {
-                documents: snapshot.documents.len(),
-                covered_up_to: snapshot.covered_up_to_updated_at,
-            }),
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n, COALESCE(MAX(updated_at), '') AS latest FROM chat_sessions",
         )
+        .fetch_one(self.pool())
+        .await?;
+        Ok(Some(SearchIndexSummary {
+            documents: usize::try_from(row.try_get::<i64, _>("n")?).unwrap_or(0),
+            covered_up_to: row.try_get("latest")?,
+        }))
     }
 
     fn open_report(&self) -> &OpenMaintenanceReport {

@@ -1129,6 +1129,20 @@ fn affinity_from_row(
 
 /// Encode a list column (`account_lineage`, `history_exposed_repositories`) as
 /// its JSON array text.
+/// Whether the RFC 3339 instant `started_at` is later than `instant`. Rows and
+/// callers write either `+00:00` or `Z` offsets, so the two are compared as
+/// times, not as strings. A value that does not parse is taken as not later,
+/// which leaves the caller's write as it was before this check existed.
+fn started_after(started_at: &str, instant: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(started_at),
+        chrono::DateTime::parse_from_rfc3339(instant),
+    ) {
+        (Ok(started), Ok(instant)) => started > instant,
+        _ => false,
+    }
+}
+
 fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
     Ok(serde_json::to_string(items)?)
 }
@@ -1682,6 +1696,18 @@ impl<'a> RuntimeStore<'a> {
         let id: i64 = row.try_get(0)?;
         Ok(id)
     }
+}
+
+/// The ids of the sessions this server deleted and recorded
+/// ([`SessionStore::delete_and_record`]): what a single-user server loads when
+/// it starts, so a deleted session stays deleted across restarts.
+pub async fn recorded_session_deletions(
+    pool: &sqlx::AnyPool,
+) -> crate::Result<std::collections::HashSet<String>> {
+    let rows = sqlx::query("SELECT session_id FROM session_deletions").fetch_all(pool).await?;
+    rows.iter()
+        .map(|row| Ok(sqlx::Row::try_get::<String, _>(row, "session_id")?))
+        .collect()
 }
 
 /// Database operations for sessions.
@@ -2844,6 +2870,33 @@ impl SessionStore {
             ));
         }
         let mut tx = self.begin_operation().await?;
+        // No execution ends before it starts: an end earlier than the row's
+        // start (a caller's clock, or an end decided before the row existed)
+        // is written as the start, so `ended_at < started_at` never reaches
+        // a reader (G7, 2026-12-04).
+        let started_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT started_at FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let started_at: Option<String> = sqlx::query(&started_sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .map(|row| row.try_get::<String, _>("started_at"))
+            .transpose()?;
+        let ended_at = match started_at {
+            Some(started_at) if started_after(&started_at, ended_at) => {
+                tracing::warn!(
+                    session_id,
+                    started_at = %started_at,
+                    ended_at,
+                    "an end earlier than the session's start is written as its start"
+                );
+                started_at
+            }
+            _ => ended_at.to_string(),
+        };
         let sql = portable_conn(
             tx.as_mut(),
             "UPDATE sessions SET status = CASE WHEN status = 'stopping' AND CAST(? AS TEXT) = 'interrupted' THEN 'stopped' ELSE ? END, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted') RETURNING status",
@@ -2851,7 +2904,7 @@ impl SessionStore {
         let written = sqlx::query(&sql)
             .bind(status)
             .bind(status)
-            .bind(ended_at)
+            .bind(&ended_at)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .fetch_optional(tx.as_mut())
@@ -3016,18 +3069,21 @@ impl SessionStore {
     /// `spared`: those whose live recorder the daemon may still adopt, and
     /// whose interruption the daemon's grace-aware recording reconciliation
     /// decides (`specs/Auto-Daemonization.md` § Foreground reconnection).
-    /// Answers the ids of the sessions it interrupted, in id order.
+    ///
+    /// `ended_at` is when the reconciliation began. A row that started after
+    /// it is left `running`: it is not one a previous daemon left, but one
+    /// started while this reconciliation ran (a client that launched while
+    /// the daemon was starting; G7, 2026-12-04, where a session started 38 s
+    /// after the reconciliation began read `interrupted` with an end before
+    /// its start). Answers the ids of the sessions it interrupted, in id order.
     pub async fn mark_running_sessions_interrupted_except(
         &self,
         ended_at: &str,
         spared: &std::collections::HashSet<String>,
     ) -> crate::Result<Vec<String>> {
-        if spared.is_empty() {
-            return self.mark_running_sessions_interrupted_returning_ids(ended_at).await;
-        }
         let mut interrupted = Vec::new();
         for row in self.list_by_status("running").await? {
-            if spared.contains(&row.id) {
+            if spared.contains(&row.id) || started_after(&row.started_at, ended_at) {
                 continue;
             }
             if self.publish_terminal_status(&row.id, "interrupted", ended_at).await? {
@@ -3036,6 +3092,56 @@ impl SessionStore {
         }
         interrupted.sort();
         Ok(interrupted)
+    }
+
+    /// Make `running` again, with no end, every `interrupted` row whose end
+    /// precedes its start. No execution ends before it starts, so such an end
+    /// is a reconciliation's mistake (a start-up reconciliation that stopped a
+    /// session started after it began, before
+    /// [`Self::mark_running_sessions_interrupted_except`] left those alone),
+    /// not a lost execution. The caller then judges the row as it judges any
+    /// running row. Answers the ids reopened, in id order.
+    pub async fn reopen_sessions_interrupted_before_they_started(
+        &self,
+    ) -> crate::Result<Vec<String>> {
+        let sql = portable(
+            &self.pool,
+            "SELECT id, started_at, ended_at FROM sessions \
+             WHERE CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at IS NOT NULL",
+        )
+        .await?;
+        let rows = sqlx::query(&sql)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut reopened = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let started_at: String = row.try_get("started_at")?;
+            let ended_at: String = row.try_get("ended_at")?;
+            if !started_after(&started_at, &ended_at) {
+                continue;
+            }
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(
+                tx.as_mut(),
+                "UPDATE sessions SET status = 'running', ended_at = NULL \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = 'interrupted' AND ended_at = ?",
+            );
+            let changed = sqlx::query(&sql)
+                .bind(&id)
+                .bind(self.tenant.org_id().as_str())
+                .bind(&ended_at)
+                .execute(tx.as_mut())
+                .await?
+                .rows_affected();
+            tx.commit().await?;
+            if changed == 1 {
+                reopened.push(id);
+            }
+        }
+        reopened.sort();
+        Ok(reopened)
     }
 
     /// Make an `interrupted` session `running` again and clear its end: the
@@ -3501,6 +3607,21 @@ impl SessionStore {
     /// session that was never placed enqueues nothing, and a delete that
     /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, false).await
+    }
+
+    /// [`Self::delete`], and record the deletion in `session_deletions` in
+    /// the same transaction: a single-user server's durable record that the
+    /// session was deleted, which it reads back when it starts
+    /// ([`recorded_session_deletions`]), so leftover material (a late event,
+    /// a snapshot record) never finds the session again and a re-registration
+    /// is refused. Only a server that keeps the table calls it (no hosted
+    /// login holds authority on it).
+    pub async fn delete_and_record(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, true).await
+    }
+
+    async fn delete_session_row(&self, session_id: &str, record: bool) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
         let inspection = self
@@ -3540,7 +3661,38 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?
             .rows_affected();
-        if deleted == 0 {
+        // Its stored events go with it, in the same transaction: a server
+        // finds a session it holds no row for by its events (the REST
+        // server's legacy lookup), so events left behind brought a deleted
+        // session back on a server with no recordings directory to mark the
+        // deletion in
+        // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
+        // A server that records deletions (a single-user one, one
+        // organization) also deletes and records a session it holds only by
+        // its events, which no row names; otherwise only a session whose row
+        // this tenant deleted loses its events, as a delete by id alone could
+        // reach another organization's.
+        if deleted > 0 || record {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "DELETE FROM session_events WHERE session_id = ?",
+            );
+            sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+            if record {
+                let sql = portable_conn(
+                    tx.as_mut(),
+                    "INSERT INTO session_deletions (session_id, org_id, deleted_at) VALUES (?, ?, ?) \
+                     ON CONFLICT (session_id) DO NOTHING",
+                );
+                sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(self.tenant.org_id().as_str())
+                    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    .execute(tx.as_mut())
+                    .await?;
+            }
+        }
+        if deleted == 0 && !record {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;
         } else {
@@ -3834,18 +3986,19 @@ impl<'a> RecordingsIndexStore<'a> {
         Self { pool }
     }
 
-    /// Look up a session's recording index row, if any.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
+    /// The statement [`Self::get`] runs, before its placeholder is translated
+    /// to the pool's dialect: one lookup by the primary key. Public so the
+    /// query-plan tests of the import's held lookup check what it runs.
+    pub const GET_SQL: &'static str = r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
             FROM recordings_index
             WHERE session_id = ?
-            "#,
-        )
-        .await?;
+            "#;
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let sql = portable(self.pool, Self::GET_SQL).await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {
@@ -5034,6 +5187,10 @@ pub struct FeedbackRequestRecord {
     /// speculatively while the request is pending, the session exploring each,
     /// and what the answer did to them. `None` when nothing is explored.
     pub exploration: Option<serde_json::Value>,
+    /// The JSON array of related questions an `options` request asks together
+    /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
+    /// request.
+    pub questions: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5067,6 +5224,9 @@ pub struct CreateFeedbackRequestParams {
     pub question: String,
     /// Options for multiple choice (FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// Related questions of an options request, instead of `options`
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub questions: Option<serde_json::Value>,
     /// Rich media or links attached to the feedback request.
     pub attachments: Option<serde_json::Value>,
     /// Agent-supplied structured context.
@@ -5117,6 +5277,23 @@ pub struct FeedbackRequestFilter {
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
     pub offset: Option<i64>,
+    /// The order the results come in, which `limit` and `offset` count in.
+    pub order: FeedbackRequestOrder,
+}
+
+/// The order [`FeedbackRequestStore::list`] returns feedback requests in.
+///
+/// The order is applied by the query, before `LIMIT`, so a limited read keeps
+/// the first rows of this order rather than an arbitrary subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedbackRequestOrder {
+    /// Newest created first (`created_at DESC, id DESC`).
+    #[default]
+    NewestCreated,
+    /// Most recently answered first. A request from before `answered_at` was
+    /// recorded falls back to its `updated_at`; a request with neither time
+    /// comes last. Ties go to the newer id.
+    NewestAnswered,
 }
 
 /// Which state a feedback request's channel delivery must be in for a
@@ -5294,12 +5471,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
-             CAST(answered_at AS TEXT) AS answered_at"
+             CAST(answered_at AS TEXT) AS answered_at, \
+             CAST(questions AS TEXT) AS questions"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
         }
     }
 
@@ -5426,6 +5604,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+        let questions_json = params.questions.as_ref().map(serde_json::to_string).transpose()?;
         let attachments_json =
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
@@ -5455,12 +5634,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending')
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5484,6 +5663,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&origin_channel)
             .bind(&relayed_from_json)
             .bind(&relay_key)
+            .bind(&questions_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -5667,7 +5847,25 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        match filter.order {
+            FeedbackRequestOrder::NewestCreated => {
+                sql.push_str(" ORDER BY created_at DESC, id DESC");
+            }
+            // `updated_at` is NOT NULL, so the fallback leaves no NULL key
+            // in practice; NULLS LAST still keeps an unknown time behind every
+            // known one. PostgreSQL compares the `timestamptz` values
+            // themselves. SQLite stores text, so the key is `julianday`, which
+            // reads both the RFC 3339 form (`…T…Z`, what the store writes) and
+            // the `YYYY-MM-DD HH:MM:SS` form, and orders them as times rather
+            // than as strings (https://sqlite.org/lang_datefunc.html). SQLite
+            // already sorts NULL lowest, hence last under DESC.
+            FeedbackRequestOrder::NewestAnswered if is_postgres => {
+                sql.push_str(" ORDER BY COALESCE(answered_at, updated_at) DESC NULLS LAST, id DESC")
+            }
+            FeedbackRequestOrder::NewestAnswered => {
+                sql.push_str(" ORDER BY julianday(COALESCE(answered_at, updated_at)) DESC, id DESC")
+            }
+        }
 
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
@@ -6531,7 +6729,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, delivery_operation_state
+    /// exploration, answered_at, questions, delivery_operation_state (the last
+    /// two read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6543,6 +6742,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
+        let questions_str: Option<String> = row.try_get("questions")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6569,7 +6769,8 @@ impl<'a> FeedbackRequestStore<'a> {
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
-            delivery_operation_state: row.try_get(23)?,
+            questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
 }
@@ -7015,6 +7216,31 @@ impl<'a> LoginRequestStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Every organization (`org_id`) holding a request of `kind`, ordered:
+    /// what a one-time maintenance step at server start walks, such as the
+    /// fill of the capability policies' `admitted` lists
+    /// (`ah_rest_server::handlers::capability_policy::upgrade_admitted_at_start`).
+    /// It is not scoped to a tenant, like
+    /// `ConfigFragmentsStore::list_org_ids_with_fragment`; each organization's
+    /// records are then read through a store for that tenant.
+    pub async fn org_ids_with_kind(
+        database: &crate::Database,
+        kind: RequestKind,
+    ) -> crate::Result<Vec<String>> {
+        let mut conn = database.pool().acquire().await?;
+        // Cast for PostgreSQL, whose `org_id` the `Any` driver does not
+        // decode as a string otherwise.
+        let sql = portable_conn(
+            conn.as_mut(),
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM login_requests \
+             WHERE kind = ? ORDER BY org_id",
+        );
+        let rows = sqlx::query(&sql).bind(kind.as_str()).fetch_all(conn.as_mut()).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(Into::into))
+            .collect()
     }
 
     /// Transition a pending login request into a terminal state.
@@ -8733,6 +8959,151 @@ mod tests {
         );
     }
 
+    async fn set_started_at(pool: &AnyPool, id: &str, started_at: &str) {
+        sqlx::query("UPDATE sessions SET started_at = ? WHERE id = ?")
+            .bind(started_at)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("set started_at");
+    }
+
+    async fn status_and_end(store: &SessionStore, id: &str) -> (String, Option<String>) {
+        let row = store.get(id).await.expect("read").expect("the row");
+        (row.status, row.ended_at)
+    }
+
+    /// G7 (high-mem-server, 2026-12-04, session 32025c03): the start-up
+    /// reconciliation began at 09:19:19Z and interrupted a session started at
+    /// 09:19:57Z, writing an end before its start. A row that started after
+    /// the reconciliation began is not one a previous daemon left: it stays
+    /// `running`, while the rows that started before it are interrupted.
+    /// Offsets differ (`Z` and `+00:00`), as the daemon's writers do.
+    #[tokio::test]
+    async fn the_start_up_marking_leaves_running_a_session_started_after_it_began() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        for (id, started_at) in [
+            ("left-by-the-previous-daemon", "2026-12-04T08:00:00Z"),
+            (
+                "started-during-the-reconciliation",
+                "2026-12-04T09:19:57.123+00:00",
+            ),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started_at).await;
+        }
+        let began = "2026-12-04T09:19:19.000000+00:00";
+        // Both spared-empty and spared-non-empty calls take the same path.
+        for spared in [HashSet::new(), HashSet::from(["unrelated".to_string()])] {
+            let interrupted = store
+                .mark_running_sessions_interrupted_except(began, &spared)
+                .await
+                .expect("mark");
+            assert!(
+                !interrupted.contains(&"started-during-the-reconciliation".to_string()),
+                "{interrupted:?}"
+            );
+        }
+        assert_eq!(
+            status_and_end(&store, "left-by-the-previous-daemon").await,
+            ("interrupted".to_string(), Some(began.to_string()))
+        );
+        assert_eq!(
+            status_and_end(&store, "started-during-the-reconciliation").await,
+            ("running".to_string(), None)
+        );
+    }
+
+    /// G7: no terminal publication writes an end before the row's start; the
+    /// start is written instead. An end after the start is written as given.
+    #[tokio::test]
+    async fn a_terminal_publication_never_writes_an_end_before_the_start() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57.000Z";
+        for id in ["early-end", "late-end"] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+        }
+        assert!(
+            store
+                .publish_terminal_status("early-end", "interrupted", "2026-12-04T09:19:19+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "early-end").await,
+            ("interrupted".to_string(), Some(started.to_string()))
+        );
+        assert!(
+            store
+                .publish_terminal_status("late-end", "completed", "2026-12-04T10:00:00+00:00")
+                .await
+                .expect("publish")
+        );
+        assert_eq!(
+            status_and_end(&store, "late-end").await,
+            (
+                "completed".to_string(),
+                Some("2026-12-04T10:00:00+00:00".to_string())
+            )
+        );
+    }
+
+    /// G7's repair: an `interrupted` row whose end precedes its start (written
+    /// by a reconciliation before the fix) is made `running` with no end, so
+    /// the start-up judges it again; an `interrupted` row ended after its
+    /// start, and a `completed` row, are left as they are.
+    #[tokio::test]
+    async fn rows_interrupted_before_they_started_are_reopened() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let started = "2026-12-04T09:19:57Z";
+        for (id, status, ended) in [
+            ("g7-row", "interrupted", "2026-12-04T09:19:19+00:00"),
+            (
+                "truly-interrupted",
+                "interrupted",
+                "2026-12-04T10:00:00+00:00",
+            ),
+            ("completed-oddly", "completed", "2026-12-04T09:00:00+00:00"),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.expect("insert");
+            set_started_at(db.pool(), id, started).await;
+            store.update_status(id, status, Some(ended)).await.expect("status");
+        }
+        assert_eq!(
+            store.reopen_sessions_interrupted_before_they_started().await.expect("reopen"),
+            vec!["g7-row".to_string()]
+        );
+        assert_eq!(
+            status_and_end(&store, "g7-row").await,
+            ("running".to_string(), None)
+        );
+        assert_eq!(
+            status_and_end(&store, "truly-interrupted").await.0,
+            "interrupted".to_string()
+        );
+        assert_eq!(
+            status_and_end(&store, "completed-oddly").await.0,
+            "completed".to_string()
+        );
+        assert!(
+            store
+                .reopen_sessions_interrupted_before_they_started()
+                .await
+                .expect("a second pass")
+                .is_empty()
+        );
+    }
+
     /// NI-M7 (1): an `interrupted` published over a row reading `stopping`
     /// (an operator's stop in progress, whose `SIGTERM` the recorder or
     /// launch read as a lost execution) is written `stopped`; over a
@@ -8797,6 +9168,9 @@ mod tests {
         let org_id = tenant_ctx.org_id().as_str();
         for id in ["adoptable", "abandoned", "finished"] {
             test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            // Started before the reconciliation below began, as a row a
+            // previous daemon left is.
+            set_started_at(db.pool(), id, "2026-06-01T00:00:00Z").await;
         }
         store
             .update_status("finished", "completed", Some("2026-06-01T00:00:00Z"))
@@ -9895,6 +10269,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "What is your favorite color?".to_string(),
@@ -10347,6 +10722,7 @@ mod tests {
         for idx in 0..128 {
             let feedback = feedback_store
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id: "feedback-readback-task".to_string(),
                     feedback_type: FeedbackType::Question,
                     question: format!("Question {idx}?"),
@@ -10414,6 +10790,7 @@ mod tests {
 
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Choose an option".to_string(),
@@ -10445,6 +10822,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Do you approve?".to_string(),
@@ -10491,6 +10869,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: "Ship it?".to_string(),
@@ -10570,6 +10949,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Test question".to_string(),
@@ -10610,6 +10990,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Information,
                 question: "FYI: something happened".to_string(),
@@ -10641,6 +11022,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Keep the guest checkout?".to_string(),
@@ -10694,6 +11076,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let params = |question: &str| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -10863,6 +11246,7 @@ mod tests {
     /// A Telegram-originated question on `task_id`.
     fn telegram_feedback_params(task_id: &str, question: &str) -> CreateFeedbackRequestParams {
         CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -11332,6 +11716,7 @@ mod tests {
         // Create feedback for task 1
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Task 1 Question 1".to_string(),
@@ -11348,6 +11733,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Task 1 Question 2".to_string(),
@@ -11366,6 +11752,7 @@ mod tests {
         // Create feedback for task 2
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Task 2 Question 1".to_string(),
@@ -11403,6 +11790,7 @@ mod tests {
         // Create multiple feedback requests
         let fb1 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 1".to_string(),
@@ -11419,6 +11807,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 2".to_string(),
@@ -11435,6 +11824,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Question 3".to_string(),
@@ -11477,6 +11867,7 @@ mod tests {
         // Create various feedback requests
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Q1".to_string(),
@@ -11493,6 +11884,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Q2".to_string(),
@@ -11551,6 +11943,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "To be deleted".to_string(),
@@ -11579,6 +11972,7 @@ mod tests {
     #[test]
     fn test_feedback_record_is_terminal() {
         let record = FeedbackRequestRecord {
+            questions: None,
             id: FeedbackRequestId(1),
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,

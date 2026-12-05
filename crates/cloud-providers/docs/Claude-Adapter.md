@@ -19,8 +19,8 @@ this design and complete all milestones with their associated automated tests.
 
 | Feature            | Supported | Tier Required | Notes                           |
 | ------------------ | --------- | ------------- | ------------------------------- |
-| `ExtendedThinking` | Yes       | Pro/Max       | Visible reasoning chain         |
-| `DeepResearch`     | No        | -             | Not a native feature            |
+| `ExtendedThinking` | Yes       | Per account   | Model menu › Effort             |
+| `DeepResearch`     | Yes       | Per account   | "+" › Research                  |
 | `AgentMode`        | No        | -             | Claude Code is separate         |
 | `WebSearch`        | Yes       | Free          | Integrated search results       |
 | `CodeExecution`    | No        | -             | Via artifacts only              |
@@ -42,7 +42,12 @@ this design and complete all milestones with their associated automated tests.
 Claude's extended thinking is a distinct feature that:
 
 - Shows reasoning chain in expandable "Thinking" section
-- Can be configured with a token budget (1,024 - 128,000 tokens)
+- Its depth is the "Effort" submenu of the model menu: Low, Medium, High,
+  Extra, Max. `set_extended_thinking` maps `Instant` to Low, `Think` to High,
+  `XThink` to Extra and `DeepThink` to Max, leaving the model as chosen. The
+  web UI has no token budget. The observed controls are in
+  `electron-app/src/main/browser-automation/adapters/docs/Claude.status.md`,
+  "Live UI state"
 - Claude 4 models return summarized thinking by default
 - Claude 3.7 Sonnet returns full thinking output
 - Streams `thinking_delta` events separately from `text_delta`
@@ -177,9 +182,14 @@ fn new_chat_selector(&self) -> Selector {
 ### Extended Thinking Selectors
 
 ```rust
-// Thinking toggle/dropdown
-const THINKING_TOGGLE: &str = "[data-testid=\"thinking-toggle\"]";
-const THINKING_DROPDOWN: &str = "[data-testid=\"thinking-dropdown\"]";
+// Model menu ("Model: Opus 5.5 Medium") with its "Effort" submenu
+const MODEL_MENU: &str = "[data-testid=\"model-selector-dropdown\"]";
+const EFFORT_SUBMENU: &str = "[role=\"menuitem\"]:has-text(\"Effort\")";
+
+// Research: composer "+" › "Research"
+const ADD_MENU: &str = "[data-testid=\"chat-input-attach\"]";
+const RESEARCH_ITEM: &str = "[data-testid=\"add-menu-research\"]";
+
 const THINKING_CONTENT: &str = "[data-testid=\"thinking-content\"]";
 
 // Thinking is often shown as expandable section
@@ -247,7 +257,7 @@ const PROJECT_LIST: &str = "[data-testid=\"project-list\"]";
 3. If redirected to `/login`, return `NotAuthenticated`
 4. Check for logged-in indicators (user menu)
 
-**Test**: `test_claude_login_verification`
+**Tests**: `test_claude_login_verification`, `test_claude_login_verification_signed_out`
 
 ```rust
 #[tokio::test]
@@ -256,18 +266,28 @@ async fn test_claude_login_verification() {
     let adapter = ClaudeAdapter::new();
 
     let page = launch_with_profile(&profile_path).await?;
+
+    // `claude-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claude_login_verification_signed_out() {
+    let empty_profile = tempfile::tempdir()?;
+    let adapter = ClaudeAdapter::new();
+
+    let page = launch_with_profile(empty_profile.path()).await?;
     let result = adapter.verify_login(&page).await;
 
-    match result {
-        Ok(status) => {
-            assert!(matches!(status, LoginStatus::Authenticated { .. }));
-            println!("Logged in: {:?}", status);
-        }
-        Err(ChatError::NotAuthenticated) => {
-            println!("Not authenticated - manual login required");
-        }
-        Err(e) => panic!("Unexpected error: {}", e),
-    }
+    assert!(
+        matches!(result, Err(ChatError::NotAuthenticated)),
+        "a profile with no session must verify as not authenticated, got {result:?}"
+    );
 }
 ```
 
@@ -477,6 +497,7 @@ async fn test_claude_streaming() {
 - [ ] Yields Started event
 - [ ] Yields TextDelta events
 - [ ] Yields Completed event
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 
@@ -522,10 +543,9 @@ async fn test_claude_model_selection() {
 
 **Implementation**:
 
-1. Enable extended thinking toggle
-2. Set thinking budget (optional)
-3. Submit prompt
-4. Observe ThinkingDelta events
+1. Set the thinking level (Effort in the model menu)
+2. Submit prompt
+3. Observe ThinkingDelta events
 
 **Test**: `test_claude_extended_thinking`
 
@@ -536,14 +556,14 @@ async fn test_claude_extended_thinking() {
     let adapter = ClaudeAdapter::new();
     let page = launch_authenticated("claude-main").await?;
 
-    if !adapter.supports(ChatFeature::ExtendedThinking) {
-        return;
-    }
+    assert!(adapter.supports(ChatFeature::ExtendedThinking));
 
     let claude = adapter.as_claude_service();
 
-    // Enable extended thinking
-    adapter.set_extended_thinking(&page, true, Some(10000)).await?;
+    adapter.set_extended_thinking(&page, ThinkingLevel::XThink).await?;
+    assert_eq!(claude.current_effort(&page).await?, "Extra");
+    adapter.set_extended_thinking(&page, ThinkingLevel::DeepThink).await?;
+    assert_eq!(claude.current_effort(&page).await?, "Max");
 
     adapter.new_chat(&page).await?;
 
@@ -568,8 +588,7 @@ async fn test_claude_extended_thinking() {
 **Acceptance Criteria**:
 
 - [ ] Detects extended thinking availability
-- [ ] Enables/disables thinking
-- [ ] Sets thinking budget
+- [ ] Each thinking level selects its Effort level, read back from the model menu
 - [ ] Yields ThinkingDelta events
 - [ ] Extracts thinking content
 
@@ -648,14 +667,10 @@ async fn test_claude_artifact_streaming() {
 
     let events: Vec<_> = stream.collect().await;
 
-    // Check for artifact events
-    let has_artifact_start = events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. }));
-    let has_artifact_delta = events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. }));
-
-    // Artifacts may or may not be generated
-    if has_artifact_start {
-        assert!(has_artifact_delta, "Should have artifact content");
-    }
+    // The prompt asks for an artifact, so the stream must carry one
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. })));
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. })));
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactEnd { .. })));
 }
 ```
 
@@ -725,7 +740,15 @@ async fn test_claude_export_chat() {
         .submit("Reply with the word EXPORT-MARKER-2 and nothing else.", &SubmitOptions::default())
         .await?;
     stream.collect::<Vec<_>>().await;
-    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
+    let chat_id = session
+        .id()
+        .expect("the first submission assigns the chat its id")
+        .to_owned();
+
+    // The session holds the page; export from outside it is refused
+    let held = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await;
+    assert!(matches!(held, Err(ChatError::PageInUse)), "got {held:?}");
+    drop(session);
 
     let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await?;
 
@@ -746,13 +769,9 @@ async fn test_claude_export_chat() {
 /// Claude.ai-specific service interface
 #[async_trait]
 impl ClaudeService for ClaudeAdapter {
-    async fn set_thinking_budget(&self, page: &Page, tokens: u32) -> Result<(), ChatError> {
-        // Validate budget (1024 - 128000)
-        if tokens < 1024 || tokens > 128000 {
-            return Err(ChatError::InvalidParameter("Thinking budget must be 1024-128000"));
-        }
-        // Implementation...
-        Ok(())
+    async fn current_effort(&self, page: &Page) -> Result<String, ChatError> {
+        // Read the level from the model menu's label ("Model: Opus 5.5 Max")
+        todo!()
     }
 
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError> {

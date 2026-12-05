@@ -570,6 +570,71 @@ async fn without_a_watcher_nothing_is_cached() {
     );
 }
 
+/// Production 0.6.18 HF9: over an encrypted database (SDS3, the daemon's
+/// `daemon.sqlite`) the watcher runs, on its keyed side connection, and an
+/// ended card is cached and stays cached through its ticks. The watcher's
+/// connection used to be built from the URL alone: unkeyed, its first read
+/// failed with "file is not a database", the watcher ended at once, and no
+/// ended card was ever cached. The revert check is that connection unkeyed
+/// (`side_read_connection` without its `PRAGMA key`): the watcher never runs.
+///
+/// @tag ah-rest-server
+/// @tag unit
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_ended_card_cache_runs_over_an_encrypted_database() {
+    let tmp = tempfile::tempdir().expect("a temporary directory");
+    let path = tmp.path().join("daemon.sqlite");
+    let deps =
+        crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+            .await
+            .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.db = Arc::new(
+        ah_local_db::Database::open_sqlite_path_keyed(
+            &path,
+            &Default::default(),
+            ah_local_db::SymmetricKey::from_bytes([0x39; 32]),
+        )
+        .await
+        .expect("an encrypted file database"),
+    );
+    state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+        &state.db,
+    )));
+    assert!(
+        !ah_local_db::sqlite_file_is_plaintext(&path).expect("the header"),
+        "the fixture is encrypted"
+    );
+    crate::wait_state::take_startup_facts(&state, &[], Duration::from_secs(30)).await;
+    let scope = scope_of(&state);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !watched(scope) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher runs over the encrypted database"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ended_session(&state, "ended-k").await;
+    let first = card(&state, "ended-k", false).await.flatten().expect("the card");
+    assert_eq!(first.status, "completed");
+    assert!(cached(&state, "ended-k"), "cached once read");
+    watcher_ticks(2).await;
+    assert!(watched(scope), "still watched after its reads");
+    assert!(
+        cached(&state, "ended-k"),
+        "still cached after the watcher's ticks"
+    );
+    let _main = hold(state.db.pool()).await;
+    let _read = hold(state.db.read_pool()).await;
+    tokio::time::timeout(AT_ONCE, card(&state, "ended-k", false))
+        .await
+        .expect("answered from the cache")
+        .flatten()
+        .expect("the card");
+}
+
 /// A write committed between a card row's read and its fill (the drop
 /// generation moved) is not overtaken by the fill.
 ///

@@ -44,11 +44,20 @@ pub enum InboxItemKind {
     /// Escalation & Notification Routing"). The session is parked, so its
     /// cache ages and the item can be boosted.
     BudgetApprovalRequired,
+    /// A sudo or egress gate stopped one of the agent's commands: the agent
+    /// is stopped on the gate.
+    SecurityApproval,
+    /// An AREQ the Manager proposed waits on a person's approval. The
+    /// Manager's session keeps running, so no cache ages.
+    AreqApproval,
+    /// A command the agent started waits on a terminal prompt and was
+    /// handed to a person.
+    InteractiveCommand,
 }
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 7] = [
+    pub const ALL: [InboxItemKind; 10] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
@@ -56,13 +65,20 @@ impl InboxItemKind {
         InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired,
+        InboxItemKind::SecurityApproval,
+        InboxItemKind::AreqApproval,
+        InboxItemKind::InteractiveCommand,
     ];
 
     /// Whether the agent is stopped while the item waits. Only a stopped
     /// session lets its cache age (a working agent keeps refreshing its
-    /// prefix), so only these items can be boosted.
+    /// prefix), so only these items can be boosted
+    /// (`specs/Inbox-Prioritization.md` § Inbox Items, "Cache at risk").
     pub fn agent_stopped(self) -> bool {
-        !matches!(self, InboxItemKind::AsyncFeedback)
+        !matches!(
+            self,
+            InboxItemKind::AsyncFeedback | InboxItemKind::AreqApproval
+        )
     }
 
     /// The kind's wire spelling.
@@ -75,6 +91,9 @@ impl InboxItemKind {
             InboxItemKind::ApprovalRequest => "approval_request",
             InboxItemKind::AsyncFeedback => "async_feedback",
             InboxItemKind::BudgetApprovalRequired => "budget_approval_required",
+            InboxItemKind::SecurityApproval => "security_approval",
+            InboxItemKind::AreqApproval => "areq_approval",
+            InboxItemKind::InteractiveCommand => "interactive_command",
         }
     }
 }

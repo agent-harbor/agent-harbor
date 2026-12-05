@@ -1273,7 +1273,7 @@ warm call carries what a forwarded request would.
   operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
   "The seeded start"): the proxy answers the baseline with scripted turns
   whose tool calls the agent executes, then hands off, and only forks are
-  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  forwarded. The rules below: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
   A baseline's spec may carry a seed script
   (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
   defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
@@ -1323,6 +1323,15 @@ warm call carries what a forwarded request would.
     `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
     holds bytes written just before the launch, the fork's first upstream Edit
     of that file applies, and a seed whose Read fails is refused afterwards.
+    Shown in fleet mode too (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`,
+    `e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code`): through the
+    real fleet proxy, server and device relay, the capture session's ledger
+    holds the seed's records, no request of S reaches the provider, a fork's
+    turns carry the seeded history, and a failed seed's next launch is refused
+    even when its spec carries no script. The tools a request offers include
+    those Claude Code adds or withdraws mid-conversation (system-role
+    `tool_addition` and `tool_removal` blocks, under its
+    `mid-conversation-tool-changes` and `inline-tools` betas).
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user
