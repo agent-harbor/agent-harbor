@@ -18,7 +18,10 @@
 //! are decoded via `ah_recorder::format::Record::read_from`. The ingest
 //! function:
 //!
-//! 1. Drops any record whose `event_idx <= acknowledged_seq` (HWM).
+//! 1. Drops any record whose `event_idx <= acknowledged_seq` (HWM). An
+//!    agent event numbered past the highest before it plus one is a gap,
+//!    logged and counted by the append route's helper
+//!    (`handlers::recording::record_seq_gap`; FHA-M5).
 //! 2. Persists survivors in batches via `AhrEventWriterRegistry::write_raw_records`
 //!    on the blocking pool: one AHR block per batch, never a blocking write
 //!    on the async worker (HHP-M5, audit row I12). A batch is written once
@@ -179,6 +182,15 @@ where
                 );
                 continue;
             }
+            // A number past the highest before it plus one is a gap, counted
+            // as the append route counts one (FHA-M5).
+            crate::handlers::recording::record_seq_gap(
+                crate::handlers::recording::RecordingIngest::Quic,
+                session_id,
+                None,
+                max_written_seq,
+                ev_seq,
+            );
             max_written_seq = max_written_seq.max(ev_seq);
         }
         batch.push(record);

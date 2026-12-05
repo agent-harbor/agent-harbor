@@ -898,7 +898,13 @@ async fn persist_frames(
         inferred_first_frame_seq(request.expected_last_event_seq, batch.frame_count)
             .map_err(IntoResponse::into_response)?;
     if let Some(first_seq) = inferred_first_seq {
-        record_seq_gap(session_id, request.device_id.as_deref(), hwm, first_seq);
+        record_seq_gap(
+            RecordingIngest::Append,
+            session_id,
+            request.device_id.as_deref(),
+            hwm,
+            first_seq,
+        );
     }
     let mut persisted = PersistedFrames {
         written: 0,
@@ -1457,24 +1463,53 @@ fn append_device_id(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-/// An append whose first frame is past `hwm + 1` skips sequence numbers: the
+/// The upload path a recording gap was seen on ([`record_seq_gap`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordingIngest {
+    /// `POST .../recording/append`.
+    Append,
+    /// The QUIC recording ingest ([`crate::quic_recording_ingest`]).
+    Quic,
+}
+
+impl RecordingIngest {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Quic => "quic",
+        }
+    }
+}
+
+/// A frame numbered past `received_through + 1` skips sequence numbers: the
 /// uploader never sent them (it dropped them when its spool and its queue
-/// were full, or this server lost them). The append is still taken, as before;
+/// were full, or this server lost them). The frame is still taken, as before;
 /// the gap is logged and counted, so it is never a silent hole
-/// (`specs/REST-Service/API.md`, recording append; FHA-M5).
-fn record_seq_gap(session_id: &str, device_id: Option<&str>, hwm: u64, first_seq: u64) {
-    let Some(expected) = hwm.checked_add(1).filter(|expected| first_seq > *expected) else {
+/// (`specs/REST-Service/API.md`, recording append; FHA-M5). Every ingest path
+/// calls this one helper: the append route with the session's acknowledged
+/// number and its batch's first number, the QUIC ingest for each agent event
+/// with the highest number before it.
+pub(crate) fn record_seq_gap(
+    ingest: RecordingIngest,
+    session_id: &str,
+    device_id: Option<&str>,
+    received_through: u64,
+    first_seq: u64,
+) {
+    let Some(expected) = received_through.checked_add(1).filter(|expected| first_seq > *expected)
+    else {
         return;
     };
     let frames = first_seq - expected;
     warn!(
         event = "recording_seq_gap",
+        ingest = ingest.as_str(),
         session_id = %session_id,
         device_id = device_id.unwrap_or("not reported"),
         from_seq = expected,
         to_seq = first_seq - 1,
         frames,
-        "recording append: the upload skips sequence numbers the server never received"
+        "recording upload: skips sequence numbers the server never received"
     );
     let hub = ah_hub_metrics::hub();
     hub.recording_seq_gaps_total.with(&[]).inc();

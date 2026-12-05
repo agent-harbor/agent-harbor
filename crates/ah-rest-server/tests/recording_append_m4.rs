@@ -1510,3 +1510,87 @@ async fn an_append_after_a_gap_is_counted_and_a_consecutive_one_is_not() {
     assert_eq!(gaps(), 1);
     handle.abort();
 }
+
+/// FHA-M5: the QUIC recording ingest counts a skipped sequence number the
+/// way the append route does (one helper, `record_seq_gap`): each agent event
+/// past the highest number before it plus one is a gap, against the session's
+/// acknowledged number at the stream's start, then the stream's own. A
+/// consecutive stream counts nothing, and every record is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quic_ingest_after_a_gap_is_counted_and_a_consecutive_one_is_not() {
+    use ah_rest_server::{
+        ahr_events::AhrEventWriterRegistry, quic_recording_ingest::ingest_recording_stream,
+    };
+    use tokio::io::{AsyncWriteExt, duplex};
+
+    let mut log = TestLog::new("quic-seq-gap");
+    let tmp = TempDir::new().expect("tempdir");
+    let (_base_url, db, handle) = spawn_recording_server(tmp.path()).await;
+    register_session_for_recording(&db, "quic-gap-session").await;
+    let registry = Arc::new(AhrEventWriterRegistry::new(
+        tmp.path().to_path_buf(),
+        Default::default(),
+    ));
+    let hub = ah_hub_metrics::hub();
+    let gaps = || hub.recording_seq_gaps_total.with(&[]).get();
+    let gap_frames = || hub.recording_seq_gap_frames_total.with(&[]).get();
+    let ingest = |seqs: Vec<u32>| {
+        let db = db.clone();
+        let registry = registry.clone();
+        let dir = tmp.path().to_path_buf();
+        async move {
+            let records: Vec<Record> =
+                seqs.iter().map(|seq| agent_record(*seq, b"event")).collect();
+            let frames = encode_frames(&records);
+            let (mut tx, mut rx) = duplex(64 * 1024);
+            let writer = tokio::spawn(async move {
+                tx.write_all(&frames).await.expect("write quic frames");
+                tx.shutdown().await.expect("shutdown duplex");
+            });
+            let summary = ingest_recording_stream(
+                db,
+                registry,
+                &dir,
+                &ah_local_db::TenantContext::default(),
+                "quic-gap-session",
+                &mut rx,
+            )
+            .await
+            .expect("ingest quic stream");
+            writer.await.expect("writer task joined");
+            summary
+        }
+    };
+
+    let summary = ingest(vec![1, 2, 3]).await;
+    assert_eq!(summary.acknowledged_seq, 3);
+    log.record(format!(
+        "after a consecutive stream: gaps={} frames={}",
+        gaps(),
+        gap_frames()
+    ));
+    assert_eq!(gaps(), 0, "a consecutive stream counts no gap");
+
+    // 4..=6 were never sent (a gap against the acknowledged number), then 9
+    // skips 8 (a gap inside the stream); a repeat of 3 is no gap.
+    let summary = ingest(vec![3, 7, 9, 10]).await;
+    log.record(format!(
+        "after the gaps: written={} acknowledged={} gaps={} frames={}",
+        summary.written,
+        summary.acknowledged_seq,
+        gaps(),
+        gap_frames()
+    ));
+    assert_eq!(
+        summary.written, 3,
+        "the records after a gap are still taken"
+    );
+    assert_eq!(summary.acknowledged_seq, 10);
+    assert_eq!(gaps(), 2);
+    assert_eq!(gap_frames(), 4);
+
+    // Consecutive again: no more gaps.
+    ingest(vec![11, 12]).await;
+    assert_eq!(gaps(), 2);
+    handle.abort();
+}
