@@ -525,9 +525,10 @@ Then, per lease:
   with a terminal lease is reaped under that lease (`desired=terminated`),
   not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
-  salvage window, §6; on a hub of several replicas a live gateway lease of
-  the executor's organization on any replica counts as live, § 4 "Requests
-  for a connection another hub replica holds") → `desired=terminated`; reap.
+  salvage window, §6; on a hub of several replicas the executor's own
+  `executor_gateways` row, `(cell_id, executor_id, org_id)`, live in
+  database time on any replica counts as live, § 4 "Requests for a
+  connection another hub replica holds") → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
   `desired=terminated` and every SVID issued for the lease
   (`issued_svids.lease_id`) revoked, whether or not its executor is live, and
@@ -960,28 +961,43 @@ generation, lease_deadline)`: written when the stream opens, replacing the
   an executor's pull RPCs) is forwarded to the replica the presence row
   names, at the internal endpoint it registered in `server_nodes.endpoint`,
   over mutual TLS. That replica serves it as it serves a local request and
-  streams the answer back, an attachment for as long as it lasts. The
-  forward carries the original authorization context as a hint, re-checked
-  for destructive actions as above. When the named replica no longer holds
+  streams the answer back, an attachment for as long as it lasts. When the
+  named replica no longer holds
   the connection (it moved), the caller reads the row again and retries
   once.
+- **What a replica trusts in a forward.** It accepts a forward only on its
+  internal listener, and only from a peer that presents a certificate the
+  deployment's internal CA signed (mutual TLS); nothing forwarded is
+  accepted on the public listener. The forward carries the original
+  caller's authorization context, which the receiving replica treats as the
+  caller's identity: it applies the same organization scoping as to a local
+  request from that caller, and re-checks a destructive action against the
+  database as above, never trusting a forwarded role.
 - **Commands go through the durable queue.** A command to an executor that
   is not answered within the call is enqueued as an M5 `commands` row on
   whichever replica receives it, for every executor, not only BYO ones; the
   gateway holding the connection dispatches it (below).
-- **A daemon's answer finds its request.** The daemon answers on
-  `POST /api/v1/daemon-channel/{requestId}`, which can reach any replica.
-  The request id names the replica awaiting it, and a replica that receives
-  an answer it is not awaiting forwards it there.
+- **A daemon's answer finds its request, and only its request.** The
+  daemon answers on `POST /api/v1/daemon-channel/{requestId}`, which can
+  reach any replica. The replica that receives an answer authenticates the
+  posting device as for any request, before it forwards anything. The
+  request id names the replica awaiting it, and a replica that receives an
+  answer it is not awaiting forwards it there, with the posting
+  `(org_id, device_id)`. The awaiting replica accepts it only when that
+  request id was issued to that `(org_id, device_id)` and is still pending,
+  and refuses anything else. The id is unguessable: it names a replica, but
+  knowing it grants nothing, and an answer from another device, even one
+  of the same organization, never reaches the request.
 - **No live row: unreachable at once.** A request whose daemon or executor
   has no live presence row is answered `503 origin_unreachable` as on a
   single node; nothing waits for a reconnect.
 - **The reconciler counts a peer's connection.** An executor is live for
-  the reconciler's salvage rule (§3) when its organization's
-  `executor_gateways` lease is live in database time, whichever replica
-  holds it, as well as when this replica's own presence registry says so.
-  A reconciler therefore never reaps an executor connected to a peer while
-  that lease is live.
+  the reconciler's salvage rule (§3) when its own `executor_gateways` row,
+  the lease's `(cell_id, executor_id, org_id)`, is live in database time,
+  whichever replica holds it, as well as when this replica's own presence
+  registry says so. Another executor's row, even one of the same
+  organization, says nothing about it. A reconciler therefore never reaps
+  an executor connected to a peer while that executor's own row is live.
 - **A dead replica's connections move.** Its daemons and executors
   reconnect through the hub's address to a surviving replica, which takes
   the presence row over: a daemon's at once, by its newer generation; an
