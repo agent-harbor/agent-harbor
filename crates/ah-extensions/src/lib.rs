@@ -43,6 +43,7 @@ pub mod entitlement;
 pub mod floor;
 pub mod fragment;
 pub mod gate;
+pub mod gate_mcp;
 pub mod gateway_launch;
 pub mod grants;
 pub mod handoff;

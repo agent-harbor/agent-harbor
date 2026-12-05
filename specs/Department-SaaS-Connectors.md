@@ -6404,7 +6404,11 @@ named):
 **Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
 carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
 belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
-wrapped-server work rather than in the map tables.
+wrapped-server work rather than in the map tables. It is the field `tools_digest` of
+the `[[mcp_servers]]` entry, `sha256:` and 64 lowercase hex digits over the
+server's tool names and input schemas in name order (not the descriptions); a
+server no `[[gate_mcp_tools]]` entry names may not carry one (agent-proposed,
+approval pending).
 
 The choices marked agent-proposed in this section (the resource-template names,
 Path B entered by the map, `item_route` as three JSON pointers, `tools_digest` in
