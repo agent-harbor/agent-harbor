@@ -763,6 +763,13 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1024,
             }),
         ),
+        (
+            "SessionAccountHandoff",
+            SessionEvent::SessionAccountHandoff(SessionAccountHandoffEvent {
+                handoff: b"{\"associated_account\":\"account\"}".to_vec(),
+                timestamp: 1025,
+            }),
+        ),
     ]
 }
 

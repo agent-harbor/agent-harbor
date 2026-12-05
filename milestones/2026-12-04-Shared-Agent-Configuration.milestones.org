@@ -61,29 +61,108 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M0: Correct the per-agent specs against the survey
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on:
 :END:
 
 *** Deliverables
-- [ ] Every "out of date" item listed at the end of the three survey reports
+- [X] Every "out of date" item listed at the end of the three survey reports
   is corrected in =specs/3rd-Party-Agents/<agent>.md= (or a new section is
   added), each with the vendor documentation URL and the date checked.
-- [ ] A Qwen Code configuration section and a Kimi Code note (not a launcher
+- [X] A Qwen Code configuration section and a Kimi Code note (not a launcher
   yet) exist.
-- [ ] =supports_skills()= and the other capability facets that the survey
+- [X] =supports_skills()= and the other capability facets that the survey
   shows wrong (Gemini skills, Codex =.agents/skills=, Copilot skill paths)
   are corrected in =crates/ah-agents= with tests.
-- [ ] The ZCode launcher and its tests never run =zcode --help= or another
+- [X] The ZCode launcher and its tests never run =zcode --help= or another
   probe that opens the GUI (survey finding); a test asserts the probe command.
 
 *** Verification
 - test_name: sac_m0_capability_facets_match_survey
+  file: crates/ah-agents/tests/sac_m0_capability_facets.rs
   description: per-agent facet table for skills and MCP equals the survey's verified rows
-  status: pending
+  status: passing 2026-12-05; just test-rust-package-focused ah-agents sac_m0: 5 passed
 - test_name: sac_m0_zcode_probe_never_opens_gui
+  file: crates/ah-agents/src/zcode_probe.rs
   description: the ZCode version probe uses a command that does not start the GUI
-  status: pending
+  status: passing 2026-12-05; just test-rust-package-focused ah-agents sac_m0: 5 passed
+
+*** Implementation Details
+- Specs corrected against the survey, each correction with the vendor URL and
+  "checked 2026-12-04": =Codex.md= (file profiles since 0.134, deprecated
+  custom prompts, TOML custom agents, Starlark =rules/=, permission profiles,
+  =approval_policy=, hooks, =.agents/skills=), =OpenAI-Codex-CLI.md=
+  (=~/.codex/config.toml=, lifecycle hooks, skills), =Gemini-CLI.md= (skills,
+  subagents, policy engine, the Antigravity replacement banner, the stale
+  "no hooks" text removed), =GitHub-Copilot-CLI.md= (hooks, skill paths,
+  =COPILOT_HOME=, custom agents, =settings.json=, instruction files),
+  =Claude-Code.md= (rules, =AGENTS.md= fallback, output styles, themes,
+  workflows, the hook event list), =Cursor-CLI.md= and =Cursor.md= (hooks,
+  models, MCP, the Grok Build rename, flags, =.mdc= rules), =OpenCode.md=,
+  =Amp.md=, =Goose.md=, =Crush.md=, and the equivalent findings of the third
+  report in =AntiGravity.md=, =Grok-Build.md=, =Muse.md=, =MiniMax-Code.md=
+  and =Zai-ZCode.md=. =Qwen-Code.md= gains a Configuration section; the new
+  =Kimi-Code.md= is a note, not a launcher. =specs/Extensions.md= § Per-Agent
+  Translation records the new skill locations and facets.
+- Local measurements (safe probes only) beat survey claims where they differ:
+  Codex here is 0.167.1 (the survey host had 0.169.0); Gemini CLI 0.68.0's
+  installed package confirms =~/.gemini/skills= and =~/.agents/skills=; the
+  =zcode= on this host's =PATH= is the ZCode 3.17.2 desktop app behind a Nix
+  =makeWrapper= script whose =exec= target sits beside =resources/app.asar=,
+  exactly the layout the guard refuses (inspected by reading files; never run).
+- Capability facets (=AgentSoftware::extra_translation_capability=): Codex
+  skills moved to =.agents/skills=; Gemini, Copilot and Amp skills supported
+  at =.agents/skills=; Gemini and Amp MCP and Muse MCP supported through their
+  launchers; Goose and Antigravity skills =Unverified= (the agents read skills,
+  Agent Harbor writes none), not =Unsupported=. The translator's
+  =skills_root_for= follows. =GeminiAgent::supports_skills()= is now =true=
+  and its launcher writes =<session home>/.gemini/skills=, writing nothing on a
+  host-home launch (=no-session-private-location=).
+- ZCode: =crates/ah-agents/src/zcode_probe.rs= holds the one probe
+  (=--version=) and a file-system-only check that refuses the desktop app (an
+  =.app= bundle, an Electron =app.asar= beside the launcher, or a wrapper
+  script that =exec=s one). =ZcodeAgent::detect_version=,
+  =installed_version::version_of=, =recovery_probe= (which also refuses any
+  declared arguments other than =--version=), the session writer's
+  schema-template run, =version_matrix::probe_launch_version= and the
+  =launcher_recording= CLI discovery all go through it. A launch
+  (=prepare_launch=) does not inspect the binary yet; =Zai-ZCode.md= says so.
+- Tests: =sac_m0_capability_facets_match_survey= and
+  =sac_m0_launchers_write_skills_where_the_agent_reads_them=
+  (=crates/ah-agents/tests/sac_m0_capability_facets.rs=),
+  =sac_m0_zcode_probe_never_opens_gui= (fake desktop app and CLI with a
+  tripwire file), the two Gemini skill-install tests in =gemini.rs=, the
+  schema-template desktop-app refusal, and updated assertions in
+  =extensions_translation.rs= and =antigravity_discovery.rs=.
+- Test results (2026-12-04/05, nixos-ci-bare-003):
+  =just test-rust-package-focused ah-agents sac_m0=: 5 passed.
+  =just test-rust-package ah-agents=: 2162 run, 2162 passed, but outside an
+  agent session's environment =CLAUDECODE= was unset, so
+  =test_sandboxed_terminal_with_network_enabled= skipped as CI; the two
+  ZCode real-binary tests skip on this host because the =zcode= on =PATH= is
+  the desktop app the probe refuses. Run focused with the agent session's
+  =CLAUDECODE=, that network test fails (=wget= to 1.1.1.1 inside the
+  slirp4netns sandbox exits 1) on this branch and identically on a clean
+  =origin/agents= (=8cbe212c23=) worktree: pre-existing.
+  =spawn_injects_shim_and_redirect_env= fails only when the test inherits an
+  =ah= session's own =LD_PRELOAD= command-trace shim (it then sees no
+  =AH_CMDTRACE_PASSTHROUGH=); it fails the same way on the clean worktree and
+  passes on both trees with a RunQuota lease or a clean environment:
+  pre-existing, environmental.
+  =just test-rust-package ah-domain-types=: 433 run, 432 passed; the failing
+  =default_model_ids_have_one_source_of_truth= flags =crates/ah-llm-cost=,
+  which this milestone does not touch, fails identically on the clean
+  worktree, and is tracked by
+  =issues/2026-11-17-the-account-limits-plan-worth-code-trips-the-model-defaults-single-source-guard.org=.
+  =acp-client-runs-scenario= (=--lib --test extensions_proxy_surface --test
+  extensions_live_launch=): 351 run, 349 passed. EX2b fails only its Claude
+  MCP cell (the Codex skill cell passes), EX4b times out its Codex and Claude
+  cells and fails OpenCode; the clean worktree fails exactly the same cells:
+  pre-existing.
+  =cargo clippy -p <crate> --all-targets -j 4 -- -D warnings= passes for
+  =ah-domain-types=, =ah-agents=, =acp-client-runs-scenario= and
+  =launcher-commands-e2e=; =prek run --files= over every changed and new
+  file passes (its first run reformatted with =cargo fmt= and =prettier=).
 
 ** SAC-M1: The =agent-config= configuration schema
 :PROPERTIES:

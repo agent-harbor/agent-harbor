@@ -215,10 +215,11 @@ rotating it everywhere.
       later call are signed with a one-hour STS session that is named after
       the launch and narrowed by a session policy to the launch's own run
       tag, so a stolen session token touches no other run's resources (T4b-4);
-    - never reaches user-data, a guest, a log line, the session's files or
-      Terraform state: the Extras injector and the endpoint brokers refuse the
-      kind, and a launch's output is scanned for the key and its secret half
-      in the tests that guard this control;
+    - never reaches user-data, a guest, a log line, the session's files, the
+      run's resource ledger or Terraform state: the Extras injector and the
+      endpoint brokers refuse the kind, and a launch's output (the ledger file
+      included) is scanned for the key and its secret half in the tests that
+      guard this control;
     - belongs to an IAM user (or certificate role) that can only assume the
       provisioner role and rotate its own key, so what a thief of the vault
       entry gains is bounded by the provisioner role, the permission boundary

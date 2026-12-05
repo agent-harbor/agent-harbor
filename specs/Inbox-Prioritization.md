@@ -89,13 +89,14 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
-| ☐ Security approval          | stopped on the gate        | yes           |
-| ☐ AREQ approval              | the Manager waits          | no            |
+| Security approval            | stopped on the gate        | yes           |
+| AREQ approval                | the Manager waits          | no            |
 | ☐ Interactive command        | a command waits on a TTY   | yes           |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
-kind but the async feedback request. The recency boost applies to the same kinds.
+kind but the async feedback request and the AREQ approval. The recency boost applies
+to the same kinds.
 
 A budget approval is a session (or every session of a campaign, or of a higher
 scope) that a hard spend circuit-breaker paused
@@ -126,12 +127,14 @@ session's page.
   not inbox items, so a person sees them only on the session's page. The item
   carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
   through the gate's own decision route, as on the task page.
-- **AREQ approval** (`areq_approval`): an AREQ the Manager proposed that needs a
-  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)); today it
-  shows only under "Needs your approval" in the changes sidebar. The item carries
+- **AREQ approval** (`areq_approval`; listed since 2026-12-05, on the Manager
+  session behind the proposal, see
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): an AREQ the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)), also shown
+  under "Needs your approval" in the changes sidebar. The item carries
   `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
-  It is `normal`, `high` when the session that cites it is. The Manager's session
-  keeps running, so no cache ages.
+  It is `normal`, `high` when the session it is listed on is high or urgent. The
+  Manager's session keeps running, so no cache ages.
 - **Interactive command** (`interactive_command`): a command the agent started
   that waits on a terminal prompt and was handed to a person
   ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).

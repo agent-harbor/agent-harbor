@@ -3034,7 +3034,21 @@ and `project_id` query filters.
   routes: the launch path registers a sudo registry for a session that
   arms the broker, but no broker parks on it yet, and no domain registry is
   registered, so in practice nothing is listed until that wiring is built.
-  The other two kinds are not listed yet.
+  A server lists `areq_approval` items too: one for each AREQ in its
+  ledger's `proposed` stage, on the Manager session behind it (the session
+  that answered the proposal's conversation last, its `currentSessionId`,
+  else the first session the ledger tracks for it) when the caller's inbox
+  scopes that session in; a proposal with neither is not listed. It is
+  `normal`, `high` when that session is high or urgent, entered when the
+  AREQ became proposed, and leaves when it is approved, rejected or
+  withdrawn. The ledger is read as it last computed; a computation that
+  changes which AREQs await approval (its periodic refresh, or the one an
+  approval, rejection or proposal write makes) wakes the inbox stream. On a
+  server with several organizations, a proposal whose conversation another
+  organization holds falls back to the sessions the ledger tracks for it.
+  A kept Manager conversation session holds its items, so the item's claim
+  may name that session; the Manager never decides it. `interactive_command`
+  is not listed yet.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
@@ -3075,6 +3089,13 @@ and `project_id` query filters.
   (`manager` on [`GET /api/v1/sessions/{id}`](#get-session)). A Manager's scheduler on another server
   reads them
   ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+  As implemented (2026-12-05), an item carries the `requestId` of every wait
+  that names one: a question's or permission gate's, a turn end's, a login
+  request's (its `login_required` request) and an approval request's (its
+  `approval_required` request); a `security_approval` carries its gate's id.
+  A wait's request is the latest one of a park at least as specific as the
+  wait (a question while a login is pending leaves the login's). A wait the
+  server stored before this shows its request from its session's next park.
 - ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,

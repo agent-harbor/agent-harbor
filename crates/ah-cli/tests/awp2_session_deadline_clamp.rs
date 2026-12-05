@@ -127,7 +127,9 @@ fn action_of(req: &CapturedRequest) -> Option<String> {
         .map(|(_, v)| v.into_owned())
 }
 
-/// The recording EC2: `RunInstances` answers one pending instance.
+/// The recording EC2: `RunInstances` answers one pending instance;
+/// `DescribeInstanceTypes` (the launch's instance and vCPU limit check)
+/// gives every type two vCPUs, and `DescribeInstances` an empty account.
 fn start_ec2() -> MockServer {
     let server = MockServer::start();
     server.route(
@@ -139,6 +141,21 @@ fn start_ec2() -> MockServer {
                  <instanceState><code>0</code><name>pending</name></instanceState>\
                  </item></instancesSet></RunInstancesResponse>",
             ),
+            Some("DescribeInstanceTypes") => {
+                let items: String = url::form_urlencoded::parse(&req.body)
+                    .filter(|(k, _)| k.starts_with("InstanceType."))
+                    .map(|(_, v)| {
+                        format!(
+                            "<item><instanceType>{v}</instanceType>\
+                             <vCpuInfo><defaultVCpus>2</defaultVCpus></vCpuInfo></item>"
+                        )
+                    })
+                    .collect();
+                CannedResponse::ok_xml(format!(
+                    "<DescribeInstanceTypesResponse><instanceTypeSet>{items}</instanceTypeSet>\
+                     </DescribeInstanceTypesResponse>"
+                ))
+            }
             _ => CannedResponse::ok_xml(
                 "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
             ),
@@ -181,6 +198,8 @@ async fn aws_adapter(
     tokio::task::spawn_blocking(move || {
         let config = AwsEc2Config {
             endpoint_override: Some(ec2_url),
+            // The run ledgers beside the token, in the test's own directory.
+            ledger_dir: token_file.parent().map(|dir| dir.join("ledger")),
             ..AwsEc2Config::default()
         };
         let adapter = if minted {
