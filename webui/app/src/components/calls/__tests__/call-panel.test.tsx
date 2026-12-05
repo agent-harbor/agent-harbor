@@ -260,3 +260,105 @@ describe('CallPanel, the activation mode (WCALL-AREQ4)', { timeout: 20_000 }, ()
     expect(muted.at(-1)).toBe(true);
   });
 });
+
+describe('CallPanel, the verdict review (WCALL-AREQ5)', { timeout: 20_000 }, () => {
+  const ENDED = [{ event: 'ended', reason: 'user_requested' }] as const;
+  const toConfirm = (extra: Record<string, unknown> = {}) =>
+    ({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold the branch.', ...extra }) as const;
+
+  it('vcp_1e_after_the_call_it_writes_the_verdict_then_offers_it', () => {
+    const { call } = mount({ events: [...ENDED] });
+    expect(screen.getByTestId('call-verdict-writing').textContent).toBe('Writing the verdict…');
+    call.emit(toConfirm());
+    expect(screen.queryByTestId('call-verdict-writing')).toBeNull();
+    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
+    expect(screen.getByTestId('call-verdict-edit')).toBeTruthy();
+    expect(screen.getByTestId('call-verdict-discard')).toBeTruthy();
+  });
+
+  it('shows no verdict while the call lasts', () => {
+    mount({ events: [] });
+    expect(screen.queryByTestId('call-verdicts')).toBeNull();
+  });
+
+  it('vcp_1e_confirm_hands_it_over_once', async () => {
+    const { call } = mount({ events: [...ENDED, toConfirm()] });
+    fireEvent.click(screen.getByTestId('call-verdict-confirm'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-verdict-state').textContent).toBe('Confirmed'),
+    );
+    expect(call.log.filter(line => line.startsWith('verdict'))).toEqual([
+      'verdict call-1 1 confirm',
+    ]);
+    expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
+  });
+
+  it('vcp_1e_edit_confirms_the_edited_text', async () => {
+    const { call } = mount({ events: [...ENDED, toConfirm()] });
+    fireEvent.click(screen.getByTestId('call-verdict-edit'));
+    const editor = screen.getByTestId('call-verdict-editor') as HTMLTextAreaElement;
+    expect(editor.value).toBe('Hold the branch.');
+    fireEvent.input(editor, { target: { value: 'Hold the branch until Monday.' } });
+    fireEvent.click(screen.getByTestId('call-verdict-confirm'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-verdict-text').textContent).toBe(
+        'Hold the branch until Monday.',
+      ),
+    );
+    expect(call.log).toContain('verdict call-1 1 confirm edited');
+  });
+
+  it('vcp_1e_discard_keeps_the_record_and_relays_nothing', async () => {
+    const { call } = mount({ events: [...ENDED, toConfirm()] });
+    fireEvent.click(screen.getByTestId('call-verdict-discard'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-verdict-state').textContent).toBe(
+        'Discarded: nothing was relayed',
+      ),
+    );
+    expect(screen.getByTestId('call-verdict-text').textContent).toBe('Hold the branch.');
+    expect(call.log).toContain('verdict call-1 1 discard');
+  });
+
+  it('vcp_1e_a_delegated_decision_shows_as_recorded_without_confirm', () => {
+    mount({ events: [...ENDED, toConfirm({ state: 'delegated' })] });
+    expect(screen.getByTestId('call-verdict-state').textContent).toBe('Recorded as decided');
+    expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
+  });
+
+  it('a verdict the engine could not write says so, with nothing to confirm', () => {
+    mount({
+      events: [...ENDED, { event: 'verdict', n: 1, state: 'failed', error: 'the brain timed out' }],
+    });
+    expect(screen.getByTestId('call-verdict-failed').textContent).toBe(
+      'The verdict could not be written: the brain timed out',
+    );
+    expect(screen.queryByTestId('call-verdict-confirm')).toBeNull();
+  });
+
+  it('a low confidence is shown first', () => {
+    mount({
+      events: [
+        ...ENDED,
+        toConfirm({ n: 1, text: 'First item.', confidence: 'high' }),
+        toConfirm({ n: 2, text: 'Second item.', confidence: 'low' }),
+      ],
+    });
+    const verdicts = screen.getAllByTestId('call-verdict');
+    expect(verdicts[0]?.textContent).toContain('Low confidence');
+    expect(verdicts[0]?.textContent).toContain('Second item.');
+    expect(verdicts[1]?.textContent).toContain('High confidence');
+  });
+
+  it('a refused answer is said, and the verdict waits', async () => {
+    mount({ events: [...ENDED, toConfirm()], verdictAnswerFails: true });
+    fireEvent.click(screen.getByTestId('call-verdict-confirm'));
+    await waitFor(() =>
+      expect(screen.getByTestId('call-verdict-error').textContent).toContain(
+        'The hub did not answer.',
+      ),
+    );
+    expect(screen.getByTestId('call-verdict-confirm')).toBeTruthy();
+  });
+});
