@@ -837,7 +837,9 @@
 
 *** Deliverables
     - [ ] =ah credentials status= and the WebUI report, per scarce model, whether
-      access is protected or infeasible with the shortfall (MAS-AREQ1); the
+      access is protected, infeasible with the shortfall, or unplanned with the
+      inputs it lacks and its pool (MAS-AREQ1; Credentials-Management.md
+      § Integration into selection, Observability); the
       reason each binding was chosen and its admission outcome; the interactive
       gate and queue state; banked resets; entitlement; the metrics named in each
       requirement's Observation (model-outage count, 5-hour limit events by
