@@ -892,30 +892,16 @@ async fn process_delete(
     let session_id = lease.session_id.clone();
     let teardown_session = lease.session_id.clone();
     let confirmed = tokio::task::spawn_blocking(move || -> Result<bool, VmError> {
-        // An AWS teardown is part of its launch: it runs under the launch's
-        // own session, narrowed to the launch's run (AWC-AREQ2).
-        let aws_launch = match adapter_for_blocking.as_aws_ec2() {
-            // A teardown creates nothing, so it names no deadline.
-            Some(aws) => {
-                aws_adapter_for_launch(aws, &lease_for_blocking, session_id.as_deref(), None)?
-            }
-            None => None,
-        };
+        // A removal the run's ledger teardown could not make stays open in
+        // the ledger, and the op is retried.
+        let aws_launch = aws_run_teardown(
+            adapter_for_blocking.as_ref(),
+            &lease_for_blocking,
+            session_id.as_deref(),
+            &vm_for_blocking,
+        )?;
         let adapter_for_blocking: &dyn CloudOrchestrator = match &aws_launch {
-            Some(aws) => {
-                // The run's teardown reads its ledger (AWC-AREQ5 L1): every
-                // instance and image the run created, the lease's instance
-                // among them, is removed and closed there. A removal that
-                // failed stays open in the ledger, and the op is retried.
-                let report = aws.teardown_run(std::slice::from_ref(&vm_for_blocking))?;
-                if !report.succeeded() {
-                    return Err(VmError::OperationFailed(format!(
-                        "the run's teardown failed: {}",
-                        report.failed.join("; ")
-                    )));
-                }
-                aws
-            }
+            Some(aws) => aws,
             None => {
                 match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
                     Ok(()) | Err(VmError::NotFound(_)) => {}
@@ -978,33 +964,92 @@ async fn process_delete(
     }
 }
 
+/// The run's ledger teardown for a lease's instance (AWC-AREQ5 L1), shared
+/// by the operations worker's delete and the daemon launcher's inline
+/// teardown ([`crate::agent::cloud_vm_session_launcher::CloudVmSessionLauncher::teardown`]).
+///
+/// On an AWS adapter that mints sessions the teardown runs under the
+/// launch's own session, narrowed to the launch's run (AWC-AREQ2), and reads
+/// the run's ledger ([`ah_cloud_vm::aws::AwsEc2Orchestrator::teardown_run`]):
+/// every instance and image the run created, the lease's instance `vm_id`
+/// among them, is removed and closed there. A removal that failed stays open
+/// in the ledger and fails this call, naming it. The narrowed adapter is
+/// returned so the caller confirms the instance's absence through it.
+///
+/// `Ok(None)` for another substrate and for the legacy chain (an AWS adapter
+/// that mints no session names no run and keeps no ledger): nothing was
+/// removed, and the caller deletes the instance its own way. An empty
+/// `vm_id` (the lease never recorded its instance) still tears the ledger's
+/// resources down. Blocking: it calls the provider.
+pub(crate) fn aws_run_teardown(
+    adapter: &dyn CloudOrchestrator,
+    lease_id: &str,
+    session_id: Option<&str>,
+    vm_id: &str,
+) -> Result<Option<ah_cloud_vm::aws::AwsEc2Orchestrator>, VmError> {
+    let Some(aws) = adapter.as_aws_ec2() else {
+        return Ok(None);
+    };
+    // A teardown creates nothing, so it names no deadline.
+    let Some(launch) = aws_adapter_for_launch(aws, lease_id, session_id, None)? else {
+        return Ok(None);
+    };
+    let known: Vec<String> = if vm_id.is_empty() {
+        Vec::new()
+    } else {
+        vec![vm_id.to_string()]
+    };
+    let report = launch.teardown_run(&known)?;
+    if !report.succeeded() {
+        return Err(VmError::OperationFailed(format!(
+            "the run's teardown failed: {}",
+            report.failed.join("; ")
+        )));
+    }
+    Ok(Some(launch))
+}
+
 /// The teardown verification of an AWS session's run
-/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::verify_run_teardown`]), as the
-/// delete op's result: `{"teardown": {"run", "verified", "attempts",
-/// "remaining": [{"kind", "id"}], "errors"}}`. Runs under the launch's own
-/// session, narrowed to the run, as the termination does. `None` for another
-/// substrate and for the legacy chain, which names no run. A run whose
-/// adapter cannot be built is reported unverified with the error. Blocking:
-/// it describes the account and pauses between attempts.
+/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::verify_run_teardown`]). Runs
+/// under the launch's own session, narrowed to the run, as the termination
+/// does; call it after the instance's termination is recorded, whose result
+/// it never changes. `None` for another substrate and for the legacy chain,
+/// which names no run. A run whose adapter cannot be built is reported
+/// unverified with the error. Blocking: it describes the account and pauses
+/// between attempts.
+pub(crate) fn aws_teardown_report(
+    adapter: &dyn CloudOrchestrator,
+    lease_id: &str,
+    session_id: Option<&str>,
+    policy: &ah_cloud_vm::aws_teardown::TeardownPolicy,
+) -> Option<ah_cloud_vm::aws_teardown::TeardownReport> {
+    let aws = adapter.as_aws_ec2()?;
+    match aws_adapter_for_launch(aws, lease_id, session_id, None) {
+        Ok(Some(launch)) => launch.verify_run_teardown(policy),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::error!(run = lease_id, error = %e, "the run's teardown could not be verified");
+            Some(ah_cloud_vm::aws_teardown::TeardownReport {
+                run: lease_id.to_string(),
+                verified: false,
+                attempts: 0,
+                remaining: Vec::new(),
+                errors: vec![e.to_string()],
+            })
+        }
+    }
+}
+
+/// [`aws_teardown_report`] as the delete op's result: `{"teardown": {"run",
+/// "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`.
 fn aws_teardown_result(
     adapter: &dyn CloudOrchestrator,
     lease_id: &str,
     session_id: Option<&str>,
     policy: &ah_cloud_vm::aws_teardown::TeardownPolicy,
 ) -> Option<String> {
-    let aws = adapter.as_aws_ec2()?;
-    let report = match aws_adapter_for_launch(aws, lease_id, session_id, None) {
-        Ok(Some(launch)) => serde_json::to_value(launch.verify_run_teardown(policy)?).ok()?,
-        Ok(None) => return None,
-        Err(e) => {
-            tracing::error!(run = lease_id, error = %e, "the run's teardown could not be verified");
-            serde_json::json!({
-                "run": lease_id, "verified": false, "attempts": 0,
-                "remaining": [], "errors": [e.to_string()],
-            })
-        }
-    };
-    Some(serde_json::json!({ "teardown": report }).to_string())
+    let report = aws_teardown_report(adapter, lease_id, session_id, policy)?;
+    Some(serde_json::json!({ "teardown": serde_json::to_value(report).ok()? }).to_string())
 }
 
 /// M10: reconstruct the always-on tenant-labeling tags from the isolation

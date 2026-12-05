@@ -354,6 +354,115 @@ fn a_shedder_that_frees_enough_keeps_the_process_running() {
     );
 }
 
+/// Above the soft limit the allocator is trimmed at every check, not only
+/// when the limit is crossed: glibc keeps freed heap in its arenas, and a
+/// recorder over its soft limit on nixos-ci-bare-003 (2026-12-04) went from
+/// 8.7 GB to 4.7 GB on a single `malloc_trim` at its cap after climbing
+/// there untrimmed (issue 2026-12-04-the-recorders-memory-guard-ends-the-
+/// whole-agent-session-when-its-agent-builds).
+#[test]
+fn above_the_soft_limit_every_check_returns_freed_heap_to_the_system() {
+    let footprint = Arc::new(AtomicU64::new(10));
+    let shed = Arc::new(AtomicUsize::new(0));
+    let trims = Arc::new(AtomicUsize::new(0));
+    let mut guard = guard_with(&footprint, &shed, Duration::from_secs(3600));
+    let counted = Arc::clone(&trims);
+    guard.trimmer = Box::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let stop = || panic!("must not stop below the cap");
+    let exit = || panic!("must not exit below the cap");
+
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(trims.load(Ordering::SeqCst), 0, "below: no trim");
+
+    footprint.store(850, Ordering::SeqCst);
+    for _ in 0..3 {
+        assert!(!guard.check(&stop, &exit));
+    }
+    assert_eq!(
+        shed.load(Ordering::SeqCst),
+        1,
+        "the shedders run once per crossing"
+    );
+    assert_eq!(
+        trims.load(Ordering::SeqCst),
+        3,
+        "the allocator is trimmed at every check above the soft limit"
+    );
+
+    footprint.store(10, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(trims.load(Ordering::SeqCst), 3, "below again: no trim");
+}
+
+/// Crossing the soft limit tells every warning listener, once per crossing,
+/// with what the guard measured; a listener whose handle is dropped is told
+/// nothing more. The registry is process-wide and other tests' guards run in
+/// parallel, so the listener keeps only this guard's component.
+#[test]
+fn crossing_the_soft_limit_warns_every_listener_once_per_crossing() {
+    let component = "warning-listener-test";
+    let footprint = Arc::new(AtomicU64::new(10));
+    let mut guard = MemoryGuard::new(
+        component,
+        1000,
+        Duration::from_millis(1),
+        Duration::from_secs(3600),
+        Box::new(Scripted(Arc::clone(&footprint))),
+    );
+    guard.trimmer = Box::new(|| {});
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<MemoryWarning>::new()));
+    let sink = Arc::clone(&heard);
+    let listener = add_warning_listener(Box::new(move |warning: &MemoryWarning| {
+        if warning.component == component {
+            sink.lock().unwrap().push(warning.clone());
+        }
+    }));
+    let stop = || panic!("must not stop below the cap");
+    let exit = || panic!("must not exit below the cap");
+
+    for level in [850, 900, 10, 820] {
+        footprint.store(level, Ordering::SeqCst);
+        assert!(!guard.check(&stop, &exit));
+    }
+    let warnings = heard.lock().unwrap().clone();
+    assert_eq!(
+        warnings,
+        vec![
+            MemoryWarning {
+                component: component.to_string(),
+                footprint: 850,
+                soft_limit: 800,
+                cap: 1000,
+            },
+            MemoryWarning {
+                component: component.to_string(),
+                footprint: 820,
+                soft_limit: 800,
+                cap: 1000,
+            },
+        ],
+        "one warning per crossing, none while it stays above"
+    );
+    assert!(
+        warnings[0].message().contains("850 B"),
+        "{}",
+        warnings[0].message()
+    );
+
+    drop(listener);
+    footprint.store(10, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    footprint.store(850, Ordering::SeqCst);
+    assert!(!guard.check(&stop, &exit));
+    assert_eq!(
+        heard.lock().unwrap().len(),
+        2,
+        "a dropped listener hears nothing"
+    );
+}
+
 #[test]
 fn the_stop_is_not_sent_to_a_process_without_a_sigterm_handler() {
     // A test process has the default SIGTERM action: sending it would kill

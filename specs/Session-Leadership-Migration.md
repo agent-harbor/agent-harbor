@@ -188,6 +188,10 @@ the server performs the executor management.
    recording it imports, so no REST read of the handoff exists
    ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session), "A seeded parent's
    history exposure").
+   A session whose flushed recording carries no account handoff (one written before the
+   recording carried it) is refused at step 2, before anything is provisioned, with an error
+   that says the recording carries no account handoff; the handoff is not taken from the
+   session row instead (FM2 Spec Changes record 22, approved 2026-12-05 by ZK).
 
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved

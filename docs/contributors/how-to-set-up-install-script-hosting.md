@@ -300,11 +300,15 @@ If showing `text/html`, redeploy with the `_headers` file.
 
 ### Script Integrity
 
-Users piping to shell should verify:
-
-1. The URL uses HTTPS (enforced by Cloudflare)
-2. The domain is correct (`install.agent-harbor.com`)
-3. The script shows confirmation prompts before making system changes
+`curl … | sh` and `irm … | iex` run whatever `install.agent-harbor.com` serves at that moment. HTTPS
+and the domain name prove where the script came from, not what it contains: anyone who can deploy to
+the Pages project `agent-harbor-install` can replace it, and a replaced script can skip every package
+and publisher check the real one makes. Every job that holds `CLOUDFLARE_API_TOKEN` (§ Step 4)
+can therefore change the live script; treat that token as a release credential. The packages the
+script installs carry their own signatures (the signed APT, YUM and Arch repositories and the signed Windows
+MSIs, see
+[Packaging.md § Public Release Channels](../../specs/Packaging.md#public-release-channels)), which a
+user who installs from those channels directly can verify without trusting this origin.
 
 ### Alternative Installation
 
