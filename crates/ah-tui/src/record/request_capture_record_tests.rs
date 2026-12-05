@@ -841,21 +841,52 @@ fn a_silence_of_an_unknown_class_records_nothing() {
 
 #[test]
 fn rate_limit_absorbed_notification_becomes_prevented_halt_event() {
-    let data = ah_core::expected_events_client::RateLimitAbsorbedData {
+    use ah_core::expected_events_client::hold_reasons;
+    let data = |reason| ah_core::expected_events_client::RateLimitAbsorbedData {
         session_id: b"sess".to_vec(),
         upstream_request_id: b"req-7".to_vec(),
         attempts: 2,
         cumulative_wait_ms: 3_000,
         received_at_ns: 42_000_000_000,
+        reason,
     };
-    match session_event_from_rate_limit_absorbed(&data) {
-        SessionEvent::ProxyRateLimitAbsorbed(event) => {
+    let held = |events: &[SessionEvent]| match events.first() {
+        Some(SessionEvent::ProxyRateLimitAbsorbed(event)) => {
             assert_eq!(event.upstream_request_id, b"req-7");
             assert_eq!(event.attempts, 2);
             assert_eq!(event.cumulative_wait_ms, 3_000);
             assert_eq!(event.timestamp, 42);
         }
         other => panic!("expected ProxyRateLimitAbsorbed, got {other:?}"),
+    };
+    // Session-Analytics M7 D2: the hold is followed by its reason.
+    for (code, reason) in [
+        (
+            hold_reasons::OVERLOAD,
+            ah_rest_api_contract::ProxyHoldReason::Overload,
+        ),
+        (
+            hold_reasons::RATE_LIMIT,
+            ah_rest_api_contract::ProxyHoldReason::RateLimit,
+        ),
+    ] {
+        let events = session_events_from_rate_limit_absorbed(&data(code));
+        held(&events);
+        match &events[1..] {
+            [SessionEvent::ProxyRateLimitAbsorbedReason(refined)] => {
+                assert_eq!(refined.upstream_request_id, b"req-7");
+                assert_eq!(refined.reason, reason);
+                assert_eq!(refined.timestamp, 42);
+            }
+            other => panic!("expected the reason after the hold, got {other:?}"),
+        }
+    }
+    // A capture that predates the reason (or sent an unknown code) records
+    // the hold alone.
+    for code in [hold_reasons::UNKNOWN, 9] {
+        let events = session_events_from_rate_limit_absorbed(&data(code));
+        held(&events);
+        assert_eq!(events.len(), 1, "{events:?}");
     }
 }
 

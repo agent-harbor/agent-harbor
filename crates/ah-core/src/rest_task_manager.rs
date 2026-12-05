@@ -872,6 +872,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        ah_rest_api_contract::SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: format!("proxy rate-limit absorbed, reason: {:?}", event.reason),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionResumedKind(event) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: format!("session resumed after wait kind: {:?}", event.kind),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Badge attribution facts (Public-Telemetry-Badges) feed analytics,
         // not the timeline; they are logged at debug level.
         ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)

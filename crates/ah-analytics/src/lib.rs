@@ -89,7 +89,7 @@ pub use otel::{ResourceSample, SessionMetricLabels, SessionMetricsBridge};
 pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};
 #[cfg(feature = "otel")]
 pub use prevented_halts::PreventedHaltsExporter;
-pub use prevented_halts::{PreventedHaltsDerivation, SessionPreventedHalts};
+pub use prevented_halts::{PreventedHaltsDerivation, SessionPreventedHalts, Sighting};
 pub use processor::{Derivation, MetricProcessor, SessionContext};
 pub use rollup::{
     ActivityAverages, ActivityRollup, ProjectMembership, average_activity, roll_up,

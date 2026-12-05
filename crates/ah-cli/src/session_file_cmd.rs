@@ -1871,6 +1871,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::InvestigationVerdict(_)
         | SessionEvent::SessionAwaitingInputKind(_)
         | SessionEvent::SessionActivityObservation(_)
+        | SessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | SessionEvent::SessionResumedKind(_)
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)

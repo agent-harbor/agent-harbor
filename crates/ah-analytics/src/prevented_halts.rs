@@ -19,6 +19,17 @@
 //!    keyed by **leaf** (M7 D1, PHM-AREQ2): the most specific cause the event
 //!    tells apart, from the one table in [`leaf`].
 //!
+//! Two sources record their cause in a **refinement** that follows the
+//! counted event (M7 D2), because the counted events shipped without it and
+//! keep their wire layout: `ProxyRateLimitAbsorbedReason` says whether an
+//! absorbed hold was a rate limit or an overload, and `SessionResumedKind`
+//! whether a Manager continuation answered a blocked question or followed a
+//! turn end. A refinement is never an episode of its own: it moves the episode
+//! it refines (matched by that episode's dedup key, in either order) into its
+//! leaf, and an episode that never gets one stays in the leaf its event proves
+//! (`proxy.rate_limit`, `manager.continue`). [`Sighting`] tells a sink which
+//! happened.
+//!
 //! Registered on the processor exactly like any other metric — no processor
 //! change — via [`crate::processor::MetricProcessor::register`]. The seam is the
 //! one M0 proved with `extra_derivation_registers_without_touching_processor`.
@@ -33,8 +44,8 @@
 
 use crate::processor::{Derivation, SessionContext};
 use crate::store::{AnalyticsStore, Metric, Scope};
-use ah_rest_api_contract::{SessionDeliverer, SessionEvent};
-use std::collections::HashSet;
+use ah_rest_api_contract::{AwaitingInputKind, ProxyHoldReason, SessionDeliverer, SessionEvent};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// The source of a counted episode: one row of the
@@ -355,20 +366,82 @@ pub struct Episode {
     pub dedup_key: String,
 }
 
+/// A refinement of a counted episode, as
+/// [`PreventedHaltsDerivation::refinement_of`] reads it from a recorded event:
+/// the episode it refines (its source row and dedup key) and the leaf the
+/// refinement puts it in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refinement {
+    /// The Counted-Events row of the refined episode ([`source`]).
+    pub source: &'static str,
+    /// The refined episode's dedup key within the session and source.
+    pub dedup_key: String,
+    /// The leaf the refined episode belongs in.
+    pub leaf: &'static leaf::Leaf,
+}
+
+/// What one recorded event did to the episodes a
+/// [`PreventedHaltsDerivation`] has counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sighting {
+    /// A new episode, counted once in `leaf`.
+    Counted {
+        /// The leaf it is counted in.
+        leaf: &'static leaf::Leaf,
+        /// `true` while a refinement may still move it to another leaf: its
+        /// source records its cause in a refinement and none has been read
+        /// for it yet. A sink that cannot take a count back (the monotonic
+        /// OpenTelemetry counter) waits for it; one that can (the store)
+        /// counts at once and moves the count on [`Sighting::Moved`].
+        refinable: bool,
+        /// The episode's identity in this derivation, which a later
+        /// [`Sighting::Moved`] names.
+        episode_key: String,
+    },
+    /// A refinement moved an episode counted earlier from one leaf to
+    /// another. The count is unchanged: still one episode.
+    Moved {
+        /// The leaf it was counted in.
+        from: &'static leaf::Leaf,
+        /// The leaf it now belongs in.
+        to: &'static leaf::Leaf,
+        /// The episode's identity, as its [`Sighting::Counted`] named it.
+        episode_key: String,
+    },
+}
+
+/// The fold state of a [`PreventedHaltsDerivation`].
+#[derive(Default)]
+struct FoldState {
+    /// Every counted episode, `"source\u{1f}session\u{1f}k1\u{1f}k2…"`, and
+    /// the leaf it is counted in now. An episode is counted only the first
+    /// time its key is seen.
+    counted: HashMap<String, CountedEpisode>,
+    /// Refinements read before the episode they refine (same key format): the
+    /// leaf to count that episode in when it arrives.
+    early_refinements: HashMap<String, &'static leaf::Leaf>,
+}
+
+/// One counted episode in [`FoldState::counted`].
+struct CountedEpisode {
+    /// The leaf it is counted in now.
+    leaf: &'static leaf::Leaf,
+    /// Whether a refinement has decided its leaf (so another cannot move it).
+    refined: bool,
+}
+
 /// The prevented-halts counting derivation.
 ///
-/// Holds the per-source dedup sets so repeated/retried records of one episode
-/// fold into a single count. The dedup set is interior-mutable ([`Mutex`])
-/// because [`Derivation::observe`] takes `&self` (the processor replays the same
+/// Holds the per-source dedup state so repeated/retried records of one episode
+/// fold into a single count, and the leaf each counted episode is in, so a
+/// refinement can move it. The state is interior-mutable ([`Mutex`]) because
+/// [`Derivation::observe`] takes `&self` (the processor replays the same
 /// registered derivations across a session's events). One
 /// `PreventedHaltsDerivation` instance is scoped to one processor run; construct
 /// a fresh one per session-tier replay.
 #[derive(Default)]
 pub struct PreventedHaltsDerivation {
-    /// Seen dedup keys, `"source\u{1f}session\u{1f}k1\u{1f}k2…"`. A
-    /// `PreventedHalt` counter is incremented only the first time a key is
-    /// seen.
-    seen: Mutex<HashSet<String>>,
+    state: Mutex<FoldState>,
 }
 
 impl PreventedHaltsDerivation {
@@ -388,9 +461,11 @@ impl PreventedHaltsDerivation {
     ///
     /// What does **not** count returns `None`: a non-Manager resume (a human
     /// answered a real halt, or a system continuation that is the
-    /// `dispatcher_restart` row when it applies), and every other event —
-    /// including the derived `PreventedHalts` publication, so the published
-    /// level can never be recounted.
+    /// `dispatcher_restart` row when it applies), a refinement
+    /// ([`Self::refinement_of`]), and every other event — including the
+    /// derived `PreventedHalts` publication, so the published level can never
+    /// be recounted. The leaf is the one the event alone proves; a refinement
+    /// may move the episode later.
     pub fn episode_of(event: &SessionEvent) -> Option<Episode> {
         let (leaf_key, source_row, dedup_key) = match event {
             // Credential rotation succeeded — dedup
@@ -409,14 +484,14 @@ impl PreventedHaltsDerivation {
             // Rate-limit absorbed — dedup `(session_id, upstream_request_id)`;
             // every retry of one request records the same id and folds into one.
             //
-            // Leaf: `proxy.rate_limit`. The event (`upstream_request_id`,
-            // `attempts`, `cumulative_wait_ms`) does not record whether the
-            // held answer was a rate limit (429) or a capacity/overload answer
-            // (529, Codex `server_is_overloaded`), so it cannot prove
-            // `proxy.overload`. Per the spec's rule "a leaf the event cannot
-            // tell apart is a recording gap, not a merged leaf", the episode
-            // counts under `proxy.rate_limit` until the proxy records the
-            // difference (Session-Analytics M7 D2).
+            // Leaf: `proxy.rate_limit` until its refinement says otherwise.
+            // The event itself (`upstream_request_id`, `attempts`,
+            // `cumulative_wait_ms`) does not record whether the held answer
+            // was a rate limit or an overload; the proxy records that in the
+            // `ProxyRateLimitAbsorbedReason` that follows it (M7 D2,
+            // [`Self::refinement_of`]). A hold without one — recorded before
+            // the reason existed — counts as `proxy.rate_limit`, the leaf the
+            // event proves (the spec's recording-gap rule).
             SessionEvent::ProxyRateLimitAbsorbed(e) => (
                 leaf::PROXY_RATE_LIMIT,
                 source::PROXY_RATE_LIMIT,
@@ -456,19 +531,18 @@ impl PreventedHaltsDerivation {
             // process was still live (MDM M4 emits it on the live push path), so
             // it flows through here identically to a dormant-resume answer.
             //
-            // Leaf: `manager.continue`. `SessionResumedEvent` records the
-            // deliverer, the participant, the account and the time — not
-            // whether the Manager answered a question or followed a turn end.
-            // A preceding `SessionAwaitingInputKind` cannot prove it either:
-            // the live push path emits the Manager's `SessionResumed` with no
-            // park before it, and a park's kind is the agent's state, not
-            // what the Manager's message did. What the event does prove is
-            // that the Manager continued the session, which is exactly the
-            // `manager.continue` name ("Continued by the Manager"); claiming
-            // "Question answered by the Manager" would assert something the
-            // event does not record. Per the spec's recording-gap rule it
-            // counts there until the continuation records which it was
-            // (Session-Analytics M7 D2).
+            // Leaf: `manager.continue` until its refinement says otherwise.
+            // `SessionResumedEvent` records the deliverer, the participant,
+            // the account and the time — not whether the Manager answered a
+            // question or followed a turn end. The delivery records that in
+            // the `SessionResumedKind` that follows it (M7 D2,
+            // [`Self::refinement_of`]). A preceding `SessionAwaitingInputKind`
+            // cannot stand in for it: the live push path emits the Manager's
+            // `SessionResumed` with no park before it, and a park's kind is
+            // the agent's state, not what the Manager's message did. A resume
+            // without a kind proves that the Manager continued the session,
+            // which is exactly the `manager.continue` name ("Continued by the
+            // Manager"), so it counts there (the spec's recording-gap rule).
             //
             // A non-Manager deliverer (human/system) is NOT a prevented halt: a
             // human-answered question is a real halt that required user action,
@@ -495,34 +569,138 @@ impl PreventedHaltsDerivation {
         })
     }
 
-    /// The leaf of the episode `event` reports when this is the **first**
-    /// sighting of its dedup key in this derivation's lifetime; `None` for a
-    /// repeated or retried record of an episode already seen, and for an event
-    /// that is no prevented halt.
+    /// The refinement `event` records, if it is one: which counted episode it
+    /// refines and the leaf it puts that episode in (M7 D2).
+    ///
+    /// - `ProxyRateLimitAbsorbedReason` refines the absorbed hold of the same
+    ///   `upstream_request_id`: a rate limit is `proxy.rate_limit`, an
+    ///   overload `proxy.overload`.
+    /// - `SessionResumedKind` refines the `SessionResumed` of the same
+    ///   `timestamp` (the Manager-resume dedup key): a delivery that ended a
+    ///   pending question is `manager.answer`, one that followed a turn end
+    ///   `manager.continue`. An `Unknown` kind decides nothing, and the kind of
+    ///   a resume that is no Manager continuation refines nothing, because no
+    ///   such episode is ever counted.
+    pub fn refinement_of(event: &SessionEvent) -> Option<Refinement> {
+        let (source_row, dedup_key, leaf_key) = match event {
+            SessionEvent::ProxyRateLimitAbsorbedReason(e) => (
+                source::PROXY_RATE_LIMIT,
+                String::from_utf8_lossy(&e.upstream_request_id).to_string(),
+                match e.reason {
+                    ProxyHoldReason::RateLimit => leaf::PROXY_RATE_LIMIT,
+                    ProxyHoldReason::Overload => leaf::PROXY_OVERLOAD,
+                },
+            ),
+            SessionEvent::SessionResumedKind(e) => (
+                source::MANAGER_RESUME,
+                e.timestamp.to_string(),
+                match e.kind {
+                    AwaitingInputKind::QuestionPending => leaf::MANAGER_ANSWER,
+                    AwaitingInputKind::TurnEnded => leaf::MANAGER_CONTINUE,
+                    AwaitingInputKind::Unknown => return None,
+                },
+            ),
+            _ => return None,
+        };
+        Some(Refinement {
+            source: source_row,
+            dedup_key,
+            leaf: leaf::by_key(leaf_key),
+        })
+    }
+
+    /// Whether episodes of `source_row` record their cause in a refinement
+    /// ([`Self::refinement_of`]).
+    fn is_refinable_source(source_row: &str) -> bool {
+        source_row == source::PROXY_RATE_LIMIT || source_row == source::MANAGER_RESUME
+    }
+
+    /// The episode identity this derivation keys its state by: the source
+    /// namespaces the key, exactly as the per-source `kind` did before the
+    /// leaves (so the dedup is unchanged), and the session id is part of every
+    /// dedup key (the spec keys are all `(session_id, …)`), so cross-session
+    /// episodes never collide.
+    fn episode_key(ctx: &SessionContext, source_row: &str, dedup_key: &str) -> String {
+        format!("{source_row}\u{1f}{}\u{1f}{dedup_key}", ctx.session_id)
+    }
+
+    /// Fold one recorded event: a new episode is [`Sighting::Counted`], a
+    /// refinement of a counted episode that changes its leaf is
+    /// [`Sighting::Moved`], and everything else — a retried record of a
+    /// counted episode, a refinement that changes nothing or arrives before
+    /// its episode (it is kept for that episode), an event that is no
+    /// prevented halt — is `None`.
     ///
     /// This is the one counting rule: [`Derivation::observe`] writes the
-    /// `PreventedHalt` store counter from it, and the OpenTelemetry bridge
-    /// (`PreventedHaltsExporter`, feature `otel`) the `ah.prevented_halts.count` counter,
-    /// so both count exactly the same episodes in the same leaves.
+    /// `PreventedHalt` store counter from it, the OpenTelemetry bridge
+    /// (`PreventedHaltsExporter`, feature `otel`) the `ah.prevented_halts.count`
+    /// counter, and [`SessionPreventedHalts`] the published count, so all of
+    /// them count exactly the same episodes in the same leaves.
+    pub fn sight(&self, ctx: &SessionContext, event: &SessionEvent) -> Option<Sighting> {
+        let mut state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(refinement) = Self::refinement_of(event) {
+            let key = Self::episode_key(ctx, refinement.source, &refinement.dedup_key);
+            let Some(counted) = state.counted.get_mut(&key) else {
+                // Read before its episode: count that episode in this leaf
+                // when it arrives. The first refinement read decides.
+                state.early_refinements.entry(key).or_insert(refinement.leaf);
+                return None;
+            };
+            if counted.refined {
+                return None;
+            }
+            counted.refined = true;
+            let from = counted.leaf;
+            if from == refinement.leaf {
+                return None;
+            }
+            counted.leaf = refinement.leaf;
+            return Some(Sighting::Moved {
+                from,
+                to: refinement.leaf,
+                episode_key: key,
+            });
+        }
+        let episode = Self::episode_of(event)?;
+        let key = Self::episode_key(ctx, episode.source, &episode.dedup_key);
+        if state.counted.contains_key(&key) {
+            return None;
+        }
+        let early = state.early_refinements.remove(&key);
+        let leaf = early.unwrap_or(episode.leaf);
+        let refinable = early.is_none() && Self::is_refinable_source(episode.source);
+        state.counted.insert(
+            key.clone(),
+            CountedEpisode {
+                leaf,
+                refined: early.is_some(),
+            },
+        );
+        Some(Sighting::Counted {
+            leaf,
+            refinable,
+            episode_key: key,
+        })
+    }
+
+    /// The leaf of the episode `event` reports when this is the **first**
+    /// sighting of its dedup key in this derivation's lifetime; `None` for a
+    /// repeated or retried record of an episode already seen, for a
+    /// refinement, and for an event that is no prevented halt. The leaf is the
+    /// one the episode is counted in at that moment ([`Self::sight`] says
+    /// whether a refinement may still move it).
     pub fn first_sighting(
         &self,
         ctx: &SessionContext,
         event: &SessionEvent,
     ) -> Option<&'static leaf::Leaf> {
-        let episode = Self::episode_of(event)?;
-        // The session id is part of every dedup key (the spec keys are all
-        // `(session_id, …)`), so cross-session episodes never collide. The
-        // source namespaces the key, exactly as the per-source `kind` did
-        // before the leaves, so the dedup is unchanged.
-        let full_key = format!(
-            "{}\u{1f}{}\u{1f}{}",
-            episode.source, ctx.session_id, episode.dedup_key
-        );
-        let mut seen = match self.seen.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        seen.insert(full_key).then_some(episode.leaf)
+        match self.sight(ctx, event)? {
+            Sighting::Counted { leaf, .. } => Some(leaf),
+            Sighting::Moved { .. } => None,
+        }
     }
 }
 
@@ -532,13 +710,21 @@ impl Derivation for PreventedHaltsDerivation {
     }
 
     fn observe(&self, ctx: &SessionContext, event: &SessionEvent, store: &mut AnalyticsStore) {
-        if let Some(leaf) = self.first_sighting(ctx, event) {
-            store.add_counter(
+        match self.sight(ctx, event) {
+            Some(Sighting::Counted { leaf, .. }) => store.add_counter(
                 Scope::Session(ctx.session_id.clone()),
                 Metric::PreventedHalt,
                 leaf::counter_bucket(leaf.key),
                 1,
-            );
+            ),
+            Some(Sighting::Moved { from, to, .. }) => store.move_counter(
+                Scope::Session(ctx.session_id.clone()),
+                Metric::PreventedHalt,
+                &leaf::counter_bucket(from.key),
+                leaf::counter_bucket(to.key),
+                1,
+            ),
+            None => {}
         }
     }
 }
@@ -593,9 +779,9 @@ pub struct SessionPreventedHalts {
 
 impl std::fmt::Debug for PreventedHaltsDerivation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let seen = match self.seen.lock() {
-            Ok(guard) => guard.len(),
-            Err(poisoned) => poisoned.into_inner().len(),
+        let seen = match self.state.lock() {
+            Ok(guard) => guard.counted.len(),
+            Err(poisoned) => poisoned.into_inner().counted.len(),
         };
         f.debug_struct("PreventedHaltsDerivation")
             .field("episodes_seen", &seen)
@@ -732,10 +918,23 @@ mod otel_export {
     /// time) increments `ah.prevented_halts.count` once, in its leaf, and the
     /// session's cumulative `ah.anti_halting.recoveries`; a retried record of
     /// the same episode increments neither.
+    ///
+    /// The counter is monotonic, so an episode is exported only once its
+    /// leaf is final: an episode a refinement may still move
+    /// ([`Sighting::Counted`] `refinable`) is held until its refinement is
+    /// observed, or until the next other event is (producers write the
+    /// refinement right after the event it refines, so anything else means
+    /// none is coming), or until [`Self::flush`]. A refinement that arrives
+    /// after its episode was exported (another event slipped between them)
+    /// cannot move the exported point; the store counter, which can take a
+    /// count back, still moves it.
     #[derive(Default)]
     pub struct PreventedHaltsExporter {
         derivation: PreventedHaltsDerivation,
         recoveries: std::sync::atomic::AtomicU64,
+        /// The counted episode whose leaf a refinement may still change, and
+        /// its leaf so far.
+        held: Mutex<Option<(String, &'static leaf::Leaf)>>,
     }
 
     impl PreventedHaltsExporter {
@@ -744,14 +943,16 @@ mod otel_export {
             Self::default()
         }
 
-        /// Observe one recorded event. When it is a new episode, record it on
-        /// `emitter` (when exporting) and return its leaf.
+        /// Observe one recorded event. Every episode whose leaf this event
+        /// made final is recorded on `emitter` (when exporting) and returned,
+        /// in order: an episode held for its refinement, then this event's
+        /// own episode when nothing can move it.
         pub fn observe(
             &self,
             ctx: &SessionContext,
             event: &SessionEvent,
             emitter: Option<&ah_otel::TelemetryEmitter>,
-        ) -> Option<&'static leaf::Leaf> {
+        ) -> Vec<&'static leaf::Leaf> {
             self.observe_in(ctx, event, emitter, None)
         }
 
@@ -764,20 +965,83 @@ mod otel_export {
             event: &SessionEvent,
             emitter: Option<&ah_otel::TelemetryEmitter>,
             exemplar: Option<&ah_otel::TraceContext>,
-        ) -> Option<&'static leaf::Leaf> {
-            let leaf = self.derivation.first_sighting(ctx, event)?;
-            self.recoveries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(emitter) = emitter {
-                let mut attributes = vec![
-                    ah_otel::Attribute::new(ATTR_PREVENTED_HALTS_LEAF, leaf.key),
-                    ah_otel::Attribute::new(ATTR_RECOVERY_SOURCE, recovery_source(leaf)),
-                ];
-                if let Some(role) = &ctx.role {
-                    attributes.push(ah_otel::Attribute::new("ah.role", role.as_str()));
+        ) -> Vec<&'static leaf::Leaf> {
+            let sighting = self.derivation.sight(ctx, event);
+            let mut held = match self.held.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let mut exported = Vec::new();
+            // The refinement of the held episode: export it in its final leaf.
+            if let Some(Sighting::Moved {
+                to, episode_key, ..
+            }) = &sighting
+            {
+                if held.as_ref().is_some_and(|(key, _)| key == episode_key) {
+                    *held = None;
+                    self.export(ctx, to, emitter, exemplar);
+                    exported.push(*to);
+                    return exported;
                 }
-                emitter.record_metric_in(&PREVENTED_HALTS_COUNT, 1.0, attributes, exemplar);
             }
+            // A refinement that left the held episode where it was finalises
+            // it too, and so does any other event: none is coming.
+            if let Some((_, leaf)) = held.take() {
+                self.export(ctx, leaf, emitter, exemplar);
+                exported.push(leaf);
+            }
+            if let Some(Sighting::Counted {
+                leaf,
+                refinable,
+                episode_key,
+            }) = sighting
+            {
+                self.recoveries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if refinable {
+                    *held = Some((episode_key, leaf));
+                } else {
+                    self.export(ctx, leaf, emitter, exemplar);
+                    exported.push(leaf);
+                }
+            }
+            exported
+        }
+
+        /// Export the episode still held for its refinement, if any, in the
+        /// leaf it has: called when no more events will be observed (the
+        /// session ended). Returns it.
+        pub fn flush(
+            &self,
+            ctx: &SessionContext,
+            emitter: Option<&ah_otel::TelemetryEmitter>,
+            exemplar: Option<&ah_otel::TraceContext>,
+        ) -> Option<&'static leaf::Leaf> {
+            let held = match self.held.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            let (_, leaf) = held?;
+            self.export(ctx, leaf, emitter, exemplar);
             Some(leaf)
+        }
+
+        /// Increment `ah.prevented_halts.count` once, in `leaf`.
+        fn export(
+            &self,
+            ctx: &SessionContext,
+            leaf: &'static leaf::Leaf,
+            emitter: Option<&ah_otel::TelemetryEmitter>,
+            exemplar: Option<&ah_otel::TraceContext>,
+        ) {
+            let Some(emitter) = emitter else { return };
+            let mut attributes = vec![
+                ah_otel::Attribute::new(ATTR_PREVENTED_HALTS_LEAF, leaf.key),
+                ah_otel::Attribute::new(ATTR_RECOVERY_SOURCE, recovery_source(leaf)),
+            ];
+            if let Some(role) = &ctx.role {
+                attributes.push(ah_otel::Attribute::new("ah.role", role.as_str()));
+            }
+            emitter.record_metric_in(&PREVENTED_HALTS_COUNT, 1.0, attributes, exemplar);
         }
 
         /// The session's cumulative prevented-halts count so far.
@@ -966,7 +1230,10 @@ mod otel_verification {
             SessionEvent::session_resumed(SessionDeliverer::Human, 20),
             llm_request(1_792_454_400),
         ];
-        let counted: Vec<_> = events.iter().filter_map(|event| bridge.observe(event)).collect();
+        let mut counted: Vec<_> = events.iter().flat_map(|event| bridge.observe(event)).collect();
+        // The session ends: nothing is still waiting for a refinement here,
+        // so the flush exports nothing more.
+        counted.extend(bridge.flush(None));
         log.record("counted", &counted);
 
         // A two-second sampling window with one CPU-second, 64 KiB read and
@@ -1119,6 +1386,75 @@ mod otel_verification {
                 (Some("read".to_string()), 65_536.0),
                 (Some("write".to_string()), 4_096.0)
             ]
+        );
+    }
+
+    /// Session-Analytics M7 D2: the monotonic counter exports an episode in
+    /// the leaf its refinement gives it — an overload hold as
+    /// `proxy.overload`, the Manager's answer as `manager.answer` — never
+    /// first in the leaf the event alone proves; a hold recorded without its
+    /// reason, the session's last event, is exported as `proxy.rate_limit`
+    /// when the session ends.
+    #[tokio::test]
+    async fn refined_episodes_export_once_in_their_final_leaf() {
+        let mut log = TestLog::new("analytics-prevented-halts-refined-otlp");
+        let receiver = OtlpHttpReceiver::start().await;
+        let emitter = emitter(&receiver);
+        let bridge = SessionMetricsBridge::new(
+            emitter.clone(),
+            SessionContext::new("sess-refined"),
+            SessionMetricLabels::default(),
+        );
+        let mut events = SessionEvent::proxy_rate_limit_absorbed_pair(
+            "req-9",
+            6,
+            3150,
+            ah_rest_api_contract::ProxyHoldReason::Overload,
+            30,
+        );
+        events.extend(SessionEvent::session_resumed_pair(
+            SessionEvent::session_resumed(SessionDeliverer::Manager, 31),
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+        ));
+        events.push(SessionEvent::proxy_rate_limit_absorbed(
+            "req-10", 1, 500, 32,
+        ));
+        let mut exported: Vec<_> = Vec::new();
+        for event in &events {
+            exported.extend(bridge.observe(event).into_iter().map(|leaf| leaf.key));
+        }
+        assert_eq!(
+            exported,
+            [leaf::PROXY_OVERLOAD, leaf::MANAGER_ANSWER],
+            "the legacy hold still waits for a refinement"
+        );
+        exported.extend(bridge.flush(None).map(|leaf| leaf.key));
+        assert_eq!(bridge.flush(None), None, "flushed once");
+        log.record("exported", &exported);
+        assert!(
+            emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+        let halts = receiver.latest_points(PREVENTED_HALTS_COUNT.name);
+        log.record("ah.prevented_halts.count", &halts);
+        let mut leaves: Vec<_> = halts
+            .iter()
+            .map(|p| {
+                (
+                    p.attributes.get(ATTR_PREVENTED_HALTS_LEAF).cloned(),
+                    p.value,
+                )
+            })
+            .collect();
+        leaves.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            leaves,
+            vec![
+                (Some(leaf::MANAGER_ANSWER.to_string()), 1.0),
+                (Some(leaf::PROXY_OVERLOAD.to_string()), 1.0),
+                (Some(leaf::PROXY_RATE_LIMIT.to_string()), 1.0),
+            ],
+            "one point per episode, each in its final leaf"
         );
     }
 }

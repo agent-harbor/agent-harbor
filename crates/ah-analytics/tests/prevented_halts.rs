@@ -184,8 +184,9 @@ fn e2e_prevented_halts_counted_per_source() {
     // `to_session_events`. This is the real emission code, not a hand-built
     // event. One request that rotated once AND absorbed two throttle attempts.
     let mut timing = llm_api_proxy::proxy::RequestWaitTiming::default();
-    timing.add_rate_limit_absorb_attempt(1500);
-    timing.add_rate_limit_absorb_attempt(2500); // same request → one episode
+    timing.add_rate_limit_absorb_attempt(1500, ah_rest_api_contract::ProxyHoldReason::RateLimit);
+    // Same request → one episode, whose reason is the first held answer's.
+    timing.add_rate_limit_absorb_attempt(2500, ah_rest_api_contract::ProxyHoldReason::Overload);
     timing.add_rotation(llm_api_proxy::proxy::CredentialRotation {
         provider: "anthropic".to_string(),
         account_rotated_to: "acct-secondary".to_string(),

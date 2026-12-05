@@ -272,6 +272,24 @@ struct SafetyPromptHandling {
     notifier: Option<Arc<dyn SafetyPromptNotifier>>,
 }
 
+/// The events of a resume whose delivery `deliverer` answered the question
+/// the pipe parked, confirmed on screen. The Manager's answer is followed by
+/// the `SessionResumedKind` that says it answered a pending question
+/// (Session-Analytics M7 D2), which the prevented-halts metric counts as
+/// `manager.answer`; any other deliverer's resume is no prevented halt and is
+/// emitted alone.
+fn answered_question_resume(deliverer: SessionDeliverer, now: u64) -> Vec<SessionEvent> {
+    let resumed = SessionEvent::session_resumed(deliverer, now);
+    if deliverer == SessionDeliverer::Manager {
+        SessionEvent::session_resumed_pair(
+            resumed,
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+        )
+    } else {
+        vec![resumed]
+    }
+}
+
 impl RecorderQuestionPipe {
     /// Construct a pipe for `agent`, injecting through `pty_writer`.
     ///
@@ -943,7 +961,7 @@ impl RecorderQuestionPipe {
             // re-detected as a new question.
             self.buffer.clear();
             self.state = PipeState::Idle;
-            return vec![SessionEvent::session_resumed(deliverer, now)];
+            return answered_question_resume(deliverer, now);
         }
         if Instant::now() >= deadline {
             warn!(
@@ -1938,10 +1956,8 @@ mod tests {
         // further Enter is sent.
         pipe.observe(b"\x1b[2J\x1b[H   Tool AskUserQuestion completed\r\n");
         let events = pipe.on_settled_at(3000);
-        assert!(
-            matches!(events.as_slice(), [SessionEvent::SessionResumed(_)]),
-            "{events:?}"
-        );
+        // The unattended Manager answered it (Session-Analytics M7 D2).
+        assert_manager_answered(&events);
         assert_eq!(sink.lock().unwrap().as_slice(), b"\r\r");
     }
 
@@ -1981,14 +1997,30 @@ mod tests {
         // The agent accepts the selection and advances the screen.
         pipe.observe(CODEX_ANSWERED);
         let events = pipe.on_settled_at(2000);
-        assert_eq!(events.len(), 1, "confirmation resumes the session");
-        match &events[0] {
-            SessionEvent::SessionResumed(r) => {
-                assert_eq!(r.deliverer, SessionDeliverer::Manager);
-            }
-            other => panic!("expected SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&events);
         assert!(!pipe.is_parked(), "pipe un-parks after confirmation");
+    }
+
+    /// The events of a question the Manager answered, confirmed on screen:
+    /// the resume names the Manager, and the `SessionResumedKind` after it
+    /// (same timestamp) says it answered a pending question, which the
+    /// prevented-halts metric counts as `manager.answer` (Session-Analytics
+    /// M7 D2).
+    fn assert_manager_answered(events: &[SessionEvent]) {
+        match events {
+            [
+                SessionEvent::SessionResumed(r),
+                SessionEvent::SessionResumedKind(kind),
+            ] => {
+                assert_eq!(r.deliverer, SessionDeliverer::Manager);
+                assert_eq!(
+                    kind.kind,
+                    ah_rest_api_contract::AwaitingInputKind::QuestionPending
+                );
+                assert_eq!(kind.timestamp, r.timestamp);
+            }
+            other => panic!("expected SessionResumed(Manager) and its kind, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2049,12 +2081,7 @@ mod tests {
         assert_eq!(sink.lock().unwrap().clone(), b"\x1b[A\r");
 
         pipe.observe(CODEX_ANSWERED);
-        match pipe.on_settled_at(20).as_slice() {
-            [SessionEvent::SessionResumed(r)] => {
-                assert_eq!(r.deliverer, SessionDeliverer::Manager);
-            }
-            other => panic!("expected a single SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&pipe.on_settled_at(20));
     }
 
     #[test]
@@ -2207,10 +2234,7 @@ mod tests {
 
         pipe.observe(CODEX_ANSWERED);
         let events = pipe.on_settled_at(2000);
-        match events.as_slice() {
-            [SessionEvent::SessionResumed(r)] => assert_eq!(r.deliverer, SessionDeliverer::Manager),
-            other => panic!("expected SessionResumed(Manager), got {other:?}"),
-        }
+        assert_manager_answered(&events);
     }
 
     /// When the proxy supplies authoritative content, the parked `AgentQuestion`

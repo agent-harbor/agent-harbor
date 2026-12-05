@@ -295,6 +295,13 @@ pub fn session_event_to_notification(
         ApiSessionEvent::SessionAwaitingInputKind(evt) => {
             agent_chunk(&format!("[awaiting input] {:?}", evt.kind))
         }
+        ApiSessionEvent::ProxyRateLimitAbsorbedReason(evt) => agent_chunk(&format!(
+            "[proxy rate-limit absorbed] reason {:?}",
+            evt.reason
+        )),
+        ApiSessionEvent::SessionResumedKind(evt) => {
+            agent_chunk(&format!("[session resumed] ended wait {:?}", evt.kind))
+        }
         ApiSessionEvent::SessionActivityObservation(evt) => agent_chunk(&format!(
             "[{}] {}",
             bytes_to_string(&evt.name),
@@ -1529,6 +1536,17 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionAwaitingInputKind(evt) => json!({
             "type": "session_awaiting_input_kind",
             "request": bytes_to_string(&evt.request),
+            "kind": evt.kind,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ProxyRateLimitAbsorbedReason(evt) => json!({
+            "type": "proxy_rate_limit_absorbed_reason",
+            "upstreamRequestId": bytes_to_string(&evt.upstream_request_id),
+            "reason": evt.reason,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionResumedKind(evt) => json!({
+            "type": "session_resumed_kind",
             "kind": evt.kind,
             "timestamp": evt.timestamp,
         }),

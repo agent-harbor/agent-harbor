@@ -2694,6 +2694,12 @@ fn emit_overload_absorbed_event(
         attempts,
         cumulative_wait_ms: waited.as_millis() as u64,
         received_at_ns: now_unix_nanos(),
+        // The MITM absorbs only OpenAI's `server_is_overloaded` (the `503`
+        // and the `response.failed` event): an overload (Session-Analytics M7
+        // D2).
+        reason: crate::notification_socket::hold_reason_code(
+            ah_rest_api_contract::ProxyHoldReason::Overload,
+        ),
     };
     if let Err(error) = crate::notification_socket::send_rate_limit_absorbed_event(tx, event) {
         tracing::warn!(%error, "Could not publish the absorbed-overload notification");

@@ -1706,6 +1706,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) => "proxy_rate_limit_absorbed_reason",
+        SessionEvent::SessionResumedKind(_) => "session_resumed_kind",
         SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
@@ -1927,6 +1929,12 @@ fn event_label(event: &SessionEvent) -> String {
         ),
         SessionEvent::SessionAwaitingInputKind(event) => {
             format!("Session awaiting input kind: {:?}", event.kind)
+        }
+        SessionEvent::ProxyRateLimitAbsorbedReason(event) => {
+            format!("Proxy absorbed rate limit (reason: {:?})", event.reason)
+        }
+        SessionEvent::SessionResumedKind(event) => {
+            format!("Session resumed after wait kind: {:?}", event.kind)
         }
         // Badge attribution labels carry counts only: never a repository
         // name, a commit message or a fingerprint.

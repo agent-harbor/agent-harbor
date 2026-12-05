@@ -6475,6 +6475,34 @@ pub struct SessionResumedEvent {
     pub timestamp: u64,
 }
 
+/// What wait the delivery behind a [`SessionResumedEvent`] ended
+/// (Session-Analytics M7 D2), carried by [`SessionEvent::SessionResumedKind`]:
+/// `QuestionPending` when it answered a question the session was blocked on,
+/// `TurnEnded` when it continued the session after the agent ended its turn.
+/// The prevented-halts metric counts a Manager continuation of the first kind
+/// as `manager.answer` and of the second as `manager.continue`
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+///
+/// [`SessionResumedEvent`] shipped without it and keeps its SSZ layout
+/// (`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule 2),
+/// so the kind travels as its own variant that refines the resume with the
+/// same `timestamp`. Producers emit it right after that event
+/// ([`SessionEvent::session_resumed_pair`]); a peer that predates it drops it
+/// and still sees the resume, and a resume without one is counted as the
+/// continuation it proves (`manager.continue`).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionResumedKindEvent {
+    /// The kind of wait the resuming delivery ended. Readers decide on this
+    /// field.
+    pub kind: AwaitingInputKind,
+    /// Unix timestamp: the refined `SessionResumed`'s, which is how a reader
+    /// matches the two.
+    pub timestamp: u64,
+}
+
 /// Session event: the session's user-set priority changed
 /// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
 ///
@@ -6740,6 +6768,65 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     #[serde(rename = "cumulativeWaitMs")]
     pub cumulative_wait_ms: u64,
     /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// What answer the proxy held when it absorbed a throttle
+/// ([`SessionProxyRateLimitAbsorbedReasonEvent`]): the two causes the
+/// prevented-halts leaves `proxy.rate_limit` and `proxy.overload` tell apart
+/// (`specs/Prevented-Halts-Metric.md` § "Leaf counters and their names").
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[ssz(enum_behaviour = "tag")]
+pub enum ProxyHoldReason {
+    /// A `429` or another answer in which the provider said the caller is
+    /// sending too much: a rate limit.
+    RateLimit,
+    /// A capacity or overload answer: a `529` or `503`, Anthropic's
+    /// `overloaded_error`, OpenAI's `server_is_overloaded`.
+    Overload,
+}
+
+/// What the held answer of a [`SessionProxyRateLimitAbsorbedEvent`] was
+/// (Session-Analytics M7 D2), carried by
+/// [`SessionEvent::ProxyRateLimitAbsorbedReason`].
+///
+/// [`SessionProxyRateLimitAbsorbedEvent`] shipped without it and keeps its SSZ
+/// layout (`specs/Session-Events.md` § Wire compatibility of the SSZ union,
+/// rule 2), so the reason travels as its own variant that refines the
+/// absorbed hold with the same `upstream_request_id`. Producers emit it right
+/// after that event ([`SessionEvent::proxy_rate_limit_absorbed_pair`]); a peer
+/// that predates it drops it and still sees the hold, and a reader of a
+/// recording made before it counts the hold as a rate limit, the cause the
+/// event alone proves.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionProxyRateLimitAbsorbedReasonEvent {
+    /// The `upstream_request_id` of the absorbed hold this refines. UTF-8
+    /// encoded.
+    #[serde(
+        rename = "upstreamRequestId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub upstream_request_id: Vec<u8>,
+    /// What the held answer was.
+    pub reason: ProxyHoldReason,
+    /// Unix timestamp: the refined event's.
     pub timestamp: u64,
 }
 
@@ -8333,6 +8420,18 @@ pub enum SessionEvent {
     // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
     // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
     RunnerReport(SessionRunnerReportEvent),
+    /// What the held answer of the preceding `ProxyRateLimitAbsorbed` with
+    /// the same `upstream_request_id` was: a rate limit or an overload
+    /// (Session-Analytics M7 D2). Appended last so every earlier SSZ union
+    /// index is unchanged; a reader that does not know it drops it and keeps
+    /// the hold.
+    ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent),
+    /// What wait the delivery behind the preceding `SessionResumed` with the
+    /// same `timestamp` ended: a question the session was blocked on, or the
+    /// agent's turn end (Session-Analytics M7 D2). Appended last so every
+    /// earlier SSZ union index is unchanged; a reader that does not know it
+    /// drops it and keeps the resume.
+    SessionResumedKind(SessionResumedKindEvent),
 }
 
 /// See [`SessionEvent::RunnerReport`].
@@ -8581,6 +8680,8 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
             SessionEvent::RunnerReport(event) => event.timestamp,
+            SessionEvent::ProxyRateLimitAbsorbedReason(event) => event.timestamp,
+            SessionEvent::SessionResumedKind(event) => event.timestamp,
         }
     }
 
@@ -9329,6 +9430,26 @@ impl SessionEvent {
         })
     }
 
+    /// Create the `SessionResumedKind` refinement: the delivery behind the
+    /// `SessionResumed` stamped `timestamp` ended a wait of `kind`. Emit it
+    /// right after that resume.
+    pub fn session_resumed_kind(kind: AwaitingInputKind, timestamp: u64) -> Self {
+        Self::SessionResumedKind(SessionResumedKindEvent { kind, timestamp })
+    }
+
+    /// The events a resume whose delivery ended a wait of `kind` records, in
+    /// order: `resumed` (a `SessionResumed` every peer understands), then the
+    /// kind that refines it, stamped with the resume's own timestamp
+    /// (`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule
+    /// 3). `resumed` is returned alone when it is not a `SessionResumed`.
+    pub fn session_resumed_pair(resumed: Self, kind: AwaitingInputKind) -> Vec<Self> {
+        let refinement = match &resumed {
+            Self::SessionResumed(event) => Some(Self::session_resumed_kind(kind, event.timestamp)),
+            _ => None,
+        };
+        std::iter::once(resumed).chain(refinement).collect()
+    }
+
     /// Create a participant roster-transition event from a [`Participant`] and a
     /// [`ParticipantTransition`] (Multi-Participant-Sessions M0).
     pub fn participant(
@@ -9413,6 +9534,45 @@ impl SessionEvent {
             cumulative_wait_ms,
             timestamp,
         })
+    }
+
+    /// Create the `ProxyRateLimitAbsorbedReason` refinement: the held answer
+    /// of the absorbed hold of `upstream_request_id` was `reason`. Emit it
+    /// right after that hold's `ProxyRateLimitAbsorbed`.
+    pub fn proxy_rate_limit_absorbed_reason(
+        upstream_request_id: impl Into<String>,
+        reason: ProxyHoldReason,
+        timestamp: u64,
+    ) -> Self {
+        Self::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+            upstream_request_id: upstream_request_id.into().into_bytes(),
+            reason,
+            timestamp,
+        })
+    }
+
+    /// The events an absorbed hold whose held answer was `reason` records, in
+    /// order: the `ProxyRateLimitAbsorbed` every peer understands, then the
+    /// reason that refines it (`specs/Session-Events.md` § Wire compatibility
+    /// of the SSZ union, rule 3). Producers that know the reason emit both, in
+    /// this order.
+    pub fn proxy_rate_limit_absorbed_pair(
+        upstream_request_id: impl Into<String>,
+        attempts: u32,
+        cumulative_wait_ms: u64,
+        reason: ProxyHoldReason,
+        timestamp: u64,
+    ) -> Vec<Self> {
+        let upstream_request_id = upstream_request_id.into();
+        vec![
+            Self::proxy_rate_limit_absorbed(
+                upstream_request_id.clone(),
+                attempts,
+                cumulative_wait_ms,
+                timestamp,
+            ),
+            Self::proxy_rate_limit_absorbed_reason(upstream_request_id, reason, timestamp),
+        ]
     }
 
     /// The publication of a session's prevented-halts count

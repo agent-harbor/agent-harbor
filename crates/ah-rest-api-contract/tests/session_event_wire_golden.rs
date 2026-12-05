@@ -763,6 +763,21 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1024,
             }),
         ),
+        (
+            "ProxyRateLimitAbsorbedReason",
+            SessionEvent::ProxyRateLimitAbsorbedReason(SessionProxyRateLimitAbsorbedReasonEvent {
+                upstream_request_id: b"upstream_request_id".to_vec(),
+                reason: ProxyHoldReason::Overload,
+                timestamp: 1025,
+            }),
+        ),
+        (
+            "SessionResumedKind",
+            SessionEvent::SessionResumedKind(SessionResumedKindEvent {
+                kind: AwaitingInputKind::Unknown,
+                timestamp: 1026,
+            }),
+        ),
     ]
 }
 

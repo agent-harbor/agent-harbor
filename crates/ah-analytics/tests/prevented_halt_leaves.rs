@@ -3,7 +3,10 @@
 
 //! Session-Analytics **M7 D1** verification: every counted prevented-halt
 //! episode lands in exactly one leaf, and the leaves' keys and names come from
-//! one table in code that equals the spec's table.
+//! one table in code that equals the spec's table. **M7 D2**: the absorbed
+//! hold's reason picks `proxy.rate_limit` or `proxy.overload`, the Manager
+//! continuation's kind picks `manager.answer` or `manager.continue`, and an
+//! event recorded without them counts under the leaf it proves.
 //!
 //! Governing text: `specs/Prevented-Halts-Metric.md` PHM-AREQ2, § "Counted
 //! Events" and § "Leaf counters and their names";
@@ -24,7 +27,9 @@ use ah_analytics::{
 };
 use ah_command_trace_server::anti_halting::stall_type_for;
 use ah_hang_diag::BlockedCategory;
-use ah_rest_api_contract::{SessionDeliverer, SessionEndOutcome, SessionEvent};
+use ah_rest_api_contract::{
+    AwaitingInputKind, ProxyHoldReason, SessionDeliverer, SessionEndOutcome, SessionEvent,
+};
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -119,11 +124,13 @@ fn counted_cases() -> Vec<Case> {
             event: SessionEvent::proxy_credential_rotated("req-1", "anthropic", "acct-b", 429, 10),
             leaf: "proxy.rotation",
         },
-        // The absorbed-hold event does not yet record whether the hold was a
-        // rate limit or an overload (M7 D2 closes that gap); until it does,
-        // the spec's rule puts the episode under the leaf the event proves.
+        // Recorded alone, as every producer did before M7 D2, the absorbed
+        // hold does not say whether it was a rate limit or an overload, so it
+        // counts under the leaf the event proves
+        // (`absorbed_hold_reason_picks_rate_limit_or_overload` covers the
+        // reason).
         Case {
-            what: "Rate-limit absorbed".into(),
+            what: "Rate-limit absorbed, legacy (no reason recorded)".into(),
             event: SessionEvent::proxy_rate_limit_absorbed("req-2", 3, 4200, 11),
             leaf: "proxy.rate_limit",
         },
@@ -132,11 +139,13 @@ fn counted_cases() -> Vec<Case> {
             event: SessionEvent::dispatcher_restarted("camp-1", 1, 12),
             leaf: "loop.dispatcher_restart",
         },
-        // `SessionResumed{deliverer=Manager}` does not yet record whether the
-        // Manager answered a question or followed a turn end (M7 D2); the
-        // event proves a Manager continuation, which is `manager.continue`.
+        // Recorded alone, as every producer did before M7 D2, the Manager's
+        // resume does not say whether it answered a question or followed a
+        // turn end; it proves a Manager continuation, `manager.continue`
+        // (`manager_continuation_kind_picks_answer_or_continue` covers the
+        // kind).
         Case {
-            what: "Session continued by the Manager".into(),
+            what: "Session continued by the Manager, legacy (no kind recorded)".into(),
             event: SessionEvent::session_resumed(SessionDeliverer::Manager, 13),
             leaf: "manager.continue",
         },
@@ -287,6 +296,217 @@ fn every_counted_source_event_maps_to_exactly_one_leaf() {
     }
     expected.sort();
     assert_eq!(counters, expected, "per-leaf totals {}", log.at());
+}
+
+// ===========================================================================
+// M7 D2: the recorded reason and kind pick the leaf
+// ===========================================================================
+
+/// One recorded episode (its events, in the order a producer writes them) and
+/// the one leaf it must be counted in.
+struct Episode {
+    what: &'static str,
+    events: Vec<SessionEvent>,
+    leaf: Option<&'static str>,
+}
+
+/// Fold `episode` through the real processor (the store counter, keyed by
+/// leaf) and the publication fold (the total), and check that it is one count
+/// in exactly the expected leaf, or none at all.
+fn assert_episode(log: &mut TestLog, episode: &Episode) {
+    let session = "sess-d2";
+    let mut store = AnalyticsStore::new();
+    processor().process(&SessionContext::new(session), &episode.events, &mut store);
+    let counters = leaf_counters(&store, session);
+    let mut published = SessionPreventedHalts::new(session);
+    published.publish_history(&episode.events);
+    log.line(format!(
+        "{}: {:?} -> counters {counters:?}, published {}",
+        episode.what,
+        episode.events,
+        published.count()
+    ));
+    let expected: Vec<(String, u64)> =
+        episode.leaf.map(|key| (leaf::counter_bucket(key), 1)).into_iter().collect();
+    assert_eq!(
+        counters,
+        expected,
+        "{}: counted in exactly this leaf {}",
+        episode.what,
+        log.at()
+    );
+    assert_eq!(
+        published.count(),
+        u64::from(episode.leaf.is_some()),
+        "{}: the published total is the sum of the leaves {}",
+        episode.what,
+        log.at()
+    );
+}
+
+/// An absorbed hold whose held answer was an overload counts as
+/// `proxy.overload`, one that was a rate limit as `proxy.rate_limit`, and a
+/// hold recorded without its reason (a recording made before the reason
+/// existed, or a producer that does not know it) as `proxy.rate_limit`, the
+/// cause the event alone proves. The reason refines the hold; it is never an
+/// episode of its own, and the retries of one request still count once.
+#[test]
+fn absorbed_hold_reason_picks_rate_limit_or_overload() {
+    let mut log = TestLog::new("absorbed_hold_reason_picks_rate_limit_or_overload");
+    let overload = || {
+        SessionEvent::proxy_rate_limit_absorbed_pair(
+            "req-o",
+            6,
+            3150,
+            ProxyHoldReason::Overload,
+            40,
+        )
+    };
+    let mut retried_overload = overload();
+    retried_overload.push(SessionEvent::proxy_rate_limit_absorbed(
+        "req-o", 7, 3200, 41,
+    ));
+    retried_overload.extend(overload());
+    let episodes = [
+        Episode {
+            what: "overload (529 / server_is_overloaded)",
+            events: overload(),
+            leaf: Some(leaf::PROXY_OVERLOAD),
+        },
+        Episode {
+            what: "rate limit (429)",
+            events: SessionEvent::proxy_rate_limit_absorbed_pair(
+                "req-r",
+                2,
+                1000,
+                ProxyHoldReason::RateLimit,
+                42,
+            ),
+            leaf: Some(leaf::PROXY_RATE_LIMIT),
+        },
+        Episode {
+            what: "legacy hold without a reason",
+            events: vec![SessionEvent::proxy_rate_limit_absorbed("req-l", 3, 900, 43)],
+            leaf: Some(leaf::PROXY_RATE_LIMIT),
+        },
+        Episode {
+            what: "overload, retried records of the same request",
+            events: retried_overload,
+            leaf: Some(leaf::PROXY_OVERLOAD),
+        },
+        Episode {
+            what: "overload, the reason read before its hold",
+            events: overload().into_iter().rev().collect(),
+            leaf: Some(leaf::PROXY_OVERLOAD),
+        },
+        Episode {
+            what: "a reason without its hold",
+            events: vec![SessionEvent::proxy_rate_limit_absorbed_reason(
+                "req-x",
+                ProxyHoldReason::Overload,
+                44,
+            )],
+            leaf: None,
+        },
+        Episode {
+            what: "the reason of another request",
+            events: vec![
+                SessionEvent::proxy_rate_limit_absorbed("req-a", 1, 100, 45),
+                SessionEvent::proxy_rate_limit_absorbed_reason(
+                    "req-b",
+                    ProxyHoldReason::Overload,
+                    45,
+                ),
+            ],
+            leaf: Some(leaf::PROXY_RATE_LIMIT),
+        },
+    ];
+    for episode in &episodes {
+        assert_episode(&mut log, episode);
+    }
+}
+
+/// A Manager continuation whose delivery answered a question the session was
+/// blocked on counts as `manager.answer`, one that followed a turn end as
+/// `manager.continue`, and one recorded without its kind (a recording made
+/// before the kind existed, or a delivery path that does not know it) as
+/// `manager.continue`, the continuation the event alone proves. The kind of a
+/// resume that is no Manager continuation counts nothing.
+#[test]
+fn manager_continuation_kind_picks_answer_or_continue() {
+    let mut log = TestLog::new("manager_continuation_kind_picks_answer_or_continue");
+    let resumed = |deliverer, kind, ts| {
+        SessionEvent::session_resumed_pair(SessionEvent::session_resumed(deliverer, ts), kind)
+    };
+    let episodes = [
+        Episode {
+            what: "the Manager answered a blocked question",
+            events: resumed(
+                SessionDeliverer::Manager,
+                AwaitingInputKind::QuestionPending,
+                50,
+            ),
+            leaf: Some(leaf::MANAGER_ANSWER),
+        },
+        Episode {
+            what: "the Manager continued after a turn end",
+            events: resumed(SessionDeliverer::Manager, AwaitingInputKind::TurnEnded, 51),
+            leaf: Some(leaf::MANAGER_CONTINUE),
+        },
+        Episode {
+            what: "legacy Manager resume without a kind",
+            events: vec![SessionEvent::session_resumed(SessionDeliverer::Manager, 52)],
+            leaf: Some(leaf::MANAGER_CONTINUE),
+        },
+        Episode {
+            what: "a Manager resume whose kind is unknown",
+            events: resumed(SessionDeliverer::Manager, AwaitingInputKind::Unknown, 53),
+            leaf: Some(leaf::MANAGER_CONTINUE),
+        },
+        Episode {
+            what: "the Manager's answer, participant-attributed",
+            events: SessionEvent::session_resumed_pair(
+                SessionEvent::session_resumed_from(
+                    &ah_rest_api_contract::Participant::from_deliverer(SessionDeliverer::Manager),
+                    54,
+                ),
+                AwaitingInputKind::QuestionPending,
+            ),
+            leaf: Some(leaf::MANAGER_ANSWER),
+        },
+        Episode {
+            what: "the Manager's answer, the kind read before its resume",
+            events: resumed(
+                SessionDeliverer::Manager,
+                AwaitingInputKind::QuestionPending,
+                55,
+            )
+            .into_iter()
+            .rev()
+            .collect(),
+            leaf: Some(leaf::MANAGER_ANSWER),
+        },
+        Episode {
+            what: "a person answered the question",
+            events: resumed(
+                SessionDeliverer::Human,
+                AwaitingInputKind::QuestionPending,
+                56,
+            ),
+            leaf: None,
+        },
+        Episode {
+            what: "a kind without its resume",
+            events: vec![SessionEvent::session_resumed_kind(
+                AwaitingInputKind::QuestionPending,
+                57,
+            )],
+            leaf: None,
+        },
+    ];
+    for episode in &episodes {
+        assert_episode(&mut log, episode);
+    }
 }
 
 // ===========================================================================

@@ -22019,6 +22019,14 @@
           "rejected"
         ]
       },
+      "ProxyHoldReason": {
+        "type": "string",
+        "description": "What answer the proxy held when it absorbed a throttle\n([`SessionProxyRateLimitAbsorbedReasonEvent`]): the two causes the\nprevented-halts leaves `proxy.rate_limit` and `proxy.overload` tell apart\n(`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their names\").",
+        "enum": [
+          "rate_limit",
+          "overload"
+        ]
+      },
       "PublishExecutionProfileRequest": {
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
@@ -27679,6 +27687,52 @@
               }
             ],
             "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionProxyRateLimitAbsorbedReasonEvent",
+                "description": "What the held answer of the preceding `ProxyRateLimitAbsorbed` with\nthe same `upstream_request_id` was: a rate limit or an overload\n(Session-Analytics M7 D2). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it and keeps\nthe hold."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_rate_limit_absorbed_reason"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "What the held answer of the preceding `ProxyRateLimitAbsorbed` with\nthe same `upstream_request_id` was: a rate limit or an overload\n(Session-Analytics M7 D2). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it and keeps\nthe hold."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionResumedKindEvent",
+                "description": "What wait the delivery behind the preceding `SessionResumed` with the\nsame `timestamp` ended: a question the session was blocked on, or the\nagent's turn end (Session-Analytics M7 D2). Appended last so every\nearlier SSZ union index is unchanged; a reader that does not know it\ndrops it and keeps the resume."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_resumed_kind"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "What wait the delivery behind the preceding `SessionResumed` with the\nsame `timestamp` ended: a question the session was blocked on, or the\nagent's turn end (Session-Analytics M7 D2). Appended last so every\nearlier SSZ union index is unchanged; a reader that does not know it\ndrops it and keeps the resume."
           }
         ]
       },
@@ -30187,6 +30241,36 @@
           }
         }
       },
+      "SessionProxyRateLimitAbsorbedReasonEvent": {
+        "type": "object",
+        "description": "What the held answer of a [`SessionProxyRateLimitAbsorbedEvent`] was\n(Session-Analytics M7 D2), carried by\n[`SessionEvent::ProxyRateLimitAbsorbedReason`].\n\n[`SessionProxyRateLimitAbsorbedEvent`] shipped without it and keeps its SSZ\nlayout (`specs/Session-Events.md` § Wire compatibility of the SSZ union,\nrule 2), so the reason travels as its own variant that refines the\nabsorbed hold with the same `upstream_request_id`. Producers emit it right\nafter that event ([`SessionEvent::proxy_rate_limit_absorbed_pair`]); a peer\nthat predates it drops it and still sees the hold, and a reader of a\nrecording made before it counts the hold as a rate limit, the cause the\nevent alone proves.",
+        "required": [
+          "upstreamRequestId",
+          "reason",
+          "timestamp"
+        ],
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/ProxyHoldReason",
+            "description": "What the held answer was."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp: the refined event's.",
+            "minimum": 0
+          },
+          "upstreamRequestId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The `upstream_request_id` of the absorbed hold this refines. UTF-8\nencoded."
+          }
+        }
+      },
       "SessionProxySilenceEvent": {
         "type": "object",
         "description": "A session-silence incident the LLM proxy raised or closed (HD-AREQ2,\n`specs/Halt-Discovery.md` § \"Session silence detection\").\n\nThe proxy saw no LLM request from the session for\n`[anti_halting.proxy_silence] threshold` and classified the silence by how\nthe session's last exchange ended. One incident is recorded per silent\nperiod: an `opened` event when the threshold passes, and a `closed` one\nwhen new traffic arrives.",
@@ -30733,6 +30817,26 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionResumedKindEvent": {
+        "type": "object",
+        "description": "What wait the delivery behind a [`SessionResumedEvent`] ended\n(Session-Analytics M7 D2), carried by [`SessionEvent::SessionResumedKind`]:\n`QuestionPending` when it answered a question the session was blocked on,\n`TurnEnded` when it continued the session after the agent ended its turn.\nThe prevented-halts metric counts a Manager continuation of the first kind\nas `manager.answer` and of the second as `manager.continue`\n(`specs/Prevented-Halts-Metric.md` § \"Leaf counters and their names\").\n\n[`SessionResumedEvent`] shipped without it and keeps its SSZ layout\n(`specs/Session-Events.md` § Wire compatibility of the SSZ union, rule 2),\nso the kind travels as its own variant that refines the resume with the\nsame `timestamp`. Producers emit it right after that event\n([`SessionEvent::session_resumed_pair`]); a peer that predates it drops it\nand still sees the resume, and a resume without one is counted as the\ncontinuation it proves (`manager.continue`).",
+        "required": [
+          "kind",
+          "timestamp"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/AwaitingInputKind",
+            "description": "The kind of wait the resuming delivery ended. Readers decide on this\nfield."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp: the refined `SessionResumed`'s, which is how a reader\nmatches the two.",
             "minimum": 0
           }
         }

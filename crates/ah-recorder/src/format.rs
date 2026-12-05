@@ -113,6 +113,11 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::InvestigationVerdict(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::SessionAwaitingInputKind(_) => EVENT_TAG_SESSION_INFO,
+        // The refinements of an absorbed hold and of a resume (Session-Analytics
+        // M7 D2), tagged like the events they refine.
+        SessionEvent::ProxyRateLimitAbsorbedReason(_) | SessionEvent::SessionResumedKind(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
         // Badge attribution facts (`specs/Public-Telemetry-Badges.md`).
         SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)

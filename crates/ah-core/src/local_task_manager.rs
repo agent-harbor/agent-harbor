@@ -2688,6 +2688,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAwaitingInputKind(_) => {
                             "SessionAwaitingInputKind".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbedReason(_) => {
+                            "ProxyRateLimitAbsorbedReason".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::SessionResumedKind(_) => {
+                            "SessionResumedKind".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::SessionGitCommitAttributed(_) => {
                             "SessionGitCommitAttributed".to_string()
                         }
@@ -4371,6 +4377,8 @@ fn convert_api_session_event(
         // Its verdict (HD-AREQ3) travels the same way.
         | ApiSessionEvent::SessionAwaitingInputKind(_)
         | ApiSessionEvent::SessionActivityObservation(_)
+        | ApiSessionEvent::ProxyRateLimitAbsorbedReason(_)
+        | ApiSessionEvent::SessionResumedKind(_)
         | ApiSessionEvent::InvestigationVerdict(_)
         // Badge attribution facts feed analytics, not the timeline.
         | ApiSessionEvent::SessionGitCommitAttributed(_)

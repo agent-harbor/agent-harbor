@@ -348,13 +348,65 @@ counter is keyed `leaf=<key>` and `ah.prevented_halts.count` carries the key as
 row, so a safety prompt and a diagnosed stall share the anti-halting key space. The published
 level does not carry the leaves yet.
 
-Two recording gaps remain, each counted under the leaf the event proves:
+#### Recording gaps (M7 D2) — _closed for the proxy hold and the Manager continuation, 2026-12-04_
 
-- `ProxyRateLimitAbsorbed` does not record whether the held answer was a rate limit or an
-  overload, so every absorbed hold counts as `proxy.rate_limit`; `proxy.overload` stays zero.
-- `SessionResumed { deliverer = Manager }` does not record whether the Manager answered a
-  blocked question or followed a turn end, so every Manager continuation counts as
-  `manager.continue`; `manager.answer` stays zero.
+The two causes a counted event did not record are now recorded at their source. Both counted
+events shipped in fleet pins, so their SSZ layouts are frozen
+([`Session-Events.md`](Session-Events.md) § Wire compatibility of the SSZ union, rule 2): each
+cause travels as a **refinement**, a variant appended to the union that the producer writes right
+after the event it refines (rule 3). A peer that predates a refinement drops it and still sees
+the event. The derivation matches a refinement to its episode by the episode's dedup key, in
+either order, and moves the episode into the refinement's leaf; a refinement is never an episode
+of its own, so the total is unchanged.
+
+- **Absorbed hold → `proxy.rate_limit` or `proxy.overload`.**
+  `ProxyRateLimitAbsorbedReason { upstream_request_id, reason, timestamp }` (`reason` is
+  `ProxyHoldReason::RateLimit` or `Overload`) follows the `ProxyRateLimitAbsorbed` of the same
+  `upstream_request_id`. The proxy decides the reason from the held answer that opened the
+  episode: a `529` or `503`, a body naming an overload (Anthropic `overloaded_error`, "Server is
+  temporarily limiting requests") and Codex `server_is_overloaded` (both the `503` and a
+  `response.failed` in a stream, on the request-rewriting and the MITM paths) are
+  `Overload`; any other `429` is `RateLimit`. It travels proxy → recorder in a
+  `RateLimitAbsorbedReason` notification frame sent just before the episode's frame, only to a
+  recorder that declared it reads it (`AH_NOTIFICATION_HOLD_REASON`, like
+  `AH_NOTIFICATION_USAGE_TIMING`), because a recorder of an older build ends its connection on a
+  frame it cannot decode. A capture launched inside the recorded command (the MITM wrapper
+  `ah` starts) inherits the recorder's declaration; a request-rewriting `llm-api-proxy proxy`
+  started outside it sends the reason only when its own environment names the endpoint in
+  `AH_NOTIFICATION_HOLD_REASON`, and otherwise its holds count as `proxy.rate_limit`. The
+  recorder writes the pair to the AHR file and the session stream.
+- **Manager continuation → `manager.answer` or `manager.continue`.**
+  `SessionResumedKind { kind, timestamp }` (`kind` is an `AwaitingInputKind`: `QuestionPending`
+  when the delivery answered a question the session was blocked on, `TurnEnded` when it followed
+  a turn end) follows the `SessionResumed { deliverer = Manager }` of the same `timestamp`.
+  `ManagerDelivery::carry_out` decides it from the decision point that also picks the answer or
+  continue path (`Session::set_awaiting`), every park of `Session` (`await_input`,
+  `await_question`, `await_login`, `await_approval`) records `QuestionPending`, and the
+  recorder's native-TUI question pipe records `QuestionPending` when it confirms the Manager's
+  answer. Only Manager resumes carry it; other deliverers' resumes are no prevented halt.
+
+**Events recorded without the cause** — every recording made before these refinements, a
+recorder or proxy of an older build, a hold whose reason was not sent to the recorder, and a
+Manager delivery whose wait was marked without a kind (`Session::set_awaiting_input`, or a
+dormant session resumed by `deliver_to_session` with the Manager as deliverer) — still decode
+and still count, under the leaf the event proves: an absorbed hold as `proxy.rate_limit`, a
+Manager continuation as `manager.continue` (an `Unknown` kind decides nothing either).
+
+The `ah.prevented_halts.count` OpenTelemetry counter is monotonic, so `PreventedHaltsExporter`
+exports an episode a refinement may still move only once its leaf is final: at its refinement,
+at the next other event (producers write the refinement right after the event), or when the
+recorder's telemetry finishes. A refinement read after its episode was exported (an event
+slipped between the two) cannot move the exported point; the store counter
+(`AnalyticsStore::move_counter`), which can take a count back, still moves it.
+
+**One gap remains: the rotation reason.** `CredentialSwitchEvent` (the proxy's `warn!`-logged
+record) and the counted `ProxyCredentialRotated` record no reason field, but both carry
+`trigger_status`, the HTTP status that triggered the rotation (`401`/`403` for an authentication
+or account failure, `429` for a usage limit); at the switch the proxy also computes an
+`AccountLineageReason` (`RateLimit` or `AuthFailure`) that it records only on
+`SessionAccountSwitched`. A split of `proxy.rotation` by that reason needs leaf names approved
+here first (§ "Leaf counters and their names", rule "A rotation splits further…"), so until
+then every rotation counts as `proxy.rotation`.
 
 Per source:
 
