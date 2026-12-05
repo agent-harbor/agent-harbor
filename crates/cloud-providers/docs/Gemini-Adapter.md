@@ -301,9 +301,7 @@ async fn test_gemini_deep_research() {
     let adapter = GeminiAdapter::new();
     let page = launch_authenticated("gemini-main").await?;
 
-    if !adapter.supports(ChatFeature::DeepResearch) {
-        return;
-    }
+    assert!(adapter.supports(ChatFeature::DeepResearch));
 
     let stream = adapter.start_deep_research(
         &page,
@@ -313,10 +311,17 @@ async fn test_gemini_deep_research() {
 
     let events: Vec<_> = stream.collect().await;
 
-    // Should see research plan and source events
-    let has_plan = events.iter().any(|e| matches!(e, ChatStreamEvent::ResearchPlanCreated { .. }));
-    let has_sources = events.iter().any(|e| matches!(e, ChatStreamEvent::ResearchSource { .. }));
-    assert!(has_plan || has_sources);
+    // The plan is the one Gemini showed, the research ran, and a report came back
+    let plan = events.iter().find_map(|e| match e {
+        ChatStreamEvent::ResearchPlanCreated { steps, .. } => Some(steps.clone()),
+        _ => None,
+    }).expect("no research plan");
+    let shown = page.locator(RESEARCH_PLAN_CONTAINER).text_content().await?;
+    assert!(plan.iter().all(|s| shown.contains(&s.description)), "plan not read from the page");
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ResearchSource { .. })));
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Completed { .. })));
+    // collect_text: the last TextReplace followed by the TextDeltas after it
+    assert!(!collect_text(&events).trim().is_empty(), "no report");
 }
 ```
 

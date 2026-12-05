@@ -532,10 +532,9 @@ async fn test_claude_model_selection() {
 
 **Implementation**:
 
-1. Enable extended thinking toggle
-2. Set thinking budget (optional)
-3. Submit prompt
-4. Observe ThinkingDelta events
+1. Set the thinking level (Effort in the model menu)
+2. Submit prompt
+3. Observe ThinkingDelta events
 
 **Test**: `test_claude_extended_thinking`
 
@@ -546,14 +545,14 @@ async fn test_claude_extended_thinking() {
     let adapter = ClaudeAdapter::new();
     let page = launch_authenticated("claude-main").await?;
 
-    if !adapter.supports(ChatFeature::ExtendedThinking) {
-        return;
-    }
+    assert!(adapter.supports(ChatFeature::ExtendedThinking));
 
     let claude = adapter.as_claude_service();
 
-    // Enable extended thinking
-    adapter.set_extended_thinking(&page, true, Some(10000)).await?;
+    adapter.set_extended_thinking(&page, ThinkingLevel::XThink).await?;
+    assert_eq!(claude.current_effort(&page).await?, "Extra");
+    adapter.set_extended_thinking(&page, ThinkingLevel::DeepThink).await?;
+    assert_eq!(claude.current_effort(&page).await?, "Max");
 
     adapter.new_chat(&page).await?;
 
@@ -578,8 +577,7 @@ async fn test_claude_extended_thinking() {
 **Acceptance Criteria**:
 
 - [ ] Detects extended thinking availability
-- [ ] Enables/disables thinking
-- [ ] Sets thinking budget
+- [ ] Each thinking level selects its Effort level, read back from the model menu
 - [ ] Yields ThinkingDelta events
 - [ ] Extracts thinking content
 

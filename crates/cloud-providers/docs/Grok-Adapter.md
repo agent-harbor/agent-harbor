@@ -284,20 +284,25 @@ async fn test_grok_model_selection() {
 
 ---
 
-### M-Grok-7: Think Mode
+### M-Grok-7: Reasoning Model
 
-**Dependencies**: M-Grok-5
+**Dependencies**: M-Grok-5, M-Grok-6
 
 ```rust
 #[tokio::test]
-async fn test_grok_think_mode() {
+async fn test_grok_reasoning_model() {
     let adapter = GrokAdapter::new();
     let page = launch_authenticated("grok-main").await?;
 
-    let grok = adapter.as_grok_service();
+    adapter.set_extended_thinking(&page, ThinkingLevel::DeepThink).await?;
 
-    // Enable Think Mode
-    grok.set_think_mode(&page, true).await?;
+    // The model menu shows the mapped model: Heavy, or Expert when the account
+    // does not offer Heavy
+    let label = page.locator(MODEL_SELECT).text_content().await?;
+    assert!(
+        label.contains("Heavy") || label.contains("Expert"),
+        "model menu reads {label:?}, not a reasoning model"
+    );
 
     adapter.new_chat(&page).await?;
     let stream = adapter.submit_prompt(
@@ -305,48 +310,41 @@ async fn test_grok_think_mode() {
         "Solve this step by step: What is 15% of 240?",
         &Default::default(),
     ).await?;
-
     let events: Vec<_> = stream.collect().await;
 
-    // Should have thinking events
-    let has_thinking = events.iter().any(|e| matches!(e, ChatStreamEvent::ThinkingDelta { .. }));
-    println!("Has thinking events: {}", has_thinking);
-
-    // Get thinking content
-    let thinking = grok.get_thinking_content(&page).await?;
-    println!("Thinking content: {:?}", thinking);
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::Completed { .. })));
+    // collect_text: the last TextReplace followed by the TextDeltas after it
+    let answer = collect_text(&events);
+    assert!(answer.contains("36"), "answer {answer:?} lacks 36");
 }
 ```
 
+**Acceptance Criteria**:
+
+- [ ] `DeepThink` leaves the model menu on Heavy, or on Expert with the substitution reported
+- [ ] The answer completes and contains the result
+
 ---
 
-### M-Grok-8: DeepSearch
+### M-Grok-8: No Deep Research
 
-**Dependencies**: M-Grok-5
+**Dependencies**: M-Grok-0
+
+Grok offers no deep research control, so the adapter refuses it rather than
+sending an ordinary prompt.
 
 ```rust
 #[tokio::test]
-async fn test_grok_deepsearch() {
+async fn test_grok_refuses_deep_research() {
     let adapter = GrokAdapter::new();
     let page = launch_authenticated("grok-main").await?;
 
-    let grok = adapter.as_grok_service();
-
-    // Enable DeepSearch
-    grok.set_deepsearch(&page, true).await?;
-
-    adapter.new_chat(&page).await?;
-    let stream = adapter.submit_prompt(
-        &page,
-        "What are the latest news about AI in 2025?",
-        &Default::default(),
-    ).await?;
-
-    let events: Vec<_> = stream.collect().await;
-
-    // Should have citation events
-    let has_citations = events.iter().any(|e| matches!(e, ChatStreamEvent::Citation { .. }));
-    println!("Has citations: {}", has_citations);
+    assert!(!adapter.supports(ChatFeature::DeepResearch));
+    let result = adapter.start_deep_research(&page, "Latest AI news", &Default::default()).await;
+    assert!(matches!(
+        result,
+        Err(ChatError::FeatureNotSupported(ChatFeature::DeepResearch))
+    ));
 }
 ```
 
@@ -470,9 +468,9 @@ M-Grok-0 (Login Verification)
     │                 │
     │                 ├──► M-Grok-5 (Streaming)
     │                 │        │
-    │                 │        ├──► M-Grok-7 (Think Mode)
+    │                 │        ├──► M-Grok-7 (Reasoning Model)
     │                 │        │
-    │                 │        └──► M-Grok-8 (DeepSearch)
+    │                 │        └──► M-Grok-8 (No Deep Research)
     │                 │
     │                 └──► M-Grok-10 (Real-Time X Data)
     │

@@ -591,7 +591,7 @@ pub enum ChatStreamEvent {
 
     // === Thinking/Reasoning Events ===
 
-    /// Thinking content delta (Claude extended thinking, Grok think mode)
+    /// Thinking content delta (Claude extended thinking, Grok reasoning models)
     ThinkingDelta {
         content: String,
         /// Whether this is summarized (Claude 4) or full thinking
