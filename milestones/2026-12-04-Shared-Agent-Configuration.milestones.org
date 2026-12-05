@@ -431,7 +431,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M5: Hooks and the =ah agent-hook run= shim
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
