@@ -1053,17 +1053,6 @@ fn hit_titles(body: &Value) -> Vec<String> {
     titles
 }
 
-/// FHA-M3 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`,
-/// verification `postgres_mode_opens_no_sqlite_history`): a hub started with
-/// `AH_HUB_POSTGRES_URL` serves the history and its search from the
-/// PostgreSQL content store, and no `history.sqlite` (nor any companion file
-/// of it) is created anywhere under its state, home or runtime directories.
-///
-/// The history is written into the hub's PostgreSQL database through the
-/// content store (`PgContentStore`, the scope of the single owner), as the
-/// hub's own writers do; the routes read it back. Only the `session-history`
-/// source is read through the routes, the one an owner credential reads with
-/// no data-source grant.
 /// A registry whose one account carries the `accounts.toml` usage snapshot the
 /// daemon's start imports (milestone AL1).
 const LEGACY_ACCOUNTS_TOML: &str = r#"
@@ -1190,6 +1179,17 @@ async fn postgres_mode_imports_the_accounts_snapshot_into_postgres() -> Result<(
     Ok(())
 }
 
+/// FHA-M3 (`milestones/2026-12-01-Hub-HA-On-PostgreSQL.milestones.org`,
+/// verification `postgres_mode_opens_no_sqlite_history`): a hub started with
+/// `AH_HUB_POSTGRES_URL` serves the history and its search from the
+/// PostgreSQL content store, and no `history.sqlite` (nor any companion file
+/// of it) is created anywhere under its state, home or runtime directories.
+///
+/// The history is written into the hub's PostgreSQL database through the
+/// content store (`PgContentStore`, the scope of the single owner), as the
+/// hub's own writers do; the routes read it back. Only the `session-history`
+/// source is read through the routes, the one an owner credential reads with
+/// no data-source grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
@@ -1388,16 +1388,21 @@ async fn postgres_mode_opens_no_sqlite_history() -> Result<()> {
         "a hub in PostgreSQL mode must open no history.sqlite; found {stray:?} {}",
         log.context()
     );
-    // The check looked in the right place: the hub's daemon writes its
-    // queue-location marker beside the per-host file's path. (That file
-    // itself need not exist: on a PostgreSQL hub no writer creates it for the
-    // registry, the limits or the ledger any more; FHA-M4.)
-    let marker = platform.db_path.with_file_name("queue-location");
+    // The check looked in the right place: this hub's daemon wrote its
+    // queue-location marker, saying PostgreSQL, beside the per-host file's
+    // path. (That file itself need not exist: on a PostgreSQL hub no writer
+    // creates it for the registry, the limits or the ledger any more. When
+    // FHA-M4's read-only state directory round removes its last openers, this
+    // becomes "daemon.sqlite is absent".)
+    let location = ah_notification_routing::queue_location::read(&platform.db_path);
     assert!(
-        marker.exists(),
-        "the hub's queue-location marker is beside the per-host file's path (the check looked \
-         in the right place): {}",
-        marker.display()
+        matches!(
+            location,
+            Ok(ah_notification_routing::queue_location::QueueLocation::Postgres { .. })
+        ),
+        "this hub's daemon wrote its queue-location marker beside {} (the check looked in the \
+         right place): {location:?}",
+        platform.db_path.display()
     );
 
     db.pool().close().await;

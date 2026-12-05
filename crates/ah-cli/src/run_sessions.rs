@@ -4357,6 +4357,12 @@ mod tests {
     /// A daemon for a registry handle on a hub, which a test brings up and
     /// down: while down it does not answer; while up it performs every
     /// request it is sent and records the operation's name.
+    ///
+    /// A stub rather than a real daemon: these tests must bring the daemon up
+    /// and down at chosen moments relative to the queue's deadlines, which a
+    /// real daemon start cannot be timed to. The wire path itself (the control
+    /// socket and the daemon's writer) is covered by the real-socket tests
+    /// (`daemon_single_writer.rs`, `daemon::session_writer`'s tests).
     #[derive(Clone, Default)]
     struct StubDaemon {
         up: std::sync::Arc<std::sync::atomic::AtomicBool>,

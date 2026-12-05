@@ -310,7 +310,9 @@ pub(crate) enum Exchange {
 pub struct SessionWriteRoute {
     database: PathBuf,
     pid_file: PathBuf,
-    /// Tests only: answers [`Self::call`] in place of a daemon.
+    /// Tests only: answers [`Self::call`] in place of a daemon, for tests
+    /// that must time a daemon's absence and return (`run_sessions`' queue
+    /// tests); the wire path has real-socket tests of its own.
     #[cfg(test)]
     stub: Option<StubRoute>,
 }
