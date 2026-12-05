@@ -181,7 +181,7 @@ kubectl create secret generic postgres-backup-credentials \
 kubectl create secret generic aws-credentials \
     --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
     --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
-    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups \
+    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
 
@@ -230,12 +230,15 @@ aws s3api put-bucket-encryption \
         }]
     }'
 
-# Set lifecycle policy (30-day retention)
+# Expire SQL dumps after 30 days. The rule is limited to dumps/: base
+# backups (base/) and WAL (wal_archive/) are retained by chain, never by age
+# (see "Base Backups and WAL").
 cat > /tmp/lifecycle.json <<EOF
 {
   "Rules": [{
-    "Id": "DeleteOldBackups",
+    "Id": "DeleteOldDumps",
     "Status": "Enabled",
+    "Filter": { "Prefix": "dumps/" },
     "Expiration": { "Days": 30 },
     "NoncurrentVersionExpiration": { "NoncurrentDays": 7 }
   }]
@@ -467,9 +470,11 @@ replay. A restore test unpacks the newest base backup into an empty data
 directory with `restore_command` and `recovery_target_time` set to a time after
 the base backup, and checks a row written after it.
 
-The bucket's age-based expiry ([step 4 of the Kubernetes setup](#4-create-s3-bucket))
-covers SQL dumps only. Base backups and WAL are retained by chain, as above, and
-the WAL archive is never pruned by age.
+The bucket keeps each kind under its own prefix: SQL dumps under `dumps/`, base
+backups under `base/` and archived WAL under `wal_archive/`. The age-based expiry
+([step 4 of the Kubernetes setup](#4-create-s3-bucket)) is filtered to `dumps/`.
+Base backups and WAL are retained by chain, as above, and nothing under `base/`
+or `wal_archive/` expires by age.
 
 ---
 
