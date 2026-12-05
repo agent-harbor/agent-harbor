@@ -3771,8 +3771,14 @@ that time and space are negligible, and the first answer is good enough to gate 
    predicted as a distribution, used as an upper quantile, updated as the session runs, and
    trusted mostly in aggregate over a campaign.
 
-Units are the capacity units of [Per-model demand forecast](#mas-forecast), converted to the
-account's 5-hour window by the same calibration $\hat C_5$ ([admission](#mas-admission)).
+Units are the capacity units of [Per-model demand forecast](#mas-forecast). A burn or a total
+reaches each gate in the unit of the window that gate tests: the 5-hour window's for
+[Five-hour admission](#mas-admission), the weekly row's for
+[Weekly-window admission](#mas-weekly-admission). A value in capacity units (rungs 1 to 3, a live
+session's observed rate, a `burn_hint`) is converted by that window's calibration from served units
+to its unit, per `(account, model class, mode)` ([C4](#mas-research)). A window with no such
+calibration, such as a percent-only window read in points, takes the rung-4 default computed over
+that window, which is in its unit, and never an unconverted value.
 
 **Interface.** The estimator sits behind a trait so the model can change without touching the
 callers; the rest of this section is one implementation of it.
@@ -5136,7 +5142,8 @@ weekly one, and the same question is asked of it, with a horizon of days instead
 - **The rule.** Let `Ĉ_w` be the weekly capacity in the unit of the weekly row (a percent-only row
   has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve at
   this moment (`OD-37`: `R = R(T_r)`, which tapers to 0 before the reset), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
-  `b_i` its expected consumption per hour from the session-burn estimator ladder (rungs 1 to 4, the
+  `b_i` its expected consumption per hour, in the weekly row's unit
+  ([estimator units](#mas-burn)), from the session-burn estimator ladder (rungs 1 to 4, the
   rung-4 default always present once the agent is known) at the quantile of the 5-hour gate's burn
   (`X4`) and `d_i` its expected remaining duration (`OD-39`). The candidate is admitted when
   `Ĉ_w * rf - R >= Σ_live b_i * min(d_i, T_r) + b_c * min(d_c, T_r)`: the quota that the sessions are
