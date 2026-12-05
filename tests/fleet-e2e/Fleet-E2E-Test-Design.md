@@ -128,6 +128,15 @@ In **mock execution mode**, only the agent's LLM responses are mocked:
 | Integration tests   | Single crate           | Crate functionality | External services |
 | **Fleet E2E tests** | **Complete stack**     | **All components**  | **Only LLM**      |
 
+What "all components" covers depends on the execution mode, and each mode
+supports only the claim in its row ([Execution Modes](#execution-modes)):
+
+| Mode      | What a passing run shows                                                                         |
+| --------- | ------------------------------------------------------------------------------------------------ |
+| Mock      | Control plane, REST/SSE, orchestration and the event pipeline, with executors as local processes |
+| Container | The above plus real `sshd`, Mutagen and networking between Linux hosts                           |
+| VM        | The above across operating systems: the only mode whose result counts as multi-OS evidence       |
+
 ## Component Topology
 
 ### Access Point
