@@ -941,11 +941,13 @@ in this order, and the first check that fails sends the page to the person
    amount before the provider answers; the provider's monthly cap bounds the
    spend.
 5. **The monthly caps** (`cap_reached`, `cap_unavailable`). An
-   organization and a user each may set a monthly cap
+   organization may set a monthly cap for itself and one for each of its
+   members, and a user may set one for themselves
    ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section)),
-   and a provider has at least one. For each cap set, the provider's spend
-   this calendar month (UTC) under that cap, plus `max-cost-per-solve-minor`,
-   must not pass it. The check and the reservation are one transaction on the
+   and a provider has at least one. The requesting user's cap is the lower of
+   their own cap and the organization's per-member cap, whichever of them are
+   set. For each cap, the provider's spend this calendar month (UTC) under
+   that cap, plus `max-cost-per-solve-minor`, must not pass it. The check and the reservation are one transaction on the
    captcha ledger on the server that holds the session's grant (per provider,
    currency and month, for the organization and for each of its users), which
    every daemon of the organization spends through. A solve is reserved only
