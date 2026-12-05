@@ -3022,8 +3022,8 @@ and `project_id` query filters.
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
-  `budget_approval_required`, `security_approval`, `areq_approval` or
-  `interactive_command`. A blocked question carries its text as
+  `budget_approval_required`, `security_approval`, `areq_approval`,
+  `interactive_command` or `call_verdict`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
@@ -3077,6 +3077,16 @@ and `project_id` query filters.
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
+- A `call_verdict` item is a call's verdict the user has not yet confirmed or
+  discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
+  It carries `call`: `callId`, `n` (the verdict's number, 1 for a call's one
+  verdict) and `title` (the call's), and `session` only when a session raised
+  the call. Its `id` is `verdict:<callId>`, or `verdict:<callId>/<n>` for an
+  item of an inbox voice mode call, fixed by the server that held the call. It
+  is answered through `POST /api/v1/voice/calls/{callId}/verdicts/{n}`
+  ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
+  confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
 
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
