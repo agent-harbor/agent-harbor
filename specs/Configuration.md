@@ -2333,7 +2333,7 @@ first evaluation is always planned no later than the acting point.
 - **ENV**: `AH_MANAGER_ACTING_LIFETIME`, `AH_MANAGER_ACTING_BIAS`.
 - **Precedence**: the standard chain; the server and the daemon read them from the host's layers
   and apply them to the evaluation scheduler when it starts.
-- ☐ Proposed, approval pending (FM25, 2026-11-30). **Validation**: `acting-lifetime` is a
+- _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ **Validation**: `acting-lifetime` is a
   duration above zero; one no longer than its fire margin puts the acting point at the item's
   entry, so the Manager acts on it at once. `acting-bias` is a number from 0.0 to 1.0, written as
   a TOML number or a string. A malformed value is logged, naming its layer, and
