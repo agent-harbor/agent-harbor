@@ -642,3 +642,37 @@
       no sweep, and the literal =just test-rust-package= run that verifies it
       was taken at 38-43 GiB free with =CARGO_INCREMENTAL=0=, without lowering
       =AH_TEST_MIN_FREE_DISK_GB= and without faking =AH_TEST_RESOURCE_GUARD=.
+
+** H6: A session silent before its first request is classified
+   :PROPERTIES:
+   :status: planned
+   :depends_on: H3
+   :complexity: small
+   :END:
+
+*** Goal
+    HD-AREQ2 for a session that never sends a request: the
+    `awaiting_first_request` class of
+    [[file:../specs/Halt-Discovery.md][Halt-Discovery.md § Classifying silence]].
+
+*** Deliverables
+    - [ ] The proxy's per-session state records when its capture session
+      opened; `check_now` classifies a session with no exchange opened as
+      `awaiting_first_request` once `threshold` has passed since that opening
+      (crates/llm-api-proxy/src/silence.rs, `DetectorState`).
+    - [ ] `unattended_only` suppresses `awaiting_first_request` in an attended
+      session, as it does `turn_ended`.
+    - [ ] The class reaches the AHR silence incident, the notification
+      channel and the silence investigator's input under its spec name.
+    - [ ] `a_session_with_no_exchange_raises_nothing` is replaced by the
+      tests below; it pins the behaviour this milestone removes.
+
+*** Verification
+    - test_name: an_unattended_session_with_no_request_is_awaiting_first_request
+      file: crates/llm-api-proxy/src/silence.rs
+      description: An unattended session whose capture session opened and sent no request raises exactly one `awaiting_first_request` incident after `threshold`, none before it, and its first request closes the incident
+      status: pending
+    - test_name: an_attended_session_with_no_request_raises_nothing
+      file: crates/llm-api-proxy/src/silence.rs
+      description: The negative control: the same silence in an attended session raises nothing while `unattended_only` is on
+      status: pending

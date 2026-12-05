@@ -466,7 +466,15 @@ deadline is the session's lifetime deadline clamped to the request time plus
 and only a deadline a caller explicitly requests beyond the cap is
 refused before any AWS call
 ([Cloud-VM-AWS-Account-Contract.md § Tags and the
-deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)). Every
+deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+Before its `RunInstances` such a launch also counts the account's
+`ah:managed` instances (`DescribeInstances` by that tag and the `pending`,
+`running` and `stopping` states, every page) and their vCPUs
+(`DescribeInstanceTypes`), and is refused when one more instance would
+pass `limits.instances` or the requested type's vCPUs would pass
+`limits.vcpus` (`[cloud.aws.limits] instances` and `vcpus`, 4 and 8 by
+default; the same section).
+Every
 resource id such a create returns is appended to the run's ledger and synced
 before the create returns, and the run's teardown reads the ledger to know
 what to remove ([Cloud-VM-AWS-Account-Contract.md § The
@@ -658,7 +666,7 @@ refused before the backend asks the cloud launcher for anything when:
   host it resolves to the operator's own key);
 - the session's key is not in memory and the vault cannot give it;
 - the agent takes its key or endpoint only on the command line
-  (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI),
+  (`--llm-api-key`, or the `--llm-api` endpoint of Muse, Cursor CLI and MiniMax Code),
   which a VM session launch does not carry, or reads no provider endpoint or
   key at all (`agy`, which uses its own login);
 - the task requests Extensions.

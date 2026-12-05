@@ -61,6 +61,15 @@
 //!   configured credential, and the run switches once to the token of the
 //!   enrollment that connects this host to that server; without one the
 //!   refusal stands.
+//! * The server's per-credential registration limit (§3 "Request limits of
+//!   the import routes", HSS1): an upload of more sessions than a lowered
+//!   limit admits waits out the `429` answers and uploads every session,
+//!   logging each wait; a server that never admits the registration ends the
+//!   session `failed` after the bounded retries, not a hang. Two devices
+//!   importing with the same owner key are counted apart, by the
+//!   `X-AH-Device-Id` header the upload sends (through the library entry
+//!   point, which lets one test process act as two devices; the server's
+//!   limiter runs on a manual clock that never moves, so no window frees).
 //!
 //! # Mocks and fault injection
 //!
@@ -75,7 +84,13 @@
 //! the real control socket, because the open-source hub cannot run
 //! multi-tenant and so no real daemon can obtain a token a multi-tenant
 //! server accepts; its token is minted by that server's own signer, and the
-//! real daemon's path is the preceding test. All transcripts are synthetic.
+//! real daemon's path is the preceding test. The pacing tests lower the
+//! server's import limits to a window of a second or two
+//! (`ServerConfig::session_import_rate_limit`), and the exhausted-bound test
+//! lowers the client's 20 retries to 2 with the internal test hook
+//! `_AH_TEST_IMPORT_RATE_LIMIT_RETRIES`, so neither waits minutes; the
+//! limiter and the pacing are the production code. All transcripts are
+//! synthetic.
 
 use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
@@ -105,7 +120,8 @@ use ah_rest_api_contract::{SessionEvent, SessionImportAction, SessionImportRespo
 use ah_rest_client::{AuthConfig, AuthMethod, RestClient};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig, ahr_events::events_ahr_path,
-    ahr_events::reconstruct_session_events, dependencies::DefaultServerDependencies,
+    ahr_events::reconstruct_session_events, config::SessionImportRateLimitConfig,
+    dependencies::DefaultServerDependencies, middleware::rate_limit::LimiterClock,
 };
 use failure_log::FailureLog;
 use reqwest::{Client, StatusCode};
@@ -158,6 +174,12 @@ impl TestServer {
     /// A real server in `mode`. A multi-tenant one also verifies JWTs and
     /// recording-upload tokens signed with [`TEST_JWT_SECRET`].
     async fn start_in(mode: DeploymentMode) -> Self {
+        Self::start_with(mode, SessionImportRateLimitConfig::default()).await
+    }
+
+    /// [`Self::start_in`] with the import routes' per-credential limits
+    /// `limits` (the pacing tests lower them to a short window).
+    async fn start_with(mode: DeploymentMode, limits: SessionImportRateLimitConfig) -> Self {
         let tmp = TempDir::new().expect("server dir");
         let recordings_dir = tmp.path().join("recordings");
         std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -173,6 +195,7 @@ impl TestServer {
             api_key: Some(OWNER_KEY.to_string()),
             api_keys: Some(HashMap::new()),
             index_recordings_on_upload: true,
+            session_import_rate_limit: limits,
             ..Default::default()
         };
         let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -1984,5 +2007,241 @@ async fn a_conversion_over_the_time_limit_is_abandoned_and_retried_by_the_next_r
     assert_eq!(
         second["converted"], 1,
         "and converts nothing else: {second:#}"
+    );
+}
+
+/// Fleet-Session-Archive §3, "Request limits of the import routes": against a
+/// server that admits two registrations per 2-second window, an upload of five
+/// sessions waits out the `429` answers and uploads every one, none `failed`,
+/// logging each wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_over_the_registration_limit_is_paced_not_failed() {
+    let mut log = FailureLog::new(SUITE, "registration_limit_paced");
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            held_per_window: 12,
+            register_per_window: 2,
+            window: Duration::from_secs(2),
+            ..SessionImportRateLimitConfig::default()
+        },
+    )
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let sessions: Vec<PathBuf> = (1..=5)
+        .map(|n| {
+            host.claude(
+                &format!("5{n}5{n}5{n}5{n}-0000-4000-8000-00000000000{n}"),
+                "/home/dev/fsa6",
+                1,
+            )
+        })
+        .collect();
+
+    let started = std::time::Instant::now();
+    let output = host.upload_output(&mut log, &[], &[("RUST_LOG", "info")]).await;
+    let elapsed = started.elapsed();
+    assert!(
+        output.status.success(),
+        "a paced upload succeeds; log {}",
+        log.path().display()
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("paced run ({elapsed:?}): {report:#}"));
+    assert_eq!(count(&report, "actions", "created"), 5, "{report:#}");
+    assert_eq!(count(&report, "actions", "failed"), 0, "{report:#}");
+    for session in &sessions {
+        let result = result_for(&report, session);
+        assert_eq!(result["action"], "created", "{report:#}");
+        let session_id = result["session_id"].as_str().expect("session id");
+        assert!(
+            !server.events(session_id).is_empty(),
+            "{session_id} has its recording"
+        );
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the server limits the registration; waiting"),
+        "every wait is logged: {stderr}"
+    );
+    // Five registrations at two per two seconds take at least one window.
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "the upload was paced: {elapsed:?}"
+    );
+}
+
+/// A server that keeps answering `429` past the client's bound ends the
+/// session `failed` after a bounded number of waits, not a hang, and the run
+/// exits non-zero; the next run retries it. The test hook lowers the 20
+/// retries to 2, so the test waits two 1-second windows rather than twenty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
+    let mut log = FailureLog::new(SUITE, "registration_limit_exhausted");
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            held_per_window: 12,
+            register_per_window: 0,
+            window: Duration::from_secs(1),
+            ..SessionImportRateLimitConfig::default()
+        },
+    )
+    .await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let session = host.claude("66666666-6666-4666-8666-666666666666", "/home/dev/fsa6", 1);
+
+    let started = std::time::Instant::now();
+    let output = host
+        .upload_output(
+            &mut log,
+            &[],
+            &[
+                ("RUST_LOG", "info"),
+                ("_AH_TEST_IMPORT_RATE_LIMIT_RETRIES", "2"),
+            ],
+        )
+        .await;
+    let elapsed = started.elapsed();
+    assert!(!output.status.success(), "the failed upload fails the run");
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "the bound ended the request: {elapsed:?}"
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the report is JSON");
+    log.note(&format!("refused run ({elapsed:?}): {report:#}"));
+    let result = result_for(&report, &session);
+    assert_eq!(result["action"], "failed", "{report:#}");
+    assert!(
+        result.to_string().contains("429"),
+        "the failure names the 429: {report:#}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("the server limits the registration; waiting").count(),
+        2,
+        "two waits, each logged: {stderr}"
+    );
+    assert!(
+        stderr.contains("giving up on this request"),
+        "giving up is logged: {stderr}"
+    );
+}
+
+/// Fleet-Session-Archive §3, "Request limits of the import routes" (the
+/// 2026-12-04 decision): two hosts importing with the same owner key are
+/// counted per device, by the `X-AH-Device-Id` header the upload sends with
+/// its body's `device_id`. Against a server that admits three registrations
+/// per device (on a manual clock that never moves, so no window ever frees),
+/// two devices upload three sessions each, at once: both complete with no
+/// `429`, which they could not if they shared one bucket. Afterwards each
+/// device's bucket is full, so all six registrations were counted under the
+/// device the header named, and a request without the header (the unknown
+/// device, as large as the backstop) is still admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_devices_with_the_owner_key_are_counted_apart() {
+    let clock = LimiterClock::manual();
+    let server = TestServer::start_with(
+        DeploymentMode::SingleUser,
+        SessionImportRateLimitConfig {
+            register_per_window: 3,
+            register_backstop_per_window: 100,
+            clock: clock.clone(),
+            ..SessionImportRateLimitConfig::default()
+        },
+    )
+    .await;
+    let host = Host::new();
+    let devices = [
+        ah_device_id::DeviceId::random().as_str().to_string(),
+        ah_device_id::DeviceId::random().as_str().to_string(),
+    ];
+    let mut uploads = Vec::new();
+    for (index, device_id) in devices.iter().enumerate() {
+        let mut converted = Vec::new();
+        for n in 1..=3 {
+            let path = host.claude(
+                &format!("7{index}7{n}7{index}7{n}-0000-4000-8000-0000000000{index}{n}"),
+                "/home/dev/fsa6",
+                1,
+            );
+            converted.push(convert(&path, SessionFileAgent::ClaudeCode).await);
+        }
+        let client = server.rest_client();
+        let device_id = device_id.clone();
+        uploads.push(tokio::spawn(async move {
+            let mut outcomes = Vec::new();
+            for session in &converted {
+                let mut options = UploadOptions::new(&NoHooks);
+                options.device_id = Some(device_id.clone());
+                outcomes.push(
+                    upload_converted_session(&client, session, &options)
+                        .await
+                        .map(|outcome| outcome.action),
+                );
+            }
+            outcomes
+        }));
+    }
+    let outcomes = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut all = Vec::new();
+        for upload in uploads {
+            all.extend(upload.await.expect("join"));
+        }
+        all
+    })
+    .await
+    .expect("both devices finish without waiting on each other's limit");
+    assert_eq!(outcomes.len(), 6);
+    for outcome in outcomes {
+        assert_eq!(
+            outcome.expect("every session uploads"),
+            SessionImportAction::Created
+        );
+    }
+
+    // Each device's bucket holds its three registrations, which accounts for
+    // all six; the unknown device is not limited by the named devices'
+    // buckets, only by the backstop (6 of 100 used).
+    let register = |device: Option<&str>, native: &str, body_device: &str| {
+        let mut request = server
+            .client
+            .post(format!("{}/api/v1/sessions/import", server.base_url))
+            .header("Authorization", format!("ApiKey {OWNER_KEY}"));
+        if let Some(device) = device {
+            request = request.header("X-AH-Device-Id", device);
+        }
+        request.json(&json!({
+            "agent": "claude-code",
+            "native_session_id": native,
+            "device_id": body_device,
+            "converter_version": 1,
+            "native_len": 1,
+            "native_sha256": "0".repeat(63) + "1",
+        }))
+    };
+    for (index, device_id) in devices.iter().enumerate() {
+        let status = register(Some(device_id), &format!("probe-{index}"), device_id)
+            .send()
+            .await
+            .expect("probe")
+            .status();
+        assert_eq!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "device {index}'s bucket is full: the upload named it"
+        );
+    }
+    let status = register(None, "probe-unknown", &devices[0])
+        .send()
+        .await
+        .expect("probe")
+        .status();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the unknown device is admitted beside the full device buckets"
     );
 }

@@ -77,6 +77,10 @@ placeholder left untranslated.
 
 ## Native forms
 
+This table is the design and a dated snapshot of the
+[configuration facet](README.md#capability-facets-and-the-launch-report) of
+the Agent Capability Model, which holds the per-version record.
+
 Facts from the [survey](../../docs/research/Agent-Configuration-Survey-2026-12/README.md),
 2026-12-04. "Native name" is what the user types. Each row is verified by the
 milestone that implements it; until then its facet is `unverified`.

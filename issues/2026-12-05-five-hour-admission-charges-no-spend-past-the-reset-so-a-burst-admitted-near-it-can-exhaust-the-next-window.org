@@ -1,0 +1,62 @@
+#+TITLE: Five-hour admission charges no spend past the reset, so a burst admitted near it can exhaust the next window
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents 0d0a59c40a14, reading crates/ah-credentials/src/admission.rs
+  :area: crates/ah-credentials/src/admission.rs (projected_spend, admit), the proxy host's admission through the same library, the admission metrics of MAS-AREQ2
+  :spec: specs/Credentials-Management.md § Five-hour admission, "Spend carried into the next window" and worked example 6; § MAS-AREQ2, the proposed amendment to the measure; specs/Account-Selection-Test-Strategy.md SC-WM-21
+  :owner: selection-and-accounts
+  :severity: medium
+  :END:
+
+* Observed
+
+  =projected_spend= computes $E_i = \min(b_i T, S_i - s_i)$ with $T$ the time
+  left of the current window, and =admit= tests only the current window's
+  load $L_a$. Nothing computes the spend a session projects past the reset.
+  Near the reset $T$ goes to 0, so almost any candidate passes, and once the
+  reset passes the sessions are live and no test refuses them. A burst admitted
+  in the last minutes of a window can therefore exhaust the next one (worked
+  example 6: $L = 0.471$ admits a candidate whose carry load is 1.176).
+
+  The MAS-AREQ2 metric counts (account, window) pairs with at least one launch
+  that Agent Harbor placed, so a window that only carries sessions placed in the
+  window before is not measured.
+
+* Expected
+
+  The spec section above: each live session's carry
+  $E^+_i = \min(b_i W_5, \max(0, S_i - s_i - b_i T))$ and the candidate's are
+  charged to the next window, and the candidate is admitted only if
+  $L^+_a \le \theta_a$ as well as $L_a \le \theta_a$. A rolling window runs no
+  carry test. A carry denial sets =closed_since= and ends like any denial. The
+  scheduled-wait eta falls back to the minute-by-minute re-evaluation when the
+  carry test refuses. Observability carries $L^+_a$ beside $L_a$.
+
+  If the operator confirms the proposed MAS-AREQ2 amendment, the 5-hour limit
+  metric also counts windows in which a session Agent Harbor placed earlier was
+  carried in with no new launch.
+
+* Fix
+
+  1. In =admission.rs=: a =carried_spend(burn, remaining, time_left, window_len)=
+     beside =projected_spend=, a carry load in the evaluation, and the
+     admission decision as the conjunction of the two tests; the outcome and
+     the audit events carry the carry load.
+  2. The eta: when the carry test is the refusing one, take the
+     re-evaluation's instant (it may lie past the reset).
+  3. The scenario SC-WM-21 as a unit test over =admit= (worked example 6), with
+     a control: the same fixture 4 h before the reset is admitted by both tests,
+     and the rolling-window variant runs no carry test.
+  4. The MAS-AREQ2 metric split, once the amendment is confirmed.
+
+* Confirmation
+
+  No test kept yet. The owning crate is Rust, whose test harness has no
+  strict expected-failure marker (=#[should_panic]= inverts the assertion and
+  does not report an unexpected pass), and a test here needs a workspace build.
+  The fix starts with SC-WM-21 as described in step 3. It has not been run:
+  by reading, =admit= at =0d0a59c40a14= has no carry term, so it should
+  return =Admitted= for worked example 6.

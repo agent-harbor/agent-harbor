@@ -242,6 +242,8 @@ def registered_with_the_queue(destination: str) -> bool:
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-push-gate.py",
     "scripts/hooks/cargo_disk_guard.py",
+    # The clippy arguments and the dep-info workaround the entry sources.
+    "scripts/hooks/clippy-lint-args.sh",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
     # Rule 0 reads the landing-queue registry through it, so it decides

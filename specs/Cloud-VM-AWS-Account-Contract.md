@@ -369,7 +369,7 @@ rotates this way; a Roles Anywhere credential is renewed by issuing a new certif
 ## Tags and the deadline
 
 AWP2 recorded these details while it put the tags of AWC-AREQ4 on what the adapter creates and enforced the
-longest deadline of AWC-AREQ5 L5. They refine those requirements and change none of them.
+longest deadline and the instance and vCPU limits of AWC-AREQ5 L5. They refine those requirements and change none of them.
 
 - **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
   never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
@@ -406,6 +406,23 @@ session's lifetime deadline is beyond what its substrate admits`, with both valu
   `ah:deadline` tag report, so no caller is told 24 hours while the instance is terminated at 4; only a
   deadline a caller explicitly requests above the cap is refused (the manager's decisions of 2026-12-04; no
   `ah` command shows a session's deadline today).
+- **The instance and vCPU limits** (AWC-AREQ5 L5 as amended). On an adapter that mints sessions, a launch
+  counts, after its deadline is settled and before its `RunInstances`, the account's `<tags.prefix>managed=true`
+  instances in the launch's region from the account itself: `DescribeInstances` filtered by that tag and by the
+  states `pending`, `running` and `stopping`, every page (`NextToken`), so instances of other runs and other
+  hosts count and nothing local is trusted. Their vCPUs are the `defaultVCpus` that `DescribeInstanceTypes`
+  reports for each type present and for the requested type, in one request. The launch is refused, with no
+  create call and a diagnostic naming `limits.instances` or `limits.vcpus`, the current count with the
+  instances counted, and the request, when one more instance would exceed `limits.instances` or the requested
+  type's vCPUs would take the total past `limits.vcpus`; a launch that reaches a limit exactly proceeds.
+  `stopped`, `shutting-down` and `terminated` instances do not count (EC2's own vCPU quota counts running
+  instances). A count that cannot be taken (a describe fails, or a type's vCPUs are not reported) refuses the
+  launch rather than admitting it blind. The session policy's account-wide reads (`ec2:Describe*`) and the
+  provisioner's `Describe` statement already allow both calls. The limits are `[cloud.aws.limits] instances`
+  and `vcpus` in the host's configuration (4 and 8 by default). The same count, with the limits, is what the
+  doctor reports (`AwsEc2Orchestrator::limit_usage`). Two launches racing past one count can both proceed:
+  EC2 offers nothing that serialises them, and the account's limit alarms are the backstop. The legacy chain
+  tags nothing as managed and checks no limit, as for the tags.
 - **A launch that names no deadline** takes the request time plus `limits.max_deadline` as its deadline (the
   manager's decision of 2026-12-03), so callers that set none keep working on a conformant account while nothing
   outlives the cap, whereas refusing them would break existing callers for no safety gain and the lease's own

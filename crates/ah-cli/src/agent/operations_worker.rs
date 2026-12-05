@@ -1582,13 +1582,30 @@ mod tests {
         });
         let ec2 = MockServer::start();
         ec2.route(Method::Post, "/", |req| {
-            if String::from_utf8_lossy(&req.body).contains("Action=RunInstances") {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("Action=RunInstances") {
                 CannedResponse::ok_xml(
                     "<RunInstancesResponse><instancesSet><item>\
                      <instanceId>i-0clamped</instanceId>\
                      <instanceState><code>0</code><name>pending</name></instanceState>\
                      </item></instancesSet></RunInstancesResponse>",
                 )
+            } else if body.contains("Action=DescribeInstanceTypes") {
+                // The launch's instance and vCPU limit check
+                // (`ah_cloud_vm::aws_limits`): every type has two vCPUs.
+                let items: String = url::form_urlencoded::parse(&req.body)
+                    .filter(|(k, _)| k.starts_with("InstanceType."))
+                    .map(|(_, v)| {
+                        format!(
+                            "<item><instanceType>{v}</instanceType>\
+                             <vCpuInfo><defaultVCpus>2</defaultVCpus></vCpuInfo></item>"
+                        )
+                    })
+                    .collect();
+                CannedResponse::ok_xml(format!(
+                    "<DescribeInstanceTypesResponse><instanceTypeSet>{items}</instanceTypeSet>\
+                     </DescribeInstanceTypesResponse>"
+                ))
             } else {
                 CannedResponse::ok_xml(
                     "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",

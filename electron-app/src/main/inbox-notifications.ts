@@ -30,6 +30,8 @@ type ClearTimeoutImpl = typeof clearTimeout;
  * permission gate, a login request, an approval request (an irreversible
  * outward step only a person holding the grant may approve), and a session whose turn ended and that
  * waits for its next prompt (the inbox's own reading of "waiting for you",
+ * a sudo or egress gate that stopped one of its commands (a security
+ * approval),
  * `specs/Inbox-Prioritization.md`). Asynchronous feedback does not block a
  * session and does not notify.
  */
@@ -39,6 +41,7 @@ export const AWAITING_INPUT_KINDS: ReadonlySet<string> = new Set([
   'login_request',
   'approval_request',
   'ended_turn',
+  'security_approval',
 ]);
 
 /** What a notification needs from one inbox item. */
