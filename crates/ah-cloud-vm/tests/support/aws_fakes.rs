@@ -1087,11 +1087,22 @@ fn ec2_answer(
 /// image (`ami-0awp2l<n>`); every id it returned is kept
 /// ([`Ec2Fake::created_ids`]). `DeregisterImage` of an image named by
 /// [`Ec2Fake::refuse_deregister`] fails.
+///
+/// Each fake owns a temporary directory for the run ledgers of the adapters
+/// that launch against it: [`Ec2Fake::config`] is the adapter configuration
+/// a test starts from, so a contract launch never writes a ledger into the
+/// user's state directory. When the fake is dropped it fails the test if a
+/// ledger of a run it saw created was written there all the same (an
+/// adapter built with `AwsEc2Config::default()` instead).
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
     signers: Arc<Mutex<Vec<Result<String, String>>>>,
     inventory: Arc<Mutex<Ec2Inventory>>,
+    /// The run ledgers of the adapters [`Ec2Fake::config`] configures.
+    ledger_dir: tempfile::TempDir,
+    /// When the fake started, for the drop check.
+    started: std::time::SystemTime,
 }
 
 impl Ec2Fake {
@@ -1130,7 +1141,44 @@ impl Ec2Fake {
             server,
             signers,
             inventory,
+            ledger_dir: tempfile::tempdir().expect("a temporary ledger directory"),
+            started: std::time::SystemTime::now(),
         }
+    }
+
+    /// The adapter configuration a test against this fake starts from
+    /// (`..ec2.config()`): its endpoint, and its own temporary ledger
+    /// directory ([`Self::ledger_dir`]) in place of the user's state
+    /// directory.
+    pub fn config(&self) -> ah_cloud_vm::aws::AwsEc2Config {
+        ah_cloud_vm::aws::AwsEc2Config {
+            endpoint_override: Some(self.url().to_string()),
+            ledger_dir: Some(self.ledger_dir.path().to_path_buf()),
+            ..ah_cloud_vm::aws::AwsEc2Config::default()
+        }
+    }
+
+    /// The temporary directory [`Self::config`] keeps the run ledgers in.
+    pub fn ledger_dir(&self) -> &std::path::Path {
+        self.ledger_dir.path()
+    }
+
+    /// The runs (`<prefix>run` tag values) of every create request received.
+    fn created_runs(&self) -> BTreeSet<String> {
+        let mut runs = BTreeSet::new();
+        for form in self.server.captured().iter().map(|r| parse_form(&r.body)) {
+            for (key, value) in &form {
+                let Some(stem) = key.strip_suffix(".Key") else {
+                    continue;
+                };
+                if key.starts_with("TagSpecification.") && value.ends_with("run") {
+                    if let Some(run) = form.get(&format!("{stem}.Value")) {
+                        runs.insert(run.clone());
+                    }
+                }
+            }
+        }
+        runs
     }
 
     /// Change or read the inventory.
@@ -1211,5 +1259,33 @@ impl Ec2Fake {
     /// The requests received.
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.server.captured()
+    }
+}
+
+impl Drop for Ec2Fake {
+    /// A test whose adapter was not configured from [`Ec2Fake::config`] (or
+    /// another temporary `ledger_dir`) wrote its runs' ledgers into the
+    /// user's state directory: fail it, naming the file. Only a ledger
+    /// modified since the fake started counts, so an older file of the same
+    /// name is never blamed on this test.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(dir) = ah_cloud_vm::aws_ledger::default_ledger_dir() else {
+            return;
+        };
+        for run in self.created_runs() {
+            let path = dir.join(ah_cloud_vm::aws_ledger::ledger_file_name(&run));
+            let written = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| modified >= self.started);
+            assert!(
+                !written,
+                "run {run}'s ledger was written into the user's state directory ({}): \
+                 configure the test's adapter from `Ec2Fake::config()` (a temporary ledger_dir)",
+                path.display()
+            );
+        }
     }
 }
