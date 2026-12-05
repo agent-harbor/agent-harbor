@@ -900,7 +900,7 @@ from the same declarations the daemon and the per-task resolver read, so the
 three cannot disagree. Observed by: for every key, the report's effective
 value being the value its reader uses.
 
-#### The scopes (proposed)
+#### The scopes
 
 `Serves: CKS-AREQ1, CKS-AREQ2, CKS-AREQ3, CKS-AREQ4`
 
@@ -909,7 +909,7 @@ Each key has exactly one scope:
 | Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
-| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution-proposed)).                                                                                                                                               |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                                                                                                        |
 | `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
 
 Why a third scope: these keys are neither daemon-wide (a workspace may choose
@@ -934,15 +934,12 @@ files. A key whose purpose is a per-process override declares
 `process-input = admitted` and names the variable or flag
 (`daemon.idle-timeout-secs` and `ah server start --idle-timeout`;
 `llm-proxy.allow-plain-http` for `ah server start`). Each such admission is
-listed in the key's section. Decided (open question 2): a `host` key reads
-the environment or command line only if its declaration admits them, and
-`daemon.idle-timeout-secs` and `llm-proxy.allow-plain-http` are declared so,
-keeping what works today. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+listed in the key's section. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
 
-**Daemon-wide keys a task may narrow (`host-narrowable`).** Decided (open
-question 3): a fourth scope for a key whose value the daemon holds for the
+**Daemon-wide keys a task may narrow (`host-narrowable`).** A fourth scope,
+for a key whose value the daemon holds for the
 host but which a workspace or repository may restrict for its own tasks.
-_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ As decided:
+_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ Its rules:
 
 - The host value, resolved from the `host` layers, is the ceiling.
 - A workspace or repository layer, resolved for the task as a `task` key is,
@@ -962,7 +959,7 @@ everything else. First candidates: the account limits probe's `enabled`,
 `repository-fetcher.exclude`, and `[inbox] default-priority` (whose
 narrowing direction CKS-M1 states).
 
-#### The declaration (proposed)
+#### The declaration
 
 `Serves: CKS-AREQ2, CKS-AREQ5`
 
@@ -988,7 +985,7 @@ with no explicit entry. The table replaces `DAEMON_SCOPE_TAGS` and the scope
 filter of `resolve_repository_fetcher` (RSF-M1 amendment 27): the
 `[repository-fetcher]` keys are declared `host`, process input not admitted.
 
-#### Enforcement at load (proposed)
+#### Enforcement at load
 
 `Serves: CKS-AREQ3, CKS-AREQ5`
 
@@ -1028,7 +1025,7 @@ the workspace file or a database layer of a `host` key fail, naming
 `--scope user` as the remedy. A database fragment write of a `host` key
 through the REST API is refused the same way. Nothing is written.
 
-#### Per-task resolution (proposed)
+#### Per-task resolution
 
 `Serves: CKS-AREQ1, CKS-AREQ4`
 
@@ -1061,7 +1058,7 @@ configuration, and the same `host` values to all of them.
 A task resolves once, at launch. A running task keeps that resolution, except
 where a key's section says it is re-read.
 
-#### Reporting (proposed)
+#### Reporting
 
 `Serves: CKS-AREQ5`
 
@@ -1080,7 +1077,7 @@ The values printed are the ones the report prints today, and the report never
 prints the value of a secret. `ah config --explain` lists, for each layer, the
 number of keys refused from it by scope.
 
-#### Default scope and migration (proposed)
+#### Default scope and migration
 
 `Serves: CKS-AREQ2`
 
@@ -1110,32 +1107,16 @@ number of keys refused from it by scope.
 
 #### Open questions
 
-1. **Database organization and team layers for `host` keys.** They are
-   administratively authored, not workspace settings, but which organization
-   applies depends on the task, and a server serves several. Option A:
-   refused for `host` keys (RSF-M1 amendment 27's rule), with an organization
-   that wants to set a device-wide key doing so through the managed file its
-   deployment tool writes. Option B: admitted on a device daemon signed in
-   to exactly one organization. The operator chose neither (2026-12-04) and
-   asked: "perhaps we can introduce some scoping of the configuration value
-   itself?" Option C, drafted below in
-   [Organization-scoped values](#organization-scoped-values-option-c-for-open-question-1), approval: pending.
+1. **Database organization and team layers for `host` keys.** Decided: they
+   hold values scoped to their own organization or team for keys declared
+   `org-scoped`, never unscoped values
+   ([Organization-scoped values](#organization-scoped-values)). _Approved
+   2026-12-06 by ZK (CKS open question 1, option C: organization-scoped values)._
 2. **The daemon's environment and command line.** Decided: not admitted
-   unless declared ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
-   The existing rules disagreed: `daemon.idle-timeout-secs` and
-   `llm-proxy.allow-plain-http` admitted the environment (now declared so),
-   and `[repository-fetcher]` ignores it.
+   unless declared ([The scopes](#the-scopes)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
 3. **Keys with a daemon default that a workspace or task may narrow.**
    Decided: the fourth scope, `host-narrowable`
-   ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ The cases that raised it: The
-   account limits probe's `enabled` "may be turned off by a repository", but
-   the scheduler is daemon-wide and no repository is in its resolution.
-   `[inbox] default-priority` sets a session's priority per task, while the
-   daemon orders the inbox from host configuration. A workspace may want its
-   own remotes left out of background fetching, while
-   `repository-fetcher.exclude` is `host`. The options were a
-   fourth scope (`host`, narrowable per task, combined by the key's lattice),
-   or declaring such keys as two keys.
+   ([The scopes](#the-scopes)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._
 4. **`invocation` as its own scope** or a case of `task` (the foreground
    process acting for the workspace it runs in).
 5. **The REST server's TOML file.** `ah-rest-server --config` sections
@@ -1155,11 +1136,9 @@ number of keys refused from it by scope.
    `--session <id>` form that explains the resolution a running task used, as
    opposed to the one the current directory would get.
 
-#### Organization-scoped values (option C for open question 1)
+#### Organization-scoped values
 
-> **Status:** approval: pending. Drafted 2026-12-04 from the operator's
-> question on open question 1: "perhaps we can introduce some scoping of the
-> configuration value itself?"
+_Approved 2026-12-06 by ZK (CKS open question 1, option C: organization-scoped values)._
 
 A `host` or `host-narrowable` key whose declaration says `org-scoped` may hold,
 besides its unscoped value, values scoped to an organization and to a team
@@ -1167,15 +1146,15 @@ within it. One daemon then holds per-organization values and applies, for each
 piece of work, the value of the organization (and team) the work is for:
 
 - **Where scoped values come from.** The database organization and team
-  layers, which open question 1 asked about, are admitted for an
+  layers are admitted for an
   `org-scoped` key as values scoped to their own organization or team, never
   as unscoped values. The system, managed and user files may also hold scoped
   values, in a table naming the organization (and team) by its identifier. An
-  unscoped value comes only from the layers the key's scope already admits.
+  unscoped value comes only from the layers the key's scope admits.
 - **Which value applies.** Work for a task or session uses the value scoped
   to its organization and team, then its organization's, then the unscoped
   value; pins and the monotonic policy floor apply within each scope as they
-  do today, and a scoped value never relaxes a pin or floor of the unscoped
+  do across unscoped layers, and a scoped value never relaxes a pin or floor of the unscoped
   layers. A daemon operation done for one organization (a fetch of a
   repository only that organization's tasks use, that organization's account
   limits probe) uses that organization's value.
@@ -2334,7 +2313,7 @@ first evaluation is always planned no later than the acting point.
 - **ENV**: `AH_MANAGER_ACTING_LIFETIME`, `AH_MANAGER_ACTING_BIAS`.
 - **Precedence**: the standard chain; the server and the daemon read them from the host's layers
   and apply them to the evaluation scheduler when it starts.
-- ☐ Proposed, approval pending (FM25, 2026-11-30). **Validation**: `acting-lifetime` is a
+- _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ **Validation**: `acting-lifetime` is a
   duration above zero; one no longer than its fire margin puts the acting point at the item's
   entry, so the Manager acts on it at once. `acting-bias` is a number from 0.0 to 1.0, written as
   a TOML number or a string. A malformed value is logged, naming its layer, and
