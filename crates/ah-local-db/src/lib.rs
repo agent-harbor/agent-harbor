@@ -3127,3 +3127,49 @@ mod workspace_breaker_tests {
         exercise(&postgres, "postgres").await;
     }
 }
+
+/// SQLite's own allocations, process-wide (0.6.18 HF-rebuild-parse): the
+/// bytes in use now and the most in use since the last reset, from SQLite's
+/// memory statistics (<https://www.sqlite.org/c3ref/memory_highwater.html>),
+/// which SQLCipher's allocations go through too. A rebuild's memory peak is
+/// attributed with them (`ah-rest-server`'s session index).
+#[must_use]
+pub fn sqlite_memory_bytes() -> (i64, i64) {
+    // SAFETY: both calls only read SQLite's global memory statistics.
+    unsafe {
+        (
+            libsqlite3_sys::sqlite3_memory_used(),
+            libsqlite3_sys::sqlite3_memory_highwater(0),
+        )
+    }
+}
+
+/// Reset the high-water mark [`sqlite_memory_bytes`] reports to the bytes in
+/// use now.
+pub fn reset_sqlite_memory_highwater() {
+    // SAFETY: the call only resets SQLite's global memory statistics.
+    unsafe {
+        libsqlite3_sys::sqlite3_memory_highwater(1);
+    }
+}
+
+/// The phase of the batched entry replace running now (0.6.18
+/// HF-rebuild-parse): [`BATCHED_REPLACE_IDLE`], [`BATCHED_REPLACE_REMOVING`]
+/// the old segments, or [`BATCHED_REPLACE_WRITING`] the new ones. A server
+/// runs one rebuild at a time (its rebuild turn), so one value suffices; a
+/// rebuild's memory peak is attributed with it.
+pub(crate) static BATCHED_REPLACE_PHASE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(BATCHED_REPLACE_IDLE);
+
+/// No batched replace is running.
+pub const BATCHED_REPLACE_IDLE: u8 = 0;
+/// A batched replace is removing the old entry's segments.
+pub const BATCHED_REPLACE_REMOVING: u8 = 1;
+/// A batched replace is writing the new entry's segments.
+pub const BATCHED_REPLACE_WRITING: u8 = 2;
+
+/// [`BATCHED_REPLACE_PHASE`] now.
+#[must_use]
+pub fn batched_replace_phase() -> u8 {
+    BATCHED_REPLACE_PHASE.load(std::sync::atomic::Ordering::Relaxed)
+}

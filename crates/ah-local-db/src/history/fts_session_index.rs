@@ -256,6 +256,96 @@ async fn drop_entry_segments(
     .await
 }
 
+/// The stored entry a batched replace removes segments from, decoded once
+/// (0.6.18 HF-rebuild-parse), with the turn kinds its segments render from.
+struct OldEntry {
+    stored: StoredEntry,
+    kinds: Vec<crate::IndexedTurnKind>,
+}
+
+/// Sets [`crate::BATCHED_REPLACE_PHASE`] and puts it back to idle when the
+/// replace ends, however it ends.
+struct ReplacePhase;
+
+impl ReplacePhase {
+    fn set(phase: u8) -> Self {
+        Self::set_now(phase);
+        Self
+    }
+
+    fn set_now(phase: u8) {
+        crate::BATCHED_REPLACE_PHASE.store(phase, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for ReplacePhase {
+    fn drop(&mut self) {
+        Self::set_now(crate::BATCHED_REPLACE_IDLE);
+    }
+}
+
+/// Tests only: each decode of a stored entry by [`drop_entry_segments_cached`],
+/// by session.
+#[cfg(test)]
+static OLD_ENTRY_DECODES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// [`drop_entry_segments`] for a batched replace (0.6.18 HF-rebuild-parse):
+/// the stored entry is decoded once and kept in `old` while the stored row
+/// still holds the same content (its hash), instead of once per batch. A row
+/// rewritten meanwhile is decoded again, so its segments are always rendered
+/// from the payload stored with them.
+async fn drop_entry_segments_cached(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    org_id: &str,
+    session_id: &str,
+    limit: usize,
+    old: &mut Option<OldEntry>,
+) -> ChatHistoryResult<usize> {
+    if fts_segments::segment_rows(conn, session_id).await?.is_empty() {
+        return Ok(0);
+    }
+    let hash: Option<Vec<u8>> = sqlx::query(
+        "SELECT content_hash FROM chat_sessions \
+         WHERE session_id = ? AND org_id = ? AND session_kind = 'coding'",
+    )
+    .bind(session_id)
+    .bind(org_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .map(|row| row.try_get("content_hash"))
+    .transpose()?;
+    let Some(hash) = hash else {
+        return Ok(0);
+    };
+    if old.as_ref().is_none_or(|old| old.stored.content_hash != hash) {
+        let Some(stored) = read_entry(conn, org_id, session_id).await? else {
+            return Ok(0);
+        };
+        #[cfg(test)]
+        if let Ok(mut decodes) = OLD_ENTRY_DECODES.lock() {
+            decodes.push(session_id.to_string());
+        }
+        let kinds = payload_turn_kinds(&stored.session.payload);
+        *old = Some(OldEntry { stored, kinds });
+    }
+    let Some(old) = old.as_ref() else {
+        return Ok(0);
+    };
+    let payload = &old.stored.session.payload;
+    fts_segments::delete_segments(
+        conn,
+        features,
+        session_id,
+        &payload.title,
+        &payload.turns,
+        &old.kinds,
+        |_| true,
+        limit,
+    )
+    .await
+}
+
 /// Index `ranges` of the entry `session_id` of `org_id` with `payload`, the
 /// payload just written with it.
 async fn index_entry_ranges(
@@ -502,13 +592,22 @@ impl Fts5HistoryStore {
         .bind(org_id)
         .execute(&self.pool)
         .await?;
-        // 2 and 3. The old segments out, then the new row.
+        // 2 and 3. The old segments out, then the new row. The old entry is
+        // decoded once for all the batches (0.6.18 HF-rebuild-parse).
+        let _phase = ReplacePhase::set(crate::BATCHED_REPLACE_REMOVING);
+        let mut old: Option<OldEntry> = None;
         let content_hash = loop {
             let mut tx = ImmediateTx::begin(&self.pool).await?;
             let result = Box::pin(async {
-                let removed =
-                    drop_entry_segments(tx.conn(), features, org_id, session_id, false, per_batch)
-                        .await?;
+                let removed = drop_entry_segments_cached(
+                    tx.conn(),
+                    features,
+                    org_id,
+                    session_id,
+                    per_batch,
+                    &mut old,
+                )
+                .await?;
                 if removed > 0 {
                     return Ok(None);
                 }
@@ -530,6 +629,8 @@ impl Fts5HistoryStore {
             }
             tokio::time::sleep(SQLITE_WRITER_YIELD).await;
         };
+        drop(old);
+        ReplacePhase::set_now(crate::BATCHED_REPLACE_WRITING);
         // 4. The new segments.
         let ranges = segments::all_ranges(&prepared.payload.turns);
         for chunk in ranges.chunks(per_batch) {
@@ -1075,3 +1176,63 @@ async fn suggestions_for_unfound(
 /// How long a rebuild in batches leaves the writer free between two batches
 /// (`chat_history::session_index`'s `SQLITE_WRITER_YIELD`).
 pub(crate) const SQLITE_WRITER_YIELD: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(test)]
+mod rebuild_parse_tests {
+    use super::*;
+    use crate::chat_history::session_index::SessionIndexEntry;
+
+    /// 0.6.18 HF-rebuild-parse: a batched replace of an entry with many
+    /// segments decodes the entry it replaces once, not once per batch. Here
+    /// 400 log events of about 5 KB make some 30 segments, written one per
+    /// batch (`batch_rows` 125); the second replace removes them all.
+    ///
+    /// Revert check: the drop loop decodes the stored entry in every batch
+    /// again, and the count is the number of batches.
+    #[tokio::test]
+    async fn a_batched_replace_decodes_the_old_entry_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = super::super::fts_store::history_database_key(&crate::SymmetricKey::from_bytes(
+            [0x31; 32],
+        ));
+        let store = Fts5HistoryStore::open(&dir.path().join("history.sqlite"), key)
+            .await
+            .expect("open the store");
+        let session_id = "7a0c5e2f-0000-4000-8000-000000000018";
+        let doc = |source_seq: i64| SessionIndexDocument {
+            org_id: "00000000-0000-0000-0000-000000000000".to_string(),
+            session_id: session_id.to_string(),
+            metadata: crate::SessionIndexMetadata::default(),
+            entries: (1..=400u32)
+                .map(|i| SessionIndexEntry {
+                    event_idx: Some(i),
+                    kind: crate::IndexedTurnKind::Log,
+                    text: format!("w{i}x ").repeat(900),
+                    created_at: None,
+                })
+                .collect(),
+            urls: Vec::new(),
+            source_seq,
+        };
+        let first = store.prepare_entry(&doc(400));
+        let batches = segments::all_ranges(&first.payload.turns).len();
+        assert!(batches > 10, "enough segments to batch: {batches}");
+        store.replace_entry_in_batches(&first, 125).await.expect("first write");
+        let count = || {
+            OLD_ENTRY_DECODES
+                .lock()
+                .map(|decodes| decodes.iter().filter(|id| id.as_str() == session_id).count())
+                .unwrap_or(0)
+        };
+        let before = count();
+        store
+            .replace_entry_in_batches(&store.prepare_entry(&doc(401)), 125)
+            .await
+            .expect("replace");
+        let decodes = count() - before;
+        assert_eq!(
+            decodes, 1,
+            "a batched replace decodes the old entry once ({batches} segments, one per batch)"
+        );
+    }
+}

@@ -1371,18 +1371,67 @@ pub struct IndexAccumulator {
     /// before HF-rebuild-bound (the golden test's reference).
     #[cfg(test)]
     unbounded_for_tests: bool,
+    /// Tests only: typed event parses made.
+    #[cfg(test)]
+    typed_parses: u64,
 }
 
 impl IndexAccumulator {
     /// Render one frame.
     pub fn push_frame(&mut self, frame: &IndexedFrame) {
-        self.push_frame_with(frame, may_hold_url_or_import(&frame.payload));
+        self.push_payload(frame.event_idx, frame.ts_ns, &frame.payload);
+    }
+
+    /// [`Self::push_frame`] with the payload borrowed: a rebuild reads each
+    /// frame from the recording without copying it (0.6.18 HF-rebuild-parse).
+    pub fn push_payload(&mut self, event_idx: u32, ts_ns: u64, payload: &[u8]) {
+        self.push_payload_with(event_idx, ts_ns, payload, may_hold_url_or_import(payload));
+    }
+
+    /// Whether the entry holds its text bound's worth: past it a frame's
+    /// event index is all its text item takes.
+    fn past_text_bound(&self) -> bool {
+        let past = self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES;
+        #[cfg(test)]
+        let past = past && !self.unbounded_for_tests;
+        past
+    }
+
+    /// Whether a frame needs no typed parse: past the text bound, with the
+    /// bound's item and the title's user message already taken.
+    fn skips_typed_parse(&self) -> bool {
+        self.past_text_bound() && self.events_past_bound > 0 && self.first_user_message.is_some()
+    }
+
+    /// An event past the text bound: one text-less item carries the newest
+    /// such event (the store reads only its index).
+    fn note_past_bound(&mut self, event_idx: u32, kind: IndexedTurnKind) {
+        self.events_past_bound += 1;
+        if self.events_past_bound > 1 {
+            if let Some(last) = self.entries.last_mut() {
+                last.event_idx = Some(last.event_idx.map_or(event_idx, |idx| idx.max(event_idx)));
+                return;
+            }
+        }
+        self.entries.push(SessionIndexEntry {
+            event_idx: Some(event_idx),
+            kind,
+            text: String::new(),
+            created_at: None,
+        });
     }
 
     /// [`Self::push_frame`], parsing the frame untyped for its URLs and
     /// import extension only when `untyped` says so.
+    #[cfg(test)]
     fn push_frame_with(&mut self, frame: &IndexedFrame, untyped: bool) {
-        let created_at = timestamp(frame.ts_ns);
+        self.push_payload_with(frame.event_idx, frame.ts_ns, &frame.payload, untyped);
+    }
+
+    /// [`Self::push_payload`], parsing the frame untyped for its URLs and
+    /// import extension only when `untyped` says so.
+    fn push_payload_with(&mut self, event_idx: u32, ts_ns: u64, payload: &[u8], untyped: bool) {
+        let created_at = timestamp(ts_ns);
         if let Some(at) = &created_at {
             self.metadata.merge_from(&SessionIndexMetadata {
                 created_at: at.clone(),
@@ -1393,7 +1442,7 @@ impl IndexAccumulator {
         // The untyped parse serves only the URLs and the import extension
         // (0.6.18 HF-index-parse): a payload that cannot hold either skips it.
         let raw: Option<Value> = if untyped {
-            serde_json::from_slice(&frame.payload).ok()
+            serde_json::from_slice(payload).ok()
         } else {
             None
         };
@@ -1422,14 +1471,27 @@ impl IndexAccumulator {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        self.push(frame.event_idx, IndexedTurnKind::Log, message, created_at);
+                        self.push(event_idx, IndexedTurnKind::Log, message, created_at);
                         return;
                     }
                     _ => {}
                 }
             }
         }
-        let Ok(event) = serde_json::from_slice::<SessionEvent>(&frame.payload) else {
+        // Past the entry's text bound a frame's event index is all its text
+        // item takes: no typed parse (0.6.18 HF-rebuild-parse). Its URLs were
+        // taken above. The first event past the bound is still parsed (its
+        // kind is the item's), and so is every event while the title has no
+        // user message yet.
+        if self.skips_typed_parse() {
+            self.note_past_bound(event_idx, IndexedTurnKind::Log);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.typed_parses += 1;
+        }
+        let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) else {
             return;
         };
         if let Some((kind, text)) = render_event(&event) {
@@ -1440,7 +1502,7 @@ impl IndexAccumulator {
                     .find(|l| !l.is_empty())
                     .map(|l| l.chars().take(TITLE_CHARS).collect());
             }
-            self.push(frame.event_idx, kind, text, created_at);
+            self.push(event_idx, kind, text, created_at);
         }
     }
 
@@ -1457,24 +1519,8 @@ impl IndexAccumulator {
         // The store bounds the entry; stop holding text it would drop anyway.
         // Past the bound the store reads only an event's index (the newest
         // event the entry holds), so one item carries the newest.
-        let past_bound = self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES;
-        #[cfg(test)]
-        let past_bound = past_bound && !self.unbounded_for_tests;
-        if past_bound {
-            self.events_past_bound += 1;
-            if self.events_past_bound > 1 {
-                if let Some(last) = self.entries.last_mut() {
-                    last.event_idx =
-                        Some(last.event_idx.map_or(event_idx, |idx| idx.max(event_idx)));
-                    return;
-                }
-            }
-            self.entries.push(SessionIndexEntry {
-                event_idx: Some(event_idx),
-                kind,
-                text: String::new(),
-                created_at: None,
-            });
+        if self.past_text_bound() {
+            self.note_past_bound(event_idx, kind);
             return;
         }
         let text = if self.text_bytes > SESSION_INDEX_MAX_TEXT_BYTES {
@@ -1691,12 +1737,7 @@ fn read_recording(
     let mut reader = AhrReader::from_reader(source);
     let visited = reader.visit_agent_event_records(|ts_ns, event_idx, _tag, payload| {
         last_event_idx = last_event_idx.max(event_idx);
-        acc.push_frame(&IndexedFrame {
-            generation: None,
-            event_idx,
-            ts_ns,
-            payload: payload.to_vec(),
-        });
+        acc.push_payload(event_idx, ts_ns, payload);
         Ok(())
     });
     if let Err(error) = visited {
@@ -1847,6 +1888,7 @@ pub async fn index_session_full(
         seen.push((session_id.to_string(), cause));
     }
     let memory_before = crate::allocator::memory_mib();
+    let sampler = RebuildPeakSampler::start(REBUILD_PEAK_SAMPLE_INTERVAL);
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
         state.config.recordings_dir.as_ref().map(|dir| events_ahr_path(dir, session_id));
@@ -1884,6 +1926,7 @@ pub async fn index_session_full(
         None => acknowledged_seq(state, session_id).await?,
     };
     let mut acc = IndexAccumulator::default();
+    sampler.enter(RebuildPhase::Read);
     if let Some(path) = events_path.clone().filter(|_| has_recording) {
         let limit = snapshot.as_ref().and_then(|snapshot| snapshot.length);
         acc = tokio::task::spawn_blocking(move || {
@@ -1916,6 +1959,7 @@ pub async fn index_session_full(
     }
     let text_bytes = acc.text_bytes();
     let events = acc.entries.len() as u64 + acc.events_past_bound().saturating_sub(1);
+    sampler.enter(RebuildPhase::Write);
     let written = write_whole_entry(
         state,
         store,
@@ -1927,6 +1971,7 @@ pub async fn index_session_full(
         has_recording,
     )
     .await;
+    let peak = sampler.finish();
     after_whole_rebuild(
         session_id,
         cause,
@@ -1934,6 +1979,7 @@ pub async fn index_session_full(
         text_bytes,
         events,
         memory_before,
+        &peak,
     )
     .await;
     written?;
@@ -2023,6 +2069,7 @@ async fn after_whole_rebuild(
     text_bytes: usize,
     events: u64,
     memory_before: (u64, u64),
+    peak: &RebuildPeak,
 ) {
     let memory_after = crate::allocator::memory_mib();
     let trimmed = if text_bytes >= REBUILD_TRIM_TEXT_BYTES {
@@ -2057,8 +2104,197 @@ async fn after_whole_rebuild(
             rss_after_mib = memory_after.0,
             anon_after_mib = memory_after.1,
             anon_after_trim_mib = trimmed.map_or(memory_after.1, |m| m.1),
+            anon_peak_mib = peak.anon_peak_mib,
+            peak_at_s = peak.peak_at.as_secs(),
+            peak_phase = peak.peak_phase.as_str(),
+            rss_peak_mib = peak.rss_peak_mib,
+            sqlite_peak_mib = peak.sqlite_used_peak_mib,
+            sqlite_highwater_mib = peak.sqlite_highwater_mib,
+            samples = peak.samples,
             "session index: a rebuild held the rebuild turn for over a minute"
         );
+    }
+}
+
+/// How often a rebuild's memory is sampled while it holds the rebuild turn
+/// (0.6.18 HF-rebuild-parse).
+pub const REBUILD_PEAK_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The part of a whole-entry rebuild running (0.6.18 HF-rebuild-parse): what
+/// a memory peak is attributed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildPhase {
+    /// Before the recording is read: the session's row and snapshot.
+    Start,
+    /// Reading and rendering the recording.
+    Read,
+    /// Removing the old entry's segments, in batches.
+    Remove,
+    /// Preparing and writing the new entry.
+    Write,
+}
+
+impl RebuildPhase {
+    /// The log value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Read => "read",
+            Self::Remove => "remove",
+            Self::Write => "write",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Read,
+            2 => Self::Write,
+            3 => Self::Remove,
+            _ => Self::Start,
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Start => 0,
+            Self::Read => 1,
+            Self::Write => 2,
+            Self::Remove => 3,
+        }
+    }
+
+    /// The phase now: the rebuild's own, refined by the batched replace's
+    /// while it writes (the store removes the old segments, then writes).
+    fn now(own: u8) -> Self {
+        match Self::from_u8(own) {
+            Self::Write
+                if ah_local_db::batched_replace_phase()
+                    == ah_local_db::BATCHED_REPLACE_REMOVING =>
+            {
+                Self::Remove
+            }
+            phase => phase,
+        }
+    }
+}
+
+/// Where a rebuild's memory peaked while it held the rebuild turn (0.6.18
+/// HF-rebuild-parse), for the turn-held INFO: the process's anonymous and
+/// resident memory, and SQLite's own allocations (in use, and its high-water
+/// mark, reset when the turn is taken). Sampled on a thread of its own, so a
+/// stalled runtime does not stall the samples. The resident peak is there
+/// in case an allocator bypasses SQLite's counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebuildPeak {
+    /// The largest anonymous memory sampled, MiB.
+    pub anon_peak_mib: u64,
+    /// When it was sampled, from the start of sampling.
+    pub peak_at: Duration,
+    /// The phase it was sampled in.
+    pub peak_phase: RebuildPhase,
+    /// The largest resident memory sampled, MiB.
+    pub rss_peak_mib: u64,
+    /// The most SQLite memory in use at a sample, MiB.
+    pub sqlite_used_peak_mib: u64,
+    /// SQLite's high-water mark at the end, MiB: the most it had in use
+    /// between samples too.
+    pub sqlite_highwater_mib: u64,
+    /// How many samples were taken.
+    pub samples: u64,
+}
+
+impl RebuildPeak {
+    fn empty() -> Self {
+        Self {
+            anon_peak_mib: 0,
+            peak_at: Duration::ZERO,
+            peak_phase: RebuildPhase::Start,
+            rss_peak_mib: 0,
+            sqlite_used_peak_mib: 0,
+            sqlite_highwater_mib: 0,
+            samples: 0,
+        }
+    }
+
+    fn sample(&mut self, started: Instant, phase: RebuildPhase) {
+        let (rss, anon) = crate::allocator::memory_mib();
+        let (sqlite_used, _) = ah_local_db::sqlite_memory_bytes();
+        self.samples += 1;
+        if anon > self.anon_peak_mib || self.samples == 1 {
+            self.anon_peak_mib = anon;
+            self.peak_at = started.elapsed();
+            self.peak_phase = phase;
+        }
+        self.rss_peak_mib = self.rss_peak_mib.max(rss);
+        self.sqlite_used_peak_mib =
+            self.sqlite_used_peak_mib.max(u64::try_from(sqlite_used).unwrap_or(0) >> 20);
+    }
+}
+
+/// Samples a rebuild's memory every interval until [`Self::finish`]
+/// (0.6.18 HF-rebuild-parse). Dropped unfinished, it stops its thread.
+struct RebuildPeakSampler {
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<RebuildPeak>>,
+}
+
+impl RebuildPeakSampler {
+    fn start(interval: Duration) -> Self {
+        ah_local_db::reset_sqlite_memory_highwater();
+        let phase = Arc::new(std::sync::atomic::AtomicU8::new(
+            RebuildPhase::Start.as_u8(),
+        ));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let sampled = Arc::clone(&phase);
+        let thread = std::thread::Builder::new()
+            .name("ah-rebuild-peak".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut peak = RebuildPeak::empty();
+                loop {
+                    let own = sampled.load(std::sync::atomic::Ordering::Relaxed);
+                    peak.sample(started, RebuildPhase::now(own));
+                    match stopped.recv_timeout(interval) {
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        _ => break,
+                    }
+                }
+                let own = sampled.load(std::sync::atomic::Ordering::Relaxed);
+                peak.sample(started, RebuildPhase::now(own));
+                let (_, highwater) = ah_local_db::sqlite_memory_bytes();
+                peak.sqlite_highwater_mib = u64::try_from(highwater).unwrap_or(0) >> 20;
+                peak
+            })
+            .ok();
+        Self {
+            phase,
+            stop: Some(stop),
+            thread,
+        }
+    }
+
+    fn enter(&self, phase: RebuildPhase) {
+        self.phase.store(phase.as_u8(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Stop sampling and return the peak (empty if the thread could not be
+    /// started). Joining waits for at most one sample.
+    fn finish(mut self) -> RebuildPeak {
+        drop(self.stop.take());
+        self.thread
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_else(RebuildPeak::empty)
+    }
+}
+
+impl Drop for RebuildPeakSampler {
+    fn drop(&mut self) {
+        // An early return (an error before the write): the thread sees the
+        // sender gone and ends; nobody waits for it.
+        drop(self.stop.take());
     }
 }
 
@@ -4483,6 +4719,134 @@ mod tests {
             text.contains(&late_url),
             "a URL of an event past the bound is listed"
         );
+    }
+
+    /// 0.6.18 HF-rebuild-parse (hub-perf-lead, hff18 (3)): past the entry's
+    /// text bound a rebuild does not parse events into their typed form: an
+    /// event's index is all the entry keeps of it. The first event past the
+    /// bound is still parsed (its kind is the item's), and so is every event
+    /// while the title has no user message: a user message past the bound
+    /// still titles the session.
+    ///
+    /// Here a user message, then 2 KiB log events past the bound and 2,000
+    /// more.
+    ///
+    /// Revert check: parse every event (`skips_typed_parse` false): 2,000
+    /// more typed parses.
+    #[test]
+    fn a_rebuild_does_not_parse_events_past_the_text_bound() {
+        let user_input = |idx: u32, text: &str| {
+            frame(
+                idx,
+                serde_json::to_value(SessionEvent::user_input(
+                    text.to_string(),
+                    "text",
+                    None,
+                    None,
+                    u64::from(idx),
+                ))
+                .expect("encode the event"),
+            )
+        };
+        let mut acc = IndexAccumulator::default();
+        acc.push_frame(&user_input(1, "the title message"));
+        let mut idx = 1;
+        while acc.events_past_bound() == 0 {
+            idx += 1;
+            acc.push_frame(&log_frame(idx, 2_100, None));
+        }
+        let parsed_at_bound = acc.typed_parses;
+        for _ in 0..2_000 {
+            idx += 1;
+            acc.push_frame(&log_frame(idx, 2_100, None));
+        }
+        assert_eq!(
+            acc.typed_parses - parsed_at_bound,
+            0,
+            "a rebuild does not parse events past the text bound"
+        );
+        assert_eq!(acc.events_past_bound(), 2_001);
+        assert_eq!(
+            acc.entries.last().and_then(|item| item.event_idx),
+            Some(idx)
+        );
+        assert_eq!(acc.first_user_message.as_deref(), Some("the title message"));
+
+        // No user message before the bound: the events past it are parsed
+        // until one titles the session.
+        let mut untitled = IndexAccumulator::default();
+        let mut idx = 0;
+        while untitled.events_past_bound() < 2 {
+            idx += 1;
+            untitled.push_frame(&log_frame(idx, 2_100, None));
+        }
+        untitled.push_frame(&user_input(idx + 1, "a late title"));
+        assert_eq!(untitled.first_user_message.as_deref(), Some("a late title"));
+    }
+
+    /// 0.6.18 HF-rebuild-parse (hub-perf-lead, hff18 (1)): the rebuild's
+    /// memory sampler reports where the memory peaked: the largest anonymous
+    /// memory, when and in which phase, the largest resident memory, and
+    /// SQLite's memory in use and its high-water mark since the turn; the
+    /// turn-held INFO carries them.
+    ///
+    /// Here the read phase holds 256 MiB, freed before the write phase.
+    ///
+    /// Revert check: the peak's phase not recorded (it stays `start`).
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn the_rebuild_peak_sampler_reports_its_fields() {
+        let sampler = RebuildPeakSampler::start(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(50));
+        sampler.enter(RebuildPhase::Read);
+        let held = vec![1_u8; 256 << 20];
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(held.iter().map(|b| u64::from(*b)).sum::<u64>(), 256 << 20);
+        drop(held);
+        sampler.enter(RebuildPhase::Write);
+        std::thread::sleep(Duration::from_millis(50));
+        let peak = sampler.finish();
+        assert!(peak.samples >= 5, "{peak:?}");
+        if cfg!(target_os = "linux") {
+            assert!(peak.anon_peak_mib >= 256, "{peak:?}");
+            assert!(peak.rss_peak_mib >= peak.anon_peak_mib, "{peak:?}");
+            assert_eq!(
+                peak.peak_phase,
+                RebuildPhase::Read,
+                "the rebuild peak sampler records the peak's phase ({peak:?})"
+            );
+            assert!(
+                peak.peak_at >= Duration::from_millis(50)
+                    && peak.peak_at < Duration::from_millis(500),
+                "{peak:?}"
+            );
+        }
+        assert!(
+            peak.sqlite_highwater_mib >= peak.sqlite_used_peak_mib,
+            "{peak:?}"
+        );
+
+        after_whole_rebuild(
+            "7a0c5e2b-0000-4000-8000-000000000002",
+            RebuildCause::Finalize,
+            REBUILD_TURN_HELD_LOG + Duration::from_secs(1),
+            0,
+            1,
+            (0, 0),
+            &peak,
+        )
+        .await;
+        for field in [
+            "anon_peak_mib=",
+            "peak_at_s=",
+            "peak_phase=",
+            "rss_peak_mib=",
+            "sqlite_peak_mib=",
+            "sqlite_highwater_mib=",
+            "samples=",
+        ] {
+            assert!(logs_contain(field), "the turn-held INFO has {field}");
+        }
     }
 
     /// 0.6.18 HF-append-queue-cap (hub-perf-lead, Build G (b)): the

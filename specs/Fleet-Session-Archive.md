@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-10-28
 ---
 
+<!-- cspell:words highwater -->
+
 # Fleet Session Archive: Importing Native Sessions into the Central Server
 
 ## Summary
@@ -1149,6 +1151,44 @@ stores, searches and excerpts entries).
   the rebuild turn for more than 60 s is logged at INFO (its session, time,
   text bytes and events), and one whose entry reached the text bound at
   WARN, once per rebuild.
+
+  **A rebuild reads the stored entry once and reports where its memory peaks
+  (0.6.18 HF-rebuild-parse).** A rebuild that replaces an entry in batches
+  decodes the entry it replaces once, before its first batch, and every
+  batch that removes segments renders them from that one copy (it decoded
+  the whole entry again per batch: about 23 decodes of ~27 MB for an 11 MB
+  entry). A rebuild passes each recorded frame's payload borrowed, without
+  copying it, and past the entry's text bound it does not parse a frame's
+  event for text: the frame's event index is all its text item takes, so
+  every frame past the bound advances the newest event the entry holds,
+  rendered or not (URLs are still taken from such frames, up to the 4,096
+  the entry keeps). Two kinds of frame past the bound are still parsed: the
+  first (its kind is the bound's item's), and every frame while no user
+  message has titled the session (a later one still titles it). The 'held
+  the rebuild turn' INFO also gives, from samples taken about once a second
+  on a thread of the rebuild's own from the turn on (so a stalled runtime
+  does not stall them; `samples` counts them): the largest anonymous memory
+  sampled (`anon_peak_mib`), how long after the turn was taken
+  (`peak_at_s`), the rebuild's phase then (`peak_phase`: `start` before the
+  recording is read, `read`, `remove` while a batched replace removes the
+  old segments, or `write`), the largest resident memory sampled
+  (`rss_peak_mib`, which counts memory an allocator outside SQLite's
+  statistics takes too), the most memory SQLite had in use at a sample
+  (`sqlite_peak_mib`, `sqlite3_memory_used`), and SQLite's high-water mark
+  at the end (`sqlite_highwater_mib`, `sqlite3_memory_highwater`, reset when
+  the turn is taken, so it is the most SQLite held between samples too).
+  These are process-wide: a peak another task causes during the hold is
+  counted, and the phase says what the rebuild was doing then. Why: on production
+  (hff13, 2026-12-05) the hub's resident memory peaked at 10.19 GB, 0.6 GB
+  above its restart floor, during one rebuild's 372 s hold (3c4f94e8: 11.4
+  MB of text, 13,063 events) and was back by its end; the rebuild's own Rust
+  working set is bounded at about one to three copies of the entry's text
+  (tens of MB), so the peak is attributed by these fields rather than
+  assumed (concurrent reads during the hold, SQLite's own allocations, or
+  the rebuild's batches). Tests:
+  `a_batched_replace_decodes_the_old_entry_once`,
+  `a_rebuild_does_not_parse_events_past_the_text_bound`,
+  `the_rebuild_peak_sampler_reports_its_fields`.
 
   **The live-append queue is bounded (0.6.18 HF-append-queue-cap).** While a
   session's entry is being rebuilt, the frames its live appends wrote wait
