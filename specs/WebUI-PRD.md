@@ -1224,11 +1224,29 @@ names (approved 2026-11-27), over the notes routes of
 - **Distil** is not on this page until the Manager's distil step exists
   ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
 - On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
+- **A browse page.** _Approved 2026-12-05 by ZK (mobile-pwa, the Notes page
+  amendment after ux-home's review)._ `/notes` is drawn in the shell that the inbox page
+  and the workspace index share (WINBOX-AREQ1, WSIX-AREQ4): the task page's
+  top bar with the sidebars' toggles and the search box, the left sidebar,
+  and the status bar. The notes are that shell's card list in the centre
+  column, below the status choice and "Record a note": one Tab stop; `j` and
+  `k` move between notes, Enter moves into the focused note's controls, and
+  Escape clears the focus. A note is drawn on the shared card surface, not in
+  a box of its own, in the shell's grid of cards, and shows its lines, the
+  first three lines of its transcript, its audio and Delete, so a phone, where
+  the sidebars give way, needs nothing more. Clicking a note focuses it. The
+  right sidebar ("Contents") shows the focused note in full: its whole
+  transcript, its lines, its audio and Delete. `?note=<id>` focuses a note
+  (`?status=` is left out while it is Unreviewed). Choosing another status
+  clears the focus; deleting the focused note focuses the next one, or the
+  previous one when it was the last.
 - _Observed by:_ the page ViewModel's tests (the choice, the states, delete
-  and its failure, over a stand-in notes API); Storybook stories of a list,
-  an empty list, a failed transcription, a deleted audio and a phone width;
-  and Playwright on the Pixel 7 profile against a real hub, where a note
-  captured at `/notes/new` is listed with its transcript and then deleted.
+  and its failure, the focus and its keys, over a stand-in notes API);
+  Storybook stories of a list, a focused note, an empty list, a failed
+  transcription, a deleted audio and a phone width, in the
+  `states-notes-page` and `phone` review groups; and Playwright on the Pixel 7
+  profile against a real hub, where a note captured at `/notes/new` is listed
+  with its transcript and then deleted.
 
 #### Human Feedback System
 
