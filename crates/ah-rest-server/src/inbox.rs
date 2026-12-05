@@ -631,16 +631,24 @@ impl WaitFold {
         else {
             return;
         };
+        // Every wait that names a request carries it, so a card or a
+        // scheduler can answer the request it shows (Inbox-Prioritization,
+        // "What an item carries for the Manager", `requestId`).
         let request = match event {
             SessionEvent::SessionAwaitingInput(park) => park.request.as_slice(),
             SessionEvent::AgentQuestion(question) => question.request.as_slice(),
+            SessionEvent::LoginRequired(login) => login.request.as_slice(),
+            SessionEvent::ApprovalRequired(approval) => approval.request.as_slice(),
             _ => &[],
         };
         let request_id =
             (!request.is_empty()).then(|| String::from_utf8_lossy(request).into_owned());
         match &mut self.waiting {
             Some(waiting) => {
-                if request_id.is_some() {
+                // A park as specific as the wait, or more, names its request:
+                // a question that arrives while a login is pending leaves the
+                // login's request on the login item.
+                if request_id.is_some() && specificity(kind) >= specificity(waiting.kind) {
                     waiting.request_id = request_id;
                 }
                 // The earliest report starts the wait, whichever arrives
