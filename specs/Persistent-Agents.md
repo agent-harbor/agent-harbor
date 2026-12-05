@@ -278,11 +278,11 @@ that moves or copies a session reads the handoff from that one data package:
   no other read of the parent's server for the handoff and keeps no connection to the
   parent's executor, so there is no case of a parent's server that answers the AHR
   download and not the handoff. The seed's other read of that server, the parent's
-  session view, names the parent's agent and carries none of the handoff (☐ precision
-  proposed, approval pending: FM2 Spec Changes record 21). A parent of this machine's daemon and a parent on another
-  server hand over the same set, because they hand over the same recording. The
-  seeded row inherits the handoff's account and exposure as a migrated session's
-  continuation does, and the launch re-binds them within its own repository policy.
+  session view, names the parent's agent and carries none of the handoff. A parent of
+  this machine's daemon and a parent on another server hand over the same set,
+  because they hand over the same recording. The seeded row inherits the handoff's
+  account and exposure as a migrated session's continuation does, and the launch
+  re-binds them within its own repository policy.
 - What migration carries and a seed does not: the working tree (a seed runs in its
   own working directory), the execution epoch and the leases (the parent keeps
   running).
@@ -300,6 +300,7 @@ handoff has none, and this text does not yet say how a seed from such a recordin
 derives the parent's exposure.
 
 _Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
+_Approved 2026-12-05 by ZK (record 21: the seed's other read)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the
