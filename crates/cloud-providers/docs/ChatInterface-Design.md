@@ -373,15 +373,15 @@ pub trait ChatHistoryProvider: ChatCapabilities {
 
     /// Load a specific chat by ID
     ///
-    /// Returns a ChatSession that provides access to the chat's messages
-    /// and the ChatInterface for sending new messages.
+    /// Returns a ChatSession bound to `page`; while it lives, the chat
+    /// operations on that page go through it.
     async fn load_chat(
         &self,
         page: &Page,
         chat_id: &str,
     ) -> Result<ChatSession, ChatError>;
 
-    /// Create a new chat session
+    /// Create a new chat session bound to `page`
     async fn new_chat(&self, page: &Page) -> Result<ChatSession, ChatError>;
 
     /// Delete a chat
@@ -490,6 +490,17 @@ pub struct ChatSummary {
 /// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
 /// submission is acknowledged; the session then adopts the conversation ID the
 /// service assigns and checks it from then on.
+///
+/// The session does not hand out its `ChatInterface`, and a caller that has
+/// opened a session on a page performs that page's chat operations through the
+/// session until it drops it. `submit` borrows the session mutably for as long
+/// as its stream lives, so no other operation of the session runs while a response is being
+/// observed. Before each event it yields, the stream checks that the page still
+/// shows the session's conversation; if it does not, the stream ends with
+/// `ChatError::ConversationMismatch` and emits no further text. Dropping the
+/// stream stops the observer on the page; it does not stop the service's
+/// generation. `messages` is the snapshot taken when the chat was loaded or by
+/// the last `refresh_messages`; a submission does not change it.
 pub struct ChatSession {
     pub id: Option<String>,
     pub title: Option<String>,
@@ -501,16 +512,12 @@ pub struct ChatSession {
     page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
-    /// Reference to the chat interface for sending new messages
+    /// The service's chat interface; private, so every page operation goes
+    /// through the session
     interface: Arc<dyn ChatInterface>,
 }
 
 impl ChatSession {
-    /// Get the chat interface for sending messages
-    pub fn interface(&self) -> &dyn ChatInterface {
-        self.interface.as_ref()
-    }
-
     /// Get loaded messages
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
@@ -528,14 +535,23 @@ impl ChatSession {
         &mut self,
         prompt: &str,
         options: &SubmitOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError> {
         self.verify_page().await?;
-        self.interface.submit_prompt(&self.page, prompt, options).await
+        // The returned stream borrows `self` and re-checks the page before each event
+        self.observed_submission(prompt, options).await
     }
 
     /// Fails with `ConversationMismatch` unless the page shows this session's
     /// conversation under this session's account
     async fn verify_page(&self) -> Result<(), ChatError>;
+
+    /// Submits on the session's page and observes the response element of this
+    /// submission (see [DOM Observation Strategy](#dom-observation-strategy))
+    async fn observed_submission(
+        &mut self,
+        prompt: &str,
+        options: &SubmitOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError>;
 }
 ```
 
