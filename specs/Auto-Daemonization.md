@@ -3106,8 +3106,13 @@ under load. The tables read as follows:
     reads the queue-location marker
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The
     queue-location marker"). On such a hub, or when the marker cannot be used,
-    it never opens the file. It retries with backoff (1 s, doubling to 30 s)
-    for up to 60 s per write, says why once, then reports the write failed.
+    it never opens the file. Its writes wait in one ordered queue, which retries
+    the daemon with backoff (1 s, doubling to 30 s) for up to 60 s from the first
+    write queued, so a later write never overtakes an earlier one (a session's
+    owner pid before its row). A write that cannot be performed in time is
+    dropped with one warning, and so are those still queued when the process
+    exits first. A query (a status, a priority, a held name) is not queued: it
+    fails at once. The writer says why once.
     So does a writer whose environment selects a PostgreSQL hub
     (`AH_HUB_POSTGRES_URL`, the daemon's own selector), whatever it finds on
     disk.
@@ -3116,10 +3121,22 @@ under load. The tables read as follows:
     directory and the file as before, saying so once per process with the
     path. An existing directory without a marker is a host whose state is in
     the file, as before (amended 2026-12-04 for FHA-M4).
-  - The retry never lengthens a launch: the agent starts, and its session row
+  - Two windows remain, both before the hub's daemon has started once:
+    - a writer whose environment does not select the hub, on a host with no
+      state directory yet, creates the file as a fresh host does;
+    - during the daemon's first start, between creating the state directory
+      and writing the marker, a writer finds a directory without a marker and
+      writes the file.
+
+    Both close once the daemon has written the marker. A daemon whose
+    environment selects a hub it cannot use does not start, so it never
+    writes the file or removes the marker (amended 2026-12-05 for FHA-M4).
+
+  - The queue never lengthens a launch: the agent starts, and its session row
     arrives late, or the write fails with a warning.
-  - The retry never stalls the proxy's requests: its writes are already off
-    the request path, and it says why once per process, not once per request.
+  - The proxy does not queue: its writes fail at once on a hub with no
+    daemon, so its requests never stall, and it says why once per process,
+    not once per request.
   - The daemon on such a hub answers a version-skew decline as a failure, so
     no writer is told to write the file itself.
 
