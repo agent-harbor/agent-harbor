@@ -150,7 +150,7 @@ new lines whenever you check on anything.
 ```sh
 ah agent monitor                      # inside a session: your own queue (AH_SESSION_ID)
 ah agent monitor --session <id>       # outside: the session you launched
-ah agent monitor --since <event-id>   # resume after an id you already processed
+ah agent monitor --since <event-id>   # resume after the last id you received
 ah agent monitor --database <path>    # the session's daemon database, when not the default
 ```
 
@@ -179,7 +179,7 @@ last two). **A watcher that ends is not an error to retry**; check whether its
 session finished before treating it as breakage.
 
 **`--since` survives a restart.** Event ids are monotonic per session. Without it,
-the stream replays the queue from the start; with the last id you acted on, it
+the stream replays the queue from the start; with the last id you received, it
 returns only later events — no gap, no duplicate. An id beyond the last one the
 queue has assigned (a cursor from another recording) is refused with
 `cursor_ahead`: re-read from the start and act on each correlation's current
