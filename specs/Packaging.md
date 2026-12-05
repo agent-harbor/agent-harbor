@@ -947,7 +947,7 @@ operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
 ☐ Proposed 2026-12-05, pending operator approval (BPP-M5). **Interim:** the
 operator decided on 2026-12-06 (ZK) that Agent Harbor builds its own Electron, whose
 `ah-node` gate starts the framework's own Node.js for one separately signed
-executable; this separate
+executable ([Agent-Harbor-Electron.md](Agent-Harbor-Electron.md)); this separate
 runtime ships until that Electron does, and is then removed.
 
 The macOS app (the DMG and the fleet bundle) carries a Node.js runtime of its

@@ -1116,7 +1116,7 @@ These fields are written by the host when the desktop session is provisioned and
 
 Appium and automation scripts run on a Node.js runtime that Agent Harbor provides, so they need no separate Node.js installation on macOS and run at a known version. They never run the Electron app's executable as Node.js: the app's `RunAsNode` fuse is off on every platform, so Electron ignores `ELECTRON_RUN_AS_NODE` ([Packaging.md PKG-AREQ11](../Packaging.md#pkg-areq11-the-macos-app-runs-nodejs-programs-on-a-bundled-separately-signed-nodejs-runtime-that-the-key-custody-service-does-not-trust-statusproposed)).
 
-- **macOS:** the app's bundled, separately signed Node.js runtime (`Contents/Resources/cli/node-runtime/bin/node`). Interim: Agent Harbor's own Electron replaces it with `ah-node`, which starts the framework's Node.js.
+- **macOS:** the app's bundled, separately signed Node.js runtime (`Contents/Resources/cli/node-runtime/bin/node`). Interim: Agent Harbor's own Electron replaces it with `ah-node`, which starts the framework's Node.js ([Agent-Harbor-Electron.md](../Agent-Harbor-Electron.md)).
 - **Linux and Windows:** `node` on `PATH`. The Linux packages depend on `nodejs`; on Windows, Node.js is a system dependency of computer use until the Windows app carries a runtime.
 
 The MCP server manages the Appium lifecycle:
