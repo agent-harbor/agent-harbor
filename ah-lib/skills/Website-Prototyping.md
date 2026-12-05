@@ -34,9 +34,7 @@ Once a winning prototype is selected from the unconstrained phase:
 
 Only after the visual design is locked in pure HTML/CSS should the agent migrate the code into the project's actual implementation substrate.
 
-- **Deconstruct**: Break the monolithic HTML file down into the target framework's components (e.g., React components, Vue components, or Rust web framework components).
-- **Make Dynamic**: Hook up dynamic state, routing, and interactivity that was stubbed out in the prototype phase.
-- **Verify**: Ensure the migrated framework version perfectly matches the visual fidelity of the pure HTML/CSS prototype.
+The migration, and how it is verified, is `workflows/design/targets/website/finalization.md`.
 
 ## Guardrails
 

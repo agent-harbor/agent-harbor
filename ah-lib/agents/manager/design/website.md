@@ -23,5 +23,4 @@ You are orchestrating a website design process. The developer has requested a we
 5. **Substrate Migration**: After the developer selects a winning concept via the WebUI, migrate the code into the project's actual implementation substrate (Phase 4).
    - Migrate only the concept an `answered` response selected. On an expired or withdrawn request, or an answer that selects no concept, ask again or stop. Migrate from that concept's directory as it was previewed, unchanged since the request was created.
    - Deconstruct the monolithic HTML/CSS of the chosen prototype into the target framework's components (e.g., React, SolidJS, Next.js).
-   - Hook up dynamic state, routing, and interactivity that was stubbed out in the prototype phase.
-   - Verify that the migrated framework version perfectly matches the visual fidelity of the raw HTML/CSS prototype.
+   - Hook up and verify the migrated version as `workflows/design/targets/website/finalization.md` describes: visual fidelity to the prototype, and the behaviour the brief and specs require.
