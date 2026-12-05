@@ -3216,12 +3216,11 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
   by it. The recorder takes the handling over right after its own is
   installed, so there is no moment in which a stop signal has its default
   action; a signal the launch received but had not acted on as it handed
-  over is raised again for the recorder. Without this a `timeout` that
-  signalled the launch's process group while the launch waited on a slow
-  daemon left the row `running` with no process, holding its `--name`
-  (G5 of the Bridge Manager step-0 smoke, 2026-12-04; fix assigned by
-  fm-mgr, 2026-12-04). The recorder's own handling then follows
-  REC-AREQ1.
+  over is raised again for the recorder. A row is therefore never left
+  `running` with no process behind it, still holding its `--name`, by a stop
+  signal that reaches the launch before its recorder handles one (a
+  `timeout` that signals the launch's process group while it waits on a slow
+  daemon). The recorder's own handling then follows REC-AREQ1.
 
 ##### REC-AREQ1: A recorder asked to stop its run exits as interrupted, with the stop signal's conventional code `[status:approved]`
 
