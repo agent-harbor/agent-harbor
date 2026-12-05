@@ -611,9 +611,10 @@ file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
 This matters for every monitored launch, because capture is on by default. A
-launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
-the agent's own base-URL variable) keeps that endpoint and is not wrapped
-unless capture is required
+launch whose endpoint is set explicitly (`--llm-api` or the agent's own
+base-URL variable) is wrapped too and keeps that endpoint: capture forwards its
+traffic there. A launch given `--llm-api-proxy-url` is captured by that proxy
+and not wrapped
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 #### Placeholder credentials and interactive Claude Code
