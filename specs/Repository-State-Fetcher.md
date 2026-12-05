@@ -56,7 +56,7 @@ replaces it ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)).
 | Multi-tenant (`NetworkOnly`) mode on the fetcher            | ✓      | RSF-M2                            |
 | Per-tenant repository credentials (multi-tenant)            | ✓      | RSF-M2                            |
 | `MirrorReader` ahead/behind and containment helpers         | ✓      | RSF-M2                            |
-| Plugin capability `repositories.read` (promotion monitor)   | ☐      | RSF-M3                            |
+| Plugin capability `repositories.read` (promotion monitor)   | ✓      | RSF-M3, RSF-M4; monitor PMON-M6   |
 | Badge periodic merge detector as a consumer                 | ☐      | Badges M6                         |
 | Platform SSH-agent socket discovery                         | ☐      | follow-up issue (§ "Credentials") |
 
@@ -1233,8 +1233,9 @@ As implemented (amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, 
 
 ### Promotion monitor (plugin capability `repositories.read`, RSF-M3)
 
-◐ The read-only query and interest registration are implemented (RSF-M3,
-2026-11-30); the promotion monitor's use of them is planned. Decided
+✓ The read-only query and interest registration are implemented (RSF-M3,
+2026-11-30); the promotion monitor's use of them is implemented (PMON-M6,
+2026-12-05). Decided
 2026-11-26 by operator. _Approved 2026-12-01 by ZK (RSF-M3 wording on plugin protocol 1.7)._ The "as implemented"
 amendments below: _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._
 
@@ -1357,8 +1358,8 @@ RSF-M3; _Approved 2026-12-01 by ZK (the RSF-M3 amendments as built)._):
 
 ### Promotion monitor, part two: prefixes, comparisons and change notices (RSF-M4)
 
-◐ Implemented 2026-12-01 (RSF-M4, plugin protocol 1.8); the promotion
-monitor's use of it is planned. The direction (a branch-prefix
+✓ Implemented 2026-12-01 (RSF-M4, plugin protocol 1.8); the promotion
+monitor's use of it is implemented (PMON-M6, 2026-12-05). The direction (a branch-prefix
 filter, a comparison call and a change notification, as the promotion
 monitor's decision 3 of 2026-11-26 asked):
 _Approved 2026-12-01 by ZK (RSF-M4: build the prefix filter, the compare call and repositories/changed)._

@@ -716,6 +716,61 @@ async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow
     Ok(())
 }
 
+/// Note 764, finding (2): after a session's one-turn launch exits, the
+/// executor keeps it in `running_tasks` until its once-a-second sweep
+/// (`cleanup_completed_tasks`) joins and removes it, while the session
+/// already reads `completed`. A follow-up prompt's resume in that window was
+/// refused as "already-running". A finished launch now holds the resume only
+/// until the sweep removes it; a launch that still runs is still refused
+/// (control).
+///
+/// @tag ah-rest-server executor
+/// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_finished_launch_not_yet_swept_does_not_refuse_a_resume() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, store, None);
+    let session_id = "finding-2-finished-launch";
+
+    let finished = agent_task_fixture(async { AgentProcessOutcome::failure(None, "turn ended") });
+    let _ = finished.clone().await;
+    assert!(
+        finished.is_finished(),
+        "vacuity guard: the launch has finished"
+    );
+    executor.running_tasks.write().await.insert(session_id.to_string(), finished);
+    // The sweep removes it a moment later, as `cleanup_completed_tasks` does.
+    let tasks = Arc::clone(&executor.running_tasks);
+    let sweep = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tasks.write().await.remove(session_id);
+    });
+    let reservation = executor.reserve_resumed_task(session_id).await;
+    sweep.await?;
+    if let Err(error) = &reservation {
+        panic!("a finished launch refused the resume: {error:#}");
+    }
+    drop(reservation);
+
+    executor.running_tasks.write().await.insert(
+        session_id.to_string(),
+        agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
+    );
+    let running = executor
+        .reserve_resumed_task(session_id)
+        .await
+        .expect_err("control: a launch that still runs refuses the resume");
+    assert!(
+        running.to_string().contains("already-running"),
+        "{running:#}"
+    );
+    let handle = executor.running_tasks.write().await.remove(session_id).expect("test runtime");
+    handle.abort();
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()> {
@@ -4621,7 +4676,6 @@ fn parse_codex_launch(
         "ah".to_string(),
         "codex".to_string(),
         "--no-record".to_string(),
-        "--no-sandbox".to_string(),
         "--working-copy".to_string(),
         "in-place".to_string(),
     ];
@@ -5831,6 +5885,46 @@ async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::
     Ok(())
 }
 
+/// Sandbox Profiles SBP-M3, decision B (2026-12-01): a task with no
+/// `sandbox` selects nothing, so its launcher resolves its default (`local`);
+/// a task that needs the host names `sandbox.profile = "disabled"` and its
+/// launcher gets `--no-sandbox`, alone (nothing else applies unsandboxed).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explicitly()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_of = |request: ah_rest_api_contract::CreateTaskRequest| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session"))
+        }
+    };
+
+    let unrequested = session_of(make_request()).await?;
+    assert!(
+        sandbox_extra_cli_args_for_session(&unrequested.session).is_empty(),
+        "no sandbox request selects nothing"
+    );
+    assert_ne!(session_sandbox_type(&unrequested.session), "unrestricted");
+
+    let mut request = make_request();
+    request.sandbox = Some(SandboxConfig {
+        profile: Some("disabled".to_string()),
+        allow_network: Some(true),
+        ..SandboxConfig::default()
+    });
+    let host = session_of(request).await?;
+    assert_eq!(
+        sandbox_extra_cli_args_for_session(&host.session),
+        vec!["--no-sandbox".to_string()]
+    );
+    assert_eq!(session_sandbox_type(&host.session), "unrestricted");
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
@@ -5908,9 +6002,12 @@ async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::
     let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {
         panic!("expected ACP client command");
     };
-    assert_eq!(client_args.common.allow_containers, Some(false));
-    assert_eq!(client_args.common.allow_vms, Some(false));
-    assert_eq!(client_args.common.allow_kvm, Some(false));
+    assert_eq!(
+        client_args.common.sandbox_overrides.allow_containers,
+        Some(false)
+    );
+    assert_eq!(client_args.common.sandbox_overrides.allow_vms, Some(false));
+    assert_eq!(client_args.common.sandbox_overrides.allow_kvm, Some(false));
 
     Ok(())
 }
@@ -5970,18 +6067,18 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
-        claude.common.sandbox_mode,
+        claude.common.sandbox_overrides.mode,
         Some(ah_cli::sandbox::SandboxModeArg::Static)
     );
     assert_eq!(
-        claude.common.mount_rw,
+        claude.common.sandbox_overrides.mount_rw,
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
     // Before they were emitted, a task's `blacklist-paths` was stored on the
     // session and hid nothing.
     assert_eq!(
-        claude.common.blacklist,
+        claude.common.sandbox_overrides.blacklist,
         vec![
             std::path::PathBuf::from("/srv/traces"),
             std::path::PathBuf::from("/home/operator")
@@ -5992,7 +6089,10 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/traces/own")]
     );
     // And they reach the launch the launcher builds.
-    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(
+        start.sandbox_overrides.blacklist,
+        claude.common.sandbox_overrides.blacklist
+    );
     assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.
@@ -11837,6 +11937,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     // This daemon's own launch/workspace record never crosses the hop, and
     // a session under its task's launch envelope is not delegated at all:
@@ -11856,6 +11957,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )?;
     assert!(
         !forwarded
@@ -11870,7 +11972,8 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
             &enveloped,
             &target_workspace_identity,
             None,
-            true
+            true,
+            None,
         )
         .is_err(),
         "a session under a launch envelope must not be delegated"
@@ -11884,6 +11987,7 @@ async fn test_start_task_clean_remote_rest_handoff_dispatches_to_target_rest() -
         &target_workspace_identity,
         None,
         false,
+        None,
     )
     .expect_err("a session under a tool allow-list must not be delegated");
     assert!(refused.to_string().contains("tool allow-list"), "{refused}");

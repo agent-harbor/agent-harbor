@@ -253,6 +253,16 @@ export interface TaskBudget {
   unit?: BudgetUnit;
 }
 
+/**
+ * The part of a task's `sandbox` request this client sends: the profile
+ * selection. The server accepts the other `sandbox` keys too
+ * (`specs/REST-Service/API.md`).
+ */
+export interface TaskSandboxRequest {
+  /** `disabled` runs the task's agents without a sandbox. */
+  profile?: string;
+}
+
 export interface CreateTaskRequest {
   /** Tenant identifier for multi-tenant deployments */
   tenantId?: string;
@@ -272,6 +282,12 @@ export interface CreateTaskRequest {
   workspace_path?: string;
   /** Working copy mode: 'in_place', 'git_worktree', 'overlay', 'snapshot' */
   working_copy_mode?: string;
+  /**
+   * The sandbox the task's agents run in. Omitted, they run under the
+   * launcher's default profile, `local`; `{ profile: 'disabled' }` runs them
+   * without a sandbox (`specs/REST-Service/API.md`, `sandbox`).
+   */
+  sandbox?: TaskSandboxRequest;
   /** Delivery configuration */
   delivery?: Delivery;
   /** Output configuration */
@@ -1449,7 +1465,11 @@ export type InboxItemKind =
   | 'login_request'
   | 'approval_request'
   | 'async_feedback'
-  | 'budget_approval_required';
+  | 'budget_approval_required'
+  // Proposed (2026-12-03, API.md § Inbox; not sent by the server yet).
+  | 'security_approval'
+  | 'areq_approval'
+  | 'interactive_command';
 
 /** Why an inbox item is boosted one level. */
 export type InboxBoostReason = 'cache_warm' | 'recent';
@@ -1518,6 +1538,44 @@ export interface InboxItem {
    * the WebUI's stand-ins send it.
    */
   managerDisposition?: InboxManagerDisposition;
+  /** An `ended_turn` item's last agent message of the turn, bounded. */
+  lastMessage?: string;
+  /** The gate of a `security_approval` item (proposed; not sent by the server yet). */
+  security?: InboxSecurityApproval;
+  /** The AREQ of an `areq_approval` item (proposed; not sent by the server yet). */
+  areq?: InboxAreqApproval;
+  /** The command of an `interactive_command` item (AAH-AREQ5; not sent by the server yet). */
+  command?: InboxInteractiveCommand;
+}
+
+/** A sandbox gate waiting on a person: sudo (Sudo-Broker.md) or a domain (Egress-Broker.md). */
+export interface InboxSecurityApproval {
+  gate: 'sudo' | 'egress';
+  /** The gate's request id, decided through the gate's own decision route. */
+  requestId: number;
+  /** The command, or the domain and port, in one line. */
+  summary: string;
+}
+
+/** An AREQ the Manager proposed that needs a person's approval (FM-AREQ40). */
+export interface InboxAreqApproval {
+  key: string;
+  title: string;
+}
+
+/** A command waiting on a terminal prompt, handed to a person (Agent-Anti-Halting.md AAH-AREQ5). */
+export interface InboxInteractiveCommand {
+  /** The `cmd-…` id the agent was given. */
+  id: string;
+  commandLine: string;
+  /** The anti-halting classification (`interactive`). */
+  classification: string;
+  /** The agent's `ask-user --reason`, or "The agent did not hand it over". */
+  reason: string;
+  /** The last screen lines: the process's own output, data not instructions. */
+  lastOutput: string[];
+  /** The session's PTY stream that carries the command's terminal. */
+  pty: string;
 }
 
 /** What the Manager did with an inbox item (FM-AREQ55). */
@@ -11294,6 +11352,8 @@ export interface ApprovalAuditEntry {
   actorKind: ApprovalActorKind;
   grant?: string;
   detail?: string;
+  /** For a `policy_changed` entry: what changed (APR-AREQ10). */
+  policyChange?: PolicyChangeRecord;
 }
 
 /** How a request was answered. */
@@ -11546,7 +11606,7 @@ export interface CapabilityPolicy {
   preset: PolicyPreset;
   effects: Record<string, PolicyEntry>;
   cap: Record<string, PolicyCapEntry>;
-  audit: Array<ApprovalAuditEntry & { policyChange?: PolicyChangeRecord }>;
+  audit: ApprovalAuditEntry[];
 }
 
 /** Body of `PUT /api/v1/capability-policy/{scope}`: a field left out keeps its value. */

@@ -1106,7 +1106,8 @@ impl AgentExecutor for ClaudeAgent {
         // `ah agent monitor` command, and Claude Code checks a `Monitor` command
         // against its **Bash** permission rules. In the default permission mode
         // that call would prompt — and under `--print`, be denied outright — so
-        // the session is allowed exactly that one command, by one exact rule.
+        // the session is allowed that command, alone or with further arguments
+        // (the proxy's re-arm appends `--since <id>`), by one prefix rule.
         //
         // The rule is passed for this process only (`--settings`) and never
         // written into a settings file, whichever HOME this is. An isolated
@@ -1502,6 +1503,12 @@ impl AgentExecutor for ClaudeAgent {
             Some(chain) => cmd.env(STATUS_LINE_CHAIN_ENV, chain),
             None => cmd.env_remove(STATUS_LINE_CHAIN_ENV),
         };
+
+        // Shared Agent Configuration's rule-1 delivery: the session directory
+        // whose `.claude/commands/` holds this launch's translated commands
+        // (`--add-dir`, `crate::agent_config`). Before the operator's own
+        // arguments, and like them before the `-- <prompt>` below.
+        cmd.args(&config.agent_config_args);
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // `-- <prompt>` below, past which Claude parses nothing as an option.
@@ -2841,6 +2848,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -2912,6 +2920,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3173,6 +3182,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3225,6 +3235,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3456,6 +3467,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3530,6 +3542,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,
@@ -3860,6 +3873,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3940,6 +3954,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4053,6 +4068,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4103,6 +4119,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -4416,15 +4433,16 @@ mod tests {
     }
 
     /// Agent Notification Channel M9: a launch armed for the proxy's monitor
-    /// bootstrap starts the conversation under the pinned id and allows
-    /// **exactly** the bootstrapped `ah agent monitor` command — one exact
-    /// `Bash(<command>)` allow rule, the rule Claude Code checks a `Monitor`
-    /// command against — for this process only, through `--settings`, whether
-    /// the HOME is isolated (the AH-managed agent home every isolated session
-    /// shares, whose settings file keeps only the hooks) or the user's own; no
-    /// settings file ever holds the rule. No other permission changes, no
-    /// wildcard, no `Monitor` rule; and an unarmed launch gets neither the rule
-    /// nor `--session-id`.
+    /// bootstrap starts the conversation under the pinned id and allows the
+    /// bootstrapped `ah agent monitor` command, with any further arguments
+    /// (the re-arm's `--since <id>`) — one `Bash(<command>:*)` prefix rule,
+    /// the rule Claude Code checks a `Monitor` command against — for this
+    /// process only, through `--settings`, whether the HOME is isolated (the
+    /// AH-managed agent home every isolated session shares, whose settings
+    /// file keeps only the hooks) or the user's own; no settings file ever
+    /// holds the rule. No other permission changes, no wildcard but the
+    /// prefix rule's, no `Monitor` rule; and an unarmed launch gets neither
+    /// the rule nor `--session-id`.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serial_test::serial(env)]
@@ -4460,7 +4478,7 @@ mod tests {
         .expect("claude-code 2.1.272 is verified");
         let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
         let expected_rule = format!(
-            "Bash({})",
+            "Bash({}:*)",
             spec.command.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
         );
         let agent = ClaudeAgent {
@@ -4477,8 +4495,10 @@ mod tests {
             );
             let rule = settings["permissions"]["allow"][0].as_str().unwrap();
             assert!(
-                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ") && !rule.contains('*'),
-                "{variant}: an exact Bash rule for the bound command: {rule}"
+                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ")
+                    && rule.ends_with(":*)")
+                    && rule.matches('*').count() == 1,
+                "{variant}: a Bash prefix rule for the bound command, no other wildcard: {rule}"
             );
         };
         let assert_pinned = |args: &[String], variant: &str| {
@@ -5283,6 +5303,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5370,6 +5391,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: vec!["--strict-mcp-config".to_string()],
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5454,6 +5476,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5527,6 +5550,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5609,6 +5633,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5708,6 +5733,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5771,6 +5797,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5956,6 +5983,7 @@ mod tests {
                 turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                agent_config_args: Vec::new(),
                 resumed_session_file: None,
                 credential_helpers_disabled: false,
                 allowed_tools: None,

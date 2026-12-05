@@ -1,3 +1,5 @@
+<!-- cspell:words geminiignore geminicli argsPattern commandPrefix commandRegex denyMessage allowRedirection mcpName -->
+
 # Gemini CLI — Integration Notes
 
 > Usually this information can be obtained by checking out command-line help screens or man pages for the agent software.
@@ -10,6 +12,8 @@ Gemini CLI is Google's official command-line interface for interacting with Gemi
 - **GitHub**: <https://github.com/google-gemini//gemini-cli>
 - **Documentation**: <https://github.com/google-gemini/gemini-cli/tree/main/docs>
 - **Version**: 0.8.1 (as of this writing)
+
+> **Replaced for free users.** Gemini CLI's documentation banner says it "was replaced by Antigravity CLI on June 18th, 2026" for unpaid-tier and Google One users, and that it "has not been optimized for Gemini 4 Argon" (<https://geminicli.com/docs/>, checked 2026-12-04). Paid and API-key users keep it; Agent Harbor keeps supporting it, and the replacement is specified in [AntiGravity.md](AntiGravity.md). The configuration below was checked against gemini-cli 0.68.0.
 
 ### Task start-up command
 
@@ -186,50 +190,26 @@ The following additional options are available (as of version 0.8.1):
 
 ### Support for custom hooks
 
-**Update (0.40.1):** Gemini CLI now has command hooks configured under `hooks` in
-`settings.json` (`BeforeTool`, `AfterTool`, `BeforeAgent`, `AfterAgent`,
-`BeforeModel`, `SessionStart`, `SessionEnd`, `PreCompress`, ...; enabled by
-`hooksConfig.enabled`, on by default). `PreCompress` carries `trigger` (`manual`
-for `/compress`, `auto`) and fires before every automatic compression **check**,
-including the ones that compress nothing; there is no end hook. A completed
-compression is shown in the TUI as "Chat history compressed from X to Y tokens."
-(`/compress`) or "Context compressed from X% to Y%." (automatic), and emitted as
-the `chat_compressed` stream event. `/compress` takes no argument and there is no
-compression-prompt setting. See
-[Persistent Agents](../Persistent-Agents.md#bounding-an-accumulating-agent-compaction).
+Gemini CLI runs command hooks configured under `hooks` in the system, user or project `settings.json` and in extensions (<https://geminicli.com/docs/hooks>, checked 2026-12-04):
 
-The rest of this section predates hooks:
+- **Events:** `SessionStart`, `SessionEnd`, `BeforeAgent`, `AfterAgent`, `BeforeModel`, `AfterModel`, `BeforeToolSelection`, `BeforeTool`, `AfterTool`, `PreCompress`, `Notification`.
+- **Shape:** `type: "command"` only, with `name` and `timeout` **in milliseconds** (default 60000). Tool events take a regex `matcher`. Exit code 2 blocks; a JSON `decision` on stdout also decides. Hooks see `GEMINI_PROJECT_DIR` and `CLAUDE_PROJECT_DIR`.
+- **Trust:** project hooks are fingerprinted and run only in a trusted folder. `hooksConfig.enabled` (default on), `hooksConfig.disabled` and `hooksConfig.notifications` switch them.
 
-For Agent Time Travel feature (commands executed after every agent step), Gemini CLI does not appear to have built-in support for custom step-level hooks. However, it does support MCP-based extensibility and a rich extension system:
+`PreCompress` carries `trigger` (`manual` for `/compress`, `auto`) and fires before every automatic compression **check**, including the ones that compress nothing; there is no end hook. A completed compression is shown in the TUI as "Chat history compressed from X to Y tokens." (`/compress`) or "Context compressed from X% to Y%." (automatic), and emitted as the `chat_compressed` stream event. `/compress` takes no argument and there is no compression-prompt setting. See [Persistent Agents](../Persistent-Agents.md#bounding-an-accumulating-agent-compaction). Agent Harbor installs its compaction (`PreCompress`) and notification (`AfterTool`) hooks only into a session home's `settings.json`.
 
-1. **MCP Server Management**:
-   - **Add servers**: `gemini mcp add <name> <commandOrUrl>` to add stdio or URL-based servers
-   - **Remove servers**: `gemini mcp remove <name>` to remove configured servers
-   - **List servers**: `gemini mcp list` to view all configured MCP servers
-   - **Allowed servers**: `--allowed-mcp-server-names` to restrict which MCP servers can be used
+Other extensibility: MCP servers (`gemini mcp add|remove|list`, `--allowed-mcp-server-names`), extensions (`gemini extensions install|uninstall|list|update|enable|disable|link|new`, `-e, --extensions`, `-l, --list-extensions`) and `--include-directories`.
 
-2. **Extensions**:
-   - **Extension loading**: `-e, --extensions` to specify which extensions to use
-   - **List extensions**: `-l, --list-extensions` to see all available extensions
-   - **Automatic extension discovery**: If no extensions specified, all available extensions are used
-   - **Extension management commands**:
-     - `gemini extensions install <source>`: Install from git repository URL or local path
-     - `gemini extensions uninstall <name>`: Uninstall an extension
-     - `gemini extensions list`: List installed extensions
-     - `gemini extensions update [<name>] [--all]`: Update extensions to latest version
-     - `gemini extensions disable [--scope] <name>`: Disable an extension
-     - `gemini extensions enable [--scope] <name>`: Enable an extension
-     - `gemini extensions link <path>`: Link an extension from a local path
-     - `gemini extensions new <path> [template]`: Create a new extension from boilerplate
+### Configuration concepts
 
-3. **Additional directories**: `--include-directories` to add extra directories to the workspace context
+Source pages under <https://geminicli.com/docs/>, checked 2026-12-04; settings keys confirmed in the installed 0.68.0 package (`packages/cli/src/config/settingsSchema.ts`).
 
-4. **Approval modes**: `--approval-mode` with options:
-   - `default`: Prompt for approval (default behavior)
-   - `auto_edit`: Auto-approve edit tools only
-   - `yolo`: Auto-approve all tools (equivalent to the deprecated `--yolo` flag)
-
-Note: While MCP servers and extensions exist, there is no documented support for automatic execution of custom commands after every agent step as required for the Agent Time Travel feature.
+- **Custom commands:** TOML files in `~/.gemini/commands/` and `.gemini/commands/` (project wins); `prompt` (required), `description`. `{{args}}` (shell-escaped inside `!{…}`); without it the arguments are appended after two newlines. `!{cmd}` needs confirmation; `@{path}` inlines files. `git/commit.toml` is `/git:commit`. Source: <https://geminicli.com/docs/cli/custom-commands>.
+- **Instruction files:** `~/.gemini/GEMINI.md`, the workspace directories and their parents, and a just-in-time scan of the ancestors of accessed paths up to a trusted root. `context.fileName` (a string or an array, e.g. `["AGENTS.md","GEMINI.md"]`), `context.includeDirectories`, `context.discoveryMaxDirs`; `@file.md` imports. Source: <https://geminicli.com/docs/cli/gemini-md>.
+- **Subagents:** Markdown with YAML frontmatter in `.gemini/agents/*.md` and `~/.gemini/agents/*.md`: `name`, `description` (required); `kind` (`local`/`remote`), `tools` (wildcards such as `mcp_*`), `mcpServers`, `model` (default `inherit`), `temperature`, `max_turns` (30), `timeout_mins` (10). `experimental.enableAgents` (default on), `agents.overrides.<name>.enabled`; `@name` forces one. Source: <https://geminicli.com/docs/core/subagents>.
+- **Policy engine:** TOML rules in `~/.gemini/policies/*.toml` and the admin directories `/etc/gemini-cli/policies` and `/Library/Application Support/GeminiCli/policies`; workspace `.gemini/policies` is currently disabled. Each `[[rule]]` has `toolName`, `mcpName`, `subagent`, `argsPattern`, `commandPrefix` or `commandRegex`, `decision` (`allow`/`deny`/`ask_user`), `priority` (0–999), `modes`, `interactive`, `denyMessage`, `allowRedirection`. Approval modes are `default`, `auto_edit`, `yolo` and `plan` (`general.defaultApprovalMode`, `--approval-mode`). `tools.allowed` and `tools.exclude` (and `--allowed-tools`) are deprecated in favour of policies. Source: <https://geminicli.com/docs/reference/policy-engine>.
+- **Ignore file:** `.geminiignore` at the project root (gitignore syntax); `context.fileFiltering.{respectGitIgnore, respectGeminiIgnore, customIgnoreFilePaths}`. Source: <https://geminicli.com/docs/cli/gemini-ignore>.
+- **Settings layers:** system defaults < `~/.gemini/settings.json` < `.gemini/settings.json` < `/etc/gemini-cli/settings.json`. Environment from `.gemini/.env` and `~/.gemini/.env`; `advanced.excludedEnvVars`. Source: <https://geminicli.com/docs/reference/configuration>.
 
 ### Credentials
 
@@ -442,7 +422,12 @@ ah agent start --agent gemini --model gemini-2.5-pro
 
 ### Skill Files
 
-Gemini CLI does not support discrete skill files. It uses hierarchical `GEMINI.md` context files instead. Agent Harbor's `supports_skills()` returns `false` for Gemini — desktop automation is available via MCP tools only.
+Gemini CLI reads Agent Skills (`<name>/SKILL.md`) from extensions, the user tier (`~/.gemini/skills/`, `~/.agents/skills/`) and the workspace tier (`.gemini/skills/`, `.agents/skills/`). The workspace beats the user tier; within a tier `.agents` beats `.gemini`. Each skill's name and description go into the system prompt, and the model activates one through the `activate_skill` tool with the user's consent. `skills.enabled` (default `true`) and `skills.disabled` control them; `gemini skills install|list|uninstall` manages them. Source: <https://geminicli.com/docs/cli/skills>, checked 2026-12-04; the locations and the default were confirmed in the installed 0.68.0 package (`Storage.getUserSkillsDir()` = `~/.gemini/skills`, `Storage.getUserAgentSkillsDir()` = `~/.agents/skills`, `skills.enabled` default `true`).
+
+Agent Harbor delivery:
+
+- `supports_skills()` returns `true`. For an Agent Harbor-owned session home the launcher writes each skill (including `--use-desktop-skill`'s `desktop-automation`) to `<session home>/.gemini/skills/<name>/SKILL.md`. On a launch that uses the operator's own home it writes nothing and logs a warning: the only user-level location is the operator's real `~/.gemini`, and a skill written there would outlive the session (Shared Agent Configuration's `no-session-private-location` rule, [README.md § Delivery](../Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go)).
+- The Extensions translator's skill facet is supported at `.agents/skills/<name>/SKILL.md` relative to its root (the workspace tier for a workspace root, the user tier for a delivery home). Its MCP facet is supported through the launcher's `settings.json` `mcpServers` merge (§ How is the use of MCP servers configured?).
 
 ### Known Issues
 

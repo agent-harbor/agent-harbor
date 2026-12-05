@@ -879,7 +879,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///   in `tools`, `.mcp.json` materialized, the injected `FIGMA_API_KEY` reaches
 ///   the sandbox (observed by the agent-spawned MCP), and `--without` removes the
 ///   tool from the captured requests.
-/// - **Codex** (skills Supported → `.codex/skills`): the Extension's skill + MCP
+/// - **Codex** (skills Supported → `.agents/skills`, and the launcher's `$CODEX_HOME/skills`): the Extension's skill + MCP
 ///   config are materialized into the isolated `CODEX_HOME` Codex reads (the EX4
 ///   materialization-root fix), Codex consumes that home, and the skill's name +
 ///   description are HARD-ASSERTED to surface in the model instruction surface of

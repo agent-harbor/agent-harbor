@@ -1,0 +1,47 @@
+#+TITLE: A tracked path longer than the Windows runners' MAX_PATH stops every Windows checkout, and nothing refuses one
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (branch bpp-windows-path-length)
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 7d955a4b279 (agents), release dry run 47466000352
+  :area: =issues/= file names, =.pre-commit-config.yaml=, =scripts/hooks/check_path_length.py=
+  :kind: defect
+  :severity: high
+  :END:
+
+* Observed
+
+  Release dry run 47466000352 (dispatched on =agents= at 7d955a4b279), job
+  "Build Windows installers (arm64)", failed in =actions/checkout=:
+
+  #+begin_example
+  error: unable to create file issues/2026-11-30-acs-areq1-says-a-version-with-no-row-is-switched-by-rule-4-and-every-row-carries-its-rule-evidence-while-no-row-records-an-intervention-and-measurement-says-an-uncovered-version-is-substituted.org: Filename too long
+  #+end_example
+
+  The runner checks the repository out at
+  =C:\actions-runner\_work\agent-harbor\agent-harbor\= (47 characters), and
+  that file name is 214 characters: 261 in all, past the Win32 MAX_PATH of
+  260. Git for Windows on the runners sets neither =core.longpaths= nor the
+  LongPathsEnabled policy, so every Windows job that checks out =agents=
+  fails the same way.
+
+* Expected
+
+  Every tracked path checks out on the platforms the repository builds on;
+  [[file:../specs/Packaging.md][Packaging.md]] builds the Windows installers
+  from this repository on those runners.
+
+* Resolution
+
+  - The issue file is renamed to
+    =2026-11-30-acs-areq1-observed-claims-rule-evidence-and-rule-4-switching-that-no-row-or-section-supports.org=
+    (its title and content are unchanged). The Spec Review Campaign ledger
+    =r2b-01.org= cites it by an abbreviated old name and is left as it was.
+  - The =windows-path-length= pre-commit and pre-push hook
+    (=scripts/hooks/check_path_length.py=) refuses a tracked path over 192
+    characters: 260 minus today's 47-character prefix, 20 characters of
+    headroom, and the terminating NUL. Its tests are in
+    =scripts/hooks/test_check_path_length.py=.
+  - Long-path support on the runner images, which would also lift the limit,
+    belongs to the infra runner images and is not assumed here.

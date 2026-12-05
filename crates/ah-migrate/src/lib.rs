@@ -447,6 +447,14 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   disabled one stays on record), so the request role gets no DELETE. Its
 ///   text key has no sequence.
 ///
+/// * `approval_front_ends`: the front-ends a person enrolled to decide approval
+///   requests themselves (Interactive-Login-Requests.md APR-AREQ12; migration
+///   `20261205000200_approval_front_ends`). The front-end routes enrol one
+///   (INSERT), read an organization's front-ends (SELECT) and record a
+///   decision or revoke one (UPDATE), each in the organization's signed tenant
+///   transaction. Nothing deletes a front-end (a revoked one stays on record),
+///   so the request role gets no DELETE. Its text key has no sequence.
+///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
 ///   `chat_session_aliases`: the chat history's sync state
@@ -504,7 +512,8 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
+    ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
@@ -712,6 +721,10 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   bound to, which the hub reloads when it restarts (migration
 ///   `20261118000100_llm_proxy_usage_bindings`; LLM-Request-Capture.md
 ///   LRC-AREQ1, "A binding outlasts a hub restart");
+/// * `llm_proxy_usage_records`: the proxy's usage records, kept when the
+///   hub's `llm-proxy.persist-usage` is on (migration
+///   `20261204001000_llm_proxy_usage_records`; LLM-Request-Capture.md
+///   LRC-AREQ7);
 /// * `credential_pool_claims`: the claim authority's reserve-to-consume
 ///   claims of credential pool members (migration
 ///   `20261119000300_credential_pool_claims`; Credentials-Management.md
@@ -854,6 +867,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_wait_state`: each session's projected wait state and the fold
 ///   it was projected from.
 ///
+/// The record of the sessions a server deleted (REST-Service/API.md
+/// `DELETE /api/v1/sessions/{id}`; migration `20261205000300_session_deletions`),
+/// which only a single-user server writes, in the transaction that deletes a
+/// session, and reads back when it starts; a multi-tenant server keeps no such
+/// record:
+///
+/// * `session_deletions`: each deleted session's id, organization and time.
+///
 /// The recorded state of each workspace's spend circuit breaker
 /// (Spend-Circuit-Breakers.md "Workspace-Template Circuit Breaker"; migration
 /// `20261123000100_workspace_breaker_states`), which the dispatch gate writes
@@ -892,6 +913,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `inbox_cursors`: each cursor's item, visited stack and version.
 ///
+/// The GitHub-Channel project bindings (External-Conversation-Routing.md
+/// "chat_project_bindings"; migration
+/// `20261204000100_github_channel_postgres_stores`, FHA-M4), which a
+/// single-owner server on PostgreSQL reads and writes on its main database.
+/// No hosted path serves GitHub-Channel yet, so none reads or writes them:
+///
+/// * `chat_project_bindings`: each forge project's binding to an
+///   organization's workspace.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -899,7 +929,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 55] = [
+const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -912,6 +942,7 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "llm_proxy_usage_records",
     "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
@@ -947,6 +978,7 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
@@ -955,7 +987,26 @@ const UNSERVED_TENANT_TABLES: [&str; 55] = [
     "vcs_forge_lookups",
     "extension_owner_grants",
     "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes. They cannot take the forced tenant floor (it is keyed on a
+/// tenant column), so convergence replaces their complete ACL with nothing:
+/// every grantee but the owner loses every table and column privilege,
+/// including the DML the platform migration grants the request role on every
+/// table. A future hosted accessor gets "permission denied" until it is
+/// designed and granted. The real-hosted boot check
+/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
+///
+/// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
+///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
+///   delivery is claimed before it is routed to any organization, so the
+///   relation has no tenant column.
+///
+/// `server_nodes` has no tenant column either but is served (the gateway's
+/// [`SERVER_NODES_GATEWAY_PRIVILEGES`]), so it is converged on its own.
+const UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
 /// EP17), which the server starts at boot
@@ -1041,7 +1092,12 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
 /// id, migration `20261107000300_session_handles`) is one of them: without it
 /// the request role kept USAGE on `session_handles_id_seq` and the hosted
 /// boot check refused every hosted server.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 3] = ["agents", "runtimes", "session_handles"];
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 4] = [
+    "agents",
+    "runtimes",
+    "session_handles",
+    "chat_project_bindings",
+];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
@@ -3287,6 +3343,15 @@ async fn converge_session_delivery_policy(
                         "GRANT SELECT ON TABLE {unserved_table} TO {maintenance}"
                     ))
                     .execute(transaction.as_mut())
+                    .await?;
+                }
+                // Tenant-less relations no hosted path touches: no grantee
+                // but the owner keeps anything.
+                for unserved_table in UNSERVED_TENANTLESS_TABLES {
+                    revoke_complete_relation_acl(
+                        transaction.as_mut(),
+                        &format!("{schema}.\"{unserved_table}\""),
+                    )
                     .await?;
                 }
                 for unserved_table in UNSERVED_TENANT_ID_SEQUENCE_TABLES {

@@ -1,7 +1,7 @@
 ---
 title: Hub-Synced Session Search
 status: Draft
-last_updated: 2026-11-30
+last_updated: 2026-12-03
 ---
 
 # Hub-Synced Session Search
@@ -232,12 +232,18 @@ does not change.
 
 ## The session-search query language (HSS2)
 
-☐ Proposed by the HSS2 implementation (2026-12-02), for the operator's
-review. It records the decisions HSS-AREQ6 to HSS-AREQ8 and the plan leave
-open; each is marked _Decision_ so a reviewer can find them. Implemented:
+✓ Approved 2026-12-03 by Zahary Karadjov, the operator (relayed by
+session-search-mgr): the
+rules this section records for what HSS-AREQ6 to HSS-AREQ8 and the plan left
+open are authoritative requirements, each marked "approved 2026-12-03 by the
+operator". One rule is not decided and stays ☐ Proposed: the free-text
+`-word` rule under "Text operators" (whether a leading `-` on a word can
+exclude, which waits on whether the hub can run exclusion efficiently). The
+section was proposed by the HSS2 implementation on 2026-12-02. Implemented:
 the parser and the key catalogue (`crates/ah-search-query`) and the WebUI's
 completion over the same catalogue
-(`webui/shared/src/lib/session-search-query.ts`). Not yet implemented: the
+(`webui/shared/src/lib/session-search-query.ts`), and the CLI's reading of
+the language ("The CLI (HSS3)" below). Not yet implemented: the
 search backend, which waits for SDS30 (see the plan's "Ordering with SDS30").
 
 The session search speaks the shared filter language of
@@ -266,6 +272,30 @@ top:
 | `?` menu order | The box's keys in canonical order                                                                                                                                                                | Scope keys first (HSS-AREQ8)                                                                                                               |
 | Sigils         | Each box maps `#`, `@`, `!` to its own keys                                                                                                                                                      | A mapping for the session search box                                                                                                       |
 
+### Where the session-search language differs from the history filter language
+
+The history box's language is `webui/shared/src/lib/history-query.ts`; this
+language is the catalogue and `crates/ah-search-query`. The tokenizer, the
+value syntax (quotes, comma alternatives), `?` and `?key:` are the same.
+Everything else that differs:
+
+| Area                 | History filter language                                                               | Session-search language                                                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Negation             | Only `-provider:`; any other `-key:` is `negation_unsupported`                        | Every filter key except the scopes, `role:` and the time keys (`-agent:`, `-host:`, `-kind:`, `-has:`, `-origin:`, …)                                                                                     |
+| `@`                  | `provider:`                                                                           | `agent:`                                                                                                                                                                                                  |
+| `#`                  | Free text                                                                             | `branch:`                                                                                                                                                                                                 |
+| Keys                 | `kind`, `provider`, `account`, `profile`, `origin`, `model`, `after`, `before`, `has` | Those, and the scopes `title`, `session`, `content`, `issue`, `milestone`, and `agent`, `host`, `repo`, `branch`, `cwd`, `tool`, `file`, `url`, `pr`, `role`, `source`, `since`, and the order key `sort` |
+| `has:` values        | `citations`, `attachments`                                                            | Also `pr`, `file`, `tool`, `url`                                                                                                                                                                          |
+| `key:` with no value | Always `missing_value`                                                                | A scope key alone (`title:`) is valid; any other key is `missing_value`                                                                                                                                   |
+| Time bounds          | `after:`, `before:`, each at most once                                                | Also `since:`, the same lower bound as `after:`; `after:` with `since:` is `single_value_key`                                                                                                             |
+| Lower-cased values   | `provider:` and the enumerations                                                      | Also `agent:`, `host:`, `tool:` (the catalogue's `lowercase`)                                                                                                                                             |
+| Free text            | Passed to the store unchanged; no syntax of its own                                   | Words, `"phrases"` and `prefix*` (`prefix_too_short` under 3 letters or digits); a word with an inner quote or an empty phrase is an error                                                                |
+| Regular expressions  | Free text                                                                             | `regex_unsupported`, and the keys `regex:`, `regexp:`, `re:` get it instead of `unknown_key`                                                                                                              |
+| URL-shaped terms     | `https://…` is the unknown key `https` (an error)                                     | Literal free text ("URLs are text")                                                                                                                                                                       |
+| `pr:` values         | No such key                                                                           | Checked: `123`, `owner/repo#123` or a pull request URL, else `invalid_value`                                                                                                                              |
+| Error shape          | `code`, `message`, and the term's `start`/`end` in UTF-16                             | Also `operator` and its `position`; on the wire and in the CLI in characters (the WebUI keeps UTF-16)                                                                                                     |
+| Who parses           | The WebUI only; the history route takes structured parameters                         | The Rust crate for the hub and the CLI (authoritative); the WebUI for completion                                                                                                                          |
+
 ### Terms
 
 A query is a sequence of terms separated by whitespace outside double
@@ -279,13 +309,30 @@ the query). Each term is one of:
   (`title:flaky`, `title:"flaky test"`).
 - **Filter.** An optional `-`, a key and `:`, and the key's value (`agent:codex`,
   `-host:home-pc`). A sigil stands for its key (below); `?key:` is `key:`.
-- **Text.** Anything else: a word, a `"phrase"` or a `prefix*`.
+- **Text.** Anything else: a word, a `"phrase"`, a `prefix*` or a URL.
 
 A term is a scope or a filter when it is an optional `-`, a key (an ASCII
 letter, then ASCII letters, digits or `_`) and `:`, after the shortcuts are
-read; this is the shared rule, so `12:30` is text and `https://…` reads as the
-unknown key `https` (quote it to search for it as text). Keys and enumerated
-values are case-insensitive.
+read, and it is not URL-shaped (below); this is the shared rule, so `12:30`
+is text. Keys and enumerated values are case-insensitive.
+
+**URLs are text.** _Decided 2026-12-03 by the manager_ (a URL must stay
+searchable from the CLI: a PR URL finding its session is an FSA5 acceptance
+case). A term is URL-shaped when it is a scheme (an ASCII letter, then ASCII
+letters, digits, `+`, `.` or `-`, as in
+[RFC 3986 §3.1](https://www.rfc-editor.org/rfc/rfc3986#section-3.1)),
+then `://`, then at least one character, none of them a double quote. A
+URL-shaped term is a literal free-text term, never a key: it parses unquoted,
+is not split on `:`, is not checked for regular expressions, and its
+canonical form is the term itself (`https://github.com/o/r/pull/1`,
+`https://example.com/a?b=1#c`). The same shape after a scope key is that
+scope's literal term (`content:https://…`). Near misses stay what they were:
+`https:` alone, `https:/x` and `https://` are the unknown key `https`;
+`-https://…` and `?https://…` are not URL-shaped (they start with `-` or
+`?`) and are the unknown key too; `url:https://…` is the `url:` filter with
+that value. `is_url_shaped` in `crates/ah-search-query` and `isUrlShaped` in
+`session-search-query.ts` implement it, and the conformance fixtures hold the
+cases.
 
 `?key:value` parses exactly as `key:value`, and `-?key:value` as
 `-key:value` (HSS-AREQ8). The canonical form of a sigil or `?key:` term is
@@ -325,6 +372,7 @@ the meaning the history search gives them.
 | `account`   |       | name                                                    | yes | sessions   | The history's meaning                                                                                  |
 | `profile`   |       | name                                                    | yes | sessions   | The history's meaning                                                                                  |
 | `origin`    |       | `human`, `ask`                                          | yes | sessions   | The history's meaning                                                                                  |
+| `sort`      |       | `recent`                                                | no  | all        | Not a filter: asks for an order other than the default ranking (`recent`: most recently updated first) |
 
 Value kinds:
 
@@ -350,7 +398,7 @@ repeating a key is the same as listing its values together; a value with
 spaces is quoted; a value cannot contain a comma; an empty value or
 alternative is a `missing_value` error.
 
-_Decision:_ the sigils of the session search box are `@` for `agent` and `#`
+_Approved 2026-12-03 by the operator:_ the sigils of the session search box are `@` for `agent` and `#`
 for `branch`, the meanings the changes filter gives them. `!` stands for a
 priority or status, which sessions do not have, so it is free text here.
 `agent` and `provider` both exist: `agent:` is the coding agent of a
@@ -358,12 +406,25 @@ recorded session (the hub's `agent` parameter, `ah search --sessions
 --agent`), `provider:` keeps the history's meaning (the chat service or
 coding agent of a chat-history session).
 
-_Decision:_ every filter key can be negated except the scopes, `role` and the
+_Approved 2026-12-03 by the operator:_ every filter key can be negated except the scopes, `role` and the
 time keys; `-after:` would only restate `before:`. A negated key it does not
 support is a `negation_unsupported` error.
 
-_Decision:_ a filter on a key whose Items column is `sessions` finds only
+_Approved 2026-12-03 by the operator:_ a filter on a key whose Items column is `sessions` finds only
 sessions; issues and milestones carry only `repo` and the time keys.
+
+_Approved 2026-12-03 by the operator:_ the default order of the hits is the
+shared ranking of the FTS5 store that chat-history search and coding-session
+search both use, specified by SDS30 (TODO: cite the SDS30 ranking section
+and its commit once it lands; section pending). This language defines no
+ranking. `sort:` exists only as an explicit override of that order:
+`sort:recent` asks for the most recently updated first. It filters nothing,
+cannot be negated, and a hub that cannot honour it refuses it; no client
+sorts hits as a substitute (the CLI's rule, "The CLI (HSS3)").
+
+_Approved 2026-12-03 by the operator:_ `since:` is the same lower bound as
+`after:`, and a query that uses both is a `single_value_key` error (value
+kind **date** above).
 
 ### Scopes
 
@@ -384,7 +445,9 @@ issue: flaky` finds sessions whose title matches `flaky` and issues that
   below (it may be a phrase or a prefix, and it is checked for regular
   expressions).
 
-_Decision:_ `title:` alone is a complete, valid term, so the shortcut of
+_Approved 2026-12-03 by the operator:_ several scope keys are alternatives,
+and scoped terms of one kind of item combine with AND, as the bullets above
+say. `title:` alone is a complete, valid term, so the shortcut of
 HSS-AREQ9 enters `title:` and the box is valid before anything else is
 typed. A non-scope key alone (`agent:`) stays a `missing_value` error, as in
 the shared language.
@@ -401,7 +464,8 @@ The text operators are exactly those the FTS5 store runs
 | `flak*`        | A prefix of at least 3 letters or digits; a shorter one is a `prefix_too_short` error                   |
 | `archive`      | A term of 3 or more characters also matches inside words (identifiers, paths) through the trigram index |
 
-- **Not offered:** `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-`
+- ☐ Proposed (not decided 2026-12-03; the operator asked whether the hub
+  can run exclusion efficiently): **Not offered:** `OR`, `AND`, `NOT`, `NEAR`, parentheses and a leading `-`
   on a word. The store does not run them (SDS30 decided this for the store,
   and the plan follows it), so they are not operators of this language: they
   are words, read literally, as the store reads them. `-draft` is the word
@@ -413,6 +477,10 @@ The text operators are exactly those the FTS5 store runs
 - Typo tolerance is a suggestion only, never a match (SDS30's table).
 
 ### Regular expressions are rejected
+
+_Approved 2026-12-03 by the operator:_ a regex-shaped term is rejected with
+its position, and quoting a term makes it literal, as this subsection
+specifies.
 
 The language has no regular-expression operator, and the store has none
 (SDS30). A text term (free text or a scope's term) that looks like a regular
@@ -438,6 +506,8 @@ constructs, checked left to right:
 - A slash-delimited term whose inside has none of these characters
   (`/usr/lib/`) is a path, not a regular expression.
 - Filter values are not checked; they are literal (above).
+- A URL-shaped term is not checked either; it is literal text ("URLs are
+  text" under "Terms").
 
 ### Errors
 
@@ -474,9 +544,11 @@ hub and the CLI reject a query with any error and report every error.
 
 ### One parser, one catalogue
 
-_Decision:_ the hub and the CLI parse with one Rust crate,
-`crates/ah-search-query`, and the WebUI reads the same catalogue file. No
-WebAssembly toolchain is added to the build.
+_Approved 2026-12-03 by the operator:_ the hub and the CLI parse with one Rust crate,
+`crates/ah-search-query`, and that parse is authoritative. The WebUI reads
+the same catalogue file and parses only for completion and underlining, kept
+in line by the shared conformance fixtures. No WebAssembly toolchain is added
+to the build.
 
 - **The catalogue's single source** is the JSON file
   `webui/shared/src/lib/session-search-catalogue.json`: the keys in `?` menu
@@ -516,3 +588,123 @@ WebAssembly toolchain is added to the build.
   values, error positions, Unicode), the conformance fixtures in Rust and in
   vitest, and the HSS2 operator matrix against a seeded index (pending the
   backend).
+
+## The CLI (HSS3)
+
+✓ Decided 2026-12-03 by the manager: what HSS-AREQ6 leaves to the
+implementation, written by the HSS3 implementation the same day. Each choice
+is marked "decided 2026-12-03 by the manager"; none records an operator
+choice. Implemented on the client only, in
+`crates/ah-cli/src/session_search_query.rs` (the query's reading and what is
+sent) and `crates/ah-cli/src/session_search_cmd.rs` (output, exit status,
+resume hand-off). The hub reading the language is backend work after SDS30.
+The command's reference is [CLI/search.md](CLI/search.md).
+
+### The client parses first
+
+- `ah search --sessions <query>` and `ah session show <id> --around <query>`
+  parse the query with `crates/ah-search-query` before they ask the hub. A
+  query with an error is refused with every error, in the shape of "Errors"
+  above, and the hub is not asked.
+- `?key:` is `key:`, and a sigil is its key, as the parser reads them.
+- `--agent <a>` is the operator `agent:<a>`, appended to the query, so the
+  parser checks the flag's value as it checks the operator's, and an error in
+  it is reported at its position in the query the command prints. A value
+  with whitespace, a quote or a backslash is quoted; a comma stays the
+  language's list of alternatives.
+- _Decided 2026-12-03 by the manager:_ `--server` is not an operator. It names the hub that is asked,
+  not a property of the sessions; `host:` filters by the host a session ran
+  on. The other flags (`--limit`, `--format`, `--count`, `--ids-only`) shape
+  the output. No flag stands for any other key yet.
+- _Decided 2026-12-03 by the manager:_ a pending term (`?`, `?ti`) is the `incomplete_key` error in
+  the CLI. The WebUI shows a menu for it; a command line has none, and
+  dropping the term would search for less than was typed.
+
+### What is sent, and what is refused
+
+`GET /api/v1/search/sessions` serves `q`, read as plain words, and `agent`. `GET /api/v1/sessions/{id}/excerpt` serves
+`around`, read the same way.
+
+- The free-text words and URLs, one space apart in the order typed, are
+  sent as `q` (`around` for the excerpt). A URL goes as typed: today's hub
+  matches it as text, as FSA5 does.
+- An `agent:` filter with one value, not negated, is sent as `agent`. The
+  same value twice is one filter.
+- _Decided 2026-12-03 by the manager:_ every other operator is refused by the CLI with the code
+  `not_served`, naming the operator and its position, and the hub is not
+  asked: a scope key, any other filter key, `-agent:`, two different
+  `agent:` values, a time key, `sort:`, a quoted phrase and a `prefix*`. Dropping such
+  an operator would search for something other than what was asked; sending
+  it in `q` would too, because the hub reads `q` as plain words (a phrase
+  becomes its words, `flak*` the word `flak`); and filtering the hub's hits
+  on the client would pass for the backend while seeing only one page of
+  hits. When the hub learns an operator, it moves into the CLI's table of
+  what the hub serves (`HubCapabilities`), and nothing else changes.
+- A query whose only terms are served filters (`agent:codex` alone) is
+  `not_served` on that filter: the hub needs words to search.
+- `ah session show --around` takes plain words only; any operator is
+  `not_served` there.
+
+The CLI's codes, beside the parser's:
+
+| Code             | When                                                                |
+| ---------------- | ------------------------------------------------------------------- |
+| `not_served`     | An operator of the language that the hub does not serve yet (above) |
+| `incomplete_key` | A pending `?` term                                                  |
+| `missing_query`  | No term at all; no position                                         |
+| `request_failed` | The request failed (transport or server); no position               |
+
+### Output and exit status
+
+- _Decided 2026-12-03 by the manager:_ the machine-readable forms are `--format json` (one document)
+  and `--format jsonl` (a `hit` record per hit, then a `summary` record), each
+  carrying `schema_version` (1). A hit is the hub's hit
+  ([Federated-Session-Search.md](Federated-Session-Search.md) §5) with
+  `resume_command` added. Adding a field keeps the version; removing a field
+  or changing its meaning raises it. The fields are listed in
+  [CLI/search.md](CLI/search.md), "Session search output".
+- The hits are printed in the hub's order; the CLI never re-sorts or
+  re-ranks them. The default order is the shared ranking of the FTS5 store
+  that chat-history search and coding-session search both use, specified by
+  SDS30 (TODO: cite the SDS30 ranking section and its commit once it lands;
+  section pending). This spec defines no ranking of its own. A different
+  order is asked for only with the `sort:` key (below), never by a flag.
+- `score` is exposed as the hub gives it, and it is not comparable across
+  hubs or backends: SQLite and PostgreSQL rank over different candidate sets
+  and give the same hits different scores
+  (`../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org`). It is not
+  comparable across queries either.
+- _Decided 2026-12-03 by the manager:_ exit status 0 when the search found sessions, 3 when it found
+  none, 2 for a refused query or a misuse of the flags, 1 for a failed
+  request. 2 is clap's usage status, and 3 for "nothing found" is the
+  convention of `ah fleet`'s remedies; 1 stays every other `ah` failure.
+  `ah session show --around` exits 3 when nothing in the session matches.
+- `--count` prints the number of hits, `--ids-only` the session ids; under
+  `--format json|jsonl` each is one object. A count counts one response:
+  without `--limit` it asks for the hub's maximum (100), and `truncated`
+  says that more sessions were candidates.
+
+### Help and the resume hand-off
+
+- `ah search --help-query` prints the language: the grammar, the key table
+  generated from the catalogue (key, sigil, negation, value, description, in
+  `?` menu order), the constructs the language does not have, and examples
+  that the crate's tests parse (`ah_search_query::help`), then what the hub
+  serves today, read from the same table the CLI refuses by. Neither part
+  can drift from the parser.
+- The agents' one-page guide is
+  [`ah-lib/skills/Session-Search.md`](../ah-lib/skills/Session-Search.md).
+- Each hit carries the command that continues it (Fleet-Session-Archive.md
+  §5, FSA7): `ah session resume [--server <s>] <id> --agent <agent>` for a
+  Claude Code or Codex session the hub holds, `ah session resume --native
+<agent>:<id> --executor <node> --non-interactive --message '<next turn>'`
+  for a resumable native session found in place, and none for another
+  agent. The table prints it as a `resume:` line, the JSON forms as
+  `resume_command`, and `ah session show --around` as its last line. It never
+  carries a credential.
+- _Observed by:_ the unit tests of `session_search_query.rs` and
+  `ah_search_query::help`, and the CLI tests of
+  `crates/ah-cli/tests/session_search_server.rs` (refused queries with their
+  positions, `--help-query`, flag ≡ operator, each output form's fields,
+  `--count`, `--ids-only`, exit statuses, the resume command) against a real
+  server. The HSS3 operator test end to end waits for the backend.

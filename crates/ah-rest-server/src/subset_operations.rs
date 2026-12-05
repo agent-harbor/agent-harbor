@@ -97,6 +97,9 @@ impl AhSubsetOperations {
     /// directory) are applied after the scrub.
     fn command(&self, args: Vec<OsString>) -> Command {
         let mut command = Command::new(&self.ah);
+        // The child runs repository code (Git hooks, the finishing helper):
+        // only the allow-listed environment, then the scrub as before.
+        ah_core::server_secrets::allow_list_std(&mut command);
         ah_core::server_secrets::scrub_std(&mut command);
         command.args(args);
         for name in &self.env_removed {
@@ -463,6 +466,68 @@ mod tests {
                 "the child sees {name}'s value"
             );
         }
+        assert!(
+            environment.lines().any(|line| line == "AH_SUBSET_EXPLICIT=kept"),
+            "the caller's own setting reaches the child: {environment}"
+        );
+    }
+
+    /// The `ah` a subset runs gets only the allow-listed environment
+    /// (`server_secrets::allow_list_std`; the follow-up to the 2026-12-02
+    /// security issue): a real `env` started through the command sees an
+    /// ordinary `AH_*` setting and `PATH`, but not a host variable outside
+    /// the list, nor an `AH_*` name that only looks like a secret's (one no
+    /// list names yet). Revert check: without the allow-list it fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_ah_a_subset_runs_gets_only_the_allow_listed_environment() {
+        const PLANTED: &[(&str, &str)] = &[
+            ("AH_FUTURE_SECRET_TOKEN", "planted-future-token-5c2e"),
+            ("AH_SIGNING_PRIVATE_PEM", "planted-private-pem-5c2e"),
+            ("HUB_HOST_ONLY_SETTING", "planted-host-setting-5c2e"),
+            ("AH_SUBSET_PLAIN_SETTING", "plain-5c2e"),
+        ];
+        let previous: Vec<_> = PLANTED
+            .iter()
+            .map(|(name, _)| (*name, ah_proc_contain::server_secrets::var_os(name)))
+            .collect();
+        for (name, value) in PLANTED {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let output = AhSubsetOperations::new("env")
+            .with_env("AH_SUBSET_EXPLICIT", "kept")
+            .command(Vec::new())
+            .reliable_output();
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        let output = output.expect("run env through the subset's command");
+        let environment = String::from_utf8_lossy(&output.stdout);
+        let has =
+            |name: &str| environment.lines().any(|line| line.starts_with(&format!("{name}=")));
+        for name in [
+            "AH_FUTURE_SECRET_TOKEN",
+            "AH_SIGNING_PRIVATE_PEM",
+            "HUB_HOST_ONLY_SETTING",
+        ] {
+            assert!(
+                !has(name),
+                "the child gets only the allow-listed environment, not {name}: {environment}"
+            );
+        }
+        assert!(has("PATH"), "PATH reaches the child: {environment}");
+        assert!(
+            environment.lines().any(|line| line == "AH_SUBSET_PLAIN_SETTING=plain-5c2e"),
+            "an ordinary AH_* setting reaches the child: {environment}"
+        );
         assert!(
             environment.lines().any(|line| line == "AH_SUBSET_EXPLICIT=kept"),
             "the caller's own setting reaches the child: {environment}"

@@ -1181,6 +1181,12 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -2666,4 +2672,224 @@ async fn test_list_and_detail_agree_on_a_login_waits_source() {
         in_list.activity.awaiting_input_source.as_deref(),
         Some("login-req-1")
     );
+}
+
+/// Every wait that names a request carries it as the item's `requestId`
+/// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+/// daemon", "What an item carries"): a login request and an approval
+/// request as well as a question, so a card or a scheduler can answer the
+/// request it shows.
+#[test]
+fn a_login_or_approval_wait_carries_its_request() {
+    let login = WaitFold::of(&[SessionEvent::login_required(
+        "login-7",
+        "anthropic",
+        "claude",
+        at(10),
+    )]);
+    let waiting = login.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-7"));
+
+    let approval = WaitFold::of(&[SessionEvent::approval_required(
+        "approval-3",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    )]);
+    let waiting = approval.waiting().expect("an approval wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::ApprovalRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("approval-3"));
+
+    // A question that arrives while the login is pending does not take its
+    // place on the login item.
+    let both = WaitFold::of(&[
+        SessionEvent::login_required("login-8", "anthropic", "claude", at(10)),
+        question(11, "Rebase?"),
+    ]);
+    let waiting = both.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-8"));
+
+    // A question's request is kept, as before.
+    let asked = WaitFold::of(&[question(10, "Rebase?")]);
+    let waiting = asked.waiting().expect("a question");
+    assert!(waiting.request_id.is_some(), "{waiting:?}");
+}
+
+/// An ended turn carries the agent's last message of the turn, which the
+/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-AREQ2,
+/// `specs/REST-Service/API.md` § Inbox, `lastMessage`).
+#[test]
+fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
+    let said = |text: &str, offset| SessionEvent::thought(text.to_string(), None, at(offset));
+    let thinking = |text: &str, offset| {
+        SessionEvent::thought(
+            text.to_string(),
+            Some("session-file:thinking".to_string()),
+            at(offset),
+        )
+    };
+
+    // The last message the agent said, not its thinking after it.
+    let fold = WaitFold::of(&[
+        said("Looking at the tests.", 1),
+        said("Done: the branch is pushed.", 2),
+        thinking("Should I also update the docs?", 3),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::EndedTurn);
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: the branch is pushed.")
+    );
+
+    // A message of an earlier turn is not this turn's: the user's input
+    // started a new one.
+    let fold = WaitFold::of(&[
+        said("First turn's answer.", 1),
+        parked(2),
+        SessionEvent::user_input("Go on.".to_string(), "text", None, None, at(3)),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.last_message, None, "{waiting:?}");
+
+    // The final message recorded after the stop hook's park still reaches
+    // the ended turn; a message of only whitespace does not replace it.
+    let fold = WaitFold::of(&[
+        said("Working on it.", 1),
+        parked(2),
+        said("Done: all tests pass.", 3),
+        said("   ", 4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: all tests pass.")
+    );
+
+    // A long message is bounded, on a character boundary.
+    let long = "é".repeat(LAST_MESSAGE_MAX_CHARS + 50);
+    let fold = WaitFold::of(&[said(&long, 1), parked(2)]);
+    let kept = fold.waiting().expect("an ended turn").last_message.clone().expect("kept");
+    assert!(
+        kept.chars().count() <= LAST_MESSAGE_MAX_CHARS + 1,
+        "{}",
+        kept.chars().count()
+    );
+    assert!(kept.ends_with('…'), "marked as cut");
+}
+
+fn gate_park(offset: u64, request: &str, category: &str, summary: &str) -> SessionEvent {
+    SessionEvent::approval_required(request, category, summary, at(offset))
+}
+
+fn gate_decided(offset: u64, request: &str) -> SessionEvent {
+    SessionEvent::session_activity_observation(
+        GATE_DECIDED,
+        format!(r#"{{"request":"{request}"}}"#),
+        at(offset),
+    )
+}
+
+fn gate_ids(fold: &WaitFold) -> Vec<(ah_rest_api_contract::InboxSecurityGate, u64)> {
+    fold.gates().map(|gate| (gate.gate, gate.request_id)).collect()
+}
+
+/// A broker's park (an `approval_required` of category `sudo` or `egress`)
+/// is a gate beside the session's own wait, until its `ah.gate.decided`; a
+/// repeated park keeps the first, and a decision of an unknown request
+/// changes nothing (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_a_broker_park_is_a_gate_until_decided() {
+    use ah_rest_api_contract::InboxSecurityGate::{Egress, Sudo};
+    let mut fold = WaitFold::of(&[question(10, "Rebase?"), parked(11)]);
+    let own_wait = fold.waiting().cloned();
+
+    fold.apply(&gate_park(
+        12,
+        "sudo:7",
+        "sudo",
+        "systemctl  restart\n docker",
+    ));
+    fold.apply(&gate_park(13, "egress:2", "egress", "example.com:443"));
+    // Keyed by request id: `egress:2` sorts before `sudo:7`.
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2), (Sudo, 7)]);
+    let sudo = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate").clone();
+    assert_eq!(sudo.summary, "systemctl restart docker");
+    assert_eq!(sudo.since, time(12));
+    assert_eq!(
+        fold.waiting().cloned(),
+        own_wait,
+        "a gate is not the session's own wait"
+    );
+
+    fold.apply(&gate_park(20, "sudo:7", "sudo", "other"));
+    let again = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate");
+    assert_eq!(
+        (again.summary.as_str(), again.since),
+        ("systemctl restart docker", time(12))
+    );
+
+    fold.apply(&gate_decided(21, "sudo:99"));
+    assert_eq!(fold.gates().count(), 2);
+
+    fold.apply(&gate_decided(22, "sudo:7"));
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2)]);
+    assert_eq!(fold.waiting().cloned(), own_wait);
+}
+
+/// A broker lives as long as its launcher: a final status (a stop or an
+/// interruption included) or a later execution's start voids every gate it
+/// parked; a `session_resumed` within the execution (an answered question)
+/// and a running or paused status do not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_the_end_of_the_launcher_s_execution_voids_the_gates() {
+    for end in [
+        status(20, SessionStatus::Stopped),
+        status(20, SessionStatus::Interrupted),
+        status(20, SessionStatus::Completed),
+        status(20, SessionStatus::Resuming),
+        status(20, SessionStatus::Queued),
+    ] {
+        let events = vec![gate_park(10, "sudo:1", "sudo", "id"), end.clone()];
+        assert_eq!(WaitFold::of(&events).gates().count(), 0, "{end:?}");
+    }
+    for within in [
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(20)),
+        status(20, SessionStatus::Running),
+        status(20, SessionStatus::Paused),
+    ] {
+        let events = vec![
+            question(9, "Rebase?"),
+            gate_park(10, "egress:1", "egress", "a.example:443"),
+            within.clone(),
+        ];
+        assert_eq!(WaitFold::of(&events).gates().count(), 1, "{within:?}");
+    }
+}
+
+/// A gate's park and decision change the tracker's inbox, so they wake its
+/// stream, hydrated or not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_a_gate_park_or_decision_wakes_the_inbox() {
+    assert!(WaitFold::touches_gates(&gate_park(
+        1, "sudo:1", "sudo", "id"
+    )));
+    assert!(WaitFold::touches_gates(&gate_decided(2, "sudo:1")));
+    assert!(!WaitFold::touches_gates(&gate_park(1, "r", "budget", "x")));
+    assert!(!WaitFold::touches_gates(&parked(1)));
 }

@@ -59,12 +59,12 @@
 
 * Expected
 
-  Not specified. Proposed: the authentication mode is per listener, and
-  =none= applies only to a loopback =--admin-listen= socket; the main
-  listener then answers the admin routes only under a token mode, or not at
-  all. Alternatively, =none= with a non-loopback main listener is a start
-  failure rather than a warning. The mode table's "meant for a loopback
-  `--admin-listen`" becomes what the software enforces.
+  =specs/Remote-LLM-Proxy.md= § "Observability: the admin surface",
+  "Authentication, separate from session credentials" (amended
+  2026-12-04): =none= authenticates nothing on the =--admin-listen= socket
+  only, needs =--admin-listen= (without it, a start failure), and under it
+  the main listener answers the admin routes =404= =admin_surface_disabled=.
+  Under a token mode the routes stay on both listeners.
 
 * Evidence
 
@@ -81,6 +81,14 @@
   loopback-scrape configuration also exposes operational state on the
   public listener, guarded only by a log line. Kind =design=, severity
   =medium=.
+
+  2026-12-04: a second review (deep-think review of the remote-llm-proxy
+  cluster, batch r15d001) raised the same finding independently, and its
+  independent reader upheld it at =5aa3a10dad= (kind =design=, severity
+  =medium=): the spec said "The routes are served on the main listener too
+  whenever the mode is not `disabled`", and =warn_if_exposed= in
+  =crates/llm-api-proxy/src/admin.rs= still only logs. The spec now states
+  the per-listener rule under * Expected; the code is unchanged.
 
   Searched =issues/= at =8b3c12e15= for =admin-auth=, =admin-listen= and
   =warn_if_exposed=, and the names of deleted records. Related, different:

@@ -438,6 +438,17 @@ above does.
 | `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
 | `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
 
+Each hop to the database is protected on its own. PgBouncer reaches
+PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
+Unix socket or loopback, which `pgbouncer.listenAddress` (default
+`127.0.0.1`) gives. A non-loopback `pgbouncer.listenAddress` requires client
+TLS on the pool's own listener: a certificate and key for PgBouncer,
+`client_tls_sslmode = require` or stricter, and `hostssl` rules with
+`scram-sha-256` for the admitted networks in the pool's HBA file. The module
+refuses a non-loopback listener without them; PostgreSQL's
+`database.enableSSL` does not satisfy this, because it protects only
+PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
 #### Backup Options
 
 | Option                         | Type   | Default                 | Description                    |
@@ -467,6 +478,9 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
 
+postgres_exporter reads the database over the local Unix socket, never
+over TCP to another host.
+
 #### Streaming Replication
 
 With `replication.enable`, this instance is a streaming-replication primary
@@ -474,12 +488,26 @@ for the hosts in `replication.replicas`.
 
 Replication carries the WAL of every tenant, so it runs only over TLS.
 `replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
-for each replica is `hostssl replication <replicationUser> <host>/32
+for each replica is `hostssl replication <replicationUser> <address>
 scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+`<address>` is the replica's `host` in `pg_hba.conf` form: an IPv4 address
+with `/32`, an IPv6 address with `/128`, a CIDR as written, and a host name as
+written, with no mask.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
 
-Each listed replica has one physical replication slot, named after it. The
+The replication role's password comes from `replication.passwordFile`, which
+`replication.enable` requires. The setup unit fails when the file is missing,
+unreadable or empty. It runs every statement with `psql -X -v ON_ERROR_STOP=1`
+and passes the password as a psql variable (`ALTER ROLE ... PASSWORD :'pw'`),
+never spliced into the SQL text. It reports success only after an
+authenticated replication connection as the replication user
+(`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
+
+Each listed replica has one physical replication slot, named after it, so a
+replica's `name` is a valid slot name: lowercase letters, digits and
+underscores, at most 63 characters (`replica_01`). Evaluation fails, naming
+the replica, when it is not. The
 list is the set of slots the module owns: the setup unit creates the slot of
 every listed replica, records the names it created, and drops each recorded
 slot whose replica has left the list. It never drops a slot it did not create.
@@ -676,6 +704,13 @@ services.agent-harbor.access-point = {
 | `securityHeaders.xContentTypeOptions` | bool   | true     | Enable X-Content-Type-Options |
 | `securityHeaders.xXssProtection`      | bool   | true     | Enable X-XSS-Protection       |
 
+The load balancer sets no `Content-Security-Policy` on a proxied response, and
+no `X-Content-Security-Policy`, which current browsers do not enforce. The hub sets each
+route's policy itself (`crates/ah-rest-server/src/webui_assets.rs`, the badge,
+feedback and handoff-view handlers), and a browser enforces every policy a
+response carries, so a second one at the proxy would block what the route's
+own policy allows, such as the WebUI's inline hydration script.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description                      |
@@ -696,6 +731,16 @@ The firewall is not the boundary. A component bound to another address is
 exposed on purpose, and its operator puts authentication and TLS in front of
 it. The module's VM test asserts that no listener of the stack is bound to a
 non-loopback address in the default configuration.
+
+The module's dashboards and alert rules read the hub's request families,
+`ah_hub_http_requests_total{method,route,status_class}` and
+`ah_hub_http_request_duration_seconds` (`crates/ah-rest-server/src/perf.rs`).
+Every query aggregates explicitly; a legend never stands in for it. A ratio
+sums its numerator and its denominator over the same labels
+(`sum(rate(ah_hub_http_requests_total{status_class="5xx"}[5m])) / sum(rate(ah_hub_http_requests_total[5m]))`),
+so over no traffic it returns no series and its alert does not fire. A quantile
+sums its buckets by `le` before `histogram_quantile`. The VM test evaluates the
+error-rate rule over one `5xx` response in 1000 and asserts 0.001.
 
 ## Security Considerations
 

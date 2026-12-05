@@ -202,7 +202,7 @@ impl Host {
         )
         .await
         .unwrap();
-        ah_server::session_adoption::interrupt_persisted_running_sessions(
+        let interrupted = ah_server::session_adoption::interrupt_persisted_running_sessions(
             self.db.pool(),
             &tenant,
             Some(&self.recordings),
@@ -219,6 +219,10 @@ impl Host {
         )
         .with_reconnect_window(window)
         .with_live_runner_probe(Some(probe));
+        // The start marks its row pass's interruptions in the recordings
+        // before it accepts a recorder, as the daemon does at its commit
+        // point (`crates/ah-cli/src/daemon/runtime.rs`).
+        aggregator.mark_sessions_interrupted_by_startup(&interrupted).await;
         aggregator.spawn_startup_stale_recording_reconciliation();
         self.serve(aggregator)
     }
@@ -412,6 +416,47 @@ async fn a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects() 
             "{session_id}'s recording keeps the interruption and reads running again"
         );
     }
+}
+
+/// G7 (high-mem-server, 2026-12-04): a session launched just before the
+/// daemon started has its row but no recording yet, so the start's pass over
+/// the rows interrupts it (no recording awaits a recorder). Its recorder then
+/// registers: the session reads `running` again, in its row (no end) and in
+/// its recording, because the start marked that interruption as its own.
+/// Before G7 nothing marked it, and the session stayed interrupted while its
+/// agent ran on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_the_start_interrupted_before_its_recording_existed_runs_again_when_its_recorder_registers()
+ {
+    let mut log = TestLog::new("interrupted-before-recording");
+    let host = Host::new().await;
+    let session_id = "sess-launched-as-the-daemon-started";
+    let record = SessionRecord::new(session_id, "running", "2026-11-03T06:00:00Z");
+    host.sessions().insert(&record).await.unwrap();
+    assert!(!events_ahr_path(&host.recordings, session_id).exists());
+
+    let daemon = host.restart_daemon(Duration::from_millis(300)).await;
+    assert_eq!(host.row(session_id).await.0, "interrupted");
+    assert_eq!(
+        host.statuses(session_id),
+        vec![SessionStatus::Interrupted],
+        "the start recorded its interruption, marked as its own"
+    );
+
+    let _producer = event_producer_reconnects(&daemon.socket, session_id).await;
+    let revived = wait_until(Duration::from_secs(10), || async {
+        host.row(session_id).await == ("running".to_string(), None)
+    })
+    .await;
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!("statuses={statuses:?} row={row:?}"));
+    assert!(revived, "the row is running with no end again: {row:?}");
+    assert_eq!(
+        statuses.last(),
+        Some(&SessionStatus::Running),
+        "{statuses:?}"
+    );
 }
 
 /// A live recorder's control link is back within its reconnect backoff,

@@ -197,8 +197,9 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
-/// tokens, device revocations, registrations and usage bindings
-/// (`20261118000100_llm_proxy_usage_bindings`): their routes are mounted on
+/// tokens, device revocations, registrations, usage bindings
+/// (`20261118000100_llm_proxy_usage_bindings`) and stored usage records
+/// (`20261204001000_llm_proxy_usage_records`): their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the claim authority's
 /// claims of credential pool members
 /// (`20261119000300_credential_pool_claims`), which only the claim owner, a
@@ -252,7 +253,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -265,6 +266,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
     "llm_proxy_usage_bindings",
+    "llm_proxy_usage_records",
     "credential_pool_claims",
     "account_limit_windows",
     "account_limit_observations",
@@ -300,6 +302,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
@@ -308,7 +311,16 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 55] = [
     "vcs_forge_lookups",
     "extension_owner_grants",
     "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes (`UNSERVED_TENANTLESS_TABLES` in `crates/ah-migrate/src/lib.rs`):
+/// no role but the owner may hold any table or column privilege on them
+/// ([`validate_real_hosted_unserved_tenantless_relation`]). The GitHub-Channel
+/// webhook delivery claims (FHA-M4) are claimed before any organization is
+/// known, so they have no tenant column to floor.
+const REAL_HOSTED_UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// Exact effective request privileges on `share_grants`, sorted and
 /// comma-separated. The owner's mint/list/revoke run in the signed tenant
@@ -2480,6 +2492,12 @@ async fn validate_real_hosted_session_delivery_posture(
         .await?;
     }
 
+    // Tenant-less relations no hosted path reads or writes: any grant back to
+    // a serving role (or PUBLIC) would expose every organization's rows.
+    for unserved_table in REAL_HOSTED_UNSERVED_TENANTLESS_TABLES {
+        validate_real_hosted_unserved_tenantless_relation(pool, unserved_table).await?;
+    }
+
     // `share_grants` holds live permalink capability tokens. The same forced
     // floor, plus the SELECT-only policy and SELECT grant through which the
     // resolver's NOLOGIN owner reads it, and the resolver's own hardening.
@@ -3893,6 +3911,55 @@ const LOGIN_REQUESTS_OWNER_ACCESS: OwnerAccess<'static> = OwnerAccess {
 /// column ACL is precisely those entries, each held directly and without
 /// grant option by the request role, and no other role holds any column
 /// privilege.
+/// Assert that no role but `table`'s owner holds any table or column
+/// privilege on it: the posture `ah-migrate` converges for the
+/// [`REAL_HOSTED_UNSERVED_TENANTLESS_TABLES`]. A relation without a tenant
+/// column has no row floor, so any grant would expose every organization's
+/// rows; a missing relation is refused too, since the migrations create it.
+async fn validate_real_hosted_unserved_tenantless_relation(
+    pool: &sqlx::AnyPool,
+    table: &str,
+) -> Result<()> {
+    let refuse = |detail: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+        )
+    };
+    let grantees: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(DISTINCT grantee.name, ',' ORDER BY grantee.name), '') \
+         FROM pg_catalog.pg_class relation \
+         LEFT JOIN LATERAL ( \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END AS name \
+           FROM aclexplode(COALESCE(relation.relacl, \
+                                    acldefault('r', relation.relowner))) privilege \
+           WHERE privilege.grantee <> relation.relowner \
+           UNION \
+           SELECT CASE WHEN privilege.grantee = 0 THEN 'PUBLIC' \
+                       ELSE pg_catalog.pg_get_userbyid(privilege.grantee)::text END \
+           FROM pg_catalog.pg_attribute attribute \
+           CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+           WHERE attribute.attrelid = relation.oid \
+             AND privilege.grantee <> relation.relowner \
+         ) grantee ON true \
+         WHERE relation.oid = to_regclass('public.' || quote_ident($1)) \
+         GROUP BY relation.oid",
+    )
+    .bind(table)
+    .fetch_optional(pool)
+    .await
+    .with_context(|| format!("inspect the grants on {table}"))?;
+    let Some(grantees) = grantees else {
+        return Err(refuse("the relation does not exist".to_string()));
+    };
+    if !grantees.is_empty() {
+        return Err(refuse(format!(
+            "[{grantees}] hold privileges on it, expected none but the owner"
+        )));
+    }
+    Ok(())
+}
+
 async fn validate_real_hosted_signed_request_tenant_relation(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
@@ -4450,7 +4517,7 @@ async fn validate_real_hosted_badge_relation(
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
 ///
-/// The role must also hold nothing outside the five badge relations
+/// The role must also hold nothing outside the badge relations
 /// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
 /// column privilege on any other relation, in any schema, and no default
 /// privilege that would grant it one on a relation created later. Every
@@ -5469,6 +5536,17 @@ impl DefaultServerDependencies {
         // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
         // shares this setting.
         let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
+        // So is the durable record of deleted sessions (`session_deletions`,
+        // also an unserved tenant table): read back here, so a session this
+        // server deleted stays deleted across restarts.
+        let session_store = if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .context("reading the record of deleted sessions")?;
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        };
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -6221,9 +6299,11 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_exporters: Arc::default(),
             ui_auth,
             data_access,
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),

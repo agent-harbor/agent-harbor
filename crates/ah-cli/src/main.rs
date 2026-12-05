@@ -410,6 +410,28 @@ fn main() -> Result<()> {
             }
             std::process::exit(failed.exit_status());
         }
+        // A refused sandbox selection or resolution exits 2, naming the key,
+        // the flag or layer, and the profile (`specs/CLI/sandbox.md` § Sandbox
+        // Profile Selection).
+        if let Some(refused) =
+            error.downcast_ref::<ah_cli::sandbox_selection::SandboxSelectionRefused>()
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {refused}");
+            std::process::exit(ah_cli::sandbox_selection::SandboxSelectionRefused::EXIT_STATUS);
+        }
+        // `ah search --sessions` and `ah session show --around` end with the
+        // statuses of specs/CLI/search.md § "Exit status": 3 for no hits, 2
+        // for a refused query, 1 for a failed request they already reported
+        // as JSON. They printed their output; only a message is left.
+        if let Some(exit) = error.downcast_ref::<ah_cli::session_search_cmd::SessionSearchExit>() {
+            use std::io::Write as _;
+            if let Some(message) = &exit.message {
+                let _ = writeln!(std::io::stderr(), "Error: {message}");
+            }
+            let _ = std::io::stdout().flush();
+            std::process::exit(exit.status);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -1296,11 +1318,20 @@ async fn run() -> Result<()> {
             args.run(&repo_root, &config_result.config, &ah_lib).await
         }
         Some(Commands::Design(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Sandbox(ref args)) if ah_cli::sandbox_jobs::wants_daemon(args) => {
-            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
+        // `--print-sandbox-spec` answers before anything is launched, the
+        // daemon route included. The spec resolves against the layers of the
+        // repository the command runs in (`--repo`, else the current one).
+        Some(Commands::Sandbox(ref args))
+            if args.selection.print_sandbox_spec || !ah_cli::sandbox_jobs::wants_daemon(args) =>
+        {
+            let effective = ah_cli::sandbox_selection::load_effective_config_with(
+                cli.repo.as_deref().map(std::path::Path::new),
+                cli.config.as_deref(),
+            )?;
+            args.clone().run(cli.fs_snapshots, &effective).await
         }
         Some(Commands::Sandbox(ref args)) => {
-            args.clone().run(cli.fs_snapshots, config_result.config.sandbox()).await
+            ah_cli::sandbox_jobs::run_via_daemon(args, &config_result.config).await
         }
         Some(Commands::ShowSandboxExecution(args)) => args.run().await,
         Some(Commands::Tui(args)) => {
@@ -1314,7 +1345,9 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
         Some(Commands::Onboard(args)) => args.run(&config_result).await,
-        Some(Commands::Open(args)) => args.run(&config_result.config).await,
+        Some(Commands::Open(args)) => {
+            args.run(&config_result.config, &config_result.resolved_json).await
+        }
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => match args.run(&config_result).await {
@@ -1358,6 +1391,9 @@ async fn run() -> Result<()> {
         },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
+        Some(Commands::AgentConfig(args)) => {
+            args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
+        }
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,

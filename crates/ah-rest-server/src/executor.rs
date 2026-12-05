@@ -161,6 +161,11 @@ fn records_a_resume(event: &SessionEvent) -> bool {
     }
 }
 
+/// How long a resume waits for a finished launch to be swept from
+/// `running_tasks` before reading it as still running: several runs of the
+/// once-a-second sweep.
+const FINISHED_LAUNCH_SWEEP_WAIT: Duration = Duration::from_secs(10);
+
 /// Request cooperative retirement and join it.
 ///
 /// Awaiting an [`AgentProcessHandle`] resolves only after its owner has
@@ -741,11 +746,21 @@ enum LaunchLayer4BuildOutcome {
 /// the session there with the launcher defaults. The server-owned
 /// `ah.launch.*` / `ah.workspace.*` labels describe THIS daemon's launch and
 /// workspace and are not forwarded (the target would refuse them anyway).
+///
+/// `extensions` is the Extension selection stored with the session
+/// ([`stored_task_extensions_request`]). It is delivered unresolved as the
+/// target's `extensions`, which the target server resolves at its own launch, so
+/// the task is never started there without it (Department SaaS Connectors
+/// M8; platform TPWI § "Department SaaS connector hosts through the out-of-uid
+/// broker", rule 11, decision 13). A selection whose serialized `extensions` is
+/// over 1 MiB refuses the hand-off before anything is sent (decision 20;
+/// [`ah_extensions::handoff::remote_rest_handoff_extensions`]).
 fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
     origin: Option<ah_rest_api_contract::ChannelOrigin>,
     under_launch_envelope: bool,
+    extensions: Option<&ah_rest_api_contract::ExtensionsRequest>,
 ) -> Result<CreateTaskRequest> {
     if under_launch_envelope {
         anyhow::bail!(
@@ -765,6 +780,15 @@ fn remote_rest_create_task_request_for_session(
             session.id
         );
     }
+    // The refusal is folded into the error's own message rather than wrapped
+    // as a context layer: the session's recorded failure is the error's
+    // `Display` (`record_remote_rest_dispatch_error`), which prints only the
+    // outermost layer, so a `session …` context would hide the reason.
+    let extensions = ah_extensions::handoff::remote_rest_handoff_extensions(
+        &format!("the remote REST target for workspace '{target_workspace_identity}'"),
+        extensions,
+    )
+    .map_err(|refusal| anyhow::anyhow!("session {}: {refusal}", session.id))?;
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -812,7 +836,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extensions: None,
+        extensions,
         manager: None,
         labels: session
             .task
@@ -1118,6 +1142,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
     }
 }
 
@@ -1126,12 +1151,22 @@ fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
         || session.agent.agent.software.has_direct_launcher()
 }
 
+/// Whether a session's task asked to run without a sandbox:
+/// `sandbox.profile = "disabled"`, the one way a REST caller that needs the
+/// host says so. A task with no `sandbox` runs under the launcher's default
+/// profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile Selection and
+/// Shared Flags, decided 2026-12-01; `specs/REST-Service/API.md`, `sandbox`).
+fn session_requests_no_sandbox(session: &Session) -> bool {
+    session.sandbox.as_ref().and_then(|config| config.profile.as_deref())
+        == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE)
+}
+
 /// The `ah.sandbox_type` of a session launched on this host: the host's
-/// local sandbox when the session asked for one, `unrestricted` otherwise
+/// local sandbox unless the session asked for none, `unrestricted` then
 /// (`specs/OpenTelemetry-Observability-Export.md`, the session context
 /// attribute table).
 fn session_sandbox_type(session: &Session) -> &'static str {
-    if session.sandbox.is_none() {
+    if session_requests_no_sandbox(session) {
         "unrestricted"
     } else if cfg!(target_os = "macos") {
         "macos-seatbelt"
@@ -1142,7 +1177,14 @@ fn session_sandbox_type(session: &Session) -> &'static str {
     }
 }
 
+/// The launcher flags of a session's sandbox request. No `sandbox` selects
+/// nothing, so the launcher resolves its default (`local`); a request naming
+/// `disabled` is `--no-sandbox` alone, since nothing else in it can apply to
+/// an unsandboxed launch.
 fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
+    if session_requests_no_sandbox(session) {
+        return vec!["--no-sandbox".to_string()];
+    }
     let Some(ref sandbox_config) = session.sandbox else {
         return Vec::new();
     };
@@ -2969,71 +3011,19 @@ impl TaskExecutor {
         }
     }
 
-    /// The configuration scope of `session` (its organization, team,
-    /// workspace and repository), defaulting to its organization alone when
-    /// the scope cannot be read.
+    /// The configuration scope of `session` ([`crate::session_otel::session_scope`]).
     async fn session_scope(&self, session: &Session) -> ah_local_db::SessionConfigScope {
-        let org_id = session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        match crate::config::session_config_scope(&self.db, &org_id, &session.id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
-                org_id,
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-        }
+        crate::session_otel::session_scope(&self.db, session).await
     }
 
-    /// The `[telemetry.otel]` table of `session`'s own configuration — its
-    /// organization's and team's database layers over the file layers of its
-    /// workspace (`resolve_session_config`), their `enforced` pins applied,
-    /// and the export settings honoured only from trusted layers (M6) —
-    /// when one is set. `Err`: the configuration cannot be resolved or the
-    /// table does not deserialize (the reason).
+    /// The `[telemetry.otel]` table of `session`'s own configuration
+    /// ([`crate::session_otel::session_otel_table`]).
     async fn session_otel_table(
         &self,
         session: &Session,
         scope: &ah_local_db::SessionConfigScope,
     ) -> Result<Option<ah_config_types::telemetry::OtelConfig>, String> {
-        let workspace = (!session.workspace.mount_path.is_empty())
-            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-        let paths = config_core::paths::discover_paths(workspace.as_deref());
-        crate::config::resolve_session_config(
-            &self.db,
-            &crate::config::DbLayerSelectors::for_session(scope),
-            &paths,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            // OpenTelemetry M6: the loader kept the repository's export
-            // settings out of the table (`config_core::otel_floor`); say
-            // which, per session, naming keys and never values.
-            if !resolved.otel_floor.is_empty() {
-                let keys: Vec<&str> =
-                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
-                warn!(
-                    session_id = %session.id,
-                    ?keys,
-                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
-                     trusted layer chooses where telemetry is exported and which credentials it \
-                     sends"
-                );
-            }
-            resolved
-                .json
-                .get("telemetry")
-                .and_then(|telemetry| telemetry.get("otel"))
-                .cloned()
-                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
+        crate::session_otel::session_otel_table(&self.db, session, scope).await
     }
 
     /// Emit the `ah.campaign` span of the campaign `session_id` is the root
@@ -4081,8 +4071,21 @@ impl TaskExecutor {
                 resuming.remove(&reserved_session_id);
             }
         });
-        if self.running_tasks.read().await.contains_key(session_id) {
-            anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+        // A launch that has finished stays listed until the once-a-second
+        // sweep (`cleanup_completed_tasks`) joins and removes it, while the
+        // session already reads its end. A follow-up's resume waits for that
+        // removal instead of reading the launch as running (Note 764,
+        // finding (2)); a launch that still runs refuses it.
+        let deadline = tokio::time::Instant::now() + FINISHED_LAUNCH_SWEEP_WAIT;
+        loop {
+            let finished = match self.running_tasks.read().await.get(session_id) {
+                None => break,
+                Some(launch) => launch.is_finished(),
+            };
+            if !finished || tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(reservation)
     }
@@ -5319,11 +5322,14 @@ impl TaskExecutor {
         session_id: &str,
         answer: &str,
     ) -> anyhow::Result<()> {
-        self.deliver_terminal_control(
-            session_id,
-            TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec()),
-        )
-        .await
+        // An ACP session holds its permission requests and takes their
+        // answers over its turn-control link; any other session's question is
+        // its recorder's.
+        let frame = TaskManagerMessage::DeliverQuestionAnswer(answer.as_bytes().to_vec());
+        if self.turn_controls.send(session_id, frame.clone()).await {
+            return Ok(());
+        }
+        self.deliver_terminal_control(session_id, frame).await
     }
 
     /// Interrupt `session_id`'s current turn and keep the session
@@ -7148,18 +7154,10 @@ impl TaskExecutor {
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
         //
-        // Launcher commands (ah codex, ah claude, ah acp client, …) have sandbox
-        // enabled by default. `get_agent_command` adds `--no-sandbox` as a baseline.
-        // When sandbox IS requested, we omit `--sandbox` (launchers don't accept it
-        // as a flag — they use `--no-sandbox` to disable instead) and instead strip
-        // the `--no-sandbox` from the base command via a special `__enable_sandbox`
-        // marker that `spawn_agent_process_with_env` processes.
-        //
-        // For `ah agent start` (legacy path), sandbox is off by default so we need
-        // the explicit `--sandbox` flag.
-        // Does this agent use launcher-style sandbox semantics (on by default)?
-        // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
-        // have sandbox enabled by default and use --no-sandbox to disable.
+        // `get_agent_command` selects no sandbox profile, so the launcher's
+        // resolver picks its default (`local`) for a task with no `sandbox`;
+        // a task naming `sandbox.profile = "disabled"` gets `--no-sandbox`
+        // (`sandbox_extra_cli_args_for_session`).
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         extra_cli_args.extend(account_choice_cli_args(&internal_session.session)?);
@@ -7792,12 +7790,32 @@ impl TaskExecutor {
                 return Err(error);
             }
         };
-        let target_request = match remote_rest_create_task_request_for_session(
-            &internal_session.session,
-            &target_workspace_identity,
-            origin,
-            under_launch_envelope,
-        ) {
+        // Decision 18 (platform TPWI rule 11; DSC M8 decision D2): a session
+        // under a third-party grant is not handed off to a remote REST
+        // target, which could not authenticate the grant and would treat the
+        // session as trusted. Read from this process's grant marker, the input
+        // of every other launch-time refusal of a third-party session here
+        // (`refuse_unlaunchable_connector_set`), and checked before the
+        // request is built or anything is sent. The session's stored
+        // Extension selection is read next: one that cannot be read refuses
+        // the hand-off rather than sending the task without it.
+        let target_request =
+            ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
+                ah_config_types::session_trust::third_party_grant_presence_from_env(),
+                &target_rest_url,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|()| stored_task_extensions_request(internal_session, session_id))
+            .and_then(|extensions| {
+                remote_rest_create_task_request_for_session(
+                    &internal_session.session,
+                    &target_workspace_identity,
+                    origin,
+                    under_launch_envelope,
+                    extensions.as_ref(),
+                )
+            });
+        let target_request = match target_request {
             Ok(request) => request,
             Err(error) => {
                 self.fail_task_start_after_workspace_error(
@@ -11172,21 +11190,27 @@ impl TurnControls {
         let (sender, mut frames) = mpsc::unbounded_channel();
         self.links.lock().await.insert(session_id.clone(), (id, sender));
         let (mut reader, mut writer) = tokio::io::split(stream);
-        loop {
-            tokio::select! {
-                frame = frames.recv() => match frame {
-                    Some(frame) => {
-                        if frame.write_to(&mut writer).await.is_err() {
+        // The echo of the registration tells the client this task manager
+        // serves the link (`ah_agents::turn_control::connect`): only then does
+        // it hold the agent's permission requests for answers sent here.
+        let echo = TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec());
+        if echo.write_to(&mut writer).await.is_ok() {
+            loop {
+                tokio::select! {
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if frame.write_to(&mut writer).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    // The client sends nothing after its opener: a read that ends
+                    // is the link closing.
+                    read = TaskManagerMessage::read_from(&mut reader) => {
+                        if read.is_err() {
                             break;
                         }
-                    }
-                    None => break,
-                },
-                // The client sends nothing after its opener: a read that ends
-                // is the link closing.
-                read = TaskManagerMessage::read_from(&mut reader) => {
-                    if read.is_err() {
-                        break;
                     }
                 }
             }

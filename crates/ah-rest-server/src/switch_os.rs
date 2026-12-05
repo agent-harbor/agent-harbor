@@ -90,9 +90,10 @@
 //!
 //! # Account affinity (`RAR4`, `RAR-AREQ6`)
 //!
-//! Before confirmation the orchestrator reads the session's durable account
-//! affinity (`SessionRecord.associated_account`, its policy and
-//! `history_exposed_repositories`), asks the [`TargetAccountPortability`] seam
+//! Before confirmation the orchestrator reads the session's account handoff
+//! from the history it holds (the last `SessionAccountHandoff` the flushed
+//! recording carries, FM2 Spec Changes record 20; the session row's affinity
+//! for a recording that carries none), asks the [`TargetAccountPortability`] seam
 //! how each account's credential can reach the target executor, and runs
 //! [`ah_rest_api_contract::plan_switch_os_account`]. A `HostBound` associated
 //! account refuses the migration **before step 3** (the session stays on its
@@ -771,12 +772,27 @@ impl SwitchOsOrchestrator {
         })
     }
 
-    /// The session's durable account affinity as a handoff (`RAR4`). A
-    /// session without a durable row (a locally launched one) has none.
+    /// The session's account handoff (`RAR4`): the one its flushed recording
+    /// carries, else, for a recording that carries none, its durable row's
+    /// affinity. A session without either (a locally launched one) has none.
     async fn recorded_handoff(
         &self,
         session_id: &str,
     ) -> Result<SwitchOsAccountHandoff, SwitchOsError> {
+        // FM2 Spec Changes record 20 (`specs/Session-Leadership-Migration.md`
+        // § Migration Flow, steps 1 and 6): the handoff the flushed recording
+        // carries, read from the same held history the confirmation gate
+        // checked.
+        let held = self
+            .session_store
+            .get_session_events(session_id)
+            .await
+            .map_err(|e| SwitchOsError::Record(e.to_string()))?;
+        if let Some(handoff) = ah_rest_api_contract::replay_account_handoff(&held) {
+            return Ok(handoff);
+        }
+        // A recording written before the recording carried the handoff: the
+        // session row, as before record 20 (the spec leaves this case open).
         let store = ah_local_db::SessionStore::new(&self.pool, &self.tenant);
         let affinity = store
             .account_affinity(session_id)

@@ -650,7 +650,46 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   serve, and any other failure of the retry is reported as an unknown
   outcome, not as nothing started. A refusal code the CLI does not know is
   treated as `ambiguous`: only the codes listed above as starting nothing
-  may be reported so.
+  may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
+  resolves from its environment and configuration as well as from a flag is
+  not dropped silently either, since the daemon's task sees neither. A grant
+  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
+  before anything starts, as `--auto-answer` does (the review found it was
+  dropped, so the session ran without the question automation the launch
+  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  reported by the warning every launch that cannot store its priority prints
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
+  and the session is created at the default level (pending the operator's
+  review). _Clarification (Sandbox Profiles SBP-M3, 2026-12-05):_ the
+  launch's sandbox is the one it resolves from its flags, `AH_SANDBOX_PROFILE`
+  and the `AH_SANDBOX_*` overrides, and its configuration's `sandbox.profile`
+  and `[sandbox]` keys, since a profile selected by the configuration or the
+  environment applies ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
+  The daemon's task sees neither, and its REST `sandbox` honours only
+  nothing (the agent's command resolves `local`) and
+  `profile = "disabled"` ([REST-Service/API.md](REST-Service/API.md),
+  `sandbox`), so the CLI carries what the task can express and refuses the
+  rest: a launch that resolved `disabled` (from `--no-sandbox`, a native
+  bypass flag, `AH_SANDBOX_PROFILE` or `sandbox.profile`) asks for
+  `sandbox.profile = "disabled"`; one whose spec is exactly the built-in
+  `local` with nothing changing it asks for a sandbox with no settings; any
+  other spec (another profile, or `local` changed by a `[sandbox]` key or an
+  `AH_SANDBOX_*` variable) is refused before anything starts, naming the
+  profile and whether it came from the environment or the configuration.
+  The agent is never run under another sandbox than the launch resolved.
+  Before this a supervised launch sent no `sandbox` for `--no-sandbox`
+  (which the daemon then ran under `local`) and a plain sandbox for every
+  other resolution, dropping a configured or environment profile. Closing
+  the viewer's terminal ends only the viewer: the runner,
+  its agent and the `live` obligation keep running, and `ah session attach`
+  reattaches to the same execution
+  ([Live-Upgrades.md](Live-Upgrades.md) OD-1). As built, the daemon runs the
+  request's task single-turn and without a terminal: a session created from
+  a task keeps no output configuration, so its agent is launched
+  non-interactive (Claude with `--print`) and no keystroke a viewer sends
+  reaches it. Whether a supervised direct launch is to be an interactive
+  terminal session, and how the request then carries that, is an open
+  question for the operator (milestone M4, deliverable 2).
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
