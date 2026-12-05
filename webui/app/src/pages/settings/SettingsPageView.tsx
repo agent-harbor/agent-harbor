@@ -77,6 +77,7 @@ import { SESSION_CARD_SURFACE } from '@agent-harbor/webui-shared/components/task
 import { ThisDeviceNotifications } from '../../components/settings/ThisDeviceNotifications';
 import { createThisDeviceVM } from '../../lib/push/push-devices';
 import { SETTINGS_TABS as TABS, type SettingsPageVM } from './settings-page-vm';
+import { CallsSettings } from '../../components/settings/CallsSettings';
 import type { SettingsServices } from './services';
 
 /** The page's services, for the panels below the View (one page, one set). */
@@ -266,6 +267,9 @@ export function SettingsPageView(props: { vm: SettingsPageVM }): JSX.Element {
           </Show>
           <Show when={activeTab() === 'voice'}>
             <VoiceSettings />
+          </Show>
+          <Show when={activeTab() === 'calls'}>
+            <CallsSettings />
           </Show>
           <Show when={activeTab() === 'notifications'}>
             <NotificationsSettings />

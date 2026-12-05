@@ -3511,6 +3511,90 @@ fn recording_backend_for(
     RecordingBackend::FullRecorder
 }
 
+/// The recorder's side of a recorded foreground launch's stop-signal
+/// hand-over (`ah_tui::record::StopSignalHandover`), run once the recorder's
+/// own `SIGINT`/`SIGTERM`/`SIGHUP` handling is installed: take the launch's
+/// handling over, so it no longer settles the row and ends the process, and
+/// raise again any stop signal it received but had not acted on (the
+/// hand-over request wins a tie with a signal), which the recorder's handling
+/// now receives and acts on as its own. Nothing to do off Unix.
+async fn take_over_launch_stop_signals(
+    stop_signals: crate::agent::launch_wait::AdoptedStopSignals,
+) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let Some(mut handed) = stop_signals.take().await else {
+            return;
+        };
+        while let Ok(received) = handed.signals.try_recv() {
+            tracing::info!(
+                signal = received.signal,
+                "a stop signal reached the launch as its recorder took the handling over; \
+                 raising it again for the recorder"
+            );
+            // SAFETY: raise(3) on this process; the recorder's handlers for
+            // these signals are installed, so it does not end by them.
+            unsafe {
+                libc::raise(received.signal);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stop_signals.take().await;
+    }
+}
+
+/// `AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL`: a debug-build-only
+/// seam for the test of a stop signal that reaches a recorded foreground
+/// launch after it registered its session row and before its recorder
+/// handles stop signals (G5, `crates/ah-cli/tests/session_handles_launch.rs`
+/// `g5_a_foreground_launch_signalled_before_its_recorder_handles_signals_frees_its_name`).
+/// In a test launch that window lasts milliseconds. Set to a path, the launch
+/// notes that it holds (it creates `<path>.held`) and waits for `<path>` to
+/// exist, polling asynchronously so the stop-signal handling runs meanwhile;
+/// a test that never releases it still ends after
+/// [`HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND`]. A release build never reads
+/// it.
+#[cfg(debug_assertions)]
+const HOLD_AFTER_FOREGROUND_REGISTRATION_ENV: &str =
+    "AH_TEST_HOLD_AFTER_FOREGROUND_REGISTRATION_UNTIL";
+
+/// See [`HOLD_AFTER_FOREGROUND_REGISTRATION_ENV`].
+#[cfg(debug_assertions)]
+const HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Hold a recorded foreground launch right after its row is registered when
+/// a test asks for it ([`HOLD_AFTER_FOREGROUND_REGISTRATION_ENV`]); nothing
+/// otherwise.
+async fn hold_after_foreground_registration_for_tests() {
+    #[cfg(debug_assertions)]
+    {
+        let Some(release) = std::env::var_os(HOLD_AFTER_FOREGROUND_REGISTRATION_ENV) else {
+            return;
+        };
+        let release = std::path::PathBuf::from(release);
+        let held = {
+            let mut held = release.clone().into_os_string();
+            held.push(".held");
+            std::path::PathBuf::from(held)
+        };
+        if let Err(error) = std::fs::write(&held, b"") {
+            tracing::warn!(%error, marker = %held.display(), "could not mark the test hold");
+        }
+        tracing::warn!(
+            release = %release.display(),
+            "holding the launch after its row's registration, for a test \
+             ({HOLD_AFTER_FOREGROUND_REGISTRATION_ENV})"
+        );
+        let deadline = tokio::time::Instant::now() + HOLD_AFTER_FOREGROUND_REGISTRATION_BOUND;
+        while !release.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
 /// Preserve the current direct-launcher ownership boundary explicitly: the
 /// invoking `ah <agent>` process awaits the recorded child's lifetime and
 /// returns its result, so the launcher never returns while the recorded child
@@ -4487,6 +4571,7 @@ impl AgentLaunch {
             // Set below, from the foreground registration's daemon start.
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             // The live viewer's version item and popup name this binary's
             // version (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ12).
             ah_version: Some(crate::version::long_version_string()),
@@ -4694,6 +4779,23 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
+            // From before the row exists until the recorder handles stop
+            // signals itself, a stop signal must not end this launch by its
+            // default action and leave the row `running` with no process,
+            // holding its `--name` (G5, 2026-12-04; SH-AREQ5 counts every
+            // non-terminal holder as live). The handling settles the row as
+            // the signal reads (`interrupted` for SIGTERM/SIGHUP, `stopped`
+            // for SIGINT, NI-OD5) and ends the launch by the signal, as an
+            // unrecorded launch does (`session_priority`).
+            let pending = crate::agent::launch_wait::PendingStopSignals::install()
+                .map_err(|error| {
+                    tracing::warn!(
+                        "could not handle stop signals before registering the session row; \
+                         one that arrives before the recorder handles them leaves the row to \
+                         the daemon's startup sweep: {error}"
+                    );
+                })
+                .ok();
             // This launch settles its row through the registration's own
             // handle, so it starts its agent without waiting out the whole
             // Git baseline of a large workspace (#672).
@@ -4704,6 +4806,20 @@ impl AgentLaunch {
                 record_args.task_manager_socket.is_some(),
             )
             .await?;
+            let stop_signals = pending.map(|pending| {
+                pending.watch(registration.sessions().map(|sessions| {
+                    crate::session_priority::AdoptedRowLocation::of_registered_row(
+                        sessions,
+                        &session_id,
+                    )
+                }))
+            });
+            if let Some(stop_signals) = stop_signals {
+                record_args.stop_signal_handover = ah_tui::record::StopSignalHandover::new(
+                    take_over_launch_stop_signals(stop_signals),
+                );
+            }
+            hold_after_foreground_registration_for_tests().await;
             // The daemon this launch just failed to start is the one the
             // recorder would dial next; tell it so, rather than have the
             // launch wait for the same failing discovery twice.

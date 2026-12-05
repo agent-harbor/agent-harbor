@@ -183,9 +183,13 @@ pub struct SwitchOsResponse {
     pub target_account: Option<SwitchOsTargetAccount>,
 }
 
-/// The account-affinity part of a `switch-os` handoff: what the target
-/// executor must preserve (`specs/Credentials-Management.md` § Executor
-/// Migration).
+/// A session's **account handoff**: its account and provider, its effective
+/// allowed providers and accounts, and its exposure record. The session's
+/// recording carries it ([`crate::SessionEvent::SessionAccountHandoff`]), a
+/// `switch-os` target binds the one the flushed recording carries, and a seed
+/// takes it from the recording it imports (`specs/Credentials-Management.md`
+/// § Durable Persistence and Lifecycle Preservation, item 3;
+/// `specs/Persistent-Agents.md` § Seeding a session).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SwitchOsAccountHandoff {
@@ -227,9 +231,10 @@ impl SwitchOsAccountHandoff {
         }
     }
 
-    /// The handoff's policy as a [`SessionAccountAffinity`] (without lineage),
-    /// so its `permits` check is the one every other affinity path uses.
-    fn policy(&self) -> SessionAccountAffinity {
+    /// The handoff as a [`SessionAccountAffinity`] (without lineage), so its
+    /// `permits` check is the one every other affinity path uses, and a seed
+    /// inherits it as a fork inherits its parent's affinity.
+    pub fn policy(&self) -> SessionAccountAffinity {
         SessionAccountAffinity {
             associated_account: self.associated_account.clone(),
             associated_provider: self.associated_provider.clone(),

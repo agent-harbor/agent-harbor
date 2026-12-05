@@ -180,6 +180,15 @@ pub trait LocalSessions: Send + Sync {
         not_served()
     }
 
+    /// Stop the Manager's activity on the item `item_id` of the session, a
+    /// stop a server relays for the user: the status and body this machine's
+    /// own `POST /api/v1/inbox/items/{itemId}/stop-manager` answers it with
+    /// for a local caller that presents no credential, in this machine's own
+    /// claims, never relayed further. The default serves none.
+    async fn stop_manager(&self, _session_id: &str, _item_id: &str) -> DaemonDiffAnswer {
+        not_served()
+    }
+
     /// List an attachment a server relays among the session's attachments,
     /// for as long as the returned guard lives. The default lists nothing.
     fn relayed_attachment(
@@ -346,6 +355,13 @@ pub struct DirectUpstreamConfig {
     pub poll_interval: Duration,
     /// The most records one append carries.
     pub batch_records: usize,
+    /// The most appends one pass sends for one session before it turns to
+    /// the next (G1 f2). A session's whole backlog was once sent in one go,
+    /// so a pass, and every session waiting behind it, lasted as long as the
+    /// largest backlog: about 196 appends for 50,000 records, over an hour
+    /// at a slow hub's 24 s per request. A capped session goes on in the
+    /// next pass, which then starts without waiting for the poll.
+    pub upload_batches_per_pass: usize,
     /// How many times a session the server lost is registered again.
     pub max_reregistrations: u32,
     /// The longest one request to a server may take.
@@ -377,6 +393,7 @@ impl Default for DirectUpstreamConfig {
         Self {
             poll_interval: Duration::from_millis(500),
             batch_records: 256,
+            upload_batches_per_pass: 4,
             max_reregistrations: 3,
             request_timeout: Duration::from_secs(30),
             channel_idle_timeout: Duration::from_secs(45),
@@ -598,6 +615,16 @@ struct Inner {
     /// otherwise reach it only at its next poll; the worker compares this
     /// count before it waits instead (HHP-M5).
     wakes: std::sync::atomic::AtomicU64,
+    /// How many times a session became owed ([`DirectUpstream::session_started`]).
+    /// Unlike `wakes`, which every recorded event bumps, this changes only
+    /// when a session is newly owed: an upload checks it between its
+    /// appends and gives way, so the new session is registered before the
+    /// rest of the backlog (G1 f2).
+    owed: std::sync::atomic::AtomicU64,
+    /// When each (session, server) pair became owed and the server has not
+    /// accepted the session's registration yet: the first accepted one logs
+    /// the wait (`upstream_session_owed_registered`).
+    owed_at: Mutex<HashMap<(String, String), Instant>>,
     /// Sessions that may owe something to some server.
     tracked: Mutex<BTreeSet<String>>,
     /// Sessions whose recorder is connected now.
@@ -724,6 +751,8 @@ impl DirectUpstream {
                 config,
                 wake: Notify::new(),
                 wakes: std::sync::atomic::AtomicU64::new(0),
+                owed: std::sync::atomic::AtomicU64::new(0),
+                owed_at: Mutex::new(HashMap::new()),
                 tracked: Mutex::new(BTreeSet::new()),
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
@@ -798,7 +827,15 @@ impl DirectUpstream {
                 "the session is owed to these servers"
             );
         }
+        {
+            let now = Instant::now();
+            let mut owed_at = lock(&self.inner.owed_at);
+            for server in &servers {
+                owed_at.entry((session_id.to_string(), server.clone())).or_insert(now);
+            }
+        }
         lock(&self.inner.tracked).insert(session_id.to_string());
+        self.inner.owed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.wake_workers();
     }
 
@@ -930,6 +967,15 @@ enum Pass {
     /// sorted after it from the server for as long as it lasted (issue
     /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
     RetrySession,
+    /// The session's upload stopped with records still owed: it sent
+    /// [`DirectUpstreamConfig::upload_batches_per_pass`] appends, or another
+    /// session became owed meanwhile ([`Inner::owed`]). It goes on in the
+    /// next pass, which starts at once (G1 f2).
+    MoreOwed {
+        /// Another session became owed: the pass ends here so the next one
+        /// registers it first.
+        newly_owed: bool,
+    },
 }
 
 /// How to retry a request that failed with `err`. A `5xx` answer the server
@@ -1298,10 +1344,13 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
     let mut answered = weak.upgrade().map_or(0, |inner| {
         inner.wakes.load(std::sync::atomic::Ordering::SeqCst)
     });
+    // The last pass left a session's upload unfinished on purpose
+    // ([`Pass::MoreOwed`]): the next pass starts without waiting.
+    let mut more_owed = false;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let wait = inner.config.poll_interval + backoff;
-        {
+        if !std::mem::take(&mut more_owed) {
             // Armed before the count is read: a wake after the read is caught
             // by the waiter, one before it (during the last pass, say) by the
             // count, so the worker never waits out the poll for it (HHP-M5).
@@ -1316,6 +1365,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             }
         }
         answered = inner.wakes.load(std::sync::atomic::Ordering::SeqCst);
+        // Read before this pass looks at the sessions: one owed after it
+        // makes an upload give way ([`Pass::MoreOwed`]).
+        let owed_seen = inner.owed.load(std::sync::atomic::Ordering::SeqCst);
         let status = inner.pool.status_of(&server);
         let Some(status) = status else { return };
         let tracked: BTreeSet<String> = lock(&inner.tracked).clone();
@@ -1395,10 +1447,26 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             if entry.retry_at.is_some_and(|retry_at| Instant::now() < retry_at) {
                 continue;
             }
-            match pay_session(&inner, &client, &server, session_id, outbox, entry, step).await {
+            match pay_session(
+                &inner, &client, &server, session_id, outbox, entry, step, owed_seen,
+            )
+            .await
+            {
                 Pass::Done => {
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
+                }
+                Pass::MoreOwed { newly_owed } => {
+                    entry.retry_at = None;
+                    entry.retry_backoff = Duration::ZERO;
+                    more_owed = true;
+                    if newly_owed {
+                        // The next pass registers the new session first, and
+                        // starts after this one: a stream of new sessions
+                        // cannot hold one backlog at the head of every pass.
+                        stopped_at = Some(session_id.clone());
+                        break;
+                    }
                 }
                 Pass::Retry => {
                     failed = true;
@@ -1474,6 +1542,9 @@ fn untrack_settled(inner: &Inner) {
                 read_outbox(&inner.recordings_dir, session_id, server).is_some_and(|s| !s.settled())
             })
     });
+    // A session no longer tracked waits for no registration.
+    let tracked = lock(&inner.tracked).clone();
+    lock(&inner.owed_at).retain(|(session_id, _), _| tracked.contains(session_id));
 }
 
 /// The daemon's start stopped the session less than `window` ago and its
@@ -2122,6 +2193,7 @@ async fn registration_accepted(
     }
     let recovered = std::mem::take(&mut sent.registration_failing);
     log_registered(session_id, server, registration, local_record, recovered);
+    log_owed_registered(inner, session_id, server);
     // SH-AREQ3: the name the server gave the session, when it is another one,
     // becomes its name here; the next registration (with every server)
     // carries it.
@@ -2133,6 +2205,22 @@ async fn registration_accepted(
         answer,
     )
     .await;
+}
+
+/// The first registration `server` accepted for `session_id` since it became
+/// owed: how long that took, at INFO (G1: a session owed while a backlog
+/// uploaded waited for all of it).
+fn log_owed_registered(inner: &Inner, session_id: &str, server: &str) {
+    let owed_at = lock(&inner.owed_at).remove(&(session_id.to_string(), server.to_string()));
+    if let Some(owed_at) = owed_at {
+        info!(
+            event = "upstream_session_owed_registered",
+            session_id = %session_id,
+            server = %server,
+            latency_ms = owed_at.elapsed().as_millis() as u64,
+            "the server registered the session this long after it became owed"
+        );
+    }
 }
 
 /// The server refused the registration of `session_id` for good (`400`,
@@ -2154,6 +2242,7 @@ fn registration_refused(
 }
 
 /// Pay what `session_id` owes `server`, as far as possible now.
+#[allow(clippy::too_many_arguments)]
 async fn pay_session(
     inner: &Inner,
     client: &RestClient,
@@ -2162,6 +2251,7 @@ async fn pay_session(
     mut outbox: OutboxState,
     sent: &mut Sent,
     step: Step,
+    owed_seen: u64,
 ) -> Pass {
     let Prepared {
         events,
@@ -2233,9 +2323,21 @@ async fn pay_session(
     }
 
     // Step 1: upload the records past the server's acknowledgement, a batch
-    // at a time, each read from the blocks that hold it.
+    // at a time, each read from the blocks that hold it; at most
+    // `upload_batches_per_pass` of them, and none after another session
+    // became owed (G1 f2). At least one is sent, so every pass advances.
     let total = sent.tail.records();
+    let mut appends = 0usize;
     while outbox.acked < total {
+        if appends > 0 {
+            if inner.owed.load(std::sync::atomic::Ordering::SeqCst) != owed_seen {
+                return Pass::MoreOwed { newly_owed: true };
+            }
+            if appends >= inner.config.upload_batches_per_pass {
+                return Pass::MoreOwed { newly_owed: false };
+            }
+        }
+        appends += 1;
         let start = outbox.acked;
         let end = start.saturating_add(inner.config.batch_records as u64).min(total);
         let batch = match sent.tail.read(&events, start, end) {
@@ -2948,6 +3050,23 @@ fn handle_request(
                 .await
             });
         }
+        DaemonChannelRequest::StopManager {
+            id,
+            session_id,
+            item_id,
+        } => {
+            // A stop decides who may deliver to the session, as a claim does,
+            // so it follows the claim's rule: only for a session this machine
+            // sends to this server.
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            answer_json(client, device_id, id, "stop manager", async move {
+                prompt_for_server(sent_there, async move {
+                    local.stop_manager(&session_id, &item_id).await
+                })
+                .await
+            });
+        }
         DaemonChannelRequest::SessionDeleted { id, session_id } => {
             let local = local.clone();
             let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
@@ -2979,9 +3098,10 @@ fn viewer_intent_answer(outcome: Result<DeliverOutcome, DashboardRefusal>) -> Da
     }
 }
 
-/// Answer a server's `prompt`, `managerDecision`, `claimItem` or
-/// `releaseClaim` (specs/REST-Service/API.md, daemon-channel kinds `prompt`,
-/// `managerDecision`, `claimItem` and `releaseClaim`): `deliver` for a
+/// Answer a server's `prompt`, `managerDecision`, `claimItem`,
+/// `releaseClaim` or `stopManager` (specs/REST-Service/API.md, daemon-channel
+/// kinds `prompt`, `managerDecision`, `claimItem`, `releaseClaim` and
+/// `stopManager`): `deliver` for a
 /// session this machine sends to that server
 /// (`sent_there`, [`sent_to`]), `404 session_not_found` for any other, which
 /// is not delivered. The answer does not say whether the session exists here.
@@ -3663,6 +3783,26 @@ impl LocalSessions for AppStateLocalSessions {
             claimant,
         )
         .await))
+        .await
+    }
+
+    /// A relayed stop, as this machine's own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// that presents no credential, in its own claims (specs/REST-Service/API.md
+    /// § Stop the Manager's activity on an item).
+    async fn stop_manager(&self, session_id: &str, item_id: &str) -> DaemonDiffAnswer {
+        let tenant = ah_local_db::TenantContext::default();
+        let team = ah_local_db::TeamContext::new(tenant.clone(), None);
+        json_answer(Ok(
+            ah_rest_server::handlers::inbox::stop_inbox_item_manager_here(
+                &self.state,
+                &tenant,
+                &team,
+                session_id,
+                item_id,
+            )
+            .await,
+        ))
         .await
     }
 

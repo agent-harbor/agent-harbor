@@ -230,6 +230,41 @@ fn forwarded_record(item: &mut LlmProxyUsageItem) -> Option<SessionLlmUsageEvent
     })
 }
 
+/// The record of `item` as the hub stores and forwards it
+/// ([`forwarded_record`], from a copy), with the row's keys: `None` for a
+/// notice (an item without a record), which is never a usage row.
+pub fn stored_record(
+    org_id: &str,
+    owner: &UsageOwner,
+    item: &LlmProxyUsageItem,
+    written_at_ms: i64,
+) -> Option<ah_local_db::StoredUsageRecord> {
+    let record = forwarded_record(&mut item.clone())?;
+    Some(ah_local_db::StoredUsageRecord {
+        org_id: org_id.to_string(),
+        ah_session_id: item.ah_session_id.clone(),
+        request_id: String::from_utf8_lossy(&record.request_id).into_owned(),
+        seq: item.seq.and_then(|seq| i64::try_from(seq).ok()),
+        capture_session_id: item.capture_session_id.clone(),
+        user_id: owner.user_id.clone(),
+        device_id: owner.device_id.clone(),
+        record_json: serde_json::to_string(&record).ok()?,
+        written_at_ms,
+    })
+}
+
+/// The pool a session's stored usage records are read from: the read pool,
+/// when the hub stores them (`llm-proxy.persist-usage`, LRC-AREQ7), else
+/// `None`.
+pub fn stored_usage_pool(state: &crate::state::AppState) -> Option<sqlx::AnyPool> {
+    state.config.llm_proxy_persist_usage.then(|| state.db.read_pool().clone())
+}
+
+/// Unix milliseconds now, the time a stored record is written at.
+pub fn now_wall_ms() -> i64 {
+    wall_ms()
+}
+
 /// The bytes a record takes in its JSON form (what the bus accounts).
 fn record_bytes(record: &SessionLlmUsageEvent) -> usize {
     serde_json::to_vec(record).map(|bytes| bytes.len()).unwrap_or(usize::MAX)
@@ -636,7 +671,17 @@ pub struct ProxyUsageBus {
     origin: Instant,
     /// Wakes the writer ([`run_binding_writer`]) when a row becomes pending.
     wake: tokio::sync::Notify,
+    /// The usage posts that may write their records at once when the hub
+    /// stores them (LRC-AREQ7; [`Self::try_usage_writer`]).
+    usage_writers: tokio::sync::Semaphore,
 }
+
+/// How many usage posts may commit their records at once when the hub stores
+/// them (`llm-proxy.persist-usage`, LRC-AREQ7). A post that finds none free is
+/// answered `429` with `Retry-After` without trying: the database takes one
+/// writer at a time on SQLite, so posts queued behind more than a few would
+/// wait past the commit bound and be answered `503` anyway.
+pub const USAGE_WRITERS_MAX: usize = 4;
 
 impl Default for ProxyUsageBus {
     fn default() -> Self {
@@ -645,6 +690,7 @@ impl Default for ProxyUsageBus {
             origin: Instant::now(),
             wake: tokio::sync::Notify::new(),
             hasher: RandomState::new(),
+            usage_writers: tokio::sync::Semaphore::new(USAGE_WRITERS_MAX),
         }
     }
 }
@@ -840,6 +886,108 @@ impl ProxyUsageBus {
         let delta = org.send_live(update, &owner_key, cost);
         state.bytes = (state.bytes as isize + delta) as usize;
         Accepted::Attached
+    }
+
+    /// Whether [`Self::accept_with`] would attach an item of `owner` for
+    /// `session_id` rather than refuse it as another owner's: the session is
+    /// unbound, bound to `owner`, or `takeover` replaces its binding. The hub
+    /// asks before it stores a record (LRC-AREQ7), so no row is written for an
+    /// item the bus would refuse.
+    pub fn would_take(
+        &self,
+        org_id: &str,
+        owner: &UsageOwner,
+        session_id: &str,
+        takeover: bool,
+    ) -> bool {
+        takeover
+            || self
+                .lock()
+                .orgs
+                .get(org_id)
+                .and_then(|org| org.sessions.get(session_id))
+                .is_none_or(|backlog| backlog.owner.same_owner(owner))
+    }
+
+    /// A permit to commit a usage post's records (LRC-AREQ7), or `None` when
+    /// [`USAGE_WRITERS_MAX`] posts already hold one.
+    pub fn try_usage_writer(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.usage_writers.try_acquire().ok()
+    }
+
+    /// [`Self::stream`], preceded by the session's stored records when the hub
+    /// stores them (`pool`, with `llm-proxy.persist-usage` on; LRC-AREQ7,
+    /// "Readers resume from the rows"): the rows of the pinned owner, by
+    /// capture session and `seq`, then the backlog and the live records. A
+    /// record the rows already carried is not sent again from the backlog or
+    /// the live channel. The stream subscribes before it reads the rows, so a
+    /// record committed between the two is in one or the other. A read that
+    /// fails is logged and sent as a gap marker: the reader marks its figures
+    /// partial instead of missing records silently.
+    pub fn stream_with_stored(
+        self: &std::sync::Arc<Self>,
+        pool: Option<sqlx::AnyPool>,
+        org_id: &str,
+        session_id: &str,
+        pinned: Option<String>,
+        end_on_unbind: bool,
+    ) -> futures::stream::BoxStream<'static, SessionEvent> {
+        let bus = self.stream(org_id, session_id, pinned.clone(), end_on_unbind);
+        let Some(pool) = pool else {
+            return bus;
+        };
+        let sent = std::sync::Arc::new(Mutex::new(HashSet::<Vec<u8>>::new()));
+        let stored = {
+            let (org_id, session_id, sent) = (
+                org_id.to_string(),
+                session_id.to_string(),
+                std::sync::Arc::clone(&sent),
+            );
+            futures::stream::once(async move {
+                let rows = ah_local_db::ProxyUsageRecordStore::new(&pool)
+                    .session_records(&org_id, &session_id)
+                    .await;
+                let events: Vec<SessionEvent> = match rows {
+                    Ok(rows) => rows
+                        .into_iter()
+                        .filter(|row| row.user_id == pinned)
+                        .filter_map(|row| {
+                            serde_json::from_str::<SessionLlmUsageEvent>(&row.record_json).ok()
+                        })
+                        .map(SessionEvent::LlmUsage)
+                        .collect(),
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "could not read a session's stored usage records; the stream \
+                             starts with a gap marker"
+                        );
+                        vec![gap_marker(&session_id)]
+                    }
+                };
+                let mut sent = sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                for event in &events {
+                    if let SessionEvent::LlmUsage(record) = event {
+                        if !record.request_id.is_empty() {
+                            sent.insert(record.request_id.clone());
+                        }
+                    }
+                }
+                futures::stream::iter(events)
+            })
+            .flatten()
+        };
+        let rest = bus.filter(move |event| {
+            let repeat = match event {
+                SessionEvent::LlmUsage(record) if !record.request_id.is_empty() => sent
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&record.request_id),
+                _ => false,
+            };
+            futures::future::ready(!repeat)
+        });
+        stored.chain(rest).boxed()
     }
 
     /// [`Self::accept_with`] without a takeover: a session bound to another
@@ -1153,6 +1301,50 @@ impl ProxyUsageBus {
     /// The bytes the bus holds (for tests and metrics).
     pub fn bytes(&self) -> usize {
         self.lock().bytes
+    }
+}
+
+/// How often [`run_usage_retention_sweep`] deletes the stored usage records
+/// past their retention.
+pub const USAGE_RETENTION_SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Delete the stored usage records written more than `retention_days` days
+/// before `now_ms` (LRC-AREQ7, "A retention bound"); the number deleted.
+pub async fn sweep_stored_usage(
+    pool: &sqlx::AnyPool,
+    retention_days: std::num::NonZeroU32,
+    now_ms: i64,
+) -> ah_local_db::Result<u64> {
+    let retention_ms = i64::from(retention_days.get()) * 24 * 60 * 60 * 1000;
+    ah_local_db::ProxyUsageRecordStore::new(pool)
+        .delete_written_before(now_ms.saturating_sub(retention_ms))
+        .await
+}
+
+/// Run [`sweep_stored_usage`] at start and every
+/// [`USAGE_RETENTION_SWEEP_EVERY`] after, for a hub that stores usage records
+/// (`llm-proxy.persist-usage`). A failed sweep is logged and tried again at
+/// the next.
+pub async fn run_usage_retention_sweep(pool: sqlx::AnyPool, retention_days: std::num::NonZeroU32) {
+    let mut every = tokio::time::interval(USAGE_RETENTION_SWEEP_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        match sweep_stored_usage(&pool, retention_days, wall_ms()).await {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(
+                event = "llm_usage_records_expired",
+                deleted,
+                retention_days = retention_days.get(),
+                "deleted stored usage records past their retention"
+            ),
+            Err(error) => tracing::warn!(
+                event = "llm_usage_records_sweep_failed",
+                error = %error,
+                "could not delete the stored usage records past their retention; retrying at \
+                 the next sweep"
+            ),
+        }
     }
 }
 

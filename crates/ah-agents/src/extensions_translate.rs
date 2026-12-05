@@ -9,12 +9,20 @@
 //! into each supported agent's **native** surfaces, following the Extensions.md
 //! §"Per-Agent Translation" table:
 //!
-//! | Piece  | Claude Code                      | Cursor             | Goose                     | Codex         |
-//! | ------ | -------------------------------- | ------------------ | ------------------------- | ------------- |
-//! | Skill  | `.claude/skills/<name>/SKILL.md` | `.cursor/skills/…` | (n/a)                     | `.codex/skills/…` |
-//! | MCP    | `.mcp.json`                      | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-//! | Plugin | (planned)                        | (planned)          | `--with-extension`        | —             |
-//! | Cred   | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain  |
+//! | Piece  | Claude Code                      | Cursor             | Goose                     | Codex, Gemini, Copilot, Amp        |
+//! | ------ | -------------------------------- | ------------------ | ------------------------- | ---------------------------------- |
+//! | Skill  | `.claude/skills/<name>/SKILL.md` | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md`   |
+//! | MCP    | `.mcp.json`                      | `.cursor/mcp.json` | `--with-remote-extension` | Codex `config.toml`; launcher (\*) |
+//! | Plugin | (planned)                        | (planned)          | `--with-extension`        | —                                  |
+//! | Cred   | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain                       |
+//!
+//! `.agents/skills` is the location Codex, Gemini CLI, Copilot CLI and Amp all
+//! document at both the project and the user scope (configuration survey of
+//! 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`), so it is
+//! right whether the root is the workspace (a local launch) or the remote
+//! HOME (remote delivery). (\*) Gemini's, Amp's and Muse's MCP servers reach
+//! the agent through the launcher (`AgentLaunchConfig::mcp_servers`), not a
+//! file written here.
 //!
 //! ## Feasibility gate (honest, never a silent drop)
 //!
@@ -819,7 +827,12 @@ fn plan_credential(credential: &Credential, extra: &str) -> PlannedCredential {
 pub(crate) fn skills_root_for(agent: AgentSoftware, root: &Path) -> Option<PathBuf> {
     match agent {
         AgentSoftware::Claude => Some(root.join(".claude").join("skills")),
-        AgentSoftware::Codex => Some(root.join(".codex").join("skills")),
+        // Read at the project scope (cwd up to the project root) and, under
+        // the remote HOME, at the user scope by each of these agents.
+        AgentSoftware::Codex
+        | AgentSoftware::Gemini
+        | AgentSoftware::Copilot
+        | AgentSoftware::Amp => Some(root.join(".agents").join("skills")),
         AgentSoftware::CursorCli | AgentSoftware::Cursor => {
             Some(root.join(".cursor").join("skills"))
         }

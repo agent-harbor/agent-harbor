@@ -212,6 +212,58 @@ fn a_step_whose_tool_is_not_offered_fails() {
     ));
 }
 
+/// Under Claude Code's `mid-conversation-tool-changes` and `inline-tools`
+/// betas, a tool can be offered or withdrawn mid-conversation by a
+/// system-role message, also one trailing the conversation (m4's step-0
+/// smoke, 2026-12-04: a step was failed as "not offered" while Claude Code
+/// sent Read). The step is played when the change offers the tool, and a
+/// failure names what the request did offer.
+#[test]
+fn tools_offered_mid_conversation_count() {
+    let change = |kind: &str, tool: Value| json!({"role": "system", "content": [{"type": kind, "tool": tool}]});
+    // The subscription shape: `tools` without Read; Bash added by definition
+    // mid-conversation; a trailing system message that adds Read by
+    // reference, then adds and withdraws Edit.
+    let mut added = request(vec![
+        prompt(),
+        change(
+            "tool_addition",
+            json!({"type": "tool_definition", "definition": {"name": "Bash", "input_schema": {}}}),
+        ),
+        step_message(0),
+        results(0, &[]),
+        json!({"role": "system", "content": [
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Read"}},
+            {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Edit"}},
+            {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "Edit"}}
+        ]}),
+    ]);
+    added["tools"] = json!([{"name": "DeferredToolPlaceholder", "defer_loading": true}]);
+    assert_eq!(decide(&script(), FRESH, &added), SeedDecision::Step(1));
+
+    // Bash withdrawn: step 1 fails at its Bash call, naming what was offered.
+    let mut withdrawn = request(vec![
+        prompt(),
+        step_message(0),
+        results(0, &[]),
+        change(
+            "tool_removal",
+            json!({"type": "tool_reference", "tool_name": "Bash"}),
+        ),
+    ]);
+    withdrawn["tools"] = tools();
+    match decide(&script(), FRESH, &withdrawn) {
+        SeedDecision::Fail(SeedFailure {
+            step: 1,
+            call: Some(1),
+            reason: SeedFailureReason::ToolNotOffered,
+            excerpt: Some(excerpt),
+            ..
+        }) => assert_eq!(excerpt, "The request offered: Read, Edit."),
+        other => panic!("expected the Bash call to fail, got {other:?}"),
+    }
+}
+
 #[test]
 fn a_streamed_step_assembles_to_the_json_turn_and_is_stable() {
     let payload = request(vec![prompt()]);

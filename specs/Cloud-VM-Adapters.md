@@ -467,6 +467,18 @@ and only a deadline a caller explicitly requests beyond the cap is
 refused before any AWS call
 ([Cloud-VM-AWS-Account-Contract.md § Tags and the
 deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+Before its `RunInstances` such a launch also counts the account's
+`ah:managed` instances (`DescribeInstances` by that tag and the `pending`,
+`running` and `stopping` states, every page) and their vCPUs
+(`DescribeInstanceTypes`), and is refused when one more instance would
+pass `limits.instances` or the requested type's vCPUs would pass
+`limits.vcpus` (`[cloud.aws.limits] instances` and `vcpus`, 4 and 8 by
+default; the same section).
+Every
+resource id such a create returns is appended to the run's ledger and synced
+before the create returns, and the run's teardown reads the ledger to know
+what to remove ([Cloud-VM-AWS-Account-Contract.md § The
+ledger](Cloud-VM-AWS-Account-Contract.md#the-ledger)).
 
 ### Request signing
 
@@ -508,7 +520,62 @@ outbox is not yet specified.
 
 An unknown `[cloud.aws]` key or a value of the wrong type is an error
 naming the key: an instance is never launched with a parameter silently
-dropped.
+dropped. So is a reference EC2 could never accept, because the adapter
+creates none of these resources and only names them: `subnet-id` must be
+`subnet-` and `security-group-ids` entries `sg-` followed by lowercase
+letters and digits (`RunInstances` takes group ids, never names);
+`key-name` is 1 to 255 printable ASCII characters (EC2's key pair name
+constraint); `iam-instance-profile` is an instance profile's name (1 to
+128 of letters, digits and `+=,.@_-`) or its ARN
+(`arn:<partition>:iam::<12-digit account>:instance-profile/[<path>/]<name>`;
+a role's ARN is refused). The host's `[cloud.aws]` is checked when it is
+read, before any AWS call; a launch's options overlaid on it are checked
+again before the launch mints its session and before any create call
+([RunInstances](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html),
+[CreateKeyPair](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateKeyPair.html),
+[IAM identifiers](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html)).
+
+**The settings the AWS account contract needs** (AWP2 of
+`milestones/2026-11-25-AWS-Provisioning-Contract.milestones.org`, which
+closed this section's earlier open items: subnet, security group, key
+pair, instance profile and disk settable). Each is settable here and, on a
+launch through a minted session, sent with the contract's own launch
+parameters:
+
+- **Subnet and security groups**: the contract's `network.mode`.
+  `default-vpc` sets neither (a per-run group is created in the default
+  VPC); `given` sets `security-group-ids` (used as they are, no per-run
+  group) and usually `subnet-id`; `managed` sets `subnet-id` to the
+  module's subnet, and the per-run group is created in that subnet's VPC.
+  With `associate-public-ip` they move onto the network interface, as
+  above.
+- **Instance profile**: the contract's optional guest instance profile
+  (AWC-AREQ3; the provisioner may pass only that role). Unset by default:
+  a session instance gets no instance profile.
+- **Disk**: `root-volume-size-gb` and `root-volume-encrypted` go on the same
+  root mapping as the contract's `Ebs.DeleteOnTermination=true`. The
+  contract's `limits.volume_gib` (largest volume) is
+  `[cloud.aws.limits] volume-gib` (default 100): a launch through a minted
+  session whose configured or requested root volume is larger is refused
+  before any create call, naming the key, and the permission boundary
+  (AWC-AREQ5 L5) is the backstop. A launch that names no size keeps the
+  image's own root volume and is not checked by `ah` (a known limitation:
+  only the boundary bounds it); see the contract's "Launch parameters" →
+  "Volume size".
+- **Key pair: not required by the contract.** A session's SSH access (the
+  plain base path) uses a client key and host key minted per launch and
+  delivered in the user data, so no EC2 key pair is involved; `key-name`
+  stays an optional reference to an operator's existing key pair, which a
+  launch never creates or deletes.
+
+Through a minted session (the AWS account contract), a launch also gets
+the contract's launch parameters
+([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters)):
+`InstanceInitiatedShutdownBehavior=terminate` and the guest's dead-man in
+its user data on every launch, the root volume's mapping with
+`Ebs.DeleteOnTermination=true`, the region and instance-type allowlists of
+`[cloud.aws.limits]`, and, without configured `security-group-ids`, a
+per-run security group admitting `[cloud.aws.network] ingress` only.
 
 `get_vm` and `list_vms` always call `DescribeInstances`: the state,
 public IP (`ipAddress`), private IP and architecture are the instance's
@@ -654,7 +721,7 @@ refused before the backend asks the cloud launcher for anything when:
   host it resolves to the operator's own key);
 - the session's key is not in memory and the vault cannot give it;
 - the agent takes its key or endpoint only on the command line
-  (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI),
+  (`--llm-api-key`, or the `--llm-api` endpoint of Muse, Cursor CLI and MiniMax Code),
   which a VM session launch does not carry, or reads no provider endpoint or
   key at all (`agy`, which uses its own login);
 - the task requests Extensions.

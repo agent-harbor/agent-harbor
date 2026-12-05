@@ -76,6 +76,11 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// The version of the fold's rules and of what a row holds. Raise it when
 /// [`WaitFold::apply`], [`WaitFold::project`] or the row's columns change:
 /// the backfill then refolds every row of an older version.
+///
+/// Not raised when a login or approval wait began keeping its request
+/// (2026-12-05): a refold replays every session's history and keeps the
+/// inbox's backfill count on the hot path until it finishes, and the field
+/// is only shown; a stored row gains it at its session's next park.
 pub const WAIT_FOLD_VERSION: i64 = 2;
 
 /// The event stream an event came from; each has its own high-water mark.
@@ -170,6 +175,9 @@ impl WaitStateRow {
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
             wait_source: self.activity.awaiting_input_source.clone(),
+            last_message: waiting
+                .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                .and_then(|waiting| waiting.last_message.clone()),
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -1805,6 +1813,7 @@ pub fn waiting_of(record: &SessionWaitStateRecord) -> Option<Waiting> {
                 question: record.question.clone(),
                 request_id: record.request_id.clone(),
                 budget,
+                last_message: record.last_message.clone(),
             })
         };
     match read() {

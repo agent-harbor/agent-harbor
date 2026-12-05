@@ -1,7 +1,7 @@
 ---
 title: Agent Capability Model
 status: Draft
-last_updated: 2026-12-02
+last_updated: 2026-12-04
 ---
 
 # Agent Capability Model
@@ -91,6 +91,12 @@ Capability Registry & Validity (no substitution)". This spec generalizes that re
 from "which question tool" to "which modes exist, and per mode: which questions, which
 tools, which approval behavior, over which transport", and describes the plan to fold
 the question-specific `AgentMode`/`classify` surface into it.
+
+Two facets are not per mode: the [screen facts](#screen-facts) (which
+status-row facts an agent's own footer shows) and the
+[configuration facet](#configuration-facet) (which
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) values an
+agent version can host).
 
 ## Motivation & Principles
 
@@ -273,6 +279,85 @@ in. The facts are named as the status-row widgets that show them:
   workflow runs it on the new release's capture; the test suite runs it on
   every checked-in capture with a known version.
 
+<a id="configuration-facet"></a>
+
+## Configuration Facet
+
+Serves: [SAC-AREQ5](Shared-Agent-Configuration/README.md#sac-areq5-which-configuration-values-work-in-which-agent-version-is-recorded-in-the-agent-capability-model).
+
+The **configuration facet** records, per `(agent, version-scope)`, which
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) values the
+agent hosts and in which native form. Like the screen-facts facet it is a
+facet of the agent, not of a mode.
+
+- **Shape.** One entry per concept key of that suite, shared (`commands`,
+  `agent-sandbox`, `compaction.threshold`, …) or agent-specific
+  (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
+  - `support`: `supported`, `partial` with what is lost, `unsupported` with
+    the reason, or `unverified`;
+  - `native_form`: how the value is delivered (a settings path, a flag, a
+    file kind and the syntax inside it), with the value mapping where it is
+    not the identity (an effort level, an inverted boolean, a unit
+    conversion). For commands it is the command file kind and the template
+    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms)).
+    The launcher (`ah-agents`) renders the form and owns the locations it is
+    written to under the three delivery rules; it never decides whether a
+    value is delivered or in which form. An `unsupported` entry may name the
+    form the agent reads where delivery cannot reach it (Muse's plugin
+    commands);
+  - `features`: for a concept with sub-features, each one's support (a command
+    template's `arguments`, `positional`, `shell` and `file` placeholders and
+    its per-command `model`, a hook's events, a sandbox's `network` field); a
+    feature the entry does not list is `unverified`;
+  - `basis`: `measured` with the version and the test, or `documented` with
+    the source and the date;
+  - for the Cursor CLI, `known_paths`: the native paths its settings schema
+    accepts, which the native pass-through is limited to.
+- **Version scopes.** As the question registry's: `Any`, `Exact([…])`,
+  `From`, `Except([…])`; `Exact` wins over `From`. A version no entry covers
+  answers **no record**, which the readers treat as `unverified` for every key,
+  and the upkeep check reports a release in use with no record.
+- **Readers.** The Shared Agent Configuration translator (whether and how to
+  deliver each value), the launch report, `ah agent-config preview` and
+  `ah <agent> --show-agent-config`. They read support from this facet and
+  from nothing else; no launcher keeps its own support table. The
+  native-forms tables in `specs/Shared-Agent-Configuration/` are the design
+  and a dated snapshot of it.
+- **Lookup.** `config_facet(agent, version, key)` takes the version as the
+  agent prints it (`2.1.322 (Claude Code)`, `codex-cli 0.167.1`) and reads
+  its first number (`normalize_agent_version`).
+- **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
+  beside `screen_facts.rs`), each citing the measurement or document it rests
+  on. ⚠ Only the `commands` key has records (SAC-M2, measured 2026-12-04 on
+  nixos-ci-bare-004):
+  - `supported` from the measured version, with every template feature and
+    `model` listed: Claude Code `2.1.322`, Gemini CLI `0.68.0`, Cursor CLI
+    `2026.11.10-731fb78`, OpenCode `1.19.5`, Grok Build `1.0.77`;
+  - `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
+    `1.4.15`, MiniMax Code from `0.7.6`;
+  - `unverified`, `Any`, with the reason and the documented form: Codex before
+    `0.118.0`, Qwen Code, GitHub Copilot CLI, Goose, Amp, ZCode, Antigravity
+    CLI, and the Cursor and Antigravity GUI launchers.
+
+  ☐ The records of every other key and agent, and the upkeep check, are
+  SAC-M10's.
+
+- **The upkeep check.** Step (b) of the
+  [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
+  the new release through Agent Harbor with one value of each concept the
+  facet marks `supported` or `partial`, against the replay provider, and checks
+  the effect: the expanded command in the model request, the written setting
+  read back by the agent's own validator where it has one
+  (`codex doctor`, `grok inspect`, `kimi doctor config`,
+  `opencode debug config`), the hook's side effect. A value recorded
+  supported whose effect is missing, or a value recorded unsupported that the
+  release now accepts (its validator stops reporting the key unknown), is a
+  facet-diff line (`codex 0.170.0: agent-config.agent-sandbox.network
+allow-list, recorded: partial, observed: supported`). The proposed
+  adaptation of step (c) updates the facet; ZCode entries are checked from its
+  documentation and source only, since running `zcode` opens its desktop
+  application.
+
 <a id="mode-events"></a>
 
 ## Scenario Mode-Transition Events (agent-restriction metadata)
@@ -421,6 +506,10 @@ breakages / behavior changes:
   [Status-Row Facts on the Agent's Screen](#screen-facts)) — the release's screen after
   one turn against the replay provider, matched by the facet's recognizers against the
   record.
+- the **configuration-facet check** (SAC-AREQ5,
+  [Configuration Facet](#configuration-facet)) — each Shared Agent Configuration
+  value the facet records as delivered, launched against the new release and
+  observed in effect.
 
 The output is a **diff signal**: which capability facets changed (a tool renamed or
 dropped, a new mode/slash command, a plan-gating change, a transport regression, a

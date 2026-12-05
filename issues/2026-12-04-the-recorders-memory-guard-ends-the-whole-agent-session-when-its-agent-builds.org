@@ -1,0 +1,196 @@
+#+TITLE: The recorder's memory guard ends the whole agent session when its agent builds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor 0.6.17 and 0.6.20 (nix profile, =ah claude= wrappers on nixos-ci-bare-003)
+  :area: crates/ah-memory-guard, crates/ah-tui/src/record.rs (the recorder's =SIGTERM= path), the command-trace ingest
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-003 on 2026-12-04, a driver session (=ai --ah-lite=, an
+  =ah claude= recorder in a user scope =ai-session-*.scope= under tmux) was
+  killed while one of its sub-agents compiled the workspace for
+  =just test-rust-package ah-agents=. Every process in the session got
+  =SIGTERM=: the agent, its sub-agents, =just=, =cargo= and a dev-shell
+  postgres. =ah= reported exit status 143. Nothing in the system or user
+  journal sent the signal; =~/.local/share/agent-harbor/agent-harbor.log=
+  shows that the recorder's own memory guard did (times UTC, EET = UTC+2):
+
+  #+begin_example
+  14:33:17Z INFO  memory guard started component=agent-recorder cap_bytes=8589934592 soft_limit_bytes=6871947600
+  14:48:06Z WARN  the process crossed its soft memory limit; shedding caches footprint_bytes=7730425856
+  14:49:06Z ERROR the process is over its memory cap after shedding; stopping it cleanly (SIGTERM) ... footprint_bytes=8756043776
+  16:44:26Z INFO  memory guard started component=agent-recorder cap_bytes=8589934592
+  16:48:38.109Z ERROR the process is over its memory cap after shedding; stopping it cleanly (SIGTERM) ... footprint_bytes=8733745152
+  16:48:38.119Z INFO ah_tui::record: Received SIGTERM; terminating recorded process tree agent_pid=Some(2965166)
+  16:48:39.185Z INFO ah_tui::record: Process exited code=Some(143)
+  #+end_example
+
+  The two stops match the two kills to the second: the build log of the
+  first ends at 16:49:06.7 EET (=recipe build-fuse-test-binaries was
+  terminated ... by signal 15=), and the postgres of the second logged
+  =received smart shutdown request= at 18:48:38.190 EET. The scopes emptied
+  at 16:49:23 and 18:48:55. A third kill at ~03:51 EET is older than the
+  rotated log.
+
+  The recorders' own footprints (=RssAnon= + =RssShmem= + =VmSwap=, the
+  guard's measure) are 0.2-1.6 GB at rest on this host. They climb while the
+  recorded agent runs a large build: from below the soft limit (6.87 GB) at
+  one 10 s check to 8.73 GB at the next (18:48), or from 7.7 GB to 8.76 GB
+  in one minute (16:48-16:49). The burst coincides with the command-trace
+  shim's events from the compile: =Command trace event receiver lagged
+  skipped=...= warnings flood the log at 14:47:26Z, a minute before the
+  first stop. The guard logged ten more such stops on this host between
+  18:20Z and 20:19Z; each is followed within minutes by an
+  =ai-session-*.scope= with a 19-20 GB memory peak emptying.
+
+  Nothing relaunched the stopped sessions; each driver was restarted by
+  hand, and every sub-agent's work in flight was lost.
+
+* Expected
+
+  [[file:../specs/Process-Memory-Bounds.md][Process-Memory-Bounds.md]]:
+
+  - PMB-AREQ1: no wrapper holds memory that grows with the volume of input
+    it has processed. The recorder's footprint grows by gigabytes with the
+    command-trace volume of one build, so some structure fed by the
+    command-trace ingest (or the anti-halting progress accounting, which
+    counts file I/O and output bytes per command) is unbounded, beyond the
+    small per-command sets of
+    [[file:2026-11-23-recorder-per-command-sets-grow-for-the-whole-session.org][2026-11-23-recorder-per-command-sets-grow-for-the-whole-session]],
+    whose rate is far too low for this.
+  - PMB-AREQ2: an unbounded structure "must cost one process", and the stop
+    is safe because "a stopped wrapper is relaunched with =--resume=" (§
+    Escalation, step 2). In practice the stop costs the whole session: the
+    recorder's =SIGTERM= path terminates the recorded process tree, which
+    for a driver session is every sub-agent and every build and test they
+    run, and no relaunch path exists for a session started by =ai= under
+    tmux.
+
+* Notes
+
+  - Find and bound the structure first; the guard is working as specified.
+    Candidates: the command-trace event channel and whatever consumes it in
+    the recorder (the lag warnings show its receiver falling behind), and
+    per-command output or file-I/O accounting kept by the anti-halting
+    monitor (=forward progress ... 5287936 bytes of file I/O, 5472265 bytes
+    of output= for one command).
+  - Until then, a session whose agent builds can move heavy steps out of the
+    recorded tree and out of the shim (for example
+    =systemd-run --user --wait --pipe= with a clean environment), so the
+    shim reports nothing for them; or start the wrapper with a larger
+    =AH_MEMORY_CAP_AGENT_RECORDER=.
+  - The spec's claim that a stopped wrapper is relaunched with =--resume=
+    holds for no launcher on this host; if the guard's stop stays the
+    remedy, PMB-AREQ2's "one process" needs a relaunch that exists.
+
+* Findings (2026-12-05, recorder-memory-guard)
+
+  - *The growth is glibc arena heap, and the deployed recorders lack the arena
+    cap.* =smaps= of the live recorders: nixos-ci-bare-002 (0.6.17) held 11
+    to 272 arena heaps of 64 MiB (the 7.6 GB one, 2 days old, held 272), and
+    nixos-ci-bare-003 (0.6.19) 20 to 49. The wrapper arena cap of PMB-AREQ5
+    (=5711aabf0c=, on =agents= from 2026-12-03) is in neither build.
+  - *A real recorded build reproduces a burst on the old recorder and not on
+    the tip.* =ah agent record -- cargo build -p ah-agents --tests= (fresh
+    target, 8 jobs, nixos-ci-bare-002), the recorder's guard footprint every
+    2 s:
+
+    | Recorder                                   | Peak                                              |
+    |--------------------------------------------+---------------------------------------------------|
+    | 0.6.17                                     | 780 MiB                                           |
+    | 0.6.17, =MALLOC_ARENA_MAX=4=               | 3.5 GiB, from 1.1 GiB in 8 s near the build's end |
+    | =agents= tip (with =5711aabf0c=)           | 505 MiB, no burst, final stage included           |
+
+    One run each, so indicative.
+  - *Ruled out by measurement:* command-trace volume (60,000 traced commands:
+    flat at 75 MiB), output volume (3 GB through the PTY, 32 writers: levels
+    at 225 MiB), single 16 MiB writes (300 of them: 203 MiB peak), and an
+    unreachable daemon (+100 MiB).
+  - *Fixed on =agents=:* =2e8567ec45= bounds the events a producer queues while
+    the daemon is away (=DaemonSessionClient.pending=, one 64 MiB bound with
+    the unacknowledged frames). =90f11dfcab= makes the guard trim at every
+    check above the soft limit, and records the soft-limit crossing as a
+    warning event in the session.
+  - *For the fleet:* the formal pin must carry =5711aabf0c=. The base of pin
+    25.4 (=6077dc1a1cbd=, 2026-12-02) does not.
+
+* Proposed fix: the recorder's memory guard never ends the agent's session
+
+  Status: proposed (agent-upgrades, 2026-12-05). Not implemented until the
+  formal pin's field data shows recorder stops remain. Its three open
+  questions are with the operator. Amends =specs/Process-Memory-Bounds.md=
+  (PMB-AREQ2, PMB-AREQ3 and § Escalation) for =agent-recorder= only.
+
+** Proposed PMB-AREQ6: the recorder's own memory never ends its agent
+
+   When the recorder's guard acts on the recorder's own footprint, it never
+   signals the recorded agent or anything the agent started. It sheds its
+   own work, then restarts itself in place. The agent's process tree, its PTY
+   and its builds keep running, and the restart frees the recorder's heap.
+
+** Escalation for =agent-recorder=
+
+   1. *Soft limit (80 %): warn.* The guard trims at every check above it, and
+      the crossing is a warning log event in the session (implemented). The
+      agent is told through a new channel kind =session.memory_pressure=
+      (class 1, a change to =specs/Agent-Notification-Channel.md= § Delivery
+      policy), once per crossing: the recorder is near its cap, so avoid
+      printing very large outputs to the terminal.
+   2. *Cap: shed recording work.* Drop the live viewer's scrollback beyond the
+      screen, the terminal model's scrollback (the recording on disk has
+      it), queued shim snapshot requests and the command-trace consumers'
+      per-command state (snapshots for commands in flight are skipped and
+      logged). Trim and measure again; back under the cap, continue fully
+      and log what was shed.
+   3. *Still over the cap: restart in place.* The recorder =execve=s the same
+      =ah= (same pid) as a runner that adopts the live session, through the
+      hand-off of =specs/Live-Upgrades.md= § Stop and resume
+      (=ah agent record --adopt=), except that the agent is not quit or
+      retired and there is no resume command. The PTY master fds, the
+      session socket and the supervisor's pidfd cross the =execve= (not
+      =O_CLOEXEC=) and the hand-off file names them. The new image appends
+      to the recording as the next generation and continues the event
+      numbering from the final manifest's =last_emitted_frame_seq=. The pid,
+      the controlling terminal and the children are unchanged: tmux sees
+      nothing, and the agent sees a short pause in PTY reads.
+   4. *Last resort: detach, never stop.* If the restarted recorder reaches the
+      cap again within its growth window, or the restart fails, the recorder
+      finalizes the recording with a =recorder_detached= marker, hands the
+      PTY master to the supervisor (=__ah-supervise-command-tree=, the agent's
+      subreaper, which outlives it) over =SCM_RIGHTS=, and exits with
+      =EX_TEMPFAIL=. The supervisor relays the PTY, or holds it for
+      =ah session attach=, and the agent runs on unrecorded. The forced exit
+      remains only for a recorder that cannot detach within the grace
+      period, and it still never signals the agent's tree.
+
+   PMB-AREQ3 becomes "when the guard restarts or detaches a recorder": the
+   recording is complete up to the restart (the next generation continues
+   it) or up to the detach marker, and the agent's transcript is untouched.
+
+** Tests, when implemented
+
+   - =a_recorder_over_its_cap_restarts_in_place_and_its_agent_keeps_running=:
+     a stand-in agent prints a counter every 100 ms. After the guard acts,
+     the agent's pid and the recorder's pid are unchanged, the counter has
+     no gap in the recording across the generation boundary, and the
+     recorder's footprint is smaller.
+   - =a_recorder_that_cannot_restart_detaches_and_its_agent_keeps_running=:
+     the restart is made to fail. The agent keeps running, the supervisor
+     holds the PTY, and the recording ends with =recorder_detached=.
+   - Revert check: with today's escalation, both tests see the agent receive
+     =SIGTERM=.
+   - =session.memory_pressure= reaches the agent once per crossing through
+     the channel's delivery tiers.
+
+** Open questions (put to the operator by agent-upgrades)
+
+   1. Detach, leaving the agent running unrecorded (step 4), rather than
+      stop? agent-upgrades recommends detach.
+   2. Register =session.memory_pressure= as a class-1 agent notification
+      kind? agent-upgrades recommends yes.
+   3. The same rule for the daemon's guard? agent-upgrades recommends no, for
+      now.

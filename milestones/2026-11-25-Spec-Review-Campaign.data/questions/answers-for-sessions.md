@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID -->
 
 <!-- cspell:words omnibox -->
 
@@ -191,6 +191,9 @@ See each Q file for the owner and the evidence.
 
   The session defines what marks a deployment as production (its environment, not whether it holds rows) and gives
   DBISO-M10 a PostgreSQL forward-migration path.
+
+- **Extended by Q-1340 (2026-12-04):** hosted PostgreSQL also gets a `pg_dump` corpus and a rollback test against the
+  newest three releases, reversing the 2026-10-25 exclusion of hosted PostgreSQL from fixtures and rollback tests.
 
 ### Q-301 and Q-705 — a failed billing close holds the purge (2026-11-30)
 
@@ -2802,3 +2805,122 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
 
 - Decision: the review records `mode`; only a rendered review meeting the threshold ends the rigid loop early.
 - Applies to: `ah-lib/workflows/design/review.md` and the review JSON schema (drafted wording in `Q-1338.md`).
+
+### Q-1335 — owner quorums scale with the number of owners (2026-12-04)
+
+- Decision: a sole owner adds owners and enforces SSO alone, with step-up 2FA and a hardware-key break-glass credential
+  as the recovery path; the two-person quorums apply from two owners on. EAC § 6.2 points at ECP § 3.2.
+- Applies to: platform `Enterprise-Control-Plane.md` § 3.2 and § 3.3, `Enterprise-Admin-Console` § 6.2, the owner-grant
+  and SSO-enforcement handlers and tests. Drafted wording: in `Q-1335.md`.
+
+### Q-1339 — EXECUTE on the read accessors for the two constant-true roles (2026-12-04)
+
+- Decision: `ah_executor_gateway` and `ah_badge_service` get EXECUTE on `current_org_id()` and `current_user_id()`
+  only; one PUBLIC floor stays.
+- Applies to: `specs/Hosted-Tenant-Isolation.md` (§ "The forced tenant floor", § "Enforcement gaps", § "Badge service
+  relations"), ah-migrate's RLS migration, platform `rls.sql`, milestone M5 (Batch 14).
+
+### Q-1340 — hosted PostgreSQL gets a corpus and a three-release rollback test (2026-12-04)
+
+- Decision: not the recommendation: a `pg_dump` corpus and rollback tests against the newest three releases, reversing
+  the 2026-10-25 exclusion (noted in the Q-101 entry).
+- Applies to: `specs/Database-Promotion-Gates.md` (a new `### Hosted rollback` under § "Fixtures", open question 3),
+  the DBISO milestones (a new item for the corpus and the test matrix). Drafted wording: in `Q-1340.md`.
+
+### Q-1000 — commit 84f7cf69 is kept and approved (2026-12-04)
+
+- Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
+  2026-12-04".
+- Applies to: the reprobuild-pm RunQuota spec changed by `84f7cf69` (the first-run memory cap).
+
+### Q-1337 — the AHR is the notification queue's durable log (2026-12-04)
+
+- Decision: every notification event is recorded in the session's AHR; the SQLite queue is an index rebuilt from it;
+  a cursor past the tail is refused with a distinct error.
+- Applies to: the agent-harbor notification-queue spec named in `Q-1337.md` (inbox `d122/Q-d122-2`), the AHR event
+  catalogue, and the queue's rebuild path and test.
+
+### Q-1001 — commit 528058d0 is kept and approved (2026-12-04)
+
+- Decision: the operator's approval (Q-1011's rule); the Proposed marker becomes "Approved — Zahary Karadjov,
+  2026-12-04".
+- Applies to: the reprobuild-pm spec changed by `528058d0` (`repro store materialize` refuses a destination inside its
+  source).
+
+### Q-1008 — imported passkeys sign under a hub signing lease (2026-12-04)
+
+- Decision: one holder at a time with a short expiry and a fencing number; the counter is read and returned under the
+  lease; a zero counter is allowed per provider where a probe shows the relying party accepts it.
+- Applies to: agent-harbor `specs/Passkey-Credential-Importer.md` § Use: unattended sign-in (Counter), the hub's
+  lease API, and a two-device counter test.
+
+### Q-1023 — no secrets on argv, in any profile (2026-12-04)
+
+- Decision: typed delivery (environment from a file, stdin, a file descriptor); the runner profile moves to
+  `ACTIONS_RUNNER_INPUT_TOKEN`; `@FILE:` only for non-secrets. Closes the argv case in every profile, not only
+  `hardened` (a deliberate exception to Q-503's split).
+- Applies to: the reprobuild-pm specs and records named in `Q-1023.md` (inbox `ed032/N-503a`), every profile that
+  passes secrets today, and the runner profile.
+
+### Q-1024 — provisioned secrets use authenticated HPKE (2026-12-04)
+
+- Decision (the broker's pick, accepted): HPKE `auth`/`auth_psk` with the sender key pinned in the measured
+  configuration.
+- Applies to: reprobuild-pm `spec/ReproOS-Remote-Attestation.md` §8, §8.1, §11 (MITM row), and the record
+  `issues/2026-11-29-the-attestation-agent-installs-any-secret-encrypted-to-its-public-ephemeral-key-so-a-relay-can-substitute-one.md`.
+
+### Q-1026 — the canonical classifier takes a scope descriptor (2026-12-04)
+
+- Decision (the broker's pick, accepted): file, package or qualified code object, as `ScopeQuery` does; §6 caches per
+  code object where `obj` rules exist.
+- Applies to: codetracer-trace-format-spec §10 and §6 (Trace-Filters, inbox `re034/new:2`).
+
+### Q-1027 — calls across a skipped scope attach to the nearest traced ancestor (2026-12-04)
+
+- Decision (the broker's pick, accepted): nearest traced ancestor, plus a pairing rule for unwinds through skipped
+  frames.
+- Applies to: codetracer-trace-format-spec (the skipping rules) and the record
+  `issues/2026-11-29-skipping-a-scope-does-not-say-where-calls-and-returns-across-the-skipped-frame-attach.md`.
+
+### Q-1028 — the JS recorder records a return on completion; unwinding stays Phase 2+ (2026-12-04)
+
+- Decision (the broker's pick, accepted): one return after any `finally`; exception unwinding is not in the MVP.
+- Applies to: the codetracer-pm JS recorder spec and the record
+  `issues/2026-11-29-js-recorder-records-two-returns-when-finally-returns-and-none-for-a-frame-an-exception-leaves.md`
+  (the unwinding half stays open as Phase 2+).
+
+### Q-1025 — trace filter value policies compose by appending (2026-12-04)
+
+- Decision: an omitted `value_patterns` keeps earlier patterns; relaxing an earlier redaction must be explicit.
+- Applies to: codetracer-trace-format-spec (Trace-Filters, the composition rule), the loader in `src/loader.rs`, and the
+  record `issues/2026-11-29-a-later-filters-exec-only-rule-drops-an-earlier-filters-redaction-patterns.md`.
+
+### Q-1031 — at a window reset, carried spend is charged to the next window (2026-12-04)
+
+- Decision (the broker's pick, accepted): each live session's projected spend beyond the reset counts in the next
+  window.
+- Applies to: agent-harbor `specs/Credentials-Management.md` § Five-hour admission and
+  `crates/ah-credentials/src/admission.rs`; MAS-AREQ2's measure is for the session to state.
+
+### Q-1032 — policy classes are planned jointly (2026-12-04)
+
+- Decision (the broker's pick, accepted): joint planning over shared accounts; every selector honours every class's
+  holds; `reserve_plan` rows keyed by class.
+- Applies to: agent-harbor `specs/Credentials-Management.md` § Placement, Policy classes, and the planner.
+
+### Q-1033 — `os=` and `role:` selectors resolve in the sender's scope (2026-12-04)
+
+- Decision (the broker's pick, accepted): the sender's workspace or campaign, with a stated many-match policy (the
+  session proposes refuse, ask or fan out).
+- Applies to: agent-harbor `specs/Cross-Agent-Messaging.md` (recipient selectors).
+
+### Q-1029 — each shell event line names its producer (2026-12-04)
+
+- Decision: `p=$BASHPID seq=N` on every FD-3 line; the writer maps producers to CTFS threads; no CTFS format change, but
+  the Rust binding exposes the thread calls.
+- Applies to: the codetracer-pm shell recorder spec named in `Q-1029.md` and the CTFS Rust binding.
+
+### Q-1030 — a shell recording ends at the root script's exit, with a bounded drain (2026-12-04)
+
+- Decision: late events are accepted for a bounded time and marked late, then dropped and counted.
+- Applies to: the codetracer-pm shell recorder spec named in `Q-1030.md`.

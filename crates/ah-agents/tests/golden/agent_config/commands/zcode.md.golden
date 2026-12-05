@@ -1,0 +1,6 @@
+---
+description: Review a file for correctness bugs
+argument-hint: <file> [focus]
+---
+Review $ARGUMENTS for correctness bugs.
+Report each finding with a line number.
