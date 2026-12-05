@@ -5527,7 +5527,7 @@ impl DefaultServerDependencies {
                 &config,
             ))
             .with_badge_deployment_mode(config.deployment_mode)
-            .with_owner_node(config.replica_node_id.clone());
+            .with_owner_node(config.replica.as_ref().and_then(|r| r.session_owner()));
         // The persisted per-session wait state (`crate::wait_state`) is kept
         // by a single-user server only: a multi-tenant server's logins hold
         // no authority on `session_wait_state` yet
@@ -6111,13 +6111,28 @@ impl DefaultServerDependencies {
             .with_endpoint_approvals(endpoint_approvals)
             // SDS9: the history adapters resolve their accounts' credentials
             // from the same vault as the endpoint brokers.
-            .with_history_sync(crate::history_sync::HistorySync::new(
-                endpoint_credentials,
-                ah_history_adapters::AdapterOptions {
-                    apple_messages_helper: config.history_store_reader.clone(),
-                    ..ah_history_adapters::AdapterOptions::default()
-                },
-            )),
+            .with_history_sync(
+                crate::history_sync::HistorySync::new(
+                    endpoint_credentials,
+                    ah_history_adapters::AdapterOptions {
+                        apple_messages_helper: config.history_store_reader.clone(),
+                        ..ah_history_adapters::AdapterOptions::default()
+                    },
+                )
+                // FHA-M8 (G5): with peers, one sync per account across the
+                // hub, under a database lease.
+                .with_replica_lease(config.replica.as_ref().map(|replica| {
+                    crate::history_sync::SyncLease {
+                        leases: ah_local_db::SingletonLeaseStore::new(
+                            db.pool(),
+                            replica.deployment_id.clone(),
+                        ),
+                        node_id: replica.node_id.clone(),
+                        ttl_secs: replica.node_lease_ttl_secs(),
+                        renew_every: replica.renew_interval(),
+                    }
+                })),
+            ),
         );
         // Every session's prompt-cache warmth estimate (Inbox Prioritization
         // M2): fed by the session store's events, the learned-lifetime

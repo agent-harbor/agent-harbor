@@ -3076,6 +3076,26 @@ impl TaskExecutor {
         if !self.campaign_telemetry.claim(&session.id) {
             return;
         }
+        // FHA-M8 (G5): once per campaign across hub replicas, not only in
+        // this process. One replica may stop the root while another observes
+        // its end; the shared claim decides which one emits. A claim that
+        // cannot be written emits nothing, since a missing span is better
+        // than a duplicate root.
+        match ah_local_db::EffectClaimStore::new(self.db.pool())
+            .claim(ah_local_db::EffectClaimStore::CAMPAIGN_SPAN, &session.id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                warn!(
+                    session_id = %session.id,
+                    %error,
+                    "could not claim the campaign span; emitting none"
+                );
+                return;
+            }
+        }
         let span = crate::campaign_telemetry::campaign_span(
             &session,
             &scope.org_id,

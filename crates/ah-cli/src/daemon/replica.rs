@@ -281,17 +281,38 @@ pub(crate) fn spawn_node_lease_renewal(pool: sqlx::AnyPool, replica: &ReplicaIde
 /// Whether this replica currently runs one singleton job, and under which
 /// fencing term (FHA-AREQ8, gap G5). Cheap to clone; a job's loop asks
 /// [`Self::held`] at every tick and skips the tick when it holds nothing.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SingletonGate {
     job: &'static str,
     term: tokio::sync::watch::Receiver<Option<ah_local_db::LeaseTerm>>,
+    /// The lease store and this replica's node id, for fencing the job's
+    /// effects on the held term ([`Self::fence`]); `None` on a single node,
+    /// whose effects need no fence.
+    fence: Option<(ah_local_db::SingletonLeaseStore, String)>,
+}
+
+// Written by hand because the lease store holds a database pool, which has
+// no useful `Debug`; the job, the current term and whether effects are
+// fenced are what a log line needs.
+impl std::fmt::Debug for SingletonGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SingletonGate")
+            .field("job", &self.job)
+            .field("term", &*self.term.borrow())
+            .field("fenced", &self.fence.is_some())
+            .finish()
+    }
 }
 
 impl SingletonGate {
     /// A gate that is always held at term 0: a single node runs every job.
     pub fn always(job: &'static str) -> Self {
         let (_tx, term) = tokio::sync::watch::channel(Some(ah_local_db::LeaseTerm(0)));
-        Self { job, term }
+        Self {
+            job,
+            term,
+            fence: None,
+        }
     }
 
     /// The term this replica holds the job at, or `None` when a peer runs it.
@@ -301,6 +322,13 @@ impl SingletonGate {
 
     pub fn job(&self) -> &'static str {
         self.job
+    }
+
+    /// The lease store and this replica's node id the job's effects are
+    /// fenced with (`ah_local_db::SingletonLeaseStore::begin_fenced`), or
+    /// `None` on a single node.
+    pub fn fence(&self) -> Option<(ah_local_db::SingletonLeaseStore, String)> {
+        self.fence.clone()
     }
 }
 
@@ -321,6 +349,7 @@ pub(crate) fn singleton_gate(
     let (tx, term) = tokio::sync::watch::channel(None);
     let leases = ah_local_db::SingletonLeaseStore::new(&pool, replica.deployment_id.clone());
     let node_id = replica.node_id.clone();
+    let fence = Some((leases.clone(), node_id.clone()));
     let ttl = replica.node_lease_ttl_secs();
     let interval = replica.renew_interval();
     tokio::spawn(async move {
@@ -371,5 +400,5 @@ pub(crate) fn singleton_gate(
             }
         }
     });
-    SingletonGate { job, term }
+    SingletonGate { job, term, fence }
 }

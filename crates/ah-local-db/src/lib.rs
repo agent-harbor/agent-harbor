@@ -703,7 +703,8 @@ pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityEr
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
 /// per cloud account.
 pub use singleton_leases::{
-    InventoryLeaseStore, InventoryScope, LeaseTerm, PrewarmClaimStore, SingletonLeaseStore,
+    EffectClaimStore, FencedClaim, FencingToken, InventoryLeaseStore, InventoryScope, LeaseTerm,
+    PrewarmClaimStore, SingletonLeaseStore,
 };
 
 /// Which hub replica owns each session (Durable-Execution-State-and-HA § 10,

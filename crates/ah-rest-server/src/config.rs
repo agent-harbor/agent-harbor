@@ -577,12 +577,14 @@ pub struct ServerConfig {
     /// plain PostgreSQL `database_path` keeps its multi-tenant meaning.
     pub single_owner_postgres: bool,
 
-    /// This hub replica's node id when the hub runs as one of several
-    /// replicas on one database (`specs/Durable-Execution-State-and-HA.md`
-    /// § 10, FHA-M8): every session this server inserts is recorded as owned
-    /// by it (`ah_local_db::SessionOwnerStore`), so a peer's restart leaves
-    /// it alone. `None` on a single-node server, which owns every session.
-    pub replica_node_id: Option<String>,
+    /// This server as one replica of a hub that several replicas serve from
+    /// one database (`specs/Durable-Execution-State-and-HA.md` § 10, FHA-M8);
+    /// `None` on a single-node server. Every session this server inserts is
+    /// recorded as owned by the replica's node
+    /// (`ah_local_db::SessionOwnerStore`), and per-account history syncs hold
+    /// a database lease, so a peer neither interrupts the one nor runs the
+    /// other at the same time.
+    pub replica: Option<ah_local_db::ReplicaIdentity>,
 
     /// Enable CORS headers for development
     pub enable_cors: bool,
@@ -1716,7 +1718,7 @@ impl Default for ServerConfig {
             metrics_listen: None,
             database_path,
             single_owner_postgres: false,
-            replica_node_id: None,
+            replica: None,
             enable_cors: false,
             jwt_secret: None,
             jwt_issuers: None,

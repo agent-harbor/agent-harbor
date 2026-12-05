@@ -198,6 +198,7 @@ const INVENTORIES: TermLeaseTable = TermLeaseTable {
 };
 
 /// The `singleton_leases` table: one lease per `(deployment, job)`.
+#[derive(Clone)]
 pub struct SingletonLeaseStore {
     pool: AnyPool,
     deployment_id: String,
@@ -250,6 +251,66 @@ impl SingletonLeaseStore {
     pub async fn release(&self, job: &str, node_id: &str, term: LeaseTerm) -> crate::Result<bool> {
         SINGLETONS.release(&self.pool, &[&self.deployment_id, job], node_id, term).await
     }
+
+    /// Begin the transaction an effect of `token`'s job is written in, fenced
+    /// on the token (FHA-AREQ8: every external effect of a singleton job
+    /// carries its term).
+    ///
+    /// Inside the new transaction the job's lease row is read (and, on
+    /// PostgreSQL, locked `FOR UPDATE`, so a takeover cannot commit between
+    /// this check and the caller's writes) and must still name the token's
+    /// node at the token's term with a deadline not yet passed in database
+    /// time. Returns the open transaction when it does, for the caller to
+    /// write its effect in and commit; returns `None`, having begun nothing
+    /// lasting, when the token is stale: a peer took the job over, or this
+    /// holder stalled past its deadline.
+    pub async fn begin_fenced(
+        &self,
+        token: &FencingToken,
+    ) -> crate::Result<Option<sqlx::Transaction<'static, sqlx::Any>>> {
+        let mut tx = self.pool.begin().await?;
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let lock = if crate::db_time::conn_is_postgres(tx.as_mut()) {
+            " FOR UPDATE"
+        } else {
+            // SQLite serializes writers; the caller's first write takes the
+            // database lock, and no takeover can commit in between.
+            ""
+        };
+        let sql = crate::dialect::portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT 1 AS held FROM singleton_leases \
+                 WHERE deployment_id = ? AND job = ? AND owner_node = ? AND term = ? \
+                   AND lease_deadline >= ?{lock}"
+            ),
+        );
+        let held = sqlx::query(&sql)
+            .bind(&self.deployment_id)
+            .bind(&token.job)
+            .bind(&token.node_id)
+            .bind(token.term.0)
+            .bind(&now)
+            .fetch_optional(tx.as_mut())
+            .await?
+            .is_some();
+        if held {
+            Ok(Some(tx))
+        } else {
+            tx.rollback().await?;
+            Ok(None)
+        }
+    }
+}
+
+/// A held singleton lease as every effect of its job presents it: the job,
+/// the holder and the fencing term it holds the lease at
+/// ([`SingletonLeaseStore::begin_fenced`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FencingToken {
+    pub job: String,
+    pub node_id: String,
+    pub term: LeaseTerm,
 }
 
 /// One cloud account's inventory scope (Durable-HA M17).
@@ -336,6 +397,17 @@ impl InventoryLeaseStore {
     }
 }
 
+/// The outcome of [`PrewarmClaimStore::claim_fenced`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FencedClaim {
+    /// This call claimed the key: warm it.
+    Claimed,
+    /// The key was claimed before: someone warms it already.
+    AlreadyClaimed,
+    /// The token no longer holds the job's lease: nothing was written.
+    Fenced,
+}
+
 /// The `prewarm_claims` table: at most one warm per warm key (FHA-M8). The
 /// pre-warmer claims a key before asking the cloud for capacity, instead of
 /// listing the cloud's instances and creating one when none is found, which
@@ -374,11 +446,89 @@ impl PrewarmClaimStore {
             == 1)
     }
 
+    /// [`Self::claim`], fenced on the pre-warm job's lease: the claim, which
+    /// gates the cloud create, is written only while `token` still holds the
+    /// lease at its term ([`SingletonLeaseStore::begin_fenced`]). A replica
+    /// that lost the job, even one that has not noticed yet, warms nothing.
+    pub async fn claim_fenced(
+        &self,
+        leases: &SingletonLeaseStore,
+        token: &FencingToken,
+        warm_key: &str,
+        org_id: &str,
+    ) -> crate::Result<FencedClaim> {
+        let Some(mut tx) = leases.begin_fenced(token).await? else {
+            return Ok(FencedClaim::Fenced);
+        };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let sql = crate::dialect::portable_conn(
+            tx.as_mut(),
+            "INSERT INTO prewarm_claims (warm_key, org_id, claimed_at) VALUES (?, ?, ?) \
+             ON CONFLICT (warm_key) DO NOTHING",
+        );
+        let inserted = sqlx::query(&sql)
+            .bind(warm_key)
+            .bind(org_id)
+            .bind(&now)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected()
+            == 1;
+        tx.commit().await?;
+        Ok(if inserted {
+            FencedClaim::Claimed
+        } else {
+            FencedClaim::AlreadyClaimed
+        })
+    }
+
     /// Give a claim up after its warm failed, so a later tick retries it.
     pub async fn release(&self, warm_key: &str) -> crate::Result<()> {
         let sql = portable(&self.pool, "DELETE FROM prewarm_claims WHERE warm_key = ?").await?;
         sqlx::query(&sql).bind(warm_key).execute(&self.pool).await?;
         Ok(())
+    }
+}
+
+/// The `effect_claims` table: effects a hub takes at most once, whichever
+/// replica gets to them first (FHA-M8 G5). The first kind is
+/// [`EffectClaimStore::CAMPAIGN_SPAN`].
+pub struct EffectClaimStore {
+    pool: AnyPool,
+}
+
+impl crate::connection::RoutedReads for EffectClaimStore {
+    const READ_CONSISTENCY: crate::connection::ReadConsistency =
+        crate::connection::ReadConsistency::Strong;
+}
+
+impl EffectClaimStore {
+    /// The `ah.campaign` span of a campaign, keyed by its root session id.
+    pub const CAMPAIGN_SPAN: &'static str = "campaign-span";
+
+    pub fn new(pool: &AnyPool) -> Self {
+        Self { pool: pool.clone() }
+    }
+
+    /// Claim the effect `(kind, key)`. `true` when this call created the
+    /// claim and the caller is to take the effect; `false` when some replica
+    /// claimed it before.
+    pub async fn claim(&self, kind: &str, key: &str) -> crate::Result<bool> {
+        let now = db_now_plus(&self.pool, 0).await?;
+        let sql = portable(
+            &self.pool,
+            "INSERT INTO effect_claims (kind, claim_key, claimed_at) VALUES (?, ?, ?) \
+             ON CONFLICT (kind, claim_key) DO NOTHING",
+        )
+        .await?;
+        Ok(sqlx::query(&sql)
+            .bind(kind)
+            .bind(key)
+            .bind(&now)
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            == 1)
     }
 }
 
@@ -480,5 +630,100 @@ mod tests {
         assert!(claims.claim("task-1-200", "org").await.unwrap());
         claims.release("task-1-100").await.unwrap();
         assert!(claims.claim("task-1-100", "org").await.unwrap());
+    }
+
+    /// FHA-AREQ8: a singleton job's effect carries its term, and a holder
+    /// whose term is stale has its effect refused. Replica `a` held the
+    /// pre-warm job at a term and stalled; `b` took the job over at a higher
+    /// term. `a`'s claim, which would gate a cloud create, is refused and
+    /// writes nothing; `b`'s, at the current term, goes through. A holder
+    /// whose own lease lapsed with no successor yet is refused too.
+    ///
+    /// Fails if the fence is removed: `a`'s stale claim would be written and
+    /// `a` would warm a fire that `b` warms as well.
+    #[tokio::test]
+    async fn a_stale_term_holders_effect_is_refused() {
+        let db = Database::open_in_memory().await.unwrap();
+        let leases = SingletonLeaseStore::new(db.pool(), "d");
+        let claims = PrewarmClaimStore::new(db.pool());
+        let token = |node: &str, term: LeaseTerm| FencingToken {
+            job: "prewarm".into(),
+            node_id: node.into(),
+            term,
+        };
+
+        let a_term = leases.claim("prewarm", "a", 30).await.unwrap().expect("a holds");
+        expire(&db, "singleton_leases").await;
+        // `a`'s own lease lapsed and nobody took over: still refused.
+        assert_eq!(
+            claims
+                .claim_fenced(&leases, &token("a", a_term), "fire-1", "org")
+                .await
+                .unwrap(),
+            FencedClaim::Fenced,
+            "a lapsed holder's effect is refused"
+        );
+        let b_term = leases.claim("prewarm", "b", 30).await.unwrap().expect("b takes over");
+        assert!(b_term.0 > a_term.0);
+        assert_eq!(
+            claims
+                .claim_fenced(&leases, &token("a", a_term), "fire-1", "org")
+                .await
+                .unwrap(),
+            FencedClaim::Fenced,
+            "the stale holder's effect is refused"
+        );
+        assert_eq!(
+            claims
+                .claim_fenced(&leases, &token("b", b_term), "fire-1", "org")
+                .await
+                .unwrap(),
+            FencedClaim::Claimed,
+            "the current holder's effect is written"
+        );
+        assert_eq!(
+            claims
+                .claim_fenced(&leases, &token("b", b_term), "fire-1", "org")
+                .await
+                .unwrap(),
+            FencedClaim::AlreadyClaimed
+        );
+        // `a`'s refused attempts wrote nothing: the only claim is `b`'s.
+        let rows: i64 = sqlx::query("SELECT COUNT(*) AS n FROM prewarm_claims")
+            .fetch_one(db.pool())
+            .await
+            .unwrap()
+            .get("n");
+        assert_eq!(rows, 1);
+    }
+
+    /// Fails if an effect can be claimed twice across replicas, or if two
+    /// kinds or keys share one claim.
+    #[tokio::test]
+    async fn an_effect_is_claimed_once_across_replicas() {
+        let db = Database::open_in_memory().await.unwrap();
+        // Two stores over one database stand for two replicas.
+        let (on_a, on_b) = (
+            EffectClaimStore::new(db.pool()),
+            EffectClaimStore::new(db.pool()),
+        );
+        let kind = EffectClaimStore::CAMPAIGN_SPAN;
+        assert!(on_a.claim(kind, "root-1").await.unwrap());
+        assert!(
+            !on_b.claim(kind, "root-1").await.unwrap(),
+            "the peer skips it"
+        );
+        assert!(
+            !on_a.claim(kind, "root-1").await.unwrap(),
+            "and so does a retry"
+        );
+        assert!(
+            on_b.claim(kind, "root-2").await.unwrap(),
+            "another key is its own"
+        );
+        assert!(
+            on_a.claim("other-kind", "root-1").await.unwrap(),
+            "another kind too"
+        );
     }
 }

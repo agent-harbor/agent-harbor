@@ -2440,8 +2440,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // §4), under the history key this server configures below.
             index_recordings_on_upload: true,
             database_path,
-            // FHA-M8 (G1): the sessions this replica inserts are its own.
-            replica_node_id: replica.session_owner(),
+            // FHA-M8: this server as one replica of several, or `None` on a
+            // single node (G1 session ownership, G5 history-sync leases).
+            replica: replica.mode.is_multi_replica().then(|| replica.clone()),
             token_encryption_key_path,
             public_base_url,
             platform_bot_token_source,
@@ -3556,8 +3557,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         },
                         None => crate::agent::prewarm::PreWarmConfig::default(),
                     };
-                    let gate =
-                        super::replica::singleton_gate(pool.clone(), &prewarm_replica, "prewarm");
+                    let gate = super::replica::singleton_gate(
+                        pool.clone(),
+                        &prewarm_replica,
+                        crate::agent::prewarm::PREWARM_JOB,
+                    );
                     crate::agent::prewarm::spawn_prewarmer_with_system_clock(
                         pool, warm_pool, config, gate,
                     );
