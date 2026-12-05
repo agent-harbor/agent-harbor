@@ -245,6 +245,35 @@ impl TextClass {
     pub const fn bit(self) -> ClassMask {
         1 << self.code()
     }
+
+    /// The weight of a match in this class's text in a search's score
+    /// (SDS-AREQ16, operator decision 2026-12-05;
+    /// `specs/Encrypted-Chat-History-Database.md` § "One ranking for
+    /// chat-history and coding-session search"): created 4, authored 2,
+    /// observed 1, the URL list ½, so a session that wrote a pull request
+    /// outranks one that only printed it. A chat's text is all authored.
+    pub const fn weight(self) -> f64 {
+        match self {
+            Self::Created => 4.0,
+            Self::Authored => 2.0,
+            Self::Observed => 1.0,
+            Self::Urls => 0.5,
+        }
+    }
+
+    /// [`Self::weight`] as SQL over the code `expression` of a row's class
+    /// (`rowid % 4` in the SQLite word table, `class` in PostgreSQL's
+    /// `history_index_segments`).
+    pub fn weight_sql(expression: &str) -> String {
+        let arms: String = Self::ALL
+            .into_iter()
+            .map(|class| format!(" WHEN {} THEN {:.1}", class.code(), class.weight()))
+            .collect();
+        format!(
+            "(CASE {expression}{arms} ELSE {:.1} END)",
+            Self::Authored.weight()
+        )
+    }
 }
 
 /// A set of [`TextClass`]es, one bit per class.
