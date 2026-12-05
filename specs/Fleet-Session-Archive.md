@@ -1072,6 +1072,90 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
   - **Not a recording read.** A session whose `events.ahr` is missing or
     unreadable is answered from its rows alone.
 
+### 3.9 Where a recording lives on a PostgreSQL hub
+
+Amended 2026-12-05 for FHA-M4, following from FHA-AREQ3 (operator,
+2026-12-01): the hub holds no state outside its database, and one replication
+and one backup cover everything. On a hub in the single-owner PostgreSQL mode
+([One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md) § "Single-owner
+PostgreSQL mode"), the recordings this section's uploads write
+(`{recordings_dir}/{id}/events.ahr`) are in the hub's database instead. Each
+replica then reads every recording, whichever replica received it. A SQLite hub
+is unchanged.
+
+- **Chunks and segments.** A recording is a sequence of segments. Each holds
+  one AHR block exactly as the file would hold it, so a sealed `AHRE`
+  recording stays sealed. A block's bytes are stored once per organization
+  under their SHA-256 (`recording_chunks`, keyed by organization and hash). A
+  segment (`recording_segments`, keyed by organization, session and sequence)
+  names its chunk, its byte offset in the recording and its length. The
+  recording is the concatenation of its segments in sequence order. Its byte
+  offsets are the ones the file would have, so a reader's saved position means
+  the same on every replica, and `GET .../recording?format=ahr` still answers
+  it byte for byte. Two blocks with the same bytes, in the same organization,
+  share a chunk. Nothing relies on that: chunks are never shared between
+  organizations, and the high-water mark, not the hash, is what keeps a
+  record from being appended twice.
+- **An append commits before it is acknowledged.** An ingest batch, by
+  `recording/append` or the QUIC upstream stream, is one transaction:
+  - the generation check;
+  - the drop of records at or below `acknowledged_seq`;
+  - the chunk;
+  - the next segment;
+  - the new `acknowledged_seq`.
+
+  So a batch and its acknowledgement commit together. The file path commits
+  the block, then the index row, separately. The event-index contiguity `400`
+  (`validate_frame_batch`) and the sequence-gap warning and counters
+  (`recording_seq_gap`, `ah_hub_recording_seq_gaps_total`,
+  `ah_hub_recording_seq_gap_frames_total`) apply unchanged. Both ingest routes
+  call one shared helper for them.
+
+- **The events lock** is the transaction's per-session advisory lock
+  (`pg_advisory_xact_lock`). Its key is a class of its own and a hash of the
+  organization and session, so it never collides with the agent-notification
+  queue's lock. It orders exactly what the file lock (`events.ahr.lock`)
+  orders above, across replicas:
+  - an append, from its generation check to its high-water mark;
+  - a finalize;
+  - a re-import, whose truncation removes the session's segments in the
+    transaction that resets its index row;
+  - an append registration.
+- **A live tail follows across replicas.** A reader on one replica waits on
+  that replica's change signal for the session. The replica learns of a
+  segment another replica committed from its quiet once-a-second look at the
+  segments table's `seq` identity, as the agent-notification queue's
+  foreign-write watch does
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md)). So a block
+  appended through one replica reaches a tail on another within about two
+  seconds.
+- **Retention.** The configuration file's `[server] recordings_retention_days`
+  sets how long an ended session's recording is kept. Unset, the default, keeps
+  every recording, as the file store does. A paced background sweep, run by one
+  replica at a time under an advisory lock, removes in small batches:
+  - the segments of each session whose status is terminal, but not one a
+    resume continues (`stopped`, `interrupted`), and with no append for a day
+    past the retention;
+  - then the chunks no segment names.
+
+  It never removes a recording a live or resumable session may still append
+  to. The days, and whether a size budget is wanted beside them, are the
+  operator's choice per deployment.
+
+- **What the database then holds.** The recordings: about 44 GB on today's
+  hub, growing with use. Its WAL, its backups and its vacuum carry them, and
+  the deployment sizes the database for them
+  ([One-Click-Cloud-Launchers.md](One-Click-Cloud-Launchers.md) § "Single-owner
+  PostgreSQL mode").
+- **What stays a file.** The terminal recording (`recording.ahr`) of a session
+  that ran on the hub's own host is written by that host's recorder, and
+  follower viewers read it from that host (Session-Sharing M13). It is not an
+  upload. It stays on the host, and is lost with it.
+- **Moving the recordings in.** FHA-M5's copy tool imports a hub's existing
+  files. It keeps each file's block boundaries, so every byte offset is the
+  same after the import, and it is idempotent. The import is rehearsed on a copy
+  on a bench host before any deployment's cutover.
+
 ## 4. Index
 
 The server's session index is the chat-history store

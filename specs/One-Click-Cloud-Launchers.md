@@ -219,8 +219,14 @@ third combination: **the single-owner hub's own database, on PostgreSQL.**
   fleet-gateway database of a different deployment) is refused beside it.
 - **What stays on the volume.** The files beside the database (`webui-password.json`, the passkey
   and step-up factor files, the connector proposal directory), the bootstrap and owner-key state
-  (`bootstrap/`, `api-keys/`), the identity, recordings and the vault. They are not database
-  content on the SQLite hub either.
+  (`bootstrap/`, `api-keys/`), the identity and the vault. They are not database content on the
+  SQLite hub either. The recordings devices upload are in the database
+  ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) § 3.9; amended 2026-12-05 for FHA-M4). Only
+  the terminal recording of a session run on the hub's own host stays there.
+- **Sizing the database.** It holds the recordings. That is about 44 GB on today's hub, and grows
+  with every session recorded until `[server] recordings_retention_days` bounds it. Size the
+  database volume, its WAL and its backup repository for the recordings plus the rest of the
+  hub's state.
 - **Failure behaviour.** The hub does not start, and does not fall back to SQLite, when: the
   setting is set but empty or not a `postgres://` / `postgresql://` URL; the database cannot be
   reached or authenticated to; the database carries the hosted security layer; or the migration

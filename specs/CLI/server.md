@@ -561,7 +561,13 @@ ENVIRONMENT (hub database)
                               account-limits import; FHA-M4). The
                               notification routing store, the inbox and
                               the agent-notification queue are in the
-                              PostgreSQL database.
+                              PostgreSQL database, and so are the
+                              recordings devices upload
+                              (Fleet-Session-Archive.md § 3.9). The
+                              configuration file's
+                              `[server] recordings_retention_days` sets
+                              how long an ended session's recording is
+                              kept there; unset keeps every one.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
