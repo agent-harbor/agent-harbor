@@ -704,6 +704,13 @@ services.agent-harbor.access-point = {
 | `securityHeaders.xContentTypeOptions` | bool   | true     | Enable X-Content-Type-Options |
 | `securityHeaders.xXssProtection`      | bool   | true     | Enable X-XSS-Protection       |
 
+The load balancer sets no `Content-Security-Policy` on a proxied response, and
+no `X-Content-Security-Policy`, which current browsers do not enforce. The hub sets each
+route's policy itself (`crates/ah-rest-server/src/webui_assets.rs`, the badge,
+feedback and handoff-view handlers), and a browser enforces every policy a
+response carries, so a second one at the proxy would block what the route's
+own policy allows, such as the WebUI's inline hydration script.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description                      |
