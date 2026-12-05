@@ -886,7 +886,12 @@ pub(crate) fn boundary_covers(
         InboxItemKind::LoginRequest
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback => false,
+        | InboxItemKind::AsyncFeedback
+        // A sudo or egress gate, an AREQ's approval and a terminal handed
+        // to a person are a person's decisions, as an approval is.
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand => false,
     }
 }
 
@@ -1481,7 +1486,12 @@ impl ManagerItemEvaluator {
             InboxItemKind::LoginRequest
             | InboxItemKind::ApprovalRequest
             | InboxItemKind::BudgetApprovalRequired
-            | InboxItemKind::AsyncFeedback => {
+            | InboxItemKind::AsyncFeedback
+            // A sudo or egress gate, an AREQ's approval and a terminal handed
+            // to a person are a person's decisions, as an approval is.
+            | InboxItemKind::SecurityApproval
+            | InboxItemKind::AreqApproval
+            | InboxItemKind::InteractiveCommand => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -2506,6 +2516,10 @@ async fn sync(
             InboxItemKind::LoginRequest
                 | InboxItemKind::ApprovalRequest
                 | InboxItemKind::AsyncFeedback
+                // A person's decisions, which the Manager never makes.
+                | InboxItemKind::SecurityApproval
+                | InboxItemKind::AreqApproval
+                | InboxItemKind::InteractiveCommand
         ) || managers_own_wait(&item)
         {
             let was_tracked = tracked.remove(&item.id).is_some();

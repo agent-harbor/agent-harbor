@@ -685,3 +685,135 @@ resource = "charge:{{charge"
         refusal(&bad_hash)
     );
 }
+
+/// The rest of the review's findings: path grammar edges, JSON pointers and
+/// JSONPaths, the counts of the GraphQL and batch tables, and the credential
+/// and mode checks that had no refusal test.
+#[test]
+fn test_gate_manifest_remaining_review_gaps_are_refused() {
+    let route = |path: &str| {
+        format!(
+            "{ACME}\n[[gate_routes]]\nhost = \"api.acme.example\"\nmethod = \"GET\"\npath = \"{path}\"\noperation = \"acme.invoices.list\"\n"
+        )
+    };
+    // `**` only as the last segment; a capture name only once; no empty segment.
+    for (path, reason) in [
+        ("/v2/**/x", "**"),
+        ("/v2/{a}/{a}", "twice"),
+        ("/v2//x", "empty segment"),
+    ] {
+        let error = refusal(&route(path));
+        assert!(error.contains(reason), "{path}: {error}");
+    }
+
+    // A batch carries at least one item and at most 100.
+    let batch = |max: u32, items: &str, item_route: &str| {
+        format!(
+            "{ACME}\n[[gate_batches]]\nhost = \"api.acme.example\"\npath = \"/v1/batch\"\nitems = \"{items}\"\n{item_route}max_items = {max}\n"
+        )
+    };
+    let error = refusal(&batch(0, "$.requests", ""));
+    assert!(error.contains("max_items"), "{error}");
+    Extension::from_str(&batch(100, "$.requests", "")).expect("100 items is the bound");
+    // `items` is a JSONPath, the item_route members are JSON pointers.
+    let error = refusal(&batch(5, "requests", ""));
+    assert!(
+        error.contains("items") && error.contains("JSONPath"),
+        "{error}"
+    );
+    let error = refusal(&batch(
+        5,
+        "$.requests",
+        "item_route = { method = \"method\" }\n",
+    ));
+    assert!(
+        error.contains("item_route") && error.contains("JSON pointer"),
+        "{error}"
+    );
+    Extension::from_str(&batch(
+        5,
+        "$.requests",
+        "item_route = { method = \"/verb\", path = \"/url\", body = \"/payload\" }\n",
+    ))
+    .expect("three JSON pointers are accepted");
+
+    // `body_match.pointer` and `failure_when` are JSON pointers.
+    let bad_match = change(
+        ACME,
+        "method = \"POST\"\npath = \"/v1/refunds\"\nbody_format = \"json\"\n",
+        "method = \"POST\"\npath = \"/v1/refunds\"\nbody_format = \"json\"\nbody_match = [{ pointer = \"method\", equals = \"x\" }]\n",
+    );
+    let error = refusal(&bad_match);
+    assert!(
+        error.contains("body_match") && error.contains("JSON pointer"),
+        "{error}"
+    );
+    let bad_failure = change(
+        ACME,
+        "path = \"/v1/invoices\"\n",
+        "path = \"/v1/invoices\"\nfailure_when = \"errors\"\n",
+    );
+    let error = refusal(&bad_failure);
+    assert!(
+        error.contains("failure_when") && error.contains("JSON pointer"),
+        "{error}"
+    );
+
+    // The GraphQL and batch tables are bounded like the route table (rule 7).
+    let mut many_fields = format!(
+        "{ACME}\n[[gate_graphql]]\nhost = \"api.acme.example\"\npath = \"/graphql\"\nfields = [\n"
+    );
+    for i in 0..501 {
+        many_fields.push_str(&format!(
+            "  {{ type = \"query\", field = \"f{i}\", operation = \"acme.invoices.list\" }},\n"
+        ));
+    }
+    many_fields.push_str("]\n");
+    assert!(
+        refusal(&many_fields).contains("500"),
+        "{}",
+        refusal(&many_fields)
+    );
+    let mut many_persisted = format!(
+        "{ACME}\n[[gate_graphql]]\nhost = \"api.acme.example\"\npath = \"/graphql\"\nfields = []\npersisted = [\n"
+    );
+    for i in 0..2_001 {
+        many_persisted.push_str(&format!(
+            "  {{ sha256 = \"{i:064x}\", operation = \"acme.invoices.list\" }},\n"
+        ));
+    }
+    many_persisted.push_str("]\n");
+    assert!(
+        refusal(&many_persisted).contains("2000"),
+        "{}",
+        refusal(&many_persisted)
+    );
+    let mut many_tables = ACME.to_string();
+    for _ in 0..51 {
+        many_tables.push_str(&batch(5, "$.requests", "").replace(ACME, ""));
+    }
+    assert!(
+        refusal(&many_tables).contains("gate_batches"),
+        "{}",
+        refusal(&many_tables)
+    );
+
+    // A mode-P CLI is classified by the route map, so a command naming it is refused.
+    let proxied = format!(
+        "{ACME}\n[[gate_clis]]\nname = \"acme\"\nmode = \"proxy\"\nenv = [\"ACME_API_KEY\"]\n\n[[gate_commands]]\ncli = \"acme\"\nargv = [\"x\"]\noperation = \"acme.invoices.list\"\n"
+    );
+    let error = refusal(&proxied);
+    assert!(
+        error.contains("proxied") && error.contains("acme"),
+        "{error}"
+    );
+
+    // A mapped read needs a session credential; a mapped write needs an executor credential.
+    let no_session = change(
+        ACME,
+        "[[credentials]]\nname = \"acme-read-key\"\nservice = \"acme\"\nkind = \"api_key\"\nscopes = [\"read\"]\ninject_as = { env = \"ACME_API_KEY\" }\nauth = \"bearer\"\n",
+        "",
+    );
+    let error = refusal(&no_session);
+    assert!(error.contains("[[credentials]]"), "{error}");
+}

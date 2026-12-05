@@ -1182,6 +1182,11 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         manager: None,
         manager_role: None,
         manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 

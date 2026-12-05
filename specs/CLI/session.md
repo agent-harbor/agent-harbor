@@ -1071,8 +1071,9 @@ OPTIONS
                                write nothing (not the re-arm prompt file
                                either)
   --verify                     Before installing, check that the installed
-                               claude resumes the session with its whole
-                               history (non-interactive, nothing persisted,
+                               claude resumes the session: a request it
+                               sends carries the session's first and last
+                               message (non-interactive, nothing persisted,
                                model requests answered by ah on a loopback
                                port, other destinations refused; may cost
                                model tokens only when managed settings ah

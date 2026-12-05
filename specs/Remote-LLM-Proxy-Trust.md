@@ -39,13 +39,20 @@ every launch in remote mode reads it from there:
 - A launch that finds no token registers the device itself, with the same
   request and into the same store, so a device that never ran `register`
   still ends up with exactly one token. A token the store records as expired
-  (or within five minutes of expiry) is renewed the same way.
+  (or within five minutes of expiry) is renewed: the launch asks the server
+  to renew that token, naming it, and the server issues its successor only
+  when that token was not revoked. A renewal of a revoked token is refused
+  (`403` `llm_proxy_device_token_revoked`) and handled as a refused token
+  below, so a revocation holds whether the launch presents the token to the
+  proxy or tries to renew it first.
 - A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
-  expired early on the server) fails the launch with a diagnostic that names
-  the token id and `ah servers proxy register`. It is **not** replaced
-  automatically: an automatic replacement would make revoking a token
-  meaningless, because the next launch would mint a new one over the same
-  user session. The refused token stays in the store, so every later launch
+  expired early on the server), or whose renewal the server refuses, fails the
+  launch with a diagnostic that names the token id and
+  `ah servers proxy register`. It is **not** replaced automatically: an
+  automatic replacement would make revoking a token meaningless, because the
+  next launch would mint a new one over the same user session. The store
+  records the refusal with the token, and no later launch renews or replaces
+  a token recorded as refused, whatever its expiry, so every later launch
   fails the same way until the operator registers again (or, for a revoked
   device, until the device is allowed again and registered).
 - `register` replaces the stored token and revokes the token it replaces, so

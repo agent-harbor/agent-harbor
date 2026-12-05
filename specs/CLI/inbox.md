@@ -59,8 +59,9 @@ own routes (`/sessions/{id}/sudo-approvals/...`, `/domain-approvals/...`) and is
   under (the item's `requestId`). An item that names none cannot be answered or approved by the
   command and is refused, as is an unknown item id.
 - `answer` takes a `blocked_question` or an `async_feedback` item. `approve` takes a
-  `permission_gate` item only. An approval request (`approval_request`, an AREQ) and a
-  `budget_approval_required` item are decided by the operator: `ah inbox approve` refuses them with a
+  `permission_gate` item only. An approval request (`approval_request`, an AREQ), a
+  `budget_approval_required`, an `areq_approval` and a `security_approval` item (decided through its
+  sudo- or domain-approval route) are decided by a person: `ah inbox approve` refuses them with a
   message saying so and sends nothing, and the server refuses the routes that decide them
   (`/approval-requests/{id}/decision`, `/areqs/{key}/approve|reject`, `/proposals/{id}/approve`,
   `/conversation-dispatches/{id}/approve|reject`) to a Manager's token.
