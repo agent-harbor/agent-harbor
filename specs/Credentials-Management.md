@@ -2357,7 +2357,7 @@ of both agents.
 
 **Eligible pool.** $\text{Pool}(M)$ is the set of accounts with `access = granted` that pass the
 hard exclusions of `Auto` and the repository policy of the session being planned
-(RAR-AREQ1/2: the plan is computed per policy class, see [Placement](#mas-placement)).
+(RAR-AREQ1/2: the policy classes are planned jointly, see [Placement](#mas-placement)).
 
 **Scarce model.** $M$ is _scarce_ when $|\text{Pool}(M)| \le k$ (`scarce-pool-max`, default 2) or
 when the planner's floor $F_M(\text{now}) > 0$. The first test is a cheap pre-filter that decides
@@ -4427,7 +4427,9 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
    of that agent over 30 days. An account's **free discretionary quota** is
    $c_a - h_a - \sum_i \max(0, S_i - s_i)$, its discretionary quota less the expected remaining
    draw of the sessions already bound to it (their 0.9 totals less what they have spent, as in
-   [admission](#mas-admission)). For a slot that is not $M$-pinned, an account is a **holder**
+   [admission](#mas-admission)), and $h_a$ the holds of every policy class on the account
+   ([Policy classes](#mas-placement)). For a slot that is not $M$-pinned (or is $M$-pinned in a
+   class the hold was not placed for), an account is a **holder**
    when its free discretionary quota is below $d$; it re-enters the ordinary pool only when that
    quota is at least $1.5\,d$ (a hysteresis band against flapping). A holder is a
    **last-resort** candidate: ranked below every non-holder candidate, whatever the scores. An
@@ -4523,7 +4525,7 @@ host that both hold its credential) has two owners that cannot see each other's 
 with its own demand and the outcome is claimed per site only. The operator can name the owner
 (`planner-owner`), and the plan then excludes the other site's accounts from its holds. It runs on a timer (every 10 minutes) and on events (a window reset, a
 `limited` observation, an access-map change). The result is a `reserve_plan` row set: `org_id`,
-`model_id`, `owner`, `term`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and
+`model_id`, `class_id` (the policy class the hold serves, below), `owner`, `term`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and
 per account the hold path `(from_ms, hold)` breakpoints derived from $F_M(t)$ and its placement.
 A site applies a plan only in the order of `(term, epoch)` (`MAS-INV14`): an owner that takes over
 (after a partition or a rename of `planner-owner`) starts a higher `term`, so a delayed plan of the
@@ -4542,10 +4544,20 @@ fall back to their last plan and then to the current `Auto` as under Staleness.
   and through the proxy and one owner exists (the server, or a named `planner-owner`), that owner
   sums both, so the two sites never plan the same account separately.
 
-**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2), so the
-plan is computed for the full pool and for each distinct policy class seen in the last 7 days
-(`allowed-accounts` sets, kept as opaque class ids, not repository names); a session uses the plan
-of its class, or the full-pool plan with holds restricted to permitted accounts.
+**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2). A
+_policy class_ is a distinct `allowed-accounts` set seen in the last 7 days, kept as an opaque class
+id, not repository names; a session with no restriction is in the full-pool class. The classes
+share accounts, so they are planned **jointly**: one computation places every class's floor, each
+class's holds only on accounts that class permits, and an account that several classes share
+carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what
+the account can hold, as in § Shared windows). The `reserve_plan` rows are keyed by class
+(`class_id`), so the plan says which class each hold protects. **Every selector honours every
+class's holds:** in rule 2 of [Integration](#mas-integration), $h_a$ is the sum of all classes'
+holds on the account, and a hold on model $M$ is drawn only by an $M$-pinned slot of the class it
+was placed for. So a session of one class never spends a hold placed for another, and a class's
+floor is protected on shared accounts as on its own. A session whose class has no rows yet (first
+seen since the last computation) honours every hold and draws none, and its class joins the next
+computation, which the first sighting of a class triggers like an access-map change.
 
 **Concurrency.** The hold is a floor in absolute units, not a lock. Two selectors drawing in
 parallel can overshoot by at most their in-flight draw over the staleness bound; the floor adds a
@@ -4904,7 +4916,8 @@ contributes nothing and the current `Auto` decides.
   redeemable by an API call that Agent Harbor does not read or make yet (S4, S5).
 - **E16 — Planner-owner placement and policy classes** ([placement](#mas-placement)). _Serves_
   AREQ1, CON1. _Hypothesis_: one owner of the limits store avoids two planners drawing the same
-  account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
+  account, and planning the policy classes jointly keeps one class from spending another's holds
+  on a shared account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
   floor at most the margin $m$; overshoot of the 5-hour budget at most $(n_{\text{sel}}-1)\,\hat E_{0.9}$ between sites that see each other, none between sites that do not; a plan of a superseded term is never applied. _Fallback_: each site plans for itself,
   claimed per site only.
 - **E17 — Capture-session hints: `model`, `launch_class`, `burn_hint`, `deferral_age_ms`**
