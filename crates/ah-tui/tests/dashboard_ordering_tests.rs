@@ -401,6 +401,12 @@ fn item(
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 

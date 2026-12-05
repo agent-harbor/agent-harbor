@@ -60,6 +60,7 @@ pub mod aws;
 pub mod aws_credentials;
 pub mod aws_images;
 pub mod aws_launch_contract;
+pub mod aws_limits;
 pub mod aws_plain_base;
 pub mod aws_provisioner;
 pub mod aws_query;

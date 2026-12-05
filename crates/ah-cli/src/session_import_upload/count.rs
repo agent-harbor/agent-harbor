@@ -15,9 +15,11 @@
 //! 2. asks the server, through `POST /api/v1/sessions/import/held`, which of
 //!    the sessions the import would upload (`unchanged` or `would-upload`) it
 //!    holds under this host's origin node, in batches of at most
-//!    [`ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS`] keys;
-//! 3. sorts each into one of four categories ([`Category`]): held as it is
-//!    now, held but older, registered with its upload unfinished, or missing;
+//!    [`ah_rest_api_contract::SESSION_IMPORT_HELD_MAX_KEYS`] keys, waiting
+//!    out the server's `429` answers ([`super::pacing`]);
+//! 3. sorts each into one of five categories ([`Category`]): held as it is
+//!    now, held but older, growing with its finalize deferred, registered
+//!    with its upload unfinished, or missing;
 //! 4. reports, besides, the import's own local markers: sessions whose
 //!    upload failed in an earlier run (the next run retries them) and sessions
 //!    the converter refused.
@@ -29,6 +31,18 @@
 //! file. For a session it would upload and the server holds, they are
 //! computed by converting it once more (the dry run's report carries no
 //! hashes); a session the server does not hold needs no conversion.
+//!
+//! "Growing" is a held session whose recording is not finalized because the
+//! import deferred its finalize (§3 "Finalize of a grown session"). The
+//! server cannot tell it from an upload a killed run left, so the import
+//! state decides: it records the deferral with the server's high-water mark
+//! once every frame of the growth was acknowledged, and the session counts
+//! as growing when the server's `acknowledged_seq`, `converter_version`,
+//! `native_len` and `native_sha256` are the ones the state recorded. Any
+//! other recording that is not finalized is an unfinished upload. A
+//! deferred session whose file grew again since counts as growing too: the
+//! server holds every frame the import sent, and the next run appends the
+//! rest.
 //!
 //! The count writes nothing: not to the server (the route is read-only), not
 //! to the import state (it is opened read-only), not to the native stores.
@@ -46,6 +60,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde::Serialize;
 
+use super::pacing::paced;
 use super::state::{FileState, ImportState, StateKey};
 use super::{SessionAction, SessionResult, UploadArgs, credentials, run_upload};
 use crate::rest_cli::{print_json, write_stdout};
@@ -101,8 +116,12 @@ pub enum Category {
     /// Held with its recording finalized, from an older state of the session
     /// (its length, hash or converter differ): the next run uploads it again.
     HeldOlder,
-    /// Registered, but its recording is not finalized: an upload that did not
-    /// finish.
+    /// Held with every frame the import uploaded acknowledged, but not
+    /// finalized: the session grew and its finalize waits for its file to be
+    /// quiet (growing, finalize deferred). Not counted as held.
+    Growing,
+    /// Registered, but its recording is not finalized for another reason: an
+    /// upload that did not finish.
     UploadUnfinished,
     /// Not held.
     Missing,
@@ -116,6 +135,8 @@ pub struct Counts {
     pub local: u64,
     pub held_current: u64,
     pub held_older: u64,
+    /// Growing, finalize deferred ([`Category::Growing`]).
+    pub growing: u64,
     pub upload_unfinished: u64,
     pub missing: u64,
 }
@@ -126,6 +147,7 @@ impl Counts {
         match category {
             Category::HeldCurrent => self.held_current += 1,
             Category::HeldOlder => self.held_older += 1,
+            Category::Growing => self.growing += 1,
             Category::UploadUnfinished => self.upload_unfinished += 1,
             Category::Missing => self.missing += 1,
         }
@@ -322,13 +344,18 @@ async fn lookup(
     };
     for batch in batches {
         let asked = batch.len();
-        let response = client
-            .session_import_held(&SessionImportHeldRequest {
-                device_id: device_id.clone(),
-                sessions: batch,
-            })
-            .await
-            .map_err(|error| anyhow!("the server did not answer the held lookup: {error}"))?;
+        let request = SessionImportHeldRequest {
+            device_id: device_id.clone(),
+            sessions: batch,
+        };
+        // The server admits 12 lookups a minute per credential; a `429` is
+        // waited out and the batch asked again (§3 "Request limits of the
+        // import routes").
+        let response = paced("held lookup", || {
+            client.session_import_held_with_retry_after(&request)
+        })
+        .await
+        .map_err(|error| anyhow!("the server did not answer the held lookup: {error}"))?;
         held.requests += 1;
         if response.sessions.len() != asked {
             bail!(
@@ -362,7 +389,11 @@ async fn categorize(
         return Category::Missing;
     }
     if answer.finalized != Some(true) {
-        return Category::UploadUnfinished;
+        return if finalize_deferred(answer, prior) {
+            Category::Growing
+        } else {
+            Category::UploadUnfinished
+        };
     }
     let current = match (session.action, prior) {
         (SessionAction::Unchanged, Some(prior)) => Some((
@@ -406,6 +437,22 @@ async fn categorize(
     }
 }
 
+/// Whether the recording the server answered as not finalized is one whose
+/// finalize the import deferred after uploading every frame of a growth: the
+/// state records the deferral, and the server holds what the state says it
+/// acknowledged (see the module documentation, "Growing").
+fn finalize_deferred(answer: &SessionImportHeld, prior: Option<&FileState>) -> bool {
+    let Some((prior, acknowledged_seq)) =
+        prior.and_then(|prior| prior.deferred_at().map(|seq| (prior, seq)))
+    else {
+        return false;
+    };
+    answer.acknowledged_seq == Some(acknowledged_seq)
+        && answer.converter_version == Some(prior.converter_version)
+        && answer.native_len == Some(prior.native_len)
+        && answer.native_sha256.as_deref() == Some(prior.native_sha256.as_str())
+}
+
 fn state_key(session: &SessionResult) -> StateKey {
     StateKey {
         agent: session.agent.as_str().to_string(),
@@ -423,15 +470,16 @@ pub fn format_report(report: &CountReport) -> String {
         report.server, report.origin_node, report.host
     );
     out.push_str(&format!(
-        "{:<16} {:>8} {:>8} {:>8} {:>10} {:>8}\n",
-        "agent", "local", "current", "older", "unfinished", "missing"
+        "{:<16} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8}\n",
+        "agent", "local", "current", "older", "growing", "unfinished", "missing"
     ));
     let row = |name: &str, counts: &Counts| {
         format!(
-            "{name:<16} {:>8} {:>8} {:>8} {:>10} {:>8}\n",
+            "{name:<16} {:>8} {:>8} {:>8} {:>8} {:>10} {:>8}\n",
             counts.local,
             counts.held_current,
             counts.held_older,
+            counts.growing,
             counts.upload_unfinished,
             counts.missing
         )
@@ -440,6 +488,7 @@ pub fn format_report(report: &CountReport) -> String {
         out.push_str(&row(agent, counts));
     }
     out.push_str(&row("total", &report.totals));
+    out.push_str("(growing: finalize deferred until the session file is quiet)\n");
     out.push_str(&format!(
         "\nLocal markers: {} failed upload(s) to retry, {} unconvertible, {} excluded\n",
         report.markers.retry, report.markers.unconvertible, report.markers.excluded
@@ -471,6 +520,72 @@ pub fn format_report(report: &CountReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_import_upload::state::Unfinalized;
+
+    /// A recording not finalized is growing only when the state recorded its
+    /// deferral and the server holds what the state says it acknowledged.
+    #[test]
+    fn a_deferral_is_believed_only_when_the_server_matches_it() {
+        let deferred = FileState {
+            session_id: "s".to_string(),
+            native_session_id: "n".to_string(),
+            converter_version: CONVERTER_VERSION,
+            native_len: 100,
+            native_sha256: "a".repeat(64),
+            finalized: false,
+            unfinalized: Some(Unfinalized::Deferred {
+                acknowledged_seq: 9,
+            }),
+            fingerprint: None,
+            fingerprint_proves_unchanged: true,
+            updated_at: chrono::Utc::now(),
+        };
+        let answer = SessionImportHeld {
+            agent: "claude-code".to_string(),
+            native_session_id: "n".to_string(),
+            held: true,
+            session_id: Some("s".to_string()),
+            converter_version: Some(CONVERTER_VERSION),
+            native_len: Some(100),
+            native_sha256: Some("a".repeat(64)),
+            recording_generation: Some(2),
+            acknowledged_seq: Some(9),
+            finalized: Some(false),
+        };
+        assert!(finalize_deferred(&answer, Some(&deferred)));
+        assert!(!finalize_deferred(&answer, None), "no state: unfinished");
+        for unfinished in [
+            FileState {
+                unfinalized: None,
+                ..deferred.clone()
+            },
+            FileState {
+                unfinalized: Some(Unfinalized::Growing),
+                ..deferred.clone()
+            },
+        ] {
+            assert!(
+                !finalize_deferred(&answer, Some(&unfinished)),
+                "{unfinished:?}"
+            );
+        }
+        for differs in [
+            SessionImportHeld {
+                acknowledged_seq: Some(8),
+                ..answer.clone()
+            },
+            SessionImportHeld {
+                native_len: Some(120),
+                ..answer.clone()
+            },
+            SessionImportHeld {
+                native_sha256: Some("b".repeat(64)),
+                ..answer.clone()
+            },
+        ] {
+            assert!(!finalize_deferred(&differs, Some(&deferred)), "{differs:?}");
+        }
+    }
 
     #[test]
     fn counts_sum_into_local() {
@@ -478,6 +593,7 @@ mod tests {
         for category in [
             Category::HeldCurrent,
             Category::HeldOlder,
+            Category::Growing,
             Category::UploadUnfinished,
             Category::Missing,
             Category::Missing,
@@ -487,9 +603,10 @@ mod tests {
         assert_eq!(
             counts,
             Counts {
-                local: 5,
+                local: 6,
                 held_current: 1,
                 held_older: 1,
+                growing: 1,
                 upload_unfinished: 1,
                 missing: 2,
             }

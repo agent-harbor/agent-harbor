@@ -571,6 +571,31 @@ fn handle_iam(state: &IamState, req: &CapturedRequest) -> CannedResponse {
     }
 }
 
+/// One instance the fake EC2 account holds.
+#[derive(Debug, Clone)]
+pub struct FakeInstance {
+    /// `instanceId`.
+    pub id: String,
+    /// `instanceType`.
+    pub instance_type: String,
+    /// `instanceState/name`.
+    pub state: String,
+    /// `tagSet`.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// The `defaultVCpus` the fake's `DescribeInstanceTypes` reports (the
+/// published values of these types).
+pub const FAKE_INSTANCE_TYPES: &[(&str, u32)] = &[
+    ("t3.micro", 2),
+    ("t3.small", 2),
+    ("t3.medium", 2),
+    ("m5.large", 2),
+    ("m5.xlarge", 4),
+    ("m5.2xlarge", 8),
+    ("c5.4xlarge", 16),
+];
+
 /// One resource the fake EC2 holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeResource {
@@ -583,6 +608,8 @@ pub struct FakeResource {
     pub tags: BTreeMap<String, String>,
     /// An instance's state (`running`, `terminated`); empty for the others.
     pub state: String,
+    /// An instance's type (`InstanceType`); empty for the others.
+    pub instance_type: String,
     /// A security group's name; an instance's or a volume's attachment
     /// (the instance for a volume or interface, the groups for an instance).
     pub links: Vec<String>,
@@ -599,6 +626,9 @@ pub struct Ec2Inventory {
     pub keep_volumes_after_termination: bool,
     /// Answer every `DeleteSecurityGroup` with `DependencyViolation`.
     pub refuse_security_group_deletes: bool,
+    /// The most instances one `DescribeInstances` page returns, whatever
+    /// `MaxResults` asks for (to exercise pagination); `None` is no cap.
+    pub page_size: Option<usize>,
     next: u32,
 }
 
@@ -606,6 +636,20 @@ impl Ec2Inventory {
     fn next_id(&mut self, prefix: &str) -> String {
         self.next += 1;
         format!("{prefix}-0awp2{:04}", self.next)
+    }
+
+    /// The instances the account holds, as the limits' view reads them.
+    fn instances(&self) -> Vec<FakeInstance> {
+        self.resources
+            .iter()
+            .filter(|r| r.kind == "instance")
+            .map(|r| FakeInstance {
+                id: r.id.clone(),
+                instance_type: r.instance_type.clone(),
+                state: r.state.clone(),
+                tags: r.tags.clone(),
+            })
+            .collect()
     }
 }
 
@@ -684,6 +728,117 @@ fn ec2_ok(action: &str, inner: &str) -> CannedResponse {
     ))
 }
 
+/// EC2's filter semantics: an instance matches when, for every filter, one
+/// of its values matches (values OR-ed, filters AND-ed).
+fn instance_matches(form: &BTreeMap<String, String>, instance: &FakeInstance) -> bool {
+    let ids: Vec<&String> = (1..).map_while(|n| form.get(&format!("InstanceId.{n}"))).collect();
+    if !ids.is_empty() && !ids.contains(&&instance.id) {
+        return false;
+    }
+    for f in 1.. {
+        let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
+            break;
+        };
+        let values: Vec<&String> =
+            (1..).map_while(|n| form.get(&format!("Filter.{f}.Value.{n}"))).collect();
+        let actual = if let Some(key) = name.strip_prefix("tag:") {
+            instance.tags.get(key)
+        } else if name == "instance-state-name" {
+            Some(&instance.state)
+        } else if name == "instance-id" {
+            Some(&instance.id)
+        } else {
+            // Refused up front by `describe_instances`.
+            None
+        };
+        if !actual.is_some_and(|a| values.contains(&a)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> CannedResponse {
+    for f in 1.. {
+        let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
+            break;
+        };
+        if !name.starts_with("tag:") && name != "instance-state-name" && name != "instance-id" {
+            return error_response(
+                400,
+                "InvalidParameterValue",
+                &format!("the fake EC2 does not know the filter {name}"),
+            );
+        }
+    }
+    let instances = inv.instances();
+    let matching: Vec<&FakeInstance> =
+        instances.iter().filter(|i| instance_matches(form, i)).collect();
+    let start: usize = form.get("NextToken").map_or(0, |t| {
+        t.strip_prefix("fake-page-")
+            .and_then(|n| n.parse().ok())
+            .expect("a NextToken the fake issued")
+    });
+    let mut size = form.get("MaxResults").map_or(usize::MAX, |m| m.parse().unwrap());
+    if let Some(cap) = inv.page_size {
+        size = size.min(cap);
+    }
+    let end = start.saturating_add(size).min(matching.len());
+    let items: String = matching[start.min(end)..end]
+        .iter()
+        .map(|i| {
+            let tags: String = i
+                .tags
+                .iter()
+                .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
+                .collect();
+            format!(
+                "<item><reservationId>r-{id}</reservationId><instancesSet><item>\
+                 <instanceId>{id}</instanceId><instanceType>{ty}</instanceType>\
+                 <instanceState><code>16</code><name>{state}</name></instanceState>\
+                 <tagSet>{tags}</tagSet></item></instancesSet></item>",
+                id = i.id,
+                ty = i.instance_type,
+                state = i.state,
+            )
+        })
+        .collect();
+    let next = if end < matching.len() {
+        format!("<nextToken>fake-page-{end}</nextToken>")
+    } else {
+        String::new()
+    };
+    CannedResponse::ok_xml(format!(
+        "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+         <reservationSet>{items}</reservationSet>{next}</DescribeInstancesResponse>"
+    ))
+}
+
+fn describe_instance_types(form: &BTreeMap<String, String>) -> CannedResponse {
+    let mut items = String::new();
+    for n in 1.. {
+        let Some(name) = form.get(&format!("InstanceType.{n}")) else {
+            break;
+        };
+        // EC2 refuses the whole request for a type it does not offer.
+        let Some((_, vcpus)) = FAKE_INSTANCE_TYPES.iter().find(|(t, _)| t == name) else {
+            return error_response(
+                400,
+                "InvalidInstanceType",
+                &format!("The following supplied instance types do not exist: [{name}]"),
+            );
+        };
+        items.push_str(&format!(
+            "<item><instanceType>{name}</instanceType><vCpuInfo>\
+             <defaultVCpus>{vcpus}</defaultVCpus></vCpuInfo></item>"
+        ));
+    }
+    CannedResponse::ok_xml(format!(
+        "<DescribeInstanceTypesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+         <instanceTypeSet>{items}</instanceTypeSet></DescribeInstanceTypesResponse>"
+    ))
+}
+
 /// Answer one EC2 request against `inv`.
 fn ec2_answer(
     inv: &mut Ec2Inventory,
@@ -741,6 +896,7 @@ fn ec2_answer(
                 id: instance_id.clone(),
                 tags: tags_for(form, "instance"),
                 state: "running".into(),
+                instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
                 links: groups,
             });
             for (kind, id) in [("volume", volume), ("network-interface", interface)] {
@@ -749,6 +905,7 @@ fn ec2_answer(
                     id,
                     tags: tags_for(form, kind),
                     state: String::new(),
+                    instance_type: String::new(),
                     links: vec![instance_id.clone()],
                 });
             }
@@ -772,6 +929,7 @@ fn ec2_answer(
                     id,
                     tags: tags_for(form, kind),
                     state: String::new(),
+                    instance_type: String::new(),
                     links: Vec::new(),
                 });
             }
@@ -800,6 +958,7 @@ fn ec2_answer(
                 id: id.clone(),
                 tags: tags_for(form, "security-group"),
                 state: String::new(),
+                instance_type: String::new(),
                 links: vec![name],
             });
             ec2_ok(
@@ -844,31 +1003,8 @@ fn ec2_answer(
             });
             ec2_ok(action, "<instancesSet/>")
         }
-        "DescribeInstances" => {
-            let ids = numbered(form, "InstanceId");
-            let items: String = inv
-                .resources
-                .iter()
-                .filter(|r| r.kind == "instance")
-                .filter(|r| ids.is_empty() || ids.contains(&r.id))
-                .filter(|r| matches_filters(form, r))
-                .map(|r| {
-                    format!(
-                        "<item><instanceId>{}</instanceId><instanceState><name>{}</name>\
-                         </instanceState>{}</item>",
-                        r.id,
-                        r.state,
-                        tag_set(&r.tags)
-                    )
-                })
-                .collect();
-            ec2_ok(
-                action,
-                &format!(
-                    "<reservationSet><item><instancesSet>{items}</instancesSet></item></reservationSet>"
-                ),
-            )
-        }
+        "DescribeInstances" => describe_instances(inv, form),
+        "DescribeInstanceTypes" => describe_instance_types(form),
         "DescribeVolumes" => describe(inv, "volume", "volumeSet", "volumeId"),
         "DescribeNetworkInterfaces" => describe(
             inv,
@@ -897,6 +1033,10 @@ fn ec2_answer(
 /// and deletes its volume and interface; the `Describe*` calls answer from
 /// the inventory with the request's tag filters applied. `DescribeImages`
 /// without a tag filter answers the one base image the launches resolve.
+/// `DescribeInstances` also honours the `instance-state-name` and
+/// `instance-id` filters and `InstanceId.N`, and paginates with `MaxResults`
+/// and `NextToken` as EC2 does; `DescribeInstanceTypes` answers
+/// [`FAKE_INSTANCE_TYPES`].
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
@@ -935,6 +1075,48 @@ impl Ec2Fake {
     pub fn with_inventory<T>(&self, f: impl FnOnce(&mut Ec2Inventory) -> T) -> T {
         f(&mut self.inventory.lock().unwrap())
     }
+
+    /// Put an instance in the account, as another run or another workload
+    /// launched it (no local state of the code under test knows it).
+    pub fn seed_instance(&self, id: &str, instance_type: &str, state: &str, tags: &[(&str, &str)]) {
+        self.with_inventory(|inv| {
+            inv.resources.push(FakeResource {
+                kind: "instance".into(),
+                id: id.to_string(),
+                tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                state: state.to_string(),
+                instance_type: instance_type.to_string(),
+                links: Vec::new(),
+            })
+        });
+    }
+
+    /// Move an instance the account holds to `state`.
+    pub fn set_state(&self, id: &str, state: &str) {
+        let mut inv = self.inventory.lock().unwrap();
+        let instance = inv
+            .resources
+            .iter_mut()
+            .find(|r| r.kind == "instance" && r.id == id)
+            .unwrap_or_else(|| panic!("the fake account holds no {id}"));
+        instance.state = state.to_string();
+    }
+
+    /// The instances the account holds.
+    pub fn instances(&self) -> Vec<FakeInstance> {
+        self.inventory.lock().unwrap().instances()
+    }
+
+    /// Cap each `DescribeInstances` page at `size` instances.
+    pub fn set_page_size(&self, size: usize) {
+        self.inventory.lock().unwrap().page_size = Some(size);
+    }
+
+    /// Make each `RunInstances` add its instance to the account. Every
+    /// launch is recorded since the fake keeps an inventory (AWP2's teardown
+    /// verification needs the run's instance and security group), so this
+    /// only states a test's reliance on it.
+    pub fn record_launches(&self) {}
 
     /// The endpoint URL.
     pub fn url(&self) -> &str {

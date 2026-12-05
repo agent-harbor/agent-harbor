@@ -733,6 +733,15 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
+# The isolated-server end-to-end test (REST-Service API.md § Answer a held
+# question) starts a real `ah server` and waits up to 60 s for it to serve,
+# up to 120 s for the scripted agent's held permission gate, and up to 120 s
+# for the turn to end once the gate is answered. Its own deadlines add up to
+# more than the default budget, so it gets a budget that covers them.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=isolated_server_drives_scripted_agent)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
 # requests over that window), after starting a hub and a workstation daemon:

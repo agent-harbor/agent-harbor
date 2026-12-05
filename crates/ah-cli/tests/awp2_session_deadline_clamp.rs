@@ -129,8 +129,10 @@ fn action_of(req: &CapturedRequest) -> Option<String> {
 
 /// The recording EC2: `RunInstances` answers one pending instance;
 /// `DescribeImages` the launch's image with its root device (a contract
-/// launch maps its root volume with `DeleteOnTermination`), and
-/// `CreateSecurityGroup` the run's group (AWP2's launch parameters).
+/// launch maps its root volume with `DeleteOnTermination`),
+/// `CreateSecurityGroup` the run's group (AWP2's launch parameters),
+/// `DescribeInstanceTypes` (the launch's instance and vCPU limit check)
+/// gives every type two vCPUs, and `DescribeInstances` an empty account.
 fn start_ec2() -> MockServer {
     let server = MockServer::start();
     server.route(
@@ -151,6 +153,21 @@ fn start_ec2() -> MockServer {
                  <instanceState><code>0</code><name>pending</name></instanceState>\
                  </item></instancesSet></RunInstancesResponse>",
             ),
+            Some("DescribeInstanceTypes") => {
+                let items: String = url::form_urlencoded::parse(&req.body)
+                    .filter(|(k, _)| k.starts_with("InstanceType."))
+                    .map(|(_, v)| {
+                        format!(
+                            "<item><instanceType>{v}</instanceType>\
+                             <vCpuInfo><defaultVCpus>2</defaultVCpus></vCpuInfo></item>"
+                        )
+                    })
+                    .collect();
+                CannedResponse::ok_xml(format!(
+                    "<DescribeInstanceTypesResponse><instanceTypeSet>{items}</instanceTypeSet>\
+                     </DescribeInstanceTypesResponse>"
+                ))
+            }
             _ => CannedResponse::ok_xml(
                 "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
             ),

@@ -48,6 +48,9 @@
 //!   security group admitting the configured ingress only. Every resource it
 //!   creates is reported in one place ([`AwsEc2Orchestrator::record_created`]),
 //!   and teardown is proven by [`crate::aws_teardown`].
+//! - It also refuses a launch that would take the account's `ah:managed`
+//!   instances past `limits.instances` or their vCPUs past `limits.vcpus`,
+//!   counted from the account before any create call ([`crate::aws_limits`]).
 //!
 //! # SDK choice
 //!
@@ -95,6 +98,7 @@ use crate::aws_images::{
     plain_base_name_prefix, select_plain_base_image_at,
 };
 use crate::aws_launch_contract::{AwsNetwork, INGRESS_PORT, check_allowlists, with_dead_man};
+use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
@@ -758,6 +762,18 @@ impl AwsEc2Orchestrator {
     /// ([`Self::mints_sessions`]).
     pub fn max_deadline(&self) -> Duration {
         self.config.limits.max_deadline
+    }
+
+    /// `limits.instances` and `limits.vcpus` with the account's current
+    /// `ah:managed` instances and their vCPUs, counted from the account the
+    /// way a launch counts them ([`crate::aws_limits`]); what the doctor
+    /// (AWP3) reports.
+    pub fn limit_usage(&self) -> Result<AwsLimitUsage, VmError> {
+        crate::aws_limits::limit_usage(
+            &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+            &self.config.limits,
+            &self.config.credential.tag_prefix,
+        )
     }
 
     /// The lifetime deadline [`Self::with_session_deadline`] set.
@@ -1869,6 +1885,21 @@ impl AwsEc2Orchestrator {
         if let Some(contract) = &launch_contract {
             check_allowlists(&self.config.limits, &self.region()?, &instance_type)
                 .map_err(VmError::OperationFailed)?;
+            // AWC-AREQ5 L5 (amended): the instance and vCPU limits, counted
+            // from the account, refuse the launch before any create call (the
+            // per-run security group's included).
+            let usage = crate::aws_limits::admit_launch(
+                &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+                &self.config.limits,
+                &self.config.credential.tag_prefix,
+                &instance_type,
+            )?;
+            tracing::debug!(
+                instances = usage.instance_count(),
+                vcpus = usage.vcpu_count(),
+                instance_type = %instance_type,
+                "the launch is within limits.instances and limits.vcpus"
+            );
             let plain = ah_cloud_bootstrap::base64_decode(&user_data_b64)
                 .ok()
                 .and_then(|bytes| String::from_utf8(bytes).ok())

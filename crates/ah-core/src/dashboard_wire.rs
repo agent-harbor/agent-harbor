@@ -268,6 +268,14 @@ pub enum ViewerPopup {
 pub enum ViewerIntent {
     /// Open a status-row popup of the session the viewer shows.
     Popup { popup: ViewerPopup },
+    /// Ask first, then open the popup: a popup link from the operating system
+    /// while `intents.from-links.session-popup` is `ask` (`specs/Intents.md`
+    /// § Deciding, "Asking"). The viewer shows Agent Harbor's own
+    /// confirmation and opens the popup only when it is confirmed. It is a
+    /// variant of its own, not a flag on [`ViewerIntent::Popup`], so a viewer
+    /// that predates it cannot read it and opens nothing, rather than opening
+    /// the popup without asking.
+    AskFirst { popup: ViewerPopup },
     /// Open Switch Account's confirmation, with `to` preselected when given
     /// (`specs/Intents.md`, "Switch a session's account").
     SwitchAccount {
@@ -294,7 +302,7 @@ impl ViewerIntent {
     /// already; an account id is checked against its alphabet.
     pub fn validate(&self) -> Result<(), String> {
         match self {
-            ViewerIntent::Popup { .. } => Ok(()),
+            ViewerIntent::Popup { .. } | ViewerIntent::AskFirst { .. } => Ok(()),
             ViewerIntent::SwitchAccount { to: Some(to) } if !valid_account_id(to) => {
                 Err("the account id is not a valid account id".to_string())
             }

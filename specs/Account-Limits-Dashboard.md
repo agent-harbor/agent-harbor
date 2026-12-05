@@ -80,6 +80,14 @@ wait-out, which today read the merged snapshot.
   [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md): the hub, which this spec
   also calls "the server" (see [The hub](#the-hub)).
 
+**No Prometheus requirement (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Agent Harbor must not require Prometheus. Everything this dashboard shows comes from
+the hub and the proxies (the observations batch, the hub's stored limits, the proxy host's own
+records); a metrics store such as Prometheus may be added to make a query faster or cheaper, never
+as the only source of a value shown here. The exporter series the proxy publishes are for
+operators who run one, and the analyses recorded below that read them are research, not a
+dependency of a deployment.
+
 ## Implementation Status
 
 | Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -145,6 +153,19 @@ Rationale: the operator decides which account to use, and when to wait,
 from this information. Observed: the dashboard lists each registry account
 with one meter per window and a reset time, or says explicitly that the
 provider exposes no limit source.
+
+**Problems only (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Beyond those meters and reset times, the account listing shows
+something about an account only when there is a problem with it, and then
+says as specifically as it can what the problem is, for example which window refused or
+gated the account and until when, which credential has expired or fails and
+since when, which source has stopped reporting. An account with nothing wrong
+carries no status annotation: no "ok" badge, no admission or selection
+decision, no headroom figure. The full per-account decision detail is an
+optional rendering the user turns on (EWS15 of
+[2026-11-14-Expiry-Weighted-Selection.milestones.org](../milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org)),
+never the default. Every number a problem line shows is copied from the record
+that decided it (`MAS-CON1`), never recomputed by the display.
 
 ### AL-AREQ2: Every account's credential expiry in the same view
 

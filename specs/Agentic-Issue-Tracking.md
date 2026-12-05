@@ -195,7 +195,7 @@ owns = ["crates/**", "specs/**", "ah-lib/**"]
 [[issues.tracker]]
 name = "platform"
 backend = "files"
-repo = "platform"
+repo = "platform-pm"
 dir = "issues"
 owns = ["platform/**"]
 

@@ -307,6 +307,30 @@ rather than restates:
   `agent-config.auto-memory`, `agent-config.commit-attribution`,
   `agent-config.ui.{theme,notifications,status-line}` (user layers only)
   - **Sources**: Shared-Agent-Configuration/Session-Settings.md
+- `agent-config.{checkpointing,compaction.auto,compaction.threshold,context-window,max-turns,
+headless-timeout,session-retention-days,prompt-history,session-titles,ask-user,output-style}`,
+  `agent-config.output-styles.<name>.*`, `agent-config.context.read-other-agents`,
+  `agent-config.{disabled-tools,subagent-delegation,web-search,web-fetch,shell-timeout-secs}`,
+  `agent-config.{shell,tool-environment,additional-directories}` (**security-critical**),
+  `agent-config.dangerous-command-guard` (**security-critical**, monotonic),
+  `agent-config.agents.<agent>.{fallback-models,secondary-model,keymap}`,
+  `agent-config.ui.{vim-mode,editor,screen,show-thinking,transcript-detail,show-costs,tips}`
+  (user layers only)
+  - **Sources**: Shared-Agent-Configuration/Session-Settings.md § Session behaviour, § Tools and
+    shell, § Terminal presentation
+- `agent-config.agent-sandbox.*` (`enabled`, `filesystem`, `writable-paths`, `denied-paths`,
+  `network`, `allowed-domains`, `denied-domains`, `auto-allow-shell`, `strict`) -
+  **security-critical**, monotonic
+  - **Sources**: Shared-Agent-Configuration/Agent-Sandbox.md
+- `agent-config.lsp.enabled`, `agent-config.lsp.servers.<name>.*` (`command`, `env`, `languages`,
+  `agents`, `enabled`, `required`) - servers **security-critical**
+  - **Sources**: Shared-Agent-Configuration/LSP.md
+- `agent-config.agents.<agent>.<key>`: the per-agent form of every shared key (same type and
+  rules; beats the shared value for that agent), the single-agent keys (those marked SC are
+  **security-critical**), `agent-config.agents.<agent>.native` and `.native-files.<id>` (the
+  native pass-through, every leaf **security-critical**)
+  - **Sources**: Shared-Agent-Configuration/README.md § Per-agent forms and precedence;
+    Shared-Agent-Configuration/Agent-Specific.md
 
 The security-critical classes are `ah_config_types::policy_floor::SecurityCriticalKey`'s
 `AgentConfig*` entries. A repository or workspace layer's value of one is withheld until the user

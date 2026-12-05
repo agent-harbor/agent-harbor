@@ -11836,6 +11836,23 @@ async fn delete_held_session(
         origin => origin,
     };
 
+    // A session's stored usage records go with it (LRC-AREQ7, "A retention
+    // bound"). A failed delete is logged; the retention sweep removes them
+    // later.
+    if deleted.is_ok() && state.config.llm_proxy_persist_usage {
+        if let Err(error) = ah_local_db::ProxyUsageRecordStore::new(state.db.pool())
+            .delete_session(tenant_ctx.org_id().as_str(), session_id)
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "deleting a deleted session's stored usage records failed; the retention \
+                 sweep removes them"
+            );
+        }
+    }
+
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
     crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
@@ -12242,7 +12259,24 @@ pub async fn prompt_session_here(
 ) -> ServerResult<Json<SessionPromptResponse>> {
     let (session, participant) =
         admit_prompt(state, tenant_ctx, principal, &session_id, &payload).await?;
-    deliver_admitted_prompt(state, tenant_ctx, session_id, session, participant, payload).await
+    // The relaying server took the send as the user's, and so does the
+    // origin, which holds the item's claims: the user's send wins over a
+    // Manager composing for the session here (`specs/Manager-Agent.md`
+    // § The evaluation scheduler, "The user's send wins").
+    crate::handlers::inbox::the_user_answers(state, &session_id);
+    let delivered = deliver_admitted_prompt(
+        state,
+        tenant_ctx,
+        session_id.clone(),
+        session,
+        participant,
+        payload,
+    )
+    .await;
+    if delivered.is_err() {
+        state.config.inbox_claims.operator_withdraws(&session_id);
+    }
+    delivered
 }
 
 /// The checks every prompt passes before it is delivered or relayed: a
@@ -14977,7 +15011,8 @@ fn proxy_usage_sse_frames(
     Box::pin(
         state
             .proxy_usage
-            .stream(
+            .stream_with_stored(
+                crate::proxy_usage::stored_usage_pool(state),
                 tenant_ctx.org_id().as_str(),
                 session_id,
                 pinned,
