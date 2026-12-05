@@ -655,8 +655,9 @@ DESCRIPTION
   iteration, independent reviewer SESSIONS read the working tree through
   distinct lenses and each writes its own findings file for the supervisor.
   AT the milestone boundary, the loop shells out to
-  `ah review milestone <ID> <FILE>`, which runs the integrity + completion gate
-  and closes the milestone only if every gate passes. All four `--loop` modes
+  `ah review milestone <ID> <FILE> --run-tests`, which runs the milestone's
+  verification tests and the integrity + completion gate, and closes the
+  milestone only if every gate passes. All four `--loop` modes
   use that one boundary command; a refusal sends the loop back to the
   implementer and never flips `:status:`.
 

@@ -1,0 +1,93 @@
+#+TITLE: The backup CronJobs and the restore check share one S3 key, so the writer's key can read every backup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 981e9ce7ad29
+  :area: deploy/kubernetes/postgres-backup-cronjob.yaml
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch r25d001 (2026-12-05), cluster cov-agent-harbor-misc-s1
+  :END:
+
+* Observed
+
+  The three CronJobs of the manifest take =AWS_ACCESS_KEY_ID=,
+  =AWS_SECRET_ACCESS_KEY=, =AWS_S3_BUCKET= and the region from the same
+  Secret, =aws-credentials=, under the same ServiceAccount
+  =postgres-backup=: the two backup jobs (=postgres-backup-full=,
+  =postgres-backup-tenants=), which upload, and the restore check
+  (=postgres-backup-verify=), which runs =aws s3 ls= and =aws s3 cp= to read
+  the latest dump back. One key therefore has to carry both the writer's
+  =s3:PutObject= and the reader's =s3:GetObject=, so a leaked backup-job key
+  reads every tenant's backups, and a passing restore check does not show
+  that the backups are readable without the writer's key. The header's
+  setup example creates that single Secret.
+
+* Expected
+
+  =deploy/postgres/BACKUP-SETUP.md= § "4. Create S3 Bucket": the bucket "is
+  reachable only by four identities, each with the least it needs" (backup
+  writer: =s3:PutObject= and =s3:ListBucket=; restore reader: =s3:GetObject=
+  and =s3:ListBucket=), and "Restore tests run with the restore reader, never
+  with the writer". § "2. Create Secrets" (commit =6d0596a35d1d=): one Secret
+  per identity, =aws-backup-writer= for the backup CronJobs and WAL
+  archiving, =aws-restore-reader= for restores and the restore-verify
+  CronJob; "No workload mounts both."
+
+* Evidence
+
+  Demonstrated by reading the manifest at =981e9ce7ad29=
+  (=spec-review/r25d001=, on =origin/agents= 41a48179e23e); nothing was
+  deployed or run.
+
+  #+begin_example
+  $ git show 981e9ce7ad29:deploy/kubernetes/postgres-backup-cronjob.yaml | awk '/^kind: CronJob/{getline;getline; job=$2} /name: aws-credentials/{print job}' | sort | uniq -c
+        4 postgres-backup-full
+        4 postgres-backup-tenants
+        4 postgres-backup-verify
+  $ git show 981e9ce7ad29:deploy/kubernetes/postgres-backup-cronjob.yaml | grep -n "aws s3 cp\|aws s3 ls\|serviceAccountName"
+  126:          serviceAccountName: postgres-backup
+  298:          serviceAccountName: postgres-backup
+  499:          serviceAccountName: postgres-backup
+  522:                  LATEST_BACKUP=$(aws s3 ls ${AWS_S3_BUCKET}/ --recursive | \
+  527:                  aws s3 cp "${AWS_S3_BUCKET}/${LATEST_BACKUP}" /tmp/backup.sql.zst
+  528:                  aws s3 cp "${AWS_S3_BUCKET}/${LATEST_BACKUP}.metadata.json" /tmp/backup.metadata.json
+  #+end_example
+
+  The finding came from a reading of =BACKUP-SETUP.md= (snapshot
+  =c519b35abc23=), whose step 2 then also created one =aws-credentials=
+  Secret; an independent checker found the manifest's use of it. The setup
+  text was corrected in =6d0596a35d1d=. Whether a production cluster runs
+  this manifest unchanged was not established.
+
+  Searched =issues/= (live, =grep -il= for =restore reader=,
+  =postgres-backup-verify=, =postgres-backup-cronjob=, =backup writer=) and
+  the history of =issues/= (=git log -i -S'restore reader'=): the one hit,
+  =2026-11-30-postgresql-point-in-time-recovery-…=, owes other changes to
+  the same manifest (the bucket prefix, the base-backup role, the chain
+  pruner) and not this split.
+
+* Suggested direction
+
+  Mount =aws-backup-writer= in the two backup CronJobs and
+  =aws-restore-reader= in =postgres-backup-verify=, give the verify job its
+  own ServiceAccount, and change the header's example to the two Secrets of
+  =BACKUP-SETUP.md= step 2. Where the cluster uses workload identity (IRSA or
+  similar) instead of access keys, the same split is one IAM role per
+  ServiceAccount.
+
+* Related
+
+  - =issues/2026-11-30-postgresql-point-in-time-recovery-has-no-physical-base-backup-to-replay-archived-wal-onto.org=
+    (other changes owed by the same manifest).
+
+* Confirmation
+
+  Demonstrated by the search under * Observed. The regression check the fix
+  owes is a manifest test (a =yq= or Python check run with the repository's
+  other deploy checks) asserting that no Secret is referenced both by a
+  CronJob that uploads to the bucket and by one that reads from it, and that
+  =postgres-backup-verify= references =aws-restore-reader= only; control:
+  the backup jobs reference =aws-backup-writer=.

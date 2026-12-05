@@ -170,8 +170,10 @@ redirecting stdout to a file, divert tracing too:
 `ah --log-dir <dir> agent monitor` ([Observing Runs § Logs](Observing-Runs.md#logs)).
 
 **The stream ends when the session does — that is the answer, not a failure.** It
-exits `0` when the session reaches a terminal status: `completed`, `failed`,
-`cancelled`, `stopped`, `finished` or `reclaimed`
+exits `0` when the session reaches a terminal status
+([Agent-Session-Supervision.md § 2.1](../../../specs/Agent-Session-Supervision.md#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)
+defines the set): `completed`, `failed`, `cancelled`, `stopped`, `interrupted`,
+`finished` or `reclaimed`
 ([Forking and Fan-Out](Forking-And-Fan-Out.md#ask-what-you-spawned) explains the
 last two). **A watcher that ends is not an error to retry**; check whether its
 session finished before treating it as breakage.

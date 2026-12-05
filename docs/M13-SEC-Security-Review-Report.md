@@ -16,9 +16,13 @@
 > `create_tenant_partition` returns success without creating anything on that
 > schema and cannot create a partition on a partitioned one, and the replication
 > setup creates a passwordless role. Appendix B's "IMPLEMENTED" and the injection
-> and replication assessments below do not hold. Open:
+> and replication assessments below do not hold. The replica examples fail as
+> written: `replica-01` is not a slot name (lowercase letters, digits and
+> underscores only), the name validators proposed below accept it, and a host
+> name rendered as `<host>/32` stops PostgreSQL loading `pg_hba.conf`. Open:
 > `issues/2026-11-30-create-tenant-partition-passes-its-tenant-id-as-a-parameter-a-do-block-cannot-take.org`,
-> `issues/2026-11-30-postgresql-replication-setup-creates-a-passwordless-replication-role-under-scram-and-reports-success.org`.
+> `issues/2026-11-30-postgresql-replication-setup-creates-a-passwordless-replication-role-under-scram-and-reports-success.org`,
+> `issues/2026-12-05-ah-postgresql-accepts-replica-names-that-are-not-slot-names-and-renders-a-host-name-replica-as-an-hba-address-postgresql-refuses.org`.
 
 ## Executive Summary
 
