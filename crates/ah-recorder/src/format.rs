@@ -131,6 +131,12 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         // is handed one anyway.
         | SessionEvent::PreventedHalts(_)
         | SessionEvent::RunnerReport(_) => EVENT_TAG_SESSION_INFO,
+        // A command handed to a person and its return (ICH1 D0,
+        // `specs/Agent-Anti-Halting.md` § "Handing a command to a person"):
+        // session lifecycle facts, recorded by the live recorder.
+        SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
     }
 }
 

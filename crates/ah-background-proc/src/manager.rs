@@ -1183,10 +1183,13 @@ impl BackgroundProcessManager {
     pub fn hand_back(&mut self, id: &str) -> Result<(HandoverItem, Duration), HandoverError> {
         let key = self.resolve_for_handover(id)?;
         let command_id = self.command_id_of(key);
-        let item = self
+        let (item, last_output) = self
             .taken_over
             .get_mut(&key)
-            .and_then(|entry| entry.with_person.take())
+            .and_then(|entry| {
+                let item = entry.with_person.take()?;
+                Some((item, entry.last_output(LAST_OUTPUT_LINES)))
+            })
             .ok_or(HandoverError::NotWithPerson(command_id))?;
         let remaining = match self.processes.get_mut(&key) {
             Some(process) => {
@@ -1207,6 +1210,7 @@ impl BackgroundProcessManager {
         );
         self.notify(HandoverTransition::HandedBack {
             item: item.clone(),
+            last_output,
             at_ms: crate::handover::now_ms(),
         });
         Ok((item, remaining))

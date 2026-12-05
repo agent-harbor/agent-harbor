@@ -930,6 +930,42 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // A command handed to a person and its return (ICH1 D0): the inbox
+        // folds them into its `interactive_command` item; a client's timeline
+        // notes them, like the other waits on a person above.
+        ah_rest_api_contract::SessionEvent::CommandHandedToPerson(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "command {} handed to a person: {}",
+                String::from_utf8_lossy(&event.command.id),
+                String::from_utf8_lossy(&event.command.reason)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
+        ah_rest_api_contract::SessionEvent::CommandReturned(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: match (event.outcome, event.exit_status) {
+                (ah_rest_api_contract::CommandReturnOutcome::Exited, Some(status)) => format!(
+                    "command {} exited with status {status} while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::Exited, None) => format!(
+                    "command {} exited while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::HandedBack, _) => format!(
+                    "command {} handed back to the agent",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+                (ah_rest_api_contract::CommandReturnOutcome::Killed, _) => format!(
+                    "command {} was terminated while with a person",
+                    String::from_utf8_lossy(&event.command_id)
+                ),
+            },
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

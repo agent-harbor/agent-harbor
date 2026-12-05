@@ -4938,7 +4938,10 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AgentCacheReport(_)
         // The derived prevented-halts level (PHM-AREQ1), never written to an AHR.
         | RestSessionEvent::PreventedHalts(_)
-        | RestSessionEvent::RunnerReport(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::RunnerReport(_)
+        // A command handed to a person and its return (ICH1 D0).
+        | RestSessionEvent::CommandHandedToPerson(_)
+        | RestSessionEvent::CommandReturned(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,

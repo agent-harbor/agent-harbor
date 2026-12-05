@@ -1919,8 +1919,9 @@ holds that id — refused when more than one does.
 #### Handing a command to a person
 
 ☐ Proposed with [AAH-AREQ5](#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed);
-the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and the CLI, the
-inbox item, the monitor event and the REST routes are not.
+the recorder's half is built (ICH1 D2, `ah_background_proc::handover`), and so are the two
+session events the recorder records for it (ICH1 D0). The CLI, the inbox item, the monitor
+event and the REST routes are not.
 
 A taken-over command is **the agent's** or **with a person**. The manager keeps the second
 state beside the command's containment handle and terminal:
@@ -1959,8 +1960,11 @@ later:
   that same value. A second hand-over after a hand-back is a new wait with a new id.
 - the command id, the command line, and the classification the takeover was made under.
 - the reason. This is the agent's `--reason`, cut to one line of at most 300 characters
-  with control characters removed. Without one it is the command's last output line, and
-  "The agent asked for a person" when the command printed nothing.
+  with control characters removed. When the agent runs `ask-user` without `--reason`, it is
+  the command's last output line, and "The agent asked for a person" when the command
+  printed nothing. A command that reaches a person without any agent acting on it (the
+  fallback routing above, ICH1 D3, not built) has the reason "The agent did not hand it
+  over" instead.
 - the last 10 non-empty screen lines.
 - the time of the hand-over.
 
@@ -1974,12 +1978,42 @@ while it has one.
 
 The manager reports each transition to its owner through one observer
 (`BackgroundProcessManager::set_handover_observer`): `HandedOver {item}`, `HandedBack {item,
-at_ms}`, and `Ended {item, exit_code, terminated, last_output, at_ms}`. Every `HandedOver`
+last_output, at_ms}`, and `Ended {item, exit_code, terminated, last_output, at_ms}`. Every `HandedOver`
 is followed for the same item by exactly one of the other two, so a consumer that turns
 them into inbox events and monitor events (ICH1 D0, D5) never leaves an item open for a
 command that is no longer with a person. `exit_code` is known only when the owner recorded
 the exit. The manager does not reap the command's root, so a tree it finds gone reports
 `None`.
+
+The live recorder installs that observer on the manager its anti-halting monitor owns
+(ICH1 D0, built). It records each transition as a session event, in the AHR and to the
+daemon, which uploads it to the hub like the session's other events. The two events were
+agreed on 2026-12-04 between the ask-user lane and the inbox lane (tmux-ah-buttons); the
+inbox folds them into the `interactive_command` item
+([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)), which is not
+built yet:
+
+- `HandedOver` is recorded as `command_handed_to_person`, with a `command` block (`id`,
+  `commandLine`, `classification`, `reason`, `lastOutput`, `pty`) and `ts`. `ts` is `handed_over_at_ms`, the item's
+  `enteredAt`, so the item id `<session_id>@<ts>` is the one above. `classification` is
+  empty when none was recorded. `pty` is the string path
+  `/api/v1/sessions/{sid}/commands/{cmdId}/pty`.
+- `HandedBack` is recorded as `command_returned` with `outcome` `handed_back`, with `ts` the hand-back's `at_ms` and `lastOutput` the screen at the
+  hand-back. `HandedBack` carries those lines (`last_output`) for this; ICH1 D0 added them.
+- `Ended` is recorded as `command_returned` with `outcome` `killed` when Agent Harbor
+  terminated the tree (`terminated`), and `exited` otherwise, with `exitStatus` when
+  `exit_code` is known.
+
+`lastOutput` is an array of strings in both events. The wire form is in
+[REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events), "Commands
+handed to a person". A command still with a person at session end is terminated by the
+teardown, which closes its item with `killed`, and both recorder shapes record that event
+before the AHR is finalized. The foreground recorder records it after the monitor stops.
+The headless passthrough recorder (`ah agent record --passthrough`, what the REST executor
+launches) closes its recording before it stops the monitor, so when the recorded agent exits
+its forwarder of the monitor's events first has the monitor terminate the taken-over
+commands (`LiveAntiHaltingInput::end_taken_over`), then records what that closed, and only
+then lets the recording close. The monitor still stops later, at the same point as before.
 
 #### Configuration
 

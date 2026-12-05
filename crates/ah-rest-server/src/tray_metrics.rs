@@ -572,7 +572,11 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // The derived prevented-halts level (PHM-AREQ1) is a published number,
         // not activity the tray counts.
         | SessionEvent::PreventedHalts(_)
-        | SessionEvent::RunnerReport(_) => 0,
+        | SessionEvent::RunnerReport(_)
+        // A command handed to a person, and its return, is a wait on a person,
+        // not activity of the agent's (ICH1 D0).
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_) => 0,
     }
 }
 

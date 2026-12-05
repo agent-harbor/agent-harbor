@@ -10339,15 +10339,27 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         }
     }
 
-    // M10: record the live monitor's session events (resume confirmations)
-    // in the recording and on the REST socket. The recorder stops native
-    // producers when the child exits (`session_watcher_stop`) and waits for
-    // their feed senders to close, so this one closes on the same signal.
+    // M10: record the live monitor's session events (resume confirmations,
+    // hand-overs) in the recording and on the REST socket. The recorder stops
+    // native producers when the child exits (`session_watcher_stop`) and
+    // waits for their feed senders to close, so this one closes on the same
+    // signal.
+    //
+    // The recording is closed before the bridge (and its monitor) is shut
+    // down below, so session end's termination of the taken-over commands
+    // would come too late to be recorded. On the stop signal this forwarder
+    // therefore has the monitor terminate them first: a command still with a
+    // person closes its hand-over item with `command_returned` `killed`
+    // (ICH1 D0, `specs/Agent-Anti-Halting.md` § "Handing a command to a
+    // person"), which is drained below while the recording is open. The
+    // agent has exited by then, so nothing is left to hand a command back
+    // to; the monitor itself still stops where it did.
     let anti_halting_forwarder = anti_halting_bridge.as_ref().map(|_| {
         let mut events = anti_halting_events_rx;
         let feed = feed_tx.clone();
         let sink = event_forwarder.as_ref().map(|forwarder| forwarder.sender());
         let stop = session_watcher_stop.clone();
+        let monitor = anti_halting_input.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(100));
             loop {
@@ -10369,6 +10381,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     },
                     _ = tick.tick() => {
                         if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            if let Some(monitor) = monitor.as_ref() {
+                                monitor.end_taken_over().await;
+                            }
                             while let Ok(event) = events.try_recv() {
                                 let _ = forward_passthrough_session_event(
                                     &feed,
@@ -20816,6 +20831,9 @@ mod daemon_session_client_migration_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hand_over_recording_tests;
 
 #[cfg(test)]
 mod fm1_recorder_fusion_tests {

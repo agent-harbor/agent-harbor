@@ -107,6 +107,9 @@ pub enum HandoverTransition {
     HandedBack {
         /// The item that closed.
         item: HandoverItem,
+        /// The last screen lines at the hand-back, as
+        /// [`HandoverItem::last_output`]: what the person left on it.
+        last_output: Vec<String>,
         /// When, in milliseconds since the Unix epoch.
         at_ms: u64,
     },

@@ -763,6 +763,30 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1024,
             }),
         ),
+        (
+            "CommandHandedToPerson",
+            SessionEvent::CommandHandedToPerson(SessionCommandHandedToPersonEvent {
+                command: SessionHandedOverCommand {
+                    id: b"cmd-1".to_vec(),
+                    command_line: b"command_line".to_vec(),
+                    classification: b"classification".to_vec(),
+                    reason: b"reason".to_vec(),
+                    last_output: vec![b"line 1".to_vec(), b"line 2".to_vec()],
+                    pty: b"pty".to_vec(),
+                },
+                ts: 1025,
+            }),
+        ),
+        (
+            "CommandReturned",
+            SessionEvent::CommandReturned(SessionCommandReturnedEvent {
+                command_id: b"cmd-1".to_vec(),
+                outcome: CommandReturnOutcome::Killed,
+                exit_status: Some(1026),
+                last_output: vec![b"line 3".to_vec()],
+                ts: 1027,
+            }),
+        ),
     ]
 }
 
@@ -1146,6 +1170,104 @@ fn the_usage_timing_carrier_round_trips_over_ssz() {
         SessionEvent::LlmUsage(anonymous).usage_timing_carrier(),
         None
     );
+}
+
+/// The JSON wire form of the two hand-over events, as agreed with the inbox
+/// fold that reads them (2026-12-04; `specs/REST-Service/API.md` § Inbox, the
+/// `interactive_command` item; `specs/Inbox-Prioritization.md` § Inbox
+/// Items): the field names, `lastOutput` an array of strings, `pty` the
+/// command's PTY stream path, `exitStatus` present only when known, and the
+/// timestamp in milliseconds under `ts`.
+#[test]
+fn the_hand_over_events_have_the_agreed_json_form() {
+    let lines = vec!["[sudo] password for dev:".to_string(), "".to_string()];
+    let over = SessionEvent::command_handed_to_person(
+        "sess-1",
+        HandedOverCommandFields {
+            id: "cmd-7",
+            command_line: "sudo apt upgrade",
+            classification: "interactive",
+            reason: "needs the sudo password",
+            last_output: &lines,
+        },
+        1_764_800_000_123,
+    );
+    assert_eq!(
+        serde_json::to_value(&over).expect("JSON"),
+        serde_json::json!({
+            "type": "command_handed_to_person",
+            "command": {
+                "id": "cmd-7",
+                "commandLine": "sudo apt upgrade",
+                "classification": "interactive",
+                "reason": "needs the sudo password",
+                "lastOutput": ["[sudo] password for dev:", ""],
+                "pty": "/api/v1/sessions/sess-1/commands/cmd-7/pty"
+            },
+            "ts": 1_764_800_000_123_u64
+        })
+    );
+    assert_eq!(over.timestamp(), 1_764_800_000_123);
+    // An id with a character a path segment cannot hold is encoded, so the
+    // path still names one session and one command.
+    assert_eq!(
+        command_pty_path("a/b c", "cmd-1"),
+        "/api/v1/sessions/a%2Fb%20c/commands/cmd-1/pty"
+    );
+
+    let exited = SessionEvent::command_returned(
+        "cmd-7",
+        CommandReturnOutcome::Exited,
+        Some(0),
+        &["done".to_string()],
+        1_764_800_005_000,
+    );
+    assert_eq!(
+        serde_json::to_value(&exited).expect("JSON"),
+        serde_json::json!({
+            "type": "command_returned",
+            "commandId": "cmd-7",
+            "outcome": "exited",
+            "exitStatus": 0,
+            "lastOutput": ["done"],
+            "ts": 1_764_800_005_000_u64
+        })
+    );
+    // A Windows status read as signed is the unsigned value Windows reports.
+    let crashed = SessionEvent::command_returned(
+        "cmd-7",
+        CommandReturnOutcome::Exited,
+        Some(-1_073_741_819),
+        &[],
+        1,
+    );
+    assert_eq!(
+        serde_json::to_value(&crashed).expect("JSON")["exitStatus"],
+        0xC000_0005_u32
+    );
+    for (outcome, wire) in [
+        (CommandReturnOutcome::HandedBack, "handed_back"),
+        (CommandReturnOutcome::Killed, "killed"),
+    ] {
+        // Only an exit has an exit status.
+        let returned = SessionEvent::command_returned("cmd-7", outcome, Some(9), &[], 2);
+        let json = serde_json::to_value(&returned).expect("JSON");
+        assert_eq!(json["outcome"], wire);
+        assert!(json.get("exitStatus").is_none(), "{json}");
+        assert_eq!(json["lastOutput"], serde_json::json!([]));
+        let back: SessionEvent = serde_json::from_value(json).expect("JSON back");
+        assert_eq!(back, returned);
+    }
+    for event in [over, exited] {
+        let back: SessionEvent =
+            serde_json::from_value(serde_json::to_value(&event).expect("JSON")).expect("JSON back");
+        assert_eq!(back, event);
+        let (kind, _) = durable_session_event(&event).expect("durable form");
+        assert!(
+            kind == "command_handed_to_person" || kind == "command_returned",
+            "{kind}"
+        );
+    }
 }
 
 /// Appends the variants the golden lacks, under the header named by
