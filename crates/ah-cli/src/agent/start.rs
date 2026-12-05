@@ -8850,9 +8850,9 @@ impl AgentStartArgs {
         // `--api-base-url` wins over every other target source
         // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
         // §3.5) names the server otherwise. Either way this launch is a thin
-        // REST client of that server.
-        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
-            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
+        // REST client of that server. The launchers decide by the same rule,
+        // which keeps a recorded launch here.
+        crate::common_agent_flags::launch_server_target(self.no_record, self.server.as_deref())
     }
 
     /// `--priority` for the **`ah agent start` command** run locally: resolve
