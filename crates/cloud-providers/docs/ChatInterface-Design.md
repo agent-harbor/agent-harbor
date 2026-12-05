@@ -1114,6 +1114,13 @@ async fn observe_streaming(
 
 ## Error Handling
 
+An operation reports only what it observed or did. `Ok(())` means the action
+took effect, as the page shows afterwards. An empty list or `None` means the
+page was read and shows none. An element the operation needs that the page
+does not show is `ElementNotFound`, a feature the account or service lacks is
+`FeatureNotSupported`, and an operation the adapter does not perform is
+`NotImplemented`. No operation returns a success it did not observe.
+
 ```rust
 #[derive(Debug, Error)]
 pub enum ChatError {

@@ -699,13 +699,18 @@ async fn test_claude_projects() {
 
     let claude = adapter.as_claude_service();
 
+    // The test account holds a project named `ah-test-project`
     let projects = claude.list_projects(&page).await?;
+    let project = projects
+        .iter()
+        .find(|p| p.name == "ah-test-project")
+        .expect("the test account's project is listed");
 
-    if !projects.is_empty() {
-        let project = &projects[0];
-        claude.select_project(&page, &project.id).await?;
-        println!("Selected project: {:?}", project);
-    }
+    claude.select_project(&page, &project.id).await?;
+    assert!(page.url().contains(&format!("/project/{}", project.id)));
+
+    let missing = claude.select_project(&page, "no-such-project").await;
+    assert!(matches!(missing, Err(ChatError::ElementNotFound { .. })), "got {missing:?}");
 }
 ```
 
@@ -765,50 +770,24 @@ async fn test_claude_export_chat() {
 
 ## Claude-Specific Interface
 
-```rust
-/// Claude.ai-specific service interface
-#[async_trait]
-impl ClaudeService for ClaudeAdapter {
-    async fn current_effort(&self, page: &Page) -> Result<String, ChatError> {
-        // Read the level from the model menu's label ("Model: Opus 5.5 Max")
-        todo!()
-    }
+`ClaudeAdapter` implements `ClaudeService`
+([ChatInterface-Design.md § 5](./ChatInterface-Design.md#5-service-specific-interfaces)).
+Each operation follows the rule of
+[ChatInterface-Design.md § Error Handling](./ChatInterface-Design.md#error-handling):
 
-    async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError> {
-        // Find and expand thinking section
-        // Extract content
-        Ok(None)
-    }
+| Operation              | Does                                                                                       | Fails with                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `current_effort`       | Reads the Effort level from the model menu's label ("Model: Opus 5.5 Max")                 | `ElementNotFound` when the page shows no model menu                            |
+| `get_thinking_content` | Expands the last response's thinking section and returns its text                          | `Ok(None)` only when the last response has no thinking section                 |
+| `list_artifacts`       | Returns every artifact of the open chat, with its id, type and title                       | `Ok(vec![])` only when the open chat has no artifact                           |
+| `open_artifact`        | Opens the side panel on the artifact, and returns once the panel shows it                  | `ElementNotFound` when the open chat has no artifact with that id              |
+| `run_artifact`         | Opens the artifact and starts its preview, and returns once the preview runs               | `ElementNotFound` as above; `InvalidParameter` for an artifact with no preview |
+| `list_projects`        | Returns the account's projects, each with its id and name, as the projects page lists them | `Ok(vec![])` only when that page lists none                                    |
+| `select_project`       | Opens the project (`/project/{project-id}`), and returns once the page shows it            | `ElementNotFound` when the account has no project with that id                 |
+| `mcp_status`           | Returns each connector the account's settings list, with its name and connection state     | `FeatureNotSupported(McpIntegration)` for an account without connectors        |
 
-    async fn list_artifacts(&self, page: &Page) -> Result<Vec<ArtifactInfo>, ChatError> {
-        // Query artifact containers
-        // Extract artifact metadata
-        Ok(vec![])
-    }
-
-    async fn open_artifact(&self, page: &Page, artifact_id: &str) -> Result<(), ChatError> {
-        // Click artifact to open in panel
-        Ok(())
-    }
-
-    async fn run_artifact(&self, page: &Page, artifact_id: &str) -> Result<(), ChatError> {
-        // For executable artifacts (React, HTML)
-        Ok(())
-    }
-
-    async fn list_projects(&self, page: &Page) -> Result<Vec<ProjectInfo>, ChatError> {
-        Ok(vec![])
-    }
-
-    async fn select_project(&self, page: &Page, project_id: &str) -> Result<(), ChatError> {
-        Ok(())
-    }
-
-    async fn mcp_status(&self, page: &Page) -> Result<Vec<McpServerInfo>, ChatError> {
-        Ok(vec![])
-    }
-}
-```
+A selector the operation needs that matches nothing is `ElementNotFound`, never
+an empty result.
 
 ## Milestone Dependency Graph
 
