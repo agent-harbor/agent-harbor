@@ -791,7 +791,8 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   > Monitors, shells, sub-agents and a pending wakeup. They were resumed
   > launches (`ah claude -- --resume <id>`) on builds that left the resumed
   > transcript in the watcher's baseline, so no line reached the ledger
-  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > (issue 2026-11-11, ledger-sourced sessions report no background work
+  > their screens show; closed by 45ac9ee5b9).
   > c628f94e5b6 hands the resumed transcript to the watcher; this rule
   > closes the fail-open state wherever the watcher still follows none.
   > A live upgrade's resume is confirmed on this record unchanged
