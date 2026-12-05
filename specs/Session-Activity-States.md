@@ -775,6 +775,16 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   recording also needs the ledger rebuilt from it (T10) before its classes
   are known.
 
+  They stay known only while the watcher keeps following. A watcher that
+  fails closed after following the main transcript (a second launch-valid
+  session it cannot attribute, a source whose ownership changed, a lost
+  lease or root, a resumed transcript rewritten under it) stops reading it,
+  so the ledger's last counts would go stale: the classes return to
+  unobservable from then on, and are never reported at those counts. They
+  do not become known again while the agent runs: the lines the watcher no
+  longer reads could open or end any task. Once the agent has exited they
+  are known and empty, as T6 says, whichever came first.
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed
