@@ -598,9 +598,24 @@ kubectl exec -it postgres-0 -n agent-harbor -- \
 
 **Prometheus Metrics:**
 
-Add PostgreSQL exporter if not already present:
+Add PostgreSQL exporter if not already present. It connects as its own
+`monitoring_user`, a member of the built-in `pg_monitor` role with no other
+grants, over TLS, with the password read from a Secret:
 
 ```bash
+MONITORING_PASSWORD="$(openssl rand -base64 32)"
+kubectl exec -i postgres-0 -n agent-harbor -- \
+    psql -U postgres -d agent_harbor -v ON_ERROR_STOP=1 \
+    -v monitoring_password="$MONITORING_PASSWORD" <<'SQL'
+CREATE USER monitoring_user WITH PASSWORD :'monitoring_password';
+GRANT pg_monitor TO monitoring_user;
+SQL
+kubectl create secret generic postgres-exporter-credentials \
+    --from-literal=DATA_SOURCE_USER=monitoring_user \
+    --from-literal=DATA_SOURCE_PASS="$MONITORING_PASSWORD" \
+    -n agent-harbor
+unset MONITORING_PASSWORD
+
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Service
@@ -633,12 +648,15 @@ spec:
     spec:
       containers:
       - name: postgres-exporter
-        image: prometheuscommunity/postgres-exporter:latest
+        image: prometheuscommunity/postgres-exporter:v0.20.1
         ports:
         - containerPort: 9187
         env:
-        - name: DATA_SOURCE_NAME
-          value: "postgresql://agent_harbor:password@postgres:5432/agent_harbor?sslmode=disable"
+        - name: DATA_SOURCE_URI
+          value: "postgres:5432/agent_harbor?sslmode=require"
+        envFrom:
+        - secretRef:
+            name: postgres-exporter-credentials
 EOF
 ```
 
