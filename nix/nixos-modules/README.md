@@ -729,7 +729,10 @@ component's listen address: Prometheus, Alertmanager, Grafana, Loki's HTTP and
 gRPC ports, Promtail, and Tempo's HTTP port and each trace receiver it enables.
 The firewall is not the boundary. A component bound to another address is
 exposed on purpose, and its operator puts authentication and TLS in front of
-it. The module's VM test asserts that no listener of the stack is bound to a
+it. The stack is the operator's: no tenant is given access to Grafana or to
+a store behind it, because a tenant filter in a dashboard query is
+presentation, not access control, and whoever can query a datasource reads
+every tenant's data. The module's VM test asserts that no listener of the stack is bound to a
 non-loopback address in the default configuration.
 
 The module's dashboards and alert rules read the hub's request families,
