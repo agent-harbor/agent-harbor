@@ -805,6 +805,26 @@ pub struct TokenUsage {
 }
 ```
 
+**How a stream ends.** Every stream ends with exactly one terminal item, and
+nothing follows it: `Completed`, `Stopped` or `Failed`, or on a session stream
+an `Err`. `Started` and the content events never end a stream. The two
+channels report different things:
+
+- **`Failed`** reports what the page or the service shows about this
+  response: no response before the timeout, a signed-out page, an error
+  message from the service, a page automation failure. It is the same event on
+  `ChatInterface::submit_prompt` and on `ChatSession::submit`, which forwards
+  the interface's events unchanged.
+- **`Err(ChatError)`** is yielded only by a session stream, and only as
+  `ConversationMismatch`: the page shows another conversation, or another
+  signed-in account, a condition only the session can check. A signed-out page
+  is a `Failed`, as above. Errors before the
+  first event (`PageInUse`, a failed submission) are the `Err` of the call
+  itself, not stream items.
+
+Dropping a stream before its terminal item stops the observer, as § 3 states,
+and yields nothing further.
+
 ### 5. Service-Specific Interfaces
 
 Each service has a strongly-typed interface for its unique features:
