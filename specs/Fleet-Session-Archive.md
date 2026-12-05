@@ -495,13 +495,18 @@ for each session file:
     compare-and-set comes first: it locks the row and proves the
     placeholder is still there, so of two registrations that both stored it
     only the first truncates, and the other is answered `409` without
-    touching a recording the first one's client may already be uploading. A
-    crash before the commit leaves the placeholder, so the next registration
-    re-imports again. The same transaction raises the session's
-    `recording_generation` by one (`sessions.recording_generation`, 1 at
-    creation; Session properties above), so the new generation and the empty recording commit or
-    roll back together. The server takes the session's events lock (below)
-    before that transaction and releases it after the commit. `append`
+    touching a recording the first one's client may already be uploading. The
+    same transaction raises the session's `recording_generation` by one
+    (`sessions.recording_generation`, 1 at creation; Session properties
+    above). The removal of `events.ahr` is a filesystem change, which a
+    rollback does not undo: a crash or an error after it and before the
+    commit leaves the placeholder with the old generation, the old
+    `acknowledged_seq` and no recording. The placeholder marks that state.
+    While a session's stored hash is the placeholder, its `recording/append`
+    and `recording/finalize` are answered `409` whatever generation they
+    name, so no upload writes into the emptied recording, and the next
+    registration re-imports again. The server takes the session's events
+    lock (below) before that transaction and releases it after the commit. `append`
     reopens a finalized recording before it stores the grown values, for the
     same reason as the placeholder, and raises the generation in the
     transaction that stores them, holding the events lock across both. A
@@ -551,8 +556,9 @@ for each session file:
     Session properties above; today an imported session) carries the header `X-AH-Recording-Generation` (decimal
     `u64`), the `recording_generation` of the registration response the
     client is uploading for. One without it is `400`.
-  - When it is not the stored generation, the request is `409`, and it
-    changes neither `events.ahr` nor the index row. The body names the
+  - When it is not the stored generation, or a re-import holds the session
+    (its stored hash is the placeholder, Native-file check above), the
+    request is `409`, and it changes neither `events.ahr` nor the index row. The body names the
     stored generation and the one received, for example
     `{"error": "stale recording generation", "recording_generation": 2, "received_recording_generation": 1}`.
     The client stops that upload and registers again, then follows the
@@ -1523,7 +1529,12 @@ stores, searches and excerpts entries).
   than their recording (an entry stores the recording's `acknowledged_seq` it
   was built from, `index_source_seq`): up to 32 of them, most recently
   started first, before answering, and the rest in one background task per
-  tenant. The background task logs at `info` when it starts (`backlog`, the
+  tenant. The server starts that task for every tenant when it starts, so an
+  entry that a stopped or folded rebuild left missing or older than its
+  recording is rebuilt without waiting for a search. A search's answer counts
+  the tenant's sessions still waiting at that moment (`index_pending`), so an
+  answer given before the catch-up ends says that its coverage is incomplete.
+  The background task logs at `info` when it starts (`backlog`, the
   sessions it found), after every 25 sessions and when it ends (`indexed`,
   `failed`, `left`), so how far a catch-up has come, and roughly when it
   will end, is in the server's log; after a store cutover the backlog is
@@ -1631,7 +1642,7 @@ stores, searches and excerpts entries).
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
   (`SessionSearchResponse`: `query`, `hits`, `total_hits`, `truncated`,
-  `elapsed_ms`). `limit` is 1 to 100 (default 20); `agent` keeps one agent's
+  `index_pending`, `elapsed_ms`). `limit` is 1 to 100 (default 20); `agent` keeps one agent's
   sessions. A hit is returned only for a session the caller may address: its
   tenant, and its team where teams scope sessions
   (`existing_session_ids_for_team`, as `GET /api/v1/sessions` lists), and on

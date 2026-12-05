@@ -128,6 +128,9 @@ fn action_of(req: &CapturedRequest) -> Option<String> {
 }
 
 /// The recording EC2: `RunInstances` answers one pending instance;
+/// `DescribeImages` the launch's image with its root device (a contract
+/// launch maps its root volume with `DeleteOnTermination`),
+/// `CreateSecurityGroup` the run's group (AWP2's launch parameters),
 /// `DescribeInstanceTypes` (the launch's instance and vCPU limit check)
 /// gives every type two vCPUs, and `DescribeInstances` an empty account.
 fn start_ec2() -> MockServer {
@@ -136,6 +139,15 @@ fn start_ec2() -> MockServer {
         Method::Post,
         "/",
         |req: &CapturedRequest| match action_of(req).as_deref() {
+            Some("DescribeImages") => CannedResponse::ok_xml(
+                "<DescribeImagesResponse><imagesSet><item><imageId>ami-0awp2clamp</imageId>\
+                 <rootDeviceName>/dev/xvda</rootDeviceName></item></imagesSet>\
+                 </DescribeImagesResponse>",
+            ),
+            Some("CreateSecurityGroup") => CannedResponse::ok_xml(
+                "<CreateSecurityGroupResponse><return>true</return><groupId>sg-0awp2clamp</groupId>\
+                 </CreateSecurityGroupResponse>",
+            ),
             Some("RunInstances") => CannedResponse::ok_xml(
                 "<RunInstancesResponse><instancesSet><item><instanceId>i-0awp2clamp</instanceId>\
                  <instanceState><code>0</code><name>pending</name></instanceState>\
@@ -198,6 +210,8 @@ async fn aws_adapter(
     tokio::task::spawn_blocking(move || {
         let config = AwsEc2Config {
             endpoint_override: Some(ec2_url),
+            // The run ledgers beside the token, in the test's own directory.
+            ledger_dir: token_file.parent().map(|dir| dir.join("ledger")),
             ..AwsEc2Config::default()
         };
         let adapter = if minted {

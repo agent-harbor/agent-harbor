@@ -11,8 +11,10 @@ last_updated: 2026-12-04
 # Shared Agent Configuration
 
 > **Status:** ☐ Proposed, 2026-12-04. The configuration keys, their
-> validation, merge and consent gate are implemented (SAC-M1); nothing is
-> delivered to an agent yet (SAC-M2 onwards). The implementation plan is
+> validation, merge and consent gate are implemented (SAC-M1); the translator
+> framework, delivery, the launch report and commands are implemented
+> (SAC-M2); the other concepts are reported `unsupported` until their
+> milestones (SAC-M3 onwards). The implementation plan is
 > [2026-12-04-Shared-Agent-Configuration.milestones.org](../../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org).
 > The survey this design rests on is
 > [docs/research/Agent-Configuration-Survey-2026-12/](../../docs/research/Agent-Configuration-Survey-2026-12/README.md).
@@ -256,7 +258,10 @@ Extension does not change the user's permission or model choices.
 
 When the implicit Extension and an enabled Extension contribute the same item
 name to one agent, the configuration wins and the launch report names the
-Extension whose item was shadowed.
+Extension whose item was shadowed: the Extension's item gets an `ignored`
+line, "shadowed by the command of the same name from the user layer". Between
+two Extensions, the one earlier in the task's resolution order wins, reported
+the same way.
 
 ## Delivery: where translated artifacts go
 
@@ -266,23 +271,43 @@ A translated artifact is delivered through the first of these an agent offers,
 in order:
 
 1. **A launch argument or a session-owned file the launch names**: Claude
-   Code's `--settings`, `--agents` and `--plugin-dir`, Codex's `-c` overrides,
-   Grok's and Muse's `--agents`, an agent home directory the launcher already
-   owns for the session (`CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME` and the
-   like, when the launcher sets them).
+   Code's `--settings`, `--agents`, `--add-dir` and `--plugin-dir`, Codex's
+   `-c` overrides, Grok's and Muse's `--agents`, an agent home directory the
+   launcher already owns for the session (`CODEX_HOME`, `GROK_HOME`,
+   `KIMI_CODE_HOME` and the like, when the launcher sets them). A file this
+   rule delivers lives in a directory of the session's own,
+   `$AH_HOME/agent-config/sessions/<unique>/`, which delivery creates and
+   teardown removes whole.
 2. **The agent's user-level location inside the session's own home**, when
    the session runs with an Agent Harbor-managed home or in a sandbox whose
-   home is the session's.
+   home is the session's. An Agent Harbor-managed home
+   (`$AH_HOME/agents/<agent>`) is shared by that agent's concurrent Agent
+   Harbor sessions, so a file already present there (another session's, or
+   one the agent wrote) is never replaced: delivery moves on to rule 3, and
+   reports `location-occupied` when no rule is left.
 3. **A project-level location in the workspace**, only when that path is
    neither tracked nor present before the launch, and is excluded from version
    control for the session through the repository's `.git/info/exclude`. It is
-   removed at teardown.
+   removed at teardown. The exclusion is a block of `/`-rooted patterns between
+   two marker comments that carry a per-session id; teardown removes exactly
+   that block, and deletes the exclude file only when delivery created it and
+   it is empty again. A workspace that is not a git repository offers no rule-3
+   location.
 
 Delivery never rewrites or deletes a file the repository tracks or the user
 created. This is the rule the Extensions translator already follows for
 Claude Code's MCP servers
 ([Extensions.md § Per-Agent Translation](../Extensions.md#per-agent-translation)),
-generalised to every piece.
+generalised to every piece. Every file is created exclusively (it must not
+exist), a path that passes through a symbolic link is refused
+(`location-unsafe`: a link could carry the write into the user's own
+configuration or out of the workspace), and teardown removes only the files
+delivery created and the directories it created that are empty again.
+
+A remote executor (devcontainer, VM, cloud) delivers nothing yet: its launch
+report lists every item that would have been delivered as `unsupported`
+("delivery inside the executor is not implemented yet"), so a `required`
+item fails such a launch.
 
 When the only native location is the user's own home on a host where the
 session shares that home (an unsandboxed local launch), Agent Harbor does
@@ -291,7 +316,8 @@ session shares that home (an unsandboxed local launch), Agent Harbor does
 sessions that Agent Harbor did not launch.
 
 The per-agent choice of delivery is a property of the launcher
-(`ah-agents`), recorded beside the capability facets below.
+(`ah-agents`); whether a value is delivered at all is the capability facet's
+(below).
 
 ## Capability facets and the launch report
 
@@ -317,10 +343,30 @@ Every launch produces a **launch report** of the implicit Extension: one line
 per item or setting with `delivered`, `partial` (with the loss),
 `unsupported` (with the reason), `withheld` (awaiting consent) or `ignored`
 (with the reason), the form that supplied it (shared, per-agent or native),
-and the native name a command or subagent got (for example `/prompts:review`
-in Codex). It is printed by `ah <agent> --show-agent-config`, carried in the
-session's events, and shown by `ah agent-config preview --agent <agent>`
-without launching anything.
+and the native name a command or subagent got (for example `/git:summary` in
+Gemini CLI). It is printed by `ah <agent> --show-agent-config`, recorded with
+the session, carried in the session's events, and shown by
+`ah agent-config preview --agent <agent>` without launching anything.
+Recording means the report, as the `--json` object of
+[`ah agent-config preview`](../CLI/agent-config.md), is written to
+`agent-config-report.json` in the session's recording directory
+(`<recordings root>/<session id>/`, beside `recording.ahr` and the session's
+`artifacts/`) and logged by the launcher. A launch that has a session event
+channel (a task manager socket and a session id, as every task-manager-run
+session does) sends it as one `info` `log` event whose tool execution id is
+`ah-agent-config-report` and whose message is the report's text. That event
+is sent before the agent starts, also when a `required` item fails the
+launch. A direct launch with no such channel has the file and the log only. A
+launch with no `[agent-config]` section and no Extension piece produces no
+report.
+
+A line is `withheld` when it is a security-critical value waiting for consent
+or refused under a third-party grant ([below](#security)), and `ignored` when
+it is an item shadowed by one of the same name, an item whose `agents` list
+excludes the launched agent, a value the section's rules ignore, or a layer
+whose section did not validate. A concept whose emitter does not exist yet
+reports each of its values `unsupported`, naming the milestone that adds it;
+it is never silently dropped.
 
 A `partial` or `unsupported` result never fails the launch; a value the user
 marks `required = true` (any named item) fails it before the agent starts, with
@@ -376,6 +422,13 @@ that restores a hook, an MCP server or a `!{…}` command a lower layer disabled
 turns on what that layer turned off, so it needs consent too, with the key and
 text of the definition it restores; until then the item stays removed. `deny` and `ask` rules, a stricter `approval-mode` and
 `strict = true` narrow, and apply from any layer without consent.
+
+Consent is asked at launch: a launch that is interactive and has a terminal on
+standard input shows each withheld value (its key, introducing scope and text)
+and records a yes in `HookConsentStore`, then translates again; a
+non-interactive launch proceeds without the withheld values and its launch
+report lists them `withheld`. `ah agent-config preview` asks nothing and
+records nothing.
 
 The classification is the closed security-critical key set
 (`SecurityCriticalKey`'s `agent-config.*` entries), so a repository layer cannot
@@ -470,19 +523,38 @@ SAC-M1 (the configuration schema) is implemented:
   `HookConsentStore`, and the `ah config --explain-security` block;
   `ah config <key> --explain` reports the resolver's text.
 
+SAC-M2 (translator framework, delivery, launch report, commands) is
+implemented:
+
+- `crates/ah-extensions/src/agent_config_pieces.rs`: the `[[commands]]`,
+  `[[instructions]]`, `[[subagents]]` and `[[hooks]]` manifest pieces, their
+  validation, and the reserved `agent-config` name;
+- `crates/ah-agents/src/agent_config/`: the translator. `mod.rs` holds the
+  inputs, item sources, shadowing, agent filters, file references, the
+  `ConceptEmitter` trait and its registry `EMITTERS`; `delivery.rs` the three
+  delivery rules, exclusive file creation, the `info/exclude` block and
+  teardown; `report.rs` the launch report; `commands.rs` the template
+  translator, the rendering of each native command form and its delivery
+  locations; `pending.rs` reports every concept whose emitter does not exist
+  yet. Each later concept
+  adds its own module and replaces its `pending` entry in `EMITTERS`;
+- `crates/ah-scenario-format/src/agent_question/config_facet.rs`: the
+  configuration facet (SAC-AREQ5) and its `commands` records, the only source
+  of support, native form and dialect the translator, the launch report and
+  `ah agent-config preview` read;
+- `crates/ah-cli/src/agent_config_launch.rs`: planning with the consent
+  store, consent at launch, `--show-agent-config`, the recorded report, the
+  `required` refusal, delivery and its teardown guard, and
+  `ah agent-config preview`; the launch calls it from
+  `crates/ah-cli/src/agent/start.rs` (`apply_agent_config`), and Claude Code's
+  adapter appends rule 1's `--add-dir` (`AgentLaunchConfig::agent_config_args`).
+
 ☐ The rest extends:
 
-- the configuration schema and types: `crates/ah-config-types`, the schema
-  snapshot `specs/config.schema.expected.json`;
-- the Extension model: `crates/ah-extensions` (new piece kinds, the reserved
-  `agent-config` name);
-- the translator: `crates/ah-agents/src/extensions_translate.rs` (piece kinds,
-  per-agent emitters, `UnsupportedPiece`), and each launcher in
-  `crates/ah-agents/src/<agent>.rs` (facets and delivery);
-- launch integration: `crates/ah-cli/src/agent/extensions_launch.rs`.
+- the translator, with one module per concept (SAC-M3..M7);
 - the configuration facet (SAC-AREQ5):
   `crates/ah-scenario-format/src/agent_question/config_facet.rs`, beside
-  `screen_facts.rs`, read by the translator instead of per-launcher constants;
+  `screen_facts.rs`, populated for every agent and key (SAC-M10);
 - per-agent forms, agent-specific keys and the native pass-through: the
   per-agent tables under `AgentSettingsEntry` in `crates/ah-config-types`, the
   specificity resolution in `agent_config::resolve`, and the native merge and
@@ -494,7 +566,18 @@ SAC-M1 (the configuration schema) is implemented:
 SAC-M1 (`crates/ah-config-types/tests/agent_config_sac_m1.rs`):
 `sac_m1_commands_merge_across_layers`,
 `sac_m1_repo_permission_allow_needs_consent`,
-`sac_m1_template_validation_errors`. The later milestones name theirs,
-including the proposed SAC-M10 (configuration facet), SAC-M11 (promoted shared
-concepts) and SAC-M12 (per-agent forms, agent-specific keys, native
-pass-through).
+`sac_m1_template_validation_errors`.
+
+SAC-M2: `sac_m2_command_golden_per_agent`,
+`sac_m2_unsupported_feature_reported_not_dropped` and
+`sac_m2_configuration_shadows_an_extension_command`
+(`crates/ah-agents/tests/agent_config_sac_m2.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/commands/`);
+`sac_m2_delivery_never_touches_tracked_files`,
+`sac_m2_unwrapped_launch_tears_down_its_delivery`,
+`sac_m2_required_command_fails_launch` and
+`sac_m2_preview_reports_without_writing`
+(`crates/ah-cli/tests/agent_config_sac_m2.rs`). The later milestones name
+theirs, including the proposed SAC-M10 (configuration facet), SAC-M11
+(promoted shared concepts) and SAC-M12 (per-agent forms, agent-specific keys,
+native pass-through).

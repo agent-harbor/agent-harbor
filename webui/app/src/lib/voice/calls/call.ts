@@ -72,12 +72,21 @@ export interface CallReadback {
 }
 
 export interface CallVerdict {
-  /** The item's number in an inbox voice mode call; null for a call's one verdict. */
+  /**
+   * Its number: the item's in an inbox voice mode call, 1 for a call's one
+   * verdict (the hub's numbering; null where an older stream left it so).
+   */
   n: number | null;
+  /** `to_confirm`, `confirmed`, `discarded`, `delegated` or `failed` (API.md). */
   state: string;
   text?: string | undefined;
+  /** Why the engine could not write it (`failed`). */
+  error?: string | undefined;
   confidence?: string | undefined;
 }
+
+/** What the user does with a verdict (WCALL-AREQ5). */
+export type CallVerdictAction = 'confirm' | 'discard';
 
 /** A frame of the call's event stream, read and checked. */
 export type CallEvent =
@@ -203,6 +212,7 @@ export function parseCallEvent(name: string, data: string): CallEvent | null {
         n,
         state,
         text: text(body['text']),
+        error: text(body['error']),
         confidence: text(body['confidence']),
       };
     }
@@ -232,6 +242,16 @@ export interface CallServices {
   subscribeCall(callId: string, onEvent: (event: CallEvent) => void): () => void;
   /** Hangs up (`POST …/hangup`, `user_requested`). */
   hangUp(callId: string): Promise<void>;
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` (`POST …/verdicts/{n}`); resolves to the verdict as the hub now keeps it.
+   */
+  answerVerdict(
+    callId: string,
+    n: number,
+    action: CallVerdictAction,
+    text?: string,
+  ): Promise<CallVerdict>;
   /** The current time, in ms; stories and tests fix it. */
   now(): number;
   /** Calls `tick` every `ms` until the returned stop; stories and tests drive it. */
@@ -257,6 +277,12 @@ export interface CallVM {
   /** The hang-up failed: its message. */
   hangUpError: Accessor<string | undefined>;
   hangUp(): Promise<void>;
+  /** The number of the verdict whose answer is in flight. */
+  verdictBusy: Accessor<number | undefined>;
+  /** The last verdict answer was refused: its message. */
+  verdictError: Accessor<string | undefined>;
+  /** Confirms (as written, or `text` edited) or discards verdict `n` (WCALL-AREQ5). */
+  answerVerdict(n: number, action: CallVerdictAction, text?: string): Promise<void>;
   /** Stops following the call. */
   dispose(): void;
 }
@@ -284,6 +310,14 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
   const [elapsedSecs, setElapsed] = createSignal(0);
   const [hangingUp, setHangingUp] = createSignal(false);
   const [hangUpError, setHangUpError] = createSignal<string | undefined>();
+  const [verdictBusy, setVerdictBusy] = createSignal<number | undefined>();
+  const [verdictError, setVerdictError] = createSignal<string | undefined>();
+  const keepVerdict = (verdict: CallVerdict) =>
+    setVerdicts(list =>
+      list.some(v => v.n === verdict.n)
+        ? list.map(v => (v.n === verdict.n ? verdict : v))
+        : [...list, verdict],
+    );
 
   const tickElapsed = () =>
     setElapsed(Math.max(0, Math.floor((services.now() - answeredAt) / 1000)));
@@ -338,7 +372,7 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
       }
       case 'verdict': {
         const { event: _e, ...verdict } = frame;
-        setVerdicts(list => [...list.filter(v => v.n !== verdict.n), verdict]);
+        keepVerdict(verdict);
         return;
       }
       case 'ended':
@@ -368,6 +402,22 @@ export function createCallVM(services: CallServices, options: CallVMOptions): Ca
     elapsedSecs,
     hangingUp,
     hangUpError,
+    verdictBusy,
+    verdictError,
+    async answerVerdict(n, action, text) {
+      if (verdictBusy() !== undefined) return;
+      setVerdictBusy(n);
+      setVerdictError(undefined);
+      try {
+        // The hub's answer, at once; its `verdict` event says the same to
+        // every other surface following the call.
+        keepVerdict(await services.answerVerdict(options.callId, n, action, text));
+      } catch (error) {
+        setVerdictError(error instanceof Error ? error.message : String(error));
+      } finally {
+        setVerdictBusy(undefined);
+      }
+    },
     async hangUp() {
       if (hangingUp() || endedReason() !== undefined) return;
       setHangingUp(true);

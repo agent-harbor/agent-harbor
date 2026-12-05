@@ -973,6 +973,9 @@ fn acp_host(
         crate::manager_acp_recorder::StoreRecorder::acp_agent(command, choice.model.clone())?,
     ));
     let feed_state_root = spawn.feed_state.join("acp-host");
+    // No process of this host runs yet: what is under the root was left by a
+    // previous run (`specs/Manager-Agent.md` § The long-lived ACP agent host).
+    crate::manager_acp_launch::sweep_feed_state_root(&feed_state_root);
     // The `ah` the executor launches tasks with: `AH_BIN`, else this process
     // when it is `ah`, else the workspace's `ah` beside it. The server is not
     // always `ah` itself (a separate server binary, or a test running it in

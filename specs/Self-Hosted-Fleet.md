@@ -864,11 +864,15 @@ feature. Placement applies when the hub has BYO executors enabled and the task
 is native (`ah agent start --api-base-url …`) and names an executor or declares
 `requires`; it reuses the hosted placement path (choice among connected,
 owner-admitted executors, durable assignment, dispatch through the command
-queue). Other tasks still run on the hub, and an orchestrated task that names
-an executor is refused. `--requires <feature>[@<semver-req>]` is repeatable; a
+queue). A task that names neither runs on the hub. A task that names an
+executor or declares `requires` and that the hub will not place (BYO executors
+are off, or the task is orchestrated) is refused before the task row is
+created: the server never accepts a placement request and then runs the task
+on its own machine. `--requires <feature>[@<semver-req>]` is repeatable; a
 launch without a server refuses it. The refusal is a `409` problem document
 whose `errors` list `connectedExecutors` (each with its advertised features)
-and `unmet`.
+and `unmet`; when BYO executors are off, `unmet` names the disabled
+placement.
 
 ### 3.5 Session commands, attach, and multiplexer placement
 

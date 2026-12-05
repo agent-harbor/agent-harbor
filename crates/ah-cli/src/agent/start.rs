@@ -706,6 +706,39 @@ pub(crate) fn manager_feed_fork_check(
     Ok(())
 }
 
+/// Put the armed broker's preambles in front of the launch's prompt: the
+/// privileged-commands one (sudo) and the network-access one (domain), each
+/// present only when its vertical is armed. The domain preamble ends up
+/// first, as it is prepended last.
+///
+/// Not under `--acp-stdio` (`acp_stdio`): that launch has no prompt of its
+/// own (the caller is the agent's ACP client and sends its prompts), and a
+/// prompt would be refused next to `ah tui acp-client --stdio-bridge`. The
+/// broker stays armed; telling the agent about it is left to the client.
+#[cfg(unix)]
+pub(crate) fn apply_broker_preambles(
+    prompt: &mut Option<String>,
+    sudo: Option<String>,
+    domain: Option<String>,
+    acp_stdio: bool,
+) {
+    if acp_stdio {
+        if sudo.is_some() || domain.is_some() {
+            tracing::info!(
+                "--acp-stdio: the broker is armed, but its prompt preamble is left to the ACP \
+                 client"
+            );
+        }
+        return;
+    }
+    for preamble in [sudo, domain].into_iter().flatten() {
+        *prompt = Some(match prompt.take() {
+            Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+            _ => preamble,
+        });
+    }
+}
+
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
 /// hand over, has no prompt of its own to send nor a model to select (the
@@ -1679,7 +1712,7 @@ impl RecorderLifecycleSink {
     }
 }
 
-async fn emit_session_log_to_task_manager_socket(
+pub(crate) async fn emit_session_log_to_task_manager_socket(
     socket_path: &Path,
     session_id: &str,
     message: String,
@@ -4373,6 +4406,11 @@ pub struct AgentStartArgs {
     #[arg(long, hide = true)]
     pub print_launch_secret_needs: bool,
 
+    /// Print the `[agent-config]` launch report before the agent starts
+    /// (`specs/CLI/agent-config.md`).
+    #[arg(long = "show-agent-config")]
+    pub show_agent_config: bool,
+
     /// Remove an Extension (by name, version-agnostic) from the effective set for
     /// this launch. Repeatable. Removals always win. See `--with`.
     #[arg(long = "without", value_name = "EXTRA")]
@@ -6724,8 +6762,9 @@ impl AgentStartArgs {
         // stage is in `prepare_agent_command_with_optional_request_capture`,
         // and a baseline exec'd past it would send its feed turns to the
         // model. Nor, for the same reason, a prefix-normalization launch
-        // (FM-AREQ37).
+        // (FM-AREQ37). Nor one whose agent-config delivery ends with the agent.
         if !self.request_capture_should_wrap_agent(agent_software)
+            && !extras_teardown_guard.as_ref().is_some_and(|g| g.must_outlive_agent())
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
@@ -10728,8 +10767,18 @@ impl AgentStartArgs {
         // exits and before `process::exit` (see the desktop path below and
         // `run_prepared_command_and_exit`), so a foreground launch also leaves a
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
-        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port) =
+        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port, resolved) =
             self.apply_launch_extras(agent_software, &mut config).await?;
+        // SAC-M2 (`crate::agent_config_launch`): fails before the agent starts
+        // on an undeliverable `required` item; teardown follows the agent.
+        self.attach_agent_config(
+            agent_software,
+            agent.as_ref(),
+            &resolved,
+            &mut config,
+            &mut extras_teardown_guard,
+        )
+        .await?;
         // The broker's port is admitted by the Linux and macOS sandboxes; no
         // other platform runs a broker.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -13957,32 +14006,12 @@ impl AgentStartArgs {
             config.env_vars.push((k, v));
         }
 
-        // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed. Not
-        // under `--acp-stdio`: that launch has no prompt of its own (the
-        // caller is the agent's ACP client and sends its prompts), and a
-        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
-        if self.acp_stdio {
-            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
-                tracing::info!(
-                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
-                     ACP client"
-                );
-            }
-            return Ok(Some(armed));
-        }
-        if let Some(preamble) = armed.prompt_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
-        if let Some(preamble) = armed.domain_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
+        apply_broker_preambles(
+            &mut config.prompt,
+            armed.prompt_preamble(),
+            armed.domain_preamble(),
+            self.acp_stdio,
+        );
 
         Ok(Some(armed))
     }
@@ -14016,7 +14045,7 @@ impl AgentStartArgs {
     /// cloud) rather than the local host. Remote launches deliver + materialize
     /// the effective Extension set inside the executor (see [`Self::run_vm_task`]),
     /// not on the local host.
-    fn is_remote_executor_launch(&self) -> bool {
+    pub(crate) fn is_remote_executor_launch(&self) -> bool {
         self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
     }
 
@@ -14353,13 +14382,21 @@ impl AgentStartArgs {
         Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         crate::agent::extensions_launch::ExtensionsSandboxPosture,
         Option<u16>,
+        Vec<crate::agent::extensions_launch::ResolvedExtension>,
     )> {
         use crate::agent::extensions_launch::{
             self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtensionsSandboxPosture::unrestricted(), None);
+        let unrestricted = || {
+            (
+                None,
+                ExtensionsSandboxPosture::unrestricted(),
+                None,
+                Vec::new(),
+            )
+        };
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
         extensions_launch::export_department_shield_patterns(&[]);
@@ -14418,7 +14455,12 @@ impl AgentStartArgs {
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
                 }
-                return Ok((Some(guard), ExtensionsSandboxPosture::unrestricted(), port));
+                return Ok((
+                    Some(guard),
+                    ExtensionsSandboxPosture::unrestricted(),
+                    port,
+                    Vec::new(),
+                ));
             }
         };
 
@@ -14566,7 +14608,7 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture, connector_broker_port))
+        Ok((Some(guard), posture, connector_broker_port, resolved))
     }
 
     /// EX14: resolve, record, AND materialize the per-role effective Extension sets for
