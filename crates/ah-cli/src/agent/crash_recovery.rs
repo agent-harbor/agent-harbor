@@ -119,6 +119,47 @@ pub async fn crash_recovery_pass(
     lease_ttl_secs: i64,
     default_salvage_window: Duration,
 ) -> CrashRecoveryReport {
+    crash_recovery_pass_as(
+        pool,
+        cell_id,
+        node_id,
+        deployment_id,
+        deployment_mode,
+        presence,
+        orchestrators,
+        lease_ttl_secs,
+        default_salvage_window,
+        None,
+    )
+    .await
+}
+
+/// The singleton lease a crash-recovery pass runs under, for fencing its
+/// reconcile's effects (FHA-M8 G5): the job, the lease store and the term.
+pub struct CrashRecoveryFence {
+    pub job: &'static str,
+    pub leases: ah_local_db::SingletonLeaseStore,
+    pub term: ah_local_db::LeaseTerm,
+}
+
+/// [`crash_recovery_pass`] as the holder of crash recovery's singleton lease
+/// (FHA-AREQ8, FHA-M8 G5). The shard takeovers are already fenced by the
+/// shard epoch they bump; with `fence`, the reconcile/salvage pass that
+/// follows also checks the lease's term before each of its effects and stops
+/// when a peer has taken the job over (`Reconciler::reconcile_once_as`).
+#[allow(clippy::too_many_arguments)]
+pub async fn crash_recovery_pass_as(
+    pool: &AnyPool,
+    cell_id: &str,
+    node_id: &str,
+    deployment_id: &str,
+    deployment_mode: ah_rest_server::config::DeploymentMode,
+    presence: Arc<ExecutorPresenceRegistry>,
+    orchestrators: HashMap<String, Arc<dyn CloudOrchestrator>>,
+    lease_ttl_secs: i64,
+    default_salvage_window: Duration,
+    fence: Option<CrashRecoveryFence>,
+) -> CrashRecoveryReport {
     let mut report = CrashRecoveryReport::default();
 
     let shards = ShardStore::new(pool);
@@ -193,7 +234,14 @@ pub async fn crash_recovery_pass(
         deployment_mode,
         salvage_window,
     );
-    let rr = recon.reconcile_once().await;
+    let (recon, term) = match fence {
+        Some(fence) => (
+            recon.with_fence(fence.job, fence.leases, node_id.to_string()),
+            Some(fence.term),
+        ),
+        None => (recon, None),
+    };
+    let rr = recon.reconcile_once_as(term).await;
     report.salvaged_leases = rr.renewed.clone();
     report.recovered_leases = rr.reaped.clone();
 
@@ -271,10 +319,15 @@ pub fn spawn_crash_recovery_loop(
             ticker.tick().await;
             // FHA-M8 (G5): with peers on the database, one replica at a time
             // runs crash recovery, under its singleton lease.
-            if gate.held().is_none() {
+            let Some(term) = gate.held() else {
                 continue;
-            }
-            let report = crash_recovery_pass(
+            };
+            let fence = gate.fence().map(|(leases, _)| CrashRecoveryFence {
+                job: gate.job(),
+                leases,
+                term,
+            });
+            let report = crash_recovery_pass_as(
                 &pool,
                 &cell_id,
                 &node_id,
@@ -284,6 +337,7 @@ pub fn spawn_crash_recovery_loop(
                 orchestrators.clone(),
                 lease_ttl_secs,
                 default_salvage_window,
+                fence,
             )
             .await;
             if !report.shards_taken_over.is_empty() {

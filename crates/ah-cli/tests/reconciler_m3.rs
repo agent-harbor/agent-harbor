@@ -1798,3 +1798,73 @@ fn placed_session_record(id: &str) -> ah_local_db::SessionRecord {
         governing_data_sources: Vec::new(),
     }
 }
+
+/// FHA-M8 (G5), FHA-AREQ8: every effect of a reconcile pass carries the term
+/// of the reconciler's singleton lease. A replica whose term a peer has
+/// superseded (it was released, or it expired and the peer claimed the job)
+/// must take no effect: the orphan stays, the lease is untouched and the pass
+/// reports it stopped. The current holder then reaps it. Fails if the pass
+/// does not check its term before acting.
+#[tokio::test]
+async fn a_reconcile_pass_under_a_superseded_term_takes_no_effect() {
+    use ah_cli::agent::reconciler::RECONCILER_JOB;
+    use ah_local_db::SingletonLeaseStore;
+
+    let db = Database::open_in_memory().await.expect("db");
+    let pool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let lease_id = "lease-orphan-fenced";
+    intend_lease(&store, lease_id, LeaseKind::SessionInstance, "aws-ec2").await;
+    cloud.seed_tagged("vm-orphan-fenced", lease_id, VmState::Running);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let before = store.get(lease_id).await.unwrap().unwrap();
+
+    // Replica `a` held the job; `b` holds it now.
+    let leases = SingletonLeaseStore::new(&pool, DEPLOYMENT);
+    let a_term = leases.claim(RECONCILER_JOB, "a", 30).await.unwrap().expect("a holds");
+    assert!(leases.release(RECONCILER_JOB, "a", a_term).await.unwrap());
+    let b_term = leases.claim(RECONCILER_JOB, "b", 30).await.unwrap().expect("b takes over");
+    assert_ne!(a_term, b_term);
+
+    let liveness = StubLiveness::new(&[]) as Arc<dyn SessionLiveness>;
+    let stale = reconciler(pool.clone(), cloud.clone(), liveness.clone(), config()).with_fence(
+        RECONCILER_JOB,
+        leases.clone(),
+        "a".to_string(),
+    );
+    let report = stale.reconcile_once_as(Some(a_term)).await;
+    assert!(
+        report.fenced_out,
+        "the stale holder's pass must stop; report={report:?}"
+    );
+    assert!(report.reaped.is_empty(), "report={report:?}");
+    assert!(
+        cloud.present("vm-orphan-fenced"),
+        "the stale holder deleted nothing"
+    );
+    assert!(
+        !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
+        "calls={:?}",
+        cloud.calls()
+    );
+    let after = store.get(lease_id).await.unwrap().unwrap();
+    assert_eq!(
+        after.state, before.state,
+        "the stale holder left the lease as it was"
+    );
+    assert_eq!(after.vm_id, before.vm_id);
+
+    let current = reconciler(pool.clone(), cloud.clone(), liveness, config()).with_fence(
+        RECONCILER_JOB,
+        leases,
+        "b".to_string(),
+    );
+    let report = current.reconcile_once_as(Some(b_term)).await;
+    assert!(!report.fenced_out, "report={report:?}");
+    assert!(
+        report.reaped.contains(&lease_id.to_string()),
+        "report={report:?}"
+    );
+    assert!(!cloud.present("vm-orphan-fenced"));
+}

@@ -64,7 +64,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ah_cli::agent::crash_recovery::crash_recovery_pass;
+use ah_cli::agent::crash_recovery::{
+    CrashRecoveryFence, crash_recovery_pass, crash_recovery_pass_as,
+};
 use ah_cloud_vm::{CloudOrchestrator, ListFilter, TaggedResource};
 use ah_local_db::{
     AnyPool, Database, DatabaseBackend, EpochCheck, ExecutorEpochStore, FenceDecision,
@@ -945,4 +947,82 @@ async fn e2e_noncoop_crash_salvages_reconnecting_agents_live_cell() {
         Ok(false) => {}
         Err(e) => panic!("M12 live two-replica cell rung failed: {e}"),
     }
+}
+
+/// FHA-M8 (G5), FHA-AREQ8: crash recovery's reconcile carries the term of
+/// crash recovery's singleton lease. A replica whose term a peer superseded
+/// still takes the crashed shard over (that claim is fenced by the shard epoch
+/// it bumps), but its reconcile takes no effect: the crashed owner's resource
+/// stays for the current holder. Fails if the pass reaps under a stale term.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::file_serial(noncoop_crash_two_replica_m12)]
+async fn a_crash_recovery_pass_under_a_superseded_term_reaps_nothing() {
+    use ah_local_db::SingletonLeaseStore;
+
+    let db = open_db().await;
+    let pool: AnyPool = db.pool().clone();
+    let store = LeaseStore::new(&pool);
+    let cloud = MockCloud::new("aws-ec2");
+    let registry = short_window_registry();
+
+    let sfx = uniq();
+    let cell = format!("cell-m12-fence-{sfx}");
+    let org = format!("org-fence-{sfx}");
+    let owner_node = format!("owner-crashed-{sfx}");
+    let peer_node = format!("peer-stale-{sfx}");
+    let session = format!("sess-fence-{sfx}");
+    let lease = format!("lease-fence-{sfx}");
+    let job = format!("crash-recovery-{sfx}");
+
+    let sid = shard_id_for(&org, "session", "0");
+    let nodes = ServerNodeStore::new(&pool);
+    nodes.register(&owner_node, "v1", &format!("e-crashed-{sfx}")).await.unwrap();
+    nodes.register(&peer_node, "v1", &format!("e-peer-{sfx}")).await.unwrap();
+    let shards = ShardStore::new(&pool);
+    shards.ensure(&cell, &sid, &org, "0").await.unwrap();
+    assert!(shards.claim(&cell, &sid, &owner_node, 300).await.unwrap().claimed);
+    intend_running_lease(&store, &org, &lease, "vm-1", "exec-1", &session, "aws-ec2").await;
+    cloud.seed_tagged("vm-1", &lease, VmState::Running);
+    let t0 = Instant::now();
+    registry.register("exec-1", "vm-1", t0).await;
+    advance_presence(&registry, t0, registry.cfg().reattach_window, &[]).await;
+    shards.set_deadline_for_test(&cell, &sid, -30).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // The peer held crash recovery's lease, then lost it to another replica.
+    let leases = SingletonLeaseStore::new(&pool, DEPLOYMENT);
+    let stale_term = leases.claim(&job, &peer_node, 30).await.unwrap().expect("peer holds");
+    assert!(leases.release(&job, &peer_node, stale_term).await.unwrap());
+    leases
+        .claim(&job, "someone-else", 30)
+        .await
+        .unwrap()
+        .expect("another replica holds");
+
+    let job: &'static str = Box::leak(job.into_boxed_str());
+    let report = crash_recovery_pass_as(
+        &pool,
+        &cell,
+        &peer_node,
+        DEPLOYMENT,
+        DeploymentMode::SingleUser,
+        registry.clone(),
+        orchestrators(cloud.clone()),
+        300,
+        registry.cfg().reattach_window,
+        Some(CrashRecoveryFence {
+            job,
+            leases,
+            term: stale_term,
+        }),
+    )
+    .await;
+    assert!(report.shards_taken_over.contains(&sid), "report={report:?}");
+    assert!(report.recovered_leases.is_empty(), "report={report:?}");
+    assert!(cloud.present("vm-1"), "the stale holder reaped nothing");
+    assert!(
+        !cloud.calls().iter().any(|c| c.starts_with("delete_vm")),
+        "calls={:?}",
+        cloud.calls()
+    );
 }

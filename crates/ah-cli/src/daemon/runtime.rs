@@ -3250,7 +3250,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         Some(db_budget.clone()),
                         state.sandbox_jobs.clone(),
                         Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
-                        super::replica::singleton_gate(db.pool().clone(), &replica, "reconciler"),
+                        super::replica::singleton_gate(
+                            db.pool().clone(),
+                            &replica,
+                            crate::agent::reconciler::RECONCILER_JOB,
+                        ),
                     )
                     .await;
                     tracing::info!(

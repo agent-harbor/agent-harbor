@@ -342,9 +342,23 @@ impl ReconcileMetrics {
     }
 }
 
+/// The singleton job the periodic reconciler runs under (FHA-M8 G5).
+pub const RECONCILER_JOB: &str = "reconciler";
+
+/// What a fenced pass checks its term against ([`Reconciler::with_fence`]).
+struct ReconcileFence {
+    job: &'static str,
+    leases: ah_local_db::SingletonLeaseStore,
+    node_id: String,
+}
+
 /// Summary of one reconcile pass (for logs/tests).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
+    /// The pass stopped because this replica no longer held its singleton
+    /// lease at the term it started with (FHA-M8 G5): the effects listed here
+    /// were taken under that term, the rest are the new holder's.
+    pub fenced_out: bool,
     /// Orchestrators whose inventory returned "state unknown" (exit `47`):
     /// destructive action was deferred for them.
     pub deferred_orchestrators: Vec<String>,
@@ -396,6 +410,10 @@ pub struct Reconciler {
     liveness: Arc<dyn SessionLiveness>,
     config: ReconcileConfig,
     metrics: Arc<ReconcileMetrics>,
+    /// FHA-M8 (G5): the singleton job whose lease the pass runs under, the
+    /// lease store and this replica's node id its effects are fenced with
+    /// ([`Self::reconcile_once_as`]); `None` on a single node.
+    fence: Option<ReconcileFence>,
 }
 
 impl Reconciler {
@@ -413,6 +431,67 @@ impl Reconciler {
             liveness,
             config,
             metrics: Arc::new(ReconcileMetrics::default()),
+            fence: None,
+        }
+    }
+
+    /// Fence every effect of a pass on the term this replica holds singleton
+    /// `job`'s lease at (FHA-AREQ8, FHA-M8 G5): see
+    /// [`Self::reconcile_once_as`]. The periodic reconciler runs under
+    /// [`RECONCILER_JOB`]; crash recovery's reconcile under its own job.
+    pub fn with_fence(
+        mut self,
+        job: &'static str,
+        leases: ah_local_db::SingletonLeaseStore,
+        node_id: String,
+    ) -> Self {
+        self.fence = Some(ReconcileFence {
+            job,
+            leases,
+            node_id,
+        });
+        self
+    }
+
+    /// Whether the pass must stop because this replica no longer holds the
+    /// reconciler's lease at `term`: a peer took the job over, or this holder
+    /// stalled past its deadline. Checked in the database
+    /// (`SingletonLeaseStore::begin_fenced`) before each effect, so an effect
+    /// is taken only under a current term. A cloud call cannot join that
+    /// transaction; it is idempotent and reconciled (§ "Fencing external side
+    /// effects"), and a stale holder stops before its next one. A failed check
+    /// counts as lost: the holder cannot prove its term.
+    async fn fenced_out(&self, term: Option<ah_local_db::LeaseTerm>) -> bool {
+        let (Some(fence), Some(term)) = (&self.fence, term) else {
+            return false;
+        };
+        let token = ah_local_db::FencingToken {
+            job: fence.job.to_string(),
+            node_id: fence.node_id.clone(),
+            term,
+        };
+        match fence.leases.begin_fenced(&token).await {
+            Ok(Some(tx)) => {
+                // Only the check: nothing to write, so release the row lock.
+                if let Err(error) = tx.rollback().await {
+                    warn!(%error, "M3: releasing the reconciler's fence check failed");
+                }
+                false
+            }
+            Ok(None) => {
+                warn!(
+                    job = fence.job,
+                    node_id = %fence.node_id,
+                    term = term.0,
+                    "M3: the reconcile's singleton lease moved to a peer or expired; stopping \
+                     this pass"
+                );
+                true
+            }
+            Err(error) => {
+                warn!(%error, "M3: the reconciler's fence check failed; stopping this pass");
+                true
+            }
         }
     }
 
@@ -726,6 +805,17 @@ impl Reconciler {
 
     /// Run one full reconcile pass over every orchestrator.
     pub async fn reconcile_once(&self) -> ReconcileReport {
+        self.reconcile_once_as(None).await
+    }
+
+    /// [`Self::reconcile_once`] as the holder of the reconciler's singleton
+    /// lease at `term` (FHA-M8 G5). With a fence ([`Self::with_fence`]) and a
+    /// term, the pass checks the term before each of its effects (the deadline
+    /// enforcement, each lease it reconciles, each unknown resource, the
+    /// operation-ledger hygiene) and stops at the first check a peer's
+    /// takeover fails, leaving the rest to the new holder; the report says so
+    /// ([`ReconcileReport::fenced_out`]).
+    pub async fn reconcile_once_as(&self, term: Option<ah_local_db::LeaseTerm>) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         // A monotonic per-pass token so the quarantine store counts this as
         // exactly one distinct scan even across paginated/duplicate sightings.
@@ -743,6 +833,10 @@ impl Reconciler {
         let salvage_window = self.effective_salvage_window().await;
         report.salvage_window_secs = salvage_window.as_secs();
 
+        if self.fenced_out(term).await {
+            report.fenced_out = true;
+            return report;
+        }
         // --- K2, decision D5: a session instance ends. Past its deadline a
         //     `session_instance` lease is torn down and its SVIDs revoked,
         //     before (and whatever) the inventory below finds. ---
@@ -909,6 +1003,10 @@ impl Reconciler {
                 if let Some(r) = resource {
                     matched_vm_ids.insert(r.vm_id.clone());
                 }
+                if self.fenced_out(term).await {
+                    report.fenced_out = true;
+                    return report;
+                }
                 self.reconcile_lease(
                     adapter,
                     lease,
@@ -934,6 +1032,10 @@ impl Reconciler {
                 if is_known {
                     continue;
                 }
+                if self.fenced_out(term).await {
+                    report.fenced_out = true;
+                    return report;
+                }
                 self.handle_unknown(
                     adapter,
                     orchestrator_id,
@@ -957,6 +1059,10 @@ impl Reconciler {
             //     orchestrator/shard. (Scoping by orchestrator rather than the
             //     active-lease set means a just-failed/terminated lease's op is
             //     still resolved this pass.) ---
+            if self.fenced_out(term).await {
+                report.fenced_out = true;
+                return report;
+            }
             self.resolve_uncertain_ops(orchestrator_id, &mut report).await;
         }
 
@@ -1865,10 +1971,15 @@ pub fn spawn_reconciler(
                  lease has named them"
             );
         }
-        let reconciler = Arc::new(
-            Reconciler::new(pool, orchestrators, liveness, config)
-                .with_lease_gated_orchestrators(lease_gated),
-        );
+        let mut reconciler = Reconciler::new(pool, orchestrators, liveness, config)
+            .with_lease_gated_orchestrators(lease_gated);
+        // FHA-M8 (G5): with peers, every effect of a pass is fenced on the
+        // term this replica holds the reconciler's lease at; a single node
+        // needs no fence.
+        if let Some((leases, node_id)) = gate.fence() {
+            reconciler = reconciler.with_fence(gate.job(), leases, node_id);
+        }
+        let reconciler = Arc::new(reconciler);
         let metrics = reconciler.metrics();
 
         // --- Startup pass: runs BEFORE the daemon admits new launches. ---
@@ -1876,8 +1987,9 @@ pub fn spawn_reconciler(
         // the reconciler's singleton lease reconciles; a replica that does
         // not hold it at start leaves the pass to the holder, and runs the
         // periodic pass if it takes the lease over later.
-        if gate.held().is_some() {
-            let _ = reconciler.run_startup_pass().await;
+        if let Some(term) = gate.held() {
+            info!("M3: running reconciler startup pass before admitting new launches");
+            let _ = reconciler.reconcile_once_as(Some(term)).await;
         }
 
         // --- Periodic pass. ---
@@ -1889,9 +2001,9 @@ pub fn spawn_reconciler(
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if gate.held().is_none() {
+                let Some(term) = gate.held() else {
                     continue;
-                }
+                };
                 // M8 (§4): the reconciler is a CONTROL/SAFETY workload — it holds a
                 // permit from its OWN reserved `Reconciler` share, which is
                 // independent of the request path and the queue workers, so
@@ -1902,7 +2014,7 @@ pub fn spawn_reconciler(
                     Some(b) => b.acquire(ah_local_db::Workload::Reconciler).await.ok(),
                     None => None,
                 };
-                let _ = periodic.reconcile_once().await;
+                let _ = periodic.reconcile_once_as(Some(term)).await;
             }
         });
 

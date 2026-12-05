@@ -104,15 +104,28 @@ fn resolve(
 /// error case is a process that selects `db-claimed` but is not a started
 /// server (a misconfigured tool). It gets an empty id rather than
 /// `ah-local`, so nothing it records is taken for the single-node
-/// deployment's.
+/// deployment's: the GC readers match no owner on it, but a writer would
+/// record rows nobody owns, so each such call logs a warning naming the
+/// missing variable.
 pub fn deployment_id_from_env() -> String {
-    deployment_id(|name| std::env::var(name).ok()).unwrap_or_default()
+    deployment_id(|name| std::env::var(name).ok()).unwrap_or_else(warn_missing)
 }
 
 /// [`node_id`] of the process environment, for the readers whose callers take
 /// a plain id; the missing case is handled as in [`deployment_id_from_env`].
 pub fn node_id_from_env(single_node_default: impl FnOnce() -> String) -> String {
-    node_id(|name| std::env::var(name).ok(), single_node_default).unwrap_or_default()
+    node_id(|name| std::env::var(name).ok(), single_node_default).unwrap_or_else(warn_missing)
+}
+
+/// The empty id of a `db-claimed` process missing `missing.variable`, made
+/// visible.
+fn warn_missing(missing: MissingReplicaId) -> String {
+    tracing::warn!(
+        variable = missing.variable,
+        "{missing}; this process uses an empty id, so anything it records is owned by no \
+         deployment or node"
+    );
+    String::new()
 }
 
 #[cfg(test)]

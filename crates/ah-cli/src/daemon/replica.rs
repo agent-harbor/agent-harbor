@@ -178,6 +178,10 @@ pub(crate) async fn claim_state_directory(
         );
     }
     let pool = pool.context("checking a state directory's node needs the hub database")?;
+    // A node with no `server_nodes` row at all has no live lease, so its
+    // directory may be adopted: that is the same rule reconciliation applies
+    // when it adopts such a node's sessions (`SessionOwnerStore::adopt_expired`).
+    // Liveness is measured in database time, never on this host's clock.
     let live = ServerNodeStore::new(pool)
         .lease_is_live(&recorded, replica.node_lease_ttl_secs())
         .await
@@ -185,8 +189,9 @@ pub(crate) async fn claim_state_directory(
     if live {
         anyhow::bail!(
             "hub replica {recorded}'s node lease is live, so it may still be running: its state \
-             directory {} is not adopted. Stop it and retry once its lease has expired (at most \
-             {} s after its last renewal), keeping {ADOPT_STATE_FROM_NODE_ENV}={recorded}",
+             directory {} is not adopted. Stop it and retry once its lease has expired ({} s \
+             after its last renewal, in database time), keeping \
+             {ADOPT_STATE_FROM_NODE_ENV}={recorded}",
             state_dir.display(),
             replica.node_lease_ttl_secs(),
         );
