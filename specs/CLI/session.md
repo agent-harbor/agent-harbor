@@ -55,9 +55,8 @@ The rest of this page describes the commands as they are today.
   without a block shows no line, since an older server sends none either.
   `--json` carries the block as stored. `ah inbox list` prints the same words
   under an item that carries the block (`InboxItem.manager`)
-  ([inbox.md](inbox.md#ah-inbox-list)). Assigned by fm-mgr, 2026-12-04 (G4 of
-  the Bridge Manager step-0 smoke: the operator could not tell which sessions
-  consented).
+  ([inbox.md](inbox.md#ah-inbox-list)), so an operator can tell which
+  sessions consented.
 
 The decision names the group, the removal of the singular, the default
 listing of local and upstream sessions and filtering by such criteria as
