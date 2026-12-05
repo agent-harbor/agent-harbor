@@ -470,6 +470,15 @@ replay. A restore test unpacks the newest base backup into an empty data
 directory with `restore_command` and `recovery_target_time` set to a time after
 the base backup, and checks a row written after it.
 
+The base backup runs as its own role, not as `backup_user`: `pg_basebackup`
+uses the replication protocol, which the dump role's `CONNECT` and `SELECT`
+grants do not open. The role is created `LOGIN REPLICATION` with no table
+grants (`CREATE ROLE basebackup_user WITH LOGIN REPLICATION PASSWORD ...`),
+`pg_hba.conf` admits it on the replication pseudo-database only
+(`host replication basebackup_user <backup job network> scram-sha-256`), and its
+password lives in its own Secret, read only by the base-backup job. The restore
+test runs the job with exactly these credentials.
+
 The bucket keeps each kind under its own prefix: SQL dumps under `dumps/`, base
 backups under `base/` and archived WAL under `wal_archive/`. The age-based expiry
 ([step 4 of the Kubernetes setup](#4-create-s3-bucket)) is filtered to `dumps/`.
