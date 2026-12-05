@@ -904,10 +904,11 @@ is ever killed to make room.
 admission alone does not bound what an admitted session spends. Every model
 request of the task's sessions passes the proxies' turn gate
 ([Spend-Circuit-Breakers.md §"Boundary 1"](Spend-Circuit-Breakers.md#boundary-1-llm-api-proxy-and-ah-active-proxy-turn-gate)),
-which counts the task's ceiling as one of the request's scopes: once the
-task's committed spend reaches `total`, a session's next request is not sent,
-its current turn having completed, and the session parks in `PausedByBudget`
-until the user raises the ceiling.
+which counts the task's ceiling as one of the request's scopes and bounds
+what concurrent turns can overshoot it: once the task's spend reaches
+`total`, a session's next request is not sent, its current turn having
+completed, and the session parks in `PausedByBudget` until the user raises
+the ceiling.
 
 ### Context budget hints
 

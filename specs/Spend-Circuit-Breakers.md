@@ -452,7 +452,7 @@ product-owner = { monthly_usd = 500 }
      only if every scope that carries a USD cap also carries a finite token cap
      (on any window).
 5. **Order of the pre-turn checks** (`SpendEnforcer::check_turn_admission` in
-   `crates/ah-llm-cost/src/spend.rs`, a pure function over committed spend and
+   `crates/ah-llm-cost/src/spend.rs`, a pure function over the scopes' spend (Boundary 1, item 1) and
    the live reading the caller passes in): first every USD and token cap (the
    most used tripped cap is reported, `budget_exhausted`), then the
    subscription window cap (`budget_exhausted`, unit
@@ -470,11 +470,19 @@ transactions):
 1. **Pre-turn admission check (`check_turn_admission`)**:
    Before opening or forwarding an upstream LLM request for `(session_id, task_id,
 role, team_id, org_id)`:
-   - Look up the cached/shared `SpendSnapshot` for the session's hierarchy.
+   - Read the spend of every applicable scope of the session's hierarchy from
+     the shared ledger's rollups, which hold the committed turns and the pending
+     entries of the turns in flight (item 3, "Attempts with unknown usage").
      The task's own ceiling, the `budget` of
      [Task-Orchestration-SDK.md §"Spend budget"](Task-Orchestration-SDK.md#spend-budget),
-     is one of the applicable scopes, with the task's committed spend in that
+     is one of the applicable scopes, with the task's spend in that
      ceiling's unit.
+   - The check and the insert of the admitted turn's pending entry are one
+     transaction, under the organization's admission lock of Boundary 2, so a
+     turn admitted on one process or server is counted by every check that
+     follows it. Concurrent turns therefore cannot all pass on one total: a
+     scope's spend exceeds its hard limit by at most the cost of the last turn
+     admitted below it.
    - If the session is already in `SessionStatus::PausedByBudget` or any applicable
      scope's `effective_spent >= effective_hard_limit`:
      - Do **not** forward the request upstream.
