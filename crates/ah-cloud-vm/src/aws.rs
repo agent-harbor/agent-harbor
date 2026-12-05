@@ -212,6 +212,14 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     // A nested table read by `AwsNetwork::from_config_table`
     // (`[cloud.aws.network]`), not a launch parameter.
     "network",
+    // Nested tables read by `aws_doctor::DoctorParameters::from_config_table`
+    // (`[cloud.aws.reaper]`, `.budget`, `.boundary`, `.doctor`): what
+    // `ah cloud aws doctor` checks the account against, not launch
+    // parameters.
+    "reaper",
+    "budget",
+    "boundary",
+    "doctor",
 ];
 
 impl AwsLaunchOptions {
@@ -479,6 +487,18 @@ pub struct AwsEc2Config {
     /// ([`crate::aws_ledger::default_ledger_dir`]). Tests point it at a
     /// temporary directory.
     pub ledger_dir: Option<PathBuf>,
+    /// The doctor's launch gate (AWC-AREQ6,
+    /// [`crate::aws_doctor_gate::LaunchGate`]): every launch is refused
+    /// before any AWS call unless the last `ah cloud aws doctor` result
+    /// admits it. `None` applies no gate: the default, and every
+    /// configuration with an EC2 endpoint override (the host's configuration
+    /// reader sets it only for real launches).
+    pub launch_gate: Option<crate::aws_doctor_gate::LaunchGate>,
+    /// The operator's override of the gate for one launch
+    /// ([`crate::aws_doctor_gate::DoctorOverride`]), shared by every adapter
+    /// derived from this configuration and used up by the first launch it
+    /// admits.
+    pub doctor_override: Option<crate::aws_doctor_gate::DoctorOverride>,
 }
 
 impl Default for AwsEc2Config {
@@ -494,6 +514,8 @@ impl Default for AwsEc2Config {
             limits: AwsLimits::default(),
             network: AwsNetwork::default(),
             ledger_dir: None,
+            launch_gate: None,
+            doctor_override: None,
         }
     }
 }
@@ -886,6 +908,53 @@ impl AwsEc2Orchestrator {
             &self.config.limits,
             &self.config.credential.tag_prefix,
         )
+    }
+
+    /// The adapter's configuration.
+    pub fn config(&self) -> &AwsEc2Config {
+        &self.config
+    }
+
+    /// Mint (or reuse) this adapter's session and return its principal (the
+    /// `AssumedRoleUser` ARN); `None` on an adapter that mints no session or
+    /// whose source reports none. What the doctor's credential check runs.
+    pub fn session_principal(&self) -> Result<Option<String>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        self.creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        Ok(minter.principal())
+    }
+
+    /// The doctor's launch gate (AWC-AREQ6): `Ok` when no gate is configured
+    /// ([`AwsEc2Config::launch_gate`]) or the last doctor result admits a
+    /// launch, or when the configured override names every reason that
+    /// blocks it (used up and recorded then). Reads only local state: no AWS
+    /// call. Every create path calls it first; a launcher may call it before
+    /// its own image lookups too.
+    pub fn check_launch_gate(&self) -> Result<(), VmError> {
+        let Some(gate) = &self.config.launch_gate else {
+            return Ok(());
+        };
+        crate::aws_doctor_gate::check_gate(
+            gate,
+            self.config.doctor_override.as_ref(),
+            self.run_id(),
+            Utc::now(),
+        )
+        .map_err(VmError::OperationFailed)
+    }
+
+    /// The doctor's canary launch: this (launch) adapter without the gate
+    /// (the doctor runs it once its read-only checks passed, before any
+    /// result is stored). Everything else of a contract launch applies, the
+    /// guest's dead-man included (AWC-AREQ6).
+    pub(crate) fn for_doctor_canary(mut self) -> Self {
+        self.config.launch_gate = None;
+        self.config.doctor_override = None;
+        self
     }
 
     /// The lifetime deadline [`Self::with_session_deadline`] set.
@@ -2199,6 +2268,8 @@ impl AwsEc2Orchestrator {
         per_launch: &AwsLaunchOptions,
         terminate_on_guest_shutdown: bool,
     ) -> Result<PlainBaseLaunch, VmError> {
+        // The doctor's launch gate (AWC-AREQ6), before the image lookup.
+        self.check_launch_gate()?;
         // A contract launch's per-run security group admits only the
         // configured ingress, and a plain base instance is reached over SSH:
         // with none configured it would be unreachable, so it is refused
@@ -2253,6 +2324,9 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
+        // The doctor's launch gate (AWC-AREQ6), first: a launch the last
+        // doctor result does not admit makes no AWS call at all.
+        self.check_launch_gate()?;
         // The configured and per-launch references, before the session's
         // mint and any create call: a malformed one is refused here rather
         // than by EC2 after the per-run security group exists. (The host's

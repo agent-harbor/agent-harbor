@@ -119,6 +119,11 @@ pub enum CloudCommands {
     /// auto` lets the depletion policy choose. The session is recorded in the
     /// registry with its batch, task, repository, revision, account and host.
     Launch(super::launch::LaunchArgs),
+    /// The AWS account `ah` launches session VMs on: `ah cloud aws doctor`
+    ///
+    /// Checks the account against `specs/Cloud-VM-AWS-Account-Contract.md`
+    /// and stores the result for the launch gate (`specs/CLI/cloud.md`).
+    Aws(crate::cloud_aws_cmd::AwsArgs),
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -420,6 +425,10 @@ pub async fn handle_cloud_command(
         CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
         CloudCommands::Preflight(args) => super::launch::preflight(&ctx, &args).await,
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
+        // `ah cloud aws`: the AWS account, not a Claude cloud session.
+        CloudCommands::Aws(args) => crate::cloud_aws_cmd::run(args, json)
+            .await
+            .map_err(|e| CloudCommandFailed::new("aws_doctor", format!("{e:#}"), json)),
     }
 }
 

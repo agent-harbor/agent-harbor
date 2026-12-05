@@ -639,6 +639,8 @@ pub struct Ec2Inventory {
     issued: Vec<(String, String)>,
     /// The images whose `DeregisterImage` fails.
     refused_images: BTreeSet<String>,
+    /// Answer `DescribeVpcs` with no default VPC.
+    pub no_default_vpc: bool,
     next: u32,
 }
 
@@ -805,11 +807,23 @@ fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> Ca
             format!(
                 "<item><reservationId>r-{id}</reservationId><instancesSet><item>\
                  <instanceId>{id}</instanceId><instanceType>{ty}</instanceType>\
-                 <instanceState><code>16</code><name>{state}</name></instanceState>\
+                 <instanceState><code>16</code><name>{state}</name></instanceState>{reason}\
                  <tagSet>{tags}</tagSet></item></instancesSet></item>",
                 id = i.id,
                 ty = i.instance_type,
                 state = i.state,
+                // Every termination the fake sees is a `TerminateInstances`
+                // call (by the code under test or a test's stand-in reaper),
+                // whose state reason EC2 reports as
+                // `Client.UserInitiatedShutdown`
+                // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_StateReason.html).
+                reason = if i.state == "terminated" {
+                    "<stateReason><code>Client.UserInitiatedShutdown</code>\
+                     <message>Client.UserInitiatedShutdown: User initiated shutdown</message>\
+                     </stateReason>"
+                } else {
+                    ""
+                },
             )
         })
         .collect();
@@ -1062,6 +1076,13 @@ fn ec2_answer(
             action,
             "<subnetSet><item><subnetId>subnet-0awp2</subnetId><vpcId>vpc-0awp2</vpcId></item></subnetSet>",
         ),
+        // The region's default VPC (`Filter isDefault=true`), unless a test
+        // removed it.
+        "DescribeVpcs" if !inv.no_default_vpc => ec2_ok(
+            action,
+            "<vpcSet><item><vpcId>vpc-0awp2</vpcId><isDefault>true</isDefault></item></vpcSet>",
+        ),
+        "DescribeVpcs" => ec2_ok(action, "<vpcSet/>"),
         _ => ec2_ok(action, "<return>true</return>"),
     }
 }

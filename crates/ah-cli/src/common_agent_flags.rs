@@ -1145,6 +1145,7 @@ impl CommonAgentFlags {
             sandbox_type: self.sandbox_type,
             vm_orchestrator: self.vm_orchestrator,
             vm_guest_os: self.vm_guest_os,
+            aws_doctor: Default::default(),
             vm_name: self.vm_name,
             allow_network: self.allow_network,
             allow_containers: self.allow_containers,

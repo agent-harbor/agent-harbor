@@ -300,6 +300,7 @@ impl AgentStartArgs {
             sandbox_type: "vm".to_string(),
             vm_orchestrator: "tart".to_string(),
             vm_guest_os: "auto".to_string(),
+            aws_doctor: Default::default(),
             vm_name: None,
             allow_network: None,
             allow_containers: None,
