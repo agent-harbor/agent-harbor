@@ -5388,7 +5388,9 @@ fn capability_policy_routes() -> Router<AppState> {
 }
 
 /// The budget-approval routes, relative to `/api/v1`
-/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
+/// and the workspace breaker's approval, § "Workspace-Template Circuit
+/// Breaker" item 11).
 /// Built here, not in `build_app`'s route chain, whose frame in an
 /// unoptimized build is already close to a test thread's stack (see
 /// [`ServerFuture`]).
@@ -5402,6 +5404,12 @@ fn budget_approval_routes() -> Router<AppState> {
         .route(
             "/tasks/:id/approve-budget",
             post(crate::budget_approval::approve_task_budget),
+        )
+        // The approval of a tripped workspace circuit breaker's window
+        // (§ "Workspace-Template Circuit Breaker", item 11).
+        .route(
+            "/workspaces/:id/breaker/approve",
+            post(crate::workspace_breaker_approval::approve_workspace_breaker),
         )
 }
 

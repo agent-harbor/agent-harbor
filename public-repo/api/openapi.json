@@ -32993,7 +32993,7 @@
           },
           "error": {
             "type": "string",
-            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget` or `spend_ancestor_top_up_required` (409,\nwith [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
+            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget`, `breaker_not_tripped` (the approval of a\nworkspace breaker's window) or `spend_ancestor_top_up_required` (409,\nthe last with [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
           },
           "nextApprover": {
             "oneOf": [
