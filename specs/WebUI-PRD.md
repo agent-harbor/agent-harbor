@@ -1224,8 +1224,8 @@ names (approved 2026-11-27), over the notes routes of
 - **Distil** is not on this page until the Manager's distil step exists
   ([Manager-Agent.md → Distilling voice notes](Manager-Agent.md#distilling-voice-notes)).
 - On a phone it follows [WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone).
-- **A browse page.** _☐ Proposed 2026-12-04 (ux-home's review of the Notes
-  page), approval pending._ `/notes` is drawn in the shell that the inbox page
+- **A browse page.** _Approved 2026-12-05 by ZK (mobile-pwa, the Notes page
+  amendment after ux-home's review)._ `/notes` is drawn in the shell that the inbox page
   and the workspace index share (WINBOX-AREQ1, WSIX-AREQ4): the task page's
   top bar with the sidebars' toggles and the search box, the left sidebar,
   and the status bar. The notes are that shell's card list in the centre
