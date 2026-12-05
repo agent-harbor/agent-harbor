@@ -3024,7 +3024,17 @@ and `project_id` query filters.
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
   in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
-  `.command`), but no server lists an item of them yet.
+  `.command`). A server lists `security_approval` items: one for each
+  sudo or egress request its sudo and domain approval bridges hold parked
+  for a person (the same requests `GET /sessions/{id}/sudo-approvals` and
+  `…/domain-approvals` list), on a session the caller's inbox scopes in,
+  since the request was parked; a request leaves when it is decided or
+  times out. A park and a decision wake the inbox stream. Only a request a
+  broker parks on the bridge's registry is listed, as for those list
+  routes: the launch path registers a sudo registry for a session that
+  arms the broker, but no broker parks on it yet, and no domain registry is
+  registered, so in practice nothing is listed until that wiring is built.
+  The other two kinds are not listed yet.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or

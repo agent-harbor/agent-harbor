@@ -115,7 +115,10 @@ pretty much everything will be questions and approvals"; not built): three more
 kinds, so that what a person must decide is in the inbox, not only on the
 session's page.
 
-- **Security approval** (`security_approval`): a sandbox privilege gate (sudo,
+- **Security approval** (`security_approval`; the inbox lists the requests
+  the server's sudo and domain approval bridges hold, since 2026-12-05, but
+  no broker parks its requests there yet, see
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): a sandbox privilege gate (sudo,
   [Sandboxing/Sudo-Broker.md](Sandboxing/Sudo-Broker.md)) or an egress gate
   (a domain, [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)) that
   stopped a command. Today these have their own routes
