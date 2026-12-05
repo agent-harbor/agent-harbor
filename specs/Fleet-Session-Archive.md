@@ -920,13 +920,17 @@ for each session file:
       starts, so a run killed at any point leaves a reason that the next
       run follows. A session whose recording the state records as not
       finalized stays in every run's scope, whatever the cutoff, until it is
-      finalized, so no run leaves a recording that no later run finalizes.
+      finalized, so no run, killed or not, leaves a recording that no later
+      run finalizes while the import still takes its session (next item).
       While a deferred session's fingerprint is unchanged and its file is
       not yet quiet, a run skips it without converting it or sending a
       request.
-    - A session whose native file is deleted while its finalize waits is not
-      finalized by the import: discovery no longer finds it. Its frames are
-      all on the server, which searches them through its catch-up (§4).
+    - A session the import stops taking while its finalize waits is not
+      finalized by the import: its native file was deleted (discovery no
+      longer finds it), or a later run leaves it out before registering it
+      (`[import] exclude`, the converter now refusing it, or an exclusion
+      verdict of step 4). Its frames are all on the server, which searches
+      them through its catch-up (§4).
 
     Observed by `a_grown_session_is_finalized_only_once_its_file_is_quiet`,
     `a_rewritten_session_is_finalized_whatever_its_files_age`,
