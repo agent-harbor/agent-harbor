@@ -253,7 +253,7 @@ pub fn feedback_show_json(record: &serde_json::Value, with_request: bool) -> ser
     }
     if with_request {
         let mut request = serde_json::Map::new();
-        for key in ["type", "question", "options", "context"] {
+        for key in ["type", "question", "options", "questions", "context"] {
             if let Some(value) = record.get(key).filter(|value| !value.is_null()) {
                 request.insert(key.to_string(), value.clone());
             }
@@ -284,6 +284,9 @@ pub fn render_feedback_show(record: &serde_json::Value, with_request: bool) -> S
     if with_request {
         out.push_str(&format!("request {id} (the question as you parked it):\n"));
         out.push_str(&indent(record["question"].as_str().unwrap_or_default()));
+        if let Some(questions) = record["questions"].as_array().filter(|q| !q.is_empty()) {
+            out.push_str(&render_numbered_questions(questions));
+        }
         if let Some(options) = record["options"].as_array().filter(|o| !o.is_empty()) {
             out.push_str("  options:\n");
             for option in options {
@@ -320,12 +323,75 @@ pub fn render_feedback_show(record: &serde_json::Value, with_request: bool) -> S
     out
 }
 
+/// A related-options request's questions as the CLI asks them
+/// (`specs/Agent-Feedback.md` § "Related options"): numbered questions in
+/// order, each with lettered options, and an option's requirement read as part
+/// of its description ("needs Scope: Per run").
+#[must_use]
+pub fn render_numbered_questions(questions: &[serde_json::Value]) -> String {
+    let mut out = String::from("  questions:\n");
+    for (number, question) in questions.iter().enumerate() {
+        let header = question["header"].as_str().unwrap_or_default();
+        let text = question["question"].as_str().unwrap_or_default();
+        let several = if question["multiSelect"].as_bool() == Some(true) {
+            " (choose any)"
+        } else {
+            ""
+        };
+        out.push_str(&format!("    {}. {header}: {text}{several}\n", number + 1));
+        let options = question["options"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for (letter, option) in ('a'..='z').zip(options) {
+            let label = option["label"].as_str().unwrap_or_default();
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(description) = option["description"].as_str().filter(|d| !d.is_empty()) {
+                parts.push(description.to_string());
+            }
+            let needs: Vec<&str> = match &option["requires"] {
+                serde_json::Value::String(one) => vec![one.as_str()],
+                serde_json::Value::Array(any) => {
+                    any.iter().filter_map(serde_json::Value::as_str).collect()
+                }
+                _ => Vec::new(),
+            };
+            if !needs.is_empty() {
+                parts.push(format!("needs {}", needs.join(" or ")));
+            }
+            if parts.is_empty() {
+                out.push_str(&format!("       {letter}) {label}\n"));
+            } else {
+                out.push_str(&format!(
+                    "       {letter}) {label} — {}\n",
+                    parts.join("; ")
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// The response payload as a reader wants it, per feedback type: the text of
-/// a question's answer, the labels of the chosen options, yes/no for a
-/// confirmation; anything else (a custom form) as JSON.
+/// a question's answer, the labels of the chosen options (per question for
+/// related options), yes/no for a confirmation; anything else (a custom form)
+/// as JSON.
 fn render_response(response: &serde_json::Value, options: &serde_json::Value) -> String {
     let mut rendered = if let Some(text) = response["text"].as_str() {
         text.to_string()
+    } else if let Some(answers) = response["answers"].as_object() {
+        answers
+            .iter()
+            .map(|(header, labels)| {
+                let labels = labels
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{header}: {labels}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     } else if let Some(selected) = response["selectedOptions"].as_array() {
         selected
             .iter()
@@ -552,4 +618,50 @@ fn feedback_response_payload(
         return serde_json::from_str(&raw).context("--response-file must contain valid JSON");
     }
     bail!("feedback respond requires --text, --response-json, or --response-file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The CLI's numbered form of a related-options request: numbered
+    /// questions, lettered options, the requirement read as part of the
+    /// description, and the answer read back per question.
+    #[test]
+    fn related_options_are_numbered_with_lettered_options() {
+        let record = json!({
+            "id": "7",
+            "status": "answered",
+            "type": "options",
+            "question": "Where does the retry budget apply?",
+            "questions": [
+                { "header": "Scope", "question": "Where does the retry budget apply?",
+                  "options": [
+                    { "label": "Per run", "description": "No spec change" },
+                    { "label": "Fleet-wide" }
+                  ] },
+                { "header": "Store", "question": "Where is the budget kept?", "multiSelect": true,
+                  "options": [
+                    { "label": "In the RunSpec", "requires": "Scope: Per run" },
+                    { "label": "On the hub", "description": "One table",
+                      "requires": ["Scope: Fleet-wide", "Scope: Per run"] }
+                  ] }
+            ],
+            "response": { "answers": { "Scope": ["Per run"], "Store": ["In the RunSpec"] } }
+        });
+        let shown = render_feedback_show(&record, true);
+        for line in [
+            "    1. Scope: Where does the retry budget apply?\n",
+            "       a) Per run — No spec change\n",
+            "       b) Fleet-wide\n",
+            "    2. Store: Where is the budget kept? (choose any)\n",
+            "       a) In the RunSpec — needs Scope: Per run\n",
+            "       b) On the hub — One table; needs Scope: Fleet-wide or Scope: Per run\n",
+            "  Scope: Per run\n",
+            "  Store: In the RunSpec\n",
+        ] {
+            assert!(shown.contains(line), "missing {line:?} in:\n{shown}");
+        }
+        assert!(feedback_show_json(&record, true)["request"]["questions"].is_array());
+    }
 }

@@ -310,3 +310,237 @@ export function richQuestionExamples(
     },
   ] as unknown as FeedbackResponseItem[];
 }
+
+/** The Manager's session in the stand-in task (`agentsTaskDetailsFixture`). */
+export const STAND_IN_MANAGER_SESSION = 'mgr-1';
+
+/**
+ * A Manager's reframed question and the original it stands for
+ * (specs/WebUI-Task-Details-Page.md TDP-AREQ26; specs/Manager-Agent.md
+ * FM-AREQ55): the implementation agent asked where to keep refresh tokens; the
+ * Manager's fork found the specs silent on it and asks the operator in the
+ * specs' terms, each option's implications in its description. The original
+ * stays open (the Manager owns it) and its row says "Reframed by the Manager".
+ */
+export function reframedQuestionExamples(
+  sessionId: string,
+  managerSessionId = STAND_IN_MANAGER_SESSION,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const original: FeedbackResponseItem = {
+    id: 'fb-original-token-store',
+    taskId,
+    sessionId,
+    type: 'options',
+    question: 'Should I store the refresh tokens in Postgres or in Redis?',
+    options: [
+      { id: 'postgres', label: 'Postgres' },
+      { id: 'redis', label: 'Redis' },
+    ],
+    status: 'pending',
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+  const reframed: FeedbackResponseItem = {
+    id: 'fb-reframed-token-store',
+    taskId,
+    sessionId: managerSessionId,
+    type: 'options',
+    question:
+      'specs/Auth.md § Token storage settles the access tokens but not the refresh tokens: must a refresh token survive a cache flush?',
+    options: [
+      {
+        id: 'durable',
+        label: 'Durable (Postgres)',
+        description:
+          'Refresh tokens survive restarts and flushes; adds a table and a schema change (AUTH-AREQ7). Reversible later. Recommended: the spec already requires sign-ins to last 30 days.',
+      },
+      {
+        id: 'cache',
+        label: 'Cache only (Redis)',
+        description:
+          'A flush signs every user out; no schema change. Commits the product to short sessions.',
+      },
+    ],
+    status: 'pending',
+    createdAt: '2026-01-26T10:31:00Z',
+    updatedAt: '2026-01-26T10:31:00Z',
+    links: { self: '', respond: '' },
+    reframes: {
+      inboxItemId: 'inbox-token-store',
+      sessionId,
+      requestId: original.id,
+    },
+  };
+  return [original, reframed];
+}
+
+/**
+ * A question the Manager passed on with a proposal (FM-AREQ55 "Pass on"): it
+ * is about the asking session's own context, so the Manager left it to the
+ * operator with a one-line note and a draft answer (**Send draft**).
+ */
+export function passedOnQuestionExample(
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem {
+  return {
+    id: 'fb-passed-on-port',
+    taskId,
+    sessionId,
+    type: 'question',
+    question: 'The dev server on 3000 is taken by something else here. Which port should I use?',
+    status: 'pending',
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+}
+
+/**
+ * Related options (specs/Agent-Feedback.md § "Related options"): one
+ * `options` request asking several questions whose options require choices in
+ * other questions. `tree` is a two-question tree with a follow-up question one
+ * level deeper; `matrix` is two questions in which every option of the second
+ * requires options of the first, so they are drawn as a grid with the cells
+ * that cannot be chosen greyed out.
+ */
+export function relatedOptionsExample(
+  kind: 'tree' | 'matrix',
+  sessionId: string,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem {
+  const common = {
+    taskId,
+    sessionId,
+    type: 'options' as const,
+    status: 'pending' as const,
+    createdAt: STAMP,
+    updatedAt: STAMP,
+    links: { self: '', respond: '' },
+  };
+  if (kind === 'tree') {
+    return {
+      ...common,
+      id: 'fb-related-tree',
+      question: 'Where does the retry budget apply?',
+      questions: [
+        {
+          header: 'Scope',
+          question: 'Where does the retry budget apply?',
+          options: [
+            {
+              label: 'Per run',
+              description: 'No spec change; each run carries its own budget in its RunSpec.',
+            },
+            {
+              label: 'Fleet-wide',
+              description: 'Adds an FM-AREQ; the hub keeps one budget for every run.',
+            },
+          ],
+        },
+        {
+          header: 'Store',
+          question: 'Where is the budget kept?',
+          options: [
+            {
+              label: 'In the RunSpec',
+              description: 'Travels with the run; nothing new on the hub.',
+              requires: 'Scope: Per run',
+            },
+            {
+              label: 'On the hub',
+              description: 'One table on the hub; runs read it at start.',
+              requires: 'Scope: Fleet-wide',
+            },
+          ],
+        },
+        {
+          header: 'Reset',
+          question: 'When does the hub budget reset?',
+          options: [
+            { label: 'Daily', requires: 'Store: On the hub' },
+            { label: 'Never', requires: 'Store: On the hub' },
+          ],
+        },
+      ],
+    };
+  }
+  return {
+    ...common,
+    id: 'fb-related-matrix',
+    question: 'Which database and which deployment?',
+    questions: [
+      {
+        header: 'Database',
+        question: 'Which database stores the sessions?',
+        options: [
+          { label: 'SQLite', description: 'One file; no server to run.' },
+          { label: 'Postgres', description: 'A server; shared by every hub.' },
+          { label: 'Redis', description: 'In memory; a flush signs everyone out.' },
+        ],
+      },
+      {
+        header: 'Deploy',
+        question: 'Where does it run?',
+        options: [
+          { label: 'On the laptop', requires: ['Database: SQLite', 'Database: Redis'] },
+          { label: 'On the hub', requires: ['Database: Postgres', 'Database: Redis'] },
+          { label: 'Managed cloud', requires: 'Database: Postgres' },
+        ],
+      },
+    ],
+  };
+}
+
+/** The spec file the reframed question with links cites, as a diff the fixture holds. */
+export const CITED_SPEC_PATH = 'specs/Auth.md';
+export const CITED_SPEC_DIFF = [
+  `diff --git a/${CITED_SPEC_PATH} b/${CITED_SPEC_PATH}`,
+  `--- a/${CITED_SPEC_PATH}`,
+  `+++ b/${CITED_SPEC_PATH}`,
+  '@@ -10,3 +10,5 @@',
+  ' ## Token storage',
+  '+Access tokens live in Redis with a 15-minute lifetime.',
+  '+Refresh tokens: not settled (AUTH-AREQ7).',
+].join('\n');
+
+/**
+ * A Manager's reframed question whose option descriptions carry links and
+ * citations (specs/Agent-Feedback.md § "Related options": "Each option's
+ * description and its links show beside it"): a path to a spec the session's
+ * workspace holds, a path it does not, and a web page.
+ *
+ * Stand-in note: the links resolve through the page's real terminal-link
+ * resolver, whose network lookups are answered by the task-details stand-in
+ * (`stand-ins/task-details.ts`, `resolveSessionPath`), a mock that matches a
+ * token against the fixture's own files. The story's fixture therefore adds
+ * {@link CITED_SPEC_PATH} to its files, and `docs/sessions-ttl.md`, which no
+ * file matches, stays plain text.
+ */
+export function reframedQuestionWithLinksExample(
+  sessionId: string,
+  managerSessionId = STAND_IN_MANAGER_SESSION,
+  taskId = 'task-oauth2',
+): FeedbackResponseItem[] {
+  const [original, reframed] = reframedQuestionExamples(sessionId, managerSessionId, taskId);
+  return [
+    original!,
+    {
+      ...reframed!,
+      options: [
+        {
+          id: 'durable',
+          label: 'Durable (Postgres)',
+          description: `Refresh tokens survive restarts; ${CITED_SPEC_PATH}:12 asks for 30-day sign-ins. See https://datatracker.ietf.org/doc/html/rfc6749#section-1.5 for refresh tokens.`,
+        },
+        {
+          id: 'cache',
+          label: 'Cache only (Redis)',
+          description: 'A flush signs every user out; docs/sessions-ttl.md would have to say so.',
+        },
+      ],
+    },
+  ];
+}

@@ -466,7 +466,15 @@ impl RestClient {
     ) -> RestClientResult<(Response, AuthMethod)> {
         let auth = self.effective_auth();
         let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = request.headers(headers).send().await?;
+        let (http_client, request) = request.headers(headers).build_split();
+        let request = request?;
+        // Every request this client sends passes here, so a test run cannot
+        // reach (or present a credential to) a server off this host, whatever
+        // its configuration resolved (Self-Hosted-Fleet.md §"Under a test run").
+        if let Some(refusal) = crate::test_isolation::off_host_refusal(request.url().as_str()) {
+            return Err(RestClientError::RefusedUnderTest(refusal));
+        }
+        let response = http_client.execute(request).await?;
         Ok((response, auth.method))
     }
 
@@ -2501,6 +2509,25 @@ impl RestClient {
         let url = format!("/api/v1/sessions/{}", session_id);
         let request = UpdateSessionRequest {
             priority: Some(priority),
+            ..UpdateSessionRequest::default()
+        };
+        self.patch(&url, &request).await
+    }
+
+    /// Rename a live session (`PATCH /api/v1/sessions/{id}` with `name`,
+    /// `specs/Session-Handles.md` SH-AREQ8). The server refuses a name that
+    /// breaks SH-AREQ2's grammar (`400`) or that a live session of the same
+    /// scope holds (`409`, naming it). Returns the session as the server now
+    /// has it, its handle history included.
+    pub async fn rename_session(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> RestClientResult<SessionView> {
+        let url = format!("/api/v1/sessions/{}", session_id);
+        let request = UpdateSessionRequest {
+            name: Some(name.to_string()),
+            ..UpdateSessionRequest::default()
         };
         self.patch(&url, &request).await
     }
@@ -2926,6 +2953,18 @@ impl RestClient {
         Err(error_for_status(status, text))
     }
 
+    /// `POST /api/v1/inbox/items/{itemId}/stop-manager`: stop the Manager's
+    /// activity on the item for the user (`specs/REST-Service/API.md` § Stop
+    /// the Manager's activity on an item). Any refusal is an error.
+    pub async fn stop_inbox_item_manager(
+        &self,
+        item_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::InboxManagerStopped> {
+        let url = self.inbox_item_url(item_id, "stop-manager")?;
+        let response = self.send_authenticated(self.http_client.post(url)).await?;
+        self.handle_response(response).await
+    }
+
     /// `POST /api/v1/sessions/{id}/manager-decision`: send a Manager's
     /// decision about one of the server's sessions to that server, the
     /// session's owner (`specs/REST-Service/API.md` § Deliver a Manager
@@ -2968,6 +3007,11 @@ impl RestClient {
 
     /// The claim route of inbox item `item_id`, the id one path segment.
     fn inbox_item_claim_url(&self, item_id: &str) -> RestClientResult<Url> {
+        self.inbox_item_url(item_id, "claim")
+    }
+
+    /// `/api/v1/inbox/items/{itemId}/{action}`, the item id escaped.
+    fn inbox_item_url(&self, item_id: &str, action: &str) -> RestClientResult<Url> {
         let mut url = self.base_url.join("/api/v1/inbox/items/")?;
         url.path_segments_mut()
             .map_err(|()| {
@@ -2975,7 +3019,7 @@ impl RestClient {
             })?
             .pop_if_empty()
             .push(item_id)
-            .push("claim");
+            .push(action);
         Ok(url)
     }
 
@@ -2985,6 +3029,18 @@ impl RestClient {
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
         SessionEventStream::connect(self, session_id).await
+    }
+
+    /// A session-event stream that resumes after the server ends it
+    /// ([`SessionEventStream::follow`]), from `after` when given: the CLI's
+    /// live views, which must not lose the session's events when the hub ends
+    /// a stream (a `lagged` frame, a clean end).
+    pub async fn follow_session_events(
+        &self,
+        session_id: &str,
+        after: Option<usize>,
+    ) -> RestClientResult<SessionEventStream> {
+        SessionEventStream::follow(self, session_id, after).await
     }
 
     /// `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the context
@@ -3196,6 +3252,50 @@ impl RestClient {
         body: &SessionImportRequest,
     ) -> RestClientResult<SessionImportResponse> {
         self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// Which of this host's own import keys the server holds, with its
+    /// native-file values and upload state (`POST
+    /// /api/v1/sessions/import/held`, Fleet-Session-Archive.md §3 "Which of
+    /// a host's sessions the server holds"). Read-only; at most
+    /// `SESSION_IMPORT_HELD_MAX_KEYS` keys per call.
+    pub async fn session_import_held(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> RestClientResult<ah_rest_api_contract::SessionImportHeldResponse> {
+        self.post("/api/v1/sessions/import/held", body).await
+    }
+
+    /// [`Self::import_session`], keeping the hub's `Retry-After` of a
+    /// refusal: the server limits registrations per host and answers
+    /// `429` with it (Fleet-Session-Archive.md §3, "Request limits of the
+    /// import routes").
+    ///
+    /// The body's `device_id` is also sent in the
+    /// `SESSION_IMPORT_DEVICE_ID_HEADER` (`X-AH-Device-Id`), by which the
+    /// server counts the owner credential's requests per device before it
+    /// reads the body.
+    pub async fn import_session_with_retry_after(
+        &self,
+        body: &SessionImportRequest,
+    ) -> Result<SessionImportResponse, crate::herd::HubError> {
+        self.post_with_retry_after("/api/v1/sessions/import", body.device_id.as_deref(), body)
+            .await
+    }
+
+    /// [`Self::session_import_held`], keeping the hub's `Retry-After` of a
+    /// refusal and naming the body's `device_id` in the device header (as
+    /// [`Self::import_session_with_retry_after`]).
+    pub async fn session_import_held_with_retry_after(
+        &self,
+        body: &ah_rest_api_contract::SessionImportHeldRequest,
+    ) -> Result<ah_rest_api_contract::SessionImportHeldResponse, crate::herd::HubError> {
+        self.post_with_retry_after(
+            "/api/v1/sessions/import/held",
+            body.device_id.as_deref(),
+            body,
+        )
+        .await
     }
 
     /// [`Self::recording_append`] for an imported session: the request names
@@ -3772,6 +3872,39 @@ impl RestClient {
         body: &B,
     ) -> RestClientResult<T> {
         self.request(Method::POST, path, Some(body)).await
+    }
+
+    /// [`Self::post`] of an import route, naming `device_id` (when there is
+    /// one) in `SESSION_IMPORT_DEVICE_ID_HEADER`, and keeping the
+    /// `Retry-After` of a refusal ([`crate::herd::retry_after_header`]),
+    /// which the generic error drops.
+    async fn post_with_retry_after<T: DeserializeOwned, B: serde::Serialize>(
+        &self,
+        path: &str,
+        device_id: Option<&str>,
+        body: &B,
+    ) -> Result<T, crate::herd::HubError> {
+        let unhinted = |error: RestClientError| crate::herd::HubError {
+            error,
+            retry_after: None,
+        };
+        let url = self.base_url.join(path).map_err(|error| unhinted(error.into()))?;
+        let mut request = self.http_client.post(url).json(body);
+        if let Some(device_id) = device_id.map(str::trim).filter(|id| !id.is_empty()) {
+            request = request.header(
+                ah_rest_api_contract::SESSION_IMPORT_DEVICE_ID_HEADER,
+                device_id,
+            );
+        }
+        let response = self.send_authenticated(request).await.map_err(unhinted)?;
+        let retry_after = if response.status().is_success() {
+            None
+        } else {
+            crate::herd::retry_after_header(response.headers())
+        };
+        self.handle_response(response)
+            .await
+            .map_err(|error| crate::herd::HubError { error, retry_after })
     }
 
     async fn put<T: DeserializeOwned, B: serde::Serialize>(

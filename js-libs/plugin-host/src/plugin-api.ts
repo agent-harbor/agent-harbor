@@ -226,6 +226,82 @@ export interface RepositoryState {
 export interface RepositoriesQuery {
   /** At most 64 relations, answered in each remote. */
   relations?: RepositoryRelationQuery[];
+  /**
+   * Protocol 1.8: list only the branches whose names start with this (at most
+   * 255 bytes); the relations still resolve against every branch.
+   */
+  branchPrefix?: string;
+}
+
+/**
+ * The heads `ctx.repositories.compare` compares with the base (protocol 1.8):
+ * exactly one of a list of revisions (at most 64; each a branch of the remote
+ * or a full commit id) and a branch prefix (the matching branches, at most
+ * 1000 by name).
+ */
+export type RepositoryCompareHeads = { heads: string[] } | { branchPrefix: string };
+
+/**
+ * One head compared with the base. `known` is false when the model or the
+ * mirror does not hold the head or the base: unknown, neither an error nor
+ * "equal".
+ */
+export interface RepositoryCompareHead {
+  /** The head as asked, or the matching branch's name. */
+  head: string;
+  known: boolean;
+  /** When known: the commits the head has and the base lacks. */
+  ahead?: number;
+  /** When known: the commits the base has and the head lacks. */
+  behind?: number;
+  /** When known: the head tip's committer date (strict ISO 8601). */
+  committedAt?: string;
+}
+
+/** One remote of a compared repository. */
+export interface RepositoryCompareRemote {
+  /** The commit the base resolved to; absent when the model does not name it. */
+  baseTip?: string;
+  /** The heads in the order asked (by name for a prefix). */
+  heads: RepositoryCompareHead[];
+  /** A prefix matched more than 1000 branches; `heads` holds the first by name. */
+  truncated?: boolean;
+}
+
+/** What `ctx.repositories.compare` answers (protocol 1.8). */
+export interface RepositoryComparison {
+  /** The canonical `host/path` form of the URL asked. */
+  canonical: string;
+  /** Whether any remote has been fetched successfully (`false`: not fetched yet). */
+  fetched: boolean;
+  /** The tenant's remotes of that form. */
+  remotes: RepositoryCompareRemote[];
+}
+
+/** One branch a round created (no `old`), moved, or deleted (no `new`). */
+export interface RepositoryChangedBranch {
+  name: string;
+  old?: string;
+  new?: string;
+}
+
+/**
+ * A `repositories/changed` notice (protocol 1.8): a repository this plugin
+ * holds interest in changed for this worker's tenant. A hint to read again,
+ * never the state itself; notices are not durable, so a plugin reads when it
+ * starts and whenever it suspects it missed one.
+ */
+export interface RepositoryChangeNotice {
+  /** The canonical form the interest names. */
+  canonical: string;
+  /** The remote's model generation after the change. */
+  generation: number;
+  /** The branches created, moved or deleted, by name. */
+  branches?: RepositoryChangedBranch[];
+  /** Whether the default branch or its tip changed. */
+  defaultChanged?: boolean;
+  /** The remote's new state, when only its state changed. */
+  state?: string;
 }
 
 /**
@@ -246,7 +322,7 @@ export type RepositoriesErrorCode =
   | 'failed'
   | (string & {});
 
-/** The `repositories.read` capability's API (protocol 1.7). */
+/** The `repositories.read` capability's API (protocol 1.7; compare and onChanged 1.8). */
 export interface RepositoriesApi {
   /**
    * The Git-visible state of the repository `url` names (any spelling Git
@@ -269,6 +345,21 @@ export interface RepositoriesApi {
    * Resolves with the canonical form it is held for.
    */
   registerInterest(url: string): Promise<{ canonical: string }>;
+  /**
+   * Protocol 1.8: compare `base` with each head (a list, or the branches a
+   * prefix matches), per remote: the commits each head has that the base
+   * lacks, the reverse, and its tip's committer date. Revisions resolve as a
+   * relation's do. Rejects with `code` `invalid` for both or neither of
+   * `heads` and `branchPrefix`, more than 64 heads or a prefix over 255
+   * bytes, and with the codes of {@link query} otherwise.
+   */
+  compare(url: string, base: string, heads: RepositoryCompareHeads): Promise<RepositoryComparison>;
+  /**
+   * Protocol 1.8: call `handler` with each `repositories/changed` notice for a
+   * repository this plugin holds interest in for this worker's tenant. Never
+   * called for a plugin without the grant or in the shared tier.
+   */
+  onChanged(handler: (notice: RepositoryChangeNotice) => void | Promise<void>): void;
 }
 
 /**
@@ -528,6 +619,15 @@ export type WorkerToHost =
   // Protocol 1.7 — ask about one repository (`repositories.read`):
   | { type: 'repositoriesQuery'; reqId: string; url: string; query: RepositoriesQuery }
   | { type: 'repositoriesRegister'; reqId: string; url: string }
+  // Protocol 1.8 — compare a base with many heads:
+  | {
+      type: 'repositoriesCompare';
+      reqId: string;
+      url: string;
+      base: string;
+      heads?: string[];
+      branchPrefix?: string;
+    }
   // Protocol 1.5 — run an intent with the plugin's Extension as the origin:
   | { type: 'intentRun'; reqId: string; url: string; viewer?: string };
 
@@ -580,6 +680,17 @@ export type HostToWorker =
       error?: string;
       code?: RepositoriesErrorCode;
     }
+  // Protocol 1.8 — the answer to a `repositoriesCompare`:
+  | {
+      type: 'repositoriesCompared';
+      reqId: string;
+      ok: boolean;
+      comparison?: RepositoryComparison;
+      error?: string;
+      code?: RepositoriesErrorCode;
+    }
+  // Protocol 1.8 — a change notice for a repository the plugin holds interest in:
+  | { type: 'repositoriesChanged'; notice: RepositoryChangeNotice }
   // Protocol 1.7 — the answer to a `repositoriesRegister`:
   | {
       type: 'repositoriesRegistered';

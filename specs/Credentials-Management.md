@@ -45,6 +45,15 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
 
 ## Architecture
 
+**No Prometheus requirement (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Agent Harbor must not require Prometheus. Every product behaviour in this spec, from
+selection, admission and the limits it reads to the plan-worth weights, works from what the hub
+and the proxy record themselves (the hub's database and the proxy host's own files). An external
+store such as Prometheus may be used to make something faster or cheaper, never as the only
+source of a behaviour. The analyses this spec runs on the fleet's Prometheus (the probes, the
+experiments and the baselines below) are research done by the team on one deployment, not
+something a deployment needs.
+
 ### Storage Structure
 
 Credentials are stored in Agent Harbor's standard configuration directory under a dedicated `credentials/` subdirectory (see [Configuration.md](Configuration.md) for exact paths):
@@ -126,6 +135,43 @@ Credentials can be optionally encrypted at rest using AES-256-GCM:
 - **File format**: Plain JSON by default, encrypted JSON with authentication tags when enabled
 - **Key rotation**: Support for credential re-encryption with new keys
 - **Backup compatibility**: Encrypted files can be safely backed up and restored
+
+### Under a test run
+
+The OS keyring (the macOS login Keychain, the Windows Credential Manager, the
+Linux Secret Service) belongs to the user's session, and a test's temporary
+`HOME` or `AH_HOME` does not isolate it. A test that reads it takes the
+developer's own login; one that writes it leaves items behind in it. So, under
+a test run (`NEXTEST`, `AH_TEST_HARNESS` or a non-empty `AH_TEST_SUITE_RUN_ID`,
+the markers of `ah_domain_types::test_harness::under_test_run_with`), no Agent
+Harbor process touches the OS keyring:
+
+- Code that keeps a secret uses its file store under the test's `AH_HOME`
+  instead: the chat-history and daemon database keys their key file, the
+  Linux proxy CA its `ca-key.pem`, Extensions sessions their session file
+  store, Claude login rotation the credentials file.
+- Code that reads an agent's login from the keyring (Claude, Antigravity,
+  Cursor, Goose imports; a browser's Safe Storage password) finds nothing
+  there and falls through to the agent's credential files, as on a host with
+  no keyring.
+- Code that has no file store (enrolling the vault's OS-keychain unlock, the
+  macOS proxy CA key) fails, and the error says why: "refused under a test
+  run: the OS keyring is the developer's own".
+
+The refusal is decided in one place for each keyring backend: installing the
+process-wide native `keyring_core` store (`ah_vault::install_native_keystore`,
+which every vault, chat-history, proxy CA and Extensions use passes through),
+the agents' keyring reader (`ah_agents::os_keyring::SystemKeyring`), the proxy
+CA store factory (`ah_proxy_ca_custody::os_store`), and the few direct
+`security` and Secret Service reads. Two variables lift it, each only for the
+process that sets it:
+
+- `AH_TEST_OS_KEYRING=1`: a test that exercises a keyring backend itself.
+- `AH_TEST_ISOLATED_OS_STORE=1`: a harness that gave the process a private
+  store (a login Keychain in the test's own `HOME`, a Secret Service on a
+  private session bus), which is the test's own, not the developer's.
+
+No harness exports either variable to a whole suite.
 
 ## CLI Commands
 
@@ -565,9 +611,10 @@ file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
 This matters for every monitored launch, because capture is on by default. A
-launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
-the agent's own base-URL variable) keeps that endpoint and is not wrapped
-unless capture is required
+launch whose endpoint is set explicitly (`--llm-api` or the agent's own
+base-URL variable) is wrapped too and keeps that endpoint: capture forwards its
+traffic there. A launch given `--llm-api-proxy-url` is captured by that proxy
+and not wrapped
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 #### Placeholder credentials and interactive Claude Code
@@ -2186,6 +2233,34 @@ which is design and replaceable.
     (`five_hour` or `weekly`), the weekly headroom the gate used and, for a refusal, the reason; a
     metric of admissions and refusals by gating window; interrupted sessions at a weekly limit.
 
+#### Added requirement: live load counts a session until 3 hours after its last inference (`MAS-AREQ10`) `[status:approved]`
+
+`MAS-AREQ10` is the operator's decision of 2026-12-01, relayed by the selection-and-accounts manager
+after LSM8 D13 (milestones/2026-11-15-Loss-Metrics.milestones.org) found the remote proxy counting
+295 live sessions against a cap of 25 per account while its inference rate matched roughly 90
+working sessions. The operator's words: "I think we can consider a session truly idle after 3 hours
+of no inference". It changes the live load that `MAS-AREQ2`'s per-account cap and the scored
+selection count, and none of `MAS-AREQ1`..`MAS-AREQ9`. The 30-minute grace for a session that has
+made no inference request yet is the manager's proposal, not the operator's words, and is
+`[status:proposed]` within this approved requirement.
+
+- **`MAS-AREQ10` — A session is live load until 3 hours after its last inference**:
+  - _Outcome_: A capture session counts toward its account's live load (the
+    `max-concurrent-per-account` cap and `concurrent_sessions` of the scored selection) while it is
+    open and its last **inference** request is less than 3 hours old. Only an inference request
+    (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
+    answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
+    A session that has made no inference request counts for 30 minutes after it was issued
+    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
+    unchanged.
+  - _Rationale_: a session waiting for its user is not load on the account, and a session that
+    only reconnects or answers auth requests is not working; counting either against the cap
+    turns working accounts away (LSM8 D13).
+  - _Observation_: `ah_llm_proxy_account_live_sessions{agent,account}` counts by this rule; a
+    proposed split of it by idle bucket (EWS14) shows how many live sessions are within 5 minutes,
+    30 minutes and 3 hours of their last inference.
+
 #### Design invariants (structural, must hold in any implementation)
 
 These are design, not requirements: they are the structural properties that the requirements and
@@ -3389,8 +3464,10 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     standard errors (one-sided 99%). Otherwise the verdict is _cannot distinguish_, naming the
     hypotheses not rejected and those not compared, and why. A hypothesis with no converged,
     separable fit is not compared and is not ruled out, so it prevents a verdict of supported.
-  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§
-    Probes for the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
+  - _Mix rescale, where the fit runs._ Offline. Today it reads the fleet's Prometheus as the probes
+    do (§ Probes for the manager), an optional store under § Architecture's no-Prometheus rule; the
+    same fixture is to be built from hub or proxy records once they hold the mix (the issue named
+    under "until the first fit"): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
     series into an anonymized recorded-series fixture (keeping `plan`, a closed set of plan ids), and
     `cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>`
     fits every hypothesis to each pool and prints each fit (its weights with their spread, its
@@ -3424,11 +3501,13 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the cost
     popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
     `ah_rest_server::account_limits::plan_worth`).
-  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the
-    counter with its `plan` label exported by the fleet's proxies (a deploy of the proxy host's
-    `llm-api-proxy`), several days of its increments in Prometheus, within its 15-day retention, on
-    accounts whose mixes vary, and a report whose verdict supports one hypothesis under which the
-    provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
+  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need
+    several days of the per-request mix with its `plan`, on accounts whose mixes vary. Under the
+    no-Prometheus rule (§ Architecture) that history must come from what the hub and the proxy
+    record; today only the fleet's Prometheus holds it (the counter with its `plan` label, 15-day
+    retention), a gap recorded in
+    `issues/2026-12-05-the-plan-worth-mix-fit-has-no-source-but-prometheus.org`. They also need a report whose verdict supports one
+    hypothesis under which the provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
     the first. Until then every prior is used unrescaled, and every `prior`-state row is
     `unrescaled`. Should the evidence support H3 or H3c, recording weights first needs a spec change
     that specifies a rescale by account or by plan.
@@ -6587,6 +6666,20 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
+**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
+session's history exposure is the set of additional permissions it obtained dynamically
+while it ran: access to sensitive data resources that are gated on accounts. A
+repository is one such resource and a governing data source is another;
+$\text{HistoryExposedRepos}(S)$ is the repository part of it, and the rules here apply
+to every gated resource the same way. The workspace metadata seeds the session's
+exposure record at session start (the repositories the workspace includes, whether the
+session's view is a subset of it, and the data sources that govern them); the record
+grows during the session through dynamic requests, such as a granted access to a
+sensitive resource, and never shrinks. It travels with the session in its `.ahr`
+recording (§ Durable Persistence and Lifecycle Preservation), and it decides which
+accounts may take the session over when its account pin breaks (§ Session-to-Account
+Affinity and Persistence).
+
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
    `[repo.llm-policy]` (`SecurityCriticalKey` monotonic narrowing). An omitted `allowed-providers`
@@ -6707,6 +6800,17 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
+**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approved
+2026-12-04 by ZK.) The session-to-account pin is a performance optimisation, kept for the warm
+prompt cache; it is not a permission. It survives every move of the session between
+machines (a leadership migration, a resume on another host), and it may be broken when
+the pinned account reaches a limit (§ Runtime Credential Switching). When it breaks, in
+a rotation of a seeded, a migrated or a local session alike, the session's exposure set
+decides which accounts may take it over: an account is eligible only when every resource
+in the set permits it. The workspace metadata does not decide this directly; it seeds the
+exposure record at session start, and the record grows from there (§ Repository-Scoped
+Provider and Account Routing & Restrictions, "History exposure, in general").
+
 ### Durable Persistence and Lifecycle Preservation ✓
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
@@ -6794,10 +6898,14 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage). The history exposure is recorded only in
-  `SessionStarted`, and only when an account is bound; recording every widening of it, so that
-  `--seed-from` can replay it from a parent on another server, is pending operator approval (FM2
-  Spec Changes record 17, [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
+  `.ahr` archive reconstructs the full account lineage). ☐ The recording also carries the
+  session's account handoff (the associated account and provider, the effective allowed
+  providers and accounts, and the exposure record), written at session start and whenever it
+  changes, so the exposure travels with the session: a leadership migration binds the handoff
+  of the flushed recording, and a seed takes it from the recording it imports, with no other
+  read of the parent's server (FM2 Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the
+  REST read of record 17, approved 2026-12-01;
+  [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
   to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
   counts.
@@ -6845,6 +6953,8 @@ The `associated_account` MUST be preserved across all three session-continuity o
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata
      and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
      `governed_repositories`, and `effective_allowed_accounts`.
+     ☐ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
+     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK).
    - On the target executor, the continuation step materializes that same `associated_account` (via
      a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
      lineage per [Credential-Automation.md](Credential-Automation.md) and

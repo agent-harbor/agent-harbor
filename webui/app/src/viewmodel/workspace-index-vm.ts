@@ -322,14 +322,5 @@ export function sortAreqs(items: readonly WorkspaceAreq[], sort: AreqSort): Work
   });
 }
 
-/** The selection after moving `delta` rows from `current` (clamped; none selects the first). */
-export function moveSelection(
-  keys: readonly string[],
-  current: string | undefined,
-  delta: number,
-): string | undefined {
-  if (keys.length === 0) return undefined;
-  const at = current === undefined ? -1 : keys.indexOf(current);
-  if (at < 0) return keys[0];
-  return keys[Math.max(0, Math.min(keys.length - 1, at + delta))];
-}
+/** The card list's selection move, shared by every browse page. */
+export { moveSelection } from '../components/browse-page/card-list-keys';

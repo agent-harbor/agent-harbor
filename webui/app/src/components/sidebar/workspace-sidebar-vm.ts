@@ -6,9 +6,10 @@
  * sidebar, which the home page and the task page both render (operator,
  * 2026-11-18: "There is only one sidebar, both pages should get the same").
  * It reads the workspace tree (conversations, the active branches with their
- * plans and sessions, history) and polls it while its page is on
- * screen, keeps which rows show their nested sessions, the History group's
- * search, and the progress popup. The only per-page input is what is selected:
+ * plans and sessions, history) while its page is on screen, follows the
+ * sessions on the lifecycle feed and polls the rest slowly (OBS-M16), and
+ * keeps which rows show their nested sessions, the History group's search,
+ * and the progress popup. The only per-page input is what is selected:
  * the open conversation on the home page, the current session on the task page.
  *
  * Widening (the operator, 2026-11-18): "gradual resizing of the sessions
@@ -43,7 +44,11 @@ import {
   historyQueryAdmitsLocalCodingSession,
 } from '@agent-harbor/webui-shared/lib/history-query-edit';
 
+import type { SessionLifecycleEvent } from '@agent-harbor/rest-client';
+
+import { POLL_HIDDEN_MS, startBackedOffPoll } from '../../lib/backed-off-poll';
 import { sortByLastActivity } from '../../lib/chat-history-time';
+import type { LifecycleFeedListener } from '../../lib/session-lifecycle-feed';
 import type { StepUpRequirement } from '../../lib/data-access';
 import { HOME_PATH, INITIATIVES_SHOWN, conversationPath } from '../../pages/home/config';
 import {
@@ -64,6 +69,7 @@ import type { SessionCardServicesOverride } from '../../contexts/SessionCardServ
 import { createFleetPulseVM } from '../fleet-pulse/fleet-pulse-vm';
 import type { ProgressTarget, WorkspaceSidebarServices } from './workspace-sidebar-services';
 import {
+  applyLifecycleChange,
   flattenSessions,
   initiativeSessions,
   sessionCardRecord,
@@ -120,6 +126,13 @@ export interface ProgressPopup {
 const QUERY_DEBOUNCE_MS = 200;
 /** A history list read this recently with the same query is not read again. */
 const HISTORY_MAX_AGE_MS = 60_000;
+
+/** A session the lifecycle feed names that the tree lacks is read this long after the change. */
+export const MISSING_SESSION_DEBOUNCE_MS = 300;
+/** The first lists wait this long at most for the session list, to paint together. */
+const FIRST_PAINT_WAIT_MS = 1_500;
+/** More unknown sessions than this at once re-read the list instead of each. */
+const MISSING_SESSIONS_MAX = 20;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -200,45 +213,248 @@ export function createWorkspaceSidebarVM(
   const [stepUpDismissed, setStepUpDismissed] = createSignal(false);
   const [progress, setProgress] = createSignal<ProgressPopup | null>(null);
 
-  // A read applies only if no later read started meanwhile: a slow poll must
-  // not undo what a later read brought.
-  let treeSeq = 0;
-  let lastTreeRead = 0;
-  const refresh = async () => {
-    const seq = ++treeSeq;
-    lastTreeRead = Date.now();
-    const [c, i, s] = await Promise.allSettled([
+  // The tree's reads (OBS-M16). Conversations and initiatives have no feed:
+  // they are read on show and then on the slow, backed-off poll. The
+  // sessions are read once on show and on the lifecycle feed's `resync`, and
+  // its changes are applied to the rows in place; only while the feed is
+  // down are they polled too. Nothing is read while the tab is hidden or the
+  // page is off screen.
+  const now = () => Date.now();
+  const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  const readsAllowed = () => active() && !hidden();
+  const pollMs = services.pollMs;
+  const stale = (last: number) => last === 0 || (pollMs > 0 && now() - last >= pollMs);
+
+  const results: Partial<Record<(typeof TREE_READS)[number], PromiseSettledResult<unknown>>> = {};
+  const settled: PromiseSettledResult<unknown> = { status: 'fulfilled', value: undefined };
+  const showError = () => setError(treeReadError(TREE_READS.map(name => results[name] ?? settled)));
+  let listsAnswered = false;
+  let sessionsAnswered = false;
+  // The tree stops showing its lists as loading once each has answered, one
+  // way or the other (the error says which failed).
+  const answered = () => {
+    if (listsAnswered && sessionsAnswered) setLoaded(true);
+  };
+
+  // A lists read applies only if no later one started meanwhile: a slow read
+  // must not undo what a later read brought.
+  let listsSeq = 0;
+  let lastListsRead = 0;
+  // The first paint waits for the session list (at most FIRST_PAINT_WAIT_MS),
+  // so the tree does not draw its conversations and plans first and then
+  // jump as the sessions arrive.
+  let firstSessions!: () => void;
+  const firstSessionsAnswered = new Promise<void>(resolve => (firstSessions = resolve));
+  const readLists = async () => {
+    const seq = ++listsSeq;
+    lastListsRead = now();
+    const [c, i] = await Promise.allSettled([
       services.tree.listConversations(),
       services.tree.listInitiatives(),
-      services.tree.listSessions(),
     ]);
-    // The first reads have answered, one way or the other: the tree stops
-    // showing them as loading even when one failed (the error says so).
-    setLoaded(true);
-    if (seq !== treeSeq) return;
+    if (!sessionsAnswered) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        firstSessionsAnswered,
+        new Promise<void>(resolve => (timer = setTimeout(resolve, FIRST_PAINT_WAIT_MS))),
+      ]);
+      clearTimeout(timer);
+    }
+    listsAnswered = true;
+    answered();
+    if (seq !== listsSeq) return;
+    results.conversations = c;
+    results.initiatives = i;
     if (c.status === 'fulfilled') setConversations(c.value);
     if (i.status === 'fulfilled') setInitiatives(i.value);
-    if (s.status === 'fulfilled') setSessions(s.value);
-    setError(treeReadError([c, i, s]));
+    showError();
   };
+
+  // The lifecycle feed: up (the sessions follow it), down (they are polled),
+  // or not known yet. Without a feed it is always down.
+  const lifecycle = services.lifecycle;
+  let feedUp: boolean | undefined = lifecycle ? undefined : false;
+  /** A `resync` (or a failed read) asked for the session list while it could not be read. */
+  let sessionsWanted = !lifecycle;
+
+  // Changes that arrive while the list is being read wait for it, then apply in order.
+  let queued: SessionLifecycleEvent[] | undefined;
+  let sessionsRead: Promise<void> | undefined;
+  let sessionsAgain = false;
+  let lastSessionsRead = 0;
+  const readSessions = (): Promise<void> => {
+    if (sessionsRead) {
+      sessionsAgain = true;
+      return sessionsRead;
+    }
+    sessionsRead = (async () => {
+      do {
+        sessionsAgain = false;
+        sessionsWanted = false;
+        lastSessionsRead = now();
+        queued = [];
+        const [s] = await Promise.allSettled([services.tree.listSessions()]);
+        const pending = queued;
+        queued = undefined;
+        sessionsAnswered = true;
+        firstSessions();
+        results.sessions = s;
+        if (s.status === 'fulfilled') {
+          // The list replaces the rows; a removed session is not looked up any more.
+          missing.clear();
+          setSessions(s.value);
+        }
+        for (const event of pending) applyChange(event);
+        answered();
+        showError();
+      } while (sessionsAgain);
+    })().finally(() => (sessionsRead = undefined));
+    return sessionsRead;
+  };
+
+  // Sessions a change names that the tree does not hold: each is read once
+  // (`GET /api/v1/sessions/{id}`), a short while after the change, together
+  // with the others named meanwhile; and conversations and initiatives are
+  // re-read once with them, since a new session may belong to a branch's plan
+  // or a conversation's fork. Many at once read the list instead.
+  const missing = new Set<string>();
+  let missingTimer: ReturnType<typeof setTimeout> | undefined;
+  const lookUpMissing = async (lists = true) => {
+    missingTimer = undefined;
+    if (missing.size === 0) return;
+    if (!readsAllowed()) return; // When shown: `catchUp`.
+    const ids = [...missing];
+    missing.clear();
+    if (lists) void readLists();
+    const getSession = services.tree.getSession;
+    if (!getSession || ids.length > MISSING_SESSIONS_MAX) {
+      await readSessions();
+      return;
+    }
+    const found = await Promise.allSettled(ids.map(id => getSession(id)));
+    const fetched = new Map<string, TreeSession>();
+    let failed = false;
+    found.forEach(result => {
+      if (result.status === 'fulfilled') fetched.set(result.value.id, result.value);
+      // A session removed meanwhile answers 404: it is simply not shown.
+      else if ((result.reason as { status?: unknown } | undefined)?.status !== 404) failed = true;
+    });
+    if (fetched.size > 0) {
+      const rows = sessions() ?? [];
+      const known = new Set(rows.map(s => s.id));
+      setSessions([
+        // A later read of a row the tree took meanwhile is the newer one.
+        ...rows.map(s => fetched.get(s.id) ?? s),
+        ...[...fetched.values()].filter(s => !known.has(s.id) && !removed.has(s.id)),
+      ]);
+    }
+    if (failed) void readSessions();
+  };
+  const lookUp = (id: string) => {
+    missing.add(id);
+    missingTimer ??= setTimeout(() => void lookUpMissing(), MISSING_SESSION_DEBOUNCE_MS);
+  };
+  /** Sessions removed since they were named, so a late lookup does not bring them back. */
+  const removed = new Set<string>();
+
+  /** One lifecycle change, applied to the rows in place. */
+  const applyChange = (event: SessionLifecycleEvent) => {
+    if (queued) {
+      queued.push(event);
+      return;
+    }
+    const rows = sessions();
+    // Nothing read yet: the first read brings the session as it is now.
+    if (!rows) return;
+    const id = event.sessionId;
+    const index = rows.findIndex(s => s.id === id);
+    if (event.kind === 'session_removed') {
+      missing.delete(id);
+      removed.add(id);
+      if (index >= 0) setSessions(rows.filter(s => s.id !== id));
+      return;
+    }
+    removed.delete(id);
+    if (index < 0) {
+      lookUp(id);
+      return;
+    }
+    const next = applyLifecycleChange(rows[index]!, event);
+    if (next !== rows[index]) setSessions(rows.map((s, i) => (i === index ? next : s)));
+  };
+
+  /** Read what is due: on show, on the slow poll's tick, after the feed changed. */
+  const catchUp = async () => {
+    if (!readsAllowed()) return;
+    const reads: Promise<void>[] = [];
+    const lists = stale(lastListsRead) || missing.size > 0;
+    if (lists) reads.push(readLists());
+    if (sessionsWanted || (feedUp === false && stale(lastSessionsRead))) reads.push(readSessions());
+    if (missing.size > 0) {
+      if (missingTimer !== undefined) clearTimeout(missingTimer);
+      reads.push(lookUpMissing(false));
+    }
+    await Promise.all(reads);
+  };
+
+  const listener: LifecycleFeedListener = {
+    lifecycle: applyChange,
+    resync: () => {
+      if (readsAllowed()) void readSessions();
+      else sessionsWanted = true;
+    },
+    state: up => {
+      feedUp = up;
+      // Down: the sessions join the slow poll, starting now.
+      if (!up) void catchUp();
+    },
+  };
+  // The feed is followed while the sidebar exists (its changes cost no
+  // request); the reads it asks for wait until the page is shown.
+  if (lifecycle) {
+    createEffect(() => {
+      // Untracked: what the listener reads while it is told the feed's state
+      // must not make this effect resubscribe.
+      const leave = untrack(() => lifecycle(listener));
+      onCleanup(() => {
+        leave();
+        if (missingTimer !== undefined) clearTimeout(missingTimer);
+      });
+    });
+  }
 
   // Reads run in the browser only, and only while the page is on screen.
   createEffect(() => {
     if (!active()) return;
-    // Shown (again): read now unless a read is recent enough.
-    if (lastTreeRead === 0 || (services.pollMs > 0 && Date.now() - lastTreeRead >= services.pollMs))
-      void refresh();
-    if (services.pollMs <= 0) return;
-    let inFlight = false;
-    const timer = setInterval(() => {
-      // A tab in the background is not read every few seconds; it reads again
-      // on the first tick after it is shown.
-      if (inFlight || (typeof document !== 'undefined' && document.hidden)) return;
-      inFlight = true;
-      void refresh().finally(() => (inFlight = false));
-    }, services.pollMs);
-    onCleanup(() => clearInterval(timer));
+    if (pollMs <= 0) {
+      // Read once on show (and when shown again), never polled.
+      void untrack(catchUp);
+      const onVisible = () => void catchUp();
+      document.addEventListener('visibilitychange', onVisible);
+      onCleanup(() => document.removeEventListener('visibilitychange', onVisible));
+      return;
+    }
+    // The backed-off poll at its slow rates: shown, every `pollMs`; hidden, a
+    // tick every `pollHiddenMs` that reads nothing; shown again, at once.
+    // Untracked: the first poll runs at once, inside this effect.
+    const poll = untrack(() =>
+      startBackedOffPoll({
+        activeMs: pollMs,
+        idleMs: pollMs,
+        hiddenMs: services.pollHiddenMs ?? POLL_HIDDEN_MS,
+        poll: async () => {
+          await catchUp();
+          return 'quiet';
+        },
+      }),
+    );
+    onCleanup(() => poll.stop());
   });
+
+  /** Re-reads the whole tree now. */
+  const refresh = async () => {
+    await Promise.all([readLists(), readSessions()]);
+  };
 
   // The tree is a store reconciled by id: a refresh that brings the same
   // records keeps the same rows, so scroll, focus and expansion stay.

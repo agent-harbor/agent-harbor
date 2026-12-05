@@ -1181,6 +1181,12 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1192,6 +1198,7 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 

@@ -115,6 +115,11 @@ pub enum AwsCredentialOrigin {
     ExportCredentials,
     /// The EC2 instance role through IMDSv2.
     InstanceMetadata,
+    /// An ECS task role through the container credentials endpoint.
+    ContainerCredentials,
+    /// A short-lived STS session minted from a `credential.source`
+    /// ([`crate::aws_session`]).
+    MintedSession,
 }
 
 /// The inputs credential resolution reads. [`AwsEnvironment::from_process`]
@@ -147,12 +152,39 @@ pub struct AwsEnvironment {
     /// ([`detect_ec2_host`]); with no endpoint override, the instance-role
     /// source counts as configured only then.
     pub on_ec2: bool,
+    /// `AWS_WEB_IDENTITY_TOKEN_FILE`: the OIDC token a web-identity source
+    /// exchanges ([`crate::aws_session`]).
+    pub web_identity_token_file: Option<PathBuf>,
+    /// `AWS_ROLE_ARN`: the role a web-identity source assumes.
+    pub web_identity_role_arn: Option<String>,
+    /// `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`: an ECS task role's path on
+    /// the container credentials endpoint
+    /// (<https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html>).
+    pub container_relative_uri: Option<String>,
+    /// `AWS_CONTAINER_CREDENTIALS_FULL_URI`.
+    pub container_full_uri: Option<String>,
+    /// `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
+    pub container_auth_token: Option<String>,
+    /// `AWS_ENDPOINT_URL_STS`: a service endpoint override, the AWS SDKs'
+    /// standard variable
+    /// (<https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html>).
+    pub endpoint_sts: Option<String>,
+    /// `AWS_ENDPOINT_URL_IAM`.
+    pub endpoint_iam: Option<String>,
+    /// `AWS_ENDPOINT_URL_ROLESANYWHERE`.
+    pub endpoint_roles_anywhere: Option<String>,
 }
 
 impl AwsEnvironment {
     /// Capture the resolution inputs from the process environment.
     pub fn from_process() -> Self {
-        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        // Through the server's snapshot of its secrets
+        // (`ah_proc_contain::server_secrets::var`): in a server, the ones the
+        // list names (the container credentials' token) are taken out of the
+        // environment at start-up, and a plain read would find nothing.
+        let var = |name: &str| {
+            ah_proc_contain::server_secrets::var(name).ok().filter(|v| !v.trim().is_empty())
+        };
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
             profile: var("AWS_PROFILE"),
@@ -167,6 +199,14 @@ impl AwsEnvironment {
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("true")),
             aws_cli: None,
             on_ec2: detect_ec2_host(),
+            web_identity_token_file: var("AWS_WEB_IDENTITY_TOKEN_FILE").map(PathBuf::from),
+            web_identity_role_arn: var("AWS_ROLE_ARN"),
+            container_relative_uri: var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"),
+            container_full_uri: var("AWS_CONTAINER_CREDENTIALS_FULL_URI"),
+            container_auth_token: var("AWS_CONTAINER_AUTHORIZATION_TOKEN"),
+            endpoint_sts: var("AWS_ENDPOINT_URL_STS"),
+            endpoint_iam: var("AWS_ENDPOINT_URL_IAM"),
+            endpoint_roles_anywhere: var("AWS_ENDPOINT_URL_ROLESANYWHERE"),
         }
     }
 
@@ -175,7 +215,7 @@ impl AwsEnvironment {
         self.profile.as_deref().unwrap_or("default")
     }
 
-    fn config_path(&self) -> Option<PathBuf> {
+    pub(crate) fn config_path(&self) -> Option<PathBuf> {
         self.config_file
             .clone()
             .or_else(|| self.home.as_ref().map(|h| h.join(".aws").join("config")))
@@ -187,7 +227,7 @@ impl AwsEnvironment {
             .or_else(|| self.home.as_ref().map(|h| h.join(".aws").join("credentials")))
     }
 
-    fn aws_cli_program(&self) -> OsString {
+    pub(crate) fn aws_cli_program(&self) -> OsString {
         self.aws_cli.clone().unwrap_or_else(|| OsString::from("aws"))
     }
 }
@@ -361,7 +401,7 @@ pub fn resolve_profile(
 }
 
 /// The region from the environment, else the profile's, else the default.
-fn region_for(env: &AwsEnvironment, profile_region: Option<&str>) -> String {
+pub(crate) fn region_for(env: &AwsEnvironment, profile_region: Option<&str>) -> String {
     env.region
         .clone()
         .or_else(|| profile_region.map(str::to_string))
@@ -754,6 +794,99 @@ fn imds_fetch(
 }
 
 // ---------------------------------------------------------------------------
+// ECS task role (container credentials)
+// ---------------------------------------------------------------------------
+
+/// The host the relative container-credentials URI is served from, fixed by
+/// ECS (<https://docs.aws.amazon.com/sdkref/latest/guide/feature-container-credentials.html>).
+const CONTAINER_ENDPOINT: &str = "http://169.254.170.2";
+
+/// Whether this process has a container credentials endpoint configured.
+pub fn container_credentials_configured(env: &AwsEnvironment) -> bool {
+    env.container_relative_uri.is_some() || env.container_full_uri.is_some()
+}
+
+/// The container credentials source (an ECS task role, or any workload whose
+/// platform sets `AWS_CONTAINER_CREDENTIALS_*`): one GET of the configured
+/// URI, answering the same JSON document as the IMDS role credentials.
+pub fn resolve_container(
+    env: &AwsEnvironment,
+) -> Result<(AwsCredentials, AwsCredentialOrigin), CredentialsError> {
+    let url = match (&env.container_relative_uri, &env.container_full_uri) {
+        (Some(relative), _) => format!("{CONTAINER_ENDPOINT}{relative}"),
+        (None, Some(full)) => full.clone(),
+        (None, None) => {
+            return Err(not_configured(
+                CredentialSource::InstanceMetadata,
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI and _FULL_URI are not set",
+            ));
+        }
+    };
+    let auth = env.container_auth_token.clone();
+    let env_region = env.region.clone();
+    // As for IMDS: a blocking client on its own thread, because this is
+    // reached from inside async runtimes too.
+    let fetch_url = url.clone();
+    let handle = std::thread::spawn(move || -> Result<ImdsCredentials, CredentialsError> {
+        let unreachable = |e: reqwest::Error| {
+            not_configured(
+                CredentialSource::InstanceMetadata,
+                format!("container credentials endpoint {fetch_url} unreachable: {e}"),
+            )
+        };
+        let client = reqwest::blocking::Client::builder()
+            .timeout(IMDS_TIMEOUT)
+            .connect_timeout(IMDS_TIMEOUT)
+            .no_proxy()
+            .build()
+            .map_err(|e| not_configured(CredentialSource::InstanceMetadata, e.to_string()))?;
+        let mut req = client.get(&fetch_url);
+        if let Some(token) = auth {
+            req = req.header(reqwest::header::AUTHORIZATION, token);
+        }
+        let resp = req.send().map_err(unreachable)?;
+        let status = resp.status();
+        let body = resp.text().map_err(unreachable)?;
+        if !status.is_success() {
+            return Err(not_configured(
+                CredentialSource::InstanceMetadata,
+                format!("container credentials endpoint returned HTTP {status}"),
+            ));
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| CredentialsError::Parse(format!("container credentials document: {e}")))
+    });
+    let doc = handle.join().map_err(|_| {
+        not_configured(
+            CredentialSource::InstanceMetadata,
+            "container credentials thread panicked",
+        )
+    })??;
+    let expiration = match doc.expiration.as_deref() {
+        Some(raw) => Some(
+            DateTime::parse_from_rfc3339(raw)
+                .map_err(|_| {
+                    CredentialsError::Parse(format!(
+                        "container credentials Expiration `{raw}` is not RFC 3339"
+                    ))
+                })?
+                .with_timezone(&Utc),
+        ),
+        None => None,
+    };
+    Ok((
+        AwsCredentials {
+            access_key_id: doc.access_key_id,
+            secret_access_key: doc.secret_access_key,
+            session_token: doc.token.filter(|t| !t.is_empty()),
+            region: env_region.unwrap_or_else(|| DEFAULT_REGION.to_string()),
+            expiration,
+        },
+        AwsCredentialOrigin::ContainerCredentials,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Lazy resolution and re-resolution before expiry
 // ---------------------------------------------------------------------------
 
@@ -822,7 +955,7 @@ pub fn check_configured(
 /// Whether the profile in effect names credentials (static keys, a
 /// `credential_process` or an AWS CLI login) in the shared files. Reads the
 /// files only.
-fn profile_configured(env: &AwsEnvironment) -> Result<(), String> {
+pub(crate) fn profile_configured(env: &AwsEnvironment) -> Result<(), String> {
     let profile = env.profile_name().to_string();
     let creds_section = env
         .credentials_path()
@@ -881,6 +1014,11 @@ enum Refresh {
         env: Box<AwsEnvironment>,
         source: CredentialSource,
     },
+    /// Mint a fresh STS session ([`crate::aws_session::SessionMinter`]) on
+    /// the first request and whenever the current one nears its expiry. The
+    /// minter holds any long-lived material, so it never lives in the
+    /// provider.
+    Mint(std::sync::Arc<dyn Fn() -> Result<AwsCredentials, CredentialsError> + Send + Sync>),
 }
 
 /// Holds the adapter's credentials. A chain-backed provider resolves them
@@ -931,6 +1069,19 @@ impl AwsCredentialProvider {
         })
     }
 
+    /// A provider that mints a session with `mint` on the first request and
+    /// again within `margin` of the session's expiry. Nothing is minted here.
+    pub fn minted(
+        mint: std::sync::Arc<dyn Fn() -> Result<AwsCredentials, CredentialsError> + Send + Sync>,
+        margin: Duration,
+    ) -> Self {
+        Self {
+            current: Mutex::new(None),
+            refresh: Refresh::Mint(mint),
+            margin,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<AwsCredentials>> {
         self.current.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -943,11 +1094,11 @@ impl AwsCredentialProvider {
     /// share one resolution instead of each running the chain.
     pub fn current(&self) -> Result<AwsCredentials, CredentialsError> {
         let mut guard = self.lock();
-        let Refresh::Chain { env, source } = &self.refresh else {
+        if matches!(self.refresh, Refresh::Fixed) {
             return guard.clone().ok_or_else(|| {
                 not_configured(CredentialSource::Auto, "the fixed credentials are missing")
             });
-        };
+        }
         let now = Utc::now();
         let margin = chrono::Duration::from_std(self.margin).unwrap_or(chrono::Duration::zero());
         let still_valid_until = match guard.as_ref() {
@@ -959,7 +1110,19 @@ impl AwsCredentialProvider {
                 Some(expiration) => Some(expiration),
             },
         };
-        match resolve(env, *source) {
+        let resolved = match &self.refresh {
+            Refresh::Chain { env, source } => resolve(env, *source),
+            Refresh::Mint(mint) => mint().map(|c| (c, AwsCredentialOrigin::MintedSession)),
+            // Returned above; kept as an error so the match stays exhaustive
+            // without a panic path.
+            Refresh::Fixed => {
+                return Err(not_configured(
+                    CredentialSource::Auto,
+                    "fixed credentials never refresh",
+                ));
+            }
+        };
+        match resolved {
             Ok((mut fresh, origin)) => {
                 // The region stays the one the first resolution settled on.
                 if let Some(previous) = guard.as_ref() {

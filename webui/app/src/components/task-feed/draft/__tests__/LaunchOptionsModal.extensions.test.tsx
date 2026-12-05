@@ -53,7 +53,12 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
 
   it('does not offer a [[ui_plugins]]-only Extension as a per-task session toggle', () => {
     render(() => (
-      <LaunchOptionsModal isOpen={true} onClose={() => {}} onApply={() => {}} extras={OFFERED} />
+      <LaunchOptionsModal
+        isOpen={true}
+        onClose={() => {}}
+        onApply={() => {}}
+        extensions={OFFERED}
+      />
     ));
 
     expect(screen.getByTestId('extra-toggle-figma-wireframing')).toBeTruthy();
@@ -69,7 +74,7 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
         isOpen={true}
         onClose={() => {}}
         onApply={o => (applied = o)}
-        extras={OFFERED}
+        extensions={OFFERED}
       />
     ));
 
@@ -95,7 +100,7 @@ describe('verify_launch_dialog_per_task_extras_toggle', () => {
         isOpen={true}
         onClose={() => {}}
         onApply={o => (applied = o)}
-        extras={OFFERED}
+        extensions={OFFERED}
       />
     ));
 

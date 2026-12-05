@@ -191,11 +191,158 @@ fn chown_socket_path_to_parent_owner(socket_path: &Path) -> std::io::Result<Opti
 /// (from SO_PEERCRED).  Used by privileged operations like the btrfs
 /// clone to chown the result back to the requesting user instead of
 /// leaving root-owned files that the sandbox's user namespace would
-/// see as `nobody`.
+/// see as `nobody`, and by [`authorize_requested_identity`] to decide
+/// which identity a request may name.
 #[derive(Debug, Clone, Copy)]
 pub struct PeerCred {
     pub uid: u32,
+    /// The peer's effective (primary) gid.
     pub gid: u32,
+    /// The peer's supplementary groups, where the platform reports them
+    /// (Linux `SO_PEERGROUPS`); empty otherwise.
+    pub supplementary_gids: PeerGroups,
+}
+
+impl PeerCred {
+    /// A peer known only by its uid and primary gid.
+    pub const fn new(uid: u32, gid: u32) -> Self {
+        Self {
+            uid,
+            gid,
+            supplementary_gids: PeerGroups::EMPTY,
+        }
+    }
+
+    /// The same peer, additionally holding `groups` as supplementary groups.
+    /// Production code fills the groups from the socket instead; this is
+    /// how tests describe a peer with supplementary groups.
+    #[cfg(test)]
+    pub fn with_supplementary_gids(mut self, groups: &[u32]) -> Self {
+        self.supplementary_gids = PeerGroups::from_slice(groups);
+        self
+    }
+
+    /// Whether the peer holds `gid`, as its primary or a reported
+    /// supplementary group.
+    pub fn holds_gid(&self, gid: u32) -> bool {
+        self.gid == gid || self.supplementary_gids.contains(gid)
+    }
+}
+
+/// A bounded, `Copy` set of a peer's supplementary group ids.
+///
+/// `PeerCred` is passed by value throughout the dispatcher, so the set is
+/// stored inline. Linux allows up to `NGROUPS_MAX` (65536) groups; a peer
+/// with more than [`PeerGroups::CAPACITY`] keeps only the first ones. That
+/// can only make [`authorize_requested_identity`] refuse a group the peer
+/// does hold, never accept one it does not.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerGroups {
+    gids: [u32; PeerGroups::CAPACITY],
+    len: usize,
+}
+
+impl PeerGroups {
+    /// How many supplementary groups are kept.
+    pub const CAPACITY: usize = 64;
+    /// No supplementary groups.
+    pub const EMPTY: Self = Self {
+        gids: [0; Self::CAPACITY],
+        len: 0,
+    };
+
+    /// The first [`Self::CAPACITY`] entries of `groups`.
+    // Only Linux reads supplementary groups from the socket; elsewhere the
+    // binary target uses this from tests alone.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn from_slice(groups: &[u32]) -> Self {
+        let mut set = Self::EMPTY;
+        let len = groups.len().min(Self::CAPACITY);
+        set.gids[..len].copy_from_slice(&groups[..len]);
+        set.len = len;
+        set
+    }
+
+    /// Whether `gid` is one of the kept groups.
+    pub fn contains(&self, gid: u32) -> bool {
+        self.gids[..self.len].contains(&gid)
+    }
+}
+
+impl Default for PeerGroups {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// The supplementary groups of the process at the other end of `fd`, as the
+/// kernel recorded them when it connected (`SO_PEERGROUPS`, Linux 4.13+; see
+/// `socket(7)`, <https://man7.org/linux/man-pages/man7/socket.7.html>).
+/// `None` when the kernel does not report them, in which case only the
+/// primary gid authorises a group.
+#[cfg(target_os = "linux")]
+fn peer_supplementary_groups(fd: std::os::unix::io::RawFd) -> Option<PeerGroups> {
+    let mut gids = [0 as libc::gid_t; PeerGroups::CAPACITY];
+    let mut len = std::mem::size_of_val(&gids) as libc::socklen_t;
+    // SAFETY: `fd` is a connected Unix socket owned by the caller for the
+    // duration of the call; `gids`/`len` describe a writable buffer of `len`
+    // bytes, and the kernel writes at most that many and stores the used
+    // length back into `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERGROUPS,
+            gids.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        let count = (len as usize / std::mem::size_of::<libc::gid_t>()).min(gids.len());
+        return Some(PeerGroups::from_slice(&gids[..count]));
+    }
+    // ERANGE: more groups than the buffer holds; `len` now holds the size
+    // needed. Read them all once and keep the first CAPACITY (see
+    // `PeerGroups`).
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::ERANGE) {
+        return None;
+    }
+    let needed = len as usize / std::mem::size_of::<libc::gid_t>();
+    let mut all = vec![0 as libc::gid_t; needed];
+    let mut all_len = std::mem::size_of_val(all.as_slice()) as libc::socklen_t;
+    // SAFETY: as above, with a buffer sized to the length the kernel asked for.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERGROUPS,
+            all.as_mut_ptr().cast(),
+            &mut all_len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let count = (all_len as usize / std::mem::size_of::<libc::gid_t>()).min(all.len());
+    Some(PeerGroups::from_slice(&all[..count]))
+}
+
+/// Whether the daemon process itself holds `gid`, as its effective gid or a
+/// supplementary group (`getgroups(2)`).
+fn daemon_holds_gid(gid: u32) -> bool {
+    // SAFETY: getegid() has no preconditions and cannot fail.
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    // SAFETY: a zero-length call only returns the group count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `groups` has room for exactly `count` entries.
+    let filled = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    filled > 0 && groups[..filled as usize].contains(&gid)
 }
 
 /// A single-use elevation capability registered by the broker (Sudo-Broker M7).
@@ -286,91 +433,96 @@ impl DecisionTokenTable {
     }
 }
 
-/// Decide whether a connected peer may request that the sandbox
-/// trampoline (`LaunchAgentHarborFsSandbox`) execute a child process as
-/// `requested_uid`.
+/// Decide whether a connected peer may name `requested_uid`/`requested_gid`
+/// in `request_name`: the identity the daemon will chown results to, spawn a
+/// process as, or bind an elevation capability to.
+///
+/// This is the single authorisation of every request that names an identity
+/// (`specs/Sandboxing/Privileged-Daemon.md` § "Requested identities are
+/// authorised against the peer"): `LaunchAgentHarborFsSandbox`,
+/// `RegisterDecisionToken`, `MountAgentHarborFsFuse`,
+/// `MountAgentHarborFsInterpose` and `MountAgentHarborFsInterposeWithHints`.
 ///
 /// SECURITY contract:
 ///
-/// * A peer authenticated as `root` (uid 0) may impersonate any uid.
-///   Root could already exec anything directly, so this is not an
-///   escalation.
-/// * Any other peer may only request its own uid. Requests that ask
-///   for a different uid are rejected, including the common attack
-///   pattern of asking for uid 0 when the daemon itself runs as root.
+/// * A peer authenticated as `root` (uid 0) may name any identity. Root
+///   could already act as anyone directly, so this is not an escalation.
+/// * Any other peer may name only its own uid, and only a gid it holds
+///   (its primary gid or a reported supplementary group). Requests for a
+///   different uid are rejected, including the common attack pattern of
+///   asking for uid 0 when the daemon itself runs as root, and so are
+///   requests pairing the peer's uid with a group it does not hold.
 /// * If peer credentials could not be captured (for example because
 ///   `getpeereid`/`SO_PEERCRED` failed on this platform), the only
-///   uid the daemon will execute as is its own effective uid, again
-///   to forbid escalation through an unverifiable peer.
+///   identity the daemon will act as is its own effective uid with a gid
+///   the daemon process holds, again to forbid escalation through an
+///   unverifiable peer.
 ///
 /// Returning `Err(_)` causes the dispatcher to respond with an error
-/// message and skip the launch entirely.
-pub(crate) fn authorize_sandbox_launch(
+/// message and skip the request entirely, before any filesystem change.
+pub(crate) fn authorize_requested_identity(
+    request_name: &str,
     requested_uid: u32,
+    requested_gid: u32,
     peer_cred: Option<PeerCred>,
 ) -> std::result::Result<(), String> {
     match peer_cred {
         Some(p) if p.uid == 0 => Ok(()),
-        Some(p) if p.uid == requested_uid => Ok(()),
-        Some(p) => Err(format!(
-            "LaunchAgentHarborFsSandbox refused: peer uid {} cannot request execution as uid {}",
-            p.uid, requested_uid
+        Some(p) if p.uid != requested_uid => Err(format!(
+            "{request_name} refused: peer uid {} cannot request uid {requested_uid}",
+            p.uid
         )),
+        Some(p) if !p.holds_gid(requested_gid) => Err(format!(
+            "{request_name} refused: peer uid {} (gid {}) does not hold requested gid \
+             {requested_gid}",
+            p.uid, p.gid
+        )),
+        Some(_) => Ok(()),
         None => {
-            // No verifiable peer identity. Only allow running as the
-            // daemon's own euid (i.e. no privilege change relative to
-            // the daemon process itself).
+            // No verifiable peer identity. Only allow the daemon's own
+            // identity (i.e. no privilege change relative to the daemon
+            // process itself).
+            // SAFETY: geteuid() has no preconditions and cannot fail.
             let daemon_uid = unsafe { libc::geteuid() };
-            if requested_uid == daemon_uid {
-                Ok(())
-            } else {
-                Err(format!(
-                    "LaunchAgentHarborFsSandbox refused: peer credentials unavailable and requested uid {} \
-                     does not match daemon euid {}",
-                    requested_uid, daemon_uid
-                ))
+            if requested_uid != daemon_uid {
+                return Err(format!(
+                    "{request_name} refused: peer credentials unavailable and requested uid \
+                     {requested_uid} does not match daemon euid {daemon_uid}"
+                ));
             }
+            if !daemon_holds_gid(requested_gid) {
+                return Err(format!(
+                    "{request_name} refused: peer credentials unavailable and requested gid \
+                     {requested_gid} is not held by the daemon"
+                ));
+            }
+            Ok(())
         }
     }
 }
 
-/// Authorize a `RegisterDecisionToken` request (Sudo-Broker M7).
-///
-/// A token binds an elevation capability to a target identity, so registering
-/// one is itself privileged: a stray unprivileged peer must not be able to mint
-/// a capability for an identity it does not already control. The rule mirrors
-/// [`authorize_sandbox_launch`]:
-///
-/// * A root peer (or unverifiable peer when the daemon itself is root) may
-///   register a token for any identity — root could already run anything.
-/// * Any other peer may only register a token targeting its own uid.
-/// * When peer credentials are unavailable, only the daemon's own euid may be
-///   targeted.
-pub(crate) fn authorize_token_registration(
+/// Authorise the identity a request names ([`authorize_requested_identity`])
+/// and log a refusal. Returns the error response to send when the identity
+/// is refused, `None` when the request may proceed.
+fn refuse_unauthorized_identity(
+    request_name: &str,
     requested_uid: u32,
+    requested_gid: u32,
     peer_cred: Option<PeerCred>,
-) -> std::result::Result<(), String> {
-    match peer_cred {
-        Some(p) if p.uid == 0 => Ok(()),
-        Some(p) if p.uid == requested_uid => Ok(()),
-        Some(p) => Err(format!(
-            "RegisterDecisionToken refused: peer uid {} cannot register a token for uid {}",
-            p.uid, requested_uid
-        )),
-        None => {
-            // SAFETY: geteuid() has no preconditions and cannot fail.
-            let daemon_uid = unsafe { libc::geteuid() };
-            if requested_uid == daemon_uid {
-                Ok(())
-            } else {
-                Err(format!(
-                    "RegisterDecisionToken refused: peer credentials unavailable and requested uid \
-                     {} does not match daemon euid {}",
-                    requested_uid, daemon_uid
-                ))
-            }
-        }
-    }
+) -> Option<Response> {
+    let msg = authorize_requested_identity(request_name, requested_uid, requested_gid, peer_cred)
+        .err()?;
+    warn!(
+        operation = "requested_identity_denied",
+        request = request_name,
+        requested_uid,
+        requested_gid,
+        peer_uid = ?peer_cred.map(|c| c.uid),
+        peer_gid = ?peer_cred.map(|c| c.gid),
+        reason = %msg,
+        "Rejected request naming an identity the peer does not hold"
+    );
+    Some(Response::error(msg))
 }
 
 /// Confirm the daemon can actually assume `requested_uid` for a `RunElevated`
@@ -1343,9 +1495,16 @@ async fn handle_client(
                     peer_pid = cred.pid(),
                     "Captured peer credentials from socket"
                 );
-                Some(PeerCred {
-                    uid: cred.uid(),
-                    gid: cred.gid(),
+                use std::os::unix::io::AsRawFd;
+                let peer = PeerCred::new(cred.uid(), cred.gid());
+                // Without the supplementary groups only the primary gid
+                // authorises a group, which refuses more, never less.
+                Some(match peer_supplementary_groups(socket.as_raw_fd()) {
+                    Some(groups) => PeerCred {
+                        supplementary_gids: groups,
+                        ..peer
+                    },
+                    None => peer,
                 })
             }
             Err(e) => {
@@ -1380,10 +1539,8 @@ async fn handle_client(
                 peer_gid = peer_gid,
                 "Captured peer credentials from socket"
             );
-            Some(PeerCred {
-                uid: peer_uid,
-                gid: peer_gid,
-            })
+            // getpeereid(2) reports no supplementary groups.
+            Some(PeerCred::new(peer_uid, peer_gid))
         } else {
             let err = std::io::Error::last_os_error();
             warn!(
@@ -2208,6 +2365,17 @@ impl DaemonState {
                 handle_zfs_list_snapshot(snapshot_str).await
             }
             Request::MountAgentHarborFsFuse(req) => {
+                // SECURITY: the FUSE host runs as, and its runtime state is
+                // chowned to, the requested identity; a root-run host over a
+                // caller-chosen lower layer is a privilege escalation.
+                if let Some(refusal) = refuse_unauthorized_identity(
+                    "MountAgentHarborFsFuse",
+                    req.uid,
+                    req.gid,
+                    peer_cred,
+                ) {
+                    return refusal;
+                }
                 self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
             Request::UnmountAgentHarborFsFuse(mount_point) => {
@@ -2217,6 +2385,16 @@ impl DaemonState {
                 self.handle_status_agentharborfs_fuse(&mount_point).await
             }
             Request::MountAgentHarborFsInterpose(req) => {
+                // SECURITY: the interpose daemon runs as, and its runtime
+                // directory is chowned to, the requested identity.
+                if let Some(refusal) = refuse_unauthorized_identity(
+                    "MountAgentHarborFsInterpose",
+                    req.uid,
+                    req.gid,
+                    peer_cred,
+                ) {
+                    return refusal;
+                }
                 self.do_mount_agentharborfs_interpose(
                     req,
                     None,
@@ -2228,6 +2406,14 @@ impl DaemonState {
                 .await
             }
             Request::MountAgentHarborFsInterposeWithHints((req, hints)) => {
+                if let Some(refusal) = refuse_unauthorized_identity(
+                    "MountAgentHarborFsInterposeWithHints",
+                    req.uid,
+                    req.gid,
+                    peer_cred,
+                ) {
+                    return refusal;
+                }
                 self.do_mount_agentharborfs_interpose(
                     req,
                     Some(hints),
@@ -2253,15 +2439,13 @@ impl DaemonState {
                 // request that asks to run as a uid other than the
                 // peer's own (root peers may impersonate, mirroring how
                 // root would do so directly).
-                if let Err(msg) = authorize_sandbox_launch(req.uid, peer_cred) {
-                    warn!(
-                        operation = "launch_agentharborfs_sandbox_denied",
-                        requested_uid = req.uid,
-                        peer_uid = ?peer_cred.map(|c| c.uid),
-                        reason = %msg,
-                        "Rejected sandbox launch request: uid escalation attempt"
-                    );
-                    return Response::error(msg);
+                if let Some(refusal) = refuse_unauthorized_identity(
+                    "LaunchAgentHarborFsSandbox",
+                    req.uid,
+                    req.gid,
+                    peer_cred,
+                ) {
+                    return refusal;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -2280,15 +2464,13 @@ impl DaemonState {
                 // a root peer may register elevation capabilities. A stray
                 // unprivileged client must not be able to mint a token for an
                 // identity it does not already control.
-                if let Err(msg) = authorize_token_registration(reg.run_as_uid, peer_cred) {
-                    warn!(
-                        operation = "register_decision_token_denied",
-                        requested_uid = reg.run_as_uid,
-                        peer_uid = ?peer_cred.map(|c| c.uid),
-                        reason = %msg,
-                        "Rejected decision-token registration"
-                    );
-                    return Response::error(msg);
+                if let Some(refusal) = refuse_unauthorized_identity(
+                    "RegisterDecisionToken",
+                    reg.run_as_uid,
+                    reg.run_as_gid,
+                    peer_cred,
+                ) {
+                    return refusal;
                 }
                 self.decision_tokens.register(
                     reg.decision_token,
@@ -2351,7 +2533,7 @@ impl DaemonState {
                 // Defense in depth: the daemon must also be able to *reach* the
                 // requested identity. A non-root daemon can only run as its own
                 // euid; a root daemon may run as anyone. This mirrors
-                // `authorize_sandbox_launch`'s unverified-peer branch and keeps
+                // `authorize_requested_identity`'s unverified-peer branch and keeps
                 // the unprivileged test path (target == daemon euid) working.
                 if let Err(msg) = authorize_elevated_identity(req.run_as_uid) {
                     warn!(
@@ -2544,6 +2726,11 @@ impl DaemonState {
                 true
             }
         });
+        // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+        // § "The sandbox marker"): the workload's environment is exactly
+        // `env` (the spawn below clears its own first), and the marker is
+        // its last entry, whatever the request carried.
+        ah_domain_types::agent_harbor_state::mark_agent_sandbox_env(&mut env);
 
         let workdir = String::from_utf8(request.workdir).unwrap_or_else(|_| "/".to_string());
         let chroot_path = String::from_utf8(request.chroot).unwrap_or_default();
@@ -3506,7 +3693,10 @@ impl DaemonState {
                                             | TaskManagerMessage::SessionControlAck(_)
                                             | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                                             | TaskManagerMessage::NativeWatchVerdict(_)
-                                            | TaskManagerMessage::NativeFilesChanged(_),
+                                            | TaskManagerMessage::NativeFilesChanged(_)
+                                            | TaskManagerMessage::EventsAcknowledged(_)
+                                            | TaskManagerMessage::InterruptTurn(_)
+                                            | TaskManagerMessage::RegisterTurnControl(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is
@@ -4618,6 +4808,69 @@ mod tests {
         }
     }
 
+    /// The daemon's sandboxed workload is marked as running in an agent's
+    /// sandbox (`AH_AGENT_SANDBOX=1`, SDS3 § "The sandbox marker"), over a
+    /// value the request carries: the request's environment is the
+    /// workload's whole environment, and the marker comes after it.
+    #[tokio::test]
+    async fn the_sandboxed_workload_is_marked_over_the_requests_environment() {
+        use ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV;
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let sock_path = tmp.path().join("sess.sock");
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+        let accept_fut = tokio::spawn(async move {
+            use ah_core::task_manager_wire::TaskManagerMessage;
+            use std::time::Duration;
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let mut stdout = Vec::new();
+            loop {
+                match TaskManagerMessage::read_from(&mut stream).await.expect("read") {
+                    TaskManagerMessage::CommandChunk(chunk) if chunk.stream == 0 => {
+                        stdout.extend_from_slice(&chunk.data)
+                    }
+                    TaskManagerMessage::ExitStatus(code) => return (stdout, code),
+                    _ => {}
+                }
+            }
+        });
+
+        let mut req = base_request();
+        req.argv = vec![
+            b"/bin/sh".to_vec(),
+            b"-c".to_vec(),
+            format!("printf 'marker=%s' \"${{{AGENT_SANDBOX_ENV}-unset}}\"").into_bytes(),
+        ];
+        req.env = vec![(AGENT_SANDBOX_ENV.as_bytes().to_vec(), b"0".to_vec())];
+        req.session_socket = sock_path.as_os_str().as_bytes().to_vec();
+        req.allow_exec = vec![b"/bin".to_vec(), b"/usr".to_vec(), b"/System".to_vec()];
+        req.allow_read = vec![b"/".to_vec()];
+
+        let daemon = DaemonState::new(
+            "info".to_string(),
+            false,
+            get_log_directory(),
+            vec![],
+            vec![],
+        );
+        let resp = daemon
+            .handle_launch_agentharborfs_sandbox(
+                req,
+                ReceivedFdGuard::new(Vec::new()),
+                ActiveSessions::new(),
+            )
+            .await;
+        assert!(
+            matches!(resp, Response::AgentHarborFsLaunchResult(_)),
+            "unexpected response {resp:?}"
+        );
+        let (stdout, code) = accept_fut.await.expect("join");
+        assert_eq!(code, 0, "the workload failed");
+        assert_eq!(String::from_utf8_lossy(&stdout), "marker=1");
+    }
+
     /// Verifies that signals sent via session socket terminate the child process.
     #[tokio::test]
     async fn signal_terminates_child_via_session_socket() {
@@ -4750,71 +5003,164 @@ mod security_regression_tests {
     /// `setuid(0)` pre_exec hook (`crates/ah-fs-snapshots-daemon/src/
     /// server.rs::handle_launch_agentharborfs_sandbox`).
     ///
-    /// `authorize_sandbox_launch` must refuse this regardless of what
+    /// `authorize_requested_identity` must refuse this regardless of what
     /// later seatbelt / chroot defenses are configured to do.
     #[test]
     fn rejects_uid_escalation_from_non_root_peer() {
         // Attacker is a regular user (uid 1000) but asks to run as
         // uid 0 (root). The daemon must refuse before it ever reaches
         // the macOS-only handler.
-        let peer = Some(PeerCred {
-            uid: 1000,
-            gid: 1000,
-        });
-        let result = authorize_sandbox_launch(0, peer);
-        assert!(
-            result.is_err(),
-            "uid escalation to root must be denied for non-root peer"
-        );
-        let msg = result.unwrap_err();
+        let peer = Some(PeerCred::new(1000, 1000));
+        let result = authorize_requested_identity("LaunchAgentHarborFsSandbox", 0, 0, peer);
+        let msg = result.expect_err("uid escalation to root must be denied for non-root peer");
         assert!(
             msg.contains("LaunchAgentHarborFsSandbox refused"),
             "error must explain the denial: {}",
             msg
         );
+        // Asking for uid 0 while keeping the peer's own group is no better.
+        assert!(
+            authorize_requested_identity("MountAgentHarborFsFuse", 0, 1000, peer).is_err(),
+            "uid 0 with the peer's gid must be denied"
+        );
     }
 
     #[test]
     fn rejects_uid_escalation_to_other_user() {
-        // Attacker (uid 1000) asks to run as another user (uid 1001).
+        // Attacker (uid 1000) asks to act as another user (uid 1001).
         // Still an escalation/impersonation: must be refused.
-        let peer = Some(PeerCred {
-            uid: 1000,
-            gid: 1000,
-        });
-        assert!(authorize_sandbox_launch(1001, peer).is_err());
+        let peer = Some(PeerCred::new(1000, 1000));
+        for request in ["MountAgentHarborFsFuse", "MountAgentHarborFsInterpose"] {
+            let msg = authorize_requested_identity(request, 1001, 1000, peer)
+                .expect_err("another user's uid must be denied");
+            assert!(
+                msg.starts_with(&format!("{request} refused")) && msg.contains("peer uid 1000"),
+                "error must name the request and the peer: {msg}"
+            );
+        }
     }
 
     #[test]
-    fn allows_peer_running_as_self() {
-        // Legitimate use: a non-root peer asks the daemon to spawn a
-        // sandbox running as the peer's own uid.
-        let peer = Some(PeerCred {
-            uid: 1000,
-            gid: 1000,
-        });
-        assert!(authorize_sandbox_launch(1000, peer).is_ok());
+    fn rejects_group_the_peer_does_not_hold() {
+        // The peer's own uid with a group it is not in (root's, or another
+        // user's primary group) would let a FUSE host or interpose daemon
+        // run with that group: refused.
+        let peer = Some(PeerCred::new(1000, 1000).with_supplementary_gids(&[27, 100]));
+        for foreign_gid in [0, 1001] {
+            let msg = authorize_requested_identity(
+                "MountAgentHarborFsInterposeWithHints",
+                1000,
+                foreign_gid,
+                peer,
+            )
+            .expect_err("a group the peer does not hold must be denied");
+            assert!(
+                msg.contains(&format!("does not hold requested gid {foreign_gid}")),
+                "error must explain the group denial: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_peer_acting_as_self() {
+        // Legitimate use: a non-root peer asks the daemon to act as its own
+        // uid with its primary group, or with a supplementary group the
+        // kernel reported for it.
+        let peer = Some(PeerCred::new(1000, 1000).with_supplementary_gids(&[27, 100]));
+        assert!(
+            authorize_requested_identity("LaunchAgentHarborFsSandbox", 1000, 1000, peer).is_ok()
+        );
+        assert!(authorize_requested_identity("MountAgentHarborFsFuse", 1000, 100, peer).is_ok());
+        assert!(authorize_requested_identity("RegisterDecisionToken", 1000, 27, peer).is_ok());
     }
 
     #[test]
     fn allows_root_peer_to_impersonate() {
         // A root-authenticated peer can already exec arbitrary
-        // processes; permitting impersonation through the trampoline
-        // does not increase its authority.
-        let peer = Some(PeerCred { uid: 0, gid: 0 });
-        assert!(authorize_sandbox_launch(1000, peer).is_ok());
-        assert!(authorize_sandbox_launch(0, peer).is_ok());
+        // processes; permitting impersonation through the daemon does not
+        // increase its authority.
+        let peer = Some(PeerCred::new(0, 0));
+        assert!(authorize_requested_identity("MountAgentHarborFsFuse", 1000, 1000, peer).is_ok());
+        assert!(authorize_requested_identity("MountAgentHarborFsInterpose", 0, 0, peer).is_ok());
+        assert!(authorize_requested_identity("RegisterDecisionToken", 1001, 5, peer).is_ok());
     }
 
     #[test]
     fn rejects_unverified_peer_requesting_escalation() {
         // If we can't read peer creds, the only safe behavior is to
-        // refuse any uid that isn't the daemon's own. Whatever the
+        // refuse any identity that isn't the daemon's own. Whatever the
         // daemon's own euid is, asking for `daemon_uid + 1` must
-        // always be refused.
-        let daemon_uid = unsafe { libc::geteuid() };
+        // always be refused, and so must the daemon's uid paired with a
+        // group the daemon does not hold.
+        // SAFETY: geteuid/getegid have no preconditions and cannot fail.
+        let (daemon_uid, daemon_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let escalation_target = daemon_uid.wrapping_add(1);
-        assert!(authorize_sandbox_launch(escalation_target, None).is_err());
+        assert!(
+            authorize_requested_identity(
+                "MountAgentHarborFsFuse",
+                escalation_target,
+                daemon_gid,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            authorize_requested_identity("MountAgentHarborFsFuse", daemon_uid, daemon_gid, None)
+                .is_ok(),
+            "the daemon's own identity is no privilege change"
+        );
+        // A gid no process on the host plausibly holds.
+        let foreign_gid = u32::MAX - 7;
+        assert!(
+            !daemon_holds_gid(foreign_gid),
+            "test premise: daemon does not hold {foreign_gid}"
+        );
+        assert!(
+            authorize_requested_identity("MountAgentHarborFsFuse", daemon_uid, foreign_gid, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn peer_groups_keep_at_most_capacity_and_never_invent_a_group() {
+        let many: Vec<u32> = (1..=(PeerGroups::CAPACITY as u32 + 10)).collect();
+        let groups = PeerGroups::from_slice(&many);
+        assert!(groups.contains(1));
+        assert!(groups.contains(PeerGroups::CAPACITY as u32));
+        // Truncation drops groups (a refusal), it never adds one.
+        assert!(!groups.contains(PeerGroups::CAPACITY as u32 + 1));
+        assert!(
+            !PeerGroups::EMPTY.contains(0),
+            "an empty set does not hold gid 0"
+        );
+    }
+
+    /// The connection's real supplementary groups reach the authoriser: a
+    /// socketpair's peer is this process, so SO_PEERGROUPS must report the
+    /// same set as getgroups(2).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn so_peergroups_reports_this_process_groups() {
+        use std::os::unix::io::AsRawFd;
+        let (left, _right) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let groups = peer_supplementary_groups(left.as_raw_fd())
+            .expect("SO_PEERGROUPS is supported on the kernels the daemon targets");
+        // SAFETY: a zero-length call only returns the group count.
+        let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        assert!(count >= 0, "getgroups failed");
+        let mut own = vec![0 as libc::gid_t; count as usize];
+        // SAFETY: `own` has room for exactly `count` entries.
+        let filled = unsafe { libc::getgroups(count, own.as_mut_ptr()) };
+        assert!(filled >= 0, "getgroups failed");
+        for gid in own.iter().take((filled as usize).min(PeerGroups::CAPACITY)) {
+            assert!(groups.contains(*gid), "peer groups miss {gid}");
+        }
+        for gid in &groups.gids[..groups.len] {
+            assert!(
+                daemon_holds_gid(*gid),
+                "peer groups report {gid}, which this process lacks"
+            );
+        }
     }
 
     fn test_chroot_staging_root() -> PathBuf {
@@ -5780,6 +6126,180 @@ exit 99
                 || err.contains("must be a path strictly under")
                 || err.contains("under one of"),
             "unexpected rejection reason: {err}; log={}",
+            log_path.display()
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // Identity-naming mount requests (issue
+    // 2026-12-01-the-snapshot-daemon-runs-fuse-and-interpose-hosts-as-
+    // whatever-uid-the-request-names). A member of the daemon's access group
+    // must not obtain a FUSE host or an interpose daemon running as root or
+    // as another user by naming that identity in the request. The peer
+    // credentials below are fabricated: they stand in for what SO_PEERCRED
+    // would report for an unprivileged attacker, which a test process cannot
+    // otherwise impersonate. The daemon under test is the real dispatcher,
+    // so a refusal here is the refusal a socket client gets.
+    // ---------------------------------------------------------------------
+
+    /// The unprivileged peer of the identity-naming dispatch tests. Its uid is
+    /// deliberately neither 0 nor the test process's own uid, so a request
+    /// naming uid 0 or another uid is a foreign identity for it.
+    const ATTACKER_UID: u32 = 4242;
+    const ATTACKER_GID: u32 = 4242;
+    const VICTIM_UID: u32 = 4343;
+
+    fn attacker_peer() -> Option<PeerCred> {
+        Some(PeerCred::new(ATTACKER_UID, ATTACKER_GID))
+    }
+
+    /// The identities an unprivileged peer must not be able to name:
+    /// root, another user, and its own uid paired with a group it does not
+    /// hold (root's group).
+    fn foreign_identities() -> [(u32, u32, &'static str); 3] {
+        [
+            (0, 0, "uid 0 (root)"),
+            (VICTIM_UID, ATTACKER_GID, "another user's uid"),
+            (
+                ATTACKER_UID,
+                0,
+                "own uid with a group the peer does not hold",
+            ),
+        ]
+    }
+
+    fn expect_identity_refusal(response: Response, what: &str, log_path: &Path) {
+        let Response::Error(message) = response else {
+            panic!(
+                "{what}: an unprivileged peer naming a foreign identity was not refused; log={}",
+                log_path.display()
+            );
+        };
+        let message = String::from_utf8_lossy(&message);
+        assert!(
+            message.contains("refused") && message.contains("peer uid"),
+            "{what}: the request failed, but not because the identity was refused \
+             (it reached the mount machinery): {message}; log={}",
+            log_path.display()
+        );
+    }
+
+    #[tokio::test]
+    async fn fuse_mount_refuses_identity_the_peer_does_not_hold() {
+        let log_path = write_zfs_security_test_log(
+            "fuse-mount-refuses-foreign-identity",
+            "MountAgentHarborFsFuse from an unprivileged peer naming uid 0, another uid, or a \
+             foreign gid must be refused before any runtime state is created or host spawned.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempdir().expect("tempdir for FUSE mount points");
+        let state = state_with_allowlist(vec![], vec![], true);
+
+        for (index, (uid, gid, what)) in foreign_identities().into_iter().enumerate() {
+            let mount_point = temp.path().join(format!("mnt-{index}"));
+            let lower = temp.path().join(format!("lower-{index}"));
+            std::fs::create_dir_all(&lower).expect("create lower layer");
+            let request = AgentHarborFsFuseMountRequest {
+                mount_point: mount_point.to_string_lossy().into_owned().into_bytes(),
+                uid,
+                gid,
+                allow_other: false,
+                allow_root: false,
+                auto_unmount: true,
+                writeback_cache: false,
+                mount_timeout_ms: 500,
+                backstore: crate::types::AgentHarborFsFuseBackstore::Overlay(
+                    crate::types::AgentHarborFsHostFsBackstore {
+                        root: lower.to_string_lossy().into_owned().into_bytes(),
+                        prefer_native_snapshots: false,
+                    },
+                ),
+                materialization_mode: Default::default(),
+            };
+            let response = state
+                .process_request(
+                    Request::MountAgentHarborFsFuse(request),
+                    format!("fuse-foreign-identity-{index}"),
+                    Vec::new(),
+                    ActiveSessions::new(),
+                    attacker_peer(),
+                )
+                .await;
+            expect_identity_refusal(response, &format!("FUSE mount naming {what}"), &log_path);
+            assert!(
+                !mount_point.exists(),
+                "FUSE mount naming {what}: the refused request still created the mount point; \
+                 log={}",
+                log_path.display()
+            );
+
+            // Nothing was registered, and so nothing spawned, for the refusal.
+            assert!(
+                !state.fuse_manager().has_live_mount().await,
+                "FUSE mount naming {what}: a refused request left a registered host; log={}",
+                log_path.display()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn interpose_mount_refuses_identity_the_peer_does_not_hold() {
+        let log_path = write_zfs_security_test_log(
+            "interpose-mount-refuses-foreign-identity",
+            "MountAgentHarborFsInterpose[WithHints] from an unprivileged peer naming uid 0, \
+             another uid, or a foreign gid must be refused before any runtime state is \
+             created or daemon spawned.\n",
+        );
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempdir().expect("tempdir for interpose runtime");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create repo root");
+        let state = state_with_allowlist(vec![], vec![], true);
+
+        for (index, (uid, gid, what)) in foreign_identities().into_iter().enumerate() {
+            let runtime_dir = temp.path().join(format!("runtime-{index}"));
+            let socket_path = temp.path().join(format!("sock-{index}")).join("ahfs.sock");
+            let request = AgentHarborFsInterposeMountRequest {
+                repo_root: repo.to_string_lossy().into_owned().into_bytes(),
+                uid,
+                gid,
+                mount_timeout_ms: 500,
+            };
+            let hints = AgentHarborFsInterposeMountHints {
+                socket_path: socket_path.to_string_lossy().into_owned().into_bytes(),
+                runtime_dir: runtime_dir.to_string_lossy().into_owned().into_bytes(),
+            };
+            for (variant, request) in [
+                (
+                    "MountAgentHarborFsInterposeWithHints",
+                    Request::MountAgentHarborFsInterposeWithHints((request.clone(), hints)),
+                ),
+                (
+                    "MountAgentHarborFsInterpose",
+                    Request::MountAgentHarborFsInterpose(request),
+                ),
+            ] {
+                let response = state
+                    .process_request(
+                        request,
+                        format!("interpose-foreign-identity-{index}"),
+                        Vec::new(),
+                        ActiveSessions::new(),
+                        attacker_peer(),
+                    )
+                    .await;
+                expect_identity_refusal(response, &format!("{variant} naming {what}"), &log_path);
+            }
+            assert!(
+                !runtime_dir.exists() && !socket_path.parent().expect("socket parent").exists(),
+                "interpose mount naming {what}: the refused request still created its runtime \
+                 directory; log={}",
+                log_path.display()
+            );
+        }
+        assert!(
+            !state.interpose_manager().has_live_session().await,
+            "a refused interpose request left a live session; log={}",
             log_path.display()
         );
     }

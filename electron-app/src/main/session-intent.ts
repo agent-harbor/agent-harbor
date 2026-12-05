@@ -90,6 +90,18 @@ export function readSessionIntentDelivery(run: AhRun): SessionIntentDelivery {
   return { kind: 'failed', reason };
 }
 
+/**
+ * The route a session intent opens when no viewer took it, or `null` when a
+ * live viewer did. A `no-viewer` answer and a failed delivery both fall back to
+ * the task page (Intents.md, Does), which opens at the popup's panel.
+ */
+export function fallbackRoute(
+  intent: SessionIntent,
+  delivery: SessionIntentDelivery,
+): string | null {
+  return delivery.kind === 'delivered' ? null : taskPageRoute(intent);
+}
+
 /** Delivers `intent` to the session's viewers through `ah`. */
 export async function deliverSessionIntent(
   intent: SessionIntent,
@@ -105,14 +117,39 @@ export async function deliverSessionIntent(
 }
 
 /**
+ * A value as `ah config get` prints it: a string JSON-encoded (`"open"`),
+ * anything else as printed.
+ */
+function configValue(printed: string): string {
+  try {
+    const value: unknown = JSON.parse(printed);
+    return typeof value === 'string' ? value : printed;
+  } catch {
+    return printed;
+  }
+}
+
+/** The link-policy key (`specs/Intents.md` § Open a session popup). */
+const SESSION_POPUP_KEY = 'intents.from-links.session-popup';
+
+/**
+ * What `ah config get` prints, with exit status 1, for a key no layer sets
+ * (`crates/ah-cli/src/config_commands.rs`).
+ */
+const UNSET_ANSWER = `Configuration key '${SESSION_POPUP_KEY}' not found`;
+
+/**
  * The `intents.from-links.session-popup` setting, read through `ah config get`.
- * It fails closed: any answer but `open` (an unreadable value, a failed run)
- * means `ask`, which costs the user one confirmation.
+ * A key no layer sets is its default, `open` (Intents.md). Anything else but
+ * `open` (an unreadable value, a failed run) fails closed to `ask`, which costs
+ * the user one confirmation.
  */
 export async function readSessionPopupPolicy(run: AhRunner): Promise<'open' | 'ask'> {
   try {
-    const result = await run(['config', 'get', 'intents.from-links.session-popup']);
-    return result.exitCode === 0 && result.stdout.trim() === 'open' ? 'open' : 'ask';
+    const result = await run(['config', 'get', SESSION_POPUP_KEY]);
+    const answer = result.stdout.trim();
+    if (result.exitCode === 0) return configValue(answer) === 'open' ? 'open' : 'ask';
+    return result.exitCode === 1 && answer === UNSET_ANSWER ? 'open' : 'ask';
   } catch {
     return 'ask';
   }

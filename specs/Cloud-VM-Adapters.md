@@ -436,6 +436,38 @@ valid and fails the request once they are not. Long-lived keys (no
 expiry) are not re-resolved. Re-resolution never changes the region the
 first resolution settled on.
 
+#### Minted sessions (`credential.source`)
+
+The chain above is what the adapter uses, unchanged, when the host
+configuration has no `[cloud.aws.credential]` table and the vault holds no
+`aws-provisioner` credential (logged as `legacy-ambient (not
+contract-conformant)`), or when `credential.source` is `auto`, `env`, `file`
+or `imds`. With no table and that credential in the vault, the contract's
+default `vault-static-key` is used instead (the compatibility rule of
+`credential.source`, in the contract's "Configuration"). The five
+sources of the AWS account contract (`vault-static-key`, `roles-anywhere`,
+`profile`, `web-identity`, `ambient`) instead mint a **one-hour STS session
+named after the launch, narrowed by a session policy to the launch's run tag**,
+on the first request and again before it expires, and sign every EC2 call
+with it. Their parameters, exchanges and the vault credential they read are
+in [Cloud-VM-AWS-Account-Contract.md § Credential
+details](Cloud-VM-AWS-Account-Contract.md#credential-details). The
+`profile` source is the profile chain above, with its section rule (`[name]`
+in the credentials file, `[profile name]` in the config file); the shared
+helper `creds::read_profile_section` applies the same rule for other
+callers.
+
+An adapter on a minted session also puts the contract's tags (`ah:managed`,
+`ah:run`, `ah:session`, `ah:deadline`, `ah:owner`; AWC-AREQ4) on everything
+it creates, in the create call itself: the instance, its volumes and network
+interface in `RunInstances`, an image and its snapshots in `CreateImage`. The
+deadline is the session's lifetime deadline clamped to the request time plus
+`limits.max_deadline` (`[cloud.aws.limits]`; with none, that cap itself),
+and only a deadline a caller explicitly requests beyond the cap is
+refused before any AWS call
+([Cloud-VM-AWS-Account-Contract.md § Tags and the
+deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+
 ### Request signing
 
 Every request is signed with Signature Version 4
@@ -622,7 +654,7 @@ refused before the backend asks the cloud launcher for anything when:
   host it resolves to the operator's own key);
 - the session's key is not in memory and the vault cannot give it;
 - the agent takes its key or endpoint only on the command line
-  (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI),
+  (`--llm-api-key`, or the `--llm-api` endpoint of Muse, Cursor CLI and MiniMax Code),
   which a VM session launch does not carry, or reads no provider endpoint or
   key at all (`agy`, which uses its own login);
 - the task requests Extensions.

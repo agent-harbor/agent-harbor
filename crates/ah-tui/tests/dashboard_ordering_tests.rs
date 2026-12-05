@@ -45,6 +45,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let newer = TaskExecution {
@@ -57,6 +58,7 @@ fn newest_task_cards_render_first() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     vm.add_task_card_for_testing(older);
@@ -130,6 +132,7 @@ fn card_task(id: &str, state: TaskState) -> TaskExecution {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     }
 }
 
@@ -398,6 +401,12 @@ fn item(
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -475,6 +484,7 @@ fn test_dashboard_inbox_order_golden() {
             degraded: Vec::new(),
             backfill: None,
             unknown: 0,
+            cursor: None,
         });
         vm.change_focus(DashboardFocusState::ExistingTask(card_index(
             &vm, "s-urgent",
@@ -517,6 +527,7 @@ fn inbox_of(
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 

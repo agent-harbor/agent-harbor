@@ -200,6 +200,88 @@ pub struct SessionImportResponse {
     pub recording_generation: u64,
 }
 
+/// The most keys one `POST /api/v1/sessions/import/held` request may name
+/// (Fleet-Session-Archive.md §3, "Which of a host's sessions the server
+/// holds"). A larger batch is refused with `400`, so one request costs a
+/// bounded number of point lookups however large the archive is.
+pub const SESSION_IMPORT_HELD_MAX_KEYS: usize = 500;
+
+/// The request header in which the import routes' caller names its device id
+/// (`POST /api/v1/sessions/import` and `/import/held`;
+/// Fleet-Session-Archive.md §3, "Request limits of the import routes"). The
+/// same header the direct-session and account-limits routes read
+/// ([`crate::DIRECT_SESSION_ORIGIN_HEADER`]). The server counts an owner
+/// credential's requests per device by it, before it reads the body, so the
+/// client sends the body's `device_id` in it too.
+pub const SESSION_IMPORT_DEVICE_ID_HEADER: &str = "x-ah-device-id";
+
+/// One import key a host asks about: an agent and the native session id the
+/// host registered it under. The origin node is the caller's own.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportKey {
+    /// The agent that wrote the native session (`claude-code`, `codex`, …).
+    pub agent: String,
+    /// The converter's source identity of the native session.
+    pub native_session_id: String,
+}
+
+/// Body of `POST /api/v1/sessions/import/held`: which of these keys of the
+/// caller's own origin the server holds.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportHeldRequest {
+    /// The asking machine's device id, read exactly as
+    /// [`SessionImportRequest::device_id`] is: required with an API key,
+    /// ignored with a `session_import` token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// At most [`SESSION_IMPORT_HELD_MAX_KEYS`] keys.
+    pub sessions: Vec<SessionImportKey>,
+}
+
+/// What the server holds for one key.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportHeld {
+    pub agent: String,
+    pub native_session_id: String,
+    /// Whether the server holds a session under this key.
+    pub held: bool,
+    /// The rest is present only when `held`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The stored `converter_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_version: Option<u32>,
+    /// The stored length of the covered native bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_len: Option<u64>,
+    /// The stored SHA-256 of the covered native bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_sha256: Option<String>,
+    /// The session's recording generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_generation: Option<u64>,
+    /// The recording's high-water mark (`0` without a recording index row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_seq: Option<u64>,
+    /// Whether the recording was finalized. A held session whose recording is
+    /// not is registered with its upload unfinished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalized: Option<bool>,
+}
+
+/// Response of `POST /api/v1/sessions/import/held`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportHeldResponse {
+    /// The origin node the keys were looked up under: the caller's.
+    pub origin_node: String,
+    /// One entry per requested key, in request order.
+    pub sessions: Vec<SessionImportHeld>,
+}
+
 /// The request header that carries an imported session's recording
 /// generation ([`SessionImportResponse::recording_generation`]) on its
 /// `recording/append` and `recording/finalize` requests.

@@ -33,6 +33,22 @@ pub struct LaunchRequest<'a> {
 pub trait SandboxLauncher: Send + Sync + std::fmt::Debug {
     /// The command; the harness sets its stdio.
     fn command(&self, request: &LaunchRequest<'_>) -> Command;
+
+    /// What this launcher's sandbox *is*, for the establishment log.
+    ///
+    /// The default is the launcher's `Debug` form, which is all there is to
+    /// say about a launcher whose configuration is its argv. A launcher whose
+    /// sandbox is described by a document — the macOS Seatbelt profile — hands
+    /// that document over instead, so a reader of a harness log sees the
+    /// rules that were in force rather than having to reconstruct them.
+    ///
+    /// It describes **this** launcher, so a fail-closed test that substitutes
+    /// a weakened one gets the weakened description in the log: the evidence
+    /// can never name a sandbox that was not the one used.
+    fn describe(&self, request: &LaunchRequest<'_>) -> String {
+        let _ = request;
+        format!("{self:?}")
+    }
 }
 
 /// The production launcher: `sbx-helper --static-mode --rw-dir <rw>` with
@@ -106,15 +122,30 @@ const FALLBACK_BUILD_LIMIT: Duration = Duration::from_secs(900);
 /// `cargo test -p ah-safety-harness`), and it is bounded: a wedged build
 /// fails closed with a layer error rather than waiting forever.
 pub fn resolve_sbx_helper() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("AH_SBX_HELPER_BIN") {
+    resolve_workspace_binary("AH_SBX_HELPER_BIN", "sbx-helper")
+}
+
+/// [`resolve_sbx_helper`]'s mechanism, for any binary of this workspace that
+/// a layer needs: `env_var` when it names a file, otherwise
+/// `cargo build -p <name> --bin <name>` in this checkout and
+/// `<target>/debug/<name>`.
+///
+/// The package and the binary share a name for both of this harness's
+/// helpers (`sbx-helper`, `ah-macos-launcher`), so one argument names both.
+///
+/// # Errors
+///
+/// `env_var` naming something that is not a file; no workspace root above
+/// this crate; a scratch directory that cannot be made; a build that fails
+/// or overruns [`FALLBACK_BUILD_LIMIT`]; a build that succeeds without
+/// leaving the binary behind.
+pub(crate) fn resolve_workspace_binary(env_var: &str, name: &str) -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os(env_var) {
         let path = PathBuf::from(path);
         return if path.is_file() {
             Ok(path)
         } else {
-            Err(format!(
-                "AH_SBX_HELPER_BIN={} is not a file",
-                path.display()
-            ))
+            Err(format!("{env_var}={} is not a file", path.display()))
         };
     }
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -124,29 +155,26 @@ pub fn resolve_sbx_helper() -> Result<PathBuf, String> {
         .ok_or("cannot find the workspace root above the safety-harness crate")?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let scratch = tempfile::Builder::new()
-        .prefix("ah-sbx-helper-build-")
+        .prefix("ah-sandbox-helper-build-")
         .tempdir()
-        .map_err(|e| format!("create a scratch directory for the sbx-helper build: {e}"))?;
+        .map_err(|e| format!("create a scratch directory for the {name} build: {e}"))?;
     let mut command = Command::new(&cargo);
-    command
-        .args(["build", "-p", "sbx-helper", "--bin", "sbx-helper"])
-        .current_dir(&workspace);
+    command.args(["build", "-p", name, "--bin", name]).current_dir(&workspace);
     let output = run_bounded(command, scratch.path(), FALLBACK_BUILD_LIMIT)
-        .map_err(|e| format!("run cargo build -p sbx-helper: {e}"))?;
+        .map_err(|e| format!("run cargo build -p {name}: {e}"))?;
     if output.timed_out {
         return Err(format!(
-            "cargo build -p sbx-helper did not finish within {}s and was killed, so the sandbox \
+            "cargo build -p {name} did not finish within {}s and was killed, so the sandbox \
              cannot be provided. Under `cargo nextest` the helper is built once in the setup \
-             phase by `build-sbx-helper` (.config/nextest.toml), which exports \
-             AH_SBX_HELPER_BIN; set that variable to a freshly built `sbx-helper` to skip this \
-             build. Build output:\n{}",
+             phase (.config/nextest.toml), which exports {env_var}; set that variable to a \
+             freshly built `{name}` to skip this build. Build output:\n{}",
             FALLBACK_BUILD_LIMIT.as_secs(),
             output.describe()
         ));
     }
     if !output.status.is_some_and(|status| status.success()) {
         return Err(format!(
-            "cargo build -p sbx-helper failed ({:?}): {}",
+            "cargo build -p {name} failed ({:?}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr)
         ));
@@ -161,13 +189,13 @@ pub fn resolve_sbx_helper() -> Result<PathBuf, String> {
             }
         })
         .unwrap_or_else(|| workspace.join("target"));
-    let helper = target.join("debug").join("sbx-helper");
-    if helper.is_file() {
-        Ok(helper)
+    let binary = target.join("debug").join(name);
+    if binary.is_file() {
+        Ok(binary)
     } else {
         Err(format!(
             "cargo build succeeded but {} is missing",
-            helper.display()
+            binary.display()
         ))
     }
 }

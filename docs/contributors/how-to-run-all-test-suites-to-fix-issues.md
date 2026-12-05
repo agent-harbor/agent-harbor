@@ -146,6 +146,35 @@ Key environment flags:
 > Rust triage with `just test-rust`, then use focused `just test-rust-single`
 > and `just test-rust-package` commands while iterating.
 
+### Replaying a failed CI run at the same metacraft-github-actions revision
+
+The Windows jobs of `ci.yml` and `release.yml` run `setup-reprobuild` and
+`setup-dev-env` from a checkout of `metacraft-labs/metacraft-github-actions`
+at the `workflow_dispatch` input `mga-ref`, which defaults to `dev`. They
+follow `dev` rather than a pinned commit (operator decision (7),
+2026-12-01, which replaced the full-SHA pins of bpp-answers-2026-11-25
+Part 6). Pull request, merge-queue and tag runs have no inputs, so they run
+whatever `dev` is when the job starts. GitHub's **Re-run jobs** does the
+same, so it can pick up a newer `dev`.
+
+To run a failed workflow again at the revision it used, read the commit from
+the run's log or summary. The step "Report the metacraft-github-actions
+revision" prints `metacraft-github-actions: mga-ref 'dev' (SHA:<40 hex>)`.
+Pass that commit back as `mga-ref`:
+
+```bash
+gh workflow run ci.yml -R agent-harbor/agent-harbor --ref <branch-or-tag> -f mga-ref=<sha>
+```
+
+Dispatch `release.yml` the same way, adding its own inputs. Two limits apply.
+`--ref` runs the head of that branch or tag, not the merge commit a pull
+request run tested. And a commit from before 2026-12-01 still runs
+`setup-nix` from the current `dev`. The pattern, the one-line `grep` that
+reads the commit out of `gh run view --log`, and these limits are documented
+once, in the actions repository's `README.md`, section "Following `dev`, and
+replaying a run at the same revision". `tests/workflow_action_pins_contract.py`
+keeps the workflows on this pattern.
+
 ## The Suites
 
 Run them in roughly this order — cheapest signal first, so you fix lint and
@@ -241,8 +270,22 @@ wrapper:
   This is the single most common source of "flaky" TUI/recorder failures:
   tests that pass alone but fail when another worktree (or a wedged leftover
   one) is active — i.e. fail under load, pass in isolation.
-- Caps memory via a cgroup scope on Linux (prevents the suite OOM-killing the
-  host), and cleans stale Agent Harbor temp dirs on startup.
+- Runs the build and the tests under one **RunQuota lease** when the host has
+  RunQuota (`runquota` with the `jobserver` verb and a running daemon), so
+  several checkouts and agent sessions share the host's CPU and memory instead
+  of each assuming every core is its own. cargo follows the lease's jobserver,
+  and the granted width becomes `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS`
+  (a smaller value you set yourself wins; a nextest profile that sets
+  `test-threads`, such as `--profile single`, keeps its own).
+  `AH_TEST_RUNQUOTA_WIDTH` sets the width (`N` or `MIN:PREF`, default `1:` the
+  host's CPU count) and `AH_TEST_RUNQUOTA=off` (or `RQ=`) runs without a
+  lease. `AH_TEST_MEMORY_LIMIT` (e.g. `16G`) is the memory the lease
+  reserves: a **reservation, not a cap**. The daemon admits other work against
+  it, but nothing stops a test that outgrows it. (The wrapper used to put the
+  run in a systemd cgroup scope with that memory cap; the scope is gone, and a
+  hard ceiling waits for RunQuota's own `--cap`.) Without RunQuota the run is
+  unleased and the runners pick their own widths.
+- Cleans stale Agent Harbor temp dirs on startup.
 
 The guard only sees nextest runs: a bare `cargo test` runs no nextest setup
 script, so it is not refused — it just skips all of the above. The
@@ -256,8 +299,8 @@ So: **always use `just test-*`.** If `just test-rust` is too broad or fills the
 disk, narrow with `just test-rust-package` / `just test-rust-single` — do _not_
 drop down to bare `cargo nextest`. When the guard fires, the fix is to switch to
 a `just` target, not to work around the guard. The guard _can_ be bypassed with
-`AH_TEST_RESOURCE_GUARD=1`, but that skips the tmux isolation, cgroup cap, and
-xvfb/env setup; it is only safe when no other worktree is running tests and you
+`AH_TEST_RESOURCE_GUARD=1`, but that skips the tmux isolation, the RunQuota
+lease and the xvfb/env setup; it is only safe when no other worktree is running tests and you
 are not running PTY/TUI/recorder tests concurrently. Reaching for it to "just
 run cargo directly" is how you manufacture cross-worktree flakes and then waste
 hours chasing phantom bugs.

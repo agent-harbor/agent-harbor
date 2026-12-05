@@ -26,7 +26,11 @@ export const claudeSelectors = {
    * Main prompt input.
    * Claude uses ProseMirror/contenteditable for the input field.
    */
-  input: selector('[data-testid="prompt-textarea"]')
+  // 2026-12-02: `div[contenteditable][role=textbox][data-testid="chat-input"]`
+  // (aria-label "Write your prompt to Claude", or "Incognito chat. …").
+  input: selector('[data-testid="chat-input"]')
+    .withFallback('[data-testid="prompt-textarea"]')
+    .withFallback('div[contenteditable="true"][role="textbox"]')
     .withFallback('div[contenteditable="true"]')
     .withFallback('.ProseMirror')
     .withDescription('Main prompt input (contenteditable)'),
@@ -35,7 +39,10 @@ export const claudeSelectors = {
    * Send message button.
    * Appears when text is entered in the input.
    */
-  submit: selector('[data-testid="send-button"]')
+  // 2026-12-02: `button[data-testid="chat-input-send"][aria-label="Send message"]`.
+  submit: selector('[data-testid="chat-input-send"]')
+    .withFallback('[data-testid="send-button"]')
+    .withFallback('button[aria-label="Send message"]')
     .withFallback('button[aria-label="Send"]')
     .withFallback('button:has-text("Send")')
     .withDescription('Send message button'),
@@ -45,6 +52,8 @@ export const claudeSelectors = {
    * Visible only during response streaming.
    */
   stop: selector('[data-testid="stop-button"]')
+    .withFallback('[data-testid="chat-input-stop"]')
+    .withFallback('button[aria-label="Stop response"]')
     .withFallback('button[aria-label="Stop"]')
     .withDescription('Stop generation button'),
 
@@ -52,24 +61,27 @@ export const claudeSelectors = {
    * Assistant message container.
    * Contains the response content from Claude.
    */
-  responseContainer: selector('[data-message-role="assistant"]')
-    .withFallback('[data-testid="assistant-message"]')
+  // 2026-12-02: `[data-testid="assistant-message"][data-is-streaming]` inside
+  // `article[data-perf-row="assistant"]` (see transcript-dom.ts).
+  responseContainer: selector('[data-testid="assistant-message"]')
+    .withFallback('article[data-perf-row="assistant"]')
+    .withFallback('[data-message-role="assistant"]')
     .withDescription('Assistant message container'),
 
   /**
    * User message element.
    * Contains messages sent by the user.
    */
-  userMessage: selector('[data-message-role="user"]')
-    .withFallback('[data-testid="user-message"]')
+  userMessage: selector('[data-testid="user-message"]')
+    .withFallback('[data-message-role="user"]')
     .withDescription('User message'),
 
   /**
    * Assistant message element.
    * Contains responses from Claude.
    */
-  assistantMessage: selector('[data-message-role="assistant"]')
-    .withFallback('[data-testid="assistant-message"]')
+  assistantMessage: selector('[data-testid="assistant-message"]')
+    .withFallback('[data-message-role="assistant"]')
     .withDescription('Assistant message'),
 
   /**
@@ -82,7 +94,8 @@ export const claudeSelectors = {
    * Streaming indicator.
    * The stop button's visibility indicates active streaming.
    */
-  streamingIndicator: selector('[data-testid="stop-button"]')
+  streamingIndicator: selector('[data-testid="assistant-message"][data-is-streaming="true"]')
+    .withFallback('[data-testid="stop-button"]')
     .withFallback('[data-streaming="true"]')
     .withDescription('Streaming indicator (stop button visible = streaming)'),
 };
@@ -239,6 +252,26 @@ export const claudeArtifactSelectors = {
  * Used to enable/disable features and select AI models.
  */
 export const claudeFeatureSelectors = {
+  /**
+   * Composer "+" button (2026-12-02: `[data-testid="chat-input-attach"]`,
+   * aria-label "Add files, connectors, and more"). Its menu holds Research.
+   */
+  composerPlusButton:
+    '[data-testid="chat-input-attach"], button[aria-label="Add files, connectors, and more"]',
+
+  /**
+   * Research toggle inside the "+" menu (2026-12-02:
+   * `[role="menuitemcheckbox"][data-testid="add-menu-research"]`, text "Research").
+   */
+  researchToggle: '[data-testid="add-menu-research"]',
+
+  /**
+   * Model/effort menu button (2026-12-02: `[data-testid="model-selector-dropdown"]`,
+   * aria-label "Model: Opus 5.5 Medium"). Its menu lists the models as
+   * `menuitemradio` rows and an "Effort" submenu (Low · Medium · High · Extra · Max).
+   */
+  modelEffortButton: '[data-testid="model-selector-dropdown"]',
+
   /**
    * Model selector dropdown button.
    * Opens the model selection menu.

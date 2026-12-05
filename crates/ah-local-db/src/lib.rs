@@ -31,6 +31,7 @@ pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -61,9 +62,11 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
+pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
@@ -210,14 +213,21 @@ pub enum Error {
         reason: String,
     },
 
-    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
-    /// encrypted one because another connection has it open. Nothing changed.
-    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
-    DatabaseInUse {
+    /// SDS-AREQ14: an open with a key found the existing SQLite file still
+    /// plaintext. No open converts an existing file to encryption at rest;
+    /// that is the gated, operator-run step
+    /// ([`daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`). Nothing was opened or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Converting an existing
+    /// database is a gated step").
+    #[error(
+        "{} is plaintext; an open never converts it (it is converted only by `ah server \
+         encrypt-database`, run by an operator with a verified backup and a key escrow)",
+        path.display()
+    )]
+    PlaintextNotConverted {
         /// The file left plaintext.
         path: std::path::PathBuf,
-        /// What SQLite reported.
-        reason: String,
     },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
@@ -363,6 +373,7 @@ pub use credential_pool_claims::{
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
+pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
@@ -513,6 +524,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use inbox_cursors::{InboxCursorKey, InboxCursorRecord, InboxCursorStore};
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
@@ -535,8 +547,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionCardRow, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin,
-    WaitStateProgress,
+    SessionCardRow, SessionPresence, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift,
+    WaitStateOrigin, WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -611,9 +623,10 @@ pub use session_obligations::{
     LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
     NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
     PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
-    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
+    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
+    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
+    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
@@ -631,11 +644,11 @@ pub use session_workspace_cleanups::{
 /// materialized per-user rollup.
 pub use telemetry_badges::{
     BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
-    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
-    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
-    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
-    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
-    connect_badge_service_pool, hosted_badge_service_role,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeOwnerOrgStore, BadgeRequestEventPayload,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS,
+    HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -912,6 +925,7 @@ pub use models::{
     FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
+    FeedbackRequestOrder,
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,
@@ -1000,17 +1014,17 @@ pub use chat_history::session_index::{
     SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
-/// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
-/// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
+/// archive encryption at rest, search over the decrypted sessions, and
+/// background backfill cursor state machine
+/// ([`specs/Encrypted-Chat-History-Database.md`]).
 pub use chat_history::{
-    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
-    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
-    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
-    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
-    INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
-    compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
+    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, ChatAeadCipher,
+    ChatCitation, ChatConversationPayload, ChatHistoryError, ChatHistoryKeyHierarchy,
+    ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchHit, ChatSearchQuery,
+    ChatSessionAccount, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals, ChatSurface,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    INFO_AHR_ARCHIVE, INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter,
+    UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
 };

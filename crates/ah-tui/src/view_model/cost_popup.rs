@@ -61,6 +61,12 @@ pub struct CostPopupViewModel {
     pub rows_after_history: Vec<BreakdownRow>,
     /// Whether **Show real cost** is checked.
     pub show_real: bool,
+    /// The account in use, its limits and their resets, drawn right below
+    /// the checkbox (SVSB-AREQ17); `None` before a request names the
+    /// account.
+    pub account: Option<crate::view_model::account_popup::CostPopupAccount>,
+    /// Whether the account popup is offered, so the `Account` row opens it.
+    pub account_popup_offered: bool,
 }
 
 impl CostPopupViewModel {
@@ -188,6 +194,13 @@ impl CostPopupViewModel {
             history,
             rows_after_history: after,
             show_real: shown == CostChoice::Real,
+            account: crate::view_model::account_popup::cost_popup_account(
+                usage.current_account(),
+                &usage.account().view(),
+                usage.account_popup_offered(),
+                i64::try_from(now).unwrap_or(i64::MAX),
+            ),
+            account_popup_offered: usage.account_popup_offered(),
         }
     }
 }

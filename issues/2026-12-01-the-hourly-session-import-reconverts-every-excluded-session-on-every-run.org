@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-12-01
   :observed_in: the installed =ah= 0.6.17 (=agent-harbor-cli-0.6.17=) on m4, launchd =org.nix-community.home.agent-harbor-session-import= (=ah session import --upload --server macbook-2012=, =StartInterval= 3600, =ProcessType= Background, =LowPriorityIO=, =Nice= 10), pid 73624
   :area: =crates/ah-cli/src/session_import_upload= (=process_job=, the import state), =crates/ah-cli/src/session_file_audit/discovery.rs= (=plan_opencode=), =crates/ah-agents/src/session_watchers= (the OpenCode SQLite one-shot read)
@@ -72,3 +72,29 @@
   conversion. No single session can hold a run without bound. The run logs
   its progress per source, so a slow source is visible in the log while the
   run is still going.
+
+* Fix
+
+  Fixed in the commit after this issue's (=ah session import --upload=,
+  Fleet-Session-Archive.md §3):
+
+  - A session excluded after conversion is remembered in the import state
+    with its fingerprint and the converter version, and reported excluded
+    again without conversion while its file is unchanged ("Excluded sessions
+    are remembered"); =--all= judges it again.
+  - A run with failed uploads still records its completion; the failed
+    sessions are kept as retries, which the next run takes in scope whatever
+    its cutoff.
+  - =[import] conversion-time-limit-secs= (default 600) abandons a
+    conversion that does not return; the next run retries the session once.
+  - The run logs what it plans per store, and its progress at least once a
+    minute.
+  - OpenCode's store is =quick_check=ed once per state of the file per
+    process (=IntegrityScan::QuickCheckOncePerFileState=), not once per
+    session.
+  - The report carries =converted=; a second run over unchanged sources
+    converts nothing (=a_second_run_over_unchanged_sources_converts_nothing=).
+
+  Left for later: settling the =temporary-cwd= verdict in discovery from the
+  store row's working directory, before any conversion. With the verdicts
+  remembered, it would save only the first run after an upgrade.

@@ -708,17 +708,20 @@ pub(crate) fn manager_feed_fork_check(
 
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
-/// hand over, has no prompt of its own to send, and must run where its
+/// hand over, has no prompt of its own to send nor a model to select (the
+/// caller opens the sessions and chooses their models), and must run where its
 /// caller's pipes are: not handed to a server, not in a devcontainer or VM.
 /// A `--manager-feed` of role `host` (`feed_host`) is the long-lived ACP
 /// host's launch, whose stdio the host must be handed, so it needs
 /// `--acp-stdio`.
+#[allow(clippy::too_many_arguments)] // one flag per refusal, as the call site reads them
 pub(crate) fn acp_stdio_launch_check(
     acp_stdio: bool,
     feed_host: bool,
     agent: AgentSoftware,
     acp_agent_cmd: Option<&str>,
     has_prompt: bool,
+    has_model: bool,
     handed_to_server: bool,
     in_container: bool,
 ) -> anyhow::Result<()> {
@@ -741,6 +744,15 @@ pub(crate) fn acp_stdio_launch_check(
         anyhow::bail!(
             "--acp-stdio takes no --prompt: the caller is the agent's ACP client and sends its \
              own prompts"
+        );
+    }
+    if has_model {
+        // The bridge opens no ACP session, so a model would be dropped in
+        // silence: the caller chooses each session's model with
+        // `session/set_model` (specs/CLI/server.md, "ACP stdio").
+        anyhow::bail!(
+            "--acp-stdio takes no --model: the caller is the agent's ACP client and chooses each \
+             session's model itself (session/set_model)"
         );
     }
     if handed_to_server {
@@ -3970,6 +3982,15 @@ pub struct AgentStartArgs {
     /// (a dormant session's relaunch, a session branch's child).
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
+
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
 
     /// `ah session new --seed-from`: the `.ah-seed-<uuid>` directory holding
     /// the seed [`Self::resume_session_file`] names (`crate::session_seed`).
@@ -9218,7 +9239,8 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            extensions: None,
+            // Unresolved; see `start_direct_remote_extensions.rs`.
+            extensions: self.direct_remote_extensions_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -9323,8 +9345,13 @@ impl AgentStartArgs {
     /// helper (same auth resolution as every other REST-backed command) and
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
+    ///
+    /// It refuses a session under a third-party grant first, then caps the
+    /// launch's Extension selection (`start_direct_remote_extensions.rs`).
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        Self::refuse_direct_remote_under_third_party_grant(base_url)?;
         let mut request = self.build_direct_remote_task_request()?;
+        Self::cap_direct_remote_extensions(base_url, &mut request)?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -9731,6 +9758,7 @@ impl AgentStartArgs {
             self.agent,
             self.acp_agent_cmd.as_deref(),
             self.prompt.is_some(),
+            self.model.is_some(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
@@ -10262,6 +10290,8 @@ impl AgentStartArgs {
             super::monitor::session_database_path(),
             &super::monitor::authenticated_org(),
         );
+        // After the session id is adopted, before the arguments are read below.
+        config = self.recover_lost_execution(agent_software, config)?;
 
         // Agent notification channel M4 (`native-hook`): for an agent with a
         // hook contract, ask its adapter to install the notification hook.
@@ -10347,8 +10377,9 @@ impl AgentStartArgs {
         // to the proxy below (managed proxy) or by the capture wrapper.
         //
         // The agent is launched for it too: the adapter starts the conversation
-        // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // under the id the spec pinned and allows the bootstrapped command,
+        // alone or with further arguments such as the re-arm's `--since`
+        // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()
@@ -10391,6 +10422,7 @@ impl AgentStartArgs {
             }
             None => None,
         };
+        self.attribute_launch_transcript(agent_software, &config);
         // Agent notification channel M5 (`proxy-inject`): for an agent with
         // neither of the native tiers, the proxy appends the session's queued
         // events to its responses as an Agent Harbor note.
@@ -14978,7 +15010,9 @@ impl AgentStartArgs {
             }
             // A continuation (a resumed session, a fork resuming its seeded
             // native session) already carries its first turn in the restored
-            // session; only the system text is applied again.
+            // session; only the system text is applied again. A relaunch that
+            // recovers its lost execution's transcript becomes one later
+            // (`recover_lost_execution`), which puts the prompt back as given.
             if self.composes_first_turn() {
                 if let Some(prompt) = config.prompt.take() {
                     config.prompt = Some(snapshot.compose_first_turn_for(self.agent, &prompt)?);
@@ -15094,6 +15128,7 @@ impl AgentStartArgs {
             .transpose()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         config = config.resumed_session_file(resume_session_file);
+        self.check_resume_recover_cwd()?; // `launch_transcript`
 
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
@@ -18722,6 +18757,11 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
+
         if let Err(error) = session.start().await {
             session.detach_sinks();
             drop(session);
@@ -19003,6 +19043,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -19011,6 +19054,8 @@ impl AgentStartArgs {
                 }
             }
         };
+
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
@@ -20349,15 +20394,14 @@ impl AgentStartArgs {
             // credentials; richer credential discovery (file + IMDS)
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
-                use ah_cloud_vm::aws::AwsEc2Orchestrator;
                 // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
                 let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
-                let orch =
-                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "AWS EC2 orchestrator failed to initialize: {}. \
                          Provide credentials through AWS_ACCESS_KEY_ID + \
@@ -22327,6 +22371,14 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 // Stored-account projection for `--home-isolation host` launches (HL5).
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
+
+// A relaunch's lost-execution recovery and the launch transcript's attribution.
+#[path = "start_launch_transcript.rs"]
+mod launch_transcript;
+
+// The Extension selection a Direct API `agent start` delivers to its server.
+#[path = "start_direct_remote_extensions.rs"]
+mod direct_remote_extensions;
 
 #[cfg(test)]
 #[path = "start_tests.rs"]

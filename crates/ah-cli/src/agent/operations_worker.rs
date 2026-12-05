@@ -587,6 +587,14 @@ struct PreparedCreate {
     tags: BTreeMap<String, String>,
     token: String,
     region: Option<String>,
+    /// The session the lease names; an AWS launch's STS session is named
+    /// after it ([`aws_adapter_for_launch`]).
+    session_id: Option<String>,
+    /// The session's lifetime deadline (the lease's `expires_at`, as the
+    /// launcher recorded it); `None` when it named none. An AWS launch tags
+    /// what it creates with it, clamped to `limits.max_deadline`
+    /// ([`aws_adapter_for_launch`]).
+    deadline: Option<String>,
 }
 
 /// Check a claimed create against its lease and gather its provider call's
@@ -698,6 +706,8 @@ async fn prepare_create(
         tags,
         token,
         region: lease.region.clone(),
+        session_id: lease.session_id.clone(),
+        deadline: lease.expires_at.clone(),
     })
 }
 
@@ -713,6 +723,8 @@ impl PreparedCreate {
             tags,
             token,
             region,
+            session_id,
+            deadline,
         } = self;
         tokio::task::spawn_blocking(move || {
             let opts = VmCreateOptions {
@@ -729,15 +741,24 @@ impl PreparedCreate {
             // by the session image lookup (CVA-AREQ3); every other adapter
             // creates as it always has.
             let created = match adapter.as_aws_ec2() {
-                Some(aws) => create_aws_session(
-                    aws,
-                    region.as_deref(),
-                    &lease_id,
-                    opts,
-                    &payload,
-                    &tags,
-                    &token,
-                ),
+                // The daemon shares one adapter between launches; this
+                // launch mints its own session, named after its session and
+                // narrowed to its run (AWC-AREQ2).
+                Some(aws) => parse_launch_deadline(deadline.as_deref())
+                    .and_then(|deadline| {
+                        aws_adapter_for_launch(aws, &lease_id, session_id.as_deref(), deadline)
+                    })
+                    .and_then(|launch| {
+                        create_aws_session(
+                            launch.as_ref().unwrap_or(aws),
+                            region.as_deref(),
+                            &lease_id,
+                            opts,
+                            &payload,
+                            &tags,
+                            &token,
+                        )
+                    }),
                 None => adapter.create_vm_with_idempotency(&opts, &payload, &tags, &token),
             };
             match created {
@@ -867,7 +888,22 @@ async fn process_delete(
     }
     let adapter_for_blocking = adapter.clone();
     let vm_for_blocking = vm_id.clone();
+    let lease_for_blocking = lease_id.clone();
+    let session_id = lease.session_id.clone();
     let confirmed = tokio::task::spawn_blocking(move || -> Result<bool, VmError> {
+        // An AWS teardown is part of its launch: it runs under the launch's
+        // own session, narrowed to the launch's run (AWC-AREQ2).
+        let aws_launch = match adapter_for_blocking.as_aws_ec2() {
+            // A teardown creates nothing, so it names no deadline.
+            Some(aws) => {
+                aws_adapter_for_launch(aws, &lease_for_blocking, session_id.as_deref(), None)?
+            }
+            None => None,
+        };
+        let adapter_for_blocking: &dyn CloudOrchestrator = match &aws_launch {
+            Some(aws) => aws,
+            None => adapter_for_blocking.as_ref(),
+        };
         match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
             Ok(()) | Err(VmError::NotFound(_)) => {}
             Err(VmError::StateUnknown(m)) => return Err(VmError::StateUnknown(m)),
@@ -965,6 +1001,69 @@ fn plain_base_ssh_port() -> u16 {
         .and_then(|port| port.trim().parse().ok())
         .filter(|port| *port != 0)
         .unwrap_or(22)
+}
+
+/// The shared AWS adapter narrowed to one launch
+/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::for_launch`]): the run id is the
+/// launch's instance lease id, stable across a retried create, and the STS
+/// session is named after the session the lease records
+/// (`specs/Cloud-VM-AWS-Account-Contract.md`, "The minted session").
+/// `None` when the adapter mints no session (the legacy credential chain):
+/// the shared adapter is then used as it is. Either way the launch's log
+/// names the resolved credential source, `legacy-ambient (not
+/// contract-conformant)` for a host with no `[cloud.aws.credential]` table
+/// and no vault credential.
+///
+/// `session_deadline` is the session's **lifetime** deadline (the REST
+/// launch sets it to the launch plus the deployment's maximum session
+/// lifetime, 24 hours by default, already clamped to `limits.max_deadline`
+/// for an adapter that mints sessions; the lease records it as
+/// `expires_at`). It is not a deadline a caller requested, so it is never
+/// refused, and the clamp here is a defence in depth: what the
+/// launch creates carries the earlier of it and now plus
+/// `limits.max_deadline` in its `ah:deadline` tag (AWC-AREQ4, AWC-AREQ5 L5),
+/// and the launch log names a clamp with both values
+/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::with_session_deadline`]). A
+/// launch with none takes now plus `limits.max_deadline`, also logged. No
+/// caller requests an explicit deadline today; one would go through
+/// [`ah_cloud_vm::aws::AwsEc2Orchestrator::with_deadline`], which refuses a
+/// deadline over the cap. The legacy chain tags nothing and checks no cap.
+pub(crate) fn aws_adapter_for_launch(
+    aws: &ah_cloud_vm::aws::AwsEc2Orchestrator,
+    lease_id: &str,
+    session_id: Option<&str>,
+    session_deadline: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<ah_cloud_vm::aws::AwsEc2Orchestrator>, VmError> {
+    aws.log_credential_source(Some(lease_id));
+    if !aws.mints_sessions() {
+        return Ok(None);
+    }
+    let context = ah_cloud_vm::aws_session::AwsSessionContext::for_launch(lease_id, session_id)
+        .map_err(|e| VmError::OperationFailed(format!("aws launch context: {e}")))?;
+    let launch = aws.for_launch(context)?;
+    Ok(Some(match session_deadline {
+        Some(deadline) => launch.with_session_deadline(deadline),
+        None => launch,
+    }))
+}
+
+/// The lease's `expires_at` (RFC 3339, as `ah_local_db` writes it) as the
+/// session's lifetime deadline. A value that does not parse fails the create
+/// rather than launching an instance without its deadline.
+fn parse_launch_deadline(
+    expires_at: Option<&str>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, VmError> {
+    expires_at
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .map(|at| at.with_timezone(&chrono::Utc))
+                .map_err(|e| {
+                    VmError::OperationFailed(format!(
+                        "the lease's deadline `{value}` is not RFC 3339: {e}"
+                    ))
+                })
+        })
+        .transpose()
 }
 
 /// Create an AWS session's instance (CVA-AREQ3; `specs/Cloud-VM-Adapters.md`
@@ -1135,7 +1234,18 @@ pub fn spawn_operations_worker(
 
 #[cfg(test)]
 mod tests {
-    use super::vm_name_for_lease;
+    //! Mocks: `aws_adapter_for_launch_names_and_narrows_the_session_by_the_lease`
+    //! answers STS and EC2 from `ah_cloud_vm::mock_http` endpoints, because
+    //! AWS has no local mode for either (AWC-AREQ10); the endpoints only
+    //! record and answer, and the adapter, the minter and the session policy
+    //! are the production code. The STS signing and the session's narrowing
+    //! are verified against stricter recording endpoints in
+    //! `crates/ah-cloud-vm/tests/aws_awp1_resolver.rs`.
+
+    use super::{
+        Arc, BTreeMap, CloudOrchestrator, CreateOutcome, PreparedCreate, aws_adapter_for_launch,
+        build_bootstrap_payload, parse_launch_deadline, vm_name_for_lease,
+    };
     use ah_local_db::{DesiredState, InstanceLease, LeaseKind, LeaseState};
 
     fn lease(session_id: Option<&str>, attributes: Option<&str>) -> InstanceLease {
@@ -1233,5 +1343,382 @@ mod tests {
             renewal_permit(&budget, wait).await,
             Ok(RenewalPermit::Share(_))
         ));
+    }
+
+    /// The operations worker narrows the daemon's shared AWS adapter to each
+    /// launch: the STS session is named after the lease's session and its
+    /// policy narrows to the lease id as the run, while an adapter on the
+    /// legacy chain is used as it is. A lease with no session names the
+    /// session after the lease.
+    #[test]
+    fn aws_adapter_for_launch_names_and_narrows_the_session_by_the_lease() {
+        use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+        use ah_cloud_vm::aws_session::{
+            AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+        };
+        use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+        use ah_vm::VmOrchestrator;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let token_file = temp.path().join("oidc-token");
+        std::fs::write(&token_file, "worker-oidc-token").unwrap();
+        let sts = MockServer::start();
+        sts.route(Method::Post, "/", |req| {
+            let n = req.body.len();
+            CannedResponse::ok_xml(format!(
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+                 <Credentials><AccessKeyId>ASIAWORKER{n:010}</AccessKeyId>\
+                 <SecretAccessKey>worker-session-secret</SecretAccessKey>\
+                 <SessionToken>worker-session-token</SessionToken>\
+                 <Expiration>{}</Expiration></Credentials>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ))
+        });
+        let ec2 = MockServer::start();
+        ec2.route(Method::Post, "/", |_| {
+            CannedResponse::ok_xml(
+                "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
+            )
+        });
+        let shared = AwsEc2Orchestrator::from_session_credentials(
+            AwsEnvironment {
+                endpoint_sts: Some(sts.base_url.clone()),
+                region: Some("us-east-1".to_string()),
+                ..AwsEnvironment::default()
+            },
+            AwsEc2Config {
+                endpoint_override: Some(ec2.base_url.clone()),
+                credential: AwsCredentialConfig {
+                    selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
+                    role_arn: Some("arn:aws:iam::123456789012:role/ah-provisioner".to_string()),
+                    web_identity: WebIdentityConfig {
+                        token_file: Some(token_file),
+                        role_arn: None,
+                    },
+                    ..AwsCredentialConfig::default()
+                },
+                ..AwsEc2Config::default()
+            },
+            None,
+        )
+        .expect("the shared adapter");
+        // The launch log names the configured source.
+        assert_eq!(
+            shared.credential_source().map(|s| s.label()),
+            Some("web-identity")
+        );
+
+        for (lease_id, session_id, name) in [
+            ("lease-jti-one", Some("vm-session-one"), "ah-vm-session-one"),
+            ("lease-jti-two", None, "ah-lease-jti-two"),
+        ] {
+            let before = sts.captured().len();
+            let launch = aws_adapter_for_launch(&shared, lease_id, session_id, None)
+                .expect("the launch context is valid")
+                .expect("a minting adapter is narrowed to the launch");
+            let probe = launch.get_vm(&"i-0worker".to_string());
+            assert!(
+                !probe.as_ref().is_err_and(|e| e.to_string().contains("aws creds")),
+                "{probe:?}"
+            );
+            let captured = sts.captured();
+            assert_eq!(captured.len(), before + 1, "one session for this launch");
+            let form: std::collections::BTreeMap<String, String> =
+                url::form_urlencoded::parse(&captured[before].body).into_owned().collect();
+            assert_eq!(form.get("RoleSessionName").map(String::as_str), Some(name));
+            let policy: serde_json::Value =
+                serde_json::from_str(form.get("Policy").expect("a session policy")).unwrap();
+            assert_eq!(
+                policy["Statement"][0]["Condition"]["StringEquals"]["aws:RequestTag/ah:run"],
+                lease_id,
+                "narrowed to the lease's run"
+            );
+        }
+
+        // An adapter that mints no session (fixed credentials, as the legacy
+        // chain's) has nothing to narrow, and is used as it is.
+        let legacy = AwsEc2Orchestrator::new(
+            ah_cloud_vm::aws::AwsCredentials {
+                access_key_id: "AKIAWORKERLEGACY0001".to_string(),
+                secret_access_key: "worker-legacy-secret".to_string(),
+                session_token: None,
+                region: "us-east-1".to_string(),
+                expiration: None,
+            },
+            AwsEc2Config::default(),
+        )
+        .unwrap();
+        assert!(!legacy.mints_sessions());
+        assert!(aws_adapter_for_launch(&legacy, "lease-jti-one", None, None).unwrap().is_none());
+
+        // The requested deadline: within `limits.max_deadline` it is kept for
+        // the launch's tags. It is a session lifetime, not a requested
+        // deadline, so beyond the cap it is clamped, never refused, and
+        // building the launch's adapter makes no STS or EC2 call either way.
+        let within = chrono::Utc::now() + chrono::Duration::hours(1);
+        let launch = aws_adapter_for_launch(&shared, "lease-jti-three", None, Some(within))
+            .unwrap()
+            .unwrap();
+        assert_eq!(launch.session_deadline(), Some(within));
+        assert_eq!(
+            launch.deadline(),
+            None,
+            "a session lifetime is not a request"
+        );
+        let (sts_before, ec2_before) = (sts.captured().len(), ec2.captured().len());
+        let beyond = chrono::Utc::now() + chrono::Duration::hours(5);
+        let clamped = aws_adapter_for_launch(&shared, "lease-jti-four", None, Some(beyond))
+            .expect("a lifetime beyond the four-hour cap is clamped, not refused")
+            .expect("a minting adapter is narrowed to the launch");
+        assert_eq!(clamped.session_deadline(), Some(beyond));
+        assert_eq!(
+            (sts.captured().len(), ec2.captured().len()),
+            (sts_before, ec2_before)
+        );
+        assert!(parse_launch_deadline(Some("not a time")).is_err());
+        assert_eq!(
+            parse_launch_deadline(Some("2026-12-03T10:00:00.000Z")).unwrap(),
+            Some("2026-12-03T10:00:00Z".parse().unwrap())
+        );
+    }
+
+    /// Captures what `tracing` writes, process-wide: the worker's create runs
+    /// on a blocking-pool thread, so a thread-local subscriber would miss it.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl Capture {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    /// The defect the 2026-12-03 review found: the REST launch always sets
+    /// the session's lifetime deadline (its launch plus the maximum session
+    /// lifetime, 24 hours by default), the lease records it, and the worker
+    /// passed it to the AWS adapter as a requested deadline, which the
+    /// four-hour cap refused, so every conformant AWS launch failed on the
+    /// default configuration. Through the worker's real create
+    /// (`PreparedCreate::run`, `create_aws_session`, the session image path)
+    /// with a lease that carries now plus 24 hours, the launch proceeds and
+    /// every resource of its `RunInstances` carries `ah:deadline` = the
+    /// request time plus `limits.max_deadline`, and the log names the clamp
+    /// with both values. Negative control: a one-hour lifetime is used as it
+    /// is, with no clamp logged.
+    ///
+    /// Mocks: STS and EC2 are recording `MockServer`s (AWS has no local
+    /// mode); the minted-session adapter, the worker's create and the tagging
+    /// are the production code. Falsifying mutation (milestone file): passing
+    /// the lifetime to `with_deadline` (the refusing API) turns it red.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aws_worker_launch_clamps_a_session_lifetime_deadline_to_the_cap() {
+        use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+        use ah_cloud_vm::aws_session::{
+            AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+        };
+        use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+
+        let capture = Capture::default();
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(capture.clone())
+                .finish(),
+        )
+        .expect("nextest runs each test in its own process");
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let token_file = temp.path().join("oidc-token");
+        std::fs::write(&token_file, "worker-oidc-token").unwrap();
+        let sts = MockServer::start();
+        sts.route(Method::Post, "/", |req| {
+            let n = req.body.len();
+            CannedResponse::ok_xml(format!(
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+                 <Credentials><AccessKeyId>ASIACLAMP{n:011}</AccessKeyId>\
+                 <SecretAccessKey>clamp-session-secret</SecretAccessKey>\
+                 <SessionToken>clamp-session-token</SessionToken>\
+                 <Expiration>{}</Expiration></Credentials>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ))
+        });
+        let ec2 = MockServer::start();
+        ec2.route(Method::Post, "/", |req| {
+            if String::from_utf8_lossy(&req.body).contains("Action=RunInstances") {
+                CannedResponse::ok_xml(
+                    "<RunInstancesResponse><instancesSet><item>\
+                     <instanceId>i-0clamped</instanceId>\
+                     <instanceState><code>0</code><name>pending</name></instanceState>\
+                     </item></instancesSet></RunInstancesResponse>",
+                )
+            } else {
+                CannedResponse::ok_xml(
+                    "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
+                )
+            }
+        });
+        // The adapter holds a blocking HTTP client, which owns a runtime of
+        // its own: it is built off the async runtime and wrapped as the
+        // daemon wraps it, so neither its construction nor its drop happens
+        // in an async context.
+        let (sts_url, ec2_url) = (sts.base_url.clone(), ec2.base_url.clone());
+        let shared: Arc<dyn CloudOrchestrator> = tokio::task::spawn_blocking(move || {
+            crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator(
+                AwsEc2Orchestrator::from_session_credentials(
+                    AwsEnvironment {
+                        endpoint_sts: Some(sts_url),
+                        region: Some("us-east-1".to_string()),
+                        ..AwsEnvironment::default()
+                    },
+                    AwsEc2Config {
+                        endpoint_override: Some(ec2_url),
+                        credential: AwsCredentialConfig {
+                            selection: CredentialSelection::Session(
+                                AwsCredentialSource::WebIdentity,
+                            ),
+                            role_arn: Some(
+                                "arn:aws:iam::123456789012:role/ah-provisioner".to_string(),
+                            ),
+                            web_identity: WebIdentityConfig {
+                                token_file: Some(token_file),
+                                role_arn: None,
+                            },
+                            ..AwsCredentialConfig::default()
+                        },
+                        ..AwsEc2Config::default()
+                    },
+                    None,
+                )
+                .expect("the shared adapter"),
+            )
+        })
+        .await
+        .expect("build the adapter");
+
+        let cap = chrono::Duration::hours(4);
+        let clamp_lines = |text: &str| text.matches("is clamped to the request time").count();
+        // One worker create whose lease carries `lifetime` from now, as the
+        // REST launch records it; the `ah:deadline` values of its
+        // `RunInstances` and the request-time window.
+        let create = |lifetime: chrono::Duration, lease: &'static str| {
+            let shared = shared.clone();
+            let ec2_before = ec2.captured().len();
+            async move {
+                let expires_at = ah_local_db::unix_to_lease_timestamp(
+                    (chrono::Utc::now() + lifetime).timestamp(),
+                );
+                let before = chrono::Utc::now();
+                let outcome = PreparedCreate {
+                    lease_id: lease.to_string(),
+                    adapter: shared,
+                    vm_name: format!("vm-{lease}"),
+                    base_image: "ami-0clamp".to_string(),
+                    payload: build_bootstrap_payload(&format!("vm-{lease}"), "org-clamp"),
+                    tags: BTreeMap::new(),
+                    token: format!("token-{lease}"),
+                    region: None,
+                    session_id: Some(format!("session-{lease}")),
+                    deadline: Some(expires_at.clone()),
+                }
+                .run()
+                .await;
+                let after = chrono::Utc::now();
+                (outcome, expires_at, before, after, ec2_before)
+            }
+        };
+        let deadlines_since = |from: usize| -> Vec<String> {
+            ec2.captured()[from..]
+                .iter()
+                .map(|r| -> BTreeMap<String, String> {
+                    url::form_urlencoded::parse(&r.body).into_owned().collect()
+                })
+                .filter(|f| f.get("Action").map(String::as_str) == Some("RunInstances"))
+                .flat_map(|f| {
+                    let keys: Vec<String> = f
+                        .iter()
+                        .filter(|(k, v)| k.ends_with(".Key") && v.as_str() == "ah:deadline")
+                        .map(|(k, _)| k.trim_end_matches(".Key").to_string())
+                        .collect();
+                    keys.into_iter()
+                        .map(|k| f.get(&format!("{k}.Value")).cloned().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        // The REST launch's default: a 24-hour lifetime.
+        let (outcome, expires_at, before, after, from) =
+            create(chrono::Duration::hours(24), "lease-clamp-24h").await;
+        match outcome {
+            CreateOutcome::Created(id) => assert_eq!(id, "i-0clamped"),
+            CreateOutcome::Uncertain(e) | CreateOutcome::Failed(e) => {
+                panic!("a 24-hour session lifetime must not fail the launch: {e}")
+            }
+        }
+        let deadlines = deadlines_since(from);
+        // Vacuity guard: the endpoint recorded one RunInstances tagging its
+        // instance, volume and network interface.
+        assert_eq!(deadlines.len(), 3, "{deadlines:?}");
+        assert!(
+            deadlines.iter().all(|d| d == &deadlines[0]),
+            "{deadlines:?}"
+        );
+        let tagged: chrono::DateTime<chrono::Utc> = deadlines[0].parse().unwrap();
+        let low: chrono::DateTime<chrono::Utc> =
+            (before + cap).format("%Y-%m-%dT%H:%M:%SZ").to_string().parse().unwrap();
+        assert!(
+            low <= tagged && tagged <= after + cap,
+            "{tagged} is the request time plus the cap, not the lifetime {expires_at}"
+        );
+        let log = capture.text();
+        assert_eq!(clamp_lines(&log), 1, "the clamp is logged: {log}");
+        let lifetime: chrono::DateTime<chrono::Utc> =
+            chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap().into();
+        assert!(
+            log.contains(&lifetime.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                && log.contains(&deadlines[0]),
+            "the clamp names both values: {log}"
+        );
+
+        // Negative control: a lifetime under the cap is the deadline as it is.
+        let (outcome, expires_at, _, _, from) =
+            create(chrono::Duration::hours(1), "lease-clamp-1h").await;
+        assert!(matches!(outcome, CreateOutcome::Created(_)));
+        let deadlines = deadlines_since(from);
+        assert_eq!(deadlines.len(), 3, "{deadlines:?}");
+        let lifetime: chrono::DateTime<chrono::Utc> =
+            chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap().into();
+        let expected = lifetime.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        assert!(
+            deadlines.iter().all(|d| d == &expected),
+            "{deadlines:?} vs {expected}"
+        );
+        assert_eq!(
+            clamp_lines(&capture.text()),
+            1,
+            "no clamp for a lifetime under the cap"
+        );
     }
 }

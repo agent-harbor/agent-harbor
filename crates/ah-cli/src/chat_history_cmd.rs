@@ -36,7 +36,7 @@ use crate::cloud_coding::{self, ChatService};
     # List stored human conversations in the encrypted store
     ah chat-history list
 
-    # Search encrypted conversations using the two-tier HMAC blind index + BM25 ranker
+    # Search encrypted conversations (FTS5 inside the encrypted database, BM25 ranking)
     ah chat-history search "Rust async trait"
 
     # Show a specific decrypted conversation transcript
@@ -66,7 +66,7 @@ pub enum ChatHistoryCommands {
     Backfill(ChatHistoryBackfillArgs),
     /// List encrypted chat or coding sessions stored in the local database.
     List(ChatHistoryListArgs),
-    /// Search encrypted chat and coding sessions via the HMAC blind index and BM25 ranker.
+    /// Search encrypted chat and coding sessions: FTS5 inside the encrypted database, ranked by BM25.
     Search(ChatHistorySearchArgs),
     /// Decrypt and display the full transcript of a stored session.
     Show(ChatHistoryShowArgs),
@@ -1684,7 +1684,8 @@ pub async fn execute_backfill(
         }
     }
 
-    // Refresh the warm encrypted BM25 FTS snapshot if any sessions were synced.
+    // The sessions search covers (no store keeps a snapshot since SDS30; the
+    // JSON key keeps its name).
     let fts_docs = store.save_fts_snapshot("latest").await.unwrap_or(0);
 
     if args.json {

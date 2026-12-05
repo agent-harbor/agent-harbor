@@ -183,7 +183,7 @@
     - [X] The prepared opening's hub side (call-demo question 17, A2, approved 2026-11-28 by ZK): =warming.opening= becomes the ring's =openingReady=; the hub measures =first_audio= (the answer sent to the engine, to its first audio relayed to the surface) with =prepared=, as a =timing= event of the call
     - [X] When a call starts ringing, the hub asks the engine to prepare it (brief, talker): the preparing/ready state is relayed on the ring (=ring_updated=)
     - [X] On the answer, the call's media socket (=GET /api/v1/voice/calls/{id}/media=) is relayed both ways, and the engine's events become the call's SSE stream
-    - [ ] The engine endpoint in the conductor (=GET /engine/calls/{call_id}=), a mode beside the labs page's whose protocol is unchanged: built and owned by call-demo (2026-11-27), from call-surfaces' reference draft and contract tests (=tests/test_engine_server.py=), reviewed by call-surfaces
+    - [X] The engine endpoint in the conductor (=GET /engine/calls/{call_id}=), a mode beside the labs page's whose protocol is unchanged: built and owned by call-demo (2026-11-27), from call-surfaces' reference draft and contract tests (=tests/test_engine_server.py=), reviewed by call-surfaces; built by call-demo (b52e0f6616, 2026-11-30), its summary-less prepare fixed (19dbf2dfb2, 2026-12-01) and its hang-up given the hub's reason (5a577665c8, 2026-12-02)
     - [X] The hub side, against a scripted engine (=tests/voice_engine_bridge.rs=): prepare with the brief, summary, identifiers and no audio kept; the engine's readiness on the ring; the call bound at the answer; the media socket; the events; hang-up; a bearer token from =AH_VOICE_ENGINE_TOKEN= (call-surfaces question 3)
 
 *** Verification
@@ -207,8 +207,8 @@
       description: With the engine unreachable the call still rings with =engineReady= false, and an answered call ends at once as =engine_unavailable=
       status: passing
     - test_name: vcp_m1b_engine_bridge_against_the_conductor
-      description: Against call-demo's endpoint with the fake talker and =say -o= WAV input: the opening line arrives as audio frames, the transcript and assistant events arrive in order, hang-up ends both sides with =user_requested=
-      status: pending
+      description: The hub against the real conductor (=call_server.py --engine=) with its default cascade talker on call-demo's local stubs and a test token (=tests/voice_engine_conductor.rs=, =tests/support/conductor_engine.py=; ignored by default, run with =--run-ignored only=): a call request without a summary is prepared (engineReady, openingReady); the answer's opening arrives as 20 ms audio frames and as the transcript; hang-up ends the call as =user_requested=
+      status: passing
 
 ** VCP-M1c: The ring in the WebUI
    :PROPERTIES:
@@ -219,9 +219,9 @@
 
 *** Deliverables
     - [X] Storybook stories first (the operator's rule; agent-upgrades, 2026-11-27): the ring toast, urgent and call request, ringing, answered elsewhere, missed and microphone blocked, in the TaskDetails page stories (=Pages/TaskDetails/Ring*=, and =Calls/Ring toast=), before any app code
-    - [ ] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's services (=createBrowserCallsServices=) together with the call's page (VCP-M1d), since an answer opens the microphone and must have a page to take the call
-    - [ ] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification
-    - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=
+    - [X] The ring toast in the app shell (WCALL-AREQ1), from the ring stream, on every page. =AppShellView= rings from the calls services it is given, on pages with the shell's bar and with their own (=app-shell-rings.test.tsx=); the live shell passes the browser's ring and answered-call services (=components/calls/live-services.ts=), and an answer opens the call in the shell (VCP-M1d)
+    - [X] One ring across tabs and devices (WCALL-AREQ2): one tab per browser plays the tone and shows the system notification. The tabs agree over a =BroadcastChannel= that the one focused last leads (=lib/voice/calls/ring-tab-leader.ts=; a silent tab drops out after 15 s); the leader plays a Web Audio tone and shows a notification per ring when the permission is granted (=ring-alert.ts=, =ring-alert-browser.ts=); the live shell starts it, stories and tests pass none (=ring-tab-leader.test.ts=, =ring-alert.test.ts=, =app-shell-rings.test.tsx=
+    - [ ] Permissions (WCALL-AREQ3), and Answer from a notification through =/calls/{id}?answer=1=. Done: the microphone asked on Answer, a denied one leaving the ring with the blocked notice (=rings.ts=); system notifications asked only from Settings → Calls' Turn on (=lib/voice/calls/notify-permission.ts=, =components/settings/CallsSettings.tsx=) and raised only while the page is hidden (=ring-alert.ts=). Answer from a notification waits for =/calls/{id}= (WCALL-AREQ7, VCP-M1e)
     - [X] The product =IncomingCall= in =components/calls/=, its props a superset of the labs component's; the toast wraps it
     - [X] The rest-client methods for the rings (=js-libs/rest-client=, =voice-rings.ts=), and the WebUI's production calls services (=lib/voice/calls/api-services.ts=)
 
@@ -244,10 +244,11 @@
    :END:
 
 *** Deliverables
-    - [ ] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Done over the call's ViewModel (=lib/voice/calls/call.ts=): all but the activation mode, which comes with the media socket
+    - [X] The call panel (WCALL-AREQ4): state, microphone, activation mode, brief, transcript apart from the assistant's activity, read-back and decisions, Hang up. Over the call's ViewModel (=lib/voice/calls/call.ts=); the activation mode (open microphone, click-to-talk, hold-to-talk, Voice-Activation.md's names; remembered per browser) in =lib/voice/calls/activation.ts=
     - [ ] The product =CallPanel= in =components/calls/=, its props a superset of the labs component's. Built over the call ViewModel rather than the labs component's flat props; the labs page reaches it in VCP-M1h by feeding the same ViewModel from its conductor socket
     - [ ] Storybook stories first: the call bar above the status bar and the call panel in each call state, in the TaskDetails page stories, before any app code. The panel's states and the bar are in =Calls/Call panel=; the bar in the TaskDetails page's bottom band follows with the shell's placement
-    - [ ] The call bar: the call continues across in-app navigation
+    - [X] The call bar: the call continues across in-app navigation. The shell holds the answered call (=ActiveCall=), its panel at the right and its bar, so a page change keeps it; the bar is a row of the shell's bottom band above the status bar (=AppFrame='s band). The open panel takes the place of a right sidebar the page shows, the shell's or the page's own (=RightSidebarSlot= in the shared shell, which keeps the sidebar's contents loaded), and is an overlay at the right otherwise (=app-shell-rings.test.tsx=, =right-sidebar-slot.test.tsx=)
+    - [X] The call's media on the surface that answered: the microphone up as 16 kHz PCM16 frames and the talker's 24 kHz audio down, over =GET …/media?surface==; muting; the answer's microphone released once the media has its own; the media closed when the call ends (=lib/voice/calls/media.ts=, =answered.ts=; =media.test.ts=, =answered.test.ts=, =active-call.test.tsx=)
     - [X] The developer view of per-turn timings, off by default (=showTimings=)
 
 *** Verification

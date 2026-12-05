@@ -35,5 +35,9 @@ export const INITIATIVES_SHOWN = 12;
 /** Q18 (a): History is a collapsed group at the bottom of the tree. */
 export const HISTORY_IN_TREE = true;
 
-/** How often the tree and an open conversation are re-read until a stream exists. */
+/**
+ * How often an open conversation is re-read until a stream exists. The
+ * sidebar's tree no longer polls at this rate: its sessions follow the
+ * session-lifecycle feed and the rest polls at `POLL_IDLE_MS` (OBS-M16).
+ */
 export const HOME_POLL_MS = 5_000;

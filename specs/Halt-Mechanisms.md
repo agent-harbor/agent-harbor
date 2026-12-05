@@ -185,8 +185,9 @@ ran out halts for exactly this reason.
 ## What the silence classes are, and why they are not entries
 
 [Halt-Discovery.md § Session silence detection](Halt-Discovery.md) classifies
-a silent session into `awaiting_upstream`, `awaiting_tool`, `error_returned`
-or `turn_ended`. Those four look like they belong here and must not be added:
+a silent session into one of its silence classes (`awaiting_tool`,
+`turn_ended` and the others listed there). Those classes look like they
+belong here and must not be added:
 
 A silence class is **what the detector that found the halt could see**, not
 what the halt is. The class comes from the last LLM exchange and is available

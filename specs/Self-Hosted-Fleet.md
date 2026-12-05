@@ -338,6 +338,31 @@ The operator bootstrap-token path is unchanged: a host enrolled by its
 operator with a one-time token uses the enrollment-daemon module's
 `enrollments` option (§3.2), not these options.
 
+##### Under a test run
+
+A test run's daemon reaches only servers on this host. Under a test run
+(`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a non-empty
+`AH_TEST_SUITE_RUN_ID`), a declaration (or a vault join) whose `url` is not
+on this host is an error on its row, not an entry: the daemon does not sign in
+to it and logs why. The fleet pass likewise skips a stored session for such a
+server, so it neither mints a self-enroll capability nor enrolls there. "On
+this host" means every address of the URL's host is a loopback address: an
+IP literal is checked as written, and a host name is resolved, so the
+stand-in names a test maps to loopback keep working, while a name that does
+not resolve is refused (`ah_rest_client::test_isolation::off_host_refusal`).
+The same check holds for the CLI's own commands and for every request: the
+CLI's server resolution (`ah login --server`, `--server <NAME|URL>` of every
+REST-backed command, the configured remote server) refuses such a server
+before it reads a credential, and the REST client refuses to send any request,
+or open a session-event stream, to one, with `RestClientError::RefusedUnderTest`
+naming the server. Every server a test uses is a stand-in on loopback; the
+rule holds whatever a test's environment or configuration says. It is the second guarantee beside the
+configuration loader's withholding of the host layers (Configuration.md
+§"Host layers under a test run"): on 2026-12-03 test daemons signed in to the
+production hub with the host's API key and asked it, hour after hour, to
+enroll the host's device
+(`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+
 #### 3.2.2 Declared vault-device enrollment through the per-user daemon
 
 ##### Authoritative Requirements
@@ -1153,6 +1178,21 @@ the operator's act (`push`, or the seal `mint`/`add`/`import` perform), and the
 daemon never starts fanning out a login that the sync policy or a proxy's
 custody keeps local.
 
+**What a pass pushes** (2026-12-01, OBS-M16). A sync pass, the daemon's or
+`ah credentials push`'s, uploads an object only when the platform does not
+hold it as it is here: it changed locally since the platform last confirmed
+it (the ledger's `synced_version`, set when a push is stored or a pull is
+installed, differs from its `version`, which every local write bumps), or the
+platform does not list it at all (one `GET /api/v1/vault/objects` per pass).
+A 409 fetches the platform's copy and resolves the conflict; when both copies
+open to the same plaintext, the client takes the platform's copy and version
+and pushes nothing. A ledger written before `synced_version` existed pushes
+each object once more, and that 409 settles it. Before this, every pass pushed
+every object at its local version, which the platform already held: each
+push was a 409 and a re-push at the next version, and every bump made the
+other hosts pull the object and bump it again (`PUT /api/v1/vault/objects/{id}`
+at 0.96/s on the fleet hub, 51 % of it 409).
+
 **Which server and credential** (decision, 2026-10-31). The pass syncs with
 the server and presents the credential that `ah credentials pull` without
 `--server` would: the configured server (`--remote-server`, `remote-server`,
@@ -1878,7 +1918,15 @@ values in memory. They are used in-process and never exported. So the agent has 
 in its environment nor the descriptor open. `ah agent record` runs its child on a PTY whose
 descriptors above stderr are closed, so for that one hop it serves the values once over a socket named by
 `AH_LAUNCH_SECRETS_SOCKET` (on Linux an abstract one, so nothing is left on disk; elsewhere in a fresh
-owner-only directory), refusing another user and closing after one read or two minutes. Environment-based unlock is unchanged for a person running
+owner-only directory), refusing another user and closing after one read or two minutes. A runner
+the daemon starts as a transient systemd user service of its own
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)) cannot inherit a
+descriptor from the daemon either, so the daemon serves it the values the same way, once, on that
+socket, whose address it hands the runner in the runner's environment file; the values themselves are
+never in the file or the unit's properties. _Amendment (Agent Session Supervision M4, 2026-12-03),
+approved by the operator on 2026-12-03: it extends the one-hop socket to a second hop, whose window lasts until the
+runner unit has started._
+Environment-based unlock is unchanged for a person running
 `ah agent start`. Not available on Windows, where a launch needing these values refuses at the
 unlock or the entitlement check.
 

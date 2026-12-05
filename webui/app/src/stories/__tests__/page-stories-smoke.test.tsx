@@ -13,7 +13,7 @@ import { cleanup, render } from '@solidjs/testing-library';
 import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
 import { MetaProvider } from '@solidjs/meta';
 import type { JSX } from 'solid-js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import * as accountLimits from '../pages/AccountLimits.stories';
 import * as admin from '../pages/Admin.stories';
@@ -21,6 +21,7 @@ import * as login from '../auth/LoginPage.stories';
 import * as resetPassword from '../auth/ResetPasswordPage.stories';
 import * as signup from '../auth/SignupPage.stories';
 import * as credentials from '../pages/Credentials.stories';
+import * as inbox from '../pages/Inbox.stories';
 import * as dataSourceAudit from '../pages/DataSourceAudit.stories';
 import * as marketplace from '../pages/Marketplace.stories';
 import * as onboarding from '../pages/Onboarding.stories';
@@ -31,10 +32,28 @@ import * as signIn from '../pages/SignIn.stories';
 import * as portal from '../pages/Portal.stories';
 import * as sharedSession from '../pages/SharedSession.stories';
 import * as chatHistory from '../pages/TaskDetailsChatHistory.stories';
+import * as taskDetailsQuestions from '../pages/TaskDetailsQuestions.stories';
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+// xterm (a question's embedded terminal) asks for the device pixel ratio's
+// media query, which jsdom lacks; as in task-details-stories-views.test.tsx.
+beforeAll(() => {
+  if (!window.matchMedia) {
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+  }
 });
 
 interface StoryLike {
@@ -56,6 +75,12 @@ const files: [string, Record<string, unknown>, string][] = [
   ['login', login, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['signup', signup, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
   ['reset password', resetPassword, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
+  // The inbox page (WINBOX-AREQ1): its list, or its loading, empty or error state.
+  [
+    'inbox',
+    inbox,
+    '[data-testid="inbox-page-list"], [data-testid="inbox-page-loading"], [data-testid="inbox-page-empty"], [data-testid="inbox-page-error"]',
+  ],
   ['marketplace', marketplace, '[role="tablist"]'],
   // The wizard (the platform's, or the contract's notice) or the upgrade card.
   ['onboarding', onboarding, 'h1, h2, [data-testid="platform-feature-unavailable"]'],
@@ -78,6 +103,8 @@ const files: [string, Record<string, unknown>, string][] = [
     '[data-testid="shared-session-view"], [data-testid="shared-session-missing"]',
   ],
   ['chat history', chatHistory, '[data-testid="chat-conversation-history-view"]'],
+  // The task page's questions, the Manager's included (TDP-AREQ22, TDP-AREQ26).
+  ['task details questions', taskDetailsQuestions, '[data-testid="feedback-requests"]'],
 ];
 
 describe('page stories run over their stand-ins', () => {

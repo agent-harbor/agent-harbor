@@ -768,6 +768,12 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::LoginRequest => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
+        // An AREQ approval does not stop the agent: like an async feedback
+        // request, it never hides a wait that does.
+        ah_inbox::InboxItemKind::AreqApproval => 0,
+        ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
+            3
+        }
     }
 }
 
@@ -815,6 +821,9 @@ pub struct InboxTracker {
     /// The drift repair and completeness count, refreshed off the request
     /// path (HHP-M3, [`crate::inbox_upkeep`]).
     upkeep: Arc<crate::inbox_upkeep::InboxUpkeep>,
+    /// The inbox cursors' moves, announced on the inbox streams of each
+    /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
+    cursor_moves: crate::inbox_cursors::CursorMoves,
 }
 
 /// A session's budget trip as the store published it.
@@ -946,6 +955,12 @@ impl InboxTracker {
     /// readers when it changes what a session waits on.
     pub fn change_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.changed)
+    }
+
+    /// The inbox cursors' moves (FES-M13): the cursor routes publish each
+    /// move, and every inbox stream follows its caller's.
+    pub fn cursor_moves(&self) -> &crate::inbox_cursors::CursorMoves {
+        &self.cursor_moves
     }
 
     /// Read each session's wait from its persisted row from now on
@@ -1155,17 +1170,24 @@ pub async fn inbox_for(
         ),
         None => (None, 0),
     };
+    let now_ms =
+        u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
     Ok(InboxResponse {
         items: ranked
             .items
             .into_iter()
-            .map(|(item, context)| wire_item(item, context))
+            .map(|(item, context)| {
+                let mut item = wire_item(item, context);
+                item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item
+            })
             .collect(),
         generated_at: ranked.now,
         next_change_at: ranked.next_change_at,
         degraded: Vec::new(),
         backfill,
         unknown,
+        cursor: None,
     })
 }
 
@@ -1721,6 +1743,9 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
+        ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
+        ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
+        ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
     }
 }
 
@@ -1729,6 +1754,30 @@ fn wire_reason(reason: ah_inbox::BoostReason) -> InboxBoostReason {
         ah_inbox::BoostReason::CacheWarm => InboxBoostReason::CacheWarm,
         ah_inbox::BoostReason::Recent => InboxBoostReason::Recent,
     }
+}
+
+/// The item's `managerComposing` (`specs/Inbox-Prioritization.md` § "Manager
+/// composing"): the claim a Manager holds on it in this server's claims,
+/// read from memory, so the polled read costs nothing more. A claim this
+/// server relayed to a direct session's origin is held there, and shows on
+/// the origin's inbox.
+fn manager_composing(
+    state: &AppState,
+    item_id: &str,
+    now_ms: u64,
+) -> Option<ah_rest_api_contract::InboxManagerComposing> {
+    let claim = state.config.inbox_claims.composing(item_id, now_ms)?;
+    let at = |ms: u64| {
+        i64::try_from(ms)
+            .ok()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+    };
+    Some(ah_rest_api_contract::InboxManagerComposing {
+        since: at(claim.taken_at_ms),
+        expires_at: at(claim.expires_at_ms),
+        claimant: claim.claimant,
+    })
 }
 
 /// The wire shape of a ranked item. The stake stays behind: it is in the
@@ -1767,6 +1816,12 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1780,6 +1835,9 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
+        InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
+        InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
+        InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
     }
 }
 
@@ -2399,6 +2457,7 @@ pub(crate) fn merge_fleet_inboxes(
         // is its own, and its items are listed as it serves them.
         backfill: local.backfill,
         unknown: local.unknown,
+        cursor: None,
     }
 }
 

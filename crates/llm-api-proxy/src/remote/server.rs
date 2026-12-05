@@ -961,6 +961,9 @@ impl RemoteProxyServer {
         &self,
         source: Arc<dyn ah_credentials::unspent_loss::LimitHistorySource>,
     ) -> bool {
+        // The exported loss counters count the windows that end from now on,
+        // starting at 0 (LOSS-AREQ7): this process starts counting here.
+        self.shared.loss.count_from(chrono::Utc::now().timestamp_millis());
         self.shared.loss.set_history_source(source)
     }
 

@@ -38,6 +38,7 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
+use ah_core::dashboard_wire::ViewerIntent;
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
     ManagerDecisionDelivery, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
@@ -79,9 +80,9 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         | DaemonChannelRequest::Files { .. }
         | DaemonChannelRequest::FileMetadata { .. }
         | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
-        DaemonChannelRequest::ClaimItem { .. } | DaemonChannelRequest::ReleaseClaim { .. } => {
-            DAEMON_CLAIM_ANSWER_TIMEOUT
-        }
+        DaemonChannelRequest::ClaimItem { .. }
+        | DaemonChannelRequest::ReleaseClaim { .. }
+        | DaemonChannelRequest::StopManager { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
     }
 }
@@ -191,6 +192,15 @@ pub enum DaemonChannelRequest {
         session_id: String,
         request: ManagerDecisionDelivery,
     },
+    /// A decided intent for the session, which the origin's daemon delivers to
+    /// the live viewers of the session through its viewer registry (the `any`
+    /// path, `specs/Intents.md` § Where the layer runs). The origin answers
+    /// `{"outcome": "delivered"}` or `{"outcome": "no-viewer"}`.
+    ViewerIntent {
+        id: String,
+        session_id: String,
+        intent: ViewerIntent,
+    },
     /// Claim, or renew, the item `item_id` of the session for `claimant`,
     /// answered by its origin as its own `POST
     /// /api/v1/inbox/items/{itemId}/claim` answers it for a local caller
@@ -214,6 +224,18 @@ pub enum DaemonChannelRequest {
         item_id: String,
         claimant: String,
     },
+    /// The user stops the Manager's activity on the item `item_id` of the
+    /// session, answered by its origin as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// (specs/REST-Service/API.md § Stop the Manager's activity on an
+    /// item): the origin, which holds the item's claims, ends the Manager's
+    /// claim and keeps the item for the operator, and never relays it
+    /// further. It gets the short [`DAEMON_CLAIM_ANSWER_TIMEOUT`].
+    StopManager {
+        id: String,
+        session_id: String,
+        item_id: String,
+    },
 }
 
 impl DaemonChannelRequest {
@@ -233,8 +255,10 @@ impl DaemonChannelRequest {
             | Self::SessionDeleted { session_id, .. }
             | Self::Prompt { session_id, .. }
             | Self::ManagerDecision { session_id, .. }
+            | Self::ViewerIntent { session_id, .. }
             | Self::ClaimItem { session_id, .. }
-            | Self::ReleaseClaim { session_id, .. } => Some(session_id),
+            | Self::ReleaseClaim { session_id, .. }
+            | Self::StopManager { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -612,6 +636,23 @@ impl DaemonChannels {
         .await
     }
 
+    /// Ask `device_id` to deliver the decided `intent` to the live viewers of
+    /// `session_id`, through the viewer registry of that machine's daemon.
+    pub async fn request_viewer_intent(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        intent: ViewerIntent,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ViewerIntent {
+            id,
+            session_id: session_id.to_string(),
+            intent,
+        })
+        .await
+    }
+
     /// Ask `device_id` to claim, or renew, the item `item_id` of its session
     /// `session_id` for `claimant`, as its own `POST
     /// /api/v1/inbox/items/{itemId}/claim` would.
@@ -648,6 +689,24 @@ impl DaemonChannels {
             session_id: session_id.to_string(),
             item_id: item_id.to_string(),
             claimant: claimant.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to stop the Manager's activity on the item `item_id`
+    /// of its session `session_id`, as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` would.
+    pub async fn request_stop_manager(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::StopManager {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
         })
         .await
     }
@@ -1214,6 +1273,30 @@ mod tests {
         }
     }
 
+    /// FM25 S7: the `stopManager` request kind carries the session and the
+    /// item under the spec's field names, round-trips and gets the short
+    /// claim answer timeout.
+    #[test]
+    fn the_stop_manager_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::StopManager {
+            id: "r".into(),
+            session_id: "s".into(),
+            item_id: "s@1793826000000".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "stopManager", "id": "r", "sessionId": "s",
+                "itemId": "s@1793826000000"})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(answer_timeout(&request), DAEMON_CLAIM_ANSWER_TIMEOUT);
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
+    }
+
     #[tokio::test]
     async fn file_requests_carry_their_path_and_query_and_get_their_answer() {
         let channels = Arc::new(DaemonChannels::default());
@@ -1614,5 +1697,30 @@ mod tests {
         ] {
             assert!(failed[0].contains(field), "{field} missing: {}", failed[0]);
         }
+    }
+}
+
+#[cfg(test)]
+mod viewer_intent_wire_tests {
+    use super::*;
+    use ah_core::dashboard_wire::ViewerPopup;
+
+    /// The `any` path's request is the daemon-channel kind `viewerIntent`
+    /// (specs/REST-Service/API.md), carrying its session and its intent.
+    #[test]
+    fn a_viewer_intent_request_is_the_viewer_intent_kind_for_its_session() {
+        let request = DaemonChannelRequest::ViewerIntent {
+            id: "r1".to_string(),
+            session_id: "s1".to_string(),
+            intent: ViewerIntent::Popup {
+                popup: ViewerPopup::Cost,
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["kind"], "viewerIntent");
+        assert_eq!(json["sessionId"], "s1");
+        let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.session_id(), Some("s1"));
     }
 }
