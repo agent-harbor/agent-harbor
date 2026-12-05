@@ -950,7 +950,7 @@ selects is taken, whether or not that action has an instruction; a
 A supervisor that lost its memory then reads the evidence behind a dormant,
 blocked, refused or fenced outcome as well as behind a resume.
 
-_Amendment (M3 closure, 2026-12-03), proposed for the operator's review:
+_Amendment (M3 closure, 2026-12-03), approved by the operator on 2026-12-05:
 the two classes above, their rows in the table, and the persistence rule._
 
 **Implementation.** The evidence classes and the classification are
