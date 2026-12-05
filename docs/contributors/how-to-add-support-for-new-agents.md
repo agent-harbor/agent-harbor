@@ -556,12 +556,27 @@ The session file watcher enables:
 
 #### Implement `SessionFileWatcher` trait
 
+The trait's documentation in `crates/ah-agents/src/session_watchers/mod.rs` is
+the lifecycle contract: `start` once, `start_at` with a byte offset only for an
+append-only file, `stop` then `stop_and_drain` to deliver what the watcher
+still holds, and `has_read_to_end` before a stop. The skeleton below follows
+the mechanism every watcher shares: the watch task reads a shared `running`
+flag and a shutdown channel, so both `stop` and dropping the watcher end it
+(`signal_watch_task_stop`). The watch loop resets its offset when the file
+shrinks, as the existing watchers do.
+
 ```rust
 pub struct YourAgentSessionWatcher {
     session_path: PathBuf,
-    parser: IncrementalJsonlParser,
-    running: bool,
-    offset: u64,
+    running: Arc<AtomicBool>,
+    offset: Arc<AtomicU64>,
+    shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for YourAgentSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
 }
 
 #[async_trait]
@@ -576,25 +591,36 @@ impl SessionFileWatcher for YourAgentSessionWatcher {
 
     async fn start(&mut self, start_from_end: bool)
         -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
-        // Create channel, spawn background task to watch file
-        // Events are sent through the channel as they're parsed
-        let (tx, rx) = mpsc::channel(100);
-        self.running = true;
-        // ... spawn watcher task that sends events to tx
-        Ok(rx)
+        if self.running.load(Ordering::Relaxed) {
+            return Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Watcher is already running",
+            )));
+        }
+        let (event_tx, event_rx) = mpsc::channel(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        self.running.store(true, Ordering::Relaxed);
+        self.shutdown_tx = Some(shutdown_tx);
+        // Spawn the watch loop with clones of `running` and `offset`, `event_tx`
+        // and `shutdown_rx`. It ends when `running` is false or `shutdown_rx`
+        // fires, and dropping `event_tx` then closes the channel.
+        Ok(event_rx)
     }
 
     async fn stop(&mut self) -> SessionWatcherResult<()> {
-        self.running = false;
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(()).await;
+        }
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running
+        self.running.load(Ordering::Relaxed)
     }
 
     fn current_offset(&self) -> u64 {
-        self.offset
+        self.offset.load(Ordering::Relaxed)
     }
 }
 
