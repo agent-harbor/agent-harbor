@@ -3105,9 +3105,15 @@ and `project_id` query filters.
   `reframes` naming it. The field is in the contract
   (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
   server fills it yet.
-- ☐ Proposed (2026-12-04, the inbox page's ended-turn card in WebUI-PRD.md; the field is in the contract, no
-  server fills it yet): `lastMessage`, on an `ended_turn` item, the agent's
-  last message of the turn, bounded, which the inbox page's card shows.
+- `lastMessage` (2026-12-04, the inbox page's ended-turn card in
+  WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
+  agent's last message of the turn (its thinking left out), kept to 2000
+  characters, then `…` where it was cut. User input or a resume starts a new
+  turn, so a turn with no message of its own has none; a message recorded
+  just after the turn's end still counts. A wait the server stored before has
+  it from its session's next turn end. For an ACP agent the message is the
+  last thought chunk the bridge received (`AgentThoughtChunk`), which may be
+  reasoning rather than what it said.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `managerComposing`: a Manager is composing an answer for the item now
