@@ -247,6 +247,28 @@ aws s3api put-bucket-lifecycle-configuration \
     --lifecycle-configuration file:///tmp/lifecycle.json
 ```
 
+The bucket holds every tenant's data, so it is reachable only by three
+identities, each with the least it needs:
+
+| Identity       | Used by                            | May                                                         |
+| -------------- | ---------------------------------- | ----------------------------------------------------------- |
+| Backup writer  | The backup CronJobs, WAL archiving | `s3:PutObject` and `s3:ListBucket` on the backup prefix     |
+| Restore reader | Restores and restore tests         | `s3:GetObject` and `s3:ListBucket` on the backup prefix     |
+| Bucket admin   | A person, for exceptional deletion | Deleting objects and versions; changing the bucket's policy |
+
+- The writer cannot delete a backup: retention of uploaded backups is the
+  lifecycle rule above, and `pg-backup.sh --retention-days` removes only
+  local backups. A leaked writer or application credential can add objects;
+  overwriting one leaves the earlier backup as a noncurrent version, which
+  the lifecycle rule keeps for its `NoncurrentDays`.
+- Restore tests run with the restore reader, never with the writer, so a
+  passing restore test also shows the backups are readable without the
+  writer's credentials.
+- The bucket blocks public access (`aws s3api put-public-access-block` with
+  all four settings on), and its policy refuses requests that are not over
+  TLS.
+- The admin identity's credentials are not given to any workload.
+
 ### 5. Update PostgreSQL ConfigMap for WAL Archiving
 
 ```bash
