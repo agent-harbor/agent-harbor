@@ -7,6 +7,7 @@
   :observed_in: the fleet hub (macbook-2012, 0.6.18-dev, hub-hff12); recorders on nixos-ci-bare-001, -002, -003 and arch; on bare-002 agent-harbor-cli 0.6.17 from the dotfiles pin 8e0aac4486c (contains c628f94e5b6, 759ce1a2707 and NI-M8)
   :area: crates/ah-tui/src/record.rs (=SessionStateFeed=), crates/ah-agents/src/session_watchers/recorder_ingest.rs, crates/ah-agent-activity/src/claude_ledger.rs
   :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 After sample (2026-12-04)]]
+  :owner: needs-input@agent-upgrades (nixos-ci-bare-002), assigned by fm-mgr 2026-12-05; the other two NI-M6 issues of 2026-12-04 stay with NI-M6's owner
   :END:
 
 * Observed
@@ -47,3 +48,80 @@
   - For 5b606d5b: compare the recorded-native-sessions entry with the
     transcript Claude Code writes, then replay it with
     =crates/ah-agent-activity/examples/replay_transcripts.rs=.
+
+* Findings (2026-12-05, the three bare-002 sessions)
+
+  Read-only: the recordings under the recorders' own =recordings/<id>/=
+  (their =session.activity.state= observations and ledger-line
+  projections), the transcripts the recorders hold open, and each sub-agent's
+  =.meta.json=. Each transcript was also replayed through the ledger up to
+  its capture time. No session was touched. The recorders on bare-002 had
+  their agent's main transcript open, so none had failed closed (the cause
+  fixed by 45ac9ee5b9 does not explain these three).
+
+  - 1819cd0d (=tui-open-tools=): the recorder was right and the hub was not.
+    Its Monitor started at 10:28:16Z; the recording holds its ledger line and
+    =waiting_on_background= with =watchers: 1= from 10:28:18Z on (again at
+    10:34:01Z and 10:40:04Z), and the replay agrees. The hub showed
+    =waiting_on_operator=, every count 0, at 10:43:15Z. The miss is between
+    the recorder and the hub's projection (the recording the origin uploads,
+    or the registration), not in the ledger.
+    This part is with hub-perf (routed by fm-mgr, 2026-12-05).
+  - 5b606d5b (=sup-core=): the recorder agrees with the transcripts. Its three
+    background sub-agents of 2026-12-03/04 each have a completion
+    notification (the last at 02:21:07Z) and =finished: true= in their
+    =.meta.json=, and no sub-agent transcript was written after that. The
+    recorder published =waiting_on_operator=, every count 0, from 09:46:20Z
+    until 10:41:14Z. Nothing in the transcripts runs at 10:42:05Z; the
+    screen's "sub-agent running 2h46m" is not explained by them.
+  - e87f3587 (=ah-manager-questions=): the recorder agrees with the
+    transcripts. The agent named on screen ("MQ3...") was launched at
+    2026-12-02T22:47:52Z, last wrote at 2026-12-03T02:29Z and is
+    =finished: true=. Nothing was written to any of the session's
+    transcripts between 03:00Z and 11:00Z on 2026-12-04; the last state
+    before the capture, =waiting_on_operator= with every count 0 (02:37:39Z),
+    is what the transcripts say.
+
+  So of these three, one is a hub-side miss and two show screens the
+  transcripts do not support (possibly a finished agent still shown, or a
+  misread screen; the screens themselves are not kept). Not yet read: the
+  sessions on bare-001 (4d62ad2b), bare-003 (d2205974) and arch
+  (f66f60d3), and why the hub's state for 1819cd0d stayed behind the
+  recording's.
+
+* Findings (2026-12-05, d2205974 on bare-003: sub-agent transcripts never reach the ledger)
+
+  d2205974 (=fix-restarting-the-daemon-under-live-builds=): its sub-agent
+  a1b71284d827a3937 started five background commands in its own transcript
+  (=isSidechain: true=, =toolUseResult.backgroundTaskId=), among them
+  bzu8vf9lx at 09:18:26Z. The sub-agent reported completion at 09:21:25Z;
+  bk3fosn76 and bzu8vf9lx ran on (bzu8vf9lx notified at 09:37:27Z), which is
+  the screen's "2 shells still running" at 09:35:35Z. Replayed whole, the
+  ledger counts both at 09:35:35Z (=background: 2=). The recorder published
+  =waiting_on_operator= with =background: 0= from 09:21:26Z.
+
+  The cause is upstream of the ledger: the recording's ledger-line
+  projections hold no sub-agent line at all. Counted over 2026-12-01 to
+  2026-12-06 in the four recordings read so far (=isSidechain= of each
+  =session.activity.ledger-line=):
+
+  | recording | main lines | sub-agent lines |
+  |-----------+------------+-----------------|
+  | d2205974  |        551 |               0 |
+  | 1819cd0d  |        670 |               0 |
+  | 5b606d5b  |       1013 |               0 |
+  | e87f3587  |      11291 |               0 |
+
+  5b606d5b and e87f3587 ran sub-agents with transcripts of their own in that
+  time. So on these recorders (agent-harbor-cli 0.6.17), a sub-agent is
+  counted from its launch and completion in the main transcript, but nothing
+  it starts itself (background commands, Monitors) ever reaches the ledger,
+  and a sub-agent that completes while its commands run leaves them
+  uncounted. All four sessions are =claude --resume <id>= launches; whether
+  the watcher follows no sub-agent transcript of a resumed session (or of
+  any session) on current =agents= is the next thing to establish, with a
+  test that fails first. Spec: Session-Activity-States.md § Where the state
+  is computed ("It feeds the ledger every line the watcher reads, from the
+  main and the sub-agent transcripts").
+
+  Still to read: 4d62ad2b (bare-001) and f66f60d3 (arch).
