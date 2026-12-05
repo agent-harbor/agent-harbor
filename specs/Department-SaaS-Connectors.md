@@ -4303,7 +4303,8 @@ launch, and since the agent runs in it (below), it ends as the agent's run
 ends: the launch settles the row through the same daemon with the agent's
 outcome, and as failed when the launch was refused or the agent never
 started. A launch stopped by a signal before its agent starts settles the
-row the same way. A daemon that is gone by then settles the row at its next
+row by the rule of [Session Activity States](Session-Activity-States.md):
+`stopped` for `SIGINT`, `interrupted` for `SIGTERM` or `SIGHUP`. A daemon that is gone by then settles the row at its next
 start, like any `running` row whose launcher is gone. A launch that delivers
 its connectors to a remote executor (a VM or a devcontainer) does not ask:
 its connectors run without the gateway there, so it is refused, naming the
@@ -4323,10 +4324,8 @@ _(How a directory matches, agent-proposed 2026-12-05, `approval: pending`:
 enrolling a checkout writes the catalog workspace's id into its
 `.ah-workspace` marker, so the daemon reads every marker at or above the
 launch's directory and takes the catalog workspaces whose enrollment is in
-force (`enrolled` or `provisional`). A marker counts only in the directory
-the enrollment recorded as its source: a marker whose id has no enrollment
-in force, or one found in any other directory (a copy of the checkout, or a
-marker written by hand), enrolled nothing. The daemon records a session's
+force (`enrolled` or `provisional`). A marker whose id has no enrollment in
+force enrolled nothing. The daemon records a session's
 catalog workspace once, when it registers the session; a later request does
 not move a session to another workspace. A launch whose session id came from its launcher,
 such as a recorded `ah <agent>` launch, has its existing session matched the
