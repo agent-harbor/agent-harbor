@@ -1,0 +1,83 @@
+#+TITLE: ah browser scripts read httpOnly cookie values and Set-Cookie headers of the profile
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ b82c7d4145
+  :area: electron-app/src/main/automation-rpc.ts
+  :kind: divergence
+  :severity: high
+  :source: spec-review campaign batch k001 (2026-12-05), cluster login-capture-and-browser-automation
+  :END:
+
+* Observed
+
+  The script API's =cookies= returns the Electron session's cookies whole,
+  values included, filtered only by a site pack's domains:
+
+  #+begin_example
+  $ sed -n 4193,4198p electron-app/src/main/automation-rpc.ts
+        cookies: async (domain?: string) => {
+          const cookies = await instance.electronSession.cookies.get(domain ? { domain } : {});
+          // A site pack's run sees the login of its own domains only.
+          return cookies.filter(cookie =>
+            withinSitePack(instance, `https://${(cookie.domain ?? '').replace(/^\./, '')}/`),
+          );
+  #+end_example
+
+  The network log keeps every response header as received
+  (=responseHeaders: normalizeHeaders(details.responseHeaders)=, line 3512),
+  and =normalizeHeaders= (line 6180) only joins multi-valued headers, so a
+  =Set-Cookie= reaches =browser.network()= with its value. (Request headers
+  are recorded empty today, line 3511.)
+
+  So a script granted a profile can return the site's =httpOnly= session
+  cookie, a value the page's own JavaScript cannot read, in its result or
+  an artifact, and the login can then be replayed outside Agent Harbor's
+  site modes and approvals.
+
+* Expected
+
+  [[file:../specs/Browser-Automation/Browser-Command.md][Browser-Command.md]] § "Sandboxing and safety", "Using the profile's
+  login is not exporting it": a script gets no more of the profile's
+  credentials than the page's own JavaScript can read. =browser.cookies=
+  lists an =httpOnly= cookie without its value (=Cookie.value= is
+  optional); =browser.network= withholds the values of =Cookie=,
+  =Authorization=, =Proxy-Authorization= and =Set-Cookie= (each listed as
+  ="[withheld]"=).
+
+* Evidence
+
+  The lines quoted above, read at =b82c7d4145= on 2026-12-05. The search
+  settles what the code returns; it was not run against a live site.
+  =git grep= finds no script, site pack or test of the repository that
+  reads a cookie value through =browser.cookies=, so withholding it breaks
+  no caller in the tree.
+
+  The finding came from a reading of the spec (cluster
+  login-capture-and-browser-automation, 2026-11-29 snapshot =f75b7d7ab6=),
+  upheld by an independent checker.
+
+* Suggested direction
+
+  In =cookies=, drop =value= when =cookie.httpOnly=; in the
+  =onCompleted= / =onErrorOccurred= recorders, replace the four header
+  values (case-insensitively) with ="[withheld]"= before the entry is
+  stored, so neither the script nor a manifest ever holds them.
+
+* Related
+
+  - [[file:../specs/Restricted-Sessions-and-Credential-Isolation.md][Restricted-Sessions-and-Credential-Isolation.md]] (the restricted tier for agents that must not script the page at all).
+
+* Confirmation
+
+  Demonstrated by the code quoted under * Observed. The regression test the
+  fix owes runs a =run-script= on a fixture site that sets an =httpOnly=
+  session cookie and a non-=httpOnly= one: it asserts that
+  =browser.cookies()= lists the =httpOnly= cookie with no =value= and the
+  other with its value (the control), and that the login response's
+  =Set-Cookie= in =browser.network()= reads ="[withheld]"=. It belongs with
+  the Electron host's automation tests. No expected-failure test was added
+  now: it needs the Electron host, and a test that demonstrates a
+  credential leak is kept out of the tree until the fix lands.

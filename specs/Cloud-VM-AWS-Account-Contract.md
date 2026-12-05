@@ -127,7 +127,9 @@ charges. The contract states the guarantee as a bound and requires that each lay
 - **L4, a budget guard:** a monthly budget with an alert at the cap's 80 percent and an action at 100 percent
   that attaches a deny-all-create policy to the provisioner; the cap is a parameter.
 - **L5, limits:** the permission boundary (IAM conditions) bounds the instance types, the regions and the volume
-  sizes. The number of instances and vCPUs is enforced by `ah`, which refuses a launch past `limits.instances`
+  sizes; `ah` refuses a launch outside the region and instance-type allowlists or larger than
+  `limits.volume_gib` first, before any create call ("Launch parameters"), so the boundary is the backstop.
+  The number of instances and vCPUs is enforced by `ah`, which refuses a launch past `limits.instances`
   or `limits.vcpus`, and reported by the doctor; the account watches both with alarms (CloudWatch or Budgets),
   because AWS does not lower service quotas below their defaults. The longest deadline a session may request
   is enforced by `ah`, which refuses a longer one before it calls AWS, and by the reaper (L3), which treats
@@ -190,7 +192,7 @@ Each has a default; a team sets what it needs.
 | `instance_types`                                             | `[t3.small, t3.medium]`                                                   | Allowlist                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `limits.instances`, `limits.vcpus`                           | 4, 8                                                                      | Concurrent maximum                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `limits.max_deadline`                                        | 4 hours                                                                   | Longest deadline a session may request                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `limits.volume_gib`                                          | 100                                                                       | Largest volume                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `limits.volume_gib`                                          | 100                                                                       | Largest root volume (GiB) a launch may configure or request; `[cloud.aws.limits] volume-gib`. The operator raises it for compute-heavy hosts                                                                                                                                                                                                                                                                                                               |
 | `ami.owners`                                                 | the Agent Harbor image owner and Canonical                                | Where images may come from                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `tags.prefix`, `tags.extra`                                  | `ah:`, none                                                               | Tag schema additions                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `credential.source`                                          | `vault-static-key`                                                        | One of the five in AWC-AREQ2: `vault-static-key`, `roles-anywhere`, `profile`, `web-identity`, `ambient`. Compatibility rule (the manager, 2026-11-27): with no `[cloud.aws.credential]` table, the default applies whenever the vault holds a credential of kind `aws-provisioner`, whatever its name; otherwise the legacy chain runs as `legacy-ambient (not contract-conformant)`, which the doctor fails (see "Credential details" → "Configuration") |
@@ -442,6 +444,15 @@ sessions; the legacy chain (`legacy-ambient`) is unchanged and applies none of t
   defaults (`[us-east-1]`, `[t3.small, t3.medium]`) are deliberately small: larger types will be wanted, and an
   operator raises `instance-types` (and adds regions) in the host's configuration. A launch sized by CPU count
   (`m5.xlarge`, `m5.2xlarge`) is refused under the defaults rather than silently downsized.
+- **Volume size.** `limits.volume_gib` is `[cloud.aws.limits] volume-gib` (default 100) in the host's own
+  configuration, never a workspace's. A contract launch whose root volume is larger, whether the host
+  configures it (`[cloud.aws] root-volume-size-gb`) or the launch requests it (its launch options or its disk
+  size), is refused before any create call (no per-run security group, no `RunInstances`), with a diagnostic
+  naming the key. A volume exactly at the limit is admitted. The permission boundary's volume-size condition
+  stays the backstop, not the first line. Known limitation: a launch that names no size keeps the image's own
+  root volume, whose size is not known before the image is resolved, and `ah` does not check it; for such a
+  launch the permission boundary's condition is the only bound. The default suits the contract's small instance types; the operator raises it for
+  compute-heavy hosts. (Added 2026-12-05 by the manager.)
 - **Terminate on shutdown.** Every contract launch sets `InstanceInitiatedShutdownBehavior=terminate`,
   whatever its caller asks. This includes the plain base launch of a starting-point bundle delivery (NSP7),
   whose builds run over the SSH channel and which without the contract keeps EC2's default (`stop`): under the
@@ -479,7 +490,8 @@ sessions; the legacy chain (`legacy-ambient`) is unchanged and applies none of t
 
 ## Teardown verification
 
-After a session's instance is terminated (the operations worker's delete runs the ledger's teardown,
+After a session's instance is terminated (a session's teardown, the operations worker's delete or the daemon
+launcher's inline `CloudVmSessionLauncher::teardown`, runs the ledger's teardown,
 `AwsEc2Orchestrator::teardown_run`, first: "The ledger" below), its run's teardown is finished and proven
 (AWC-AREQ5 L1) by `AwsEc2Orchestrator::verify_run_teardown`, under the launch's own session narrowed to the
 run:
@@ -497,7 +509,9 @@ run:
   terminated before the verification runs); a security group that cannot be deleted, or anything else that
   remains, is reported separately and never turns the instance's teardown into a failure.
 - The session's end status carries the result: the delete operation's result is
-  `{"teardown": {"run", "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`.
+  `{"teardown": {"run", "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`; the inline
+  teardown returns the same report to its caller. The legacy chain (no run) verifies nothing and keeps its
+  plain `delete_vm`.
 
 ## The ledger
 
@@ -554,8 +568,9 @@ change none of the others.
   does not parse. No such line was ever acknowledged (a create returns only after its line, newline included,
   is synced), so a reader skips it and reports how many it skipped; the lines before it are intact, because
   nothing rewrites them. The next append starts on a new line.
-- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which the operations worker runs
-  for a session's delete): it terminates every instance the ledger holds open, and the lease's instance
+- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which every session teardown
+  runs: the operations worker's delete, and the daemon launcher's inline `CloudVmSessionLauncher::teardown`
+  alike, through one shared step, never `delete_vm` on the shared adapter): it terminates every instance the ledger holds open, and the lease's instance
   when the ledger does not hold it, then deregisters every open image, each in the region it was created in,
   and appends a `closed` record for each one removed (an instance closes the volumes and network interfaces
   created with it, which EC2 deletes with the instance) or a `teardown-failed` one; a failure keeps the
