@@ -823,6 +823,16 @@ impl RecordingAggregator {
             &session_id,
             self.event_producer_connected_before(&session_id),
         );
+        // The session is owed to the servers first (G1 f3): the steps below
+        // count its recording on disk, commit its recordings_index row and
+        // adopt it, which took minutes for a long recording on a busy
+        // database, and the session stayed unknown to its hub meanwhile.
+        // Nothing below ends the registration, and the upload worker reads
+        // the recording itself; a status the adoption changes reaches the
+        // server as a new registration (its key holds the status).
+        if let Some(upstream) = self.direct_upstream.as_ref() {
+            upstream.session_started(&session_id);
+        }
         // Initialize / update the per-session de-dup cursor based on the
         // claim from the recorder and what's already on disk. We prefer
         // an existing in-memory cursor (set by an earlier connection
@@ -832,9 +842,6 @@ impl RecordingAggregator {
         self.sync_recordings_index(&session_id).await;
         let connection_generation = self.register_session_connection(&session_id);
         self.adopt_reconnected_session(&session_id).await;
-        if let Some(upstream) = self.direct_upstream.as_ref() {
-            upstream.session_started(&session_id);
-        }
 
         log_local_session_registered(&session_id, kind, reconnect);
         debug!(

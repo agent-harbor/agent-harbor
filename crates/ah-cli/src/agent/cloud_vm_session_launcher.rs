@@ -51,10 +51,14 @@
 //! REST handler continues to await enrollment via the presence registry
 //! (the VM enrolls after the worker creates it).
 //!
-//! Teardown is symmetric: [`CloudVmSessionLauncher::teardown`] flips the
-//! lease goal to `terminated` and enqueues a `delete` op; the worker
-//! performs the delete, confirms the resource is gone via inventory, and
-//! only then marks the lease terminal (**I3**).
+//! Teardown is symmetric: [`CloudVmSessionLauncher::teardown_via_outbox`]
+//! flips the lease goal to `terminated` and enqueues a `delete` op; the
+//! worker performs the delete, confirms the resource is gone via inventory,
+//! and only then marks the lease terminal (**I3**). The inline
+//! [`CloudVmSessionLauncher::teardown`] makes the same delete itself; on an
+//! AWS adapter that mints contract sessions both remove the run's resources
+//! from its ledger and verify the run's teardown
+//! ([`crate::agent::operations_worker::aws_run_teardown`]).
 //!
 //! The legacy inline [`CloudVmSessionLauncher::intend_and_create`] path
 //! is retained **only** for callers/tests that deliberately do not run an
@@ -1055,17 +1059,48 @@ impl CloudVmSessionLauncher {
     /// §5 steps 4–5: the teardown tail.
     ///
     /// 4. [`LeaseStore::mark_desired_terminated`] flips the goal.
-    /// 5. [`VmOrchestrator::delete_vm`] is issued; a follow-up
-    ///    `list_vms` must confirm the resource is gone before
-    ///    [`LeaseStore::mark_terminated`] moves `state` terminal
-    ///    (**I3**). If the resource is still listed, the lease is left
-    ///    untouched and [`CloudLaunchError::StillPresent`] is returned so
-    ///    the reconciler retries.
-    pub async fn teardown(&self, handle: &CloudLaunchHandle) -> Result<(), CloudLaunchError> {
+    /// 5. The instance is deleted; a follow-up `list_vms` must confirm the
+    ///    resource is gone before [`LeaseStore::mark_terminated`] moves
+    ///    `state` terminal (**I3**). If the resource is still listed, the
+    ///    lease is left untouched and [`CloudLaunchError::StillPresent`] is
+    ///    returned so the reconciler retries.
+    ///
+    /// On an AWS adapter that mints contract sessions the delete is the
+    /// run's ledger teardown, as the operations worker's delete makes it
+    /// (`specs/Cloud-VM-AWS-Account-Contract.md`, AWC-AREQ5 L1, "The
+    /// ledger"; [`crate::agent::operations_worker::aws_run_teardown`]): every
+    /// instance and image the run's ledger holds open is removed and closed
+    /// there, under the launch's own session, not only the lease's instance.
+    /// Once the lease is terminal the run's teardown is verified
+    /// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::verify_run_teardown`]: the
+    /// run's security group deleted, then every kind described by the run
+    /// tag) and the report is returned, so the session's end status carries
+    /// it; an unverified report (logged as an error by the verification)
+    /// never turns the instance's teardown into a failure. Every other substrate, and the
+    /// legacy AWS chain, deletes the lease's instance with
+    /// [`VmOrchestrator::delete_vm`] as before and returns no report.
+    pub async fn teardown(
+        &self,
+        handle: &CloudLaunchHandle,
+    ) -> Result<Option<ah_cloud_vm::aws_teardown::TeardownReport>, CloudLaunchError> {
+        self.teardown_with_policy(handle, ah_cloud_vm::aws_teardown::TeardownPolicy::default())
+            .await
+    }
+
+    /// [`Self::teardown`] with the teardown verification's retry `policy`
+    /// (tests shorten its backoff).
+    pub async fn teardown_with_policy(
+        &self,
+        handle: &CloudLaunchHandle,
+        policy: ah_cloud_vm::aws_teardown::TeardownPolicy,
+    ) -> Result<Option<ah_cloud_vm::aws_teardown::TeardownReport>, CloudLaunchError> {
         let store = LeaseStore::new(&self.pool);
 
         // ---- (4) flip the goal to terminated. ----
         store.mark_desired_terminated(&handle.lease_id).await?;
+        // The session the launch's STS session was named after: the
+        // teardown runs under the launch's own session (AWC-AREQ2).
+        let session_id = store.get(&handle.lease_id).await?.and_then(|lease| lease.session_id);
 
         // ---- (5) issue the delete, then CONFIRM gone via inventory. ----
         // `force=true`: the session VM may still be running when the
@@ -1073,13 +1108,27 @@ impl CloudVmSessionLauncher {
         // blocking thread, matching the create path above.
         let orchestrator = self.orchestrator.clone();
         let vm_id = handle.vm_id.clone();
+        let lease_id = handle.lease_id.clone();
+        let teardown_session = session_id.clone();
         let confirmed_gone =
             tokio::task::spawn_blocking(move || -> Result<bool, ah_vm::VmError> {
-                orchestrator.delete_vm(&vm_id, true)?;
+                let aws_launch = crate::agent::operations_worker::aws_run_teardown(
+                    orchestrator.as_ref(),
+                    &lease_id,
+                    session_id.as_deref(),
+                    &vm_id,
+                )?;
+                let confirming: &dyn CloudOrchestrator = match &aws_launch {
+                    Some(aws) => aws,
+                    None => {
+                        orchestrator.delete_vm(&vm_id, true)?;
+                        orchestrator.as_ref()
+                    }
+                };
                 // I3: only a fresh inventory that no longer shows the resource
                 // is proof it is gone. We never optimistically trust delete's
                 // return value.
-                let listed = orchestrator.list_vms()?;
+                let listed = confirming.list_vms()?;
                 Ok(!listed.iter().any(|v| v.id == vm_id))
             })
             .await
@@ -1104,7 +1153,32 @@ impl CloudVmSessionLauncher {
             vm_id = %handle.vm_id,
             "M2: lease terminal after delete + list confirmed absence (I3)"
         );
-        Ok(())
+
+        // AWC-AREQ5 L1: the run's teardown is finished and proven after the
+        // instance's termination, which is recorded above as it is; what
+        // remains is reported apart from it.
+        let orchestrator = self.orchestrator.clone();
+        let lease_id = handle.lease_id.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::agent::operations_worker::aws_teardown_report(
+                orchestrator.as_ref(),
+                &lease_id,
+                teardown_session.as_deref(),
+                &policy,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(
+                lease_id = %handle.lease_id,
+                error = %e,
+                "the run's teardown verification did not finish"
+            );
+            None
+        });
+        // `verify_run_teardown` logs the report itself (an unverified one as
+        // an error).
+        Ok(report)
     }
 }
 

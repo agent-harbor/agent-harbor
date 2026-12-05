@@ -41,6 +41,21 @@
 //!   none. Every created id (the group's too) is reported by the one
 //!   create path's log line, which AWP2's ledger records from. Vacuity
 //!   guard: the endpoint's inventory holds the group with the tags asserted.
+//! - `aws_contract_launch_carries_the_configured_network_key_profile_and_disk`:
+//!   a contract launch sends the configured subnet, security groups, key
+//!   pair, instance profile and root volume size and encryption (next to the
+//!   contract's `DeleteOnTermination`), an unconfigured one none of them, and
+//!   a malformed reference is refused naming its key before any AWS call.
+//! - `aws_launch_refuses_a_root_volume_over_the_volume_limit`: a root volume
+//!   larger than `[cloud.aws.limits] volume-gib` (default 100 GiB), whether
+//!   the host configures it (`root-volume-size-gb`) or the launch requests it
+//!   (its launch options, or `disk_gb`), is refused with a diagnostic naming
+//!   the key and no `CreateSecurityGroup` or `RunInstances` (no create call
+//!   at all). A volume exactly at the limit is admitted, and so is the
+//!   oversized one once the operator raises the limit. Vacuity guard: the
+//!   admitted launches send `CreateSecurityGroup` and `RunInstances` with the
+//!   requested `VolumeSize`. Negative control: the legacy chain, which mints
+//!   no session, launches the oversized volume unchecked.
 //!
 //! Falsifying mutations are recorded in the milestone file.
 
@@ -65,7 +80,7 @@ use contract_world::{
     CLIENT_KEY, INGRESS, INGRESS_V6, SESSION_ID, World, access, bootstrap, cloud_configs, context,
     deadline_tag, ingress, opts, scheduled_deadlines, spec_tags, user_data,
 };
-use support::{TestLog, requests_for};
+use support::{TestLog, action_of, requests_for};
 
 /// Captures the `tracing` events a closure emits, as text.
 #[derive(Clone, Default)]
@@ -457,5 +472,329 @@ fn aws_per_run_security_group_admits_the_configured_ingress_only() {
     assert_eq!(
         run[0].get("SecurityGroupId.1").map(String::as_str),
         Some("sg-0given")
+    );
+}
+
+/// The launch parameters of `Cloud-VM-Adapters.md`'s earlier open items
+/// (subnet, security groups, key pair, instance profile and disk), on a
+/// contract launch: what the contract's `network.mode = given`, its optional
+/// guest instance profile and its volumes need. With all of them configured,
+/// the launch's `RunInstances` carries the subnet, both configured groups
+/// (and creates no per-run group), the key pair, the instance profile by ARN,
+/// and the root volume's size and encryption on the same mapping as the
+/// contract's `DeleteOnTermination=true`; with a public-IP choice the subnet
+/// and groups move onto the network interface; a profile given by name is
+/// sent as `IamInstanceProfile.Name`. Negative control: an unconfigured
+/// launch carries none of them (its group is the per-run one, and its root
+/// mapping only `DeleteOnTermination`). A malformed reference in a launch's
+/// own options is refused naming its key before any AWS call (no STS, no
+/// EC2 request). Vacuity guard: each launch's one `RunInstances` is
+/// recorded, and every request of it passed the endpoint's signature check.
+#[test]
+fn aws_contract_launch_carries_the_configured_network_key_profile_and_disk() {
+    let log =
+        TestLog::new("aws_contract_launch_carries_the_configured_network_key_profile_and_disk");
+    let world = World::new();
+    let profile_arn = format!(
+        "arn:aws:iam::{}:instance-profile/ah-guest",
+        contract_world::ACCOUNT
+    );
+    let configured = AwsLaunchOptions {
+        subnet_id: Some("subnet-0awp2".to_string()),
+        security_group_ids: vec!["sg-0given1".to_string(), "sg-0given2".to_string()],
+        key_name: Some("awp2-operator-key".to_string()),
+        iam_instance_profile: Some(profile_arn.clone()),
+        root_volume_size_gb: Some(40),
+        root_volume_encrypted: Some(true),
+        ..AwsLaunchOptions::default()
+    };
+    let launch_once = |options: AwsLaunchOptions, run: &str| -> BTreeMap<String, String> {
+        let shared = world.shared("us-east-1", AwsLimits::default(), ingress(), options);
+        let from = world.ec2.requests().len();
+        let signed_before = world.ec2.signers().len();
+        shared.for_launch(context(run)).unwrap().create_vm(&opts()).expect("the launch");
+        let requests = world.ec2.requests()[from..].to_vec();
+        let mut run_instances = requests_for(&requests, "RunInstances");
+        assert_eq!(run_instances.len(), 1, "one RunInstances for {run}");
+        assert!(
+            world.ec2.signers()[signed_before..].iter().all(Result::is_ok),
+            "every request of {run} is signed by its session"
+        );
+        let form = run_instances.remove(0);
+        log.line(format!("{run}: {form:?}"));
+        form
+    };
+    let field = |form: &BTreeMap<String, String>, key: &str| form.get(key).cloned();
+
+    // Everything configured.
+    let form = launch_once(configured.clone(), "lease-awp2-configured");
+    for (key, value) in [
+        ("SubnetId", "subnet-0awp2"),
+        ("SecurityGroupId.1", "sg-0given1"),
+        ("SecurityGroupId.2", "sg-0given2"),
+        ("KeyName", "awp2-operator-key"),
+        ("IamInstanceProfile.Arn", profile_arn.as_str()),
+        ("BlockDeviceMapping.1.DeviceName", "/dev/xvda"),
+        ("BlockDeviceMapping.1.Ebs.VolumeSize", "40"),
+        ("BlockDeviceMapping.1.Ebs.Encrypted", "true"),
+        ("BlockDeviceMapping.1.Ebs.DeleteOnTermination", "true"),
+        ("InstanceInitiatedShutdownBehavior", "terminate"),
+    ] {
+        assert_eq!(field(&form, key).as_deref(), Some(value), "{key}: {form:?}");
+    }
+    assert!(!form.contains_key("SecurityGroupId.3"), "{form:?}");
+    assert!(!form.contains_key("IamInstanceProfile.Name"), "{form:?}");
+    assert!(
+        !form.keys().any(|k| k.starts_with("BlockDeviceMapping.2")),
+        "one root mapping: {form:?}"
+    );
+    assert!(
+        world
+            .ec2
+            .with_inventory(|inv| !inv.resources.iter().any(|r| r.kind == "security-group")),
+        "configured groups: no per-run group is created"
+    );
+
+    // A public-IP choice moves the subnet and the groups onto the interface;
+    // a profile by name is sent by name.
+    let form = launch_once(
+        AwsLaunchOptions {
+            associate_public_ip: Some(true),
+            iam_instance_profile: Some("ah-guest".to_string()),
+            ..configured.clone()
+        },
+        "lease-awp2-configured-public",
+    );
+    for (key, value) in [
+        ("NetworkInterface.1.SubnetId", "subnet-0awp2"),
+        ("NetworkInterface.1.SecurityGroupId.1", "sg-0given1"),
+        ("NetworkInterface.1.SecurityGroupId.2", "sg-0given2"),
+        ("NetworkInterface.1.AssociatePublicIpAddress", "true"),
+        ("IamInstanceProfile.Name", "ah-guest"),
+    ] {
+        assert_eq!(field(&form, key).as_deref(), Some(value), "{key}: {form:?}");
+    }
+    assert!(
+        !form.contains_key("SubnetId") && !form.contains_key("SecurityGroupId.1"),
+        "{form:?}"
+    );
+
+    // Negative control: nothing configured, none of it sent.
+    let form = launch_once(AwsLaunchOptions::default(), "lease-awp2-unconfigured");
+    for key in [
+        "SubnetId",
+        "KeyName",
+        "IamInstanceProfile.Arn",
+        "IamInstanceProfile.Name",
+        "BlockDeviceMapping.1.Ebs.VolumeSize",
+        "BlockDeviceMapping.1.Ebs.Encrypted",
+        "SecurityGroupId.2",
+    ] {
+        assert!(!form.contains_key(key), "{key}: {form:?}");
+    }
+    let per_run = world.ec2.with_inventory(|inv| {
+        inv.resources
+            .iter()
+            .find(|r| r.kind == "security-group")
+            .map(|r| r.id.clone())
+            .expect("the unconfigured launch's per-run group")
+    });
+    assert_eq!(
+        field(&form, "SecurityGroupId.1").as_deref(),
+        Some(per_run.as_str())
+    );
+    assert_eq!(
+        field(&form, "BlockDeviceMapping.1.Ebs.DeleteOnTermination").as_deref(),
+        Some("true")
+    );
+
+    // A malformed reference in the launch's own options: refused naming its
+    // key, before any AWS call.
+    for (bad, key) in [
+        (
+            AwsLaunchOptions {
+                subnet_id: Some("vpc-0awp2".to_string()),
+                ..AwsLaunchOptions::default()
+            },
+            "cloud.aws.subnet-id",
+        ),
+        (
+            AwsLaunchOptions {
+                security_group_ids: vec!["default".to_string()],
+                ..AwsLaunchOptions::default()
+            },
+            "cloud.aws.security-group-ids",
+        ),
+        (
+            AwsLaunchOptions {
+                iam_instance_profile: Some(format!(
+                    "arn:aws:iam::{}:role/ah-guest",
+                    contract_world::ACCOUNT
+                )),
+                ..AwsLaunchOptions::default()
+            },
+            "cloud.aws.iam-instance-profile",
+        ),
+    ] {
+        let shared = world.shared("us-east-1", AwsLimits::default(), ingress(), bad);
+        let (ec2_before, sts_before) = (world.ec2.requests().len(), world.sts.issued().len());
+        let err = shared
+            .for_launch(context("lease-awp2-malformed"))
+            .unwrap()
+            .create_vm(&opts())
+            .expect_err("a malformed reference is refused");
+        log.line(format!("refused: {err}"));
+        assert!(err.to_string().contains(key), "{key}: {err}");
+        assert_eq!(world.ec2.requests().len(), ec2_before, "no EC2 call: {err}");
+        assert_eq!(world.sts.issued().len(), sts_before, "no STS call: {err}");
+    }
+}
+
+/// How many `CreateSecurityGroup` and `RunInstances` requests the endpoint
+/// saw from the `from`-th request on.
+fn group_and_instance_creates(world: &World, from: usize) -> (usize, usize) {
+    let requests = world.ec2.requests();
+    let count = |action: &str| requests[from..].iter().filter(|r| action_of(r) == action).count();
+    (count("CreateSecurityGroup"), count("RunInstances"))
+}
+
+#[test]
+fn aws_launch_refuses_a_root_volume_over_the_volume_limit() {
+    let log = TestLog::new("aws_launch_refuses_a_root_volume_over_the_volume_limit");
+    let world = World::new();
+    let limit = AwsLimits::default().volume_gib;
+    assert_eq!(limit, 100, "the contract's default limits.volume_gib");
+    let sized = |gib: u32| AwsLaunchOptions {
+        root_volume_size_gb: Some(gib),
+        ..AwsLaunchOptions::default()
+    };
+    let refused = |what: &str, err: ah_vm::VmError, from: usize, creates: usize| {
+        log.line(format!("{what}: {err}"));
+        let text = err.to_string();
+        assert!(
+            text.contains("cloud.aws.limits.volume-gib"),
+            "{what}: {text}"
+        );
+        assert!(
+            text.contains(&format!("{} GiB", limit + 1)),
+            "{what}: {text}"
+        );
+        assert_eq!(
+            group_and_instance_creates(&world, from),
+            (0, 0),
+            "{what}: no CreateSecurityGroup and no RunInstances"
+        );
+        assert_eq!(
+            world.create_calls(),
+            creates,
+            "{what}: no create call at all"
+        );
+    };
+
+    // Configured by the host: `[cloud.aws] root-volume-size-gb`.
+    let configured_over = world.shared(
+        "us-east-1",
+        AwsLimits::default(),
+        ingress(),
+        sized(limit + 1),
+    );
+    let (from, creates) = (world.ec2.requests().len(), world.create_calls());
+    let err = configured_over
+        .for_launch(context("lease-awp2-volume-configured"))
+        .unwrap()
+        .create_vm(&opts())
+        .expect_err("a configured volume over the limit");
+    refused("configured", err, from, creates);
+
+    // Requested by the launch: its own launch options, then `disk_gb`.
+    let shared = world.shared(
+        "us-east-1",
+        AwsLimits::default(),
+        ingress(),
+        AwsLaunchOptions::default(),
+    );
+    let (from, creates) = (world.ec2.requests().len(), world.create_calls());
+    let err = shared
+        .for_launch(context("lease-awp2-volume-options"))
+        .unwrap()
+        .create_vm_with_launch_options(
+            &opts(),
+            &bootstrap(),
+            &BTreeMap::new(),
+            None,
+            &sized(limit + 1),
+        )
+        .expect_err("a requested volume over the limit");
+    refused("launch options", err, from, creates);
+    let (from, creates) = (world.ec2.requests().len(), world.create_calls());
+    let err = shared
+        .for_launch(context("lease-awp2-volume-disk"))
+        .unwrap()
+        .create_vm(&ah_vm::VmCreateOptions {
+            disk_gb: Some(limit + 1),
+            ..opts()
+        })
+        .expect_err("a requested disk over the limit");
+    refused("disk_gb", err, from, creates);
+
+    // At the limit, the launch is admitted. Vacuity guard: it sends the
+    // per-run group and the instance, with the volume asked for.
+    let admitted = |orch: &AwsEc2Orchestrator, run: &str, gib: u32| {
+        let from = world.ec2.requests().len();
+        orch.for_launch(context(run))
+            .unwrap()
+            .create_vm(&ah_vm::VmCreateOptions {
+                disk_gb: Some(gib),
+                ..opts()
+            })
+            .unwrap_or_else(|e| panic!("{run}: {e}"));
+        assert_eq!(
+            group_and_instance_creates(&world, from),
+            (1, 1),
+            "{run}: one CreateSecurityGroup and one RunInstances"
+        );
+        let form = world.run_instances_since(from).remove(0);
+        log.line(format!("{run}: {form:?}"));
+        assert_eq!(
+            form.get("BlockDeviceMapping.1.Ebs.VolumeSize").map(String::as_str),
+            Some(gib.to_string().as_str()),
+            "{run}: {form:?}"
+        );
+    };
+    admitted(&shared, "lease-awp2-volume-at-limit", limit);
+    let configured_at = world.shared("us-east-1", AwsLimits::default(), ingress(), sized(limit));
+    admitted(
+        &configured_at,
+        "lease-awp2-volume-configured-at-limit",
+        limit,
+    );
+
+    // The operator raises the limit (a compute-heavy host): the same
+    // oversized volume is admitted.
+    let raised = world.shared(
+        "us-east-1",
+        AwsLimits {
+            volume_gib: 500,
+            ..AwsLimits::default()
+        },
+        ingress(),
+        AwsLaunchOptions::default(),
+    );
+    admitted(&raised, "lease-awp2-volume-raised", limit + 1);
+
+    // Negative control: the legacy chain is untouched by the limit.
+    let from = world.ec2.requests().len();
+    world
+        .legacy(ingress())
+        .create_vm(&ah_vm::VmCreateOptions {
+            disk_gb: Some(limit + 400),
+            ..opts()
+        })
+        .expect("the legacy chain does not check limits.volume_gib");
+    let form = world.run_instances_since(from).remove(0);
+    assert_eq!(
+        form.get("BlockDeviceMapping.1.Ebs.VolumeSize").map(String::as_str),
+        Some("500"),
+        "legacy: {form:?}"
     );
 }

@@ -290,7 +290,7 @@ The search function across all UI surfaces (the TUI filter bar search input, Web
 
 5. **Resuming & Snapshotless Forking**:
    - Developers can resume the session on the executor or fork it into an Agent Harbor supervised session.
-   - Because native sessions ran outside Agent Harbor without historical filesystem copy-on-write snapshots, forking is treated as a session without filesystem snapshots. The CLI, TUI, and WebUI enforce an **explicit disclaimer banner** informing the developer that past workspace files cannot be restored to intermediate turns.
+   - Native sessions ran outside Agent Harbor without historical filesystem copy-on-write snapshots, so a fork is snapshotless and carries the disclaimer of [Federated-Session-Search.md §7.2](Federated-Session-Search.md#72-forking-ah-session-fork-id--ah-session-branch-id).
 
 For complete wire schemas, scanner mechanics, and conversion pipelines, see the authoritative specification in [`Federated-Session-Search.md`](Federated-Session-Search.md) and [`milestones/2026-09-25-Federated-Session-Search.milestones.org`](../milestones/2026-09-25-Federated-Session-Search.milestones.org).
 

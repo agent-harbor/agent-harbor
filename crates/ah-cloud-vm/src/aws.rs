@@ -101,7 +101,9 @@ use crate::aws_images::{
     BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
     plain_base_name_prefix, select_plain_base_image_at,
 };
-use crate::aws_launch_contract::{AwsNetwork, INGRESS_PORT, check_allowlists, with_dead_man};
+use crate::aws_launch_contract::{
+    AwsNetwork, INGRESS_PORT, check_allowlists, check_volume_size, with_dead_man,
+};
 use crate::aws_ledger::{LAYER_TEARDOWN, LedgerRecord, RunLedger, default_ledger_dir};
 use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
@@ -324,7 +326,7 @@ impl AwsLaunchOptions {
                 ));
             }
         };
-        Ok(Self {
+        let options = Self {
             instance_type: string("instance-type")?,
             subnet_id: string("subnet-id")?,
             security_group_ids: groups,
@@ -336,8 +338,102 @@ impl AwsLaunchOptions {
             require_imdsv2: boolean("require-imdsv2")?,
             associate_public_ip: boolean("associate-public-ip")?,
             plain_base_ah_binary,
-        })
+        };
+        options.validate()?;
+        Ok(options)
     }
+
+    /// Refuse a network, key pair or instance profile reference EC2 could
+    /// never accept, naming its `[cloud.aws]` key
+    /// (`specs/Cloud-VM-Adapters.md` § "Launch parameters"). The adapter
+    /// only references these resources (it creates none of them), so a
+    /// malformed one is refused when the configuration is read (before any
+    /// AWS call), and a launch's overlaid options again before its session
+    /// is minted and before any create call, rather than by EC2 after the
+    /// launch has created its per-run security group.
+    ///
+    /// - `subnet-id` is `subnet-` followed by lowercase letters and digits,
+    ///   and each `security-group-ids` entry `sg-` likewise: `RunInstances`
+    ///   takes group **ids** (`SecurityGroupId.N`), never names.
+    /// - `key-name` is at most 255 ASCII characters, none a control
+    ///   character (EC2's key pair name constraint).
+    /// - `iam-instance-profile` is an instance profile's ARN
+    ///   (`arn:<partition>:iam::<account>:instance-profile/[<path>/]<name>`)
+    ///   or its name: 1 to 128 of IAM's name characters (letters, digits and
+    ///   `+=,.@_-`).
+    ///
+    /// References: <https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html>,
+    /// <https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CreateKeyPair.html>,
+    /// <https://docs.aws.amazon.com/IAM/latest/APIReference/API_InstanceProfile.html>.
+    pub fn validate(&self) -> Result<(), String> {
+        fn resource_id(key: &str, value: &str, prefix: &str, example: &str) -> Result<(), String> {
+            let well_formed = value.strip_prefix(prefix).is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+            if well_formed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cloud.aws.{key} must be an id such as \"{example}\", not \"{value}\""
+                ))
+            }
+        }
+        if let Some(subnet) = &self.subnet_id {
+            resource_id("subnet-id", subnet, "subnet-", "subnet-0123456789abcdef0")?;
+        }
+        for group in &self.security_group_ids {
+            resource_id("security-group-ids", group, "sg-", "sg-0123456789abcdef0")?;
+        }
+        if let Some(key) = &self.key_name {
+            if key.is_empty()
+                || key.len() > 255
+                || !key.bytes().all(|b| b.is_ascii() && !b.is_ascii_control())
+            {
+                return Err(format!(
+                    "cloud.aws.key-name must be 1 to 255 printable ASCII characters, not \"{key}\""
+                ));
+            }
+        }
+        if let Some(profile) = &self.iam_instance_profile {
+            if !is_instance_profile_reference(profile) {
+                return Err(format!(
+                    "cloud.aws.iam-instance-profile must be an instance profile's name or its ARN \
+                     (arn:aws:iam::<account>:instance-profile/<name>), not \"{profile}\""
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An IAM instance profile's name (1 to 128 of `[A-Za-z0-9+=,.@_-]`), or its
+/// ARN, `arn:<partition>:iam::<12-digit account>:instance-profile/` followed
+/// by an optional path and such a name
+/// (<https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html>).
+fn is_instance_profile_reference(value: &str) -> bool {
+    fn is_name(name: &str) -> bool {
+        (1..=128).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+    }
+    if !value.starts_with("arn:") {
+        return is_name(value);
+    }
+    let parts: Vec<&str> = value.splitn(6, ':').collect();
+    let [_, partition, service, region, account, resource] = parts.as_slice() else {
+        return false;
+    };
+    let Some(path_and_name) = resource.strip_prefix("instance-profile/") else {
+        return false;
+    };
+    let name = path_and_name.rsplit('/').next().unwrap_or_default();
+    partition.starts_with("aws")
+        && *service == "iam"
+        && region.is_empty()
+        && account.len() == 12
+        && account.bytes().all(|b| b.is_ascii_digit())
+        && is_name(name)
+        && path_and_name.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 // ---------------------------------------------------------------------------
@@ -2157,11 +2253,18 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
+        // The configured and per-launch references, before the session's
+        // mint and any create call: a malformed one is refused here rather
+        // than by EC2 after the per-run security group exists. (The host's
+        // configuration was checked when it was read, before any AWS call.)
+        let mut launch = self.config.launch.overlay(per_launch);
+        launch.validate().map_err(|e| {
+            VmError::OperationFailed(format!("{e}; the launch is refused before any create call"))
+        })?;
         // The contract's tags (AWC-AREQ4) and deadline, before any EC2
         // request: the session they name is minted here.
         let launch_contract = self.launch_contract()?;
         let contract = launch_contract.as_ref().map(|c| c.tags.clone()).unwrap_or_default();
-        let mut launch = self.config.launch.overlay(per_launch);
         // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
         // root volume's size when the launch options name none.
         let root_volume_size_gb = per_launch
@@ -2204,6 +2307,10 @@ impl AwsEc2Orchestrator {
         let mut terminate_on_guest_shutdown = terminate_on_guest_shutdown;
         if let Some(contract) = &launch_contract {
             check_allowlists(&self.config.limits, &self.current_region()?, &instance_type)
+                .map_err(VmError::OperationFailed)?;
+            // `limits.volume_gib`: the root volume this launch would create,
+            // whether the host configures it or the launch requests it.
+            check_volume_size(&self.config.limits, root_volume_size_gb)
                 .map_err(VmError::OperationFailed)?;
             // AWC-AREQ5 L5 (amended): the instance and vCPU limits, counted
             // from the account, refuse the launch before any create call (the
@@ -2831,6 +2938,90 @@ mod tests {
             ..AwsEc2Config::default()
         };
         AwsEc2Orchestrator::new(test_creds("us-east-1"), cfg).unwrap()
+    }
+
+    /// AWP2 (`Cloud-VM-Adapters.md` § "Launch parameters"): the subnet, the
+    /// security groups, the key pair and the instance profile a launch
+    /// references are checked when `[cloud.aws]` is read. Well-formed values
+    /// (EC2's own id shapes, an instance profile by name or by ARN, a key
+    /// name with spaces) are kept as they are; each malformed one is refused
+    /// with an error naming its key. Negative control: unset keys pass.
+    #[test]
+    fn aws_launch_references_are_checked_when_the_configuration_is_read() {
+        let good = AwsLaunchOptions::from_config_table(&serde_json::json!({
+            "subnet-id": "subnet-0123456789abcdef0",
+            "security-group-ids": ["sg-0123456789abcdef0", "sg-1a2b3c4d"],
+            "key-name": "ops key (2026)",
+            "iam-instance-profile": "arn:aws:iam::123456789012:instance-profile/ah/guest-profile",
+            "root-volume-size-gb": 40,
+        }))
+        .expect("well-formed references");
+        assert_eq!(good.subnet_id.as_deref(), Some("subnet-0123456789abcdef0"));
+        assert_eq!(
+            good.security_group_ids,
+            ["sg-0123456789abcdef0", "sg-1a2b3c4d"]
+        );
+        assert_eq!(good.key_name.as_deref(), Some("ops key (2026)"));
+        for profile in [
+            "ah-guest",
+            "Guest+Profile=1,2.3@x_y-z",
+            "arn:aws:iam::123456789012:instance-profile/ah-guest",
+            "arn:aws-us-gov:iam::123456789012:instance-profile/ah-guest",
+        ] {
+            let parsed = AwsLaunchOptions::from_config_table(&serde_json::json!({
+                "iam-instance-profile": profile,
+            }));
+            assert_eq!(
+                parsed.map(|o| o.iam_instance_profile),
+                Ok(Some(profile.to_string()))
+            );
+        }
+        assert_eq!(
+            AwsLaunchOptions::from_config_table(&serde_json::json!({})),
+            Ok(AwsLaunchOptions::default())
+        );
+
+        let long_key = "k".repeat(256);
+        for (key, value) in [
+            ("subnet-id", serde_json::json!("vpc-0123456789abcdef0")),
+            ("subnet-id", serde_json::json!("subnet-")),
+            ("subnet-id", serde_json::json!("subnet-0ABC")),
+            (
+                "security-group-ids",
+                serde_json::json!(["sg-0ok", "default"]),
+            ),
+            ("security-group-ids", serde_json::json!("sg-0ok,sg_0bad")),
+            ("key-name", serde_json::json!(long_key)),
+            ("key-name", serde_json::json!("clé")),
+            ("key-name", serde_json::json!("tab\there")),
+            ("iam-instance-profile", serde_json::json!("has space")),
+            ("iam-instance-profile", serde_json::json!("p".repeat(129))),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::123456789012:role/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::1234:instance-profile/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam:us-east-1:123456789012:instance-profile/ah-guest"),
+            ),
+            (
+                "iam-instance-profile",
+                serde_json::json!("arn:aws:iam::123456789012:instance-profile/"),
+            ),
+        ] {
+            let mut table = serde_json::Map::new();
+            table.insert(key.to_string(), value.clone());
+            let err = AwsLaunchOptions::from_config_table(&serde_json::Value::Object(table))
+                .expect_err(&format!("{key} = {value} is refused"));
+            assert!(
+                err.starts_with(&format!("cloud.aws.{key} must be")),
+                "{err}"
+            );
+        }
     }
 
     /// `plain-base-ah-binary` is a known `[cloud.aws]` key holding an
