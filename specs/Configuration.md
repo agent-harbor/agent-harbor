@@ -4409,18 +4409,27 @@ behaviour is specified in
 `provider`, every captcha goes to the person. Only the user's, the
 organization's, the system's, the environment's and the command line's layers
 may set it; a repository or workspace layer's section is ignored and
-reported. A later layer's section replaces an earlier one as a whole.
+reported. A later layer's section replaces an earlier one as a whole, except
+the caps, which are read from their own layers whichever section is in effect:
+`monthly-cap-minor` in the organization's layer is the organization's cap and
+in the user's layer the user's own cap, and `monthly-cap-per-user-minor`,
+which only the organization's layer sets, caps each member of the
+organization. The server checks each cap on its own
+([Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha),
+step 5). A cap in any other layer, and a per-member cap outside the
+organization's layer, is ignored and reported.
 
-| Key                                       | Type    | Purpose                                                                                                 | Default |
-| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- | ------- |
-| `captcha-solver.provider`                 | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger        | none    |
-| `captcha-solver.adapter`                  | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                       | none    |
-| `captcha-solver.url`                      | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment | none    |
-| `captcha-solver.credential`               | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value               | none    |
-| `captcha-solver.currency`                 | string  | ISO 4217 currency of the cap and of the costs the provider reports                                      | none    |
-| `captcha-solver.monthly-cap-minor`        | integer | The most spent per calendar month (UTC), in minor units; required                                       | none    |
-| `captcha-solver.max-cost-per-solve-minor` | integer | Reserved against the cap before each solve, from 1 to the cap; required                                 | none    |
-| `captcha-solver.timeout-secs`             | integer | How long one solve may take (1 to 600)                                                                  | 120     |
+| Key                                         | Type    | Purpose                                                                                                             | Default |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- | ------- |
+| `captcha-solver.provider`                   | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger                    | none    |
+| `captcha-solver.adapter`                    | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                                   | none    |
+| `captcha-solver.url`                        | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment             | none    |
+| `captcha-solver.credential`                 | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value                           | none    |
+| `captcha-solver.currency`                   | string  | ISO 4217 currency of the cap and of the costs the provider reports                                                  | none    |
+| `captcha-solver.monthly-cap-minor`          | integer | The most spent per calendar month (UTC), in minor units: the organization's or the user's cap, by layer             | none    |
+| `captcha-solver.monthly-cap-per-user-minor` | integer | The most each member of the organization spends per calendar month (UTC), in minor units; organization's layer only | none    |
+| `captcha-solver.max-cost-per-solve-minor`   | integer | Reserved against each cap before each solve, from 1 to the smallest cap; required                                   | none    |
+| `captcha-solver.timeout-secs`               | integer | How long one solve may take (1 to 600)                                                                              | 120     |
 
 ```toml
 [captcha-solver]
@@ -4433,7 +4442,7 @@ monthly-cap-minor = 2000
 max-cost-per-solve-minor = 300
 ```
 
-A configured provider with a missing cap, a reservation above the cap, a URL
+A configured provider with no cap in any layer, a reservation above a cap, a URL
 that is not allowed or a credential that is not a vault reference is an error
 (the captcha then goes to the person), never a provider without a cap.
 

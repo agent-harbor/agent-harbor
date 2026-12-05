@@ -1554,8 +1554,9 @@ launcher exception is evaluated on.
   **incognito**; an incognito session is visible only to its **incognito audience**
   (Vocabulary). Rule 2 replaces only the resource checks (steps 2 and 3 of the access
   model); it does **not** bypass the team gate (step 1): a non-member of the session's
-  team does not see it, and a resource-less personal session (no team) is visible to
-  its own user and to no other. A session that later becomes resource-bearing is
+  team does not see it, and a resource-less session in a personal profile is visible
+  to whom [Resource Ownership](Organizations-and-Teams.md#resource-ownership) says.
+  A session that later becomes resource-bearing is
   governed by Rule 1 from then on.
 - **Incognito composes with Rule 1 (author proposal, D1).** Incognito narrows the
   audience, it never widens it: visibility is "in the incognito audience **and**
@@ -1603,8 +1604,9 @@ session's consent boundary and the person's role grants) and
 Suggest). The operator approved this design (2026-11-04, FMON-AREQ21): a reader may see a session when all three hold:
 
 1. **Team gate.** The reader is a member of the session's team at `viewer` or above
-   (`team_members`, resolved at the `grantee_resolver` seam). A session with no team
-   (a personal workspace) passes this gate for its own user.
+   (`team_members`, resolved at the `grantee_resolver` seam). A session in a personal
+   profile passes this gate for its owner and for organization operators
+   ([Resource Ownership](Organizations-and-Teams.md#resource-ownership)).
 2. **Observation grant.** The reader's org role holds the request category
    **`session.observe`** (new) for **every project** the session touches. The
    session's projects come from its repositories (`HistoryExposedRepos(S)`), mapped to

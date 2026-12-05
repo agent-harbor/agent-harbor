@@ -256,8 +256,8 @@
       description: Vitest over a scripted event stream: every call state label; the transcript kept apart from the assistant's rows; the read-back; the microphone always shown; Hang up releases the microphone on every end reason (=call.test.ts=, =call-panel.test.tsx=)
       status: passing
     - test_name: vcp_1d_call_survives_navigation
-      description: Playwright against the hub and the conductor with the fake talker: answer, navigate to three pages, the audio frames keep flowing and the call bar stays; Hang up ends it
-      status: pending
+      description: Playwright against the hub and the conductor with the fake talker (=webui/e2e-tests/voice-calls/=, =just test-voice-calls-e2e=): a published call request rings in the page and is accepted; collapsed into the bar, the call follows the user to three pages (settings, inbox, notes), the bar staying in the shell's band and the fake microphone's frames going up the same media socket on each; Hang up ends it as the user's ("You hung up.")
+      status: passing
 
 ** VCP-M1e: The verdict review
    :PROPERTIES:

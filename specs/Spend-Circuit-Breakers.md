@@ -17,8 +17,8 @@ last_updated: 2026-10-22
 > plan-cost pricing and on the currency rule, which awaits approval, and the
 > round H1 Spec Changes await approval); ◐ M6
 > (the Workspace-Template breaker at dispatch, §"Workspace-Template Circuit
-> Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section; its
-> approval card is still to be built, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 Spec Changes await approval); ☐ M8. Milestones M0–M8 in
+> Breaker"; branch promotion waits on Enabled Practices EP9); ◐ M7 (the trip's escalation page and its escalation down the chain, item 10 of that section, and the
+> approval of the trip's window through the REST route and the CLI, item 11; the WebUI card waits on the currency rule and the WebUI approval path, the refusal of a capped workspace no one can be paged for waits on Workspace Templates, and the round H1 and round I Spec Changes await approval); ☐ M8. Milestones M0–M8 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -664,7 +664,10 @@ milestone M7 (M7 Spec Changes A and B). Approved 2026-11-29 by ZK (M7-A,
 M7-B). Its escalation bullet carries out the operator's
 answer M7-3 (b) of 2026-11-29; how it is built (what "acknowledged" means,
 the timer, the key and the setting) is pending the operator's review (M7
-Spec Changes, round H1)._
+Spec Changes, round H1). Item 11 was added on 2026-12-04 in M7 part 2
+(round I): its first paragraph carries out the operator's answer M6-2 (a)
+of 2026-11-24, and how it is built is pending the operator's review (M7
+Spec Changes, round I)._
 
 A workspace configured by a Workspace Template has a spend circuit breaker:
 the `CircuitBreakerPolicy` its `daily_spend_cap_usd` and
@@ -814,15 +817,17 @@ gate of its own.
       the breaker refuses and when it admits work again (item 8), and quotes
       no dollar amount
       ([WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
-      It carries **no action** yet: a trip pauses no session, so no approval
-      route of §"Resuming via CLI, REST, and WebUI" applies to it. The
-      operator decided on 2026-11-24 (M6 operator question 2) that the item
-      will carry an approval of the breaker's window, raised by a
-      `spend.approve` holder through M5's override store and inbox card; that
-      card is built in a later M7 round and is not in the server yet. Nor is
-      it a Smart Inbox item (`GET /api/v1/inbox`), whose items are waiting
-      sessions: the page is in the recipient's notification inbox
-      (`GET /api/v1/notifications`, the WebUI inbox sink).
+      It carries the **approval of its window** (item 11): `extras.approval`
+      names the route (`method`, `route`), the `window` and the CLI
+      `command`, its amount left as `<delta>`, and its text says who raises
+      the ceiling and how, with no dollar amount. A trip pauses no session,
+      so no approval route of §"Resuming via CLI, REST, and WebUI" applies
+      to it; item 11's route does. The page still expects no response: the
+      approval is that route, and acknowledging the page only takes it
+      (**Escalation**, below). Nor is it a Smart Inbox item
+      (`GET /api/v1/inbox`), whose items are waiting sessions: the page is in
+      the recipient's notification inbox (`GET /api/v1/notifications`, the
+      WebUI inbox sink).
     - **Once per window epoch.** The page is keyed by the recorded transition
       (item 7), not by any in-memory state: its idempotency key is the
       workspace, the window, the epoch's start and the ceiling in force of the
@@ -917,7 +922,7 @@ gate of its own.
         `escalatedFrom` (the person whose page went unacknowledged) and
         `escalationAfterSecs`, and its text says whose page went
         unacknowledged and for how long. Like the first page, it quotes no
-        dollar amount and carries no approval yet.
+        dollar amount and carries the approval of the window (item 11).
     - **Nobody to page.** A `zero-human` workspace with no `spend.approve` or
       `default` chain is refused when its configuration is resolved (the
       zero-human rule of
@@ -939,6 +944,105 @@ gate of its own.
       campaign's, and it is handed to it
       (`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
       Until it lands, the trip of such a workspace is logged as above.
+
+11. **The trip's approval (M7 part 2).** The trip's escalation item carries
+    an approval of the breaker's window, and a `spend.approve` holder raises
+    it through M5's override store and inbox card (operator decision of
+    2026-11-24, M6-2 (a)). _Approved 2026-11-24 by ZK (M6-2 (a))._ How it is
+    built (pending the operator's review, M7 Spec Changes, round I;
+    `crates/ah-rest-server/src/workspace_breaker_approval.rs`), reusing
+    §"Resuming via CLI, REST, and WebUI" wherever it applies:
+    - _The surfaces._ `POST /api/v1/workspaces/{id}/breaker/approve` takes
+      `window` (`"daily"` or `"monthly"`), `unit` (`"usd"`), `mode` (`"add"`
+      or `"set"`), `amount`, and optional `reason` and `topUps` (amounts in
+      microdollars, as M5's request), and answers the approval or M5's
+      refusal body. The CLI is `ah workspace approve-breaker <ws>` with
+      `--window <window>`, `--approve-budget <delta>`, optional
+      `--top-up org=<delta>` and optional `--reason <note>`, in M5's delta
+      grammar, presenting the local approver credential on this machine's
+      daemon. The trip page names both (item 10).
+    - _Which ceiling._ The route first measures the breaker at the time of
+      the request, as a dispatch does (item 6: a transition is recorded and
+      an unpaged trip paged), so the recorded state is current. The named
+      window of the current epoch must have a ceiling and be `tripped`;
+      otherwise the approval is `409 breaker_not_tripped` and nothing is
+      written. A workspace the organization's catalog does not hold is
+      `404`.
+    - _The top-up_ is M5's top-up of a tripped ceiling, in USD only (any
+      other unit is `422 spend_top_up_invalid`): an addition, or a new
+      ceiling (`set`), which must be above the window's spend and above its
+      ceiling in force and is recorded as the difference (M5-1 (b): never a
+      lowering, never a ceiling the spend still reaches). The raised window
+      must clear: M5's hard-threshold rule at 100%,
+      `spent < new ceiling in force`, which is the breaker's own trip rule (item 7).
+    - _The other window._ Raising one window alone would leave the breaker
+      tripped when its other window has a ceiling and its spend has reached
+      it. That window is the approval's one other ceiling, at the `org`
+      level: the approval is refused with M5's
+      `409 spend_ancestor_top_up_required` naming its minimum
+      (`topUpGaps`), unless `topUps` (`--top-up org=<delta>`) raises it, by
+      an addition of at least the minimum or to a new ceiling per M5-1 (b);
+      a top-up of it when it would not stay tripped is
+      `422 spend_top_up_not_required`. The hierarchical `[spend]` caps are
+      not among the ceilings checked: they are a ceiling of their own
+      (item 5), and the approval resumes no session on them except as
+      below.
+    - _Who approves._ M5's authority check (§"Authority Check and Audit
+      Trail"), against the workspace's own organization context, the one its
+      policy resolves from and whose chain the trip pages (item 2): a person
+      of the organization signed in on one of their `ah-user-ids`, holding
+      `spend.approve`, with an `[org.spend]` envelope
+      (`403 spend_approval_forbidden` or `spend_envelope_exceeded`, naming
+      the next role of the chain). Being paged confers no authority: any
+      person who holds `spend.approve` approves, paged or not. A workspace
+      with no `[org]` takes M5's solo-operator rule.
+    - _The record._ One M5 transaction (`SpendLedgerStore::approve_budget`)
+      writes one `spend_budget_overrides` row per raised window, keyed by the
+      organization's window instance (scope `org`, the window, the epoch's
+      start), which is what raises the breaker (item 4); a raised other
+      window gets its own row of the same approval. The base of the raised
+      ceiling is the window's configured breaker ceiling, to which the
+      transaction adds every approved top-up of the window. The envelope is
+      charged the approval's largest row. The concurrent-approval check
+      refuses an approval when another top-up of the window was made after
+      the latest top-up the route read before it measured the breaker
+      (`409 spend_pause_already_approved`): a top-up that left the breaker
+      tripped does not block the approval, and one that another approval
+      commits at any point after that read, before or after the route's
+      measurement, is refused rather than raising the window twice. Because
+      the rows are the organization window's, they raise a `[spend]` USD cap
+      of the same organization window too, as an approval of that window
+      raises the breaker (item 4).
+    - _Re-arming._ After the commit the breaker is measured again: the raised
+      window is recorded `armed` (item 7), so the next dispatch is admitted,
+      the trip escalation stops (it escalates `tripped` rows only), and a
+      later spend that reaches the raised ceiling is a new trip of the epoch,
+      recorded and paged under a new key (item 10). The response's `state` is
+      the recorded state after the approval (`unmeasured` when that
+      measurement failed; the next dispatch measures it). The pages still
+      open (undelivered) of each raised window's trip are retracted, as M5's
+      approval retracts the pause's page.
+    - _Sessions paused on the same window._ A session paused by budget on
+      the `[spend]` USD cap of a raised organization window instance stands
+      on a ceiling the approval raised, and its own approval would now be
+      refused as already approved. It is resumed, as M5 round D item 6
+      resumes the sessions paused on a raised ceiling, its pause's page
+      retracted; its other ceilings are not checked, as round G1 item 3 says
+      of such sessions until the G1-5 rule is approved and built. This route
+      adds no rule of its own for them: whatever G1-5 settles for the
+      sessions an approval resumes through a raised ceiling applies here
+      too.
+    - _The response_ names the workspace, the window, the override, the
+      top-up, the ceiling in force after it, the window's spend, the
+      approver, the state after the approval, the other window raised
+      (`ancestors`) and the resumed sessions.
+    - _Not built: the WebUI card._ M5's card offers top-ups as money (the
+      **Approve +$10** and **+$50** buttons and **Custom Top-Up…**), and the
+      currency a top-up is shown and typed in is pending (§"Smart Inbox
+      Escalation & Notification Routing", the G1-6 currency rule), as is the
+      WebUI's approval path on the single-user daemon (M5-6). The trip's card
+      in the WebUI is built once both are decided; until then the page names
+      the CLI command and the route.
 
 ---
 
@@ -1954,10 +2058,11 @@ the spend sections of every layer it can read, and refuses with `400` naming a
 misspelled key. `ah config --explain spend` reads the file layers only; database
 layers and the repo-user layer are named as not read.
 
-| Method & Path                                | Description                                                                                                                                                                        |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/v1/spend/policies`                 | Returns the resolved hierarchical spend policy (org, departments, roles, campaign/branch defaults) and which layer pinned each ceiling.                                            |
-| `PUT /api/v1/spend/policies`                 | Updates org or team database-layer spend policies (requires `org.change` / admin authority).                                                                                       |
-| `GET /api/v1/spend/status`                   | Returns live utilization (`spent`, `reserved`, `limit`, `usedPercent`, `status: "ok" \| "warning" \| "tripped"`) filterable by `department`, `role`, `campaignId`, or `sessionId`. |
-| `POST /api/v1/sessions/{id}/approve-budget`  | Verifies `spend.approve` authority and `[org.spend]` envelope, records a `spend_budget_overrides` row, and resumes the session from `PausedByBudget`.                              |
-| `POST /api/v1/tasks/{taskId}/approve-budget` | Approves a campaign-level or role/department top-up and resumes all `PausedByBudget` sub-sessions of the campaign.                                                                 |
+| Method & Path                                  | Description                                                                                                                                                                        |
+| ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/spend/policies`                   | Returns the resolved hierarchical spend policy (org, departments, roles, campaign/branch defaults) and which layer pinned each ceiling.                                            |
+| `PUT /api/v1/spend/policies`                   | Updates org or team database-layer spend policies (requires `org.change` / admin authority).                                                                                       |
+| `GET /api/v1/spend/status`                     | Returns live utilization (`spent`, `reserved`, `limit`, `usedPercent`, `status: "ok" \| "warning" \| "tripped"`) filterable by `department`, `role`, `campaignId`, or `sessionId`. |
+| `POST /api/v1/sessions/{id}/approve-budget`    | Verifies `spend.approve` authority and `[org.spend]` envelope, records a `spend_budget_overrides` row, and resumes the session from `PausedByBudget`.                              |
+| `POST /api/v1/tasks/{taskId}/approve-budget`   | Approves a campaign-level or role/department top-up and resumes all `PausedByBudget` sub-sessions of the campaign.                                                                 |
+| `POST /api/v1/workspaces/{id}/breaker/approve` | Approves a top-up of a tripped window of the workspace's Workspace-Template circuit breaker and re-arms it (§"Workspace-Template Circuit Breaker", item 11).                       |

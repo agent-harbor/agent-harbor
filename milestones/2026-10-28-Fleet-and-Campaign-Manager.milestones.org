@@ -2918,7 +2918,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       claim) and leaves non-permitted items to the operator; the owner's
       re-check stays as a race guard.
     - S7 (/Approved 2026-11-26 by ZK (B35)./; the
-      details ☐ Proposed, approval pending (FM25, 2026-11-28)):
+      details /Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)./):
       =specs/Manager-Agent.md= § The evaluation scheduler, "The user's send
       wins" (and "Re-planning and cancelling"); =specs/Inbox-Prioritization.md=
       § Manager Composing (new); =specs/REST-Service/API.md= § Inbox

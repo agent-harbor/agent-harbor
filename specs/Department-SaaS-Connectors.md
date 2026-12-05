@@ -6384,7 +6384,12 @@ named):
    `placeholder_shape` has exactly one `{ref}`; a mode-S `[[gate_clis]]` entry
    declares `no_local_credentials = true`.
 7. Counts: at most 2,000 routes, 500 commands and 500 tool entries, so an
-   Extension cannot make the matching cost a denial of service.
+   Extension cannot make the matching cost a denial of service. The same holds
+   for the other tables (agent-proposed): at most 50 `gate_graphql` tables with
+   500 fields and 2,000 persisted queries each, and 50 `gate_batches` tables. The
+   members that hold a JSON pointer (`body_match.pointer`, `failure_when`, the
+   `item_route` members) start with `/` or are empty, and `items` is a JSONPath
+   starting with `$`; a malformed one is an error at load.
 8. **Risk tags agree with tiers.** On a service that takes Path B every route, command
    and tool entry has a `risk` tag from the seven of the standard; an unknown or missing
    tag is refused. An operation listed `read_only` has the tag `read` on every entry
@@ -6399,7 +6404,21 @@ named):
 **Where `tools_digest` lives** (agent-proposed). The `gate_schema = 1` tables
 carry no `tools_digest`: the digest pins the wrapped server's tool list, so it
 belongs to the wrapped-MCP gateway's server entry, and M9 places it there with the
-wrapped-server work rather than in the map tables.
+wrapped-server work rather than in the map tables. It is the field `tools_digest` of
+the `[[mcp_servers]]` entry, `sha256:` and 64 lowercase hex digits over the
+server's tool names and input schemas in name order (not the descriptions); a
+server no `[[gate_mcp_tools]]` entry names may not carry one (agent-proposed,
+approval pending).
+
+The choices marked agent-proposed in this section (the resource-template names,
+Path B entered by the map, `item_route` as three JSON pointers, `tools_digest` in
+the wrapped server's entry) and the validation rules that came from the review
+of the first M9 commit (route ambiguity across segments, `body_match` and body
+format, template syntax, the GraphQL and batch path grammar, and the Path B
+`action` and `risk` of a persisted query) are approved. The counts and the JSON
+pointer and JSONPath checks of rule 7 are not yet.
+
+_Approved 2026-12-04 by ZK (SaaS M9 gate-manifest choices)._
 
 The rules in [Manifest Validation Rules](#manifest-validation-rules) that bind
 categories to tables ("Categories travel with their tables") gain the pair

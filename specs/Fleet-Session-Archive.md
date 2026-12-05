@@ -709,7 +709,11 @@ for each session file:
       `imported_sessions` row has the token's executor id as `origin_node`;
       a session the server ingests from the running session, another
       executor's import, or another tenant's session is `403`.
-    - The imported session belongs to the token's `owner_user_id`. When the
+    - The imported session belongs to the token's `owner_user_id`, and is
+      placed in that user's personal profile unless the import names a team
+      the user is an active member of
+      ([Resource Ownership](Organizations-and-Teams.md#resource-ownership));
+      it is never visible to a team it was not placed in. When the
       SVID has no owner, the session belongs to the deployment owner on a
       single-user server, and the gateway refuses the token on a
       multi-tenant one. The gateway recognises a multi-tenant server as it
@@ -1832,8 +1836,8 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      placement and an empty-prompt `task_launch_params` row, in one signed
      tenant transaction of the request's tenant. `{id}` must be a session the
      caller may address (`404` naming it otherwise), and the continuation
-     takes `{id}`'s team (none for an organization-level session), so
-     whoever reaches the source through its team reaches the continuation
+     takes `{id}`'s owner (its team or its personal profile), so
+     whoever reaches the source reaches the continuation
      and uploads its recording too. The route takes the caller's
      ordinary credentials in both deployment modes: whoever may read the
      session may continue it. The continuation is registered after the run,

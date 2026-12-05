@@ -80,9 +80,10 @@ pub use ah_domain_types::{
 pub use approvals::*;
 pub use bindings::*;
 pub use budget_approval::{
-    ApproveBudgetRequest, ApproveBudgetResponse, BudgetAncestorLevel, BudgetAncestorTopUp,
-    BudgetDeltaError, BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError,
-    BudgetTopUpMode, BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
+    ApproveBudgetRequest, ApproveBudgetResponse, ApproveWorkspaceBreakerRequest,
+    ApproveWorkspaceBreakerResponse, BudgetAncestorLevel, BudgetAncestorTopUp, BudgetDeltaError,
+    BudgetRaisedAncestor, BudgetResumedSession, BudgetTopUpFlagError, BudgetTopUpMode,
+    BudgetTopUpUnit, SpendApprovalErrorBody, SpendNextApprover, SpendTopUpGap,
 };
 pub use capability_policy::*;
 pub use channels::*;
@@ -310,6 +311,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxManagerComposing,
+            InboxSecurityGate,
+            InboxSecurityApproval,
+            InboxAreqApproval,
+            InboxInteractiveCommand,
+            ManagerDispositionKind,
+            InboxManagerDisposition,
             InboxBudgetApproval,
             InboxBudgetSpend,
             BudgetTokenBreakdown,

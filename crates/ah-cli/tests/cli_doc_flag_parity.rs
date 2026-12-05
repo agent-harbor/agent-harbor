@@ -202,6 +202,13 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah workspace org-chart",
         argv: &["workspace", "org-chart"],
     },
+    // Spend Circuit-Breakers M7 part 2: the approval of a tripped workspace
+    // breaker's window. Pinned so its window, delta, top-up and note flags
+    // are the ones the document declares.
+    DocumentedCommand {
+        heading: "ah workspace approve-breaker",
+        argv: &["workspace", "approve-breaker"],
+    },
     // Department SaaS Connectors M3: the proposals queue and the Connector Tool
     // Gateway. Pinned so the documented filters, `--note` and the gateway's
     // `--extension`/`--session` are the flags the binary accepts.

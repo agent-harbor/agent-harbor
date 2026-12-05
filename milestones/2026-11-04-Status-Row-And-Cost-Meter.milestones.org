@@ -426,7 +426,7 @@
 
 ** M2g: Optional durable usage records at the hub (LRC-AREQ7)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M2f
    :END:
 
@@ -453,6 +453,10 @@
     - test_name: a_busy_hub_answers_transiently_and_never_acknowledges_an_uncommitted_post
       description: with the write lock held past 5 seconds, a post is answered =503= with =Retry-After= and no row of it is visible; once the lock is released the re-post is answered =200= and all of its rows are committed. A malformed record refuses the post with =400 llm_usage_item_invalid= naming its index.
       status: passing 2026-12-04 (=llm_proxy_tokens.rs=, SQLite file database: the write lock held by a real transaction). Mutation "no writer limit" red (the fifth post waited and got =503=, not =429=). An in-memory database is not a fair fixture: its one pool made the lookups before the write time out (=500=)
+    - test_name: stored_usage_records_behave_the_same_on_both_backends
+      file: =crates/ah-rest-server/tests/llm_proxy_tokens.rs= (with =ah-local-db= =llm_proxy_store::llm_proxy_usage_records_sqlite= and =_postgres=)
+      description: hub-ha's PostgreSQL check (2026-12-04). The real hub with =persist-usage= on, over a SQLite file and over the ephemeral PostgreSQL on the HA hub's path: =Database::open_single_owner_postgres= (what =AH_HUB_POSTGRES_URL= selects), as a role that owns its database and is neither superuser nor =BYPASSRLS=. On each: (1) a post carrying the same request twice, and a later re-post of two of its records, add each row once (the batched =INSERT … ON CONFLICT DO NOTHING=) and are answered as taken; (2) when the post returns =200= its rows are readable from a connection of the test's own; (3) after a restart the owner's stream carries the rows by capture session, then =seq=, a record without =seq= after the numbered ones of its capture session, then the live record; (4) the retention sweep deletes a row past the bound and nothing within it, and a session's delete removes its rows.
+      status: passing 2026-12-04 (both backends; the store test passes on both too). Mutation "a NULL =seq= ordered by the backend's default" (the query without its explicit unnumbered-last term) red on SQLite: =req_anon= came before =req_a1=, since SQLite sorts NULLs first and PostgreSQL's ascending order last. The query keeps the explicit order.
     - test_name: stored_usage_records_expire_after_the_retention_bound
       description: with =usage-retention-days= 1, a row written two days ago (clock-controlled) is deleted by the sweep and a row written today is kept; deleting the session deletes its rows.
       status: passing 2026-12-04 (=llm_proxy_tokens.rs=; the sweep's clock is its parameter). Mutation "no delete with the session" red ("its rows go with it")

@@ -344,27 +344,39 @@ switches turn it off:
   reports the degraded profile. This is a developer override, used mainly by
   tests whose agent must reach its endpoint directly.
 
-`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required`
-**requires** capture. That differs from the default only for a launch that
-already points the agent at an endpoint of its own. Unset, empty and any other
-value leave the default in place.
+`AH_REQUEST_CAPTURE` set to `1`, `true`, `yes`, `on` or `required` names
+the default explicitly: it wraps exactly the launches the default wraps.
+Unset, empty and any other value leave the default in place.
 
-**A launch with its own endpoint is not wrapped by default.** Such a launch
-uses `--llm-api` or `--llm-api-proxy-url`, or the agent's own base-URL variable
-is set in its environment: `ANTHROPIC_BASE_URL` (Claude); `OPENAI_BASE_URL`,
-`OPENAI_API_BASE` or `CODEX_API_BASE` (Codex); `OPENAI_BASE_URL` (OpenCode and
-Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini); `GROK_CLI_CHAT_PROXY_BASE_URL`,
-`GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL` (Grok); `CURSOR_API_ENDPOINT`
-(Cursor); `COPILOT_PROVIDER_BASE_URL` (Copilot); `AGY_API_BASE_URL`
-(AntiGravity); `OPENAI_HOST` (Goose); and `AMP_URL` (Amp). There are two reasons. Capture routes
-cover the providers' production hosts only, so the wrapper has nothing to
-observe at another endpoint. And the wrapper would move Claude off that
-endpoint, because it points `ANTHROPIC_BASE_URL` at the MITM. Such a launch
-keeps its endpoint and records the degraded profile. When that endpoint is
-an Agent Harbor LLM API proxy, the
-[explicit proxy path](#explicit-proxyconfiguration-override-path) observes
-it. Requiring capture wraps the launch anyway; hermetic tests that route a
-provider host to a local backend do this.
+**A launch with its own endpoint is captured, and its traffic goes to that
+endpoint.** Such a launch uses `--llm-api`, or the agent's own base-URL
+variable is set in its environment: `ANTHROPIC_BASE_URL` (Claude);
+`OPENAI_BASE_URL`, `OPENAI_API_BASE` or `CODEX_API_BASE` (Codex);
+`OPENAI_BASE_URL` (OpenCode and Qwen); `GOOGLE_GEMINI_BASE_URL` (Gemini);
+`GROK_CLI_CHAT_PROXY_BASE_URL`, `GROK_API_BASE_URL` or `GROK_MODELS_BASE_URL`
+(Grok); `CURSOR_API_ENDPOINT` (Cursor); `COPILOT_PROVIDER_BASE_URL`
+(Copilot); `AGY_API_BASE_URL` (AntiGravity); `OPENAI_HOST` (Goose); and
+`AMP_URL` (Amp). The wrapper captures it like any other launch, with the
+endpoint the launch named as the upstream: the capture proxy records each
+exchange and forwards it to that endpoint, never to the provider's production
+host.
+
+- Where the wrapper redirects the agent through its base-URL variable (Claude's
+  `ANTHROPIC_BASE_URL`), it points the variable at the capture proxy and hands
+  the proxy the launch's value as the route's upstream.
+- Where it redirects at the network (an environment proxy, the local TLS
+  endpoint, trust injection or the interpose shim), the launch's route covers
+  the endpoint's host and port, with the endpoint as the upstream, besides the
+  provider's production hosts. A plain-HTTP endpoint, such as a local backend,
+  is proxied the same way.
+- The proxy classifies the requests to that endpoint by the agent's provider
+  protocol, so inference exchanges become `LlmApiCall` records as they do on a
+  production host.
+
+The launch records the captured profile. A launch given
+`--llm-api-proxy-url` is not wrapped: its endpoint is an Agent Harbor LLM API
+proxy, which captures the traffic itself on the
+[explicit proxy path](#explicit-proxyconfiguration-override-path).
 
 Two cases take precedence over the rules above:
 
@@ -1083,8 +1095,9 @@ native session files, which is a fusion source of its own
 runs around the agent. A launch asks for capture before anyone knows whether a
 wrapper can be built: the launcher hands the session a notification socket
 whenever monitoring is on, and the wrapper may then find no proxy, no redirect
-shim, or no production route for the agent (amp: `ampcode.com` speaks amp's
-own wire and has no production route). The recorder therefore checks the
+shim, or no production route for the agent (an agent that is not supported,
+[LLM-Traffic-Sources.md § The sources declaration](LLM-Traffic-Sources.md#the-sources-declaration)).
+The recorder therefore checks the
 evidence when the session ends. Only a capture proxy binds the notification
 socket, so a recorder that never connected to it and recorded no `LlmRequest`
 event knows that no wrapper ran. It then writes a second capability event with
@@ -1221,7 +1234,7 @@ Useful developer overrides:
 
 - `AH_REQUEST_CAPTURE=0` (or `false`, `no`, `off`) disables transparent
   request capture even when monitoring is otherwise enabled, and
-  `AH_REQUEST_CAPTURE=1` (or `required`) requires it. See
+  `AH_REQUEST_CAPTURE=1` (or `required`) names the default. See
   [When capture runs](#when-capture-runs-the-default-and-the-opt-outs).
 - `AH_REQUEST_CAPTURE_ROUTES` supplies semicolon-separated
   `HOST=UPSTREAM[,backend=CUSTOM_BACKEND]` routes.

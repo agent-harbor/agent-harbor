@@ -240,10 +240,17 @@ median that is not positive), no cap applies and `O = O_fit`.
   the target. It is a first-order estimate (latency grows faster than
   linearly near saturation), to be calibrated from the history.
 - `O` is fleet-wide; each pool's share is proportional to its running and
-  ready work, as for inference. With several people answering a workspace's
-  items, `O` is the sum of each person's `A_H / a`, each from that person's
-  own signals or priors (Open question 5 of
-  [Fleet-Balance.md](Fleet-Balance.md#open-questions)).
+  ready work, as for inference.
+- **Several people.** With several people answering a workspace's items, `O`
+  is the largest decision load the people can serve when each waiting item
+  can go only to the people eligible to answer it (its route and the grants
+  it needs), each person's capacity being their own `A_H / a` from their own
+  signals or priors; when anyone may answer anything this is the sum. Two
+  people of ten sessions each give `O = 20` only when either may answer every
+  item; when every waiting item can go to one of them, `O = 10`. An item
+  counts against the person who answers it. The hub shows one supply for the
+  workspace, and each person sees their own supply only on their own
+  surfaces.
 - An `unknown` verdict makes `O` unknown, listed under `unknown.operator`;
   it is never counted as zero supply.
 - **No upper bound.** A fleet whose questions are all answered by the manager
@@ -611,7 +618,9 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **Operator supply.** `O` over synthetic `a`, presence forecasts and
   latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
   applies the latency cap; manager-answered items do not raise `a`; the cap
-  at `max-sessions` sets `capped`.
+  at `max-sessions` sets `capped`; two people of ten sessions each give
+  `O = 20` when either may answer every item and `O = 10` when every waiting
+  item may go to only one of them.
 - **Pools.** An executor satisfying two pools is never counted twice. With a
   Mac whose 2 spare sessions could serve `any` or `macos`, 10 ready `any`
   items, ample Linux spare and 2 ready macOS items, the Mac's spare goes to

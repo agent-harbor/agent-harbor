@@ -117,3 +117,15 @@
   =scripts/test_ambient_ah_vars_guard.py=). The cause of =normal= is
   still unknown: 8 of 8 whole-file runs of the build pass on bare-003.
   Next: the same loop on bare-001, through =scripts/run-test-suite.sh=.
+
+  The loop on bare-001, 2026-12-05, at =agents= =7619c94348=, in a
+  workspace of its own, through =just test-rust-package
+  launcher-commands-e2e --test launcher_session_priority= under
+  =heavy-slot=: 8 of 8 runs passed all 29 tests (317–524 s each). So
+  =normal= does not reproduce on the report's host either: 16 of 16
+  whole-file runs pass across bare-001 and bare-003. What the
+  investigation fixed stays: the task window's login-profile
+  environment (=write_env_launcher_script=) and the test-run guard that
+  refuses an installed =ah='s =AH_BIN=. Proposed: resolve as not
+  reproducible at current =agents=; reopen with the failing run's
+  daemon log if it recurs.
