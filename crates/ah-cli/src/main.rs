@@ -263,6 +263,12 @@ fn main() -> Result<()> {
     // Before anything is started and while this is the only thread: nothing this
     // process starts may inherit what the server handed it.
     ah_proc_contain::launch_secrets::take_at_process_start();
+    // The gate link a recorder handed this launcher
+    // (`specs/Sandboxing/Sudo-Broker.md` § Approval transport): connected and
+    // its address removed before anything is started, so nothing this
+    // process starts, the agent included, can take it. Still the only thread.
+    #[cfg(unix)]
+    ah_recorder::gate_link::take_at_process_start();
     // The front-end this launch was started from (FES-AREQ10), taken out of
     // the environment unless it is `manager`, so a session an agent starts
     // does not inherit `ah-lite`. Still the only thread.
