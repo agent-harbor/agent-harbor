@@ -747,9 +747,11 @@ the branch becomes active or lands. `agent-harbor`'s own AREQs are read like
 any other repository's.
 
 An AREQ's identity is its id (`<NS>-AREQ<n>`) and repository. A proposed card
-takes the next free number of its namespace on the branch it is written to;
-when two branches propose the same number, the one that lands second is
-renumbered at its merge, as any colliding AREQ number is.
+takes the next free number of its namespace across every branch the ledger
+reads, its pending writes included. Two different cards with one id on two
+branches are a collision: the ledger lists both, flagged, and an approval of
+either waits until the one that lands second is renumbered at its merge.
+☐ Not implemented: [the ledger merges two cards that share an id](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 
 ### FM-AREQ42: The AREQ lifecycle
 
@@ -826,8 +828,11 @@ target with the `:landing_branch:` property of its `* Document` heading
 ([Milestones-Files.md → `* Document` properties](Milestones-Files.md));
 without one it lands on its repository's agentic mainline. A branch is
 **active** while at least one milestones file declares it and has a milestone
-that is not completed, or while a live session works on it; in a multi-repo
-workspace the same branch name across repositories is one active branch.
+that is not completed, while a live session works on it, or while it holds an
+approved AREQ card that its repository's agentic mainline does not, until it
+lands or the operator withdraws the card; in a multi-repo workspace the same
+branch name across repositories is one active branch.
+☐ Not implemented: [a branch whose plans are complete leaves the scan set before it lands](../issues/2026-12-04-the-areq-ledger-merges-two-different-cards-that-share-an-id-and-drops-an-approved-card-whose-branch-completed-its-plans.org).
 `repro branch` is one way to create one; any VCS branch of that name serves.
 The ledger groups by active branch where it grouped by initiative.
 
@@ -1276,7 +1281,8 @@ no server behaviour of its own:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
   [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
-  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  `approval_request`, `budget_approval_required`, `areq_approval` or `security_approval`) is refused
+  by the CLI, and the server refuses
   the routes that decide those to a Manager's token: the operator decides them.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
@@ -1858,7 +1864,8 @@ agent's environment ahead of those the launch sets itself, which win),
 `appendSystemPromptFile` (passed as Claude Code's `--append-system-prompt-file`
 after its own arguments) and `pinnedExecutor` (the executor every process runs on,
 without executor selection: a resume or a fork finds the baseline's transcript only
-on the host and in the directory that wrote it). Each part is optional. A malformed
+on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
+default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
 one fails the launch, naming the part
 (`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
 
@@ -2062,6 +2069,7 @@ system-prompt-path = ".ah/manager/system-prompt.md"   # optional
 watches = [ { name = "fleet-events", command = "ah agent monitor" } ]  # description optional
 inherit-env = []   # beyond PATH and SSH_AUTH_SOCK, which are always inherited
 operator-env = ["TMUX", "TMUX_PANE"]   # the operator's fork only
+sandbox = "local"   # the default; "none" turns the sandbox off
 ```
 
 `operator-env` names variables that only the **operator's** fork inherits, such as a
@@ -2094,6 +2102,25 @@ Claude Code keeps a conversation under its working directory, so a fork started
 anywhere else wouldn't find S. S's own requests never reach the model, but its warm
 calls do, and they warm only the prefix the forks share if S was launched the same
 way.
+
+<a id="the-seeded-launch-sandbox"></a>
+
+**The sandbox** (operator ruling, 2026-12-04: "The default in agent harbor should
+be using the local sandbox with internet on."). S, the operator's fork and every
+event fork run in the launcher's `local` sandbox with the network allowed, which
+remote mode needs as well: on macOS the sandbox without the network refuses a
+remote-mode launch (decision Q93). The posture is part of the launch
+configuration (`launchConfig.sandbox`), so the forks the host starts match S:
+`"local"` makes their task request ask for the sandbox with `allow-network`, and
+`"none"` runs them unsandboxed. The launcher states the posture on every process
+it starts (`--sandbox-type local --allow-network true`, or `--no-sandbox`) rather
+than leaving it to the launching user's defaults. The workspace may turn the
+sandbox off with `[manager_agent.seed] sandbox = "none"`, and `ah manager tui
+--no-sandbox` does it for one launch: the operator's own launcher starts the
+Manager that way (the same ruling: "In my ai launcher in ~/dotfiles, I can have a
+way to launch the manager and this should launch it without the sandbox"). A
+launch configuration without `sandbox` means `"local"`. The host's own Manager,
+which has no launch configuration, launches as before.
 
 **Inside a git repository** (operator direction, 2026-11-24: the Manager is
 launched from `~/dotfiles`, a git repository, and its forks inherit that directory;
@@ -3793,7 +3820,7 @@ was given, and so it does not schedule evaluations.
     the item, so nothing the Manager decides afterwards is delivered. The
     stop action ends the Manager's claim and evaluation the same way, and
     the item stays with the operator.
-    ☐ Proposed, approval pending (FM25, 2026-11-28):
+    _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
     - The send takes the session's items for the operator before it is
       delivered, for one `manager.claim-lifetime`; the stop takes the one
       item until its wait ends. Meanwhile a Manager's claim is refused,
@@ -4449,8 +4476,8 @@ the user's consent and safety boundaries.
 
 ### Distilling voice notes
 
-☐ Proposed, approval pending (drafted by mobile-pwa@voice-mgr at fm-mgr's request,
-2026-11-27; the rough-note mode itself was approved 2026-11-27 by Zahary Karadjov): how the
+_Approved 2026-12-04 by ZK (drafted by mobile-pwa@voice-mgr at fm-mgr's request, 2026-11-27;
+relayed by voice-mgr; the rough-note mode itself was approved 2026-11-27 by ZK)_: how the
 Manager turns rough notes into task proposals
 ([Voice-Dictation-Intents.md → Distilling Notes](Voice-Dictation-Intents.md#distilling-notes)).
 

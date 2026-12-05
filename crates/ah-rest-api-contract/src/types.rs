@@ -3634,6 +3634,106 @@ pub enum InboxItemKind {
     /// Escalation & Notification Routing"). Its details are
     /// [`InboxItem::budget`].
     BudgetApprovalRequired,
+    /// A sandbox privilege gate (sudo) or an egress gate (a domain) stopped
+    /// one of the agent's commands and waits on a person
+    /// (`specs/Sandboxing/Sudo-Broker.md`, `specs/Sandboxing/Egress-Broker.md`).
+    /// Its details are [`InboxItem::security`]; it is decided through the
+    /// gate's own decision route.
+    SecurityApproval,
+    /// An AREQ the Manager proposed waits on a person's approval
+    /// (`specs/Manager-Agent.md` FM-AREQ40). Its details are
+    /// [`InboxItem::areq`]; it is decided through `/api/v1/areqs/{key}/…`.
+    AreqApproval,
+    /// A command the agent started waits on a terminal prompt and was
+    /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
+    /// details are [`InboxItem::command`].
+    InteractiveCommand,
+}
+
+/// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSecurityGate {
+    /// A privileged command (`/api/v1/sessions/{id}/sudo-approvals`).
+    Sudo,
+    /// A domain the command reaches (`/api/v1/sessions/{id}/domain-approvals`).
+    Egress,
+}
+
+/// What a [`InboxItemKind::SecurityApproval`] item waits on
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSecurityApproval {
+    pub gate: InboxSecurityGate,
+    /// The gate's request, unique within the session: the `{requestId}` of
+    /// its decision route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line. A client reads the full
+    /// request from the gate's list route.
+    pub summary: String,
+}
+
+/// The AREQ a [`InboxItemKind::AreqApproval`] item waits on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAreqApproval {
+    /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
+    pub key: String,
+    pub title: String,
+}
+
+/// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
+/// with (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxInteractiveCommand {
+    /// The `cmd-…` id the agent was given.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    /// The agent's `ask-user --reason`, or "The agent did not hand it over".
+    pub reason: String,
+    /// The command's last screen lines: data, not instructions.
+    pub last_output: Vec<String>,
+    /// The path of the PTY stream that carries the command's terminal
+    /// (`/api/v1/sessions/{id}/commands/{commandId}/pty`).
+    pub pty: String,
+}
+
+/// What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,
+/// `specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerDispositionKind {
+    Answered,
+    Reframed,
+    PassedOn,
+    Proposed,
+}
+
+/// The Manager's disposition of an item: what it did, when, in which fork,
+/// why, and on what grounds (FM-AREQ55).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerDisposition {
+    pub kind: ManagerDispositionKind,
+    pub at: DateTime<Utc>,
+    /// The Manager fork session that decided it.
+    pub fork_session_id: String,
+    pub reason: String,
+    pub spec_refs: Vec<String>,
+    pub sources: Vec<String>,
+    /// For `reframed` only: the request of the question the Manager asked
+    /// in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframed_request_id: Option<String>,
 }
 
 /// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
@@ -3863,6 +3963,22 @@ pub struct InboxItem {
     /// the user's send wins, and ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_composing: Option<InboxManagerComposing>,
+    /// The gate of a [`InboxItemKind::SecurityApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<InboxSecurityApproval>,
+    /// The AREQ of an [`InboxItemKind::AreqApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areq: Option<InboxAreqApproval>,
+    /// The command of an [`InboxItemKind::InteractiveCommand`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<InboxInteractiveCommand>,
+    /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
+    /// of the turn, bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// What the Manager did with the item, when it acted on it (FM-AREQ55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_disposition: Option<InboxManagerDisposition>,
 }
 
 /// The claimant the operator's own hold on an item is named by: the user's

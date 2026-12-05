@@ -125,6 +125,7 @@ mod task_names {
     pub(super) const TRIP_ESCALATOR: &str = "workspace breaker trip escalator";
     pub(super) const MANAGER_EVALUATION_SCHEDULER: &str = "manager evaluation scheduler";
     pub(super) const USAGE_BINDING_WRITER: &str = "remote-proxy usage binding writer";
+    pub(super) const USAGE_RETENTION_SWEEP: &str = "remote-proxy usage retention sweep";
 }
 
 /// Start the budget-pause workers (`crate::budget_pause`, Spend
@@ -478,6 +479,16 @@ impl Server {
                 state.db.pool().clone(),
             ));
             dependency_tasks.push(task_names::USAGE_BINDING_WRITER, writer.abort_handle());
+            // LRC-AREQ7, "A retention bound": a hub that stores the proxy's
+            // usage records deletes each one its retention after it was
+            // written.
+            if config.llm_proxy_persist_usage {
+                let sweep = tokio::spawn(crate::proxy_usage::run_usage_retention_sweep(
+                    state.db.pool().clone(),
+                    config.llm_proxy_usage_retention_days,
+                ));
+                dependency_tasks.push(task_names::USAGE_RETENTION_SWEEP, sweep.abort_handle());
+            }
         }
         // M2: if a platform-bot Telegram client is wired but the
         // ChannelRouter doesn't carry a corresponding TelegramChannel,
@@ -2784,6 +2795,7 @@ impl Server {
                         SessionImportRouteLimit {
                             limiter: Arc::clone(&import_limiter),
                             route: SessionImportRoute::Register,
+                            deployment_mode: config.deployment_mode,
                         },
                         session_import_rate_limit,
                     ),
@@ -2798,6 +2810,7 @@ impl Server {
                         SessionImportRouteLimit {
                             limiter: Arc::clone(&import_limiter),
                             route: SessionImportRoute::Held,
+                            deployment_mode: config.deployment_mode,
                         },
                         session_import_rate_limit,
                     ),

@@ -558,6 +558,17 @@ provisioning timeout (its process died between the claim and step 6)
 is marked `Failed` by the reaper, which frees the scope, and its
 queued inbounds go to a fresh session.
 
+The `Provisioning` row is the claim of the scope, written before anything is
+allocated, so it carries no executor, sandbox, workspace or expiry. Step 6
+records each resource on the row as soon as it is allocated: the executor
+when it is chosen, the sandbox handle when the sandbox exists, the workspace
+path when the workspace is materialized. The session becomes `Active` only
+with all three recorded and `expires_at` set, which the database enforces.
+When the reaper fails a `Provisioning` session it releases exactly the
+resources its row records, so a process that died midway through step 6
+leaves nothing behind and a resource that was never allocated is never
+released.
+
 ### Session lifetime data model
 
 ```rust
@@ -565,12 +576,14 @@ pub struct DelegatedAgentSession {
     pub id: SessionId,
     pub delegated_agent_id: DelegatedAgentId,
     pub scope_key: String,
-    pub sandbox_handle: SandboxHandle,
-    pub workspace_path: PathBuf,
-    pub executor_id: ExecutorId,
+    /// `None` until step 6 allocates it; set on every session past `Provisioning`.
+    pub sandbox_handle: Option<SandboxHandle>,
+    pub workspace_path: Option<PathBuf>,
+    pub executor_id: Option<ExecutorId>,
     pub started_at: DateTime<Utc>,
     pub last_activity_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    /// `None` while `Provisioning`; set by step 6g.
+    pub expires_at: Option<DateTime<Utc>>,
     pub message_count: u32,
     pub state: SessionState,
 }
@@ -1139,16 +1152,20 @@ CREATE TABLE delegated_agent_sessions (
     id                  TEXT PRIMARY KEY,
     delegated_agent_id  TEXT NOT NULL REFERENCES delegated_agents(id),
     scope_key           TEXT NOT NULL,
-    sandbox_handle      BLOB NOT NULL,                -- opaque to host; sandbox-system-specific
-    workspace_path      TEXT NOT NULL,
-    executor_id         TEXT NOT NULL,
+    sandbox_handle      BLOB,                         -- opaque to host; sandbox-system-specific; NULL until allocated
+    workspace_path      TEXT,                         -- NULL until materialized
+    executor_id         TEXT,                         -- NULL until placed
     started_at          TEXT NOT NULL,
     last_activity_at    TEXT NOT NULL,
-    expires_at          TEXT NOT NULL,
+    expires_at          TEXT,                         -- NULL while Provisioning
     message_count       INTEGER NOT NULL DEFAULT 0,
     lease_holder        TEXT,                         -- server process processing the queue
     lease_expires_at    TEXT,
-    state               TEXT NOT NULL                 -- Provisioning | Active | Awaiting:* | Expired | Terminated | Failed
+    state               TEXT NOT NULL,                -- Provisioning | Active | Awaiting:* | Expired | Terminated | Failed
+    -- Only a Provisioning or Failed row may lack its resources.
+    CHECK (state IN ('Provisioning', 'Failed')
+           OR (sandbox_handle IS NOT NULL AND workspace_path IS NOT NULL
+               AND executor_id IS NOT NULL AND expires_at IS NOT NULL))
 );
 CREATE INDEX delegated_agent_sessions_scope ON delegated_agent_sessions (delegated_agent_id, scope_key, state);
 -- At most one live session per scope (step 4 of the session lifecycle).

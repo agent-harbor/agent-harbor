@@ -130,7 +130,9 @@ kept for analytics that only need the coarse split).
 
 - A participant **joins** the roster the first time it delivers a message, or —
   for humans — the moment they open a session in **drive** mode via Session
-  Sharing (so the agent is told before their first message).
+  Sharing (so the agent is told before their first message). A person the owner
+  removed does not rejoin by opening a link
+  ([Session-Sharing § Owner authority](Session-Sharing.md#owner-authority)).
 - A participant is **active** while it holds a live drive grant or an open channel
   binding, and goes **idle** after an inactivity window. The Owner is always in the
   roster: a roster read lists an active Owner even when no participant event

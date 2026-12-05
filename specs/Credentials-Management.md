@@ -45,6 +45,15 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
 
 ## Architecture
 
+**No Prometheus requirement (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Agent Harbor must not require Prometheus. Every product behaviour in this spec, from
+selection, admission and the limits it reads to the plan-worth weights, works from what the hub
+and the proxy record themselves (the hub's database and the proxy host's own files). An external
+store such as Prometheus may be used to make something faster or cheaper, never as the only
+source of a behaviour. The analyses this spec runs on the fleet's Prometheus (the probes, the
+experiments and the baselines below) are research done by the team on one deployment, not
+something a deployment needs.
+
 ### Storage Structure
 
 Credentials are stored in Agent Harbor's standard configuration directory under a dedicated `credentials/` subdirectory (see [Configuration.md](Configuration.md) for exact paths):
@@ -602,9 +611,10 @@ file. Codex is the case where this needed a rule, because its capture route
 once replaced `CODEX_HOME` and the key: see
 [LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
 This matters for every monitored launch, because capture is on by default. A
-launch whose endpoint is set explicitly (`--llm-api`, `--llm-api-proxy-url`, or
-the agent's own base-URL variable) keeps that endpoint and is not wrapped
-unless capture is required
+launch whose endpoint is set explicitly (`--llm-api` or the agent's own
+base-URL variable) is wrapped too and keeps that endpoint: capture forwards its
+traffic there. A launch given `--llm-api-proxy-url` is captured by that proxy
+and not wrapped
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
 #### Placeholder credentials and interactive Claude Code
@@ -3454,8 +3464,10 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     standard errors (one-sided 99%). Otherwise the verdict is _cannot distinguish_, naming the
     hypotheses not rejected and those not compared, and why. A hypothesis with no converged,
     separable fit is not compared and is not ruled out, so it prevents a verdict of supported.
-  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§
-    Probes for the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
+  - _Mix rescale, where the fit runs._ Offline. Today it reads the fleet's Prometheus as the probes
+    do (§ Probes for the manager), an optional store under § Architecture's no-Prometheus rule; the
+    same fixture is to be built from hub or proxy records once they hold the mix (the issue named
+    under "until the first fit"): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
     series into an anonymized recorded-series fixture (keeping `plan`, a closed set of plan ids), and
     `cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>`
     fits every hypothesis to each pool and prints each fit (its weights with their spread, its
@@ -3489,11 +3501,13 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the cost
     popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
     `ah_rest_server::account_limits::plan_worth`).
-  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the
-    counter with its `plan` label exported by the fleet's proxies (a deploy of the proxy host's
-    `llm-api-proxy`), several days of its increments in Prometheus, within its 15-day retention, on
-    accounts whose mixes vary, and a report whose verdict supports one hypothesis under which the
-    provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
+  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need
+    several days of the per-request mix with its `plan`, on accounts whose mixes vary. Under the
+    no-Prometheus rule (§ Architecture) that history must come from what the hub and the proxy
+    record; today only the fleet's Prometheus holds it (the counter with its `plan` label, 15-day
+    retention), a gap recorded in
+    `issues/2026-12-05-the-plan-worth-mix-fit-has-no-source-but-prometheus.org`. They also need a report whose verdict supports one
+    hypothesis under which the provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
     the first. Until then every prior is used unrescaled, and every `prior`-state row is
     `unrescaled`. Should the evidence support H3 or H3c, recording weights first needs a spec change
     that specifies a rescale by account or by plan.

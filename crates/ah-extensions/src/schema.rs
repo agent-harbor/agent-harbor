@@ -203,6 +203,14 @@ pub struct McpServer {
     /// HTTP headers (for `http` / `sse` transports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headers: Option<BTreeMap<String, String>>,
+
+    /// The pin of a wrapped upstream server's tool list: `sha256:` and the 64
+    /// lowercase hex digits of [`crate::gate_mcp::tools_digest`] over the
+    /// server's `tools/list` answer (names and input schemas). Only a server a
+    /// `[[gate_mcp_tools]]` entry names carries one (`specs/Department-SaaS-Connectors.md`,
+    /// "Surface 3: wrapped upstream MCP servers", "Drift is pinned").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_digest: Option<String>,
 }
 
 impl McpServer {

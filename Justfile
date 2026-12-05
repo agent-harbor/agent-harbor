@@ -1654,6 +1654,15 @@ test-platform-runner:
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
 
+# The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
+# its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
+# matches what the pinned toolchain records, the hook takes its arguments from
+# the helper, and the detector stays quiet with the workaround and warns for a
+# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
+# toolchain on a two-crate probe workspace.
+test-clippy-depinfo-workaround:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
+
 # Verify that every test recipe forwards its `*args` with the caller's quoting
 # intact (see `quote-args` at the top of this file).
 test-just-variadic-args:
@@ -5120,6 +5129,12 @@ test-install-script-windows-served *ARGS:
 # scripts/upload-windows-cloudflare.sh, with a fake rclone. No network.
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
+
+# The channel 3 upload of the Linux portable tarballs and their signed
+# SHA256SUMS (specs/Packaging.md § Linux portable tarball authentication),
+# with a fake rclone and a throwaway gpg key. No network.
+test-linux-portable-release-publishing:
+    @python3 -I "{{root-dir}}/tests/linux_portable_release_publishing_test.py"
 
 # The Windows updater's build and publication (BPP-M2u): the publication rule
 # of the channel 3 upload against a local rclone tree, the osslsigncode
