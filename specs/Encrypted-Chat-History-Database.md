@@ -149,6 +149,25 @@ returned; a title match ranks above the same word in a body, and a word match
 above a substring-only one; equal scores order by recency, then id.
 _Approved 2026-12-03 by ZK (one ranking for chat and coding-session search)._
 
+Three further rules belong to the same ranking. **Class weights:** each
+row's `bm25()` is weighted by its text class: created 4, authored 2 (with the
+title at 3 within it), observed 1, the URL list ½. A session that wrote a
+pull request so outranks one that only printed it. A chat's text is all
+authored, so one formula serves both searches, and hits keep reporting their
+tier and phrase flag for the federated merge. **PostgreSQL:** the PostgreSQL
+session index scores with its built-in `ts_rank_cd`, with the same class
+weights, not with a re-implementation of BM25. The two backends therefore
+agree on which sessions a search finds, but not necessarily on their order
+or scores, and the parity test (`tests/sds3_session_index_features.rs`)
+compares hit sets only (see
+[issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
+**The PostgreSQL chat store** (`PgContentStore`) has no index of its own.
+It applies the one rule in memory, over an FTS5 index of the records it
+already reads, so chat search orders the same on both backends and FHA-M3's
+conformance test stays as it is. A persistent PostgreSQL index for it waits
+for FSA12's per-tenant design. _Approved 2026-12-05 by ZK (class weights;
+ts_rank_cd on PostgreSQL with hit-set parity)._
+
 ---
 
 ## 1. Executive Summary & Goals
@@ -1712,12 +1731,37 @@ blind index needed; the session index ranked by tiers of text classes.
 - **Unchanged.** The SDS8 store (in-memory databases, `daemon.sqlite`) keeps
   the decrypted ranking, so `tests/sds3_chat_session_seam.rs` compares the two
   stores' hit sets, not their scores or order.
-- **Coding sessions** (the session index, `SessionIndexStore`): moving them to
-  this rule is the next step of SDS30. Two points went back to the operator on
-  2026-12-03 before it is built: how the created-first preference of
-  Fleet-Session-Archive.md §4 and the tier of a federated hit
-  (Federated-Session-Search.md, "Ordering across sources") are kept, and how
-  the PostgreSQL session index, which has no `bm25()`, scores.
+- **Class weights** (operator decision 2026-12-05). Each word-table row's
+  `bm25()` is multiplied by its text class's weight (`TextClass::weight`):
+  created 4, authored 2, observed 1, the URL list ½. A word-table row's class
+  is `rowid % 4`. The previous segment format's rows carry no class, and the
+  trigram table has one row per segment, so both weigh as authored text (the
+  trigram table's at half that). A chat's text is all authored.
+- **Coding sessions** (the session index, `SessionIndexStore`). The
+  candidates are the lookup rule's, capped at 2,000 as before ("Search ranks
+  from the index" below). They are ordered by the sum over the query words
+  of each word's best class-weighted score (`chat_history::session_index::rank_index_candidates`),
+  then recency, then id; `SessionIndexHit::score` carries the sum, no longer
+  a value in `[0, 1)`. A candidate that the lookup found through another
+  alternative of a word (a vocabulary term, an identifier phrase) gains
+  nothing for that word. Each hit still reports the tier and phrase flag of
+  `index_rank`, for the federated merge (Federated-Session-Search.md,
+  "Ordering across sources") and for where its details look for the matched
+  turn. The tiered score `(2 × tier + phrase + ½ × event) / 8` is gone; an
+  observed hit's details look in every class but the URL list first, then
+  in any turn.
+  - **SQLite:** each word's best class-weighted FTS5 `bm25()` over the
+    entry's segments, in the snapshot of the lookup
+    (`fts_segments::word_scores`).
+  - **PostgreSQL** (operator decision 2026-12-05): each word's best
+    `ts_rank_cd` over the entry's `history_index_segments` rows, times the
+    row's class weight (`pg_session_index::rank_scores`). A word found only
+    as a substring adds nothing there. The rows hold the title in the
+    header's authored text, so the title has no weight of its own. The two
+    backends find the same sessions with the same details. Their order and
+    scores may differ, so `tests/sds3_session_index_features.rs` compares
+    hit sets
+    ([issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org](../issues/2026-12-01-history-search-scores-differ-between-sqlite-and-postgresql-because-bm25-ranks-over-different-candidate-sets.org)).
 - **The PostgreSQL chat-history store** (`PgContentStore`, FSA12) has no
   index of its own: it applies the same rule over the records the reader may
   see, in an in-memory FTS5 index of them, one row per session, with the
@@ -1726,7 +1770,10 @@ blind index needed; the session index ranked by tiers of text classes.
   records to build that index; only the statistics `bm25()` reads differ
   from the SQLite store's. FHA-M3's `tests/history_store_conformance.rs`
   requires the two backends to return the same chat hits in the same order,
-  which this keeps.
+  which this keeps. Decided 2026-12-05 (operator, relayed by fsa-mgr): it
+  stays so; a persistent PostgreSQL index for chat history waits for FSA12's
+  per-tenant design. Chat search is therefore order-equal across backends,
+  while the session index is compared on hit sets only.
 - **Tests.** `tests/sds30_ranking_from_index.rs`: the filters apply before a
   record is decompressed; only the hits returned are decompressed; a record
   missing a word is not a hit; a title match ranks above a body match, a word
@@ -2261,6 +2308,12 @@ list`, `search`, `show` and `status` (its record counts, storage totals
         an entry row carries `index_updated_at` and `index_agent`, which
         the ranking orders and filters by.
       - **The rank** (`chat_history::session_index::index_rank`, shared).
+        **Replaced as the order by SDS-AREQ16 (approved 2026-12-03 and
+        2026-12-05):** hits are ordered by the class-weighted score of
+        [One ranking for chat-history and coding-session
+        search](#one-ranking-for-chat-history-and-coding-session-search);
+        the tier and phrase flag below are still computed and reported. The
+        score formula at the end of this item no longer applies.
         The tier is _created_ when every query word is a word of created
         text, _authored_ when every word is a word of created or authored
         text, _observed_ when every word is a word of any class but the
