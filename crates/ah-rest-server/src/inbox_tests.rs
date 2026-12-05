@@ -2716,3 +2716,68 @@ fn a_login_or_approval_wait_carries_its_request() {
     let waiting = asked.waiting().expect("a question");
     assert!(waiting.request_id.is_some(), "{waiting:?}");
 }
+
+/// An ended turn carries the agent's last message of the turn, which the
+/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-AREQ2,
+/// `specs/REST-Service/API.md` § Inbox, `lastMessage`).
+#[test]
+fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
+    let said = |text: &str, offset| SessionEvent::thought(text.to_string(), None, at(offset));
+    let thinking = |text: &str, offset| {
+        SessionEvent::thought(
+            text.to_string(),
+            Some("session-file:thinking".to_string()),
+            at(offset),
+        )
+    };
+
+    // The last message the agent said, not its thinking after it.
+    let fold = WaitFold::of(&[
+        said("Looking at the tests.", 1),
+        said("Done: the branch is pushed.", 2),
+        thinking("Should I also update the docs?", 3),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::EndedTurn);
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: the branch is pushed.")
+    );
+
+    // A message of an earlier turn is not this turn's: the user's input
+    // started a new one.
+    let fold = WaitFold::of(&[
+        said("First turn's answer.", 1),
+        parked(2),
+        SessionEvent::user_input("Go on.".to_string(), "text", None, None, at(3)),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.last_message, None, "{waiting:?}");
+
+    // The final message recorded after the stop hook's park still reaches
+    // the ended turn; a message of only whitespace does not replace it.
+    let fold = WaitFold::of(&[
+        said("Working on it.", 1),
+        parked(2),
+        said("Done: all tests pass.", 3),
+        said("   ", 4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: all tests pass.")
+    );
+
+    // A long message is bounded, on a character boundary.
+    let long = "é".repeat(LAST_MESSAGE_MAX_CHARS + 50);
+    let fold = WaitFold::of(&[said(&long, 1), parked(2)]);
+    let kept = fold.waiting().expect("an ended turn").last_message.clone().expect("kept");
+    assert!(
+        kept.chars().count() <= LAST_MESSAGE_MAX_CHARS + 1,
+        "{}",
+        kept.chars().count()
+    );
+    assert!(kept.ends_with('…'), "marked as cut");
+}

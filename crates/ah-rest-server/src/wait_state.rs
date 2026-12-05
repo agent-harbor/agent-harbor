@@ -175,6 +175,9 @@ impl WaitStateRow {
             question: waiting.and_then(|waiting| waiting.question.clone()),
             request_id: waiting.and_then(|waiting| waiting.request_id.clone()),
             wait_source: self.activity.awaiting_input_source.clone(),
+            last_message: waiting
+                .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                .and_then(|waiting| waiting.last_message.clone()),
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -1810,6 +1813,7 @@ pub fn waiting_of(record: &SessionWaitStateRecord) -> Option<Waiting> {
                 question: record.question.clone(),
                 request_id: record.request_id.clone(),
                 budget,
+                last_message: record.last_message.clone(),
             })
         };
     match read() {
