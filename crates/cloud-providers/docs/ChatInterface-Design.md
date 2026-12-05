@@ -45,6 +45,15 @@ The chat interface system provides:
 ### 1. ChatCapabilities - Feature Discovery
 
 ```rust
+/// Reasoning depth, as `ask.thinking-level` names it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    Instant,
+    Think,
+    XThink,
+    DeepThink,
+}
+
 /// Features that may be supported by chat services
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatFeature {
@@ -242,12 +251,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_web_search"))
     }
 
-    /// Enable or disable extended thinking for the next prompt
+    /// Set the reasoning depth for the next prompt.
+    ///
+    /// The levels are those of `ask.thinking-level` (specs/Configuration.md).
+    /// Each adapter maps them to the controls its service shows (its design's
+    /// "Supported Features"); when the account does not offer the mapped
+    /// control, it selects the deepest one offered and reports the substitution.
     async fn set_extended_thinking(
         &self,
         page: &Page,
-        enabled: bool,
-        budget: Option<u32>,
+        level: ThinkingLevel,
     ) -> Result<(), ChatError> {
         if !self.supports(ChatFeature::ExtendedThinking) {
             return Err(ChatError::FeatureNotSupported(ChatFeature::ExtendedThinking));
@@ -774,12 +787,8 @@ pub trait ChatGptService: ChatInterface + ChatHistoryProvider {
 /// Claude.ai-specific operations
 #[async_trait]
 pub trait ClaudeService: ChatInterface + ChatHistoryProvider {
-    /// Set extended thinking budget
-    async fn set_thinking_budget(
-        &self,
-        page: &Page,
-        tokens: u32,
-    ) -> Result<(), ChatError>;
+    /// Read the Effort level the model menu shows ("Low" .. "Max")
+    async fn current_effort(&self, page: &Page) -> Result<String, ChatError>;
 
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
@@ -829,15 +838,16 @@ pub trait GeminiService: ChatInterface + ChatHistoryProvider {
         services: &[GoogleService],
     ) -> Result<(), ChatError>;
 
-    /// Set quality mode (Fast, Quality, etc.)
+    /// Choose a row of the mode picker
     async fn set_quality_mode(&self, page: &Page, mode: GeminiMode) -> Result<(), ChatError>;
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum GeminiMode {
-    Fast,
-    Quality,
-    Creative,
+    Auto,
+    EverydayHelp,
+    DeeperAnalysis,
+    CodeAndComplexWork,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -853,12 +863,6 @@ pub enum GoogleService {
 /// Grok/xAI-specific operations
 #[async_trait]
 pub trait GrokService: ChatInterface + ChatHistoryProvider {
-    /// Enable Think Mode for extended reasoning
-    async fn set_think_mode(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
-    /// Enable DeepSearch for comprehensive web search
-    async fn set_deepsearch(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
 
@@ -910,7 +914,7 @@ async fn use_service_specific_features(
     // Check if this is a Claude service
     if let Some(claude) = service.as_any().downcast_ref::<ClaudeAdapter>() {
         // Use Claude-specific features
-        claude.set_thinking_budget(page, 10000).await?;
+        claude.current_effort(page).await?;
         claude.list_artifacts(page).await?;
     }
 

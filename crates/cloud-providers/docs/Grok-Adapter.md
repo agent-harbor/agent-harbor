@@ -18,8 +18,8 @@ This document specifies the xAI Grok adapter implementation.
 
 | Feature            | Supported | Tier Required | Notes                         |
 | ------------------ | --------- | ------------- | ----------------------------- |
-| `ExtendedThinking` | Yes       | Free          | Think Mode toggle             |
-| `DeepResearch`     | Yes       | Free          | DeepSearch feature            |
+| `ExtendedThinking` | Yes       | Per account   | Model menu: Expert, Heavy     |
+| `DeepResearch`     | No        | -             | No DeepSearch control         |
 | `AgentMode`        | No        | -             | Not a native feature          |
 | `WebSearch`        | Yes       | Free          | Integrated (real-time X data) |
 | `CodeExecution`    | Yes       | Premium       | Grok Studio                   |
@@ -29,29 +29,24 @@ This document specifies the xAI Grok adapter implementation.
 | `VoiceInput`       | Yes       | Free          | Voice mode button             |
 | `Artifacts`        | No        | -             | Not supported                 |
 | `Canvas`           | No        | -             | Not supported                 |
-| `ModelSelection`   | Yes       | Free          | Auto, Grok 2/3/4              |
+| `ModelSelection`   | Yes       | Free          | Auto, Fast, Expert, Heavy     |
 | `ChatHistory`      | Yes       | Free          | Requires sign-in              |
 | `ChatExport`       | No        | -             | Not directly supported        |
 | `ChatSharing`      | No        | -             | Not directly supported        |
 
 ## Unique Features
 
-### Think Mode
+### Reasoning models
 
-Grok's reasoning mode ("quasarflux"):
-
-- Toggle for extended reasoning
-- Shows step-by-step thinking process
-- Uses special "thinking tokens"
-- Smooth transition between fast/deep reasoning
-
-### DeepSearch
-
-Comprehensive web search:
-
-- Multi-source search
-- Source citations
-- Real-time X/Twitter data integration
+Grok has no reasoning toggle and no DeepSearch control: the composer, the model
+menu and the attach menu offer neither. Reasoning depth is the model chosen in
+the model menu (Auto, Fast, Expert, Heavy, Build). `set_extended_thinking` maps
+`Instant` to Fast, `Think` and `XThink` to Expert, and `DeepThink` to Heavy, or
+Expert when the account does not offer Heavy, reporting the substitution. Which models an account offers is recorded per profile
+(`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"), not
+in this table. The observed controls are in
+`electron-app/src/main/browser-automation/adapters/docs/Grok.status.md`,
+"Live UI state".
 
 ### Grok Imagine
 
@@ -117,17 +112,13 @@ const SIGN_IN_URL: &str = "https://grok.com/sign-in";
 ### Feature Selectors
 
 ```rust
-// Model selection
-const MODEL_SELECT: &str = "button[aria-label=\"Model select\"]";
+// Model selection: the button reads "Model: <name>"
+const MODEL_SELECT: &str = "button[aria-label^=\"Model:\"]";
+const MODEL_OPTION: &str = "[role=\"menuitemcheckbox\"]"; // Auto, Fast, Expert, Heavy, Build
 
-// Think Mode
-const THINK_MODE_TOGGLE: &str = "button[aria-label=\"Think mode\"]";
+// Reasoning trace of a reasoning model's answer
 const THINKING_INDICATOR: &str = "[data-testid=\"thinking-indicator\"]";
 const THINKING_CONTENT: &str = "[data-testid=\"thinking-content\"]";
-
-// DeepSearch
-const DEEPSEARCH_TOGGLE: &str = "button[aria-label=\"DeepSearch\"]";
-const SEARCH_SOURCES: &str = "[data-testid=\"search-sources\"]";
 
 // Imagine
 const IMAGINE_BUTTON: &str = "a[href=\"/imagine\"]";
@@ -424,16 +415,6 @@ async fn test_grok_realtime_data() {
 ```rust
 #[async_trait]
 impl GrokService for GrokAdapter {
-    async fn set_think_mode(&self, page: &Page, enabled: bool) -> Result<(), ChatError> {
-        // Find and toggle Think Mode button
-        todo!()
-    }
-
-    async fn set_deepsearch(&self, page: &Page, enabled: bool) -> Result<(), ChatError> {
-        // Find and toggle DeepSearch button
-        todo!()
-    }
-
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError> {
         // Extract thinking content from response
         todo!()

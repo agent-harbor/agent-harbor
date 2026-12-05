@@ -16,23 +16,23 @@ This document specifies the Google Gemini adapter implementation.
 
 ## Supported Features
 
-| Feature                | Supported | Tier Required  | Notes                            |
-| ---------------------- | --------- | -------------- | -------------------------------- |
-| `ExtendedThinking`     | Yes       | Advanced/Ultra | Deep Think mode                  |
-| `DeepResearch`         | Yes       | Advanced       | Multi-step research with plan    |
-| `AgentMode`            | No        | -              | Not a native feature             |
-| `WebSearch`            | Yes       | Free           | Integrated search                |
-| `CodeExecution`        | Yes       | Free           | Code execution sandbox           |
-| `ImageGeneration`      | Yes       | Free           | Imagen integration               |
-| `FileUpload`           | Yes       | Free           | Images, documents                |
-| `VoiceInput`           | Yes       | Free           | Microphone button                |
-| `Artifacts`            | No        | -              | Not supported                    |
-| `Canvas`               | Yes       | Advanced       | Collaborative canvas             |
-| `ModelSelection`       | Yes       | Free           | Via "Mode picker" (Fast/Quality) |
-| `ChatHistory`          | Yes       | Free           | Requires sign-in                 |
-| `ChatExport`           | No        | -              | Not directly supported           |
-| `ChatSharing`          | Yes       | Free           | Share conversation               |
-| `ExternalIntegrations` | Yes       | Advanced       | Google Workspace                 |
+| Feature                | Supported | Tier Required | Notes                           |
+| ---------------------- | --------- | ------------- | ------------------------------- |
+| `ExtendedThinking`     | Yes       | Per account   | Deeper analysis + Thinking High |
+| `DeepResearch`         | Yes       | Per account   | Plan, then "Start research"     |
+| `AgentMode`            | No        | -             | Not a native feature            |
+| `WebSearch`            | Yes       | Free          | Integrated search               |
+| `CodeExecution`        | Yes       | Free          | Code execution sandbox          |
+| `ImageGeneration`      | Yes       | Free          | Imagen integration              |
+| `FileUpload`           | Yes       | Free          | Images, documents               |
+| `VoiceInput`           | Yes       | Free          | Microphone button               |
+| `Artifacts`            | No        | -             | Not supported                   |
+| `Canvas`               | Yes       | Advanced      | Collaborative canvas            |
+| `ModelSelection`       | Yes       | Free          | Mode picker and Thinking level  |
+| `ChatHistory`          | Yes       | Free          | Requires sign-in                |
+| `ChatExport`           | No        | -             | Not directly supported          |
+| `ChatSharing`          | Yes       | Free          | Share conversation              |
+| `ExternalIntegrations` | Yes       | Advanced      | Google Workspace                |
 
 ## Unique Features
 
@@ -63,11 +63,20 @@ Connect to Google services:
 - Google Calendar
 - Google Docs
 
-### Quality Modes
+### Modes and thinking level
 
-- **Fast**: Quick responses, lower quality
-- **Quality**: Balanced
-- **Creative**: More elaborate responses
+The mode picker offers Auto, Everyday help, Deeper analysis and Code & complex
+work, and a "Thinking level" submenu with Low, Medium and High. Deep Think is
+not offered. `set_extended_thinking` maps `Instant` to Thinking level Low,
+`Think` to Medium, `XThink` to High, and `DeepThink` to Deeper analysis (Code &
+complex work when Deeper analysis is absent) with Thinking level High, reporting
+the substitution. Deep research is reached through "Upload & tools"
+› "More tools" › "Deep research"; after the submit Gemini proposes a plan and
+waits for "Start research", which the adapter presses. Which modes an account
+offers is recorded per profile (`specs/Agent-Browsers/Agent-Browser-Profiles.md`,
+"Account capabilities"). The observed controls are in
+`electron-app/src/main/browser-automation/adapters/docs/Gemini.status.md`,
+"Live UI state".
 
 ## Selectors
 
@@ -117,11 +126,15 @@ const LOGGED_OUT_SELECTORS: &[&str] = &[
 
 ```rust
 // Mode picker
-const MODE_PICKER: &str = "group[aria-label=\"Open mode picker\"]";
-const MODE_BUTTON: &str = "button:has-text(\"Fast\"), button:has-text(\"Quality\")";
+const MODE_PICKER: &str = "[data-test-id=\"bard-mode-menu-button\"]";
+const MODE_ROW: &str = "gem-menu-item[role=\"menuitemradio\"][data-mode-id]";
+const THINKING_LEVEL_MENU: &str = "gem-menu-item[value=\"thinking_level\"]";
 
-// Deep Research
-const DEEP_RESEARCH_TOGGLE: &str = "button[aria-label=\"Deep Research\"]";
+// Deep Research: "Upload & tools" › "More tools" › "Deep research"
+const TOOLS_BUTTON: &str = "button[aria-label=\"Upload & tools\"]";
+const MORE_TOOLS_ITEM: &str = "[role=\"menuitem\"]:has-text(\"More tools\")";
+const DEEP_RESEARCH_ITEM: &str = "[role=\"menuitemcheckbox\"]:has-text(\"Deep research\")";
+const START_RESEARCH_BUTTON: &str = "button:has-text(\"Start research\")";
 const RESEARCH_PLAN_CONTAINER: &str = "[data-testid=\"research-plan\"]";
 const RESEARCH_STEP: &str = "[data-testid=\"research-step\"]";
 const THINKING_PANEL: &str = "[data-testid=\"thinking-panel\"]";
