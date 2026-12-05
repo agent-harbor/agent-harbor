@@ -177,10 +177,20 @@ kubectl create secret generic postgres-backup-credentials \
     --from-literal=PGPASSWORD="$BACKUP_PASSWORD" \
     -n agent-harbor
 
-# AWS S3 credentials
-kubectl create secret generic aws-credentials \
-    --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
-    --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
+# S3 credentials: one Secret per identity of step 4, each holding only that
+# identity's access key. The backup CronJobs and WAL archiving mount
+# aws-backup-writer; restores and the restore-verify CronJob mount
+# aws-restore-reader. No workload mounts both.
+kubectl create secret generic aws-backup-writer \
+    --from-literal=AWS_ACCESS_KEY_ID=backup_writer_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=backup_writer_secret_key \
+    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
+    --from-literal=AWS_DEFAULT_REGION=us-east-1 \
+    -n agent-harbor
+
+kubectl create secret generic aws-restore-reader \
+    --from-literal=AWS_ACCESS_KEY_ID=restore_reader_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=restore_reader_secret_key \
     --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
