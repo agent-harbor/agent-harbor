@@ -2781,3 +2781,115 @@ fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
     );
     assert!(kept.ends_with('…'), "marked as cut");
 }
+
+fn gate_park(offset: u64, request: &str, category: &str, summary: &str) -> SessionEvent {
+    SessionEvent::approval_required(request, category, summary, at(offset))
+}
+
+fn gate_decided(offset: u64, request: &str) -> SessionEvent {
+    SessionEvent::session_activity_observation(
+        GATE_DECIDED,
+        format!(r#"{{"request":"{request}"}}"#),
+        at(offset),
+    )
+}
+
+fn gate_ids(fold: &WaitFold) -> Vec<(ah_rest_api_contract::InboxSecurityGate, u64)> {
+    fold.gates().map(|gate| (gate.gate, gate.request_id)).collect()
+}
+
+/// A broker's park (an `approval_required` of category `sudo` or `egress`)
+/// is a gate beside the session's own wait, until its `ah.gate.decided`; a
+/// repeated park keeps the first, and a decision of an unknown request
+/// changes nothing (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_a_broker_park_is_a_gate_until_decided() {
+    use ah_rest_api_contract::InboxSecurityGate::{Egress, Sudo};
+    let mut fold = WaitFold::of(&[question(10, "Rebase?"), parked(11)]);
+    let own_wait = fold.waiting().cloned();
+
+    fold.apply(&gate_park(
+        12,
+        "sudo:7",
+        "sudo",
+        "systemctl  restart\n docker",
+    ));
+    fold.apply(&gate_park(13, "egress:2", "egress", "example.com:443"));
+    // Keyed by request id: `egress:2` sorts before `sudo:7`.
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2), (Sudo, 7)]);
+    let sudo = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate").clone();
+    assert_eq!(sudo.summary, "systemctl restart docker");
+    assert_eq!(sudo.since, time(12));
+    assert_eq!(
+        fold.waiting().cloned(),
+        own_wait,
+        "a gate is not the session's own wait"
+    );
+
+    fold.apply(&gate_park(20, "sudo:7", "sudo", "other"));
+    let again = fold.gates().find(|gate| gate.gate == Sudo).expect("sudo gate");
+    assert_eq!(
+        (again.summary.as_str(), again.since),
+        ("systemctl restart docker", time(12))
+    );
+
+    fold.apply(&gate_decided(21, "sudo:99"));
+    assert_eq!(fold.gates().count(), 2);
+
+    fold.apply(&gate_decided(22, "sudo:7"));
+    assert_eq!(gate_ids(&fold), vec![(Egress, 2)]);
+    assert_eq!(fold.waiting().cloned(), own_wait);
+}
+
+/// A broker lives as long as its launcher: a final status (a stop or an
+/// interruption included) or a later execution's start voids every gate it
+/// parked; a `session_resumed` within the execution (an answered question)
+/// and a running or paused status do not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Sandboxing/Sudo-Broker.md#approval-transport
+#[test]
+fn test_the_end_of_the_launcher_s_execution_voids_the_gates() {
+    for end in [
+        status(20, SessionStatus::Stopped),
+        status(20, SessionStatus::Interrupted),
+        status(20, SessionStatus::Completed),
+        status(20, SessionStatus::Resuming),
+        status(20, SessionStatus::Queued),
+    ] {
+        let events = vec![gate_park(10, "sudo:1", "sudo", "id"), end.clone()];
+        assert_eq!(WaitFold::of(&events).gates().count(), 0, "{end:?}");
+    }
+    for within in [
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(20)),
+        status(20, SessionStatus::Running),
+        status(20, SessionStatus::Paused),
+    ] {
+        let events = vec![
+            question(9, "Rebase?"),
+            gate_park(10, "egress:1", "egress", "a.example:443"),
+            within.clone(),
+        ];
+        assert_eq!(WaitFold::of(&events).gates().count(), 1, "{within:?}");
+    }
+}
+
+/// A gate's park and decision change the tracker's inbox, so they wake its
+/// stream, hydrated or not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+#[test]
+fn test_a_gate_park_or_decision_wakes_the_inbox() {
+    assert!(WaitFold::touches_gates(&gate_park(
+        1, "sudo:1", "sudo", "id"
+    )));
+    assert!(WaitFold::touches_gates(&gate_decided(2, "sudo:1")));
+    assert!(!WaitFold::touches_gates(&gate_park(1, "r", "budget", "x")));
+    assert!(!WaitFold::touches_gates(&parked(1)));
+}

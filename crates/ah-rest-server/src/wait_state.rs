@@ -81,6 +81,11 @@ pub fn kept_on(config: &crate::config::ServerConfig) -> bool {
 /// (2026-12-05): a refold replays every session's history and keeps the
 /// inbox's backfill count on the hot path until it finishes, and the field
 /// is only shown; a stored row gains it at its session's next park.
+///
+/// Not raised when the fold began keeping a broker's parked requests apart
+/// (`gates`, 2026-12-05): no recorder emitted an `approval_required` of
+/// category `sudo` or `egress` before, so no stored row holds one as the
+/// session's own wait, and a row gains `gates` at the session's next park.
 pub const WAIT_FOLD_VERSION: i64 = 2;
 
 /// The event stream an event came from; each has its own high-water mark.
@@ -178,6 +183,10 @@ impl WaitStateRow {
             last_message: waiting
                 .filter(|waiting| waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
                 .and_then(|waiting| waiting.last_message.clone()),
+            gates: {
+                let gates = self.fold.gates().collect::<Vec<_>>();
+                (!gates.is_empty()).then(|| serde_json::to_string(&gates)).transpose()?
+            },
             budget: waiting.and_then(|waiting| waiting.budget.as_ref()).map(json).transpose()?,
             counts: self.activity.state_counts.as_ref().map(json).transpose()?,
             unobservable: self.activity.state_unobservable.as_ref().map(json).transpose()?,
@@ -603,7 +612,8 @@ pub async fn advance_recording_reporting_in_tx(
 
 /// Whether going from `before` to `after` changes what the session waits on
 /// as the inbox lists it: whether it needs input, the item's kind, or the
-/// start of its wait (and so the item's id).
+/// start of its wait (and so the item's id), or the gates its broker parked
+/// (each a `security_approval` item).
 pub fn wait_changed(
     before: Option<&SessionWaitStateRecord>,
     after: Option<&SessionWaitStateRecord>,
@@ -613,7 +623,8 @@ pub fn wait_changed(
             .filter(|record| record.needs_input)
             .map(|record| (record.kind.clone(), record.entered_at.clone()))
     };
-    key(before) != key(after)
+    let gates = |record: Option<&SessionWaitStateRecord>| record.and_then(|r| r.gates.clone());
+    key(before) != key(after) || gates(before) != gates(after)
 }
 
 /// Whether `session_id` has events in `session_events`.

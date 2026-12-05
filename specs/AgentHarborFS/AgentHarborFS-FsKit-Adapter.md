@@ -1,3 +1,5 @@
+<!-- cspell:words pidversion -->
+
 ## AgentHarborFS — FSKit Adapter (macOS)
 
 ### Purpose
@@ -78,6 +80,13 @@ Implement FSKit’s volume operations by delegating to `FsCore`. Concrete method
 
 - Default to case‑insensitive‑preserving; configure `FsConfig.case_sensitivity` accordingly.
 - FSKit presents names, xattr names and symlink targets as `FSFileName`, a byte string. The adapter passes those bytes to the core unchanged and returns the core's bytes to FSKit unchanged (`readlink`, directory and xattr listings); it never decodes them through a Swift `String` on the way. A value the core refuses (its C API takes a symlink target only as UTF-8) fails with the core's error (`EINVAL`), never with an empty or substituted value. A decoded `String` serves only logging.
+
+### Caller Identity
+
+Each operation runs under the identity of the process that made it ([AgentHarborFS-Permissions.md § Terminology](AgentHarborFS-Permissions.md#terminology), which also says what happens when none can be established):
+
+- The identity comes from FSKit's per-call `FSAuditToken`: `pid`, `pidversion`, `euid` and `egid`, with the process's supplementary groups. A token that cannot be read counts as no token.
+- The adapter registers the identity with the core without parent or branch inheritance (the branch comes from the path, § Branch Directory Model), and caches the registration under `(pid, pidversion)`, so a later process that reuses the PID is registered again.
 
 ### Branch Directory Model
 

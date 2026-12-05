@@ -4676,7 +4676,6 @@ fn parse_codex_launch(
         "ah".to_string(),
         "codex".to_string(),
         "--no-record".to_string(),
-        "--no-sandbox".to_string(),
         "--working-copy".to_string(),
         "in-place".to_string(),
     ];
@@ -5886,6 +5885,46 @@ async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::
     Ok(())
 }
 
+/// Sandbox Profiles SBP-M3, decision B (2026-12-01): a task with no
+/// `sandbox` selects nothing, so its launcher resolves its default (`local`);
+/// a task that needs the host names `sandbox.profile = "disabled"` and its
+/// launcher gets `--no-sandbox`, alone (nothing else applies unsandboxed).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_select_nothing_by_default_and_disabled_explicitly()
+-> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let session_of = |request: ah_rest_api_contract::CreateTaskRequest| {
+        let session_store = Arc::clone(&session_store);
+        async move {
+            let session_id = session_store.create_session(&request).await?.pop().unwrap();
+            anyhow::Ok(session_store.get_session(&session_id).await?.expect("session"))
+        }
+    };
+
+    let unrequested = session_of(make_request()).await?;
+    assert!(
+        sandbox_extra_cli_args_for_session(&unrequested.session).is_empty(),
+        "no sandbox request selects nothing"
+    );
+    assert_ne!(session_sandbox_type(&unrequested.session), "unrestricted");
+
+    let mut request = make_request();
+    request.sandbox = Some(SandboxConfig {
+        profile: Some("disabled".to_string()),
+        allow_network: Some(true),
+        ..SandboxConfig::default()
+    });
+    let host = session_of(request).await?;
+    assert_eq!(
+        sandbox_extra_cli_args_for_session(&host.session),
+        vec!["--no-sandbox".to_string()]
+    );
+    assert_eq!(session_sandbox_type(&host.session), "unrestricted");
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::Result<()> {
@@ -5963,9 +6002,12 @@ async fn task_executor_launch_args_include_resolved_sandbox_policy() -> anyhow::
     let ah_cli::acp::AcpSubcommands::Client(client_args) = acp_args.command else {
         panic!("expected ACP client command");
     };
-    assert_eq!(client_args.common.allow_containers, Some(false));
-    assert_eq!(client_args.common.allow_vms, Some(false));
-    assert_eq!(client_args.common.allow_kvm, Some(false));
+    assert_eq!(
+        client_args.common.sandbox_overrides.allow_containers,
+        Some(false)
+    );
+    assert_eq!(client_args.common.sandbox_overrides.allow_vms, Some(false));
+    assert_eq!(client_args.common.sandbox_overrides.allow_kvm, Some(false));
 
     Ok(())
 }
@@ -6025,18 +6067,18 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         .into_agent_start_args(ah_domain_types::AgentSoftware::Claude)?;
     assert_eq!(claude.common.allowed_tools.map(|list| list.0), Some(tools));
     assert_eq!(
-        claude.common.sandbox_mode,
+        claude.common.sandbox_overrides.mode,
         Some(ah_cli::sandbox::SandboxModeArg::Static)
     );
     assert_eq!(
-        claude.common.mount_rw,
+        claude.common.sandbox_overrides.mount_rw,
         vec![std::path::PathBuf::from("/srv/report")]
     );
     assert!(claude.common.read_only_workspace);
     // Before they were emitted, a task's `blacklist-paths` was stored on the
     // session and hid nothing.
     assert_eq!(
-        claude.common.blacklist,
+        claude.common.sandbox_overrides.blacklist,
         vec![
             std::path::PathBuf::from("/srv/traces"),
             std::path::PathBuf::from("/home/operator")
@@ -6047,13 +6089,70 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
         vec![std::path::PathBuf::from("/srv/traces/own")]
     );
     // And they reach the launch the launcher builds.
-    assert_eq!(start.blacklist, claude.common.blacklist);
+    assert_eq!(
+        start.sandbox_overrides.blacklist,
+        claude.common.sandbox_overrides.blacklist
+    );
     assert_eq!(start.mount_ro, claude.common.mount_ro);
 
     // No list and the default posture: no flags, as before.
     let plain = session_store.create_session(&make_request()).await?.pop().unwrap();
     let plain = session_store.get_session(&plain).await?.expect("session should exist");
     assert!(allowed_tools_cli_args(&plain.session).is_empty());
+    Ok(())
+}
+
+/// A fork of a baseline launched from the command line (`managerFeed` with a
+/// `launchConfig`, the adopted S of `ah manager tui`) runs in the launching
+/// user's own home, where S's conversation is (`--home-isolation host`); a
+/// launch of the host's own baseline (no launch configuration) keeps the
+/// AH-managed agent home.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_fork_of_a_command_line_baseline_runs_in_the_users_home() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    for (launch_config, host) in [
+        (
+            Some(serde_json::json!({ "workdir": "/w", "sandbox": "none" })),
+            true,
+        ),
+        (None, false),
+    ] {
+        let mut feed = serde_json::json!({
+            "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+            "forkConversation": "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa",
+        });
+        if let Some(config) = launch_config {
+            feed["launchConfig"] = config;
+        }
+        let mut request = make_request();
+        request.agents[0].settings =
+            serde_json::from_value(serde_json::json!({ "managerFeed": feed }))?;
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session").session;
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+            "the prompt".to_string(),
+        ];
+        cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(
+            matches!(
+                claude.common.home_isolation,
+                ah_cli::agent::start::HomeIsolationMode::Host
+            ),
+            host,
+            "launch configuration present: {host}"
+        );
+        assert!(claude.common.manager_feed.is_some());
+    }
     Ok(())
 }
 

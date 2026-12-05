@@ -609,9 +609,17 @@ requests take the same path
   in memory, never in a session event, a log or a store.
 - **An answered request leaves.** Once the broker resolves the request, or its
   timeout fails it closed, the recorder appends an activity observation
-  (`session_activity_observation`, name `ah.gate.decided`, with the request id
-  and the outcome), and every server takes the item out. A decision for a
-  request that is no longer parked (decided elsewhere, expired) answers `404`.
+  (`session_activity_observation`, name `ah.gate.decided`, payload
+  `{"request":"sudo:<id>","outcome":"approved"}`, the `request` as the park
+  named it and the `outcome` `approved`, `denied` or `expired`), and every
+  server takes the item out. A decision for a request that is no longer
+  parked (decided elsewhere, expired) answers `404`.
+- **A request lives as long as its launcher.** When the launcher's execution
+  ends (the session stops, is interrupted or ends) or a later execution
+  starts (`queued`, `provisioning`, `resuming`), its broker and every request
+  it parked are gone, and every server takes their items out without a
+  decision. A `session_resumed` event within the execution (an answered
+  question, an approved budget pause) leaves them.
 - **Inside one process.** The TUI decider decides in the launcher's process. A
   broker that runs in the server's own process (an in-process launch, tests)
   is reached through the server's `SudoApprovalBridge` directly.

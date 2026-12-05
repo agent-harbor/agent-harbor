@@ -215,9 +215,22 @@ Differences from Linux that Seatbelt leaves:
   only).
 - DNS stays denied (the resolver's Mach service is not reachable from the
   profile), where Linux answers allowlisted names in the namespace.
-- The other Linux host-loopback exceptions (the SDS5 session listener, the
-  SDS10 endpoint brokers, the AL2c limit-ingest listener) are not admitted on
-  macOS.
+- The session's necessary services ([Local-Sandboxing-on-Linux.md](Local-Sandboxing-on-Linux.md)
+  §7, "Necessary services") are its upstream LLM and the Agent Harbor REST
+  server, reachable from every sandboxed session, each as exactly that
+  service. The upstream LLM is the model endpoints above, a captured
+  launch's route upstreams and custom backends among them. The REST server
+  is reachable only as the daemon's token-only session listener, which
+  admits nothing but the session's capability token or an SDK token, so
+  every call is authenticated as the session; the main REST port stays
+  denied by the SDS5 carve-out. The profile is to name the listener's
+  loopback port as it names a loopback model endpoint. It does not yet: on
+  macOS the session listener is not admitted, and a sandboxed session does
+  not reach the REST server.
+- The other Linux host-loopback exceptions (the SDS10 endpoint brokers, the
+  AL2c limit-ingest listener) are not admitted on macOS.
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
 
 ### MACSB-AREQ3: `~/Library/Logs` stays read-write in the sandbox; Agent Harbor's logs are not sensitive `[status:approved]`
 

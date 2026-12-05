@@ -19,8 +19,27 @@ pub fn env_overlay() -> Result<J> {
     // Flatten the nested structure to match TOML flat keys
     let mut flat = serde_json::Map::new();
     flatten_keys(&nested, &mut flat, String::new());
+    drop_launch_only_keys(&mut flat);
 
     Ok(J::Object(flat))
+}
+
+/// The flat keys `AH_*` variables would produce that belong to another
+/// table, and that the environment layer therefore must not carry.
+///
+/// `AH_SANDBOX_PROFILE` becomes `sandbox-profile`, which is the deprecated
+/// `[[sandbox-profile]]` list: merged over the file layers it would replace
+/// their list with a string. The variable selects a sandbox profile, and the
+/// launching commands read it, with the other documented `AH_SANDBOX_*`
+/// variables, into their sandbox request (`specs/Sandboxing/Sandbox-Spec.md`
+/// § Reduction at the edge, step 1; `Sandbox-Profile-Catalog.md` §
+/// Configuration representation).
+pub const ENV_KEYS_READ_BY_LAUNCHERS: &[&str] = &["sandbox-profile"];
+
+fn drop_launch_only_keys(flat: &mut serde_json::Map<String, J>) {
+    for key in ENV_KEYS_READ_BY_LAUNCHERS {
+        flat.remove(*key);
+    }
 }
 
 /// Recursively flatten nested JSON structures into dotted keys
