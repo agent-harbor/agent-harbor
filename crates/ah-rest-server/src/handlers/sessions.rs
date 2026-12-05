@@ -5081,6 +5081,7 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    crate::handlers::tasks::refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), None)?;
     // SH-AREQ2: the refusal names the rule broken, never the name sent.
     if let Some(name) = request.name.as_deref() {
         ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {

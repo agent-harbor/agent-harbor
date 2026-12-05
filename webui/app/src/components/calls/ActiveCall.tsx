@@ -66,11 +66,16 @@ export function ActiveCall(props: ActiveCallProps): JSX.Element {
       releaseAnswerMicrophone();
     },
   });
-  const media = props.services.startMedia?.(answered.callId, why => {
-    // The media went away: the hub ends the call (`client_closed`) and its
-    // stream says so; a microphone that failed is hung up from here.
-    if (why === 'microphone_failed') void vm.hangUp();
-  });
+  // The call captures from the microphone the answer opened (asked once).
+  const media = props.services.startMedia?.(
+    answered.callId,
+    why => {
+      // The media went away: the hub ends the call (`client_closed`) and its
+      // stream says so; a microphone that failed is hung up from here.
+      if (why === 'microphone_failed') void vm.hangUp();
+    },
+    answered.microphone,
+  );
   held.media = media;
   if (!media) releaseAnswerMicrophone();
   // The activation mode drives which frames go up; it is remembered per browser.

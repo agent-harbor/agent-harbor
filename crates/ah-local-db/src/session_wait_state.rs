@@ -107,6 +107,11 @@ pub struct SessionWaitStateRecord {
     /// bounded; `None` for any other wait and for a row written before the
     /// column existed.
     pub last_message: Option<String>,
+    /// JSON array of the sudo and egress requests the session's broker
+    /// parked and has not answered (the inbox's `security_approval` items);
+    /// `None` when there are none, and for a row written before the column
+    /// existed.
+    pub gates: Option<String>,
     /// JSON `BudgetPauseState` of a budget pause.
     pub budget: Option<String>,
     /// JSON of the last published state's counts.
@@ -165,6 +170,7 @@ impl SessionWaitStateRecord {
             request_id,
             wait_source,
             last_message,
+            gates,
             budget,
             counts,
             unobservable,
@@ -195,6 +201,7 @@ impl SessionWaitStateRecord {
             && *request_id == other.request_id
             && *wait_source == other.wait_source
             && *last_message == other.last_message
+            && *gates == other.gates
             && *budget == other.budget
             && *counts == other.counts
             && *unobservable == other.unobservable
@@ -216,7 +223,7 @@ impl SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, wait_source, last_message, version, updated_at";
+    runner_lease_until, manager_due_at, wait_source, last_message, gates, version, updated_at";
 
 /// A first lookup's facts about one session id
 /// ([`SessionWaitStateStore::session_presence`]).
@@ -276,6 +283,7 @@ impl SessionWaitStateStore {
             request_id: row.try_get("request_id")?,
             wait_source: row.try_get("wait_source")?,
             last_message: row.try_get("last_message")?,
+            gates: row.try_get("gates")?,
             budget: row.try_get("budget")?,
             counts: row.try_get("counts")?,
             unobservable: row.try_get("unobservable")?,
@@ -578,6 +586,7 @@ impl SessionWaitStateStore {
             .bind(&record.manager_due_at)
             .bind(&record.wait_source)
             .bind(&record.last_message)
+            .bind(&record.gates)
             .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
@@ -792,6 +801,37 @@ impl SessionWaitStateStore {
             records.sort_by(|a, b| a.entered_at.cmp(&b.entered_at));
         }
         Ok(records)
+    }
+
+    /// The rows that hold parked gates (`gates` set), as (session id, the
+    /// gates' JSON), of `org_id` and, with `with_unscoped`, of no
+    /// organization: the inbox's `security_approval` items on a server that
+    /// reads the rows.
+    pub async fn gated(
+        pool: &AnyPool,
+        org_id: &str,
+        with_unscoped: bool,
+    ) -> crate::Result<Vec<(String, String)>> {
+        let mut found = Vec::new();
+        let sql = portable(
+            pool,
+            "SELECT session_id, gates FROM session_wait_state WHERE gates IS NOT NULL AND org_id = ?",
+        )
+        .await?;
+        for row in sqlx::query(&sql).bind(org_id).fetch_all(pool).await? {
+            found.push((row.try_get("session_id")?, row.try_get("gates")?));
+        }
+        if with_unscoped {
+            let sql = portable(
+                pool,
+                "SELECT session_id, gates FROM session_wait_state WHERE gates IS NOT NULL AND org_id IS NULL",
+            )
+            .await?;
+            for row in sqlx::query(&sql).fetch_all(pool).await? {
+                found.push((row.try_get("session_id")?, row.try_get("gates")?));
+            }
+        }
+        Ok(found)
     }
 
     /// The backfill's next batch: up to `limit` ids of sessions of the
@@ -1061,6 +1101,7 @@ mod tests {
                 request_id: None,
                 wait_source: None,
                 last_message: None,
+                gates: None,
                 budget: None,
                 counts: None,
                 unobservable: None,

@@ -1373,6 +1373,17 @@ As implemented (M14): launching on the fleet.
   `server_access::resolve_server_access` exactly as `ah agent start --server`:
   the launch is one REST call to the server, with nothing recorded, detached or
   provisioned locally.
+  The recorded launch of a session is the exception: a launch with
+  `--no-record` that runs under a recorder reporting its session to a task
+  manager (`AH_TASK_MANAGER_SOCKET` and `AH_SESSION_ID` set, as for the
+  launcher a server's executor records, or a launcher's own re-run under its
+  recorder) runs on this machine and does not take an ambient
+  `AH_API_BASE_URL` as its target; `--server` on its command line is one.
+  The agent's own launches carry no `--no-record` and keep the ambient target
+  (the Manager's `ah claude --label ah.conversation=<id>`,
+  `specs/Manager-Agent.md` FM-AREQ52). _Approved 2026-12-05 by ZK (FM25 S5:
+  pin only the executor's recorded launch)._ The rule identifying that launch
+  (`--no-record` with the two variables) is approval pending.
 - **The executor summary** of any server with BYO executors enabled counts its
   live enrolled executors (gateway leases), by the OS their `os.*` feature
   advertises, as the inventory lists them.

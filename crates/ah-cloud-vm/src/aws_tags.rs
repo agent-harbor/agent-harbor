@@ -221,8 +221,9 @@ fn parse_count(value: &serde_json::Value) -> Option<u32> {
     u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
-/// A positive duration: whole seconds, or `<n>s`, `<n>m`, `<n>h`.
-fn parse_duration(value: &serde_json::Value) -> Option<Duration> {
+/// A positive duration: whole seconds, or `<n>s`, `<n>m`, `<n>h` (the form
+/// of `max-deadline`; `ah cloud aws audit|reap --grace` reads the same).
+pub fn parse_duration(value: &serde_json::Value) -> Option<Duration> {
     let seconds = match value {
         serde_json::Value::Number(n) => n.as_u64()?,
         serde_json::Value::String(s) => {

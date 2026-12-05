@@ -1151,12 +1151,22 @@ fn uses_launcher_sandbox_semantics(session: &Session) -> bool {
         || session.agent.agent.software.has_direct_launcher()
 }
 
+/// Whether a session's task asked to run without a sandbox:
+/// `sandbox.profile = "disabled"`, the one way a REST caller that needs the
+/// host says so. A task with no `sandbox` runs under the launcher's default
+/// profile, `local` (`specs/CLI/sandbox.md` § Sandbox Profile Selection and
+/// Shared Flags, decided 2026-12-01; `specs/REST-Service/API.md`, `sandbox`).
+fn session_requests_no_sandbox(session: &Session) -> bool {
+    session.sandbox.as_ref().and_then(|config| config.profile.as_deref())
+        == Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE)
+}
+
 /// The `ah.sandbox_type` of a session launched on this host: the host's
-/// local sandbox when the session asked for one, `unrestricted` otherwise
+/// local sandbox unless the session asked for none, `unrestricted` then
 /// (`specs/OpenTelemetry-Observability-Export.md`, the session context
 /// attribute table).
 fn session_sandbox_type(session: &Session) -> &'static str {
-    if session.sandbox.is_none() {
+    if session_requests_no_sandbox(session) {
         "unrestricted"
     } else if cfg!(target_os = "macos") {
         "macos-seatbelt"
@@ -1167,7 +1177,14 @@ fn session_sandbox_type(session: &Session) -> &'static str {
     }
 }
 
+/// The launcher flags of a session's sandbox request. No `sandbox` selects
+/// nothing, so the launcher resolves its default (`local`); a request naming
+/// `disabled` is `--no-sandbox` alone, since nothing else in it can apply to
+/// an unsandboxed launch.
 fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
+    if session_requests_no_sandbox(session) {
+        return vec!["--no-sandbox".to_string()];
+    }
     let Some(ref sandbox_config) = session.sandbox else {
         return Vec::new();
     };
@@ -1353,7 +1370,16 @@ fn manager_feed_cli_args_in(
     // The proxy's feed stage, in the launcher's own options, then the Claude
     // Code arguments after the `--`.
     let spec = launch.to_feed_spec()?;
-    let mut args = vec!["--manager-feed".to_string(), serde_json::to_string(&spec)?];
+    let mut args = Vec::new();
+    // A baseline launched from the command line (its launch configuration,
+    // `ah manager tui`) keeps its conversation in the launching user's own
+    // home (`--home-isolation host`), so each fork of it runs there too, or
+    // Claude Code finds no conversation to resume. The host's own baseline
+    // and its forks stay in the AH-managed agent home they share.
+    if launch.launch_config.is_some() {
+        args.extend(["--home-isolation".to_string(), "host".to_string()]);
+    }
+    args.extend(["--manager-feed".to_string(), serde_json::to_string(&spec)?]);
     args.extend(
         launch.cli_args(|conversation| manager_feed_resume_selection(registry, conversation))?,
     );
@@ -2994,71 +3020,19 @@ impl TaskExecutor {
         }
     }
 
-    /// The configuration scope of `session` (its organization, team,
-    /// workspace and repository), defaulting to its organization alone when
-    /// the scope cannot be read.
+    /// The configuration scope of `session` ([`crate::session_otel::session_scope`]).
     async fn session_scope(&self, session: &Session) -> ah_local_db::SessionConfigScope {
-        let org_id = session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        match crate::config::session_config_scope(&self.db, &org_id, &session.id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
-                org_id,
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-        }
+        crate::session_otel::session_scope(&self.db, session).await
     }
 
-    /// The `[telemetry.otel]` table of `session`'s own configuration — its
-    /// organization's and team's database layers over the file layers of its
-    /// workspace (`resolve_session_config`), their `enforced` pins applied,
-    /// and the export settings honoured only from trusted layers (M6) —
-    /// when one is set. `Err`: the configuration cannot be resolved or the
-    /// table does not deserialize (the reason).
+    /// The `[telemetry.otel]` table of `session`'s own configuration
+    /// ([`crate::session_otel::session_otel_table`]).
     async fn session_otel_table(
         &self,
         session: &Session,
         scope: &ah_local_db::SessionConfigScope,
     ) -> Result<Option<ah_config_types::telemetry::OtelConfig>, String> {
-        let workspace = (!session.workspace.mount_path.is_empty())
-            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-        let paths = config_core::paths::discover_paths(workspace.as_deref());
-        crate::config::resolve_session_config(
-            &self.db,
-            &crate::config::DbLayerSelectors::for_session(scope),
-            &paths,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            // OpenTelemetry M6: the loader kept the repository's export
-            // settings out of the table (`config_core::otel_floor`); say
-            // which, per session, naming keys and never values.
-            if !resolved.otel_floor.is_empty() {
-                let keys: Vec<&str> =
-                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
-                warn!(
-                    session_id = %session.id,
-                    ?keys,
-                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
-                     trusted layer chooses where telemetry is exported and which credentials it \
-                     sends"
-                );
-            }
-            resolved
-                .json
-                .get("telemetry")
-                .and_then(|telemetry| telemetry.get("otel"))
-                .cloned()
-                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
+        crate::session_otel::session_otel_table(&self.db, session, scope).await
     }
 
     /// Emit the `ah.campaign` span of the campaign `session_id` is the root
@@ -7189,18 +7163,10 @@ impl TaskExecutor {
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
         //
-        // Launcher commands (ah codex, ah claude, ah acp client, …) have sandbox
-        // enabled by default. `get_agent_command` adds `--no-sandbox` as a baseline.
-        // When sandbox IS requested, we omit `--sandbox` (launchers don't accept it
-        // as a flag — they use `--no-sandbox` to disable instead) and instead strip
-        // the `--no-sandbox` from the base command via a special `__enable_sandbox`
-        // marker that `spawn_agent_process_with_env` processes.
-        //
-        // For `ah agent start` (legacy path), sandbox is off by default so we need
-        // the explicit `--sandbox` flag.
-        // Does this agent use launcher-style sandbox semantics (on by default)?
-        // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
-        // have sandbox enabled by default and use --no-sandbox to disable.
+        // `get_agent_command` selects no sandbox profile, so the launcher's
+        // resolver picks its default (`local`) for a task with no `sandbox`;
+        // a task naming `sandbox.profile = "disabled"` gets `--no-sandbox`
+        // (`sandbox_extra_cli_args_for_session`).
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
         extra_cli_args.extend(account_choice_cli_args(&internal_session.session)?);
