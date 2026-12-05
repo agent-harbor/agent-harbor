@@ -4339,6 +4339,9 @@ fn transcript_usage_record(
 #[cfg(test)]
 mod request_capture_record_tests;
 
+#[cfg(test)]
+mod state_feed_withdraw_tests;
+
 #[cfg(unix)]
 fn signal_recorded_child_process(agent_pid: Option<u32>, signal: u32) -> Result<()> {
     let Some(pid) = agent_pid else {
@@ -10325,6 +10328,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // T0, once more after the watcher's channel closed: a
+                    // watcher that failed closed clears its follow flag only
+                    // a moment before it closes the channel, which a tick
+                    // rarely lands in. Every event it sent has been applied.
+                    let state_events = apply_to_state_feed(
+                        watcher_state_feed.as_deref(),
+                        &codex_activity,
+                        |feed, _| feed.observe_followed(true),
+                    );
+                    forward_state_feed_events(&feed_tx, structured_event_tx.as_ref(), state_events)
+                        .await;
                     // Rule 3's decisions taken in the watcher's last passes,
                     // after the agent exited and the hook task stopped
                     // draining them; they go with the transcript's last events.
@@ -21366,6 +21380,12 @@ struct SessionStateFeed {
     /// Whether the ledger's classes have been made known: once the watcher
     /// follows the agent's main transcript (Session-Activity-States.md T0).
     classes_observed: bool,
+    /// Whether the watcher's flag has been seen set: a flag that clears
+    /// after it means the watcher stopped following (it failed closed).
+    seen_followed: bool,
+    /// Whether the ledger's classes have been withdrawn because the watcher
+    /// stopped following the main transcript (T0): for good.
+    classes_withdrawn: bool,
     /// What to write to the recording only, before the next events the feed
     /// emits: each applied line's ledger projection, and the rebuild's
     /// report (Session-Activity-States.md T10).
@@ -21533,6 +21553,8 @@ impl SessionStateFeed {
             last_tick_ms: 0,
             followed,
             classes_observed: false,
+            seen_followed: false,
+            classes_withdrawn: false,
             to_record: Vec::new(),
             incomplete_rebuild: None,
         };
@@ -21616,11 +21638,29 @@ impl SessionStateFeed {
     /// A runner whose rebuild is incomplete (T10) makes them known only at a
     /// quiescent turn end, which the step this runs in checks against the
     /// session's record ([`Self::step`]); here it only arms that check.
+    ///
+    /// A watcher that stops following after it followed (it failed closed and
+    /// cleared its flag) has the classes withdrawn, once and for good: they
+    /// return to unobservable rather than keep the ledger's last counts, and
+    /// nothing here makes them known again.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
-        if self.classes_observed
-            || !drained
-            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.classes_withdrawn {
+            return Vec::new();
+        }
+        let following = self.followed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.seen_followed && !following {
+            self.classes_withdrawn = true;
+            self.incomplete_rebuild = None;
+            warn!(
+                "the session watcher no longer follows the agent's main transcript; the task \
+                 ledger's classes are unobservable from here"
+            );
+            return vec![ah_agent_activity::Signal::ClassesWithdrawn(
+                ah_agent_activity::ClaudeTaskLedger::observability(),
+            )];
+        }
+        self.seen_followed |= following;
+        if self.classes_observed || !drained || !following {
             return Vec::new();
         }
         if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
