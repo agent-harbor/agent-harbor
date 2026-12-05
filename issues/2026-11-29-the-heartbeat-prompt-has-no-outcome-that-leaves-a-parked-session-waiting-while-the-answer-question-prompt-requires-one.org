@@ -109,6 +109,17 @@
   =2026-11-24-session-rewind-session-transcript-and-manager-assign-are-specced-but-unbuilt.org=,
   is about commands the prompts name, not about this outcome.
 
+  2026-12-05 (batch u002, cluster cov-agent-harbor-ah-lib-agents, re-checked
+  at =0190b401c8=): unchanged in the prompt and in =ManagerActionKind=. The
+  proposal is now the specified design: =specs/Manager-Agent.md= § "The
+  decision the Manager is asked to make", case 5 "Leave it waiting" (an
+  evaluation that defers; the Manager's typed action has a kind for it)
+  and the campaign's lifecycle state beside the turn state, with only a
+  running campaign receiving cases 1–4; =specs/Manager-Agent-Invocations.md=
+  § "Heartbeat decision" injects that state. An independent checker also
+  noted that the prompt lists five actions where the spec and the parser
+  list four: the halt of an invalidated branch is the prompt's fifth.
+
 * Suggested direction
 
   Add a sixth outcome to the heartbeat prompt, a =Wait= (or =Defer=)

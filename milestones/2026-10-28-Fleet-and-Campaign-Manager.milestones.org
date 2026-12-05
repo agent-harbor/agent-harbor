@@ -1452,8 +1452,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       - The fork inherits `@<plan-slug>`'s warm prompt cache (Workspace Index + Behavior Files + Manager Journal; the acceptance threshold is FM12 probe 2's) and performs all ground-truth reading (`specs/`, diffs, test logs) inside the disposable fork so the canonical Manager's context stays clean.
     - [ ] Enforce the **Gate-Then-Nudge** Manager Fork Exit Contract in `crates/ah-manager-agent/src/fork_runner.rs` (new):
       - When a state-changing Manager fork ends its turn without writing a lint-valid `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` entry, the orchestrator sends a follow-up nudge into the fork session instructing it to write the journal entry (up to the retry budget) before falling back to a substrate-synthesized entry (`:CONFIDENCE: substrate-synthesized`).
+      - The gate admits only an entry that names this fork: its `:SESSION_ID:` and the id of the event it processed, in `:REFS:`. An entry another fork wrote, even in the same second under the same slug, does not satisfy it; two forks never share a journal path, because the path carries the fork's event id when the timestamp and slug collide. A nudge or a retry that finds this fork's entry already written does not write a second one.
     - [ ] Implement Pre-Teardown Experience Preservation (`FM-AREQ13`) in `crates/ah-rest-server/src/handlers/sessions.rs` and `crates/ah-core/src/session_teardown.rs` (new):
       - Before any worker or sub-agent session is torn down, archived, or its worktree cleaned up, run a teardown distillation hook that checks whether the session produced unrecorded decisions, non-obvious root causes, or environment discoveries, and writes a concise `.ah/manager-journal/<YYYY>/<MM>/<DATETIME>-teardown-<slug>.org` entry (plus `.ah/host-memory/<hostname>.md` only if a host-specific hardware/OS quirk was discovered).
+      - The worktree is removed only after that entry is durably written (fsynced and, where the journal is versioned, committed). When the entry cannot be written, teardown keeps the worktree and its session record, marks the session `teardown-blocked` with the write error, and retries; nothing is deleted while the only record of the findings is the worktree.
 
 *** Verification
     - test_name: test_manager_fork_gate_then_nudge_exit_contract
@@ -1467,6 +1469,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Unit test verifying that tearing down a worker session with an unrecorded root-cause discovery writes a lint-valid `.ah/manager-journal/` teardown entry before the worktree is removed (`FM-AREQ13`).
       status: pending
       vacuity_guard: Asserts the teardown `.org` file exists on disk and cites the torn-down `:SESSION_ID:` in `:REFS:` after session deletion completes
+    - test_name: test_gate_then_nudge_admits_only_the_forks_own_entry
+      file: crates/ah-manager-agent/src/fork_runner.rs
+      description: Two forks for one milestone end in the same second with the same slug; only the fork that wrote an entry naming its own `:SESSION_ID:` and event id passes the gate, the other is nudged.
+      status: pending
+      falsifying_mutation: Admitting any lint-valid entry under the timestamp and slug lets the second fork pass on the first fork's entry
+      negative_control: A single fork writing its own entry passes on Turn 1
+    - test_name: test_teardown_keeps_the_worktree_when_the_journal_entry_cannot_be_written
+      file: crates/ah-core/src/session_teardown.rs
+      description: With the journal directory made unwritable, tearing down a worker that has an unrecorded finding leaves its worktree and session record in place, marked `teardown-blocked`; once the directory is writable again, the retry writes the entry and then removes the worktree.
+      status: pending
+      falsifying_mutation: Removing the worktree before checking the write result deletes the only copy of the finding
+      negative_control: With a writable journal, teardown writes the entry and removes the worktree
     - test_name: e2e_smart_loop_forks_from_campaign_manager_with_zero_main_context_bloat
       file: tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs
       description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` running a 2-milestone campaign under `--loop smart`, verifying each milestone transition forks from `@<plan-slug>`, reads ground-truth files in the fork, writes a `.ah/manager-journal/` entry, and leaves the canonical `@<plan-slug>` transcript free of fork tool-call bloat.

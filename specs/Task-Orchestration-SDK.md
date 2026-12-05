@@ -904,10 +904,11 @@ is ever killed to make room.
 admission alone does not bound what an admitted session spends. Every model
 request of the task's sessions passes the proxies' turn gate
 ([Spend-Circuit-Breakers.md §"Boundary 1"](Spend-Circuit-Breakers.md#boundary-1-llm-api-proxy-and-ah-active-proxy-turn-gate)),
-which counts the task's ceiling as one of the request's scopes: once the
-task's committed spend reaches `total`, a session's next request is not sent,
-its current turn having completed, and the session parks in `PausedByBudget`
-until the user raises the ceiling.
+which counts the task's ceiling as one of the request's scopes and bounds
+what concurrent turns can overshoot it: once the task's spend reaches
+`total`, a session's next request is not sent, its current turn having
+completed, and the session parks in `PausedByBudget` until the user raises
+the ceiling.
 
 ### Context budget hints
 
@@ -1061,11 +1062,9 @@ drops it before it reaches the API, and the API re-checks so a direct
 call cannot bypass the supervisor). The check is role-based, and the role
 is the caller's own: a sub-session's calls carry its own token's role, never
 the Manager's. Conformance: a prompt-injected
-`implementation` session that inherited `AH_SDK_SOCK` and calls
-`spawnSession` / `channels.notify` / `writeLoopState` — or
-`appendMilestoneEntry` with a privileged type
-(`supervisor_decision` / `milestone_completed` / `milestone_started` /
-`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+`implementation` session that inherited `AH_SDK_SOCK` and calls any
+capability of the role-gated list above (for `appendMilestoneEntry`, with a
+privileged type) MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
 

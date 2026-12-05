@@ -208,39 +208,32 @@ ah-fleet-orchestrator verify --config my-fleet.toml
 
 For advanced scenarios requiring bidirectional communication, enroll VMs as fleet followers.
 
-### 6.1 Install Follower Daemon
+Enrollment follows [Executor Enrollment § 2.3](../specs/Executor-Enrollment.md#23-data-driven-enrollment-management--ah-login):
+the VM proves its identity with a SPIFFE SVID and connects outbound over mutual TLS.
+There is no plaintext or key-trust enrollment path.
 
-On each VM:
+### 6.1 Mint a bootstrap token
 
-```bash
-# Build and install the follower daemon (the flake is in the internal
-# agent-harbor/agent-harbor repository: organisation members only)
-nix build github:agent-harbor/agent-harbor#ah-followerd
-sudo cp result/bin/ah-followerd /usr/local/bin/
-```
-
-### 6.2 Configure Follower
-
-Create `/etc/ah-followerd/config.toml`:
-
-```toml
-[follower]
-name = "linux-vm"
-access-point = "ws://orchestrator-host:8080"
-
-[ssh]
-allow-orchestrator-key = true
-```
-
-### 6.3 Start Follower Service
+On a machine with the server in its catalog, mint a single-use token for the VM:
 
 ```bash
-# Using systemd (Linux)
-sudo systemctl enable --now ah-followerd
-
-# Using launchd (macOS)
-sudo launchctl load /Library/LaunchDaemons/com.agent-harbor.followerd.plist
+ah executors mint-token --server <name> --executor-id linux-vm
 ```
+
+It prints the token, the fleet URL and a ready-to-paste `ah login` line. The token
+expires after 10 minutes by default.
+
+### 6.2 Enroll the VM
+
+On the VM:
+
+```bash
+ah login service enable
+ah login --server <server-url> --fleet-url <fleet-url> \
+  --bootstrap-token <token> --identity-provider spiffe
+```
+
+The enrollment daemon redeems the token once and connects with the SVID it receives.
 
 ## Troubleshooting
 
