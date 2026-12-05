@@ -3075,7 +3075,7 @@ and `project_id` query filters.
   (_Approved 2026-11-26 by ZK (B35)._ The user sees
   that the Manager is composing, and it never stops the user from answering;
   [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
-  ☐ Proposed, approval pending (FM25, 2026-11-28): the field is
+  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ The field is
   `{"claimant", "since", "expiresAt"}`, the live claim a Manager holds on the
   item in this server's claims (§ Claim an inbox item): its claimant (a
   scheduler's `evaluation-scheduler:<instance id>`, or a Manager session's
@@ -3149,7 +3149,7 @@ loop's decision point and an agentic campaign manager all claim here.
   item at send time and wins: it is never refused for a Manager's claim, it
   ends that claim, and it cancels the Manager's evaluation of the item, so
   nothing the Manager decides afterwards is delivered.
-  ☐ Proposed, approval pending (FM25, 2026-11-28):
+  _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
   - The user's send is a request to a route that answers a session
     (`POST /api/v1/sessions/{id}/prompt`, `/input`,
     `/permissions/{reqId}`, `/feedback/{request}/respond`,
@@ -3300,7 +3300,7 @@ loop's decision point and an agentic campaign manager all claim here.
 
 The user stops a Manager composing an answer for an item (_Approved 2026-11-26 by ZK (B35)._ A button to stop the
 Manager's activity; [Inbox-Prioritization.md → Manager composing](../Inbox-Prioritization.md#manager-composing)).
-☐ Proposed, approval pending (FM25, 2026-11-28):
+_Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
 
 - No body. `200 OK` with `{"itemId", "ended"}`, where `ended` is the
   Manager's claim it ended (`{"claimant", "expiresAt"}`), absent when no
@@ -4694,7 +4694,7 @@ them identically:
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
-  - ☐ Proposed, approval pending (FM25, 2026-11-28): `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
+  - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
 

@@ -901,7 +901,7 @@ cancelling the Manager's evaluation of it
 The inbox views show "Manager composing" on the item and offer the stop
 action.
 
-☐ Proposed, approval pending (FM25, 2026-11-28):
+_Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
 
 - **What the server serves.** An item a Manager is composing an answer for
   carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in

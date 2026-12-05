@@ -624,10 +624,10 @@ These are known and scheduled
   S or U relation is refused when an `ah-rest-server` replica boots, not when
   an access point does.
 - **Personal-vault audit rows are signed for the nil organization.**
-  `audit_events` has only the organization floor, so `ah-vault-sync` records a
-  personal-vault event in a transaction signed for the platform's system
-  tenant (`00000000-0000-0000-0000-000000000000`); that transaction executes
-  the one audit `INSERT` and nothing else. The database cannot tell this
+  `audit_events` has only the organization floor, so the delivery of a
+  personal-vault event's intent writes its row in a transaction signed for
+  the platform's system tenant (`00000000-0000-0000-0000-000000000000`); that
+  transaction executes the one audit `INSERT` and nothing else. The database cannot tell this
   signature from any other: whoever holds a nil-organization transaction
   reads the nil organization's rows of every forced relation, so the
   attributable metadata of every user's personal vault (user id, object and
@@ -698,8 +698,10 @@ accessor can find them.
 1. **One signed org transaction per hosted request.** A hosted handler
    authenticates and authorizes on the pool (membership resolves through the
    `user_memberships` resolver), then opens one signed transaction for the
-   path's org. The guard, every read and every write run inside it, and it
-   commits before the audit write. A write that matches no row is a 404,
+   path's org. The guard, every read, every write and the request's audit
+   record run inside it, so the write and its audit commit or roll back
+   together ([Audit in the request transaction](#audit-in-the-request-transaction)).
+   A write that matches no row is a 404,
    never a silent success. The rule is specified for team management and
    workspaces in
    [Organizations-and-Teams.md](Organizations-and-Teams.md#hosted-transaction-contract),
@@ -835,6 +837,41 @@ accessor can find them.
     redemption burns it, and it expires with the command
     ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
     "No long-lived secrets in durable payloads"; [Engines](#engines)).
+
+### Audit in the request transaction
+
+☐ M14 in
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org).
+
+A hosted write and its audit record commit together: no committed write is
+unaudited, and no audit row describes a write that rolled back. This is the
+audit half of rule 1, and every hosted handler that audits follows it.
+
+- **Same scope: the row itself.** When the audit row belongs to the scope the
+  request transaction is signed for (a team-management change and its
+  `admin_audit_log` row, an organization-vault event and its `audit_events`
+  row, an executor-policy decision and its `policy_decision_log` row), the
+  transaction inserts the row.
+- **Another scope: an intent.** When the audit row belongs to another scope
+  (a personal-vault event: the transaction is signed for its user, the row
+  for the platform's system tenant), the transaction inserts an **audit
+  intent** into an outbox relation of its own scope: the row's fields, the
+  target scope and a unique intent id. The outbox relations are
+  `audit_outbox` (class R, on `org_id`) and `user_audit_outbox` (class S, on
+  `user_id`); the request login holds INSERT on them, and SELECT and DELETE
+  only for delivery.
+- **Delivery.** A delivery step writes the audit row in a transaction signed
+  for the target scope, then deletes the intent in a transaction signed for
+  the intent's scope. The handler runs it right after its request commits; a
+  periodic sweep lists the intents left behind through a SELECT-only policy
+  of `ah_session_delivery_worker` and delivers each on `ah_request`, signed as
+  above. The audit row carries the intent id under a unique key, so a
+  delivery retried after its insert committed writes no second row. An
+  intent is never dropped: the sweep exports the age of the oldest one as a
+  metric.
+- **A failed audit fails the request.** When the audit row or the intent
+  cannot be inserted, the transaction rolls back with the write, and the
+  request answers `5xx`.
 
 ## Hosted session placement
 
@@ -1736,8 +1773,9 @@ storage, which Batch 9 implemented:
 - `ah-vault-sync` runs each request in one transaction signed for its user
   and, for an organization vault, its organization (`begin_vault_tx`); the
   membership guard (an active membership in an active organization) runs
-  inside it, and each audit row is written after it commits, in a transaction
-  signed for the row's organization (the system tenant for a personal vault).
+  inside it, and so does each audit row: an organization-vault row directly,
+  a personal-vault event as an intent delivered to the system tenant
+  ([Audit in the request transaction](#audit-in-the-request-transaction)).
   It receives the platform signer through its `VaultTransactionContext` trait.
 - No worker principal holds anything: no background or cross-user path reads
   or writes the vault. The product's `TeamMembershipStore` reads the

@@ -1230,3 +1230,40 @@
     - test_name: the_declared_service_account_is_this_process_or_unknown
       description: (review, Unix) AH_ENROLLMENT_SERVICE_USER counts for this process's own account or an unknown one, never another account
       status: passing
+
+** M14: Audit rows commit with the hosted write they record
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: medium
+   :END:
+
+   The design is in
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §Audit in the request transaction]]
+   (design rule 1), with the vault's and team management's sides in
+   Platform-Login-and-Credential-Sync.md §"Hosted vault storage" and
+   Organizations-and-Teams.md §"Hosted transaction contract", step 5. Today
+   =platform/crates/ah-vault-sync/src/audit.rs= writes each row in a
+   transaction of its own after the vault write commits and only logs a
+   failure, and the team-management handlers
+   (=platform/crates/ah-platform-api/src/team_management_handlers.rs=) commit
+   before their =admin_audit_log= write, so a committed write can be left
+   with no audit row. The executor-policy decision log already commits with
+   its effect (Executor-Enrollment.md §3.4.1).
+
+*** Deliverables
+    - [ ] =audit_outbox= (class R) and =user_audit_outbox= (class S) on both backends, with their registry rows, request-login grants (INSERT; SELECT and DELETE for delivery) and the SELECT-only delivery-worker policy; the audit rows gain a unique intent id.
+    - [ ] =ah-vault-sync=: an organization-vault event inserts its =audit_events= row inside =begin_vault_tx='s transaction; a personal-vault event inserts an intent there; the handler delivers after commit; a failed insert rolls the request back.
+    - [ ] Team management and the other =admin_audit_log= writers in the platform router insert their row inside the signed request transaction.
+    - [ ] The delivery sweep and its oldest-intent-age metric.
+
+*** Verification
+    - test_name: a_vault_write_whose_audit_insert_fails_rolls_back_pg
+      description: With the audit insert made to fail (a revoked INSERT grant on audit_events in the test database), an organization-vault object put answers 5xx and the object is unchanged; a personal-vault device enrollment whose intent insert fails leaves no device row. Control: with the grant, the put commits with exactly one audit row.
+      status: pending
+    - test_name: a_personal_vault_intent_is_delivered_exactly_once_pg
+      description: A personal-vault event's intent is delivered to the system tenant's audit_events; a delivery interrupted after the audit insert and retried by the sweep leaves one row and no intent.
+      status: pending
+    - test_name: a_team_change_and_its_admin_audit_row_commit_together_pg
+      description: A team rename whose admin_audit_log insert fails answers 5xx and the team keeps its name; with the insert allowed, both commit.
+      status: pending
