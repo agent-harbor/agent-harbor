@@ -973,10 +973,16 @@ For streaming observation, implementations use a MutationObserver on the one
 response element that belongs to this submission, and emit text by comparing
 that element's whole text with what has already been emitted:
 
-- **Which element.** Before submitting, the adapter records the response
-  containers already on the page. The response element is the first
-  `response_selector` match that was not among them. Observation starts on it,
-  not on the first match of the selector in the document.
+- **Which element.** Before submitting, the adapter marks the response
+  containers already on the page (a per-submission attribute set on each). The
+  response element is the first `response_selector` match that carries no
+  mark. Observation starts on it, not on the first match of the selector in the
+  document, and never on a match found by its position: earlier turns may be
+  removed, inserted or virtualized while the response streams.
+- **Detachment.** When the observed element leaves the document (the page
+  re-rendered the turn), the observer resolves the response element again by
+  the same rule and re-reads its whole text, which the next rule then emits as
+  a `TextDelta` or a `TextReplace`.
 - **What is emitted.** After each batch of mutations the observer reads the
   element's whole text (`innerText`, so added element subtrees count). When it
   extends the emitted text, the new suffix is a `TextDelta`. When it does not
@@ -987,36 +993,45 @@ that element's whole text with what has already been emitted:
   emitted text, the adapter emits a `TextReplace` with the extracted text before
   `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
   (or since `Started`) therefore always yields the final response.
+- **No generated source.** The selector and the mark are passed to the page
+  script as serialized arguments, never formatted into its source.
 
 ```rust
-/// Observe one response element and emit text deltas
+/// Observe the response element of one submission and emit text events.
+/// `mark` names the attribute set on the containers that existed before it.
 async fn observe_streaming(
     page: &Page,
     response_selector: &str,
-    existing_responses: usize,
+    mark: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
-    let js = format!(r#"
-        const target = document.querySelectorAll('{}')[{}];
-        let emitted = '';
-        const flush = () => {{
-            const text = target.innerText;
-            if (text === emitted) return;
-            if (text.startsWith(emitted)) {{
-                window.__streamCallback({{ type: 'text_delta', content: text.slice(emitted.length) }});
-            }} else {{
-                window.__streamCallback({{ type: 'text_replace', content: text }});
-            }}
-            emitted = text;
-        }};
-        const observer = new MutationObserver(flush);
-        observer.observe(target, {{ childList: true, subtree: true, characterData: true }});
-        flush();
-        return observer;
-    "#, response_selector, existing_responses);
-
-    // Wait for the element at index `existing_responses`, execute, and
-    // forward callbacks as TextDelta / TextReplace
+    const OBSERVE_JS: &str = r#"
+        ({ selector, mark }) => {
+            const resolve = () => [...document.querySelectorAll(selector)]
+                .find((el) => !el.hasAttribute(mark));
+            let target = null;
+            let emitted = '';
+            const flush = () => {
+                if (!target || !target.isConnected) target = resolve();
+                if (!target) return;
+                const text = target.innerText;
+                if (text === emitted) return;
+                if (text.startsWith(emitted)) {
+                    window.__streamCallback({ type: 'text_delta', content: text.slice(emitted.length) });
+                } else {
+                    window.__streamCallback({ type: 'text_replace', content: text });
+                }
+                emitted = text;
+            };
+            const observer = new MutationObserver(flush);
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+            flush();
+            return observer;
+        }
+    "#;
+    page.evaluate(OBSERVE_JS, json!({ "selector": response_selector, "mark": mark }))
+        .await?;
+    // Forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```
