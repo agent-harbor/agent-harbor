@@ -177,10 +177,20 @@ kubectl create secret generic postgres-backup-credentials \
     --from-literal=PGPASSWORD="$BACKUP_PASSWORD" \
     -n agent-harbor
 
-# AWS S3 credentials
-kubectl create secret generic aws-credentials \
-    --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
-    --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
+# S3 credentials: one Secret per identity of step 4, each holding only that
+# identity's access key. The backup CronJobs and WAL archiving mount
+# aws-backup-writer; restores and the restore-verify CronJob mount
+# aws-restore-reader. No workload mounts both.
+kubectl create secret generic aws-backup-writer \
+    --from-literal=AWS_ACCESS_KEY_ID=backup_writer_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=backup_writer_secret_key \
+    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
+    --from-literal=AWS_DEFAULT_REGION=us-east-1 \
+    -n agent-harbor
+
+kubectl create secret generic aws-restore-reader \
+    --from-literal=AWS_ACCESS_KEY_ID=restore_reader_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=restore_reader_secret_key \
     --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups/dumps \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
@@ -230,7 +240,8 @@ aws s3api put-bucket-encryption \
         }]
     }'
 
-# Expire SQL dumps after 30 days. The rule is limited to dumps/: base
+# Expire SQL dumps after 30 days, and keep an overwritten dump's earlier
+# version for the same 30 days. The rule is limited to dumps/: base
 # backups (base/) and WAL (wal_archive/) are retained by chain, never by age
 # (see "Base Backups and WAL").
 cat > /tmp/lifecycle.json <<EOF
@@ -240,7 +251,7 @@ cat > /tmp/lifecycle.json <<EOF
     "Status": "Enabled",
     "Filter": { "Prefix": "dumps/" },
     "Expiration": { "Days": 30 },
-    "NoncurrentVersionExpiration": { "NoncurrentDays": 7 }
+    "NoncurrentVersionExpiration": { "NoncurrentDays": 30 }
   }]
 }
 EOF
@@ -265,8 +276,10 @@ identities, each with the least it needs:
   pruning of "Base Backups and WAL", and `pg-backup.sh --retention-days`
   removes only local backups. A leaked writer or application credential can
   add objects; overwriting one leaves the earlier backup as a noncurrent
-  version, which the bucket's versioning keeps (under `dumps/` for the
-  lifecycle rule's `NoncurrentDays`).
+  version, which the bucket's versioning keeps. Under `dumps/` the lifecycle
+  rule keeps it for `NoncurrentDays` (30), no shorter than a dump's own
+  retention, so an overwrite cannot remove a genuine dump before its
+  retention ends.
 - Restore tests run with the restore reader, never with the writer, so a
   passing restore test also shows the backups are readable without the
   writer's credentials.

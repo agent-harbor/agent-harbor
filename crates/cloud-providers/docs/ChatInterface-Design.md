@@ -497,9 +497,12 @@ pub struct ChatSummary {
 /// A session is bound to the page it was opened on: it keeps that page's
 /// handle, and its operations take no other page. Proposed: a page has at most one live
 /// session, and the session holds the page until it is dropped: `load_chat` or
-/// `new_chat` on a held page, and every `ChatInterface` or
-/// `ChatHistoryProvider` operation on it that does not come through its
-/// session, fails with `ChatError::PageInUse` and leaves the page as it was.
+/// `new_chat` on a held page, and every `ChatInterface`, `ChatHistoryProvider`
+/// or service-specific ([§ 5](#5-service-specific-interfaces)) operation on it
+/// that does not come through its session, fails with `ChatError::PageInUse`
+/// and leaves the page as it was. The session does not expose the
+/// service-specific operations, so its holder calls them on the page before
+/// opening the session or after dropping it.
 /// The hold belongs to the page, not to the adapter instance or the caller, so
 /// two adapters or two callers sharing one page are refused the same way. A
 /// caller that needs two conversations at once opens a page for each.
@@ -1189,9 +1192,11 @@ Each implementation must provide:
      during streaming: the stream ends with `ConversationMismatch`;
    - a signed-out page during streaming: `Failed`;
    - two consecutive submissions: each stream carries only its own turn;
-   - a second session opened on a page a live session holds, and a
-     `ChatInterface` call on that page from outside the session, each while
-     the first session's response streams: both fail with `PageInUse`, the
+   - a second session opened on a page a live session holds, a
+     `ChatInterface` call and a service-specific call (one that changes the
+     page, such as `select_gpt` or `run_artifact`) on that page from outside
+     the session, each while the first session's response streams: each
+     fails with `PageInUse`, the
      page is unchanged, and the first stream carries only its own turn to
      `Completed`; after the first session is dropped, a new session opens on
      the page.
