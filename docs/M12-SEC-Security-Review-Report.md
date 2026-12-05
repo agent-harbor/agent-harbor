@@ -5,6 +5,13 @@
 **Module:** `nix/nixos-modules/ah-observability.nix`
 **Status:** PASS WITH RECOMMENDATIONS ✅
 
+> **Correction.** The dashboard and alert queries this review calls aggregate
+> are not: `rate()` keeps every label of its series, so a `tenant_id` the legend
+> hides is still in the result, and the error-rate division matches on
+> `status`, so one `500` in 1000 requests reports 1, not 0.001. The queries also
+> read `ah_http_requests_total`, which nothing exports. Open:
+> `issues/2026-12-05-the-observability-modules-error-rate-rule-reports-1-for-any-5xx-and-its-queries-read-a-metric-nothing-exports.org`.
+
 ## Executive Summary
 
 This security review evaluates the NixOS module for Agent Harbor Observability Stack, which provides comprehensive monitoring, logging, and alerting infrastructure including Prometheus, Grafana, Loki, Promtail, AlertManager, and Tempo. The module demonstrates **good security practices** with appropriate service isolation, systemd hardening, and localhost-only default configurations. However, there are **important security considerations** that should be addressed for production deployments.

@@ -46,6 +46,15 @@
 //! stand-in reaper removes while it leaves the unexpired canary alone; the
 //! real reaper's removal on an account is AWP6's proof run.
 //!
+//! `aws_doctor_fails_an_image_or_snapshot_past_the_bound` (AWC-AREQ5 L1's
+//! known gap): the managed images and snapshots are listed with the audit's
+//! own listing (`collect_managed`) and judged by its expiry rule (`assess`,
+//! the deadline capped at creation plus `limits.max_deadline`) with the
+//! reaper's period plus grace as the grace; ones within the bound pass, an
+//! unmanaged image is never listed (negative control), and an image and
+//! snapshot past their deadline, or an image past the cap, fail the
+//! `managed-images` check only.
+//!
 //! `aws_doctor_operator_calls_are_read_only` (the manager's condition): the
 //! actions the doctor calls as the operator, from the recording account's
 //! request log, are all in an explicit list of reads, and the report names
@@ -692,6 +701,125 @@ fn aws_doctor_canary_launches_with_every_layer_and_is_torn_down() {
         canary.summary.contains("teardown left resources"),
         "{}",
         canary.summary
+    );
+}
+
+/// A whole-second UTC time `minutes` from now, as the deadline tag carries
+/// it.
+fn minutes_from_now(minutes: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// AWC-AREQ5 L1's known gap: the managed images and snapshots, judged by the
+/// audit's listing and expiry rule with `reaper.period` plus `reaper.grace`
+/// (15 minutes here) as the grace.
+#[test]
+fn aws_doctor_fails_an_image_or_snapshot_past_the_bound() {
+    let log = TestLog::new("aws_doctor_fails_an_image_or_snapshot_past_the_bound");
+    let created = minutes_from_now(-60);
+    let managed = |run: &'static str, deadline: &str| {
+        vec![
+            ("ah:managed", "true".to_string()),
+            ("ah:run", run.to_string()),
+            ("ah:deadline", deadline.to_string()),
+        ]
+    };
+    let seed = |world: &World, kind: &str, id: &str, tags: &[(&str, String)], created: &str| {
+        let tags: Vec<(&str, &str)> = tags.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        world.ec2.seed_resource(kind, id, &tags, created, &[]);
+    };
+
+    // Negative control: an image before its deadline, and a snapshot ten
+    // minutes past it (within the bound), pass; an unmanaged image long past
+    // its deadline is never listed.
+    let world = World::new(AccountState::conforming());
+    seed(
+        &world,
+        "image",
+        "ami-0doctorlive",
+        &managed("lease-doctor-live", &minutes_from_now(30)),
+        &created,
+    );
+    seed(
+        &world,
+        "snapshot",
+        "snap-0doctorlive",
+        &managed("lease-doctor-live", &minutes_from_now(-10)),
+        &created,
+    );
+    seed(
+        &world,
+        "image",
+        "ami-0doctorunmanaged",
+        &[
+            ("ah:run", "lease-doctor-x".to_string()),
+            ("ah:deadline", minutes_from_now(-120)),
+        ],
+        &created,
+    );
+    let report = world.doctor(&world.contract_adapter(|_| {}), None);
+    log.line(report.render_text());
+    assert!(report.passed, "{}", report.render_text());
+    let images = report.check("managed-images").unwrap();
+    assert_eq!(images.verdict, Verdict::Pass);
+    // Vacuity guard: both managed ones were listed, the unmanaged one not.
+    for id in ["ami-0doctorlive", "snap-0doctorlive"] {
+        assert!(
+            images.details.iter().any(|d| d.contains(id)),
+            "{id}: {:?}",
+            images.details
+        );
+    }
+    assert!(
+        !images.details.iter().any(|d| d.contains("ami-0doctorunmanaged")),
+        "{:?}",
+        images.details
+    );
+
+    // The wrong account: an image and its snapshot twenty minutes past their
+    // deadline, and an image whose deadline tag is far off but which was
+    // created longer ago than limits.max_deadline (4 h) plus the bound (the
+    // audit's cap), fail the one check that names AWC-AREQ5 L1.
+    let world = World::new(AccountState::conforming());
+    seed(
+        &world,
+        "image",
+        "ami-0doctorleak",
+        &managed("lease-doctor-leak", &minutes_from_now(-20)),
+        &created,
+    );
+    seed(
+        &world,
+        "snapshot",
+        "snap-0doctorleak",
+        &managed("lease-doctor-leak", &minutes_from_now(-20)),
+        &created,
+    );
+    seed(
+        &world,
+        "image",
+        "ami-0doctorcapped",
+        &managed("lease-doctor-capped", &minutes_from_now(24 * 60)),
+        &minutes_from_now(-(4 * 60 + 20)),
+    );
+    let report = world.doctor(&world.contract_adapter(|_| {}), None);
+    log.line(report.render_text());
+    assert_eq!(
+        failed_ids(&report),
+        ["managed-images".to_string()].into(),
+        "{}",
+        report.render_text()
+    );
+    let images = report.check("managed-images").unwrap();
+    assert_eq!(images.requirement, "AWC-AREQ5 L1");
+    for id in ["ami-0doctorleak", "snap-0doctorleak", "ami-0doctorcapped"] {
+        assert!(images.summary.contains(id), "{id}: {}", images.summary);
+    }
+    assert!(
+        images.remedy.as_deref().is_some_and(|r| r.contains("ah cloud aws reap")),
+        "{:?}",
+        images.remedy
     );
 }
 

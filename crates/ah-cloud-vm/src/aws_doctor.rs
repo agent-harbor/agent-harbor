@@ -2111,63 +2111,92 @@ fn check_network(adapter: &AwsEc2Orchestrator) -> CheckResult {
     }
 }
 
+/// AWC-AREQ5 L1's known gap: the `ah:managed` images and snapshots, which
+/// the ledger does not hold. Listed with the audit's own listing
+/// ([`AwsEc2Orchestrator::collect_managed`], every region of `[cloud.aws.limits]
+/// regions`, `Owner=self`) and judged by its expiry rule
+/// ([`crate::aws_audit::assess`]: the deadline tag, capped at the creation
+/// time plus `limits.max_deadline`) with the grace set to `reaper.period`
+/// plus `reaper.grace`, so one fails the check exactly when it outlived the
+/// bound of AWC-AREQ5. One with neither a valid deadline tag nor a creation
+/// time is unreapable and fails it too: nothing bounds its lifetime.
 fn check_managed_images(adapter: &AwsEc2Orchestrator, params: &DoctorParameters) -> CheckResult {
+    use crate::aws_audit::{AuditPolicy, Expiry, assess};
     const ID: &str = "managed-images";
     const REQ: &str = "AWC-AREQ5 L1";
+    const KINDS: [&str; 2] = ["image", "snapshot"];
     let mut evidence = Evidence::local();
     note_ec2(&mut evidence, adapter);
-    let query = |action: &str, p: Vec<(String, String)>| adapter.query(action, p);
-    let listed = match crate::aws_doctor_images::list_managed_images_and_snapshots(
-        &query,
-        &adapter.config().credential.tag_prefix,
-    ) {
-        Ok(l) => l,
-        Err(e) => {
-            return result(
-                ID,
-                REQ,
-                Verdict::Fail,
-                format!("the managed images and snapshots could not be listed: {e}"),
-                Vec::new(),
-                None,
-                evidence,
-            );
-        }
-    };
-    let now = Utc::now();
-    let bound = chrono::Duration::minutes(
-        (params.reaper_period_minutes + params.reaper_grace_minutes) as i64,
+    let beyond = Duration::from_secs(
+        (params.reaper_period_minutes + params.reaper_grace_minutes).saturating_mul(60),
     );
-    let mut leaked = Vec::new();
+    let policy = AuditPolicy::for_adapter(adapter, beyond);
+    let mut listed = Vec::new();
+    for region in &policy.regions {
+        match adapter.collect_managed(region, &policy.tag_prefix, None) {
+            Ok(found) => {
+                listed.extend(found.into_iter().filter(|r| KINDS.contains(&r.kind.as_str())))
+            }
+            Err(e) => {
+                return result(
+                    ID,
+                    REQ,
+                    Verdict::Fail,
+                    format!(
+                        "the managed images and snapshots could not be listed in {}: {} ({})",
+                        e.region, e.error, e.kind
+                    ),
+                    Vec::new(),
+                    Some("the provisioner needs the audit's describe calls (`ah cloud aws audit`)"),
+                    evidence,
+                );
+            }
+        }
+    }
+    let now = Utc::now();
+    let mut beyond_bound = Vec::new();
     let details: Vec<String> = listed
         .iter()
-        .map(|a| {
-            let past = a.deadline_at().is_some_and(|d| d + bound < now);
+        .map(|r| {
+            let judged = assess(r, &policy, now);
+            let past = matches!(judged.expiry, Expiry::Expired | Expiry::Unreapable);
             if past {
-                leaked.push(format!("{} {}", a.kind, a.id));
+                beyond_bound.push(format!("{} {}", r.kind, r.id));
             }
             format!(
-                "{} {} (run {}, deadline {}){}",
-                a.kind,
-                a.id,
-                a.run.as_deref().unwrap_or("-"),
-                a.deadline.as_deref().unwrap_or("-"),
-                if past {
-                    ": past its deadline plus the reaper's period and grace"
-                } else {
-                    ""
+                "{} {} in {} (run {}, effective deadline {}){}",
+                r.kind,
+                r.id,
+                r.region,
+                r.tags
+                    .get(&format!(
+                        "{}{}",
+                        policy.tag_prefix,
+                        crate::aws_tags::RUN_TAG
+                    ))
+                    .map(String::as_str)
+                    .unwrap_or("-"),
+                judged
+                    .effective_deadline
+                    .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    .unwrap_or_else(|| "-".into()),
+                match judged.expiry {
+                    Expiry::Expired => ": past its deadline plus the reaper's period and grace",
+                    Expiry::Unreapable => ": no valid deadline tag and no creation time",
+                    _ => "",
                 }
             )
         })
         .collect();
-    if leaked.is_empty() {
+    if beyond_bound.is_empty() {
         result(
             ID,
             REQ,
             Verdict::Pass,
             format!(
-                "{} managed images and snapshots, none past the bound",
-                listed.len()
+                "{} managed images and snapshots in {}, none past the bound",
+                listed.len(),
+                policy.regions.join(", ")
             ),
             details,
             None,
@@ -2178,7 +2207,7 @@ fn check_managed_images(adapter: &AwsEc2Orchestrator, params: &DoctorParameters)
             ID,
             REQ,
             Verdict::Fail,
-            format!("these outlived the bound: {}", leaked.join(", ")),
+            format!("these outlived the bound: {}", beyond_bound.join(", ")),
             details,
             Some(
                 "the reaper does not remove them: check it, then `ah cloud aws reap --all-expired`",

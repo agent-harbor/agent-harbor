@@ -987,6 +987,7 @@ pub use models::{
     ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZFS_STARTING_POINT_CLOSURE_KIND,
     ZfsStartingPointClosureIdentity,
+    recorded_session_deletions,
     test_insert_minimal_session_row,
 };
 

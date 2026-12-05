@@ -151,7 +151,8 @@ operator overrides it for that launch by name.
 
 `ah cloud aws audit` and `ah cloud aws reap [--run <id>|--all-expired]` (L1's retry, run by hand) are CLI
 commands with a JSON mode; the ledger is a documented file ("The ledger"); `ah` logs which layer removed a
-resource.
+resource. Their rules are recorded under "Audit and reap" below, and their arguments, JSON documents and exit
+codes in [CLI/cloud-aws.md](CLI/cloud-aws.md).
 
 ### AWC-AREQ8: The reference implementation lives in the Agent Harbor repository; each org applies it through its own workflows
 
@@ -538,9 +539,9 @@ change none of the others.
     the session id the STS session is named after, and `parent` the instance a volume or network interface
     was created with, or an image was made from.
   - `closed`: the resource was removed; `call` is the delete (`TerminateInstances`, `DeregisterImage`,
-    `DeleteSecurityGroup`) and
-    `layer` the layer that removed it (`teardown` for `ah`'s own). The `closed` records are the ledger's
-    **closed list**.
+    `DeleteSecurityGroup`, and the reap's other deletes) and
+    `layer` the layer that removed it (`teardown` for `ah`'s own teardown, `reap` for `ah cloud aws reap`).
+    The `closed` records are the ledger's **closed list**.
   - `teardown-failed`: removing it failed (`call`, `layer`, and `error` the failure); it stays open.
 
   ```json
@@ -577,6 +578,8 @@ change none of the others.
   session's delete retrying. Any delete through the adapter of the run (`delete_vm`, `delete_image`) closes
   its entry the same way. A resource is **open** when a `created` record names it and no `closed` record
   does: what the run still owns as far as the ledger knows, which the audit (AWC-AREQ5 "Audit") reports.
+  `ah cloud aws audit` reads every ledger in the directory, and `ah cloud aws reap` closes what it removes in
+  the run's ledger ("Audit and reap").
   The teardown does not delete the run's security group: EC2 refuses that until the instance has finished
   terminating, which would keep the delete retrying. The verification that follows it deletes the group and
   closes it ("Teardown verification").
@@ -584,8 +587,8 @@ change none of the others.
 ## The doctor
 
 AWP3 recorded these details while it built `ah cloud aws doctor` and its launch gate (AWC-AREQ6;
-`crates/ah-cloud-vm/src/aws_doctor.rs`, `aws_doctor_gate.rs`, `aws_doctor_images.rs`; the command is
-[CLI/cloud.md](CLI/cloud.md)). They refine AWC-AREQ6 and change no other requirement.
+`crates/ah-cloud-vm/src/aws_doctor.rs`, `aws_doctor_gate.rs`; the command is
+[CLI/cloud-aws.md](CLI/cloud-aws.md)). They refine AWC-AREQ6 and change no other requirement.
 
 - **Two identities.** The provisioner may do nothing in IAM (AWC-AREQ3), so it cannot call the policy simulator
   or read the reaper, the budget or the role. The doctor therefore uses two identities. The **adapter** the host
@@ -615,7 +618,7 @@ AWP3 recorded these details while it built `ah cloud aws doctor` and its launch 
   | `limits`              | AWC-AREQ5 L5   | The account's `ah:managed` instances and their vCPUs, counted as a launch counts them (`AwsEc2Orchestrator::limit_usage`), are within `limits.instances` and `limits.vcpus`; the details report both counts and EC2's running on-demand standard vCPU quota (`L-1216C47A`)                                                                                                                                                                        |
   | `allowlists`          | AWC-AREQ5 L5   | The simulator denies a tagged launch in each of a fixed list of regions outside `[cloud.aws.limits] regions`, and of each of a fixed list of large instance types outside `instance-types`                                                                                                                                                                                                                                                        |
   | `network`             | `network.mode` | The configured subnet (`DescribeSubnets`), else the region's default VPC (`DescribeVpcs isDefault=true`), exists; the details name the ingress and any given security groups                                                                                                                                                                                                                                                                      |
-  | `managed-images`      | AWC-AREQ5 L1   | It lists the account's `ah:managed` images (`DescribeImages Owner=self`) and snapshots (`DescribeSnapshots OwnerId=self`) in the adapter's region, and fails when one outlived its deadline plus `reaper.period` plus `reaper.grace`                                                                                                                                                                                                              |
+  | `managed-images`      | AWC-AREQ5 L1   | It lists the account's `ah:managed` images and snapshots (`Owner=self`) in every region of `[cloud.aws.limits] regions` with the audit's listing (`AwsEc2Orchestrator::collect_managed`, "Audit and reap"), and fails when one is past its effective deadline (the tag, capped at its creation plus `limits.max_deadline`) plus `reaper.period` plus `reaper.grace`, or has neither a deadline nor a creation time                                |
   | `canary`              | AWC-AREQ6      | With `--canary` only (below)                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
   With no provisioner role to simulate (`legacy-ambient`, or `profile`/`ambient` without a role), the three
@@ -643,8 +646,8 @@ AWP3 recorded these details while it built `ah cloud aws doctor` and its launch 
 "provisioner_role", "credential_source", "config_fingerprint", "bound": {"beyond_deadline_minutes",
 "max_deadline_minutes", "max_lifetime_minutes", "max_instances", "max_vcpus", "budget_cap"}, "checks": [{"id",
 "requirement", "verdict": "pass" | "fail" | "not-applicable", "summary", "details", "remedy", "evidence":
-{"mode", "endpoints"}}]}`. `passed` is no check failed. Exit status 0 when passed, 1 when a check failed, 2
-  when the doctor could not run or store its result.
+{"mode", "endpoints"}}]}`. `passed` is no check failed. Exit status 0 when passed, 1 when a check failed, 5
+  when the doctor could not run, and 14 when it could not store its result ([CLI/cloud-aws.md](CLI/cloud-aws.md)).
 - **The canary** (`--canary`), run only when every other check passed: a launch through the adapter in a run of
   its own (`doctor-canary-<id>`) of the first type of `[cloud.aws.limits] instance-types` (the smallest by the
   contract's defaults) on the plain base image, with a deadline 15 minutes after the launch and every layer of a
@@ -677,6 +680,58 @@ AWP3 recorded these details while it built `ah cloud aws doctor` and its launch 
   API reference's documented response shape and check the reference policies with a local evaluator; the canary
   is tested against the recording EC2 only, and the reaper's removal of an expired orphan only with a stand-in. The real simulator and a canary on a real account are AWP6's entry
   criteria.
+
+## Audit and reap
+
+AWP3 recorded these details while it implemented `ah cloud aws audit` and `ah cloud aws reap` (AWC-AREQ5
+"Audit", AWC-AREQ7; `crates/ah-cloud-vm/src/aws_audit.rs`, the command line in
+[CLI/cloud-aws.md](CLI/cloud-aws.md)). They refine those requirements and change none. Where the reference
+reaper (L3, "Reference module decisions" below) had already decided a rule, the commands follow it, so the CLI
+and the account's reaper agree on what is expired and in what order it goes.
+
+- **What is listed.** Every resource tagged `<tags.prefix>managed=true`, of every kind L1 lists (instances that
+  are not terminated, addresses, images and snapshots with `Owner=self`, volumes, network interfaces, security
+  groups, key pairs), in every region of `[cloud.aws.limits] regions`; other regions are never described or
+  touched. The describe calls filter by the tag (`tag:<prefix>managed=true`, and `tag:<prefix>run=<run>` for
+  `reap --run`), follow every page (`NextToken`), and every answer is checked against the same tags again, so
+  an endpoint that ignored the filter cannot make the reaper touch an unmanaged resource. A describe that fails
+  fails its region: nothing in it is listed or deleted, and the region is reported.
+- **When a resource is expired.** Its effective deadline is its `deadline` tag (any valid RFC 3339 form),
+  capped at its creation time plus `limits.max_deadline` when its kind reports a creation time (an instance's
+  first launch: the earliest of `launchTime` and its interfaces' and volumes' attachment times; a volume's or
+  key pair's `createTime`, a snapshot's `startTime`, an image's `creationDate`). A missing or invalid tag falls
+  back to that cap; with neither the resource is **unreapable** and reported, never guessed at. It is
+  **expired** when the current time is at or past its effective deadline plus the grace (the contract's
+  `reaper.grace`, 5 minutes by default, the commands' `--grace`; no `[cloud.aws]` key sets it yet), and **within the grace** between the two.
+- **What `reap` deletes.** `--all-expired`: every expired resource, of every run. `--run <id>`: every managed
+  resource of that run whatever its deadline, because it is L1's retry and a session's teardown removes its run
+  before the deadline too; the operator names the run, and a run still in use is the operator's to choose not
+  to name (confirmed by the manager 2026-12-05). Before its first delete in a region the reap prints what it
+  will delete there, each resource with its expiry and effective deadline, and each outcome in its report
+  carries both, so a delete before the deadline is visible. A managed resource with no `run` tag is reported as unreapable by `ah` (no session can be narrowed
+  to it) and left to the account's reaper.
+- **How it deletes.** Each delete is made through a session narrowed to the resource's own run (the launch's
+  session policy, "The minted session"), so a reap can do nothing a launch of that run could not; on the
+  legacy chain the chain's own credentials are used. The order is the reference reaper's: instances are
+  terminated and waited for (at most 5 minutes by default, `--termination-wait`), then addresses
+  (disassociated, then released), images (deregistered) before the snapshots that back them, volumes,
+  network interfaces, security groups and key pairs. A delete EC2 refuses because a dependency still holds the
+  resource (`DependencyViolation`, `VolumeInUse`, `InvalidSnapshot.InUse` and the like, or an instance already
+  shutting down) is **deferred**, not failed: the next reap retries it. A `*.NotFound` answer is **gone**.
+- **The ledger.** `audit` reads every run ledger in the ledger directory and reports each entry still open with
+  whether the account holds it (`exists`; unknown for a region it did not describe), and marks each listed
+  resource `open` or `closed` when a ledger names it. `reap` closes each resource it deleted, or found gone, in
+  its run's ledger with the layer `reap` (an instance closes the volumes and interfaces created with it, as in
+  the teardown), and records a deferred or failed delete there as `teardown-failed`; a resource the ledger does
+  not hold (an image's snapshots, anything another host launched) is not added to it. The run's per-run
+  security group, recorded by its create call, is among the resources reaped and closed this way.
+- **Images and snapshots.** The images and snapshots `CreateImage` makes carry the contract's tags from their
+  creation, so `audit` lists and `reap` deletes them by tag like every other kind, whether or not a ledger
+  records them (images are recorded, snapshots are not). This closes the "Known gap: images and snapshots are
+  outside the ledger" below for these two commands; the doctor's `managed-images` check uses the same listing
+  and expiry rule ("The doctor").
+- **Who removed it.** The reap logs each removal with the layer `reap`, and its JSON report names it
+  (`"layer": "reap"`), so `ah` reports which layer removed a resource (AWC-AREQ7).
 
 ## Reference module decisions
 
@@ -817,9 +872,11 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   reports them as remaining. Until the reaper and the doctor list and handle
   `ah:managed` AMIs and snapshots (AWP3), an image a run made outlives the
   run's teardown and rests on the reaper's deadline alone. Closing it is an
-  entry criterion of the proof run (AWP6). The doctor's part is built (AWP3):
-  its `managed-images` check lists them and fails on one past the bound ("The
-  doctor"); the audit and reap commands' part is AWP3's other half.
+  entry criterion of the proof run (AWP6). _Handled since AWP3_: `ah cloud aws
+audit` lists them and `ah cloud aws reap` deletes them by tag, images before
+  their snapshots ("Audit and reap"), and the doctor's `managed-images` check,
+  which uses the audit's listing and expiry rule, fails on one past the bound
+  ("The doctor").
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition

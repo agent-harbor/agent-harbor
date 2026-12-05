@@ -929,6 +929,83 @@ async fn a_retired_process_runs_until_its_last_fork_ends() {
     assert!(!f.starter.agent(1).shut_down());
 }
 
+/// A fork whose evaluation never ends it (the evaluation was lost) is ended
+/// by the host once its turn has been over for the feed limit, so the
+/// retired process it was the last fork of is stopped, not kept until
+/// shutdown (second review of the host, 2026-11-17).
+#[tokio::test]
+async fn a_fork_its_evaluation_never_ends_is_ended_after_the_feed_limit() {
+    let f = fixture();
+    let limit = Duration::from_secs(2);
+    let host = f.host.with_timeouts(limit, Duration::from_secs(10));
+    let lost = host.spawn(&spawn_of("role", 1, "event A")).await.expect("first");
+    assert_eq!(reply_of(&host, &lost).await, "reply to event A");
+    // Never ended. A new role retires the process while the fork is live.
+    let second = host.spawn(&spawn_of("new role", 1, "event B")).await.expect("second");
+    let old = f.starter.agent(0);
+    assert!(!old.shut_down(), "the lost fork still holds its process");
+    let deadline = tokio::time::Instant::now() + limit * 4;
+    while !old.shut_down() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the lost fork kept its retired process running"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let closes = f.recorder.closes();
+    assert!(
+        closes.contains(&(lost.clone(), SessionStatus::Completed)),
+        "{closes:?}"
+    );
+    assert!(
+        closes.contains(&("manager-0".to_string(), SessionStatus::Completed)),
+        "{closes:?}"
+    );
+    // The process serving spawns runs on.
+    assert!(!f.starter.agent(1).shut_down());
+    assert_eq!(reply_of(&host, &second).await, "reply to event B");
+    host.end(&second).await;
+}
+
+/// A shutdown does not queue behind a spawn that holds the baseline's lock
+/// while its feed hangs: the spawn fails at once and its process is
+/// stopped, well within the feed limit the feed would otherwise run to
+/// (second review of the host, 2026-11-17).
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_spawns_feeds() {
+    let f = fixture();
+    let spawn = spawn_of("role", 1, "event A");
+    let item = spawn.seed.journal_items().next().expect("an item").to_string();
+    *f.starter.prepare.lock().unwrap() = Some(Box::new(move |agent: &ScriptedAgent| {
+        if agent.number == 0 {
+            // Never released: the feed runs to its limit unless cut off.
+            std::mem::forget(agent.hold(&item));
+        }
+    }));
+    let limit = Duration::from_secs(20);
+    let host = Arc::new(f.host.with_timeouts(limit, limit));
+    let spawning = {
+        let host = host.clone();
+        tokio::spawn(async move { host.spawn(&spawn).await })
+    };
+    // The process is up and its feed is hanging.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while f.starter.agents().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no process was started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(5), host.shutdown())
+        .await
+        .expect("the shutdown does not wait for the hanging feed");
+    let error = spawning.await.expect("the spawn task").expect_err("the spawn is given up");
+    assert!(format!("{error:#}").contains("shut down"), "{error:#}");
+    assert!(f.starter.agent(0).shut_down(), "its process is stopped");
+}
+
 /// After shutdown no spawn starts a process: the Manager is being
 /// reinstalled or the server is stopping.
 #[tokio::test]

@@ -4154,7 +4154,7 @@ pub struct AgentStartArgs {
     pub vm_guest_os: String,
 
     #[command(flatten)]
-    pub aws_doctor: crate::cloud_aws_cmd::AwsStartFlags,
+    pub aws_doctor: crate::cloud::aws::AwsStartFlags,
 
     /// Name of an existing VM to use for VM-based sandboxing.
     ///

@@ -20,6 +20,8 @@
 //!   its deletion (an agent still flushing) is not stored.
 //! - **Gone after a restart.** A server started over the same database
 //!   answers `404` too: nothing of the session is left to rebuild it from.
+//! - **Not registered again.** A direct session's origin that registers the
+//!   deleted session again is refused with `410 Gone`, after a restart too.
 //! - **Only that session.** Another session's detail and events are kept.
 //!
 //! # Mocks
@@ -267,6 +269,29 @@ async fn a_deleted_session_is_not_found_again_without_a_recordings_directory() {
         StatusCode::NOT_FOUND,
         "still gone after a restart"
     );
+    // The restarted server read the record of the deletion back: an agent
+    // still flushing now does not store a new history under the id, and
+    // what it would have stored cannot bring the session back.
+    restarted
+        .harness
+        .session_store
+        .add_session_event(
+            &deleted,
+            SessionEvent::agent_question(
+                "q-after-restart",
+                SessionAgentQuestionKind::FreeForm,
+                "Still there?",
+                &[],
+                u64::try_from(chrono::Utc::now().timestamp_millis()).expect("now"),
+            ),
+        )
+        .await
+        .expect("a late append is dropped, not refused");
+    assert_eq!(
+        restarted.detail(&deleted).await,
+        StatusCode::NOT_FOUND,
+        "a late event after a restart does not bring it back"
+    );
     let events = restarted
         .harness
         .session_store
@@ -275,7 +300,7 @@ async fn a_deleted_session_is_not_found_again_without_a_recordings_directory() {
         .expect("read its events");
     assert!(
         events.is_empty(),
-        "its stored events went with it: {} left",
+        "its stored events went with it, and none came back: {} left",
         events.len()
     );
 
@@ -294,5 +319,73 @@ async fn a_deleted_session_is_not_found_again_without_a_recordings_directory() {
     assert!(
         !kept_events.is_empty(),
         "the other session keeps its events"
+    );
+}
+
+/// A direct session's origin that missed the deletion and registers the
+/// session again is refused with `410 Gone`, on a server with no recordings
+/// directory too (`specs/REST-Service/API.md` § "Direct sessions": "a
+/// deleted session ... is not created again").
+#[tokio::test]
+async fn a_deleted_direct_session_is_not_registered_again_without_a_recordings_directory() {
+    let mut log = TestLog::new("deleted_direct_reregistration");
+    let server = Server::start().await;
+    let session_id = format!("direct-{}", uuid::Uuid::new_v4().simple());
+    let register = || async {
+        server
+            .request(
+                reqwest::Method::PUT,
+                &format!("/sessions/{session_id}/direct"),
+            )
+            .header("x-ah-device-id", "origin-a")
+            .json(
+                &ah_rest_api_contract::direct_sessions::DirectSessionRegistration::bare(
+                    SessionStatus::Completed,
+                ),
+            )
+            .send()
+            .await
+            .expect("PUT /direct")
+            .status()
+    };
+    let first = register().await;
+    log.line(format!("first registration: {first}"));
+    assert_eq!(first, StatusCode::CREATED, "registered");
+
+    let deleted = server
+        .request(reqwest::Method::DELETE, &format!("/sessions/{session_id}"))
+        .send()
+        .await
+        .expect("delete");
+    log.line(format!("DELETE: {}", deleted.status()));
+    assert_eq!(deleted.status(), StatusCode::OK);
+
+    let again = register().await;
+    log.line(format!("registration after the deletion: {again}"));
+    assert_eq!(again, StatusCode::GONE, "not created again");
+    assert_eq!(server.detail(&session_id).await, StatusCode::NOT_FOUND);
+
+    // After a restart too.
+    let restarted = server.start_over().await;
+    let after_restart = restarted
+        .request(
+            reqwest::Method::PUT,
+            &format!("/sessions/{session_id}/direct"),
+        )
+        .header("x-ah-device-id", "origin-a")
+        .json(
+            &ah_rest_api_contract::direct_sessions::DirectSessionRegistration::bare(
+                SessionStatus::Completed,
+            ),
+        )
+        .send()
+        .await
+        .expect("PUT /direct")
+        .status();
+    log.line(format!("registration after a restart: {after_restart}"));
+    assert_eq!(
+        after_restart,
+        StatusCode::GONE,
+        "still refused after a restart"
     );
 }

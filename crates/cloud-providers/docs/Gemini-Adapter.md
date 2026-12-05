@@ -288,7 +288,7 @@ async fn test_gemini_quality_mode() {
     let page = launch_authenticated("gemini-main").await?;
 
     let gemini = adapter.as_gemini_service();
-    gemini.set_quality_mode(&page, GeminiMode::Quality).await?;
+    gemini.set_quality_mode(&page, GeminiMode::DeeperAnalysis).await?;
 }
 ```
 
@@ -366,6 +366,11 @@ async fn test_gemini_workspace_integration() {
 ```
 
 ## Gemini-Specific Interface
+
+`GeminiAdapter` overrides `ChatInterface::start_deep_research`, the entry point
+callers reach through `dyn ChatInterface` (M-Gemini-7). It runs the same
+research as `start_deep_research_extended`, which only adds Gemini's own
+options.
 
 ```rust
 #[async_trait]

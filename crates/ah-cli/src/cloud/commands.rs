@@ -119,11 +119,18 @@ pub enum CloudCommands {
     /// auto` lets the depletion policy choose. The session is recorded in the
     /// registry with its batch, task, repository, revision, account and host.
     Launch(super::launch::LaunchArgs),
-    /// The AWS account `ah` launches session VMs on: `ah cloud aws doctor`
+    /// The AWS account contract's tools: `doctor`, `audit` and `reap`
     ///
-    /// Checks the account against `specs/Cloud-VM-AWS-Account-Contract.md`
-    /// and stores the result for the launch gate (`specs/CLI/cloud.md`).
-    Aws(crate::cloud_aws_cmd::AwsArgs),
+    /// `doctor` checks the account against the contract and stores the
+    /// result for the launch gate; `audit` lists every `ah:managed` resource
+    /// in the allowed regions and what the local run ledgers hold open;
+    /// `reap` deletes the expired ones (`--all-expired`) or one run's
+    /// (`--run`). `specs/CLI/cloud-aws.md` is the reference, including the
+    /// JSON documents and exit codes.
+    Aws {
+        #[command(subcommand)]
+        command: super::aws::AwsCommands,
+    },
 }
 
 /// The flags every `ah cloud` command takes (besides the global `--json`).
@@ -282,7 +289,8 @@ impl CloudCommandFailed {
     /// `not_found`, 6 `device_bound_session`, 7 `session_archived`, 8
     /// `policy_refused`, 9 `no_pending_approval`, 10 `land_refused`, 11
     /// `trusted_device_required`, 12 `preflight_failed`, 13 `launch_refused`,
-    /// and 5
+    /// 14 `aws_incomplete` and 1 `aws_doctor_failed` (`ah cloud aws`,
+    /// `specs/CLI/cloud-aws.md`), and 5
     /// for every other API, transport, git or registry error.
     pub fn exit_status(&self) -> i32 {
         match self.code.as_str() {
@@ -297,6 +305,8 @@ impl CloudCommandFailed {
             "trusted_device_required" => 11,
             "preflight_failed" => 12,
             "launch_refused" => 13,
+            "aws_incomplete" => 14,
+            "aws_doctor_failed" => 1,
             _ => 5,
         }
     }
@@ -425,10 +435,7 @@ pub async fn handle_cloud_command(
         CloudCommands::Approve(args) => super::watch::approve(&ctx, &args).await,
         CloudCommands::Preflight(args) => super::launch::preflight(&ctx, &args).await,
         CloudCommands::Launch(args) => super::launch::launch(&ctx, &args).await,
-        // `ah cloud aws`: the AWS account, not a Claude cloud session.
-        CloudCommands::Aws(args) => crate::cloud_aws_cmd::run(args, json)
-            .await
-            .map_err(|e| CloudCommandFailed::new("aws_doctor", format!("{e:#}"), json)),
+        CloudCommands::Aws { command } => super::aws::run(command, json).await,
     }
 }
 
@@ -1264,6 +1271,9 @@ mod tests {
         assert_eq!(status("trusted_device_required"), 11);
         assert_eq!(status("preflight_failed"), 12);
         assert_eq!(status("launch_refused"), 13);
+        assert_eq!(status("aws_incomplete"), 14);
+        assert_eq!(status("aws_doctor_failed"), 1);
+        assert_eq!(status("aws"), 5);
     }
 
     #[test]
