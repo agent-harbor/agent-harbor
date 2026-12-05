@@ -557,8 +557,7 @@ ENVIRONMENT (hub database)
                               database: it locates the state
                               directory, whose SQLite file keeps only the
                               state not yet moved into the database
-                              (the recorder's database, the
-                              account-limits import; FHA-M4). The
+                              (the recorder's database; FHA-M4). The
                               notification routing store, the inbox and
                               the agent-notification queue are in the
                               PostgreSQL database, and so are the

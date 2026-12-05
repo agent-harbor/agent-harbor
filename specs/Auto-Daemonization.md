@@ -3095,13 +3095,16 @@ under load. The tables read as follows:
   plan's RA-M7b entry
   (`milestones/2026-11-25-Single-Instance-Work.milestones.org`) names that
   residual and what closes it.
-- **On a hub whose state is in PostgreSQL, the file is not written at all**
+- **On a hub whose state is in PostgreSQL, these writes never reach the file**
   (amended 2026-12-04 for FHA-M4, following from FHA-AREQ3 (operator,
   2026-12-01): the hub holds no state outside its database). There the daemon
   performs these writes on the hub's database, where the REST server keeps the
   same tables: the session registry's, the proxy's account-limit observations
-  and its session-account ledger. `daemon.sqlite` holds none of them, and
-  nothing creates it, not to write, not to migrate, not to read.
+  and its session-account ledger, and the start's import of the
+  `accounts.toml` usage snapshot. `daemon.sqlite` holds none of them, and none
+  of these writers creates or opens it. The per-host file's remaining uses on
+  a hub (the recorder's database) are tracked under FHA-M4's read-only state
+  directory.
   - A writer that finds no daemon answering, or an older daemon that declines,
     reads the queue-location marker
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The
