@@ -182,6 +182,10 @@ struct LaunchOptions {
     /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
     /// default) narrows nothing.
     egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// Address ranges the deny-by-default egress chains admit whole, beside
+    /// [`ProcessConfig::egress_allowlist_ips`] (see
+    /// [`ProcessManager::with_egress_allowlist_networks`]).
+    egress_allowlist_networks: Vec<EgressNetwork>,
     /// The directory of the Agent Harbor daemon this launch belongs to (see
     /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
     /// from this process's environment.
@@ -687,9 +691,7 @@ fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -
 /// denied (deny-by-default, never open).
 ///
 /// Pure/string-only so it can be unit-tested without a namespace.
-fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
-    use std::net::IpAddr;
-
+fn build_egress_nft_ruleset(allow: &[EgressNetwork]) -> String {
     let mut rules = String::new();
     rules.push_str("table inet ah_egress {\n");
     rules.push_str("  chain output {\n");
@@ -703,15 +705,93 @@ fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
     rules.push_str(&format!(
         "    ip daddr {SLIRP_DNS_ADDR} tcp dport 53 accept\n"
     ));
-    for ip in allow_ips {
-        match ip {
-            IpAddr::V4(v4) => rules.push_str(&format!("    ip daddr {v4} accept\n")),
-            IpAddr::V6(v6) => rules.push_str(&format!("    ip6 daddr {v6} accept\n")),
-        }
+    for network in allow {
+        rules.push_str(&format!("    {} accept\n", network.nft_match()));
     }
     rules.push_str("  }\n");
     rules.push_str("}\n");
     rules
+}
+
+/// One address range the deny-by-default egress chains admit: an address
+/// and a prefix length (a CIDR block, RFC 4632,
+/// <https://www.rfc-editor.org/rfc/rfc4632>; RFC 4291 for IPv6). A single
+/// address is the full-length prefix ([`From<IpAddr>`](EgressNetwork::from)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EgressNetwork {
+    addr: std::net::IpAddr,
+    prefix_len: u8,
+}
+
+impl EgressNetwork {
+    /// `addr/prefix_len`. The prefix may not exceed the family's address
+    /// length, and the address must be the range's first address (no host
+    /// bits set), so a range has one spelling.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Config`] naming the range.
+    pub fn new(addr: std::net::IpAddr, prefix_len: u8) -> Result<Self> {
+        let bits: u8 = if addr.is_ipv4() { 32 } else { 128 };
+        if prefix_len > bits {
+            return Err(Error::Config(format!(
+                "egress network {addr}/{prefix_len}: the prefix exceeds {bits} bits"
+            )));
+        }
+        let host_bits_set = match addr {
+            std::net::IpAddr::V4(v4) => {
+                let value = u32::from(v4);
+                prefix_len < 32 && value & (u32::MAX >> prefix_len) != 0
+            }
+            std::net::IpAddr::V6(v6) => {
+                let value = u128::from(v6);
+                prefix_len < 128 && value & (u128::MAX >> prefix_len) != 0
+            }
+        };
+        if host_bits_set {
+            return Err(Error::Config(format!(
+                "egress network {addr}/{prefix_len}: host bits are set"
+            )));
+        }
+        Ok(Self { addr, prefix_len })
+    }
+
+    /// The range's first address.
+    pub fn addr(&self) -> std::net::IpAddr {
+        self.addr
+    }
+
+    /// The prefix length.
+    pub fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// The nftables match for a destination in this range
+    /// (`ip daddr 10.0.0.0/8`, `ip6 daddr 2001:db8::1`).
+    pub(crate) fn nft_match(&self) -> String {
+        let family = if self.addr.is_ipv4() { "ip" } else { "ip6" };
+        let full = if self.addr.is_ipv4() { 32 } else { 128 };
+        if self.prefix_len == full {
+            format!("{family} daddr {}", self.addr)
+        } else {
+            format!("{family} daddr {}/{}", self.addr, self.prefix_len)
+        }
+    }
+}
+
+impl From<std::net::IpAddr> for EgressNetwork {
+    fn from(addr: std::net::IpAddr) -> Self {
+        Self {
+            addr,
+            prefix_len: if addr.is_ipv4() { 32 } else { 128 },
+        }
+    }
+}
+
+impl std::fmt::Display for EgressNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix_len)
+    }
 }
 
 /// `capget(2)`/`capset(2)` header, version 3 (64-bit capability sets in two
@@ -1341,6 +1421,26 @@ impl ProcessManager {
     pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
         self.launch_options.egress_port_restrictions = allowed;
         self
+    }
+
+    /// Admit these address ranges (CIDR blocks, RFC 4632) through the
+    /// deny-by-default egress allowlist, beside
+    /// [`ProcessConfig::egress_allowlist_ips`] and the hosts the filtering
+    /// resolver admits. A non-empty list installs the allowlist firewall on
+    /// its own (the static path when no host allowlist is set), so the
+    /// workload reaches these ranges and nothing else; it is meaningful only
+    /// with [`ProcessConfig::allow_internet`], and installing the firewall
+    /// fails the launch closed.
+    pub fn with_egress_allowlist_networks(mut self, networks: Vec<EgressNetwork>) -> Self {
+        self.launch_options.egress_allowlist_networks = networks;
+        self
+    }
+
+    /// Whether the static (EX8) allowlist firewall has anything to admit:
+    /// pre-resolved addresses or address ranges.
+    fn has_static_egress_allowlist(&self) -> bool {
+        !self.config.egress_allowlist_ips.is_empty()
+            || !self.launch_options.egress_allowlist_networks.is_empty()
     }
 
     /// Name the directory of the Agent Harbor daemon this launch belongs to:
@@ -3863,10 +3963,10 @@ impl ProcessManager {
     /// session rather than running with unrestricted network. Returning `Ok`
     /// means the deny-by-default ruleset is active.
     fn setup_egress_firewall(&self) -> Result<()> {
-        let admitted = self.egress_admitted_ips();
+        let admitted = self.egress_admitted();
         let ruleset = build_egress_nft_ruleset(&admitted);
         info!(
-            "Installing per-host egress allowlist firewall ({} allowed IP(s))",
+            "Installing per-host egress allowlist firewall ({} allowed address range(s))",
             admitted.len()
         );
         debug!("nftables egress ruleset:\n{}", ruleset);
@@ -3944,7 +4044,7 @@ impl ProcessManager {
         let ruleset = dns_filter::build_dynamic_egress_nft_ruleset(
             upstream,
             dns_filter::RESOLVER_FW_MARK,
-            &self.egress_admitted_ips(),
+            &self.egress_admitted(),
         );
         debug!("nftables dynamic egress ruleset:\n{}", ruleset);
         self.load_nft_ruleset(&ruleset)?;
@@ -3970,7 +4070,8 @@ impl ProcessManager {
     }
 
     /// The addresses the deny-by-default egress chains (EX8 and EX8b) admit
-    /// whole: [`ProcessConfig::egress_allowlist_ips`], and [`SLIRP_HOST_ADDR`]
+    /// whole: [`ProcessConfig::egress_allowlist_ips`], the
+    /// [`ProcessManager::with_egress_allowlist_networks`] ranges, and [`SLIRP_HOST_ADDR`]
     /// when the launch names host loopback ports.
     ///
     /// Every `output` base chain on the hook judges a packet, and an `accept`
@@ -3983,13 +4084,24 @@ impl ProcessManager {
     /// the address whole here is narrowed by the host loopback chain
     /// ([`build_host_loopback_nft_ruleset`]), which drops every other port of
     /// it, so nothing but the named ports opens.
-    fn egress_admitted_ips(&self) -> Vec<std::net::IpAddr> {
-        let mut ips = self.config.egress_allowlist_ips.clone();
-        let host = std::net::IpAddr::V4(SLIRP_HOST_ADDR);
-        if !self.launch_options.host_loopback_ports.is_empty() && !ips.contains(&host) {
-            ips.push(host);
+    fn egress_admitted(&self) -> Vec<EgressNetwork> {
+        let mut admitted: Vec<EgressNetwork> = self
+            .config
+            .egress_allowlist_ips
+            .iter()
+            .copied()
+            .map(EgressNetwork::from)
+            .collect();
+        for network in &self.launch_options.egress_allowlist_networks {
+            if !admitted.contains(network) {
+                admitted.push(*network);
+            }
         }
-        ips
+        let host = EgressNetwork::from(std::net::IpAddr::V4(SLIRP_HOST_ADDR));
+        if !self.launch_options.host_loopback_ports.is_empty() && !admitted.contains(&host) {
+            admitted.push(host);
+        }
+        admitted
     }
 
     /// Narrow the host loopback slirp4netns kept to
