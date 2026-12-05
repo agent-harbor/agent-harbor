@@ -1141,6 +1141,32 @@ such a row, "only if needed" means that the capability's `WakeBehavior` is
 selects the instruction whatever the wake behavior. An attach-only capability
 cannot restore and resume a lost execution.
 
+- **Delivery while awaiting input.** When a non-empty restart capture
+  selects the instruction for a capability whose `WakeBehavior` is
+  `ResumeAwaitingInput`, the instruction is delivered just before the next
+  authorized input, and never at once: it never starts a turn by itself.
+  Rationale: operator decision, 2026-12-05. An agent resumed into a wait for
+  input is idle, and an upgrade at an idle prompt delivers its summary the
+  same way
+  ([Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)),
+  so the agent reads the summary with the input that starts its next turn.
+  Satisfaction is observed in the recovery decision, which names the next
+  authorized input as the instruction's delivery point, and in the
+  instruction's delivery record (SS-12), which is consumed no earlier than
+  that input, with no turn between the resume and it.
+- **No prompt transport.** When the instruction is required (the
+  `WakeBehavior` is `ResumeWithPrompt`, or the restart capture is not empty)
+  but the capability declares no prompt transport, the session is resumed
+  without the instruction, and the drop is recorded as evidence of the
+  session: the instruction that would have been selected (its template, its
+  cause and the capture summary) and the reason, no prompt transport.
+  Rationale: operator decision, 2026-12-05. Resuming keeps the obligation
+  progressing instead of blocking it on a capability gap nobody can close at
+  recovery time, and the recorded drop keeps the missing instruction
+  visible. Satisfaction is observed in the recovery decision, which resumes
+  and selects no instruction to send, and in the durable record of the drop,
+  written before the resume (§5, "Persistence").
+
 ### SS-11: A turn end is a wait for the operator, never a completion
 
 A turn end is a wait for the operator. This includes an ACP prompt turn that
