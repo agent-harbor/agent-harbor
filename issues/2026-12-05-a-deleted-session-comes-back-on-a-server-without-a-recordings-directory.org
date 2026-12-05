@@ -1,0 +1,78 @@
+#+TITLE: A deleted session comes back on a server without a recordings directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor agents @ adb816e18d, crates/ah-rest-server/tests/inbox_deleted_session.rs while it was written (a server with no recordings directory), bare-002, 2026-12-04
+  :area: crates/ah-rest-server: DELETE /api/v1/sessions/{id} (handlers/sessions.rs delete_held_session), require_tenant_session's legacy path, the SQL store's delete_session
+  :END:
+
+* Observed
+
+  On a single-user server that keeps no recordings directory, a session
+  deleted with =DELETE /api/v1/sessions/{id}= (answered =200=) is found
+  again right after: =GET /api/v1/sessions/{id}= answers =200= with the
+  deleted session. Found while writing the test of the Bridge-Manager smoke's
+  gap G6; that test now gives its server a recordings directory, as a daemon
+  and a hub keep one.
+
+* Cause
+
+  The deletion removes the session's row, but not its stored events (the
+  =session_events= table). =require_tenant_session= then finds the session
+  by its "legacy material": =legacy_session_material_exists= answers true
+  for any session with stored events, and the session is rebuilt from them.
+  A server with a recordings directory is not affected, because the deletion
+  writes a marker into the session's recording directory and the legacy
+  path checks it first; a server without one has nothing that records the
+  deletion.
+
+* Why it matters
+
+  Deleted data reappearing is a correctness and a privacy bug:
+  =specs/REST-Service/API.md= says a deleted session leaves every channel
+  (the list and detail, the inbox, search, the chat history), and the
+  deletion is how a person abandons a session for good (NI-OD6).
+
+* Fix (2026-12-05)
+
+  The deletion removes the session's stored events in the transaction that
+  deletes its row (=ah-local-db= =SessionStore::delete=), and the REST
+  server's store drops an event appended for a session it deleted
+  (=append_and_broadcast_event=; the deletion holds the append lock, so an
+  append in flight finishes first and goes with the rest). A deleted session
+  answers =404= at once, after a late event, and after a restart.
+  Test: =crates/ah-rest-server/tests/deleted_session_stays_deleted.rs=.
+
+* Remaining
+
+  Found by the fix's review; not fixed yet. Without a recordings directory
+  the server keeps no durable record of a deletion, so:
+
+  - AgentHarborFS snapshot records of the session, which the deletion does
+    not remove, still let the legacy lookup find it
+    (=legacy_session_material_exists=, =list_snapshots_for_tenant=);
+  - a direct session's re-registration or recording append from its origin
+    is not refused with =410 Gone= (=session_deletion::deleted_on= answers
+    false), so an origin that missed the =sessionDeleted= request creates
+    it again;
+  - an event appended after a restart is not dropped (the dropped set is in
+    memory): it is stored without a row, and the legacy lookup then finds
+    the session by it again;
+  - a session the server holds only by its events (no row) keeps them: the
+    deletion removes events only with a row it deleted, since a delete by
+    session id alone could reach another organization's events;
+  - an event the delivery journal projects into a parent session deleted
+    after its existence check (=append_projection_event_once=) is stored for
+    it (a narrow race);
+  - the session's =session_event_cursors= rows are not deleted, so a session
+    created again under the same id, whose events restart at seq 1, is read
+    from a stale cursor.
+
+  The fix for these is a durable deletion record in the database (a
+  =session_deletions= table, written in the deletion's transaction, read by
+  the legacy lookup, =refuse_deleted= and the append path). On hosted
+  PostgreSQL a new table must be classified for its roles and row security
+  (=crates/ah-migrate=, =UNSERVED_TENANT_TABLES= and the served tables), so
+  it is its own change.

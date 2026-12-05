@@ -6874,6 +6874,34 @@
     - specs/CLI.md
     - specs/Project-VM-Recipes.md
 
+
+** M70: Starting-point lookup by a selector that names one content
+   :PROPERTIES:
+   :status: planned
+   :platforms: all
+   :END:
+
+   =specs/Session-Starting-Points.md= § StartingPointProvider Trait and § REST
+   Server Integration: =find= takes a =StartingPointSelector= whose =Dirty=
+   form carries the working-copy digest and whose =CleanBuild= form carries the
+   build-config digest; a selector missing its kind's field is an error. Today
+   =StartingPointProvider::find= (=crates/ah-starting-point/src/provider.rs=)
+   takes =(repo_url, commit, kind)=, so two dirty captures at one commit, or
+   two clean builds of one commit with different build configs, are one key.
+
+*** Deliverables
+    - [ ] =StartingPoint= records =working_copy_digest= (dirty) and =build_config_digest= (clean build), persisted with the starting point.
+    - [ ] =find= takes =&StartingPointSelector= in every provider, and refuses a =Dirty= or =CleanBuild= selector without its digest.
+    - [ ] The REST server's dirty and clean selection passes the launched working copy's digest and the configured build's digest.
+
+*** Verification
+    - test_name: find_tells_two_dirty_captures_at_one_commit_apart
+      description: Capture two working copies with different staged changes at the same HEAD; finding each by its digest returns that capture, and a Dirty selector without a digest is an error. Control: one capture is found as today.
+      status: pending
+    - test_name: find_does_not_reuse_a_clean_build_made_with_another_build_config
+      description: Create a clean build of commit X with build config A, then find with build config B's digest; nothing is found and a new build is created. Control: finding with A's digest returns the first build.
+      status: pending
+
 * Test Strategy & Tooling
 
 ** Test Type Classification

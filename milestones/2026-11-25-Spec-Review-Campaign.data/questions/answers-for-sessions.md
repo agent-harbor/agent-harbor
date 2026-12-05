@@ -1,4 +1,4 @@
-<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator -->
+<!-- cspell:ignore SAVEPOINT deepreview blocktracer maxage IIRC cachable implemened Decentralised ROSHM ROSMCAT ROSMOB chaind decentralised shuold thier superadmin superadmin's CPATH CPLUS Solana configurably getentropy getrlimit neccessary recrator BASHPID -->
 
 <!-- cspell:words omnibox -->
 
@@ -2853,3 +2853,74 @@ Invalidation.md` (a loss-class row for a set in-flight word), the shim, the fina
   lease; a zero counter is allowed per provider where a probe shows the relying party accepts it.
 - Applies to: agent-harbor `specs/Passkey-Credential-Importer.md` § Use: unattended sign-in (Counter), the hub's
   lease API, and a two-device counter test.
+
+### Q-1023 — no secrets on argv, in any profile (2026-12-04)
+
+- Decision: typed delivery (environment from a file, stdin, a file descriptor); the runner profile moves to
+  `ACTIONS_RUNNER_INPUT_TOKEN`; `@FILE:` only for non-secrets. Closes the argv case in every profile, not only
+  `hardened` (a deliberate exception to Q-503's split).
+- Applies to: the reprobuild-pm specs and records named in `Q-1023.md` (inbox `ed032/N-503a`), every profile that
+  passes secrets today, and the runner profile.
+
+### Q-1024 — provisioned secrets use authenticated HPKE (2026-12-04)
+
+- Decision (the broker's pick, accepted): HPKE `auth`/`auth_psk` with the sender key pinned in the measured
+  configuration.
+- Applies to: reprobuild-pm `spec/ReproOS-Remote-Attestation.md` §8, §8.1, §11 (MITM row), and the record
+  `issues/2026-11-29-the-attestation-agent-installs-any-secret-encrypted-to-its-public-ephemeral-key-so-a-relay-can-substitute-one.md`.
+
+### Q-1026 — the canonical classifier takes a scope descriptor (2026-12-04)
+
+- Decision (the broker's pick, accepted): file, package or qualified code object, as `ScopeQuery` does; §6 caches per
+  code object where `obj` rules exist.
+- Applies to: codetracer-trace-format-spec §10 and §6 (Trace-Filters, inbox `re034/new:2`).
+
+### Q-1027 — calls across a skipped scope attach to the nearest traced ancestor (2026-12-04)
+
+- Decision (the broker's pick, accepted): nearest traced ancestor, plus a pairing rule for unwinds through skipped
+  frames.
+- Applies to: codetracer-trace-format-spec (the skipping rules) and the record
+  `issues/2026-11-29-skipping-a-scope-does-not-say-where-calls-and-returns-across-the-skipped-frame-attach.md`.
+
+### Q-1028 — the JS recorder records a return on completion; unwinding stays Phase 2+ (2026-12-04)
+
+- Decision (the broker's pick, accepted): one return after any `finally`; exception unwinding is not in the MVP.
+- Applies to: the codetracer-pm JS recorder spec and the record
+  `issues/2026-11-29-js-recorder-records-two-returns-when-finally-returns-and-none-for-a-frame-an-exception-leaves.md`
+  (the unwinding half stays open as Phase 2+).
+
+### Q-1025 — trace filter value policies compose by appending (2026-12-04)
+
+- Decision: an omitted `value_patterns` keeps earlier patterns; relaxing an earlier redaction must be explicit.
+- Applies to: codetracer-trace-format-spec (Trace-Filters, the composition rule), the loader in `src/loader.rs`, and the
+  record `issues/2026-11-29-a-later-filters-exec-only-rule-drops-an-earlier-filters-redaction-patterns.md`.
+
+### Q-1031 — at a window reset, carried spend is charged to the next window (2026-12-04)
+
+- Decision (the broker's pick, accepted): each live session's projected spend beyond the reset counts in the next
+  window.
+- Applies to: agent-harbor `specs/Credentials-Management.md` § Five-hour admission and
+  `crates/ah-credentials/src/admission.rs`; MAS-AREQ2's measure is for the session to state.
+
+### Q-1032 — policy classes are planned jointly (2026-12-04)
+
+- Decision (the broker's pick, accepted): joint planning over shared accounts; every selector honours every class's
+  holds; `reserve_plan` rows keyed by class.
+- Applies to: agent-harbor `specs/Credentials-Management.md` § Placement, Policy classes, and the planner.
+
+### Q-1033 — `os=` and `role:` selectors resolve in the sender's scope (2026-12-04)
+
+- Decision (the broker's pick, accepted): the sender's workspace or campaign, with a stated many-match policy (the
+  session proposes refuse, ask or fan out).
+- Applies to: agent-harbor `specs/Cross-Agent-Messaging.md` (recipient selectors).
+
+### Q-1029 — each shell event line names its producer (2026-12-04)
+
+- Decision: `p=$BASHPID seq=N` on every FD-3 line; the writer maps producers to CTFS threads; no CTFS format change, but
+  the Rust binding exposes the thread calls.
+- Applies to: the codetracer-pm shell recorder spec named in `Q-1029.md` and the CTFS Rust binding.
+
+### Q-1030 — a shell recording ends at the root script's exit, with a bounded drain (2026-12-04)
+
+- Decision: late events are accepted for a bounded time and marked late, then dropped and counted.
+- Applies to: the codetracer-pm shell recorder spec named in `Q-1030.md`.

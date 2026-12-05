@@ -1832,6 +1832,13 @@ filter = 'package(ah-agent-activity) & binary(probe_tmux)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# FM20's fleet-mode seed e2e runs the real Claude Code four times through the
+# real fleet proxy (a seeded start, a fork, a failing seed and its refused
+# resume); one launch takes about 40 s on a loaded host.
+filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e) & test(=e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # Opens a `native_pty_system` pair AND launches `ah agent record
 # --passthrough` on it.
 filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e)'

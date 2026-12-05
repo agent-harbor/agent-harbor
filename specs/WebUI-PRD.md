@@ -3746,13 +3746,22 @@ shell's bottom band (above the status bar; above the session's running-items
 line where a page shows one,
 [TDP-AREQ21](WebUI-Task-Details-Page.md#tdp-areq21-the-status-bar-is-one-line-shortcuts-in-three-groups-and-the-inbox))
 with the call's title, its state, the microphone state, the time
-since the answer, **Hang up** and a control that reopens the panel. The status
-bar stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
+since the answer, **Hang up** and a control that reopens the panel. On a touch
+device, while a call is live, the call bar stays above the on-screen keyboard
+in a compact form, as the rest of the band hides: the call state, the
+microphone state as a mute toggle ("Mic on" or "Muted"), the control that
+reopens the panel, and **Hang up** last, apart from the toggle so a missed tap
+cannot end the call. It sits on the keyboard's top edge and the page scrolls
+the field being typed into clear of it
+([WUI-PHONE-AREQ1](#wui-phone-areq1-the-shell-on-a-phone)). The status bar
+stays one row. Toasts placed bottom-right (POP-27) sit above the band's top
 row. A reload or a closed tab ends the call (`client_closed`); its
 record and its verdict are still written.
 
 _WCALL-AREQ4's placement on a page with a hidden right sidebar or none: approved 2026-12-02 by ZK
 (call-surfaces q6)._
+_WCALL-AREQ4's compact call bar above the on-screen keyboard, its microphone state a mute
+toggle: approved 2026-12-03 by ZK (call-surfaces q7)._
 
 ### WCALL-AREQ5: After the call, the verdict is reviewed `[status:proposed]`
 

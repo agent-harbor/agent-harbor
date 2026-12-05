@@ -40,7 +40,10 @@
 //!   deadline later than `limits.max_deadline` allows before any AWS call
 //!   ([`AwsEc2Orchestrator::with_deadline`], AWC-AREQ5 L5), and clamps a
 //!   session's lifetime deadline to that cap
-//!   ([`AwsEc2Orchestrator::with_session_deadline`]).
+//!   ([`AwsEc2Orchestrator::with_session_deadline`]). It also refuses a
+//!   launch that would take the account's `ah:managed` instances past
+//!   `limits.instances` or their vCPUs past `limits.vcpus`, counted from the
+//!   account before the create call ([`crate::aws_limits`]).
 //!
 //! # SDK choice
 //!
@@ -87,6 +90,7 @@ use crate::aws_images::{
     BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
     plain_base_name_prefix, select_plain_base_image_at,
 };
+use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
@@ -743,6 +747,18 @@ impl AwsEc2Orchestrator {
     /// ([`Self::mints_sessions`]).
     pub fn max_deadline(&self) -> Duration {
         self.config.limits.max_deadline
+    }
+
+    /// `limits.instances` and `limits.vcpus` with the account's current
+    /// `ah:managed` instances and their vCPUs, counted from the account the
+    /// way a launch counts them ([`crate::aws_limits`]); what the doctor
+    /// (AWP3) reports.
+    pub fn limit_usage(&self) -> Result<AwsLimitUsage, VmError> {
+        crate::aws_limits::limit_usage(
+            &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+            &self.config.limits,
+            &self.config.credential.tag_prefix,
+        )
     }
 
     /// The lifetime deadline [`Self::with_session_deadline`] set.
@@ -1645,6 +1661,23 @@ impl AwsEc2Orchestrator {
                 .clone()
                 .unwrap_or_else(|| self.config.default_instance_type.clone())
         };
+        // AWC-AREQ5 L5 (amended): the instance and vCPU limits, counted from
+        // the account, refuse the launch before its create call. Under the
+        // contract only (an adapter that mints sessions), like the tags.
+        if !contract.is_empty() {
+            let usage = crate::aws_limits::admit_launch(
+                &|action: &str, params: Vec<(String, String)>| self.call_owned(action, params),
+                &self.config.limits,
+                &self.config.credential.tag_prefix,
+                &instance_type,
+            )?;
+            tracing::debug!(
+                instances = usage.instance_count(),
+                vcpus = usage.vcpu_count(),
+                instance_type = %instance_type,
+                "the launch is within limits.instances and limits.vcpus"
+            );
+        }
 
         let mut params: Vec<(String, String)> = vec![
             ("ImageId".to_string(), image_id.clone()),

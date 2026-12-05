@@ -20,8 +20,15 @@
 //! * An appended transcript uploads only its new events; a rewritten one is
 //!   re-imported in full.
 //! * A run killed after its first append resumes: the next run uploads only
-//!   the frames past the server's high-water mark, and the recording holds
-//!   every event once.
+//!   the frames past the server's high-water mark, the recording holds every
+//!   event once, and it is finalized; so is a first upload whose file grew
+//!   before the next run.
+//! * A session that only grew is appended to without a finalize while its
+//!   file changed within six hours, and later runs send nothing for it; the
+//!   first run after the file has been quiet for six hours finalizes it,
+//!   whether it grew again or not. A first upload and a re-import finalize
+//!   whatever the file's age. Whether a recording is finalized is read from
+//!   the server's database (`recordings_index`).
 //! * `--dry-run` uploads nothing and writes no state; after a real run it
 //!   reports nothing left to import.
 //! * A tool output larger than the server's default 2 MiB request body limit
@@ -153,6 +160,7 @@ impl ChatHistoryKeySource for FixedKeys {
 struct TestServer {
     base_url: String,
     recordings_dir: PathBuf,
+    database_path: PathBuf,
     handle: JoinHandle<()>,
     client: Client,
     _tmp: TempDir,
@@ -183,11 +191,12 @@ impl TestServer {
         let tmp = TempDir::new().expect("server dir");
         let recordings_dir = tmp.path().join("recordings");
         std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+        let database_path = tmp.path().join("server.sqlite");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let config = ServerConfig {
             bind_addr: addr,
-            database_path: tmp.path().join("server.sqlite").to_string_lossy().into_owned(),
+            database_path: database_path.to_string_lossy().into_owned(),
             recordings_dir: Some(recordings_dir.clone()),
             deployment_mode: mode,
             jwt_secret: matches!(mode, DeploymentMode::MultiTenant)
@@ -230,10 +239,26 @@ impl TestServer {
         Self {
             base_url,
             recordings_dir,
+            database_path,
             handle,
             client,
             _tmp: tmp,
         }
+    }
+
+    /// The recording index row of a session, as the server's database holds
+    /// it: its high-water mark and whether it is finalized (`None` without a
+    /// row). A finalize answers once the row says so (Fleet-Session-Archive.md
+    /// §3, "Limits on the server"), so a run that finalized has written it.
+    fn recording_state(&self, session_id: &str) -> Option<(u64, bool)> {
+        let db = rusqlite::Connection::open(&self.database_path).expect("open the server database");
+        db.query_row(
+            "SELECT acknowledged_seq, finalized FROM recordings_index WHERE session_id = ?1",
+            [session_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .map(|(seq, finalized)| (u64::try_from(seq).expect("a sequence"), finalized != 0))
+        .ok()
     }
 
     /// The events of a session's recording, as the server's readers decode
@@ -534,6 +559,21 @@ fn quiet(path: &Path) {
     file.set_modified(SystemTime::now() - Duration::from_secs(600))
         .expect("set mtime");
 }
+
+/// Make `path` look last written `age` ago.
+fn age(path: &Path, age: Duration) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).expect("open");
+    file.set_modified(SystemTime::now() - age).expect("set mtime");
+}
+
+/// Longer than the import's quiet period before it finalizes a grown session
+/// (six hours, Fleet-Session-Archive.md §3 "Bulk import" step 5).
+const PAST_GROWTH_QUIET_PERIOD: Duration = Duration::from_secs(7 * 3600);
+
+/// Past the 60-second quiet period of discovery, yet after the cutoff (the
+/// last completed run's start less two minutes) of a run that follows one
+/// that just ended, so a default run takes the file in scope.
+const JUST_QUIET: Duration = Duration::from_secs(90);
 
 async fn convert(path: &Path, agent: SessionFileAgent) -> ConvertedSession {
     convert_native_session(
@@ -841,6 +881,235 @@ async fn a_killed_run_resumes_without_duplicating_events() {
         as_values(&server.events(session_id)),
         expected_events(&converted),
         "every event is in the recording once"
+    );
+    // A first upload finishes with its finalize, though its file changed
+    // minutes ago: only a grown session's finalize waits.
+    assert_eq!(
+        server.recording_state(session_id),
+        Some((converted.frames.len() as u64, true)),
+        "the resumed first upload is finalized"
+    );
+    assert!(result.get("finalize_deferred").is_none_or(|deferred| deferred == false));
+}
+
+/// Fleet-Session-Archive.md §3 "Bulk import" step 5 (design choice:
+/// session-search-mgr, 2026-12-05): a session that only grew is appended to
+/// without a finalize while its native file changed within the last six
+/// hours, every frame acknowledged, and later runs that find it unchanged
+/// convert nothing and send nothing. The first run after its file has been
+/// quiet for six hours finalizes it: one that grew again on the way (an
+/// `append`), and one with nothing new (`unchanged`). That run is a default
+/// one, whose cutoff is past both files' times: a session whose finalize
+/// waits stays in scope until it is finalized.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grown_session_is_finalized_only_once_its_file_is_quiet() {
+    let mut log = FailureLog::new(SUITE, "grown_finalize_deferred");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let regrown_id = "abababab-1111-4111-8111-111111111111";
+    let stilled_id = "cdcdcdcd-2222-4222-8222-222222222222";
+    let regrown = host.claude(regrown_id, "/home/dev/fsa6", 3);
+    let stilled = host.claude(stilled_id, "/home/dev/fsa6", 2);
+
+    let first = host.upload(&mut log, &[]).await;
+    log.note(&format!("first run: {first:#}"));
+    for path in [&regrown, &stilled] {
+        let result = result_for(&first, path);
+        assert_eq!(result["action"], "created", "{first:#}");
+        let session_id = result["session_id"].as_str().expect("id");
+        let frames = convert(path, SessionFileAgent::ClaudeCode).await.frames.len() as u64;
+        assert_eq!(
+            server.recording_state(session_id),
+            Some((frames, true)),
+            "a first upload is finalized whatever its file's age"
+        );
+    }
+    let session =
+        |path: &Path| result_for(&first, path)["session_id"].as_str().expect("id").to_string();
+    let (regrown_session, stilled_session) = (session(&regrown), session(&stilled));
+
+    // Both grow, and were written a minute and a half ago: past the 60-second
+    // quiet period, after the last run's cutoff.
+    append_lines(
+        &regrown,
+        &claude_lines(regrown_id, "/home/dev/fsa6", 3, 2, ""),
+    );
+    age(&regrown, JUST_QUIET);
+    append_lines(
+        &stilled,
+        &claude_lines(stilled_id, "/home/dev/fsa6", 2, 1, ""),
+    );
+    age(&stilled, JUST_QUIET);
+    let grown = host.upload(&mut log, &[]).await;
+    log.note(&format!("grown run: {grown:#}"));
+    for (path, session_id) in [(&regrown, &regrown_session), (&stilled, &stilled_session)] {
+        let result = result_for(&grown, path);
+        let converted = convert(path, SessionFileAgent::ClaudeCode).await;
+        assert_eq!(result["action"], "appended", "{result:#}");
+        assert_eq!(result["finalize_deferred"], true, "{result:#}");
+        assert_eq!(
+            server.recording_state(session_id),
+            Some((converted.frames.len() as u64, false)),
+            "every frame acknowledged, the recording not finalized: {}",
+            path.display()
+        );
+        assert_eq!(
+            as_values(&server.events(session_id)),
+            expected_events(&converted)
+        );
+    }
+    assert_eq!(grown["finalize_deferred"], 2, "{grown:#}");
+
+    // Nothing changed: the deferred sessions are neither converted nor sent.
+    let idle = host.upload(&mut log, &[]).await;
+    log.note(&format!("idle run: {idle:#}"));
+    assert_eq!(idle["converted"], 0, "{idle:#}");
+    for (path, session_id) in [(&regrown, &regrown_session), (&stilled, &stilled_session)] {
+        let result = result_for(&idle, path);
+        assert_eq!(result["action"], "unchanged", "{result:#}");
+        assert_eq!(result["finalize_deferred"], true, "{result:#}");
+        assert_eq!(
+            server.recording_state(session_id).map(|(_, done)| done),
+            Some(false)
+        );
+    }
+
+    // One grows again and both have been quiet for over six hours.
+    append_lines(
+        &regrown,
+        &claude_lines(regrown_id, "/home/dev/fsa6", 5, 1, ""),
+    );
+    age(&regrown, PAST_GROWTH_QUIET_PERIOD);
+    age(&stilled, PAST_GROWTH_QUIET_PERIOD);
+    let settled = host.upload(&mut log, &[]).await;
+    log.note(&format!("settled run: {settled:#}"));
+    let before = convert(&stilled, SessionFileAgent::ClaudeCode).await.frames.len() as u64;
+    let regrown_result = result_for(&settled, &regrown);
+    assert_eq!(regrown_result["action"], "appended", "{settled:#}");
+    let regrown_frames = convert(&regrown, SessionFileAgent::ClaudeCode).await.frames.len() as u64;
+    assert_eq!(
+        server.recording_state(&regrown_session),
+        Some((regrown_frames, true)),
+        "grown and quiet: appended and finalized"
+    );
+    let stilled_result = result_for(&settled, &stilled);
+    assert_eq!(stilled_result["action"], "unchanged", "{settled:#}");
+    assert_eq!(stilled_result["frames_uploaded"], 0, "{settled:#}");
+    assert_eq!(
+        server.recording_state(&stilled_session),
+        Some((before, true)),
+        "quiet with nothing new: finalized"
+    );
+    for result in [regrown_result, stilled_result] {
+        assert!(
+            result.get("finalize_deferred").is_none_or(|deferred| deferred == false),
+            "{result:#}"
+        );
+    }
+
+    // Finalized and unchanged: skipped without a request, as any other.
+    let after = host.upload(&mut log, &[]).await;
+    assert_eq!(after["converted"], 0, "{after:#}");
+    assert_eq!(
+        after["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "{after:#}"
+    );
+}
+
+/// A session whose earlier frames changed (`reimport`) is finalized by the
+/// run that re-imports it, though its file changed minutes ago and its last
+/// finalize was deferred: only a grown session's finalize waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewritten_session_is_finalized_whatever_its_files_age() {
+    let mut log = FailureLog::new(SUITE, "rewritten_finalized");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let id = "efefefef-3333-4333-8333-333333333333";
+    let path = host.claude(id, "/home/dev/fsa6", 3);
+    let first = host.upload(&mut log, &[]).await;
+    let session_id = result_for(&first, &path)["session_id"].as_str().expect("id").to_string();
+
+    append_lines(&path, &claude_lines(id, "/home/dev/fsa6", 3, 1, ""));
+    age(&path, JUST_QUIET);
+    let grown = host.upload(&mut log, &[]).await;
+    assert_eq!(result_for(&grown, &path)["action"], "appended", "{grown:#}");
+    assert_eq!(
+        server.recording_state(&session_id).map(|(_, done)| done),
+        Some(false)
+    );
+
+    write_lines(
+        &path,
+        &claude_lines(id, "/home/dev/fsa6", 0, 3, " (rewritten)"),
+    );
+    age(&path, JUST_QUIET);
+    let rewritten = host.upload(&mut log, &[]).await;
+    log.note(&format!("rewritten run: {rewritten:#}"));
+    let result = result_for(&rewritten, &path);
+    assert_eq!(result["action"], "reimported", "{result:#}");
+    assert_eq!(result["session_id"].as_str(), Some(session_id.as_str()));
+    let converted = convert(&path, SessionFileAgent::ClaudeCode).await;
+    assert_eq!(
+        server.recording_state(&session_id),
+        Some((converted.frames.len() as u64, true)),
+        "the re-import is finalized"
+    );
+    assert!(
+        result.get("finalize_deferred").is_none_or(|deferred| deferred == false),
+        "{result:#}"
+    );
+}
+
+/// A first upload a killed run left unfinished is finalized by the next run
+/// even when its file grew in between, so that run's registration answers
+/// `append`: the recording was never finalized, and the first upload's
+/// finalize does not wait for the file to be quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_first_upload_is_finalized_even_after_its_file_grew() {
+    let mut log = FailureLog::new(SUITE, "interrupted_first_upload_grew");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "concurrency = 1\n");
+    let id = "f0f0f0f0-4444-4444-8444-444444444444";
+    // Enough frames for two appends (256 frames each).
+    let path = host.claude(id, "/home/dev/fsa6", 200);
+    let killed = host
+        .upload_output(
+            &mut log,
+            &[],
+            &[("AH_SESSION_IMPORT_FAULT", "abort-after-appends:1")],
+        )
+        .await;
+    assert!(!killed.status.success(), "the run was aborted");
+
+    append_lines(&path, &claude_lines(id, "/home/dev/fsa6", 200, 2, ""));
+    age(&path, JUST_QUIET);
+    let next = host.upload(&mut log, &[]).await;
+    log.note(&format!("next run: {next:#}"));
+    let result = result_for(&next, &path);
+    assert_eq!(result["action"], "appended", "{result:#}");
+    assert_eq!(
+        result["acknowledged_before"].as_u64(),
+        Some(256),
+        "{result:#}"
+    );
+    let session_id = result["session_id"].as_str().expect("id");
+    let converted = convert(&path, SessionFileAgent::ClaudeCode).await;
+    assert_eq!(
+        as_values(&server.events(session_id)),
+        expected_events(&converted)
+    );
+    assert_eq!(
+        server.recording_state(session_id),
+        Some((converted.frames.len() as u64, true)),
+        "the interrupted first upload is finalized"
+    );
+    assert!(
+        result.get("finalize_deferred").is_none_or(|deferred| deferred == false),
+        "{result:#}"
     );
 }
 
@@ -2137,8 +2406,9 @@ async fn a_server_that_keeps_refusing_ends_the_session_failed_not_hung() {
 /// per device (on a manual clock that never moves, so no window ever frees),
 /// two devices upload three sessions each, at once: both complete with no
 /// `429`, which they could not if they shared one bucket. Afterwards each
-/// device's bucket is full and the unknown device's is untouched, so the
-/// header named each device.
+/// device's bucket is full, so all six registrations were counted under the
+/// device the header named, and a request without the header (the unknown
+/// device, as large as the backstop) is still admitted.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_devices_with_the_owner_key_are_counted_apart() {
     let clock = LimiterClock::manual();
@@ -2201,8 +2471,9 @@ async fn two_devices_with_the_owner_key_are_counted_apart() {
         );
     }
 
-    // Each device's bucket holds its three registrations; the unknown
-    // device's holds none.
+    // Each device's bucket holds its three registrations, which accounts for
+    // all six; the unknown device is not limited by the named devices'
+    // buckets, only by the backstop (6 of 100 used).
     let register = |device: Option<&str>, native: &str, body_device: &str| {
         let mut request = server
             .client
@@ -2240,6 +2511,6 @@ async fn two_devices_with_the_owner_key_are_counted_apart() {
     assert_eq!(
         status,
         StatusCode::OK,
-        "the unknown device's bucket is untouched: every upload named its device"
+        "the unknown device is admitted beside the full device buckets"
     );
 }

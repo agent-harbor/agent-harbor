@@ -709,7 +709,11 @@ for each session file:
       `imported_sessions` row has the token's executor id as `origin_node`;
       a session the server ingests from the running session, another
       executor's import, or another tenant's session is `403`.
-    - The imported session belongs to the token's `owner_user_id`. When the
+    - The imported session belongs to the token's `owner_user_id`, and is
+      placed in that user's personal profile unless the import names a team
+      the user is an active member of
+      ([Resource Ownership](Organizations-and-Teams.md#resource-ownership));
+      it is never visible to a team it was not placed in. When the
       SVID has no owner, the session belongs to the deployment owner on a
       single-user server, and the gateway refuses the token on a
       multi-tenant one. The gateway recognises a multi-tenant server as it
@@ -876,7 +880,8 @@ for each session file:
        `native_prefix`; `created` and `reimport` upload every frame; `append`
        and `unchanged` upload the frames past `acknowledged_seq` (for
        `unchanged`, the rest of an upload a killed run left). It then
-       finalizes at the server's high-water mark. Appends carry at most 256
+       finalizes at the server's high-water mark, except a session that only
+       grew (Finalize of a grown session, below). Appends carry at most 256
        frames and 1 MiB of frames each; a larger frame goes alone, which the
        append route's 64 MiB bound always admits (Upload format above). A `409` naming
        another recording generation stops the upload, and the session is
@@ -886,6 +891,59 @@ for each session file:
        registrations per session. A `429` is waited out and the same
        registration sent again; those waits do not count as registrations
        ("Request limits of the import routes" below).
+  - **Finalize of a grown session** (design choice: session-search-mgr,
+    2026-12-05, at agent-upgrades' request; hub load). Each finalize
+    schedules a rebuild of the session's whole index entry (§4 "When"), and
+    a session still being written grew, and was finalized again, on every
+    hourly run. So the finalize of a session that only grew waits until its
+    native file is quiet:
+    - The frames past `acknowledged_seq` are uploaded as above, but the
+      recording is finalized only once the native file's modification time
+      is at least six hours old (`GROWTH_FINALIZE_QUIET_PERIOD`). The
+      first run after that finalizes it, whether it has new frames to upload
+      (`append`) or none (`unchanged`). A run that defers the finalize
+      reports the session with `finalize_deferred`.
+    - A session only grew when the per-file state says an earlier upload of
+      it was finalized, or its finalize deferred, and the registration
+      answers `append` (or `unchanged`: the rest of such a growth, or
+      nothing new). Only a prefix-stable session is appended to; a store
+      session is re-imported. A first upload
+      (`created`), a re-import (`reimport`, including that of a session
+      whose earlier frames changed after a deferred finalize) and the rest
+      of a first upload a killed run left are finalized at once, whatever
+      the file's age, also when the file grew in between and the
+      registration answers `append`. A session the per-file state does not
+      know is finalized at once too: the state is a cache, and without it
+      the client cannot tell a growth from an unfinished first upload.
+    - The per-file state records why a recording is not finalized
+      (`unfinalized`): absent for a first upload or re-import whose
+      finalize is still due; `growing` while the frames of a growth are
+      being uploaded; `deferred`, with the high-water mark the server
+      acknowledged, once they all are and the finalize waits. The
+      registration's values and the reason are written before the upload
+      starts, so a run killed at any point leaves a reason that the next
+      run follows. A session whose recording the state records as not
+      finalized stays in every run's scope, whatever the cutoff, until it is
+      finalized, so no run, killed or not, leaves a recording that no later
+      run finalizes while the import still takes its session (next item).
+      While a deferred session's fingerprint is unchanged and its file is
+      not yet quiet, a run skips it without converting it or sending a
+      request.
+    - A session the import stops taking while its finalize waits is not
+      finalized by the import: its native file was deleted (discovery no
+      longer finds it), or a later run leaves it out before registering it
+      (`[import] exclude`, the converter now refusing it, or an exclusion
+      verdict of step 4). Its frames are all on the server, which searches
+      them through its catch-up (§4).
+
+    Observed by `a_grown_session_is_finalized_only_once_its_file_is_quiet`,
+    `a_rewritten_session_is_finalized_whatever_its_files_age`,
+    `an_interrupted_first_upload_is_finalized_even_after_its_file_grew` and
+    `a_killed_run_resumes_without_duplicating_events`
+    (`crates/ah-cli/tests/session_import_upload.rs`), and
+    `a_grown_session_whose_finalize_waits_counts_as_growing`
+    (`crates/ah-cli/tests/session_import_count.rs`).
+
   - **Excluded sessions are remembered.** A session step 4 leaves out
     (`empty`, test pollution, listed by the ledger by id) is recorded in the
     per-file state with its reason, the file's fingerprint and the converter
@@ -915,12 +973,15 @@ for each session file:
   - **Scope.** By default, the sessions whose file changed since the last
     run that completed without an upload failure started, less two
     minutes (the quiet period and clock slack); every session when there
-    was no such run. `--all` takes every session; `--since <date>` those
+    was no such run. Sessions whose upload failed and sessions whose
+    recording the per-file state records as not finalized are in scope
+    whatever the cutoff. `--all` takes every session; `--since <date>` those
     changed at or after the date. A session file named on the command line
     is imported alone, whatever its time. `--agents` limits the formats.
   - **`--dry-run`** contacts no server and writes nothing: it reports each
-    session in scope as `would-upload` (`new` or `changed`) or `unchanged`
-    by the per-file state, after the same exclusions. After a complete run
+    session in scope as `would-upload` (`new`, `changed`, or `finalize` for
+    a grown session whose file is now quiet) or `unchanged` by the per-file
+    state, after the same exclusions. After a complete run
     it therefore reports nothing left to import. "Writes nothing" covers
     the native stores too, as §6 "Read-only on native stores" requires of
     every reader, the import's included. Its diagnostics go where every
@@ -974,8 +1035,10 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
   - **Report.** Per session: the action (`created`, `appended`,
     `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
     its reason, `unconvertible`, `failed`), the server's session, the frames
-    and bytes sent and the high-water mark before them; and counts per
-    action, exclusion and left-out reason (JSON schema
+    and bytes sent and the high-water mark before them, and
+    `finalize_deferred` when its recording is left unfinalized while its
+    file is not yet quiet; and counts per action, exclusion and left-out
+    reason, and of the deferred finalizes (`finalize_deferred`; JSON schema
     `ah.session-import-upload.v1`). The exit status is non-zero when an
     upload failed; a session the converter refuses does not fail the run,
     and is not retried before its file changes or `--all`.
@@ -985,6 +1048,7 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     `AH_SESSION_IMPORT_FAULT=stall-conversion:<text>` makes the conversion
     of every session whose path contains `<text>` wait forever, so a test
     reaches the conversion time limit. Inert unless set.
+
 - **The server's census of imports** (`ah server import-census`, FSA8).
   The server side of a backfill's reconciliation: how many sessions each
   origin imported, to compare with each host's own report (a host's
@@ -1074,8 +1138,10 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
       with no index row reports `0` and `false`.
 
     A held session whose recording is not finalized is registered with its
-    upload unfinished: a killed run, or an append registered but not yet
-    finalized.
+    upload unfinished (a killed run), or is a grown session whose finalize
+    waits for its file to be quiet (Finalize of a grown session, above);
+    only the host's per-file state tells them apart, as
+    `ah session import --count` does.
 
   - **Not a recording read.** A session whose `events.ahr` is missing or
     unreadable is answered from its rows alone.
@@ -1104,16 +1170,54 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     header names (120 registrations and 12 lookups a minute per device),
     and also in a tenant-wide backstop (600 registrations and 60 lookups a
     minute for all devices together). A request without the header shares
-    one "unknown device" bucket at the per-device limits. _Why:_ the fleet
-    hosts import hourly with the owner's API key, which is the same key on
-    every host (dotfiles `lib/session-import.nix`), so the first rule (one
-    bucket per tenant for every credential but a token) made one
+    one "unknown device" bucket (its size is the next decision). _Why:_ the
+    fleet hosts import hourly with the owner's API key, which is the same
+    key on every host (dotfiles `lib/session-import.nix`), so the first
+    rule (one bucket per tenant for every credential but a token) made one
     120-a-minute limit for the whole fleet. _Observed by:_ the tests of
     `session_import_rate_limit` for per-device isolation, the backstop, the
     unknown device and the header's validation, and the two-device upload
     of `session_import_upload`. Per-host enrollment tokens (agent-upgrades'
     enrollment work) are to replace this: each host would then import with
     its own token, counted as a token is below.
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): a token's bucket.** A `session_import` token
+    keeps its own `(org_id, executor_id)` bucket at the per-device limits
+    (120 registrations and 12 lookups a minute), outside the tenant's
+    backstop, and its `X-AH-Device-Id` header is ignored. _Why:_ the
+    token's executor is verified by the server, so the caller cannot choose
+    its bucket ("The buckets" below). _Observed by:_ the
+    `session_import_rate_limit` tests
+    `over_limit_requests_do_no_database_work_and_the_window_recovers`
+    (tokens are not counted in the backstop) and
+    `a_malformed_device_header_is_refused_and_counted_nowhere` (a token's
+    request does not read the header).
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): the unknown device is as large as the
+    backstop.** The "unknown device" bucket admits the backstop's 600
+    registrations and 60 lookups a minute, not one device's 120 and 12;
+    its requests still count in the backstop too, so all the owner's
+    devices together, named or not, stay within 600 and 60. The per-device
+    limits apply to a host once it runs an `ah` that names its device.
+    _Why:_ an older `ah` sends no header and does not wait out a `429`, so
+    at the per-device limits its hosts together would fail sessions while
+    the fleet upgrades; this way the limits do not depend on the order in
+    which the hub and the hosts are upgraded. _Observed by:_ the
+    `session_import_rate_limit` test
+    `the_unknown_device_has_the_backstops_size_under_the_same_backstop`
+    (the unknown device admits past the per-device limit and is refused at
+    the backstop's size, a named device keeps the per-device limit, and
+    both together are capped by the backstop, on both routes).
+  - **Decision (agent-upgrades, 2026-12-04, relaying the operator; the
+    operator may overrule): `403` before the header.** On a multi-tenant
+    server an owner credential is refused with `403` before the
+    `X-AH-Device-Id` header is validated and before any bucket counts the
+    request. _Why:_ a caller without the right to use the route learns
+    nothing about how the header is validated, and a refused request costs
+    nothing in any bucket. _Observed by:_ the `session_import_rate_limit`
+    test `a_multi_tenant_server_refuses_owner_credentials_before_the_header`
+    (a user's JWT with a malformed header is `403`, not `400`, and past
+    every limit it is still `403`, never `429`).
   - **Over the limit.** A request past a bucket's limit in the last minute
     (a sliding window) is answered `429 Too Many Requests` with
     `Retry-After`: whole seconds, rounded up and at least 1, until the
@@ -1146,8 +1250,9 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
       value must be a device id as the body's `device_id` must be (64
       lowercase hexadecimal digits, `ah_device_id::DeviceId::parse`,
       surrounding white space ignored). A request without the header counts
-      in the tenant's "unknown device" bucket at the per-device limits, and
-      in the backstop. A header that is present and not a device id (empty,
+      in the tenant's "unknown device" bucket, whose limits are the
+      backstop's (600 registrations and 60 lookups a minute), and in the
+      backstop. A header that is present and not a device id (empty,
       another length, another character, or not text) is refused with `400`
       naming the header, before any bucket counts it: a client that sends
       the header means a device, so a malformed one is a defect to report,
@@ -1161,8 +1266,12 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
       hub from a buggy loop on one host, not from a hostile host. That is
       acceptable because a single-user server's hosts are the operator's
       own, and the backstop still bounds what they cost together.
-    - A multi-tenant server is unchanged: it refuses these credentials on
-      both routes with `403`, after this check.
+    - A multi-tenant server refuses these credentials on both routes with
+      `403` first: before the header is read and before any bucket counts
+      the request, so a malformed header there is `403`, not `400`. The
+      answer is the one the handlers give
+      (`multi_tenant_owner_credential_refusal`), and the handlers keep their
+      own check.
   - **Not limited:** the recording `append` and `finalize` routes, and every
     other route. The decision covers these two routes only; an append's cost
     is its frames and one small row ("Limits on the server" above).
@@ -1178,7 +1287,8 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
     imports it is never the oldest. A bucket holds at most its limit of
     request times, so the limiter stays within about 8 MiB however many
     devices or credentials call. The limits (120 and 12 per device or
-    token, 600 and 60 per backstop), the window and the limiter's clock are
+    token, 600 and 60 per backstop and for the unknown device, which takes
+    the backstop's values), the window and the limiter's clock are
     `ServerConfig::session_import_rate_limit`, which only tests change (a
     test moves the clock instead of waiting out the window); the
     configuration file does not set them.
@@ -1201,12 +1311,14 @@ conversion took longer than <n> s`). Its marker (A converter that dies,
   - **Hosts on an older `ah`.** An `ah` older than these limits sends no
     `X-AH-Device-Id` header and does not wait out a `429`. Against a hub
     that carries the limits, all such hosts share the tenant's "unknown
-    device" bucket, 120 registrations and 12 lookups a minute together.
-    Each registration past that ends its session `failed` with the `429`,
-    and the next hourly run retries it. Nothing is lost, but a backfill
-    from several such hosts stalls. The hosts should therefore get the `ah`
-    that sends the header before, or together with, the hub build that
-    carries the limits.
+    device" bucket, 600 registrations and 60 lookups a minute together,
+    which still count in the backstop with the named devices' requests.
+    Only past that does a registration end its session `failed` with the
+    `429`, and the next hourly run retries it; nothing is lost. It is
+    recommended, not required, that the hosts get the `ah` that sends the
+    header before, or together with, the hub build that carries the limits,
+    so that each host is held to its own per-device limits and one looping
+    host cannot use up the others' share of the backstop.
 
 ## 4. Index
 
@@ -1296,7 +1408,16 @@ stores, searches and excerpts entries).
     stopped before it ran, leaves the entry as it was: if the recording grew
     meanwhile the entry is older than it, and the next search's catch-up
     rebuilds it; if not, the entry keeps its earlier session metadata (its
-    status and times, say) until the session's next rebuild.
+    status and times, say) until the session's next rebuild;
+  - an imported session's `recording/append` indexes nothing. The new
+    frames of a grown imported session therefore reach its entry at the
+    finalize the import sends once the native file has been quiet for six
+    hours (§3 "Finalize of a grown session"), or earlier through a search's
+    or an excerpt's catch-up, which rebuilds an entry older than its
+    recording whether or not the recording is finalized. Indexing an
+    imported append's frames incrementally, as a live append's are, is the
+    hub side's complement to the deferred finalize, planned on the hub
+    side.
 
   Why the finalize does not wait: on the fleet hub the background catch-up
   after the SDS3 cutover held the one rebuild turn for minutes at a time.
@@ -1715,8 +1836,8 @@ id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (op
      placement and an empty-prompt `task_launch_params` row, in one signed
      tenant transaction of the request's tenant. `{id}` must be a session the
      caller may address (`404` naming it otherwise), and the continuation
-     takes `{id}`'s team (none for an organization-level session), so
-     whoever reaches the source through its team reaches the continuation
+     takes `{id}`'s owner (its team or its personal profile), so
+     whoever reaches the source reaches the continuation
      and uploads its recording too. The route takes the caller's
      ordinary credentials in both deployment modes: whoever may read the
      session may continue it. The continuation is registered after the run,
@@ -2325,7 +2446,10 @@ names what does not exist yet and the milestone that builds it.
   `RateLimitState`); the route layer, its buckets and the `429`
   in `crates/ah-rest-server/src/middleware/session_import_rate_limit.rs`
   (`SessionImportRateLimiter`, `request_buckets`, `session_import_rate_limit`;
-  the device header's validation, `device_bucket`),
+  the device header's validation, `device_bucket`; the multi-tenant `403`
+  first, `request_caller`, with the handlers' answer
+  `multi_tenant_owner_credential_refusal` in
+  `crates/ah-rest-server/src/handlers/session_import.rs`),
   applied to the two routes in `crates/ah-rest-server/src/server.rs`; the
   limits, `SessionImportRateLimitConfig` in `crates/ah-rest-server/src/config.rs`.
   The client's pacing is `crates/ah-cli/src/session_import_upload/pacing.rs`

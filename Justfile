@@ -1654,6 +1654,15 @@ test-platform-runner:
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
 
+# The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
+# its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
+# matches what the pinned toolchain records, the hook takes its arguments from
+# the helper, and the detector stays quiet with the workaround and warns for a
+# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
+# toolchain on a two-crate probe workspace.
+test-clippy-depinfo-workaround:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
+
 # Verify that every test recipe forwards its `*args` with the caller's quoting
 # intact (see `quote-args` at the top of this file).
 test-just-variadic-args:
@@ -2827,6 +2836,25 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# The WebUI's calls against a real hub and a real call engine
+# (webui/e2e-tests/voice-calls; VCP-M1d's vcp_1d_call_survives_navigation): the
+# voice prototypes' conductor as the engine on its local stubs, an `ah server
+# start` hub pointed at it, and a browser that answers a call and keeps it
+# across pages. Needs the conductor's Python environment
+# (PoC/voice-mode/conductor/run.sh once, or AH_VOICE_CONDUCTOR_PYTHON). The
+# browser's microphone is Chromium's fake device and its audio is muted.
+[positional-arguments]
+test-voice-calls-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=voice-calls/playwright.config.ts "$@"
 
 # The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
 # hub on this host serving the CSR build from disk, reached by a USB phone on

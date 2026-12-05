@@ -4,7 +4,7 @@
 
 > **Status:** ⚠ Partial: per component in
 > [Implementation Status](#implementation-status). Milestones BI1-BI7 (with
-> BI1b, BI2b, BI5b) in
+> BI1b, BI2b, BI5b) and BI8 in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -91,6 +91,7 @@ It has four parts:
 | End-to-end check: the client runtime against the real service          | ✓      | BI7: `platform/crates/ah-breakage-ingest/tests/client_e2e_pg.rs` (see [Key Integration Tests](#key-integration-tests))   |
 | Deployment module (units, logins, front proxy, retention timer)        | ✓      | BI7: `nix/nixos-modules/ah-breakage-ingest.nix` (see [Deployment](#deployment))                                          |
 | Production deployment, live checks, default endpoint                   | ☐      | BI7 NEEDS-LIVE steps; the default endpoint waits on Open Question 1                                                      |
+| Early first-event report, raised hour counts, limits of 80 and 400     | ☐      | BI8 in the [milestones](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org)                                  |
 | Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                                                     |
 
 ## Goals `[status:proposed]`
@@ -106,8 +107,10 @@ opted in, the maintainers see it on one triage surface shortly after the first
 installation hits it, with how many installations are affected and which AH
 versions they run. Rationale: a provider change usually breaks every
 installation at once, and each hour of delay is an hour of wrong data
-everywhere. Observed: a report accepted by the service appears in the triage
-list, grouped, within one minute.
+everywhere. Observed: an installation sends its first report of a breakage
+within 5 minutes of the first event (the early report of
+[Aggregation](#aggregation)), and a report accepted by the service appears in
+the triage list, grouped, within one minute.
 
 ### BI-AREQ2: No payload, secret or personal data ever leaves the installation (non-negotiable constraint)
 
@@ -140,8 +143,9 @@ per hour, however often it fails, and identical breakages from many
 installations collapse into one group with counts. Rationale: a parser that
 fails on every refresh must not flood the service, and maintainers triage
 problems, not events. Observed: a collector failing 1,000 times in an hour
-sends one report for that hour; reports from 50 installations of the same
-breakage form one group with 50 distinct reporters.
+sends at most two reports for that hour (its first event at once, the hour's
+count at the hour's end) and is counted once for it; reports from 50
+installations of the same breakage form one group with 50 distinct reporters.
 
 ### BI-AREQ5: A triage workflow with regression detection
 
@@ -350,25 +354,25 @@ The schema is closed: every object is deserialized with
 optional, and no field holds free text. A report is UTF-8 JSON of at most
 **8 KiB**.
 
-| Field                       | Type             | Constraint                                                                                                                                                                                                                                                                                          |
-| --------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `schema_version`            | integer          | `1`.                                                                                                                                                                                                                                                                                                |
-| `subsystem`                 | string           | A registered subsystem id (see [Registry](#registry)).                                                                                                                                                                                                                                              |
-| `provider`                  | string           | A provider registered for the subsystem.                                                                                                                                                                                                                                                            |
-| `collection_path`           | string           | A collection path registered for the subsystem. For `account-limits`: `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`.                                                                                                                                                 |
-| `surface`                   | string           | A surface registered for `(subsystem, provider, collection_path)`.                                                                                                                                                                                                                                  |
-| `variant`                   | string           | A variant registered for the surface, or `unknown`.                                                                                                                                                                                                                                                 |
-| `error_class`               | string           | One value of the closed [error class](#error-classes) enum.                                                                                                                                                                                                                                         |
-| `changed_fields`            | array            | 0 to **16** entries, sorted by `path` and without duplicate paths. Required non-empty for the field classes and empty for the others (see [Error classes](#error-classes)).                                                                                                                         |
-| `changed_fields[].path`     | string           | A [field path](#field-paths): at most **160** bytes, at most **8** segments.                                                                                                                                                                                                                        |
-| `changed_fields[].expected` | string           | One of `object`, `array`, `string`, `number`, `bool`, `enum`, `present`.                                                                                                                                                                                                                            |
-| `changed_fields[].observed` | string           | One of `missing`, `null`, `object`, `array`, `string`, `number`, `bool`, `out_of_range`, `unparseable`, `unknown_value`.                                                                                                                                                                            |
-| `client.app_version`        | string           | The AH release version: `^(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})(-(alpha\|beta\|rc\|dev)(\.[0-9]{1,2})?)?$`, so no component exceeds three digits. No build metadata, no commit hash.                                                                                     |
-| `client.component`          | string           | One of `daemon`, `cli`, `proxy`, `gui`, `server`.                                                                                                                                                                                                                                                   |
-| `client.os_family`          | string           | One of `linux`, `macos`, `windows`, `other`.                                                                                                                                                                                                                                                        |
-| `client.component_version`  | string, optional | The version of the external program whose output was parsed, for `agent_output` only (for example the Claude Code version). Same grammar as `app_version`; the builder omits the field when the program's version does not fit it. Refused on other collection paths.                               |
-| `window_start`              | string           | The start of the aggregation hour, UTC, exactly `YYYY-MM-DDTHH:00:00Z`. The service refuses a value more than 1 hour ahead of its clock or more than 7 days behind it.                                                                                                                              |
-| `occurrences`               | integer          | How many identical breakage events occurred in the hour, rounded **down to a power of ten**: one of `1`, `10`, `100`, `1000` (1,000 or more sends `1000`). An exact count on the passive paths would measure how much the operator used an agent that hour, so only its order of magnitude is sent. |
+| Field                       | Type             | Constraint                                                                                                                                                                                                                                                                                                           |
+| --------------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_version`            | integer          | `1`.                                                                                                                                                                                                                                                                                                                 |
+| `subsystem`                 | string           | A registered subsystem id (see [Registry](#registry)).                                                                                                                                                                                                                                                               |
+| `provider`                  | string           | A provider registered for the subsystem.                                                                                                                                                                                                                                                                             |
+| `collection_path`           | string           | A collection path registered for the subsystem. For `account-limits`: `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`.                                                                                                                                                                  |
+| `surface`                   | string           | A surface registered for `(subsystem, provider, collection_path)`.                                                                                                                                                                                                                                                   |
+| `variant`                   | string           | A variant registered for the surface, or `unknown`.                                                                                                                                                                                                                                                                  |
+| `error_class`               | string           | One value of the closed [error class](#error-classes) enum.                                                                                                                                                                                                                                                          |
+| `changed_fields`            | array            | 0 to **16** entries, sorted by `path` and without duplicate paths. Required non-empty for the field classes and empty for the others (see [Error classes](#error-classes)).                                                                                                                                          |
+| `changed_fields[].path`     | string           | A [field path](#field-paths): at most **160** bytes, at most **8** segments.                                                                                                                                                                                                                                         |
+| `changed_fields[].expected` | string           | One of `object`, `array`, `string`, `number`, `bool`, `enum`, `present`.                                                                                                                                                                                                                                             |
+| `changed_fields[].observed` | string           | One of `missing`, `null`, `object`, `array`, `string`, `number`, `bool`, `out_of_range`, `unparseable`, `unknown_value`.                                                                                                                                                                                             |
+| `client.app_version`        | string           | The AH release version: `^(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})\.(0\|[1-9][0-9]{0,2})(-(alpha\|beta\|rc\|dev)(\.[0-9]{1,2})?)?$`, so no component exceeds three digits. No build metadata, no commit hash.                                                                                                      |
+| `client.component`          | string           | One of `daemon`, `cli`, `proxy`, `gui`, `server`.                                                                                                                                                                                                                                                                    |
+| `client.os_family`          | string           | One of `linux`, `macos`, `windows`, `other`.                                                                                                                                                                                                                                                                         |
+| `client.component_version`  | string, optional | The version of the external program whose output was parsed, for `agent_output` only (for example the Claude Code version). Same grammar as `app_version`; the builder omits the field when the program's version does not fit it. Refused on other collection paths.                                                |
+| `window_start`              | string           | The start of the aggregation hour, UTC, exactly `YYYY-MM-DDTHH:00:00Z`. The service refuses a value more than 1 hour ahead of its clock or more than 7 days behind it.                                                                                                                                               |
+| `occurrences`               | integer          | How many identical breakage events occurred in the hour up to the report, rounded **down to a power of ten**: one of `1`, `10`, `100`, `1000` (1,000 or more sends `1000`). An exact count on the passive paths would measure how much the operator used an agent that hour, so only its order of magnitude is sent. |
 
 There is no field for a request URL, a header value, an HTTP body, an error
 message, a stack, a log line, a host name, an account, a device id or a
@@ -850,14 +854,29 @@ accepts, given the envelope the aggregator supplies (a grammar-checked
 
 The outbox aggregates events in memory by the **aggregation key**: the group
 key fields plus the hour (`window_start`) and the client fields. Each key
-holds a count. At the end of each hour (plus a random delay of 0 to 10 minutes,
-so installations do not report on the same second), every key becomes one
-report whose `occurrences` is the count rounded down to a power of ten.
+holds a count. A key sends at most two reports for its hour:
+
+- **The early report.** The first event of a key that is new in its hour is
+  reported at once, after a random delay of 0 to 5 minutes, as a report with
+  `occurrences = 1`. A provider change breaks every installation at once, and
+  the early report puts it on the triage surface minutes after it starts
+  instead of after the hour ends. The service keeps no time finer than the
+  hour (see [Storage](#storage)), so the send time is not recorded.
+- **The hour report.** At the end of each hour (plus a random delay of 0 to 10
+  minutes, so installations do not report on the same second), every key
+  whose count rounded down to a power of ten exceeds `1` becomes one report
+  whose `occurrences` is that rounded count. A key that saw fewer than 10
+  events sends nothing more: its early report already carries its count.
+
+Both reports have the same natural key; the service counts the hour report as
+a raise of the early one, not as a second report (see
+[Rate limits and suppression](#rate-limits-and-suppression)).
 
 Bounds:
 
-- at most **32** distinct aggregation keys per hour, which keeps a full hour
-  inside the service's per-installation hourly limit. Events for a new key
+- at most **32** distinct aggregation keys per hour. With an early and an hour
+  report per key that is at most 64 reports, which keeps a full hour inside
+  the service's per-installation hourly limit of 80. Events for a new key
   beyond that are counted in a local `overflow` counter and dropped;
 - at most **256** unsent reports held. When full, the oldest is dropped and
   logged locally as `dropped_queue_full`;
@@ -865,8 +884,9 @@ Bounds:
   which is acceptable for the same reason a lost event is.
 
 `ah_breakage_report::HourlyAggregator` implements the counting and the
-bounds with an injected `Clock`; the random delay and the sending are the
-client runtime's (BI5). A window closes on the first `record` after its hour
+bounds with an injected `Clock`, and yields a key's early report from the
+`record` that creates the key; the random delays and the sending are the
+client runtime's (BI5, the early report BI8). A window closes on the first `record` after its hour
 has ended or on `close_elapsed()`; each key becomes a report validated with
 the closing time as the clock and queued, in group-key order, so the same
 events at the same clock readings give byte-identical reports. A report the
@@ -1136,9 +1156,9 @@ Serves: BI-AREQ4, BI-AREQ8.
 | ----------------------------------------- | ----------------------------- | ----------------------------------------------- | ---------------------- |
 | Per IP, all breakage routes, pre-auth     | 60 requests per minute        | in memory, per process                          | `429` + `Retry-After`  |
 | Per IP, registration                      | 3 per hour, 10 per day        | in memory, per process                          | `429` + `Retry-After`  |
-| Per installation, reports                 | 40 per hour, 200 per day      | Postgres (counters on the installation row)     | `429` + `Retry-After`  |
+| Per installation, reports                 | 80 per hour, 400 per day      | Postgres (counters on the installation row)     | `429` + `Retry-After`  |
 | Per installation, new groups              | 20 new groups per day         | Postgres                                        | `429` + `Retry-After`  |
-| Per (installation, group, `window_start`) | 1 accepted report             | Postgres (unique index on the raw report table) | `202` with `duplicate` |
+| Per (installation, group, `window_start`) | 1 counted report, raised only | Postgres (unique index on the raw report table) | `202` with `duplicate` |
 | Body size                                 | 8 KiB, enforced while reading | per request                                     | `413`                  |
 
 - The per-IP limits reuse `platform/crates/ah-auth/src/rate_limit.rs`. It is
@@ -1164,12 +1184,21 @@ Serves: BI-AREQ4, BI-AREQ8.
   pre-auth shield whose state must not be persisted (see
   [IP addresses](#ip-addresses)). The per-installation limits, which must hold
   across replicas, live in Postgres.
-- A second report for the same (installation, group, hour) is answered
-  `202 { "disposition": "duplicate" }` and changes no count, whether it is a
-  retry of the same bytes or a report with another `occurrences` after a
-  client restart (the first one wins). A correct client sends one report per
-  key per hour, so this only absorbs retries, restarts and misbehaving
-  clients.
+- The limits are derived from the client's bounds: at most 32 keys per hour,
+  each with an early and an hour report (see [Aggregation](#aggregation)), is
+  64 reports, under the hourly limit of 80 with room for retries. The daily
+  limit of 400 holds eight keys that break all day.
+- A second report for the same (installation, group, hour) whose
+  `occurrences` is larger than the stored one is the key's hour report
+  raising its early report: it is answered
+  `202 { "disposition": "accepted" }`, replaces the stored `occurrences`, adds
+  the difference to the group and daily counts, adds no report and no
+  reporter, and runs no status rule. Any other second report (a retry of the same bytes, or a report
+  with an equal or smaller `occurrences` after a client restart) is answered
+  `202 { "disposition": "duplicate" }` and changes no count. A correct client
+  sends at most two reports per key per hour, the second larger than the
+  first, so a duplicate only absorbs retries, restarts and misbehaving
+  clients, and an hour is counted once at its largest reported count.
 - A duplicate counts against the per-installation hourly and daily limits
   like any other request, so resending cannot be used to probe for free.
 - A report refused by the hourly or daily limit changes no counter (its
@@ -1189,7 +1218,7 @@ Serves: BI-AREQ4, BI-AREQ8.
 
 | Status | When                                                                                         | Body                                           |
 | ------ | -------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| `202`  | Report accepted, or a second report for the same natural key (`duplicate`)                   | `{ "disposition": "accepted" \| "duplicate" }` |
+| `202`  | Report accepted or raised, or a second report for the same natural key (`duplicate`)         | `{ "disposition": "accepted" \| "duplicate" }` |
 | `201`  | Installation registered                                                                      | `{ "token": "…" }`                             |
 | `204`  | Installation deleted                                                                         | none                                           |
 | `400`  | Not JSON, or a member repeated in one object (`malformed_json`)                              | Problem+JSON                                   |
@@ -1395,8 +1424,11 @@ destroyed, and the installation table holds no group reference.
   breakage.
 - **Accepting a report** runs in two transactions. The first holds only the
   per-installation request counters. The second holds everything else: the
-  insert into `breakage_reports` (a conflict on the primary key is
-  `duplicate`, and the transaction then changes nothing else); the upsert of
+  insert into `breakage_reports` (a conflict on the primary key raises the
+  stored `occurrences` when the report's is larger, and the group and daily
+  rows then take only the difference; otherwise it is `duplicate`, and the
+  transaction changes nothing else, see
+  [Rate limits and suppression](#rate-limits-and-suppression)); the upsert of
   the group (`occurrences += n`, `reports += 1`, `first_seen_at` and
   `last_seen_at` from `window_start`); the upsert of the daily row; the
   insert of the reporter row (`ON CONFLICT DO NOTHING`); the new-group
@@ -1950,11 +1982,11 @@ Serves: BI-AREQ2, BI-AREQ7, BI-AREQ8.
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | An honest client leaks a secret or PII through an allowed field       | Closed schema, closed registry vocabulary, path grammar, detectors DS1-DS8 on both sides, reject-whole, corpus tests.                                                                                                                                         |
 | A field name that is itself sensitive (an account id used as a key)   | Dynamic map positions collapse to `*` client-side; DS1-DS6 refuse id-like and host-like segments; passive paths name only expected members.                                                                                                                   |
-| Spam: floods of reports                                               | Per-IP limits, per-installation hourly and daily limits (duplicates count too), body size limit, one accepted report per (installation, group, hour).                                                                                                         |
+| Spam: floods of reports                                               | Per-IP limits, per-installation hourly and daily limits (duplicates count too), body size limit, one counted report per (installation, group, hour).                                                                                                          |
 | Poisoning: fabricated breakage that looks widespread                  | Registration limited per IP; `distinct_established_reporters` counts only installations at least 72 h old; new-group cap per installation; maintainers revoke abusive reporters. A determined Sybil attacker with many IPs remains possible (Open Questions). |
 | Poisoning: hiding a real breakage                                     | An attacker cannot affect another installation's reports: the natural key that makes a report a `duplicate` includes the installation.                                                                                                                        |
 | Enumeration                                                           | No read route on the ingest origin; registry-closed values; the triage origin requires an operator token.                                                                                                                                                     |
-| Replay                                                                | Natural-key idempotency per installation; `window_start` must be within 7 days; a replayed report is `duplicate` and changes no count.                                                                                                                        |
+| Replay                                                                | Natural-key idempotency per installation; `window_start` must be within 7 days; a replayed report is `duplicate` and changes no count; a raise only ever increases it.                                                                                        |
 | Token theft from the client                                           | The token can only submit reports and delete its installation; it is stored `0600`, sent only to the configured endpoint, and the endpoint is a security-critical key that a repository cannot redirect.                                                      |
 | A malicious repository turns reporting on                             | `enabled` is a security-critical key: an untrusted scope may only turn it off; consent requires a receipt only `enable` writes.                                                                                                                               |
 | Covert channel by a malicious client                                  | Out of scope: a malicious client already holds the data. The allow-list bounds what an honest but buggy client can leak; there is no report id, and the service derives the fingerprint itself rather than accepting opaque bytes.                            |

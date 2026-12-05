@@ -1,0 +1,111 @@
+#+TITLE: A seed from a parent on another server carries only its account, not its history exposure
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0d0a59c40a14
+  :area: crates/ah-cli/src/session_seed.rs (describe_parent), specs/Persistent-Agents.md § Seeding a session
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the long-horizon-and-task-orchestration cluster, batch y001), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =ah session new --seed= from a parent that another server holds builds the
+  seeded row's affinity from the server's session view. =describe_parent=
+  in =crates/ah-cli/src/session_seed.rs= reads this machine's daemon
+  database first (the whole persisted affinity) and, for a parent it does
+  not hold, falls back to the view's =accountAffinity=, keeping only
+  =associated_account= and =effective_allowed_accounts= and defaulting the
+  rest of =SessionAccountAffinity=. The parent's history-exposed
+  repositories, its effective allowed providers and its governing data
+  sources are therefore empty on the seeded row, and the launch re-binds
+  against the seed's own repository policy without them.
+
+  The recording the seed imports carries no account handoff either: no code
+  outside the =switch-os= contract
+  (=crates/ah-rest-api-contract/src/switch_os.rs=, =SwitchOsAccountHandoff=)
+  and its callers names one.
+
+  Consequence: a parent's transcript that saw a repository restricted to
+  some providers, or a governing data source, seeds a session that may run
+  under a provider the restriction forbids. The account allow-list does
+  survive, so the gap is the provider allow-list, the exposure set and the
+  data sources.
+
+* Expected
+
+  =specs/Persistent-Agents.md= § Seeding a session, "A seeded parent's
+  history exposure" (FM2 Spec Changes record 20, approved 2026-12-04): "The
+  session's recording (its AHR) carries its *account handoff*: the
+  associated account and provider, the effective allowed providers and
+  accounts, and the exposure record" and "A seed takes the handoff from the
+  AHR it already imports, as of the cut. … A parent of this machine's daemon
+  and a parent on another server hand over the same set". The refusal for a
+  disjoint policy is =specs/Credentials-Management.md= § Durable Persistence
+  and Lifecycle Preservation, item 1 (=DisjointRepositoryLlmPolicy=).
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =0d0a59c40a14=; no
+  program was run.
+
+  #+begin_example
+  $ sed -n '/^async fn describe_parent/,/^}/p' crates/ah-cli/src/session_seed.rs | grep -n 'associated_account\|effective_allowed_accounts\|default()'
+  46:                associated_account: served.associated_account,
+  47:                effective_allowed_accounts: (!served.effective_allowed_accounts.is_empty())
+  48:                    .then_some(served.effective_allowed_accounts),
+  49:                ..SessionAccountAffinity::default()
+  $ git grep -l -i 'account_handoff\|AccountHandoff' -- 'crates/*.rs'
+  crates/ah-cli/src/agent/command.rs
+  crates/ah-rest-api-contract/src/lib.rs
+  crates/ah-rest-api-contract/src/switch_os.rs
+  crates/ah-rest-server/src/handlers/switch_os.rs
+  crates/ah-rest-server/src/switch_os.rs
+  crates/ah-rest-server/tests/switch_os_handoff.rs
+  crates/ah-rest-server/tests/switch_os_placement.rs
+  crates/ah-rest-server/tests/switch_os_rest_e2e.rs
+  #+end_example
+
+  The specification marks the same gap: "a parent on another server hands
+  over no history exposure" (☐ note of § Seeding a session). An independent
+  reader upheld the finding against the specification and the code (kind
+  =divergence=, severity =medium=), and corrected the review's claim: the
+  account allow-list is carried; the approved design already specifies the
+  fix, so the gap is code, not design.
+
+  Searched =issues/= (live, and history with =git log -S= for
+  "history exposure") and the =milestones/= plans: no record or unchecked
+  deliverable builds the AHR account handoff or the seed's use of it. FM2's
+  Spec Changes record 20 in
+  =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= carries
+  the approved text; its slice has no deliverable for the code.
+
+* Suggested direction
+
+  Write the account handoff into the AHR at session start and on each
+  change; have =describe_parent= take it from the imported AHR as of the cut
+  for every parent, local or remote. Record 20 leaves open how a seed treats
+  a recording written before the AHR carried a handoff; failing closed (no
+  seed under a provider- or data-source-restricting policy) is the safe
+  reading until the operator answers.
+
+* Related
+
+  - [[file:../specs/Persistent-Agents.md][Persistent-Agents.md]] § Seeding a session.
+  - [[file:../specs/Credentials-Management.md][Credentials-Management.md]] § Durable Persistence and Lifecycle Preservation.
+  - [[file:../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org][FM2 plan]], Spec Changes record 20.
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, beside =test_seed_affinity_inherits_the_parents_account_and_history=
+  in =crates/ah-cli/src/session_seed.rs=: a parent on another server whose
+  AHR records a history-exposed repository restricted to one provider seeds
+  a session whose affinity lists that repository and that provider
+  allow-list; a launch of the seed under a policy allowing only another
+  provider is refused with =disjoint-repository-llm-policy=. Control: the
+  same parent held by this machine's daemon already passes the first
+  assertion.
