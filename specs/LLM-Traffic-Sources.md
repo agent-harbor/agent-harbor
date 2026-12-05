@@ -180,11 +180,12 @@ JSON `payload`:
 **Which sessions run uncaptured.** Every supported agent runs with its model
 traffic captured, through the route its integration names (an environment
 proxy, the local TLS endpoint, trust injection or the interpose shim). An
-agent no route can capture is not supported. A session runs uncaptured only
-by choice: in a diagnostics mode, `--no-monitoring` (`monitoring_disabled`)
-or request capture turned off (`capture_not_requested`), or as a launch with
-an endpoint of its own, which the capture routes do not cover
+agent no route can capture is not supported. A launch that points the agent
+at an endpoint of its own is captured too, and its traffic is forwarded to that
+endpoint
 ([LLM-Request-Capture.md § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
+A session runs uncaptured only in a diagnostics mode: `--no-monitoring`
+(`monitoring_disabled`) or request capture turned off (`capture_not_requested`).
 Its feed rows show what the session's events hold, and the facts the LLM
 view would hold (tool input JSON, model id, tokens) are not available
 ([activity-feed-gui.md](Design-System/WebUI/activity-feed-gui.md) FST-B-12).
