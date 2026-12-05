@@ -4,7 +4,7 @@
 :PROPERTIES:
 :next_steps: SAC-M0 (per-agent spec corrections) and SAC-M1 (configuration schema) in parallel; SAC-M2 (translator framework + commands) unblocks SAC-M3..M7
 :last_updated: 2026-12-04
-:current_milestone: SAC-M1
+:current_milestone: SAC-M2
 :manager: @sac-mgr
 :END:
 
@@ -61,7 +61,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M0: Correct the per-agent specs against the survey
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :END:
 
@@ -190,7 +190,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M2: Translator framework, delivery, launch report, and commands
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M1
 :END:
 

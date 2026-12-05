@@ -1123,6 +1123,9 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   (§ "Keeping the monitor armed: proxy re-arm after expiry"), and the launch's
   allow rule admits the bound command with that argument appended
   (§ "Launching the agent for it").
+  A `--since` id beyond the last id the queue has assigned is refused with
+  `cursor_ahead`, never answered with an empty stream
+  (§ "The session's AHR is the queue's durable log").
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
@@ -1829,6 +1832,37 @@ steadiest viewer write.
 records the gap (`issues/2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store.org`).
 They are not covered by this rule and remain direct writers until each has a
 route of its own.
+
+### The session's AHR is the queue's durable log
+
+Every event the queue assigns an id to (an append, a replacement, a retraction)
+and every in-place refresh is also recorded in the session's `events.ahr`
+([ah-agent-record.md § `record`](ah-agent-record.md#record)) as a structured
+session event carrying the line § "Event shape" gives it, queue id,
+`correlation_id`, `retracted`, `supersedes` and `supersession` included. The AHR
+is the queue's durable log. The queue's tables in the daemon database
+(`agent_session_events`) are an index of it, which the daemon rebuilds from the
+AHR, with the recorded ids, whenever they are missing or behind it, as after a
+database restore or re-creation.
+
+- **Retention.** A session's queue keeps its events as long as the session's
+  record exists. Nothing ages an event out.
+- **Recorded before it is read.** An event becomes visible to a reader only once
+  its record is in the AHR, so a rebuilt queue holds every event any reader was
+  handed.
+- **Writer.** While the session's recording is live, the record goes through the
+  recorder's session-event path
+  ([AHR-Event-Fusion.md](AHR-Event-Fusion.md)), the live file's one writer. An
+  event published after the recording ended (a late `session.finished` about a
+  sub-session, published to a parent whose own recording is over) is appended
+  to the session's `events.ahr` by the hub's event writer, which reopens a
+  recording at its tail
+  ([ah-agent-record.md § 5.1.3](ah-agent-record.md#513-tail-hint-recordingtail)).
+- **A cursor past the tail.** A reader whose cursor (`--since`, or a stored
+  reader cursor) is beyond the last id the queue has assigned is refused with
+  `cursor_ahead` rather than served an empty stream. Because the queue is rebuilt
+  from the AHR, such a cursor comes only from another recording. The reader
+  re-reads from the start and acts on each correlation's current condition.
 
 ### Whose queue a producer publishes to
 
@@ -3269,6 +3303,7 @@ organization was read from the request instead of the authenticated context.
   default) and `ah agent start`'s macOS arm host the endpoints
   (§ "Who hosts it").
 - Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- The queue is not yet recorded in the session's AHR nor rebuilt from it, and a cursor past the tail is not refused (§ "The session's AHR is the queue's durable log"; M15 of [the milestones](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org)).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 

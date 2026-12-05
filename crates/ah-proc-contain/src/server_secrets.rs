@@ -96,6 +96,18 @@ pub const SERVER_SECRET_ENV_VARS: &[&str] = &[
     "WORDPRESS_COM_ACCESS_TOKEN",
     "XERO_ACCESS_TOKEN",
     "X_ACCESS_TOKEN",
+    // ah-cloud-vm's AWS credential chain (277a4fd006): the container
+    // credentials endpoint's token. The hub reads it through `var` and no
+    // child of it inherits it: the fleet hub does not run on ECS. An
+    // ECS-hosted hub whose `ah vm` children resolve container credentials
+    // would need this revisited.
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    // The semantic index's example embedding API key variable (5715a57e78).
+    "EMBEDDINGS_TOKEN",
+    // MiniMax Code's credentials (1f387830a4): its launches never inherit them
+    // (ah-agents `minimax_code` STRIPPED_ENV); the vault hands the key over.
+    "MAVIS_ACCESS_TOKEN",
+    "MCODE_PROVIDER_API_KEY",
 ];
 
 /// Names that look secret and are left to the child, each with the reason. For
@@ -260,9 +272,18 @@ pub const CHILD_NEEDS_ENV_VARS: &[(&str, &str)] = &[
         "ah vm reaches its harness with it",
     ),
     ("AWS_ACCESS_KEY_ID", "ah vm provisions with it"),
+    (
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "ah vm provisions with it",
+    ),
+    (
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "ah vm provisions with it",
+    ),
     ("AWS_SECRET_ACCESS_KEY", "ah vm provisions with it"),
     ("AWS_SESSION_TOKEN", "ah vm provisions with it"),
     ("AWS_SHARED_CREDENTIALS_FILE", "ah vm provisions with it"),
+    ("AWS_WEB_IDENTITY_TOKEN_FILE", "ah vm provisions with it"),
     ("AZURE_ACCESS_TOKEN", "ah vm provisions with it"),
     ("DIGITALOCEAN_TOKEN", "ah vm provisions with it"),
     ("DO_TOKEN", "ah vm provisions with it"),
@@ -382,6 +403,129 @@ pub fn scrub_tokio(command: &mut tokio::process::Command) {
     for name in server_secret_names() {
         command.env_remove(name);
     }
+}
+
+/// The words that make an `AH_*` name look like a secret's to the
+/// allow-list ([`child_env_allowed`]), whatever [`is_server_secret`] says of
+/// it: a variable added later under such a name stays out of a child that
+/// runs repository code by default (hub-perf lead, 2026-12-03).
+pub const SECRET_LOOKING_WORDS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "CREDENTIAL",
+    "PRIVATE",
+];
+
+/// `AH_*` names that look like a secret's ([`name_looks_secret`]) but that
+/// a child running repository code receives all the same, each by its exact
+/// name, with why. Every other look-alike stays out.
+pub const ALLOWED_SECRET_LOOKING_AH_VARS: &[(&str, &str)] = &[(
+    "AH_CHAT_HISTORY_KEY_FILE",
+    "a path, not a key: `ah` reads it to know which file the sandboxes it builds must hide",
+)];
+
+/// The variables, other than `AH_*` ones, that a child running repository
+/// code receives ([`allow_list_std`]): what `ah` and `git` need to run,
+/// find their configuration and write in the right locale and time zone.
+/// `LOCALE_ARCHIVE` and `TZDIR` are where a Nix-built program finds its
+/// locales and time zones (the hub's unit sets both).
+pub const ALLOWED_CHILD_ENV_VARS: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "LOCALE_ARCHIVE",
+    "TZDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NIX_SSL_CERT_FILE",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+];
+
+/// The prefixes of the other variables such a child receives: the locale
+/// categories and Git's author and committer identity.
+pub const ALLOWED_CHILD_ENV_PREFIXES: &[&str] = &["LC_", "GIT_AUTHOR_", "GIT_COMMITTER_"];
+
+/// Whether `name` contains one of [`SECRET_LOOKING_WORDS`], in any case (as a
+/// substring: `AH_HOTKEY_MAP` counts too, and stays out).
+pub fn name_looks_secret(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SECRET_LOOKING_WORDS.iter().any(|word| upper.contains(word))
+}
+
+/// Whether a child that runs repository code may receive `name`
+/// ([`allow_list_std`]): an `AH_*` name that is neither a server's secret
+/// ([`is_server_secret`]) nor looks like one ([`name_looks_secret`]), or a name of
+/// [`ALLOWED_CHILD_ENV_VARS`] / [`ALLOWED_CHILD_ENV_PREFIXES`].
+pub fn child_env_allowed(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    if name.starts_with("AH_") {
+        return !is_server_secret(name)
+            && (!name_looks_secret(name)
+                || ALLOWED_SECRET_LOOKING_AH_VARS.iter().any(|(allowed, _)| *allowed == name));
+    }
+    ALLOWED_CHILD_ENV_VARS.contains(&name)
+        || ALLOWED_CHILD_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Give a blocking command that runs repository code (or code that may run
+/// it: Git hooks, a repository's finishing helper) only the allow-listed
+/// part of this process's environment ([`child_env_allowed`]), instead of
+/// all of it minus the known secrets ([`scrub_std`]): every variable this
+/// process has now that the allow-list refuses (a name that is not UTF-8
+/// too) is removed, each as its own removal. Call it before setting what
+/// the child is explicitly meant to have, which the allow-list does not
+/// limit.
+///
+/// It does not `env_clear`: after a clear, [`std::process::Command`] records
+/// no later `env_remove`, so [`command_is_scrubbed`], a site test's guard
+/// that a scrub is in place, could no longer see [`scrub_std`]'s removals.
+/// The removals are taken from the environment as it is when this is called:
+/// build the command and spawn it in one call, as the sites do, so that no
+/// variable set in between reaches the child.
+pub fn allow_list_std(command: &mut std::process::Command) {
+    for (name, _) in std::env::vars_os() {
+        if !child_env_allowed(&name) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// [`allow_list_std`]'s removals and [`scrub_std`]'s, as a list of names, for a
+/// launcher that builds its own command from a configuration's removals (the
+/// Manager's ACP agent: `ah_agents`' `AcpHostConfig::env_remove`). It lists
+/// every variable this process has now that [`child_env_allowed`] refuses (a
+/// name that is not UTF-8 too) and every server secret
+/// ([`server_secret_names`]), so the scrub still holds where
+/// [`take_at_server_start`] left the secrets in place. Like [`allow_list_std`],
+/// it reads the environment as it is now: take the list right before the
+/// launch.
+pub fn allow_list_removals() -> Vec<OsString> {
+    let mut names: Vec<OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| !child_env_allowed(name))
+        .collect();
+    for name in server_secret_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// A test's own switch, which guards nothing of a server's: a name with the
@@ -645,6 +789,127 @@ mod tests {
     use ah_process_output::ReliableOutput as _;
     use std::collections::BTreeSet;
     use std::path::Path;
+
+    /// Outside a server (no snapshot taken: [`TAKEN`] is unset), [`var`] and
+    /// [`var_os`] read the process environment as [`std::env::var`] does. A
+    /// CLI run or an agent launch that reads a server secret through them
+    /// (MiniMax Code's key, the AWS credential chain, `ah credentials aws`)
+    /// sees what the operator exported.
+    #[test]
+    #[serial_test::serial(env)]
+    fn outside_a_server_var_reads_the_environment() {
+        let name = "MCODE_PROVIDER_API_KEY";
+        assert!(
+            TAKEN.get().is_none(),
+            "premise: this process took no snapshot"
+        );
+        assert!(is_server_secret(name), "premise: {name} is a server secret");
+        let previous = std::env::var_os(name);
+        // SAFETY: `serial(env)`; restored below.
+        unsafe { std::env::set_var(name, "exported-by-the-operator") };
+        let (read, read_os) = (var(name), var_os(name));
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert_eq!(read.as_deref(), Ok("exported-by-the-operator"));
+        assert_eq!(
+            read_os.as_deref(),
+            Some(std::ffi::OsStr::new("exported-by-the-operator"))
+        );
+    }
+
+    /// [`allow_list_std`] removes a variable the allow-list refuses as its
+    /// own removal, visible in the built command, and leaves an allowed one
+    /// to be inherited. After an `env_clear` neither would show, and
+    /// [`command_is_scrubbed`] could not see [`scrub_std`]'s removals.
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_built_command_shows_each_refused_variable_as_removed() {
+        let refused = "HUB_HOST_ONLY_SETTING_7a3f";
+        let previous = std::env::var_os(refused);
+        // SAFETY: `serial(env)`; restored below.
+        unsafe { std::env::set_var(refused, "planted") };
+        let mut command = std::process::Command::new("true");
+        allow_list_std(&mut command);
+        scrub_std(&mut command);
+        // SAFETY: as above.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(refused, value),
+                None => std::env::remove_var(refused),
+            }
+        }
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(
+            envs.contains(&(std::ffi::OsStr::new(refused), None)),
+            "the refused variable is removed visibly: {envs:?}"
+        );
+        assert!(
+            !envs.iter().any(|(name, _)| *name == std::ffi::OsStr::new("PATH")),
+            "an allowed variable is left to be inherited: {envs:?}"
+        );
+        assert!(
+            command_is_scrubbed(&command),
+            "the scrub's removals still show"
+        );
+    }
+
+    /// The allow-list for children that run repository code: what `ah` and
+    /// `git` need passes, the server's secrets do not, and neither does an
+    /// `AH_*` name that only looks like a secret's (one added later, or one
+    /// [`CHILD_NEEDS_ENV_VARS`] lets through the scrub), nor any other name.
+    #[test]
+    fn the_allow_list_keeps_what_a_child_needs_and_nothing_secret_looking() {
+        let allowed = |name: &str| child_env_allowed(std::ffi::OsStr::new(name));
+        for name in [
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "LOCALE_ARCHIVE",
+            "TZDIR",
+            "XDG_RUNTIME_DIR",
+            "RUST_LOG",
+            "GIT_AUTHOR_NAME",
+            "GIT_COMMITTER_EMAIL",
+            "AH_HOME",
+            "AH_DAEMON_DB_PATH",
+            "AH_SNAPSHOT_PROVIDER",
+        ] {
+            assert!(allowed(name), "{name} reaches the child");
+        }
+        for name in [
+            "AH_VAULT_PASSPHRASE",
+            "AH_API_KEY_FILE",
+            "AH_API_KEYS_DIR",
+            "CREDENTIALS_DIRECTORY",
+            "AH_FUTURE_SECRET_TOKEN",
+            "AH_SIGNING_PRIVATE_PEM",
+            "AH_HUB_POSTGRES_URL_PASSWORD",
+            "RUNTIME_DIRECTORY",
+            "GIT_SSH_COMMAND",
+            "SOME_HOST_SETTING",
+        ] {
+            assert!(!allowed(name), "{name} stays out of the child");
+        }
+        // Each exact exception passes; any other look-alike, including one
+        // that only extends an exception's name, stays out.
+        for (name, _) in ALLOWED_SECRET_LOOKING_AH_VARS {
+            assert!(allowed(name), "{name} is allowed by its exact name");
+            assert!(!allowed(&format!("{name}_2")), "{name}_2 is not");
+        }
+        for (name, _) in CHILD_NEEDS_ENV_VARS {
+            let excepted =
+                ALLOWED_SECRET_LOOKING_AH_VARS.iter().any(|(allowed, _)| allowed == name);
+            if name.starts_with("AH_") && name_looks_secret(name) && !excepted {
+                assert!(!allowed(name), "{name} looks secret and stays out");
+            }
+        }
+    }
 
     /// Outside `AH_*`, a name looks secret when it has a secret word as a word,
     /// singular or plural, so `HOTKEY` and `KEYCHAIN` do not count there.

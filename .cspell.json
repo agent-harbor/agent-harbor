@@ -724,6 +724,7 @@
     "dentry",
     "denub",
     "depfile",
+    "depinfo",
     "Deque",
     "descheduled",
     "deserialize",
