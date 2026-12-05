@@ -938,9 +938,9 @@
       contract keeps them (a landed minor is never removed), and this
       milestone moves the monitor off them to RSF, keeping only
       =listPullRequestHeads= on the forge side.
-   3. *A host capability to read the model:* =repositories.read=, the
-      additive protocol minor after the one in effect when it lands (1.6 if
-      1.5 lands first), on the pattern of =sessions.read= (PF-AREQ4): an
+   3. *A host capability to read the model:* =repositories.read=, an
+      additive protocol minor (built as 1.7 and 1.8, see the decision), on
+      the pattern of =sessions.read= (PF-AREQ4): an
       explicit per-plugin grant ="capabilities": {"repositories": ["read"]}=,
       never bundled into =data.read=, answered by the daemon or server from
       its RSF store for the plugin's tenant only, refused to the shared tier.
@@ -957,7 +957,13 @@
       RSF-M2, fetching disabled), failed. The model stays on the machine
       (RSF-AREQ5): it goes to the local plugin host only, and the monitor
       keeps no =network= grant.
-      *Decided: approved as proposed, as protocol 1.6.*
+      *Decided: approved as proposed, as protocol 1.6.* Built by the RSF
+      owner as protocol 1.7 (=84a39f4194=, RSF-M3, 2026-11-30: =repositories/query=
+      and interest as =repositories/register=, not the proposed
+      =repositories/watch=) and 1.8 (=bd0cfc517b=, RSF-M4, 2026-12-02: branch
+      prefixes, =repositories/compare=, =repositories/changed=,
+      =ctx.repositories=); 1.6 had gone to the core providers. What remains
+      here is the monitor's side.
    4. *Which remotes the fetcher fetches for the monitor.* RSF fetches
       enrolled workspaces, known checkouts and consumer interests. The
       monitor's repositories (83 in the 2026-11-04 campaign) are mostly not
@@ -1007,9 +1013,9 @@
    the plugin bridge.
 
 *** Deliverables
-    - [ ] =repositories.read=: protocol minor (=PROTOCOL_MINOR= in =messages.rs= and =protocol.ts=), schema, goldens (=repositories_query=, =repositories_result=, =repositories_result_refused=, =repositories_changed=), a recorded freeze of the previous minor and an additive test over every recorded minor; the install prompt names the grant on its own.
-    - [ ] Server bridge (=crates/ah-rest-server/src/plugin_repositories.rs=): answers =repositories/query=, =repositories/compare= and =repositories/watch= from =RepositoryFetcher::state(org)= and =MirrorReader= for the plugin's tenant, re-checking the grant against the plugin's hello; forwards =RepositoryEvent=s for watched remotes as =repositories/changed=; =unavailable= when no fetcher runs.
-    - [ ] Host: the capability's API in the worker context (=ctx.repositories=), as =ctx.sessions=.
+    - [X] (landed with RSF-M3 and RSF-M4 as protocol 1.7 and 1.8, =84a39f4194=, =bd0cfc517b=) =repositories.read=: protocol minor (=PROTOCOL_MINOR= in =messages.rs= and =protocol.ts=), schema, goldens (=repositories_query=, =repositories_result=, =repositories_result_refused=, =repositories_changed=), a recorded freeze of the previous minor and an additive test over every recorded minor; the install prompt names the grant on its own.
+    - [X] (landed with RSF-M3 and RSF-M4; interest is =repositories/register=) Server bridge (=crates/ah-rest-server/src/plugin_repositories.rs=): answers =repositories/query=, =repositories/compare= and =repositories/watch= from =RepositoryFetcher::state(org)= and =MirrorReader= for the plugin's tenant, re-checking the grant against the plugin's hello; forwards =RepositoryEvent=s for watched remotes as =repositories/changed=; =unavailable= when no fetcher runs.
+    - [X] (landed with RSF-M4, =bd0cfc517b=) Host: the capability's API in the worker context (=ctx.repositories=), as =ctx.sessions=.
     - [ ] Monitor: =repo-state-reader.mjs= builds the Git half of the facts =phases.mjs= takes from =repositories.read=, =forge-reader.mjs= keeps only =listPullRequestHeads=; a =repositories/changed= for a watched repository's =dev=, =agents= or =agents-to-dev-*= refreshes that repository; the manifest declares =capabilities {sessions:[read], repositories:[read]}= and =consumes forge.provider 1.1=, no =network=, no secret. The phase of every repository is unchanged on the recorded campaign.
     - [ ] Plugins stay experimental and off by default (=experimental.plugins=).
 
@@ -1017,21 +1023,21 @@
     - spec: specs/Plugin-Framework.md
       sections: Authoritative requirements (a new PF-AREQ for repository state); V1 Contract Freeze; Manifest (capabilities); Plugin Protocol (repositories/query, repositories/compare, repositories/watch, repositories/changed); Trust and Security Model
       summary: repositories.read, an explicit per-plugin capability, as an additive protocol minor: read-only access to the Repository State Fetcher's model of the plugin's tenant (remote state, confirmed time, default branch and tip, branches by prefix, at most 1000), server-computed comparisons (ahead/behind, commits a base lacks, tip committer date) and change notifications; interest registration for the network URLs the plugin's own options name, capped per plugin; tenant-scoped, refused to the shared tier, unavailable where no fetcher runs. Model data goes to the local host only.
-      commits: none yet
+      commits: 84a39f4194, bd0cfc517b (RSF-M3, RSF-M4)
       approval: approved 2026-11-26 by operator (relayed by the promotions manager) (decisions 3, 4 and 5; per-tenant credentials on multi-tenant servers come with RSF-M2)
     - spec: specs/Repository-State-Fetcher.md
       sections: Consumers (a new "Plugins (repositories.read)" consumer); Which repositories (4. Consumer interest: a plugin's interest by URL)
       summary: The plugin capability as an RSF consumer: what it reads, that a plugin's interest registers remotes by network URL under consumer plugin-<id> with a time-to-live and a cap, and that it adds no upload path (RSF-AREQ5). Needs the RSF owner's agreement as well as the operator's.
-      commits: none yet
-      approval: approved 2026-11-26 by operator (relayed by the promotions manager) (decisions 3 and 4); RSF owner review pending
+      commits: 84a39f4194, bd0cfc517b (RSF-M3, RSF-M4)
+      approval: approved 2026-11-26 by operator (relayed by the promotions manager) (decisions 3 and 4); written by the RSF owner in RSF-M3 and RSF-M4 (approved 2026-11-30 and 2026-12-01, relayed by fm-mgr)
 *** Verification
-    - test_name: test_minor_repositories_read_is_additive_over_every_recorded_minor
+    - test_name: test_minor_1_8_is_additive_over_every_recorded_minor
       file: crates/ah-plugin-protocol/tests/x6_stabilization.rs
-      description: The new minor is additive over every recorded minor; its goldens are accepted by every recorded host mock; a host of the new minor requires requestId and an error code and accepts an unknown code.
+      description: (landed with RSF-M4, with test_minor_1_7_is_additive_over_every_recorded_minor from RSF-M3) The new minor is additive over every recorded minor; its goldens are accepted by every recorded host mock; a host of the new minor requires requestId and an error code and accepts an unknown code.
       status: pending
-    - test_name: plugin_repositories_query
-      file: crates/ah-rest-server/tests/plugin_repositories_query.rs
-      description: Over real local bare remotes fetched by the real fetcher: a granted plugin reads its tenant's remotes, branches by prefix and comparisons that equal git's own; a push to a watched branch reaches the plugin as repositories/changed once; another tenant's remote, an ungranted plugin, the shared tier, a local-path URL in watch and a 201st watched remote are refused; with the fetcher off every call answers unavailable.
+    - test_name: plugin_repositories_read
+      file: crates/ah-rest-server/tests/plugin_repositories_read.rs
+      description: (landed with RSF-M3 and RSF-M4) Over real local bare remotes fetched by the real fetcher: a granted plugin reads its tenant's remotes, branches by prefix and comparisons that equal git's own; a push to a watched branch reaches the plugin as repositories/changed once; another tenant's remote, an ungranted plugin, the shared tier, a local-path URL in watch and a 201st watched remote are refused; with the fetcher off every call answers unavailable.
       status: pending
     - test_name: promotion monitor phases from repository state
       file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
@@ -1047,7 +1053,7 @@
 *** Key Source Files
 
 *** Outstanding Tasks
-    - The RSF owner's answers to the coordination questions, and the RSF spec change's review.
+    - The coordination questions are answered by what RSF-M3 and RSF-M4 built (2026-11-30 to 2026-12-02): the plugin bridge wraps =RepositoryFetcher= in the server, interest by URL is =repositories/register= (=plugin-<id>=, at most 200), and comparisons are =MirrorReader::compare= in =ah-repository-fetcher=. Left: the monitor's side (=repo-state-reader.mjs=, the manifest grant, the two plugin-host tests).
 
 ** PMON-M5: Contributed by the agents-branch-workflow practice
    :PROPERTIES:
