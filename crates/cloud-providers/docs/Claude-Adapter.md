@@ -487,6 +487,7 @@ async fn test_claude_streaming() {
 - [ ] Yields Started event
 - [ ] Yields TextDelta events
 - [ ] Yields Completed event
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 
@@ -656,14 +657,10 @@ async fn test_claude_artifact_streaming() {
 
     let events: Vec<_> = stream.collect().await;
 
-    // Check for artifact events
-    let has_artifact_start = events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. }));
-    let has_artifact_delta = events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. }));
-
-    // Artifacts may or may not be generated
-    if has_artifact_start {
-        assert!(has_artifact_delta, "Should have artifact content");
-    }
+    // The prompt asks for an artifact, so the stream must carry one
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. })));
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. })));
+    assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactEnd { .. })));
 }
 ```
 

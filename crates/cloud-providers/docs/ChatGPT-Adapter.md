@@ -501,6 +501,7 @@ async fn test_chatgpt_streaming() {
 - [ ] Yields TextDelta events during generation
 - [ ] Yields Completed only for a finished new turn; Stopped or Failed otherwise
 - [ ] Stream can be collected into full response
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 

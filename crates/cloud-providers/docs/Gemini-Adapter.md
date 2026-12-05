@@ -271,6 +271,10 @@ async fn test_gemini_streaming() {
 }
 ```
 
+**Acceptance Criteria**:
+
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
+
 ---
 
 ### M-Gemini-6: Quality Mode Selection

@@ -261,6 +261,10 @@ async fn test_grok_streaming() {
 }
 ```
 
+**Acceptance Criteria**:
+
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
+
 ---
 
 ### M-Grok-6: Model Selection

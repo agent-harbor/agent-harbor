@@ -250,6 +250,28 @@ aws s3api put-bucket-lifecycle-configuration \
     --lifecycle-configuration file:///tmp/lifecycle.json
 ```
 
+The bucket holds every tenant's data, so it is reachable only by three
+identities, each with the least it needs:
+
+| Identity       | Used by                            | May                                                         |
+| -------------- | ---------------------------------- | ----------------------------------------------------------- |
+| Backup writer  | The backup CronJobs, WAL archiving | `s3:PutObject` and `s3:ListBucket` on the backup prefix     |
+| Restore reader | Restores and restore tests         | `s3:GetObject` and `s3:ListBucket` on the backup prefix     |
+| Bucket admin   | A person, for exceptional deletion | Deleting objects and versions; changing the bucket's policy |
+
+- The writer cannot delete a backup: retention of uploaded backups is the
+  lifecycle rule above, and `pg-backup.sh --retention-days` removes only
+  local backups. A leaked writer or application credential can add objects;
+  overwriting one leaves the earlier backup as a noncurrent version, which
+  the lifecycle rule keeps for its `NoncurrentDays`.
+- Restore tests run with the restore reader, never with the writer, so a
+  passing restore test also shows the backups are readable without the
+  writer's credentials.
+- The bucket blocks public access (`aws s3api put-public-access-block` with
+  all four settings on), and its policy refuses requests that are not over
+  TLS.
+- The admin identity's credentials are not given to any workload.
+
 ### 5. Update PostgreSQL ConfigMap for WAL Archiving
 
 ```bash
@@ -399,10 +421,10 @@ Create a cron job on the host:
 crontab -e
 
 # Add daily backup at 2 AM
-0 2 * * * cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 2 * * * cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 
 # Add weekly tenant backup on Sunday at 3 AM
-0 3 * * 0 cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 3 * * 0 cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 ```
 
 Or use systemd timers:
@@ -416,17 +438,22 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/path/to/agent-harbor/fleets/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
+ExecStart=/path/to/agent-harbor/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
 User=postgres
 Environment="PGHOST=localhost"
 Environment="PGPORT=5432"
 Environment="PGDATABASE=agent_harbor"
-Environment="PGUSER=agent_harbor"
-Environment="PGPASSWORD=agent_harbor_dev"
-Environment="AWS_S3_BUCKET=s3://agent-harbor-backups"
+# PGUSER=backup_user, PGPASSWORD, AWS_S3_BUCKET and the backup writer's
+# AWS identity (AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+EnvironmentFile=/etc/agent-harbor/postgres-backup.env
 StandardOutput=journal
 StandardError=journal
 EOF
+
+# The credentials file is readable by root only; systemd reads it before
+# dropping to User=. Create backup_user as step 3 of the Kubernetes setup does.
+sudo install -d -m 0755 /etc/agent-harbor
+sudo install -m 0600 -o root -g root /dev/null /etc/agent-harbor/postgres-backup.env
 
 # Create timer
 sudo tee /etc/systemd/system/postgres-backup.timer <<EOF
