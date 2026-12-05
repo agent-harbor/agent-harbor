@@ -3819,7 +3819,7 @@ was given, and so it does not schedule evaluations.
     the item, so nothing the Manager decides afterwards is delivered. The
     stop action ends the Manager's claim and evaluation the same way, and
     the item stays with the operator.
-    ☐ Proposed, approval pending (FM25, 2026-11-28):
+    _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
     - The send takes the session's items for the operator before it is
       delivered, for one `manager.claim-lifetime`; the stop takes the one
       item until its wait ends. Meanwhile a Manager's claim is refused,
