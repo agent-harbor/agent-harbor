@@ -1436,11 +1436,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // migrating them until it commits, right before it serves: until then a
     // failure runs the previous build again, which must find its database as
     // it left it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over
-    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps run
-    // against the schema as the previous build left it (a step a new
-    // migration breaks fails, and the previous build runs); the REST server
-    // serves only after `database_ready`, as the accept loops start only
-    // after the commit.
+    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps
+    // before the commit run against the schema as the previous build left
+    // it, so a step that reads or writes the rows of a table a migration may
+    // change runs at the commit instead, right after the held-back migrations
+    // are applied: the start-up reconciliation of the persisted sessions. The
+    // REST server serves only after `database_ready`, as the accept loops
+    // start only after the commit.
+    // Test hook of the in-place hand-over: while the named file exists, this
+    // daemon's opens hold back pending migrations, standing in for a previous
+    // build that does not know them (`TEST_HOLD_MIGRATIONS_ENV`).
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os(ah_server::exec_handover::TEST_HOLD_MIGRATIONS_ENV) {
+        ah_local_db::connection::deferred_migrations::hold_while_file_exists(PathBuf::from(path));
+    }
     let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
     {
         ah_local_db::connection::deferred_migrations::defer();
@@ -2070,6 +2079,18 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut supervised_launch_gate: Option<
         std::sync::Arc<ah_server::supervised_launch::SupervisedLaunchGate>,
     > = None;
+    // The start-up reconciliation of the persisted sessions, when the image
+    // started as the new build of an in-place hand-over must run it after its
+    // commit (it is then run right after the held-back migrations are applied).
+    let mut session_reconciliation_after_commit: Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<StartupSessionReconciliation>> + Send>,
+        >,
+    > = None;
+    // What the start-up reconciliation decided, once it ran (before the REST
+    // stack is built on a fresh start, at the commit in the image started as
+    // the new build of an in-place hand-over); `None` when it did not run.
+    let mut startup_sessions: Option<StartupSessionReconciliation> = None;
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -2247,68 +2268,42 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // so it runs on every start; it never fails the daemon.
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
-        startup.step("marking stale persisted sessions interrupted");
-        if let Some(live_runners) = startup_reconciliation.as_ref() {
-            let db_url = hub_database.redacted_url();
-            let db = hub_database.open().await.with_context(|| {
-                format!("opening daemon DB for session reconciliation at {db_url}")
-            })?;
-            let ended_at = Utc::now().to_rfc3339();
-            let (failed_vm_sessions, stopped_sessions) = {
-                let tenant = ah_local_db::TenantContext::default();
-                let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
-                // First, a `running` row whose event log says the session
-                // ended (a server stopped between the two writes) takes that
-                // end, so the marking below does not make a finished session
-                // Dormant (`ah_rest_server::startup_reconciliation`).
-                let settled_sessions =
-                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
-                        db.pool(),
-                        &tenant,
+        if let Some(live_runners) = startup_reconciliation.clone() {
+            // A row whose recording still awaits its recorder is left to the
+            // recording aggregator's grace-aware reconciliation, which stops
+            // it only if no recorder returns and adopts it if one does
+            // (Auto-Daemonization.md § Foreground reconnection).
+            let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                recordings_dir
+                    .clone()
+                    .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+            });
+            if database_ready_init.is_some() {
+                // The image started as the new build of an in-place hand-over
+                // still has the previous build's schema here: the reconciliation
+                // reads and writes `sessions`, so it runs once the commit has
+                // applied the migrations held back (`specs/Daemon-Hot-Upgrades.md`
+                // § "In-place hand-over (macOS)", step 6, "The database"). Run
+                // here, a build that changes that table (FES-M2's
+                // `origin_front_end`) could never be handed over in place.
+                let hub_database = hub_database.clone();
+                session_reconciliation_after_commit = Some(Box::pin(async move {
+                    reconcile_persisted_sessions_at_startup(
+                        &hub_database,
+                        &live_runners,
+                        aggregated_recordings.as_deref(),
                     )
                     .await
-                    .context("settling persisted running sessions whose event logs ended")?;
-                if settled_sessions > 0 {
-                    info!(
-                        settled_sessions,
-                        "settled persisted running sessions whose event logs had ended"
-                    );
-                }
-                let failed_vm_sessions = session_store
-                    .mark_active_vm_sessions_failed(&ended_at)
-                    .await
-                    .context("marking stale persisted VM sessions failed")?;
-                // A row whose recording still awaits its recorder is left to
-                // the recording aggregator's grace-aware reconciliation, which
-                // stops it only if no recorder returns and adopts it if one
-                // does (Auto-Daemonization.md § Foreground reconnection).
-                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
-                    recordings_dir
-                        .clone()
-                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
-                });
-                let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
-                    db.pool(),
-                    &tenant,
-                    aggregated_recordings.as_deref(),
-                    &live_runners.sessions(),
-                    &ended_at,
-                )
-                .await?;
-                (failed_vm_sessions, stopped_sessions)
-            };
-            reconcile_startup_image_artifacts(&db).await;
-            db.close().await;
-            if failed_vm_sessions > 0 {
-                info!(
-                    failed_vm_sessions,
-                    "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
-                );
-            }
-            if stopped_sessions > 0 {
-                info!(
-                    stopped_sessions,
-                    "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+                }));
+            } else {
+                startup.step("marking stale persisted sessions interrupted");
+                startup_sessions = Some(
+                    reconcile_persisted_sessions_at_startup(
+                        &hub_database,
+                        &live_runners,
+                        aggregated_recordings.as_deref(),
+                    )
+                    .await?,
                 );
             }
         }
@@ -2398,6 +2393,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
             manager_event_forks: manager.event_forks,
+            // `manager.acting-lifetime` and `manager.acting-bias`, applied to
+            // the Manager's setup when the scheduler starts; none when the
+            // host sets neither.
+            manager_schedule: (!manager.schedule.is_empty()).then(|| Box::new(manager.schedule)),
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -4294,7 +4293,25 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         ah_local_db::connection::deferred_migrations::apply()
             .await
             .context("applying the database migrations deferred until the hand-over committed")?;
+        if let Some(reconciliation) = session_reconciliation_after_commit.take() {
+            startup.step("marking stale persisted sessions interrupted (after the commit)");
+            startup_sessions = Some(reconciliation.await?);
+        }
         init.set(());
+    }
+
+    // The sessions the start-up's database pass interrupted are marked in
+    // their recordings as the start's own interruption, so a recorder that
+    // registers for one later revives it (`specs/Auto-Daemonization.md`
+    // § Adoption, steps 1 and 3; G7). Before the accept loops start, so no
+    // recorder registers between the pass and its mark.
+    if let (Some(sessions), Some(aggregator)) =
+        (startup_sessions.as_ref(), shutdown_aggregator.as_ref())
+    {
+        if !sessions.interrupted.is_empty() {
+            startup.step("marking the start's interruptions in the sessions' recordings");
+            aggregator.0.mark_sessions_interrupted_by_startup(&sessions.interrupted).await;
+        }
     }
 
     startup.step("spawning the accept loop and publishing the PID file");
@@ -5299,13 +5316,151 @@ fn autostart_self_heal_targets_this_daemon(
 /// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
 /// Returns how many it marked.
+/// The start-up reconciliation of the sessions a previous daemon left in the
+/// database: a `running` row whose event log says the session ended takes
+/// that end, active VM sessions are marked failed, the other running rows
+/// are marked interrupted unless their runner lives (`live_runners`) or their
+/// recording awaits its recorder (`aggregated_recordings`), and the image
+/// artifacts are reconciled. It reads and writes `sessions`, so it needs the
+/// schema of this build: a fresh start runs it after its open migrated the
+/// database, the new build of an in-place hand-over after its commit.
+async fn reconcile_persisted_sessions_at_startup(
+    hub_database: &super::hub_database::HubDatabase,
+    live_runners: &LiveRunners,
+    aggregated_recordings: Option<&Path>,
+) -> Result<StartupSessionReconciliation> {
+    let db_url = hub_database.redacted_url();
+    let db = hub_database
+        .open()
+        .await
+        .with_context(|| format!("opening daemon DB for session reconciliation at {db_url}"))?;
+    // When this reconciliation began: a row started after it is not one a
+    // previous daemon left (G7), and no end it writes precedes it.
+    let ended_at = Utc::now().to_rfc3339();
+    let (failed_vm_sessions, stopped_sessions, outcome) = {
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        // Undo what an earlier start got wrong before judging again (G7): a
+        // row it interrupted with an end before its start, and a row it
+        // interrupted although the session's runner or agent lives.
+        let reopened = session_store
+            .reopen_sessions_interrupted_before_they_started()
+            .await
+            .context("reopening sessions interrupted before they started")?;
+        if !reopened.is_empty() {
+            info!(
+                ?reopened,
+                "reopened sessions an earlier start had interrupted before they started; judging them again"
+            );
+        }
+        let live_runner_sessions = live_runners.sessions();
+        let mut revived = Vec::new();
+        for row in session_store
+            .list_by_status("interrupted")
+            .await
+            .context("listing interrupted sessions")?
+        {
+            if (live_runner_sessions.contains(&row.id)
+                || ah_server::session_adoption::agent_process_lives(row.pid_agent, &row.started_at))
+                && session_store
+                    .revive_interrupted_session(&row.id)
+                    .await
+                    .context("reviving an interrupted session whose runner or agent lives")?
+            {
+                revived.push(row.id);
+            }
+        }
+        if !revived.is_empty() {
+            info!(
+                ?revived,
+                "revived interrupted sessions whose runner or agent lives"
+            );
+        }
+        // First, a `running` row whose event log says the session ended (a
+        // server stopped between the two writes) takes that end, so the
+        // marking below does not make a finished session Dormant
+        // (`ah_rest_server::startup_reconciliation`).
+        let settled_sessions =
+            ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                db.pool(),
+                &tenant,
+            )
+            .await
+            .context("settling persisted running sessions whose event logs ended")?;
+        if settled_sessions > 0 {
+            info!(
+                settled_sessions,
+                "settled persisted running sessions whose event logs had ended"
+            );
+        }
+        let failed_vm_sessions = session_store
+            .mark_active_vm_sessions_failed(&ended_at)
+            .await
+            .context("marking stale persisted VM sessions failed")?;
+        let interrupted = mark_stale_persisted_running_sessions_interrupted(
+            db.pool(),
+            &tenant,
+            aggregated_recordings,
+            &live_runner_sessions,
+            &ended_at,
+        )
+        .await?;
+        let mut left_running: Vec<String> = session_store
+            .list_by_status("running")
+            .await
+            .context("listing the sessions the start-up reconciliation left running")?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        left_running.sort();
+        let stopped_sessions = interrupted.len() as u64;
+        (
+            failed_vm_sessions,
+            stopped_sessions,
+            StartupSessionReconciliation {
+                left_running,
+                interrupted,
+            },
+        )
+    };
+    reconcile_startup_image_artifacts(&db).await;
+    db.close().await;
+    if failed_vm_sessions > 0 {
+        info!(
+            failed_vm_sessions,
+            "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
+        );
+    }
+    if stopped_sessions > 0 {
+        info!(
+            stopped_sessions,
+            "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+        );
+    }
+    Ok(outcome)
+}
+
+/// What the start-up reconciliation of the persisted sessions decided
+/// ([`reconcile_persisted_sessions_at_startup`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StartupSessionReconciliation {
+    /// The sessions it left `running`, in id order: those whose runner or
+    /// agent lives, whose recording awaits its recorder, direct sessions, and
+    /// those started after it began.
+    pub(crate) left_running: Vec<String>,
+    /// The sessions it interrupted, in id order. Their recordings are marked
+    /// as the start's own interruption once the recording aggregator runs
+    /// (`RecordingAggregator::mark_sessions_interrupted_by_startup`).
+    pub(crate) interrupted: Vec<String>,
+}
+
 async fn mark_stale_persisted_running_sessions_interrupted(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
     live_runner_sessions: &HashSet<String>,
     ended_at: &str,
-) -> Result<u64> {
+) -> Result<Vec<String>> {
     let stopped = ah_server::session_adoption::interrupt_persisted_running_sessions(
         pool,
         tenant,
@@ -5324,7 +5479,7 @@ async fn mark_stale_persisted_running_sessions_interrupted(
             "marked a stale persisted session interrupted"
         );
     }
-    Ok(stopped.len() as u64)
+    Ok(stopped)
 }
 
 #[cfg(test)]

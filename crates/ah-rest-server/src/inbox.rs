@@ -172,6 +172,31 @@ pub struct Waiting {
     /// of the pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<ah_rest_api_contract::BudgetPauseState>,
+    /// For an ended turn, the agent's last message of the turn (its thinking
+    /// left out), bounded to [`LAST_MESSAGE_MAX_CHARS`]: the inbox page's
+    /// ended-turn card shows it (`lastMessage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+}
+
+/// Whether `thought` is the agent's thinking, not a message it said (the
+/// marker the session-file reader gives thinking, as the session index reads
+/// it).
+fn is_thinking(thought: &ah_rest_api_contract::SessionThoughtEvent) -> bool {
+    thought.reasoning.as_deref() == Some(b"session-file:thinking".as_slice())
+}
+
+/// How many characters of the agent's last message an ended turn keeps.
+pub const LAST_MESSAGE_MAX_CHARS: usize = 2000;
+
+/// `text` bounded to [`LAST_MESSAGE_MAX_CHARS`] characters, with `…` where
+/// it was cut.
+fn bounded_message(text: &str) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(LAST_MESSAGE_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
 }
 
 impl Waiting {
@@ -260,6 +285,11 @@ pub struct WaitFold {
     /// this one fold, so they agree on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<String>,
+    /// The agent's last message of the current turn (its thinking left out),
+    /// bounded: user input or a resume starts a new turn and clears it. An
+    /// ended turn's wait takes it as its `last_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_message: Option<String>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -403,6 +433,8 @@ impl WaitFold {
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
+            // The agent's message, which an ended turn carries.
+            SessionEvent::Thought(thought) => !is_thinking(thought),
             SessionEvent::Status(status) => status.status.is_terminal(),
             SessionEvent::SessionActivityObservation(observation) => {
                 observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
@@ -440,6 +472,26 @@ impl WaitFold {
 
     /// Apply one event.
     pub fn apply(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::Thought(thought) if !is_thinking(thought) => {
+                let said = bounded_message(&String::from_utf8_lossy(&thought.thought));
+                if !said.is_empty() {
+                    // The agent's final message can be recorded after the
+                    // stop hook's park (the session-file tailer is behind it):
+                    // an open ended turn takes it too.
+                    if let Some(waiting) = self.waiting.as_mut() {
+                        if waiting.kind == ah_inbox::InboxItemKind::EndedTurn {
+                            waiting.last_message = Some(said.clone());
+                        }
+                    }
+                    self.turn_message = Some(said);
+                }
+            }
+            SessionEvent::UserInput(_) | SessionEvent::SessionResumed(_) => {
+                self.turn_message = None
+            }
+            _ => {}
+        }
         self.apply_wait(event);
         let request = match event {
             SessionEvent::SessionAwaitingInput(wait) => Some(&wait.request),
@@ -612,6 +664,7 @@ impl WaitFold {
                     question: None,
                     request_id: None,
                     budget: Some(trip.budget_pause()),
+                    last_message: None,
                 })
             }
         }
@@ -631,16 +684,24 @@ impl WaitFold {
         else {
             return;
         };
+        // Every wait that names a request carries it, so a card or a
+        // scheduler can answer the request it shows (Inbox-Prioritization,
+        // "What an item carries for the Manager", `requestId`).
         let request = match event {
             SessionEvent::SessionAwaitingInput(park) => park.request.as_slice(),
             SessionEvent::AgentQuestion(question) => question.request.as_slice(),
+            SessionEvent::LoginRequired(login) => login.request.as_slice(),
+            SessionEvent::ApprovalRequired(approval) => approval.request.as_slice(),
             _ => &[],
         };
         let request_id =
             (!request.is_empty()).then(|| String::from_utf8_lossy(request).into_owned());
         match &mut self.waiting {
             Some(waiting) => {
-                if request_id.is_some() {
+                // A park as specific as the wait, or more, names its request:
+                // a question that arrives while a login is pending leaves the
+                // login's request on the login item.
+                if request_id.is_some() && specificity(kind) >= specificity(waiting.kind) {
                     waiting.request_id = request_id;
                 }
                 // The earliest report starts the wait, whichever arrives
@@ -653,6 +714,9 @@ impl WaitFold {
                 if question.is_some() {
                     waiting.question = question;
                 }
+                if self.turn_message.is_some() {
+                    waiting.last_message = self.turn_message.clone();
+                }
             }
             None => {
                 self.waiting = Some(Waiting {
@@ -661,6 +725,7 @@ impl WaitFold {
                     question,
                     request_id,
                     budget: None,
+                    last_message: self.turn_message.clone(),
                 })
             }
         }
@@ -883,7 +948,7 @@ impl SessionEventObserver for InboxTracker {
         // not freeze at its first read. A server that reads the rows hydrates
         // nothing here, so it keeps nothing.
         let rows = self.rows.load(std::sync::atomic::Ordering::SeqCst)
-            && !matches!(event, SessionEvent::ToolUse(_));
+            && !matches!(event, SessionEvent::ToolUse(_) | SessionEvent::Thought(_));
         let mut sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
         let changed = match sessions.get_mut(session_id) {
             Some(tracked) if tracked.hydrated => {
@@ -1130,6 +1195,8 @@ struct ItemContext {
     security: Option<ah_rest_api_contract::InboxSecurityApproval>,
     /// The AREQ of an AREQ approval.
     areq: Option<ah_rest_api_contract::InboxAreqApproval>,
+    /// An ended turn's last agent message.
+    last_message: Option<String>,
 }
 
 /// An item that is not a session's own wait, listed beside it on one of the
@@ -1826,6 +1893,9 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: None,
                 areq: None,
+                last_message: (waiting.kind == ah_inbox::InboxItemKind::EndedTurn)
+                    .then_some(waiting.last_message)
+                    .flatten(),
             },
         );
     }
@@ -1888,6 +1958,7 @@ async fn rank_waiting_sessions(
                 budget: None,
                 security: item.security,
                 areq: item.areq,
+                last_message: None,
             },
         );
     }
@@ -1969,6 +2040,7 @@ fn budget_item(
         manager: None,
         security: None,
         areq: None,
+        last_message: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -2107,7 +2179,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         security: context.security,
         areq: context.areq,
         command: None,
-        last_message: None,
+        last_message: context.last_message,
         manager_disposition: None,
     }
 }
