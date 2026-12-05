@@ -3304,9 +3304,39 @@ loop's decision point and an agentic campaign manager all claim here.
       refuses (above).
 
     An agent session, which holds only the first two, can therefore neither
-    take a scheduler's claim nor deliver a decision, on any server. A `smart`
-    loop's decision point and an agentic campaign manager claim under their
-    own session ids, as described above.
+    take a scheduler's claim nor deliver a decision, on any server.
+
+    <a id="a-manager-sessions-own-claim"></a>**A Manager session's own claim**
+    (☐ Proposed, approval pending: the operator's direction of 2026-12-06,
+    relayed by fm-mgr, "Most likely the answer is that the manager can do
+    most things a normal session can do"). A Manager session claims, renews
+    and releases an item with its own credential, the Manager token of
+    § A Manager's credential and the session's consent (an owner JWT with the
+    signed claim naming the Manager session), as a scheduler does with its
+    fleet connection's:
+    - The claim is recorded under the Manager session's id, which this server
+      takes from the token's signed claim. A body `claimant`, or a release's
+      `claimant` query, that is absent or names that id is taken as it; one
+      that names any other claimant, an `evaluation-scheduler:` key included,
+      is refused with `403`. So a Manager session never takes, renews or
+      releases a claim as a scheduler or as another session.
+    - The item must be in the inbox the token sees (its tenant, as for any
+      credential), else `404`, and its session must have consented to the act
+      the item asks for: `questions` for a question, `permissions` for a held
+      permission gate, `all` for either (its `manager` block, read as
+      § A Manager's credential and the session's consent reads it). Otherwise
+      the claim is refused with `403`, naming consent, as the scheduler takes
+      no claim on an item outside the session's consent. A release needs no
+      consent.
+    - A direct session's item is claimed and released at its origin, as for
+      any caller (below).
+    - A Manager token never calls § Deliver a Manager decision: the Manager
+      session answers through the consent-guarded routes it answers with.
+
+    Every other session credential stays refused, as above. A `smart` loop's
+    decision point and an agentic campaign manager claim this way, under
+    their own session ids, when they run as Manager sessions; any other
+    session takes no claim.
 
     **Decided: option (a)** _Approved 2026-11-26 by ZK (B36)._ The fleet connection's credential is the user's own: the
     `ah` CLI resolves the same token or key for `--server <name>`, so this
@@ -7356,6 +7386,10 @@ router is refused until it is listed. The allowlist
   fm-mgr): a briefing is a message the receiving session may ignore (B33), unlike a prompt,
   which it acts on and which stays consent-guarded. The handler's own tenant check still
   answers `404` for another tenant's session.
+- the Manager session's own claim: `POST` and `DELETE /inbox/items/{itemId}/claim`, under
+  the Manager session's id and only on an item whose session consented to its act
+  (☐ Proposed, approval pending: the operator's direction of 2026-12-06, relayed by fm-mgr;
+  [Claim an inbox item → A Manager session's own claim](#a-manager-sessions-own-claim)).
 
 A JSON answer to a Manager token has every `apiKey` and `api_key` field replaced with
 `[redacted]` (an LLM provider key a launch carried is otherwise returned by the session
@@ -7365,7 +7399,7 @@ Not allowed, among everything else: the `/terminal` and
 `/pty` WebSockets (they type into a session), suggestion approval, stop, pause, resume,
 delete, branch, switch-os, model, continuations, shares and participants,
 `/approval-requests/{id}/decision`, `/areqs/{key}/approve` and `/reject`, conversation
-dispatch and proposal decisions, inbox claim, endpoint-approval decisions, and every read
+dispatch and proposal decisions, a Manager decision's delivery, endpoint-approval decisions, and every read
 that returns a secret or a credential (credentials, vault, LLM proxy tokens, enrollment
 and bootstrap tokens) or a session's content (files, diffs, logs, recording, LLM traffic,
 shares). `ah inbox answer` and `ah inbox approve` (FM-AREQ54, approved 2026-11-26) add no route: both use
