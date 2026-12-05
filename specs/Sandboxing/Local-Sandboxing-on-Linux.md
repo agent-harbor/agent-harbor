@@ -191,10 +191,11 @@ An overlay that would contain the workspace or a `--mount-rw` path is skipped (i
 
 Dynamic mode keeps the host view writable where DAC allows (interactive agent sessions write their own state under `$HOME`), applies `readonly-paths` (by default `/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`), and leaves write gating to the supervisor (§5.3). It hides host session IPC and the root‑run daemons and seals Agent Harbor's endpoint directories exactly as static mode does (above).
 
-#### 5.4.2 Host endpoints carried into a sandbox `[status:proposed]`
+#### 5.4.2 Host endpoints carried into a sandbox `[status:approved]`
 
-> Proposed 2026-12-01, restated 2026-12-04 as a generic mechanism. Not yet
-> approved. Verified by experiment on 2026-12-01 with an identity-mapped user
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-01, restated 2026-12-04 as a generic
+> mechanism. Verified by experiment on 2026-12-01 with an identity-mapped user
 > namespace, a private `/run` and the `runquota` preset's settings
 > (runquota 0.1.3). A client inside the namespace leased through the carried
 > socket, and the daemon recorded `foreign_pid_namespace = true` with the
@@ -582,7 +583,7 @@ whose directory check reads `RUNQUOTA_ENDPOINT_OWNER_UID` and
   and kill thresholds. Explicit `io.max` policy currently fails closed until
   its production wiring is implemented.
 
-- **With a delegated cgroup subtree (§5.4.2)** `[status:proposed]`. A host
+- **With a delegated cgroup subtree (§5.4.2)** `[status:approved]`. A host
   integration that sets `delegate-cgroup = "<name>"` gives its service's
   clients a subtree in which they size work themselves, for example a
   resource governor that grants a tree a CPU width. A tree placed there must

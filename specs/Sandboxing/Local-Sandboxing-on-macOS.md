@@ -643,8 +643,9 @@ To avoid requiring `sudo` for every sandbox invocation, Agent Harbor uses a priv
 
 - Expose live metrics to the supervisor for observability.
 
-- **Host endpoints carried into a sandbox** `[status:proposed]` (proposed
-  2026-12-01, restated 2026-12-04 as a generic mechanism; not yet approved).
+- **Host endpoints carried into a sandbox** `[status:approved]` (approved
+  2026-12-06 by the operator; proposed 2026-12-01, restated 2026-12-04 as a
+  generic mechanism).
   For each host integration of the launch
   ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)),
   every Seatbelt profile admits a connect to **exactly that socket**, by its

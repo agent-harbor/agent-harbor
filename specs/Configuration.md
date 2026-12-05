@@ -5377,8 +5377,8 @@ Behavior:
 
 #### Sandbox host integrations
 
-`[status:proposed]` Proposed 2026-12-01, restated 2026-12-04 as a generic
-mechanism. Not yet approved.
+`[status:approved]` Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by rq-reform-mgr).
+Proposed 2026-12-01, restated 2026-12-04 as a generic mechanism.
 
 A **host integration** carries one host service into a sandbox: a resource
 governor, a build cache, a license server, any service a project's dev
@@ -5413,7 +5413,7 @@ env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_C
 ```
 
 - **`socket`** is the host socket that is carried in, and nothing else
-  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusproposed);
+  ([Local-Sandboxing-on-Linux § 5.4.2](Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusapproved);
   [Local-Sandboxing-on-macOS § 11](Sandboxing/Local-Sandboxing-on-macOS.md)).
 - **`directory`** and **`socket-name`** place it inside. The directory is
   created by the sandbox, owned by the workload and sealed.
@@ -5450,7 +5450,7 @@ env = { GOVERNOR_SOCKET = "{socket}", GOVERNOR_OWNER = "{uid}:{gid}", GOVERNOR_C
 hands the result to each job's launcher in its pinned environment, which a
 request cannot override: it is applied after the request's `env`, and a
 request may not name a variable a configured integration sets
-([Direct-Sandbox-Launch](REST-Service/Direct-Sandbox-Launch.md#host-integrations-in-a-sandbox-job-statusproposed)).
+([Direct-Sandbox-Launch](REST-Service/Direct-Sandbox-Launch.md#host-integrations-in-a-sandbox-job-statusapproved)).
 
 **Scope.** Every key of both tables is **daemon-wide**. Keys are read from
 the system and managed layers only, never from a user, workspace or database

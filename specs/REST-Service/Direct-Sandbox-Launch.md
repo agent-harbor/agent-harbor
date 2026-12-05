@@ -788,11 +788,12 @@ The tests:
   with `false`, `open("/dev/kvm")` fails in the job, and the same QEMU
   invocation exits non‑zero.
 
-### Host integrations in a sandbox job `[status:proposed]`
+### Host integrations in a sandbox job `[status:approved]`
 
-> Proposed 2026-12-01, for the deliverable that makes every Linux and macOS
-> CI runner a sandbox job; restated 2026-12-04 as a generic mechanism. Not yet
-> approved.
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-01, for the deliverable that makes every
+> Linux and macOS CI runner a sandbox job; restated 2026-12-04 as a generic
+> mechanism.
 
 A CI host may run a service that its jobs' builds should use: a resource
 governor that keeps the host busy without overcommitting its memory, a build
@@ -802,7 +803,7 @@ configures a host integration for sandbox jobs
 [Configuration](../Configuration.md#sandbox-host-integrations)). None is
 configured by default, and a job without one runs as before. The carrying
 rules are those of every `ah sandbox` launch
-([Local-Sandboxing-on-Linux § 5.4.2](../Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusproposed)).
+([Local-Sandboxing-on-Linux § 5.4.2](../Sandboxing/Local-Sandboxing-on-Linux.md#542-host-endpoints-carried-into-a-sandbox-statusapproved)).
 
 **Which endpoint.** Only the host's configuration names an integration, never
 a request. A request whose `env` names a variable that a configured
