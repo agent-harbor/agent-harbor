@@ -8850,9 +8850,8 @@ impl AgentStartArgs {
         // `--api-base-url` wins over every other target source
         // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
         // §3.5) names the server otherwise. Either way this launch is a thin
-        // REST client of that server. The one rule the launchers decide by
-        // too, so a recorded launch that its launcher ran here is not sent to
-        // the ambient server by the `ah agent start` it runs in-process.
+        // REST client of that server. The launchers decide by the same rule,
+        // which keeps a recorded launch here.
         crate::common_agent_flags::launch_server_target(self.no_record, self.server.as_deref())
     }
 
