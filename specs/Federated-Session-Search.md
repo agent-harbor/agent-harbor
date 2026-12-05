@@ -92,9 +92,9 @@ sequenceDiagram
             Daemon->>LocalScanner: Convert local native file -> AHR / SessionEvents on the fly
             Daemon-->>Dev: Render Session Viewer / Timeline
         else Session is Remote Native
-            Dev->>Daemon: ah session inspect <hit-remote-id>
-            Daemon->>Server: GET /api/v1/sessions/<hit-remote-id>/events
-            Server->>Exec: RPC StreamNativeSessionEvents(hit.path)
+            Dev->>Daemon: ah session inspect <hit.native_ref>
+            Daemon->>Server: GET /api/v1/native-sessions/<native_ref>/events
+            Server->>Exec: RPC StreamNativeSessionEvents(native_ref)
             Exec->>Exec: Convert native JSONL -> AHR / SessionEvents on the fly
             Exec-->>Server: Stream<SessionEvent>
             Server-->>Daemon: Stream<SessionEvent>
@@ -396,6 +396,7 @@ pub enum SessionSearchHit {
         origin_server: Option<String>,// None for local, Some("work-server") for remote
         node_hostname: String,
         native_file_path: String,
+        native_ref: Option<String>,   // a remote hit's inspection reference (§6); None for local
         working_directory: Option<String>,
         created_at: Option<DateTime<Utc>>,
         updated_at: DateTime<Utc>,
@@ -500,6 +501,27 @@ When a developer clicks or inspects an `agent_native` session hit, Agent Harbor 
                            ▼
                  [UI View / Timeline] (Fully populated!)
 ```
+
+### Addressing a remote native session
+
+A remote native session is not a recorded session, so it has no session id on
+the server and is never read through `/api/v1/sessions/{id}`. The server that
+forwards a remote `agent_native` hit gives it a `native_ref`: an opaque
+reference the server issues and keeps, naming the executor, the native store
+root the executor's scanner found the file under, the file, its size and
+modification time when the hit was made, and the caller and scope the search
+ran for. A reference expires with the search's result set.
+
+`GET /api/v1/native-sessions/{native_ref}/events` streams the session's
+converted events. The server authorizes every request again, as the caller the
+reference was issued to, against the scope the search was allowed (an unknown,
+expired or foreign reference is `404`), and calls `StreamNativeSessionEvents`
+with the reference's executor, root and file, never with a path a client sent.
+The executor reads the file only when it lies inside one of the native store
+roots of §4 after symbolic links are resolved, and answers
+`409 native-session-changed` when the file's size or modification time no
+longer match the reference, so the caller searches again rather than reading
+a transcript the hit did not describe.
 
 ### Conversion Mechanics & Existing Code Reuse
 

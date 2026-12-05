@@ -174,10 +174,10 @@
    :END:
 
 *** Deliverables
-    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads a target native session file on demand.
+    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads the native session file a `native_ref` names on demand, only inside the executor's approved native-store roots (symbolic links resolved), and answers `409 native-session-changed` when the file's size or modification time differ from the reference (spec §6 "Addressing a remote native session").
     - [ ] Dynamic conversion bridge: reuse existing `create_watcher_for_path` (`crates/ah-agents/src/session_watchers/`) and `events_to_timeline` (`crates/ah-cli/src/session_file_cmd.rs`) to produce standard `ObservedEvent` records without database persistence.
     - [ ] Serialize converted events into standard `SessionEvent` stream over QUIC stream to server.
-    - [ ] Wire `GET /api/v1/sessions/{id}/events` on `ah-server` to route to the executor when `{id}` corresponds to an `agent_native` session hit.
+    - [ ] Issue a `native_ref` for every forwarded remote `agent_native` hit and serve `GET /api/v1/native-sessions/{native_ref}/events` on `ah-server`, re-authorizing the caller against the search's scope on every request and routing to the reference's executor (spec §6 "Addressing a remote native session").
 
 *** Verification
     - test_name: test_on_the_fly_conversion_streams_session_events_for_native_claude_session
