@@ -3733,6 +3733,42 @@ local bug: recorded as
 for the operator's decision on switching keying on in release builds for
 Windows (the plan step 9 openers list, read-side).
 
+#### ECHD-AREQ1: Windows release keying is on; the Credential Manager reach stays open
+
+**Outcome.** `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is on for Windows release
+builds, alongside Linux, since 2026-12-01 (plan step 6,
+`cfg!(any(target_os = "linux", target_os = "windows"))`;
+`ah-local-db` `sds3_daemon_db_keying`
+`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
+
+**Rationale.** Keying protects `daemon.sqlite` at rest. The Credential
+Manager reach gap above is a read-time gap (a sandboxed process with the
+launcher's own token can call `CredReadW` directly and read back any
+credential the logon session holds, including a daemon key kept there), not
+an at-rest one: it does not get worse by turning keying on, and it is not
+made better by leaving every Windows `daemon.sqlite` plaintext indefinitely.
+Closing it (an AppContainer or restricted-token launch; see the issue below)
+is separate, still-open work.
+
+**Observation.** This decision does not close the gap above; the issue it is
+recorded in stays open. It also does not, by itself, change the conversion
+path a release daemon runs once keying is on
+(`Database::open_daemon_database`, decision 3b): an unused plaintext
+`daemon.sqlite` is converted to encrypted at the daemon's next start, with no
+escrow or backup step of its own, the same path Linux has run since
+2026-11-30. SDS30 is building the gate that path needs before it runs against
+real, already-deployed installs (an escrow check outside the directory,
+backup verification, a progress log) — the one-way door a prior incident
+went through on the hub (53 minutes down, no rollback) was exactly this
+conversion, unguarded. Until SDS30's gated conversion has landed, a new
+`daemon.sqlite` may start keyed, but an existing plaintext one must stay as
+it is; this Windows switch is built and tested (`sds3-win-keying`, eli-pc,
+2026-12-01) but is not promoted past `agents` before SDS30's gate lands, or
+together with it, never before.
+
+_Approved 2026-12-01 by ZK (switch Windows release keying on now; the
+Credential Manager reach stays open)._
+
 **Openers moved onto the keyed helpers.** Raw `sqlx` openers of the file now
 key through `daemon_db_key::keyed_sqlite_connect_options`: `ah agent
 monitor`'s queue pool and its endpoint fallback pool, the notification drain's
@@ -4056,11 +4092,12 @@ true in release builds only after these steps, each with its tests:
    an offline CLI command and a sandboxed agent's hooks, against one keyed
    file, with no opener refused. Built on Linux, 2026-11-26 (above): no
    opener refused.
-6. The switch: `keying_enabled` returns true in release builds on Linux.
-   macOS and Windows follow when SDS3's suites pass there (Outstanding
-   Tasks), each a separate change. The test hook stays for debug builds.
-   Built on Linux, 2026-11-30: `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is
-   `cfg!(target_os = "linux")`, tested by `ah-local-db`
+6. The switch: `keying_enabled` returns true in release builds on Linux and
+   Windows. macOS follows when SDS3's suite passes there (Outstanding
+   Tasks), a separate change. The test hook stays for debug builds.
+   Built on Linux, 2026-11-30, and Windows, 2026-12-01:
+   `RELEASE_BUILD_KEYS_DAEMON_DATABASE` is `cfg!(any(target_os = "linux",
+target_os = "windows"))`, tested by `ah-local-db`
    `sds3_daemon_db_keying`
    (`keying_follows_the_platform_in_release_builds_and_the_test_hook_in_debug_builds`).
    Until 2026-12-01 the first start of a release daemon after the update
