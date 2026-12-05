@@ -559,6 +559,14 @@ pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
             let first = question.lines().next().unwrap_or_default();
             lines.push(format!("    ? {first}"));
         }
+        // The session's consent to the Manager, when the item carries it
+        // (G4: the operator could not tell a consenting session's item apart).
+        if let Some(manager) = &item.manager {
+            lines.push(format!(
+                "    manager: {}",
+                crate::session_cmd::format_manager_consent(manager)
+            ));
+        }
     }
     lines
 }
@@ -692,6 +700,67 @@ mod tests {
         assert_eq!(json["kind"], BROWSER_HANDOFF_KIND);
         assert_eq!(json["session"]["id"], "session-1");
         assert!(!json.to_string().contains("visual_handoff_url"), "{json}");
+    }
+
+    /// G4 of the Bridge Manager step-0 smoke (2026-12-04): two waiting
+    /// questions, one from a session that consented to the Manager and one
+    /// from a session that did not, listed identically. An item that
+    /// carries its session's `manager` block (`InboxItem.manager`) gets an
+    /// indented `manager:` line after its question, in the words of `ah
+    /// session show`; an item without one (no consent, or a fleet item a
+    /// hub's inbox does not annotate) gets none.
+    ///
+    /// Fails if the consenting item has no line or a wrong one, or the other
+    /// item gets one.
+    #[test]
+    fn a_consenting_sessions_item_says_what_the_manager_may_answer() {
+        use ah_rest_api_contract::{InboxSessionSummary, ManagerRequest};
+        let item = |id: &str, position: u32, manager: Option<ManagerRequest>| InboxItem {
+            id: id.to_string(),
+            kind: InboxItemKind::BlockedQuestion,
+            session: InboxSessionSummary {
+                id: format!("session-{id}"),
+                title: Some("a worker".to_string()),
+                host: None,
+                agent: ah_domain_types::AgentSoftware::Claude,
+                status: ah_rest_api_contract::SessionStatus::Running,
+                handle: None,
+                label: String::new(),
+            },
+            priority: ah_domain_types::SessionPriority::Normal,
+            effective_priority: ah_domain_types::SessionPriority::Normal,
+            boost: None,
+            position,
+            explanation: "Normal priority".to_string(),
+            entered_at: chrono::Utc::now(),
+            question: Some("Which color?".to_string()),
+            cache_warmth: None,
+            budget: None,
+            server: None,
+            request_id: None,
+            manager,
+            manager_role: None,
+            manager_composing: None,
+            security: None,
+            areq: None,
+            command: None,
+            last_message: None,
+            manager_disposition: None,
+        };
+        let consenting = item(
+            "a",
+            1,
+            Some(ManagerRequest {
+                auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+                ..ManagerRequest::default()
+            }),
+        );
+        let lines = list_lines(&[consenting, item("b", 2, None)]);
+        assert_eq!(lines.len(), 5, "{lines:#?}");
+        assert_eq!(lines[1], "    ? Which color?", "{lines:#?}");
+        assert_eq!(lines[2], "    manager: may answer questions", "{lines:#?}");
+        assert!(lines[3].contains("session-b"), "{lines:#?}");
+        assert_eq!(lines[4], "    ? Which color?", "{lines:#?}");
     }
 
     #[test]

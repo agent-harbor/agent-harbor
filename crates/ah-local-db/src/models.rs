@@ -1698,6 +1698,18 @@ impl<'a> RuntimeStore<'a> {
     }
 }
 
+/// The ids of the sessions this server deleted and recorded
+/// ([`SessionStore::delete_and_record`]): what a single-user server loads when
+/// it starts, so a deleted session stays deleted across restarts.
+pub async fn recorded_session_deletions(
+    pool: &sqlx::AnyPool,
+) -> crate::Result<std::collections::HashSet<String>> {
+    let rows = sqlx::query("SELECT session_id FROM session_deletions").fetch_all(pool).await?;
+    rows.iter()
+        .map(|row| Ok(sqlx::Row::try_get::<String, _>(row, "session_id")?))
+        .collect()
+}
+
 /// Database operations for sessions.
 ///
 /// All operations are automatically scoped to the tenant specified in TenantContext.
@@ -3595,6 +3607,21 @@ impl SessionStore {
     /// session that was never placed enqueues nothing, and a delete that
     /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, false).await
+    }
+
+    /// [`Self::delete`], and record the deletion in `session_deletions` in
+    /// the same transaction: a single-user server's durable record that the
+    /// session was deleted, which it reads back when it starts
+    /// ([`recorded_session_deletions`]), so leftover material (a late event,
+    /// a snapshot record) never finds the session again and a re-registration
+    /// is refused. Only a server that keeps the table calls it (no hosted
+    /// login holds authority on it).
+    pub async fn delete_and_record(&self, session_id: &str) -> crate::Result<()> {
+        self.delete_session_row(session_id, true).await
+    }
+
+    async fn delete_session_row(&self, session_id: &str, record: bool) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
         let inspection = self
@@ -3640,14 +3667,32 @@ impl SessionStore {
         // session back on a server with no recordings directory to mark the
         // deletion in
         // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
-        if deleted > 0 {
+        // A server that records deletions (a single-user one, one
+        // organization) also deletes and records a session it holds only by
+        // its events, which no row names; otherwise only a session whose row
+        // this tenant deleted loses its events, as a delete by id alone could
+        // reach another organization's.
+        if deleted > 0 || record {
             let sql = portable_conn(
                 tx.as_mut(),
                 "DELETE FROM session_events WHERE session_id = ?",
             );
             sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+            if record {
+                let sql = portable_conn(
+                    tx.as_mut(),
+                    "INSERT INTO session_deletions (session_id, org_id, deleted_at) VALUES (?, ?, ?) \
+                     ON CONFLICT (session_id) DO NOTHING",
+                );
+                sqlx::query(&sql)
+                    .bind(session_id)
+                    .bind(self.tenant.org_id().as_str())
+                    .bind(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    .execute(tx.as_mut())
+                    .await?;
+            }
         }
-        if deleted == 0 {
+        if deleted == 0 && !record {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;
         } else {

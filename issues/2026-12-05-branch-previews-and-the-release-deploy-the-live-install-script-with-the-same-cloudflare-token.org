@@ -1,0 +1,110 @@
+#+TITLE: Branch previews and the release deploy the live install script with the same Cloudflare token, so any same-repository pull request can replace it
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 4ac5047489e9
+  :area: .github/workflows/nix-ci.yml (build-install-script), .github/workflows/release.yml (generate-install-script), docs/contributors/how-to-set-up-install-script-hosting.md, specs/Packaging.md § Public Release Channels row 9
+  :kind: design
+  :severity: high
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-contributors-part-2, batch k002), checked 2026-12-05
+  :END:
+
+* Observed
+
+  =specs/Packaging.md= § Public Release Channels, row 9: =release.yml= job
+  =generate-install-script= deploys the bundle to the Cloudflare Pages
+  project =agent-harbor-install= (=--branch=main=): "a release is what
+  changes the live script. =nix-ci.yml= job =build-install-script= deploys
+  a per-branch build (=--branch=<ref>=) to the same project; it is not what
+  serves the domain."
+
+  =docs/contributors/how-to-set-up-install-script-hosting.md= § Step 4:
+  "Both deploy with the token and the account ID below; there is no other
+  deployment job to add", a token with "Account > Cloudflare Pages > Edit".
+
+  So the preview job holds a credential that can deploy the production
+  branch of the project that serves =install.agent-harbor.com=. The preview
+  job runs on pull requests into =dev= from the same repository, with that
+  pull request's own copy of the workflow, so its author controls the
+  =--branch= value (its default, =github.head_ref=, is already =main= for a
+  branch named =main=). A replaced script is run by every =curl | sh= and
+  =irm | iex= install and can skip every package and publisher check the
+  real one makes. "It is not what serves the domain" holds only while no
+  preview run chooses otherwise.
+
+* Expected
+
+  Proposed (needs the operator's decision, below): the token that can
+  deploy =agent-harbor-install='s production branch is held only by the
+  release environment; previews deploy to a separate project with a token
+  that cannot reach it; and the release publishes detached signatures of
+  both scripts with the release key, so a user can verify the script
+  without trusting the Pages origin.
+
+* Evidence
+
+  Demonstrated by a comparison of the workflows at =4ac5047489e9=
+  (=agents=). Nothing was run; no deployment was attempted.
+
+  #+begin_example
+  $ grep -n "project-name=agent-harbor-install" .github/workflows/*.yml
+  .github/workflows/nix-ci.yml:395:          command: pages deploy apps/docs.agent-harbor.com/public --project-name=agent-harbor-install --branch=${{ github.head_ref || github.ref_name }} --commit-hash=${{ github.sha }}
+  .github/workflows/release.yml:2772:          command: pages deploy dist --project-name=agent-harbor-install --branch=main --commit-hash=${{ github.sha }}
+  $ grep -n -B3 "project-name=agent-harbor-install" .github/workflows/*.yml | grep apiToken
+  .github/workflows/nix-ci.yml-393-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  .github/workflows/release.yml-2770-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+  $ sed -n "/^on:/,/^[a-z]/p" .github/workflows/nix-ci.yml | grep -E "^  [a-z_]+:|branches"
+    push:
+      branches: [dev]
+    pull_request:
+      branches: [dev]
+    merge_group:
+    workflow_dispatch:
+  #+end_example
+
+  An independent checker upheld the claim (design, high): one Pages:Edit
+  token serves the per-PR preview job and the production job, the preview
+  passes the head branch name as =--branch=, and the guide's "Script
+  Integrity" advice (HTTPS, the domain, prompts) offered no check
+  independent of the origin. The guide now says what piping the script
+  trusts (=b13c629d595b=); the credential split waits on the decision.
+  Not demonstrated: that Cloudflare treats a =--branch=main= deployment
+  from the preview job as the production deployment (the project's
+  production branch is =main= per =release.yml=; no deployment was made).
+
+  Searched =issues/= (live, and =git log -i -S= over its history) for
+  =agent-harbor-install=, =CLOUDFLARE_API_TOKEN=, =pages deploy=,
+  =preview=: 27 installer records, none about deployment authority.
+
+* Related
+
+  - =specs/Packaging.md= § Linux portable tarball authentication (the
+    release key that would sign the scripts).
+
+* Confirmation
+
+  Awaiting decision. The comparison above stands in for a test. After the
+  decision, a workflow contract test (with the existing
+  =tests/agents_branch_ci_contract.py= kind) asserts that no job reachable
+  from =pull_request= references the secret that deploys
+  =agent-harbor-install=, and that every preview deploy names the preview
+  project; control: =release.yml='s job still does. A live check of the
+  preview token against the production project belongs to the operator,
+  with Cloudflare access.
+
+* Decision needed
+
+  Who may deploy the live install script? (Batch question Q-k002-1.)
+
+  - A. Separate authority (proposed): previews deploy to
+    =agent-harbor-install-preview= with their own token; the production
+    token lives only in a release environment restricted to tags with
+    required reviewers. Plus detached signatures of =install.sh= and
+    =install.ps1= with the release key.
+  - B. Separate authority only, no signatures.
+  - C. Keep one token; the risk is documented and accepted.
+
+  The project's order of authority does not settle it: no recorded
+  decision covers the installer's deployment credentials.

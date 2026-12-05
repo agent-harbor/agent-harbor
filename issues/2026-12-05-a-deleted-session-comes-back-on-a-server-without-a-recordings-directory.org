@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-12-05
   :observed_in: agent-harbor agents @ adb816e18d, crates/ah-rest-server/tests/inbox_deleted_session.rs while it was written (a server with no recordings directory), bare-002, 2026-12-04
   :area: crates/ah-rest-server: DELETE /api/v1/sessions/{id} (handlers/sessions.rs delete_held_session), require_tenant_session's legacy path, the SQL store's delete_session
@@ -76,3 +76,24 @@
   PostgreSQL a new table must be classified for its roles and row security
   (=crates/ah-migrate=, =UNSERVED_TENANT_TABLES= and the served tables), so
   it is its own change.
+
+* Durable record (2026-12-05)
+
+  A single-user server now records each deletion in =session_deletions=
+  (migration =20261205000300=, an unserved tenant table: no hosted login
+  holds authority on it), in the transaction that deletes the session's row
+  and its stored events, and reads the table back when it starts. The
+  server consults it where it consulted the recordings marker
+  (=session_deletion::deleted_on=): the legacy lookup no longer finds a
+  deleted session by leftover events or AgentHarborFS snapshot records, a
+  direct session's re-registration and recording writes answer =410 Gone=,
+  and an event appended for a deleted session is dropped, after a restart
+  too. Tests in =crates/ah-rest-server/tests/deleted_session_stays_deleted.rs=.
+
+  A session the server holds only by its events (no row) is deleted and
+  recorded too: the record keeps one organization's sessions, so its events
+  go by id. Still as before: the =session_event_cursors= rows stay, and the
+  delivery journal's parent projection race is narrow; neither brings a
+  recorded deletion back, since every lookup consults the record first. The
+  record is never pruned (about 100 bytes a deletion, read whole when the
+  server starts).
