@@ -2906,7 +2906,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: large
    :executor: mgr-substrate@fm-mgr (nixos-ci-bare-003)
