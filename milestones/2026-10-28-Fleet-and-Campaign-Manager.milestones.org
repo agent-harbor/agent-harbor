@@ -3038,9 +3038,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       =specs/Configuration.md=, approval pending). The e2e found that a
       daemon's scheduler started before its hub connection never polled the
       hub's inbox; the poll now arms when a server joins.
-    - [ ] S5 The hub variant: the Manager on the hub answers B's directly
+    - [X] S5 The hub variant: the Manager on the hub answers B's directly
       started, streamed-up session, as a process e2e (the claim relay it
-      needs is S3b).
+      needs is S3b). The e2e found that the hub's Manager session relaunched
+      its agent as a new hub session: the launcher the executor records
+      took the session's FM23 =AH_API_BASE_URL= as its server target
+      (=issues/2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server.org=).
+      The recorded launch of a session (=--no-record= under a recorder that
+      reports the session to a task manager) now runs here and does not take
+      the ambient =AH_API_BASE_URL= as its target; the agent's own launches
+      keep it (FM-AREQ52). =specs/Self-Hosted-Fleet.md= (M14 launchers) and
+      =specs/Manager-Agent.md= (the credential paragraph) say so; the rule
+      identifying that launch is approval pending.
     - [X] S6 (B34) Consent gates evaluation: the scheduler reads the
       session's consent (its own row, or for another server's item the
       item's =manager= or the owner's session) before it claims the item
@@ -3257,9 +3266,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
     - test_name: a_manager_on_the_hub_answers_a_native_question_on_a_daemon
       file: crates/ah-cli/tests/fm25_fleet_manager_e2e.rs
-      description: S5. The hub's Manager answers B's directly started session's question; the claim is taken at B.
-      status: pending
-      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent
+      description: S5. Real ah server hub with its Manager (fresh-spawn) and daemon B, no other daemon; B's consenting direct session asks a question in its TUI; while the hub's Manager decides (held on a gate), a claim posted to the hub is relayed to B and answered 409 naming an evaluation scheduler, B's log showing it runs none of its own (the claim is held at B, for the hub's); then B's agent receives option 2 once, the hub's terminal shows it, the item leaves the hub's inbox, and the Manager was asked once, about the question.
+      status: passing
+      falsifying_mutation: remote_site in evaluation_scheduler.rs answering None for a direct session (the hub claiming and delivering locally, not at the origin), on the fixed tree (2026-12-05): red, the probe's claim relayed to B was granted 200 while the hub's Manager decided; and the launcher fix reverted (the recorded launch reading the ambient AH_API_BASE_URL again): red, B's agent never received an answer (the hub's Manager reply never read)
+      negative_control: in the same test, a session of B launched without --auto-answer, waiting before the consenting one, stays in the hub's inbox unclaimed (the probe's claim is granted) and its agent receives nothing
+      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent (deterministic answers)
+    - test_name: the_recorded_launch_of_a_session_ignores_the_ambient_server
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: S5 regression (issue 2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server). The recorded launch of a session (--no-record, AH_TASK_MANAGER_SOCKET and AH_SESSION_ID set) with AH_API_BASE_URL set selects no server target; --server still does. Companions in the same module: a_launch_without_no_record_keeps_the_ambient_server (FM-AREQ52 guard), a_typed_no_record_keeps_the_ambient_server (a caller's --no-record alone, or half the recorder variables, keeps the ambient server), the_launcher_and_its_agent_start_agree_on_a_recorded_launch (CommonAgentFlags::server_target and AgentStartArgs::direct_remote_base_url from the real process environment).
+      status: passing
+      falsifying_mutation: the pin removed from launch_server_target_in: red, the_recorded_launch_of_a_session_ignores_the_ambient_server and the_launcher_and_its_agent_start_agree_on_a_recorded_launch fail (Some("http://hub.example:8080") where None is expected); the two guard tests stay green
 
 *** Key Source Files
     - crates/ah-rest-server/src/evaluation_scheduler.rs - the scheduler
