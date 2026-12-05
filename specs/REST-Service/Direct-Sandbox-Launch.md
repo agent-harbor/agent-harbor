@@ -565,9 +565,9 @@ or, resolved by the server at launch:
   [Tracked Branch Maintenance](../Session-Starting-Points.md#tracked-branch-maintenance)
   loop's job: a caller that wants `ref` kept warm configures it as a tracked
   ref. That loop does not yet build `local-sandbox` (host filesystem-snapshot)
-  starting points; doing so is proposed in
+  starting points; doing so is planned in
   [Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](../Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)
-  `[status:proposed]`. A launch never builds a starting point inline. It either finds one or
+  `[status:approved]`. A launch never builds a starting point inline. It either finds one or
   fails, so launch latency stays bounded.
   A starting point is "for" `ref` when it records `ref` as its source ref, or
   when `ref` is the commit it was made from; it must be stored by this server's

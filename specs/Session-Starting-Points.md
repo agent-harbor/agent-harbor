@@ -534,7 +534,7 @@ minute, doubled per further failure, at most thirty).
 
 The loop builds image-backed Layer-4 artifacts only (`devcontainer`/`oci-image`
 and `local-vm`/`local-vm-image`). Keeping a host filesystem-snapshot clean build
-current for `local-sandbox` jobs is proposed in
+current for `local-sandbox` jobs is planned in
 [Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points).
 
 ### Image Artifact Cleanup
@@ -1240,7 +1240,7 @@ Current implementation notes:
   explicit CLI/session paths, not continuously refreshed by the server for a
   project-configured branch set. Host filesystem-snapshot clean builds for
   `local-sandbox` jobs are not maintained at all: the command-backed builder
-  refuses that target. Their maintenance is a proposed planned change
+  refuses that target. Their maintenance is an approved planned change
   ([below](#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
 - The cloud reusable-image adapter model is specified here as of 2026-06-30.
   REST task launch has a `cloud-vm-image` route for the supported cloud
@@ -1307,8 +1307,8 @@ to targets without images. See [Named Starting Points](Named-Starting-Points.md)
 
 ## Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points
 
-> **Status:** `[status:proposed]`. Not approved and not implemented. Every
-> requirement in this section is proposed until a developer approves it.
+> **Status:** `[status:approved]`. Approved, 2026-12-06, by the operator,
+> Zahary Karadjov (relayed by rq-reform-mgr). Not yet implemented.
 
 Serves: [Direct-Sandbox-Launch § Starting a job from a starting point](REST-Service/Direct-Sandbox-Launch.md#starting-a-job-from-a-starting-point).
 That section makes freshness of a ref-resolved starting point the job of
@@ -1331,7 +1331,7 @@ is specified and proven separately.
 
 ### What is maintained
 
-- ☐ `[status:proposed]` **Target.** A `starting-point.tracked-refs` entry whose
+- ☐ `[status:approved]` **Target.** A `starting-point.tracked-refs` entry whose
   execution environment has `kind = "local-host"` and
   `artifact-kind = "filesystem-snapshot"` is maintained as a **clean-build**
   host starting point. Its key is the existing `BranchMaintenanceKey`
@@ -1340,7 +1340,7 @@ is specified and proven separately.
   The environment name is `local-sandbox`. An entry whose `os` is not `linux`,
   or whose `os`/`arch` is not the host's (`StartingPointArchitecture::current()`),
   is rejected at startup.
-- ☐ `[status:proposed]` **Where it is written.** The starting point is created
+- ☐ `[status:approved]` **Where it is written.** The starting point is created
   in the store from which the `local-sandbox` substrate resolves jobs: the
   daemon database, default tenant and branching snapshot provider that
   `daemon_starting_points` opens
@@ -1348,7 +1348,7 @@ is specified and proven separately.
   When that function reports starting points unsupported, the server refuses a
   `local-host` tracked ref at startup with the same reason. It never maintains
   a store that no job reads.
-- ☐ `[status:proposed]` **Checkout.** `repo-url` stays the repository identity
+- ☐ `[status:approved]` **Checkout.** `repo-url` stays the repository identity
   that jobs name in `startingPoint.repo`. A `local-host` entry also names
   `checkout`: an existing Git checkout of that repository on the filesystem the
   branching provider snapshots. Maintenance fetches the tracked ref into the
@@ -1357,12 +1357,12 @@ is specified and proven separately.
   The published record's `repo_url` is `repo-url`, never the checkout path, so
   that `ProviderStartingPointSource::resolve` finds it with `list(repo)`
   ([`sandbox_jobs/starting_points.rs:230-279`](../crates/ah-rest-server/src/sandbox_jobs/starting_points.rs)).
-- ☐ `[status:proposed]` **One seed repository per pool.** A pool's starting
+- ☐ `[status:approved]` **One seed repository per pool.** A pool's starting
   point is keyed by repository, commit and kind, like every host starting
   point. Each pool uses its own seed repository, so one tracked-ref entry
   maintains one seed. The filesystem (dataset) holding the checkout is
   configuration. This spec does not name it.
-- ☐ `[status:proposed]` **Build command from the seed repository.** The
+- ☐ `[status:approved]` **Build command from the seed repository.** The
   build command is `[starting-point] build-command` from the seed repository's
   `<repo>/.agents/config.toml` (repo scope, [Configuration](Configuration.md)),
   read at the resolved commit. The server's configuration names no command. A
@@ -1374,13 +1374,13 @@ is specified and proven separately.
   from the file: no other key from it affects maintenance. The repository's
   code runs in any case, because a build command evaluates the repository. The
   sandbox described below is what confines it.
-- ☐ `[status:proposed]` **Records carry the ref.** A maintained clean build
+- ☐ `[status:approved]` **Records carry the ref.** A maintained clean build
   records the tracked ref as its artifact's `source_ref` and `local-host` as its
   execution environment. Today a host clean build records no `source_ref`
   (`completed_starting_point_from_snapshot`,
   [`host_fs.rs:1254-1289`](../crates/ah-starting-point/src/host_fs.rs)), so a
   ref-form job launch can match it only by commit.
-- ☐ `[status:proposed]` **Catalog.** `DbLayer4ArtifactCatalog` matches such
+- ☐ `[status:approved]` **Catalog.** `DbLayer4ArtifactCatalog` matches such
   records for `local-host` keys: clean-build kind, `filesystem-snapshot`
   artifact and the key's provider kind. Today it considers image-backed Layer-4
   records only (`record_matches_branch_maintenance_key` through
@@ -1389,7 +1389,7 @@ is specified and proven separately.
 
 ### What triggers a refresh
 
-- ☐ `[status:proposed]` **The existing triggers, unchanged.** The scheduled
+- ☐ `[status:approved]` **The existing triggers, unchanged.** The scheduled
   pass runs every `refresh-cadence` (default 15 min,
   [`branch_maintenance.rs:109-134`](../crates/ah-starting-point/src/branch_maintenance.rs),
   started at [`server.rs:4564-4590`](../crates/ah-rest-server/src/server.rs)).
@@ -1399,7 +1399,7 @@ is specified and proven separately.
   `.../refresh` trigger a pass at once. Polling is the guaranteed path; the
   webhook only shortens latency. A pool that wants a refresh within minutes
   lowers `refresh-cadence` or wires the webhook.
-- ☐ `[status:proposed]` **Debounce.** A webhook or manual trigger for a key
+- ☐ `[status:approved]` **Debounce.** A webhook or manual trigger for a key
   starts its pass after `debounce` (default `30s`) passes with no further
   trigger for that key, so a burst of pushes resolves the ref once. A trigger
   that arrives while the key's build runs does not queue a build of its own.
@@ -1408,7 +1408,7 @@ is specified and proven separately.
   replaces, for every kind of key, the present behaviour in which each waiter
   serialized on the key's lock runs a full refresh after the owner
   ([`branch_maintenance.rs:446-454`](../crates/ah-starting-point/src/branch_maintenance.rs)).
-- ☐ `[status:proposed]` **Age.** As for image targets, `stale-after` (default
+- ☐ `[status:approved]` **Age.** As for image targets, `stale-after` (default
   2 h) rebuilds an unchanged commit once its current build is older than that.
   A job's `maxAgeSeconds` is compared with the starting point's creation time,
   so an operator sets `stale-after` below the smallest `maxAgeSeconds` that its
@@ -1416,7 +1416,7 @@ is specified and proven separately.
 
 ### How the clean build runs
 
-- ☐ `[status:proposed]` **Bridge.** `CommandBackedLayer4ArtifactBuilder` gains
+- ☐ `[status:approved]` **Bridge.** `CommandBackedLayer4ArtifactBuilder` gains
   a `(LocalHost, FilesystemSnapshot)` arm. Like the existing arms, it spawns
   this executable as a child with the server's secrets scrubbed and hands over
   only the starting-point database
@@ -1427,7 +1427,7 @@ is specified and proven separately.
   `.agents/config.toml`.
   Its JSON summary is parsed with the same commit-mismatch check as
   `parse_starting_point_summary` (lines 312-378).
-- ☐ `[status:proposed]` **Base.** The build starts from a fresh writable
+- ☐ `[status:approved]` **Base.** The build starts from a fresh writable
   branch of a snapshot, never from a live tree. The base is chosen in the order
   `create_clean_build_zfs` already uses
   ([`host_fs.rs:1004-1022`](../crates/ah-starting-point/src/host_fs.rs)),
@@ -1441,7 +1441,7 @@ is specified and proven separately.
   A force-pushed ref therefore rebuilds from scratch. `rebuild = "clean"` on
   the entry always starts from a clean clone.
 
-- ☐ `[status:proposed]` **Sandbox.** Only the build command runs confined; the
+- ☐ `[status:approved]` **Sandbox.** Only the build command runs confined; the
   child performs the snapshot operations outside the sandbox. The command runs
   in the Linux static-mode sandbox used for `local-sandbox` jobs
   ([Local Sandboxing on Linux §5.4.1](Sandboxing/Local-Sandboxing-on-Linux.md)).
@@ -1458,12 +1458,12 @@ is specified and proven separately.
   unconfined ([`host_fs.rs:1066-1090`](../crates/ah-starting-point/src/host_fs.rs));
   without `--sandbox static` that behaviour is unchanged for an interactive
   `ah starting-points create`.
-- ☐ `[status:proposed]` **Identity.** The build runs as the daemon's own
+- ☐ `[status:approved]` **Identity.** The build runs as the daemon's own
   account, the account to which the snapshots daemon delegates the dataset. It
   is never elevated and holds no privilege that a job lacks. Snapshot and clone
   operations go through the snapshots daemon as they do today. As with named
   starting-point maintenance, a multi-tenant server does not run these builds.
-- ☐ `[status:proposed]` **Limits.** `build-timeout` (default `1h`) kills the
+- ☐ `[status:approved]` **Limits.** `build-timeout` (default `1h`) kills the
   build's process tree and fails the build. `build-limits` sets the cgroup v2
   `memory-max` and `pids-max` of the sandbox as safety limits; when it is
   unset, the static sandbox's defaults apply. A build that exceeds one fails.
@@ -1471,7 +1471,7 @@ is specified and proven separately.
   sandbox's default applies, which sets no CPU quota. With one, the build's
   width is what the integration grants, and a fixed `cpu.max` would hold the
   build below it.
-- ☐ `[status:proposed]` **Admission, opt-in.** By default a maintenance build
+- ☐ `[status:approved]` **Admission, opt-in.** By default a maintenance build
   is admitted by Agent Harbor alone: builds run one at a time per server
   (§ Concurrency), and no resource governor is involved. An entry may name an
   `admission` integration, so that a host's resource governor admits each
@@ -1498,7 +1498,7 @@ is specified and proven separately.
   runs inside the candidate's sandbox. A build waiting for admission is in
   flight, not failed.
 
-- ☐ `[status:proposed]` **The `runquota` preset.** `admission = { preset =
+- ☐ `[status:approved]` **The `runquota` preset.** `admission = { preset =
 "runquota" }` is a shortcut that fills the generic settings for RunQuota:
   - `wrapper = ["runquota", "jobserver", "--width", "<width>", "--"]`. The
     width defaults to `1:{host-cpus}`, so the build can be granted less under
@@ -1523,7 +1523,7 @@ is specified and proven separately.
 
 ### Publication
 
-- ☐ `[status:proposed]` **Atomic switch.** The candidate is allocated under a
+- ☐ `[status:approved]` **Atomic switch.** The candidate is allocated under a
   write-ahead intent. One transaction publishes it by inserting the
   starting-point record together with its exact snapshot closure
   (`allocate_zfs_starting_point_candidate`, `publish_zfs_starting_point`,
@@ -1535,14 +1535,14 @@ is specified and proven separately.
   record's creation time is its publication time. The other branching
   providers (Btrfs, AgentHarborFS) follow the same rule: the record is
   inserted only after the snapshot is complete.
-- ☐ `[status:proposed]` **Running jobs.** A job that is already running keeps
+- ☐ `[status:approved]` **Running jobs.** A job that is already running keeps
   its own branch of the previous snapshot. That snapshot is in use, so it is
   neither evicted nor deleted while the job's branch exists
   (Direct-Sandbox-Launch, "Cleanup").
 
 ### Retention and garbage collection
 
-- ☐ `[status:proposed]` **Old builds.** After each publication, maintenance
+- ☐ `[status:approved]` **Old builds.** After each publication, maintenance
   deletes the key's maintained clean builds beyond the newest
   `retention.keep-successful` (default `2`) and, when `retention.max-age` is
   set, those older than it. Keeping two lets a launch that resolved just before
@@ -1550,12 +1550,12 @@ is specified and proven separately.
   except the newest. A starting point that is in use is skipped and retried on
   the next pass. [LRU eviction](#lru-eviction) never chooses the current
   maintained starting point.
-- ☐ `[status:proposed]` **Warm cache.** The warm cache the build writes, such
+- ☐ `[status:approved]` **Warm cache.** The warm cache the build writes, such
   as the directory a job later uses as `XDG_CACHE_HOME`, must lie inside the
   checkout. It is then captured, versioned, branched and retired with the
   snapshot. Agent Harbor keeps no separate warm-cache store and does not set a
   job's environment from it; the pool's launch request does.
-- ☐ `[status:proposed]` **Nix roots.** The Nix store paths that a warm build
+- ☐ `[status:approved]` **Nix roots.** The Nix store paths that a warm build
   realizes lie outside the snapshot. The build names the store paths to keep
   by leaving symbolic links to them, such as `nix build --out-link` results,
   in `.agents/gc-roots/` inside the candidate. At publication Agent Harbor
@@ -1569,12 +1569,12 @@ is specified and proven separately.
   the checkout are not relied on, because they would point from clones that
   disappear, and the host's collection policy alone could remove the store
   paths of a published build.
-- ☐ `[status:proposed]` **Abandoned candidates.** A failed or crashed
+- ☐ `[status:approved]` **Abandoned candidates.** A failed or crashed
   candidate is never published, and the existing intent recovery reclaims it.
 
 ### Failure handling
 
-- ☐ `[status:proposed]` A failed build publishes nothing. Causes include a
+- ☐ `[status:approved]` A failed build publishes nothing. Causes include a
   non-zero exit, a timeout, a limit, an admission wrapper that cannot admit,
   and a fetch, snapshot or
   publication error. The previous starting point stays current. The failure
@@ -1589,7 +1589,7 @@ is specified and proven separately.
 
 ### Concurrency
 
-- ☐ `[status:proposed]` The existing key lock allows one build per key.
+- ☐ `[status:approved]` The existing key lock allows one build per key.
   Without an admission integration, builds of different keys run one at a
   time per server. With one, the server does not limit them: each waits in its
   own wrapper, and the governor decides how many run at once on the host.
@@ -1598,18 +1598,18 @@ is specified and proven separately.
 
 ### Observability
 
-- ☐ `[status:proposed]` **Status.** For each key,
+- ☐ `[status:approved]` **Status.** For each key,
   `GET .../branch-maintenance/status` adds the current publication
   (`snapshotId`, `sourceCommit`, `publishedAt`, `ageSeconds`), the last build
   (`base`: `clean-clone` | `incremental` | `scratch`; `durationMs`,
   `logPath`). `durationMs` includes any time the admission wrapper waited;
   a governor reports its own wait times (RunQuota in its observation store).
-- ☐ `[status:proposed]` **Logs.** One `info` event when a build starts and one
+- ☐ `[status:approved]` **Logs.** One `info` event when a build starts and one
   when it ends, with the key, commit, base snapshot, outcome and duration. The
   build command's full output goes to a log per attempt under the daemon state
   directory, of which the last ten per key are kept. The status carries a
   2 KiB excerpt of it (`output_excerpt`).
-- ☐ `[status:proposed]` **Metrics**, on the server's metrics listener:
+- ☐ `[status:approved]` **Metrics**, on the server's metrics listener:
   `ah_hub_starting_point_maintenance_builds_total{outcome}`,
   `ah_hub_starting_point_maintenance_build_duration_seconds`,
   and the gauge
@@ -1630,17 +1630,17 @@ ref = "refs/heads/main"
 refresh-cadence = "5m"
 stale-after = "12h"
 retention = { keep-successful = 2 }
-checkout = "/path/on/the/snapshotted/filesystem/ci-seed"   # proposed
-debounce = "30s"                                           # proposed
-rebuild = "incremental"                                    # proposed: incremental | clean
-build-timeout = "1h"                                       # proposed
-build-limits = { memory-max = "16G", pids-max = 4096 }    # proposed, safety limits only
-admission = { preset = "runquota" }                        # proposed, optional; no admission integration by default
+checkout = "/path/on/the/snapshotted/filesystem/ci-seed"   # planned
+debounce = "30s"                                           # planned
+rebuild = "incremental"                                    # planned: incremental | clean
+build-timeout = "1h"                                       # planned
+build-limits = { memory-max = "16G", pids-max = 4096 }    # planned, safety limits only
+admission = { preset = "runquota" }                        # planned, optional; no admission integration by default
 # admission = { preset = "runquota", width = "2:16" }      # the preset with its width range overridden
 # admission = { wrapper = ["my-governor", "wait", "--group", "ci/{org}/{seed}", "--"],
 #               sandbox = "my-governor", env = { MY_GOVERNOR_CLASS = "ci" } }   # any other governor
-containers = false                                         # proposed, optional (default false)
-fetch-credential = "…"                                     # proposed; form open, see Open questions
+containers = false                                         # planned, optional (default false)
+fetch-credential = "…"                                     # planned; form open, see Open questions
 execution-environments = [
   { kind = "local-host", name = "local-sandbox", os = "linux", arch = "x86_64", artifact-kind = "filesystem-snapshot" },
 ]
