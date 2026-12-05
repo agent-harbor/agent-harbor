@@ -30,7 +30,7 @@ pub use process::{
 };
 pub use session::{
     DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,
-    SessionSandbox, SessionSandboxConfig, default_readable_paths,
+    SessionSandbox, SessionSandboxConfig, default_readable_paths, hidden_outside_readable,
 };
 
 #[cfg(feature = "cgroups")]
