@@ -409,7 +409,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M4: Subagents and the neutral tool vocabulary
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
