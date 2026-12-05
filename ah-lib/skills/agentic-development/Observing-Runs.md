@@ -53,7 +53,7 @@ Four things in the concise output answer questions you would otherwise guess at:
 Artifact paths are for debugging a run whose report does not explain itself, not for
 following one: `ah session report <id> --artifacts`, or `ah review --verbose`. When
 a run failed, the concise report already quotes the first error its detached log
-recorded.
+recorded, labelled as agent-supplied and unverified.
 
 **A single-agent session has no workers.** For a direct agent launch
 (`ah codex … --detach`, `ah claude … --detach`), `succeeded` is only the agent's
