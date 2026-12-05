@@ -513,7 +513,7 @@ async fn append_under_generation(
             ServerError::Internal("recordings_index row vanished".to_string()).into_response()
         })?;
     let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
-    let (persisted, sink) = persist_frames(
+    let (mut persisted, sink) = persist_frames(
         state,
         session_id,
         hwm,
@@ -530,6 +530,16 @@ async fn append_under_generation(
     // lock is ever held while another is taken.
     publish_events(state, session_id, persisted.deferred).await;
     let response = response?;
+    // Queued for the session index like a live append's, tagged with the
+    // generation they were written under (0.6.18 HF-import-append).
+    session_index::queue_imported_frames(
+        state,
+        tenant_ctx.org_id().as_str(),
+        session_id,
+        std::mem::take(&mut persisted.indexed),
+        response.acknowledged_seq,
+        presented_generation,
+    );
     record_badge_attribution(state, tenant_ctx, session_id, &persisted.attribution).await?;
     Ok(response)
 }
@@ -905,7 +915,9 @@ async fn persist_frames(
         indexed: Vec::new(),
         attribution: Vec::new(),
     };
-    let collect_for_index = publish == Publish::Inline && state.config.index_recordings_on_upload;
+    // Live and imported uploads both feed the session index (0.6.18
+    // HF-import-append).
+    let collect_for_index = state.config.index_recordings_on_upload;
     let mut records = Vec::with_capacity(batch.records.len());
     let mut planned = Vec::with_capacity(batch.records.len());
     for (index, record) in batch.records.into_iter().enumerate() {
@@ -943,6 +955,7 @@ async fn persist_frames(
         }
         let indexed = match (&record, collect_for_index) {
             (Record::AgentEvent(event), true) => Some(session_index::IndexedFrame {
+                generation: None,
                 event_idx: event.event_idx,
                 ts_ns: event.header.ts_ns,
                 payload: event.payload.clone(),

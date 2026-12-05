@@ -384,6 +384,9 @@ struct QueuedAppend {
     org_id: String,
     frames: Vec<IndexedFrame>,
     acknowledged_seq: u64,
+    /// The recording generation of the queued imported frames (0.6.18
+    /// HF-import-append); `None` for a live session's.
+    generation: Option<u64>,
     /// Payload bytes of `frames`.
     bytes: usize,
     /// When an append last added frames (a large entry's session is idle
@@ -1338,6 +1341,11 @@ pub struct IndexedFrame {
     pub event_idx: u32,
     pub ts_ns: u64,
     pub payload: Vec<u8>,
+    /// The recording generation an imported upload wrote it under; `None`
+    /// for a live session's (0.6.18 HF-import-append: a re-import restarts
+    /// the event numbers, so an older generation's event never reaches the
+    /// entry).
+    pub generation: Option<u64>,
 }
 
 /// What a recording says, rendered for the index.
@@ -1684,6 +1692,7 @@ fn read_recording(
     let visited = reader.visit_agent_event_records(|ts_ns, event_idx, _tag, payload| {
         last_event_idx = last_event_idx.max(event_idx);
         acc.push_frame(&IndexedFrame {
+            generation: None,
             event_idx,
             ts_ns,
             payload: payload.to_vec(),
@@ -1898,6 +1907,7 @@ pub async fn index_session_full(
         let events = state.session_store.get_session_events(session_id).await?;
         for (position, event) in events.iter().enumerate() {
             acc.push_frame(&IndexedFrame {
+                generation: None,
                 event_idx: u32::try_from(position + 1).unwrap_or(u32::MAX),
                 ts_ns: event.timestamp().saturating_mul(1_000_000),
                 payload: serde_json::to_vec(event).unwrap_or_default(),
@@ -2279,6 +2289,36 @@ pub fn queue_appended_frames(
     spawn_flusher(state, session_id);
 }
 
+/// Queue the events an imported upload under recording `generation` wrote
+/// for the session's entry, as [`queue_appended_frames`] does a live
+/// session's, each tagged with that generation (0.6.18 HF-import-append).
+pub fn queue_imported_frames(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    mut frames: Vec<IndexedFrame>,
+    acknowledged_seq: u64,
+    generation: u64,
+) {
+    for frame in &mut frames {
+        frame.generation = Some(generation);
+    }
+    queue_appended_frames(state, org_id, session_id, frames, acknowledged_seq);
+}
+
+/// Drop the events queued for `session_id`'s entry (a re-import truncated its
+/// recording and moved it to a new generation, 0.6.18 HF-import-append). Its
+/// flusher, if any, finds nothing and ends.
+pub fn discard_queued_appends(state: &AppState, session_id: &str) {
+    if let Ok(mut queue) = state.session_index.append_queue.lock() {
+        if let Some(queued) = queue.get_mut(session_id) {
+            drop(queued.take_frames(&state.session_index.append_queue_bytes));
+            queued.acknowledged_seq = 0;
+            queued.generation = None;
+        }
+    }
+}
+
 /// What [`enqueue_frames`] did with a session's frames.
 #[derive(Debug, PartialEq, Eq)]
 enum Enqueued {
@@ -2321,6 +2361,22 @@ fn enqueue_frames(
         } else {
             service.append_queue_bytes.fetch_add(added, Ordering::Relaxed);
             if let Some(queued) = queue.get_mut(session_id) {
+                // An imported upload's frames (0.6.18 HF-import-append): a
+                // newer recording generation replaces the frames queued under
+                // an older one (a re-import restarted the event numbers, so
+                // their acknowledged sequence goes too); frames of an older
+                // generation than the queued ones are dropped.
+                if let Some(incoming) = frames.first().and_then(|frame| frame.generation) {
+                    if queued.generation.is_some_and(|older| older < incoming) {
+                        drop(queued.take_frames(&service.append_queue_bytes));
+                        queued.acknowledged_seq = acknowledged_seq;
+                    }
+                    if queued.generation.is_some_and(|newer| newer > incoming) {
+                        service.append_queue_bytes.fetch_sub(added, Ordering::Relaxed);
+                        return Enqueued::Joined;
+                    }
+                    queued.generation = Some(incoming);
+                }
                 if front {
                     frames.append(&mut queued.frames);
                     queued.frames = frames;
@@ -2337,6 +2393,7 @@ fn enqueue_frames(
                 session_id.to_string(),
                 QueuedAppend {
                     org_id: org_id.to_string(),
+                    generation: frames.first().and_then(|frame| frame.generation),
                     frames,
                     acknowledged_seq,
                     bytes: added,
@@ -2537,6 +2594,41 @@ pub async fn index_appended_frames(
         requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
         return;
     }
+    // An imported upload's events reach the entry only under the session's
+    // current recording generation (0.6.18 HF-import-append): a re-import
+    // restarted the event numbers.
+    let current_generation: Vec<IndexedFrame>;
+    let frames = if frames.iter().any(|frame| frame.generation.is_some()) {
+        match recording_generation(state, org_id, session_id).await {
+            Ok(current) => {
+                let current = current.and_then(|generation| u64::try_from(generation).ok());
+                current_generation = frames
+                    .iter()
+                    .filter(|frame| frame.generation.is_none() || frame.generation == current)
+                    .cloned()
+                    .collect();
+                if current_generation.len() < frames.len() {
+                    debug!(
+                        session_id,
+                        dropped = frames.len() - current_generation.len(),
+                        "session index: events of an older recording generation dropped"
+                    );
+                }
+                if current_generation.is_empty() {
+                    return;
+                }
+                &current_generation[..]
+            }
+            Err(error) => {
+                warn!(session_id, error = %error, "session index: reading the recording generation failed; requeued");
+                back_off_append(&state.session_index, session_id);
+                requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+                return;
+            }
+        }
+    } else {
+        frames
+    };
     let mut acc = IndexAccumulator::default();
     for frame in frames {
         acc.push_frame(frame);
@@ -3436,6 +3528,7 @@ mod tests {
 
     fn frame(event_idx: u32, payload: Value) -> IndexedFrame {
         IndexedFrame {
+            generation: None,
             event_idx,
             ts_ns: 1_760_000_000_000_000_000 + u64::from(event_idx),
             payload: serde_json::to_vec(&payload).expect("payload"),
@@ -4187,6 +4280,7 @@ mod tests {
         ];
         for (name, payload, has_url) in cases {
             let frame = IndexedFrame {
+                generation: None,
                 event_idx: 1,
                 ts_ns: 1_760_000_000_000_000_000,
                 payload: payload.to_vec(),
@@ -4209,6 +4303,7 @@ mod tests {
         // The import record is read: its turn is a raw log, not the event's.
         let mut imported = IndexAccumulator::default();
         imported.push_frame(&IndexedFrame {
+            generation: None,
             event_idx: 1,
             ts_ns: 1,
             payload: br#"{"type":"log","level":"info","message":"m","timestamp":1,"ah_import":{"record":"session_info","agent":"claude-code","cwd":"/w"}}"#.to_vec(),
@@ -4248,6 +4343,7 @@ mod tests {
             timestamp: 3,
         });
         acc.push_frame(&IndexedFrame {
+            generation: None,
             event_idx: 3,
             ts_ns: 3,
             payload: serde_json::to_vec(&call).expect("call"),
@@ -4287,6 +4383,7 @@ mod tests {
             u64::from(event_idx) * 1_000_000,
         );
         IndexedFrame {
+            generation: None,
             event_idx,
             ts_ns: 1_760_000_000_000_000_000 + u64::from(event_idx) * 1_000_000,
             payload: serde_json::to_vec(&event).expect("encode the event"),

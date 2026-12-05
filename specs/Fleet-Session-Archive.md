@@ -1221,6 +1221,28 @@ stores, searches and excerpts entries).
   `a_live_session_finalize_of_a_current_entry_runs_no_whole_rebuild`,
   `a_reimport_finalize_still_rebuilds_the_entry`.
 
+  **An imported append adds its frames to the entry (0.6.18
+  HF-import-append).** An upload under a recording generation (an imported
+  session's, §3 "Recording generation") queues the events it wrote for the
+  session's entry, as a live append does, so after an `append`
+  re-registration the entry follows the recording without a rebuild and its
+  re-finalize finds it current (HF-finalize-current). Each queued event
+  carries the recording generation it was uploaded under. A re-import moves
+  the recording to a new generation and restarts its event numbers, so an
+  event of an older generation never reaches the entry: the re-import clears
+  the session's queued events, frames queued under a newer generation
+  replace any of an older one, and an update adds only the events of the
+  session's current generation (one read of the generation per update).
+  Until a session's entry exists its first upload still schedules a rebuild,
+  as before. Why: imported appends left their entries behind, so every
+  re-finalize and every search's catch-up rebuilt the entry whole under the
+  rebuild turn (production, 2026-12-04: importers on several executors
+  re-registering growing store sessions; holds of 10-15 min for capped
+  entries). Tests: `an_imported_append_reaches_the_entry_without_a_rebuild`,
+  `no_event_of_an_older_recording_generation_reaches_the_entry`,
+  `an_event_without_a_generation_still_reaches_an_imported_entry`,
+  `an_append_reregistration_finalize_refreshes_a_current_entry_without_a_rebuild`.
+
   <!-- cspell:ignore entrys -->
 
   **Live-append updates of large entries are coalesced and bounded (0.6.18

@@ -2917,3 +2917,319 @@ async fn a_reimport_finalize_still_rebuilds_the_entry() {
         "the entry reaches the new recording"
     );
 }
+/// The production case (hff12, 2026-12-04): an importer re-registers a
+/// growing store session (action `append`), uploads the new frames and
+/// finalizes again. The frames already reached the entry through the live
+/// appends, so the finalize refreshes the entry's metadata (the new
+/// registration's agent version and model) and runs no whole rebuild. (The
+/// update time is not asserted: this harness's events are stamped
+/// nanoseconds after the epoch, below the entry's millisecond precision.)
+/// Before the fix each such finalize rebuilt the entry whole under
+/// the rebuild turn (10-12 min for a capped entry).
+///
+/// Revert check: the finalize always rebuilds (`if false {` for the guard),
+/// and one more whole rebuild runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_reregistration_finalize_refreshes_a_current_entry_without_a_rebuild() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let index = Arc::clone(&server.state.session_index);
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register_import(&server, &imp, v1.body("finalize-current", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, ack) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2)),
+        "{ack}"
+    );
+    assert_eq!(
+        server.finalize(&session_id, Some(1), 2).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, 1).await;
+    let rebuilt = index.whole_rebuilds(&session_id);
+    assert!(rebuilt >= 1, "the first finalize built the entry");
+    let (seq, before) = index_entry(&server, &session_id).await;
+    assert_eq!(seq, Some(2), "the entry reaches the first upload");
+    let before = before.expect("an entry");
+    assert_eq!(before.agent_version.as_deref(), Some("2.1.0"));
+
+    let v2 = Native::lines(&[r#"{"type":"user"}"#, r#"{"type":"assistant"}"#]);
+    let mut body = v2.body_with_prefix("finalize-current", 1, v1.bytes.len() as u64);
+    body["agent_version"] = json!("2.2.0");
+    body["model"] = json!("claude-test-2");
+    let grown = register_import(&server, &imp, body).await;
+    assert_eq!(
+        (
+            grown["action"].clone(),
+            grown["recording_generation"].clone()
+        ),
+        (json!("append"), json!(2)),
+        "{grown}"
+    );
+    let (status, ack) = server.append(&session_id, Some(2), 3, 4).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(4)),
+        "{ack}"
+    );
+    let scheduled = index.rebuilds_scheduled(&session_id);
+    assert_eq!(
+        server.finalize(&session_id, Some(2), 4).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, scheduled + 1).await;
+
+    assert_eq!(
+        index.whole_rebuilds(&session_id),
+        rebuilt,
+        "a finalize of a current entry runs no whole rebuild"
+    );
+    assert_eq!(
+        index.rebuilds_skipped_current(&session_id),
+        1,
+        "the finalize was skipped as current"
+    );
+    let (seq, after) = index_entry(&server, &session_id).await;
+    assert_eq!(seq, Some(4), "the entry reaches the recording");
+    let after = after.expect("an entry");
+    assert_eq!(
+        after.agent_version.as_deref(),
+        Some("2.2.0"),
+        "the re-registration's provenance reached the entry"
+    );
+    assert_eq!(
+        after.model.as_deref(),
+        Some("claude-test-2"),
+        "the re-registration's model reached the entry"
+    );
+}
+
+// --- 0.6.18 HF-import-append: an imported append adds its frames to the entry.
+
+/// The text of the entry of `session_id` in the default tenant.
+async fn entry_text(server: &OwnRuntimeServer, session_id: &str) -> String {
+    let org = default_org();
+    let store = ah_rest_server::session_index::index_store_when_ready(
+        &server.state,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("index store");
+    let mut tx = server.state.db.begin_tenant_tx(&org).await.expect("tenant tx");
+    let entry = store.session_index_entry(tx.as_mut(), &org, session_id).await.expect("entry");
+    tx.commit().await.expect("commit");
+    entry
+        .map(|entry| {
+            entry
+                .payload
+                .turns
+                .iter()
+                .map(|turn| turn.content.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// After an `append` re-registration the importer uploads the grown
+/// session's new events: they reach the session's entry through the live
+/// append queue, without a rebuild and before any finalize. Before the fix an
+/// upload under a recording generation wrote its events but never queued
+/// them for the entry, which stayed behind until a rebuild.
+///
+/// Revert check: imported uploads collect no events for the index again
+/// (`collect_for_index` only for live uploads), and the entry stays behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imported_append_reaches_the_entry_without_a_rebuild() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let index = Arc::clone(&server.state.session_index);
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register_import(&server, &imp, v1.body("import-append", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, _) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.finalize(&session_id, Some(1), 2).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, 1).await;
+    assert_eq!(
+        index_entry(&server, &session_id).await.0,
+        Some(2),
+        "the entry reaches the first upload"
+    );
+    let rebuilt = index.whole_rebuilds(&session_id);
+
+    let v2 = Native::lines(&[r#"{"type":"user"}"#, r#"{"type":"assistant"}"#]);
+    let grown = register_import(
+        &server,
+        &imp,
+        v2.body_with_prefix("import-append", 1, v1.bytes.len() as u64),
+    )
+    .await;
+    assert_eq!(grown["action"], "append", "{grown}");
+    let (status, ack) = server.append(&session_id, Some(2), 3, 4).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(4)),
+        "{ack}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut reached = false;
+    while tokio::time::Instant::now() < deadline {
+        if index_entry(&server, &session_id).await.0 == Some(4) {
+            reached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        reached,
+        "an imported append's frames reach its entry (the entry stayed at {:?})",
+        index_entry(&server, &session_id).await.0
+    );
+    assert!(
+        entry_text(&server, &session_id).await.contains("freeze frame 4"),
+        "the new event's text is in the entry"
+    );
+    assert_eq!(
+        index.whole_rebuilds(&session_id),
+        rebuilt,
+        "no rebuild brought it there"
+    );
+}
+
+/// A re-import restarts the recording's event numbers under a new
+/// generation: an event queued under the old generation (here handed to the
+/// entry update directly, as a flusher that took it before the re-import
+/// would) never reaches the new entry.
+///
+/// Revert check: the update keeps every event whatever its generation, and
+/// the old generation's event lands in the new entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_event_of_an_older_recording_generation_reaches_the_entry() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register_import(&server, &imp, v1.body("import-generation", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, _) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.finalize(&session_id, Some(1), 2).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, 1).await;
+
+    let other = Native::lines(&[
+        r#"{"type":"system"}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant"}"#,
+    ]);
+    let mut body = other.body("import-generation", 1);
+    body["native_prefix"] =
+        json!({"len": v1.bytes.len(), "sha256": sha256_hex(b"not the stored prefix")});
+    let again = register_import(&server, &imp, body).await;
+    assert_eq!(
+        (
+            again["action"].clone(),
+            again["recording_generation"].clone()
+        ),
+        (json!("reimport"), json!(2)),
+        "{again}"
+    );
+    let (status, _) = server.append(&session_id, Some(2), 1, 3).await;
+    assert_eq!(status, StatusCode::OK);
+    let scheduled = server.state.session_index.rebuilds_scheduled(&session_id);
+    assert_eq!(
+        server.finalize(&session_id, Some(2), 3).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, scheduled).await;
+    assert_eq!(
+        index_entry(&server, &session_id).await.0,
+        Some(3),
+        "the entry reaches the new recording"
+    );
+
+    let stale = SessionEvent::log(
+        SessionLogLevel::Info,
+        "stale generation one frame 7".to_string(),
+        None,
+        1_700_000_000_007,
+    );
+    let frame = ah_rest_server::session_index::IndexedFrame {
+        event_idx: 7,
+        ts_ns: 1_700_000_000_007,
+        payload: serde_json::to_vec(&stale).expect("payload"),
+        generation: Some(1),
+    };
+    ah_rest_server::session_index::index_appended_frames(
+        &server.state,
+        &default_org(),
+        &session_id,
+        &[frame],
+        7,
+    )
+    .await;
+    let (seq, _) = index_entry(&server, &session_id).await;
+    let text = entry_text(&server, &session_id).await;
+    assert!(
+        seq == Some(3) && !text.contains("stale generation one"),
+        "no event of an older recording generation reaches the entry (source_seq {seq:?})"
+    );
+}
+
+/// The generation filter drops only events of another generation: an event
+/// with none (a live append's) still reaches an entry whose session is under
+/// a recording generation. Over HTTP an upload without the generation is
+/// refused for such a session (`the_recording_generation_property_alone_gates_uploads`),
+/// so the event is handed to the entry update directly.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_without_a_generation_still_reaches_an_imported_entry() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register_import(&server, &imp, v1.body("import-live-event", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, _) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.finalize(&session_id, Some(1), 2).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, 1).await;
+    assert_eq!(index_entry(&server, &session_id).await.0, Some(2));
+
+    let live = SessionEvent::log(
+        SessionLogLevel::Info,
+        "live event without a generation".to_string(),
+        None,
+        1_700_000_000_003,
+    );
+    let frame = ah_rest_server::session_index::IndexedFrame {
+        event_idx: 3,
+        ts_ns: 1_700_000_000_003,
+        payload: serde_json::to_vec(&live).expect("payload"),
+        generation: None,
+    };
+    ah_rest_server::session_index::index_appended_frames(
+        &server.state,
+        &default_org(),
+        &session_id,
+        &[frame],
+        3,
+    )
+    .await;
+    let (seq, _) = index_entry(&server, &session_id).await;
+    assert!(
+        seq == Some(3)
+            && entry_text(&server, &session_id)
+                .await
+                .contains("live event without a generation"),
+        "an event without a generation reaches the entry of a session under recording generations (source_seq {seq:?})"
+    );
+}

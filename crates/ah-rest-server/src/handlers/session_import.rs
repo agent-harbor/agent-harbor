@@ -767,6 +767,9 @@ async fn complete_reimport(
     // the session's ingest facts earlier finds them stale when it re-checks
     // under this lock (HHP-M5, `crate::ingest_facts`).
     crate::ingest_facts::generation_changed(state, session_id);
+    // The old generation's events still queued for the entry go too (0.6.18
+    // HF-import-append): the recording they belong to is gone.
+    crate::session_index::discard_queued_appends(state, session_id);
     // Released only now: an append waiting for the lock sees the committed
     // generation.
     drop(events_guard);
