@@ -95,14 +95,12 @@ environment rebuilt from an allowlist, so `AH_LOG_*` does not reach them and the
 write no log of their own. What they print lands in the run's **detached log**,
 which `ah session report <id> --artifacts` names.
 
-**A CLI-launched session's `ah session logs` and terminal stream come from the
-daemon.** The session's recorder streams its activity and terminal output to the
-per-user daemon. They used to be empty because the recorder wrote them only to its
-own recording files (Agent Harbor issues
-`2026-10-12-a-cli-launched-sessions-agent-activity-is-recorded-only-where-rest-never-reads`,
-fixed in `e5af5550ea`, and
-`2026-10-12-the-per-user-daemon-drops-a-cli-launched-sessions-terminal-stream`,
-fixed in `f1b062e13c`).
+**`ah session logs` and the terminal stream come from the daemon, for every
+session.** However the session was launched (`ah session new`, a direct launcher
+such as `ah claude`, interactive or headless, local or placed on an executor), its
+recorder streams its activity and terminal output to the per-user daemon. A session
+whose terminal printed output while `ah session logs` prints nothing is a fault to
+report, not an expected state; read the recording meanwhile.
 
 **Filter every read.** `capture-pane -S -20 | tail`, `grep -oE` with a bounded
 pattern; never a bare `cat` of a coordinator log.
@@ -125,8 +123,8 @@ A pane or a log is only a view. Whether a reviewer is alive is its session's sta
 ## Recordings
 
 Every session records its terminal stream to an `.ahr` file. When the report is
-unhelpful and the logs are thin — or empty, as for CLI-launched sessions today —
-the recording has what happened, keystroke by keystroke:
+unhelpful and the logs are thin, the recording has what happened, keystroke by
+keystroke:
 
 ```sh
 ah session recording <id>                 # locate it
