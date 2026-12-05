@@ -610,11 +610,42 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
   AH_NODE_ID                  This replica's id: stable across its
                               restarts, distinct between replicas.
                               Required in `db-claimed` mode; a single
-                              node defaults to `<hostname>-<pid>`.
+                              node defaults to `<hostname>-<pid>`. In
+                              `db-claimed` mode the state directory
+                              belongs to one node: the first start
+                              records the id in `node-id` beside the
+                              PID file, and the PID file carries it
+                              too. A start under another id is refused,
+                              naming both ids and
+                              AH_ADOPT_STATE_FROM_NODE as the remedy, so
+                              two replicas never share one state
+                              directory, even one after the other.
+  AH_ADOPT_STATE_FROM_NODE    Adopt a dead replica's state directory:
+                              the id recorded in its `node-id`. The
+                              start proceeds only when the value names
+                              exactly the recorded node and the
+                              database shows that node's lease expired
+                              (database time, the expiry rule of
+                              reconciliation above). It then rewrites
+                              `node-id` to AH_NODE_ID, logs a warning
+                              naming both ids, and starts; the old
+                              node's sessions are adopted as every
+                              expired node's are. A live lease, a value
+                              that is not the recorded node, or the
+                              variable outside `db-claimed` mode is
+                              refused.
   AH_DEPLOYMENT_ID            The deployment the replicas form, carried
                               on its leases and cloud resources.
                               Required in `db-claimed` mode; a single
                               node defaults to `ah-local`.
+                              In `db-claimed` mode every part of the
+                              server that names its node or deployment
+                              (the executor gateway's ownership, the
+                              reconciler, cloud-VM sandbox jobs, ZFS
+                              workspace ownership records) takes
+                              AH_NODE_ID and AH_DEPLOYMENT_ID from this
+                              one resolution: a replica never runs
+                              under `<hostname>-<pid>` or `ah-local`.
   AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
                               Default: 30.
 
@@ -1138,6 +1169,16 @@ messages. A refusal exits non-zero with the message on stderr.
   there is nothing to remove and exits `0`. It requires the state directory to
   be the mounted data volume, like the selection. It does not combine with
   `--owner` or `--postgres-url`, and it never reads the launcher file.
+- **A hub replica's volume** (Durable-Execution-State-and-HA.md § 10). When the
+  selection is `AH_COORDINATION_MODE=db-claimed` with `AH_HUB_POSTGRES_URL`,
+  the volume belongs to one replica of a hub on an external PostgreSQL. The
+  selection decides this, not the files on the volume: no local cluster is
+  expected, and a `db/daemon.sqlite` is the replica's per-host file (its
+  recorder database and keying, until FHA-M4 leaves the state directory
+  read-only), not SQLite hub data, so it does not refuse the PostgreSQL
+  choice. A volume holding the queue-location marker and a per-host
+  `db/daemon.sqlite`, and one with no `db/daemon.sqlite`, are both
+  accepted. Every other volume is checked by the rules above, unchanged.
 
 ### ah server show-launcher
 
