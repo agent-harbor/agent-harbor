@@ -2676,13 +2676,19 @@ compaction delivers each record once, live.
     `refused`. On every answer other than `2xx` the proxy logs the status and
     the body's `code` (else its problem `type`), title and detail, at most 512
     bytes, and never a record.
-  - **A hub that does not take `seq` yet.** A `400` without a `code` member is
-    what a hub built before `seq` answers to a batch carrying it. The proxy
-    posts that batch once more with no `seq` on any item. If the hub takes it,
-    the proxy logs a warning once and sends no `seq` for the rest of its
-    process lifetime (its readers then see no numbers, as before `seq`); if it
-    is still refused, the batch is dropped and its items counted `refused`.
-    (Manager decision, 2026-12-02: no record is lost on a mixed rollout.)
+  - **A hub that does not take `seq` yet.** A `400` or `422` without a `code`
+    member is what a hub built before `seq` answers to a batch carrying it:
+    the production hub hff13 answers `422` with a plain-text body naming the
+    unknown field (its JSON extractor's refusal; observed on staging on
+    2026-12-05), and a body that is not a JSON object has no `code`. The
+    proxy posts that batch once more with no `seq` on any item. If the hub
+    takes it, the proxy logs a warning once and sends no `seq` for the rest of
+    its process lifetime (its readers then see no numbers, as before `seq`),
+    so each later batch is posted once; if it is still refused, the batch is
+    dropped and its items counted `refused`. A refusal that carries a `code`
+    is never answered this way: it is handled as a refused post (previous
+    item). (Manager decisions, 2026-12-02: no record is lost on a mixed
+    rollout; 2026-12-05: `422` too, after the staging pin check.)
   - **Rollout: the hub first.** A hub that takes `seq` (it accepts the field
     and answers an item error with its code and index) is deployed before the
     proxies that send it; both go in one pin. The previous rule keeps a proxy
