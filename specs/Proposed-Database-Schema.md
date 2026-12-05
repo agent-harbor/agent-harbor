@@ -336,14 +336,14 @@ When `strategy = disabled`, the search columns and tables are not populated
 
 #### 8a. Lightweight Search (Option D) - Session-level metadata
 
-When `search_strategy = lightweight`, search metadata is stored directly on the
+When `strategy = "lightweight"`, search metadata is stored directly on the
 sessions table. AHR files remain the source of truth for detailed content.
 
 ```sql
 -- Add these columns to sessions table (shown separately for clarity)
 ALTER TABLE sessions ADD COLUMN search_summary TEXT;       -- AI-generated or extracted summary
 ALTER TABLE sessions ADD COLUMN search_keywords TEXT[];    -- Extracted keywords/tags
-ALTER TABLE sessions ADD COLUMN search_vector TSVECTOR;    -- Generated from summary + keywords + prompt
+ALTER TABLE sessions ADD COLUMN search_vector TSVECTOR;    -- Generated from summary + keywords
 
 -- Trigger to auto-update search_vector
 CREATE OR REPLACE FUNCTION update_session_search_vector() RETURNS TRIGGER AS $$
@@ -375,7 +375,7 @@ CREATE INDEX idx_sessions_keywords ON sessions USING GIN(search_keywords);
 
 #### 8b. Full Search (Option A) - Detailed content extraction
 
-When `search_strategy = full`, detailed searchable content is extracted into
+When `strategy = "full"`, detailed searchable content is extracted into
 a separate table. This enables content-type filtering and precise seek positions.
 
 ```sql
