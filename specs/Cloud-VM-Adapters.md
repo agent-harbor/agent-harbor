@@ -466,7 +466,11 @@ deadline is the session's lifetime deadline clamped to the request time plus
 and only a deadline a caller explicitly requests beyond the cap is
 refused before any AWS call
 ([Cloud-VM-AWS-Account-Contract.md § Tags and the
-deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)). Every
+resource id such a create returns is appended to the run's ledger and synced
+before the create returns, and the run's teardown reads the ledger to know
+what to remove ([Cloud-VM-AWS-Account-Contract.md § The
+ledger](Cloud-VM-AWS-Account-Contract.md#the-ledger)).
 
 ### Request signing
 

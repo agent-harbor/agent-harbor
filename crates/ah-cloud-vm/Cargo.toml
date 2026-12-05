@@ -26,6 +26,9 @@ live-openstack = []
 
 [dependencies]
 ah-cloud-bootstrap = { workspace = true }
+# The AWS resource ledger lives under the one state-directory resolver
+# (`ah_domain_types::workspace::ah_state_base_dir`, Local-State-Channels.md).
+ah-domain-types = { workspace = true }
 # The `aws-provisioner` credential is a sealed vault object (`aws_provisioner`).
 ah-vault = { workspace = true }
 ah-vm = { workspace = true }
