@@ -3235,8 +3235,8 @@ loop's decision point and an agentic campaign manager all claim here.
     on its own server. Its claimant is its per-server key, on the wire
     `evaluation-scheduler:<instance id>`, not one name shared by every server.
     The instance id is drawn afresh each time the scheduler's server starts
-    (☐ Proposed, approval pending (FM25, 2026-11-24); it replaces the device id first proposed here, which a hub and a
-    daemon on one host under one OS user share). A restarted server claims
+    (☐ Proposed, approval pending (FM25, 2026-11-24)). It is not the machine's device id, which a hub and a
+    daemon on one host under one OS user share. A restarted server claims
     under a new id, and its previous run's claims lapse. The key is a
     structure, so a tenant can be added to it later as a further segment of
     the string.
@@ -3253,8 +3253,8 @@ loop's decision point and an agentic campaign manager all claim here.
   - **The item ids are the origin's** (☐ Proposed, approval pending (FM25, 2026-11-24)). The id is `<session id>@<ms>`,
     where `<ms>` is the start of the wait as the session's origin recorded it
     (the timestamp of the event that began the wait). A server that holds the
-    session by upload takes it from that event and never derives it again, so
-    a hub and a direct session's origin list, claim and release the item
+    session by upload takes it from that event, not from when the event reached
+    it, so a hub and a direct session's origin list, claim and release the item
     under one id.
   - <a id="who-may-claim"></a>**Who may claim** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
     agent-upgrades). A claim, renewal or release under an
@@ -3271,20 +3271,20 @@ loop's decision point and an agentic campaign manager all claim here.
     the item must be in the inbox that credential sees. Refused, with `403`:
     - a session capability token (`AhSessionToken`), as on every route that is
       neither a data endpoint nor a session tool or Manager route (the claim
-      route is neither today, whatever the claimant);
+      route is neither, whatever the claimant);
     - an SDK token (`AhSdkToken`), which the SDK route allowlist does not
-      admit to either route (today's behaviour, whatever the claimant);
+      admit to either route, whatever the claimant;
     - a person's UI credential (`AhUiToken`, the WebUI's cookie), for a claim
       under an `evaluation-scheduler:` claimant and for a decision: a page
-      does not act as a Manager's scheduler. No UI calls either route today
+      does not act as a Manager's scheduler. No UI calls either route
       (the WebUI, the TUI and the GUI take no claims), and the operator's own
       answer goes through the routes that answer an item, which a claim never
       refuses (above).
 
     An agent session, which holds only the first two, can therefore neither
-    take a scheduler's claim nor deliver a decision, on any server. This
-    passage does not change how a `smart` loop's decision point or an agentic
-    campaign manager claims under its own session id (above).
+    take a scheduler's claim nor deliver a decision, on any server. A `smart`
+    loop's decision point and an agentic campaign manager claim under their
+    own session ids, as described above.
 
     **Decided: option (a)** _Approved 2026-11-26 by ZK (B36)._ The fleet connection's credential is the user's own: the
     `ah` CLI resolves the same token or key for `--server <name>`, so this
@@ -3298,7 +3298,7 @@ loop's decision point and an agentic campaign manager all claim here.
     scheduler's identity then being the claimant it names, which the server
     cannot verify; every agent credential is refused, and so is a UI
     credential, as above. Option (a) admits no caller the user's CLI is not
-    already. The alternative, (b), was a credential only a server holds,
+    already. The alternative, (b), is a credential only a server holds,
     such as a per-server key issued when the server is added to the catalog,
     or the machine's device identity as the daemon channel names it
     (`X-AH-Device-Id`, which is not a secret on its own); it is the one to
@@ -3358,7 +3358,7 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
   scheduler does not evaluate it. A new wait of the session is a new item,
   which the Manager may evaluate. The item's `managerComposing` goes, and
   the inbox stream lists the item under `claims`. Stopping again answers
-  `200` with no `ended`. The user may answer the item as before.
+  `200` with no `ended`. The user may answer the item.
 - Who may call: the user, as for any route that answers an item. A person's
   UI credential (`AhUiToken`, the WebUI's cookie) is admitted. An agent's
   credential (a session capability token, an SDK token) and a Manager's

@@ -3840,7 +3840,7 @@ was given, and so it does not schedule evaluations.
     from typing their own: the inbox views show "Manager composing" on the
     item, with a button that stops the Manager's activity
     ([Inbox-Prioritization.md → Manager composing](Inbox-Prioritization.md#manager-composing)).
-    The evaluation-time claim stays, as a cost guard between Managers, but
+    The evaluation-time claim is a cost guard between Managers and
     never blocks the user. The user's send claims the item at send time and
     wins: it ends the Manager's claim and cancels the Manager's evaluation of
     the item, so nothing the Manager decides afterwards is delivered. The
@@ -3883,7 +3883,7 @@ was given, and so it does not schedule evaluations.
     its own sessions, and the direct sessions are among them. Each item has an
     **owning server**: the server named by the item's `server`, or the
     scheduler's own server for an item without one. The table above applies
-    unchanged, and so does "One Manager per workspace" (below).
+    to these items too, and so does "One Manager per workspace" (below).
   - **The Manager on the hub and the Manager on a daemon both work.** Which
     host runs the Manager changes nothing in what it sees or decides.
   - **Consent.** The Manager acts on a session only within what its
@@ -3921,8 +3921,7 @@ was given, and so it does not schedule evaluations.
     decide, and nothing is delivered. When the scheduler dies or is cut off
     from the owner, nothing renews the claim and it lapses at the owner on
     its own, so a lost scheduler never holds a fleet item for good.
-  - **The claimant names its server instance** (☐ Proposed, approval pending (FM25, 2026-11-24); amends the device id
-    the first proposal named). Each scheduler claims under its own key, which
+  - **The claimant names its server instance** (☐ Proposed, approval pending (FM25, 2026-11-24)). Each scheduler claims under its own key, which
     names the scheduler's server instance: an id the server draws afresh
     each time it starts. It is not the machine's device id, because a hub and
     a daemon on one host, run by one OS user, share a device id and would
@@ -3935,9 +3934,9 @@ was given, and so it does not schedule evaluations.
     and a field added to the key is added to that string as a further
     segment (`evaluation-scheduler:<instance id>:<tenant>`, for example). It
     is not one name shared by every server, because two servers' schedulers
-    would then both hold one claim. A Manager session's hold, which uses the
-    session's id as the claimant (`InboxClaims::hold_session`, "Evaluating in
-    a spawned session" below), keeps working unchanged.
+    would then both hold one claim. A Manager session's hold uses the
+    session's id as its claimant (`InboxClaims::hold_session`, "Evaluating in
+    a spawned session" below), not this key.
   - **Who may claim and deliver on another server** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
     agent-upgrades). Only a server acting as a Manager's scheduler, a daemon
     or the hub, may claim, renew or release an item on another server and
@@ -4299,8 +4298,7 @@ These points the decisions above leave to the implementation:
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. Consent is the session's
-  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ It replaces the approved rule that a session with no stored
-  set was evaluated under a boundary allowing only `continue`). A session
+  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._). A session
   that is not configured with auto-answering gets no automated Manager
   action, not even `continue`: a session with no stored set, or a set that
   names no category of the Manager's boundary (`none`, or `safety-prompts`
@@ -4325,7 +4323,7 @@ These points the decisions above leave to the implementation:
   - **The owner checks again.** The owning server's check of the session's
     consent when a decision arrives
     ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision))
-    stays, as a race guard: it applies the same rule, so a `continue` for a
+    is a race guard: it applies the same rule, so a `continue` for a
     session with no stored set is answered `200` with `outcome: deferred`
     (`not_consented`) and nothing is delivered.
 

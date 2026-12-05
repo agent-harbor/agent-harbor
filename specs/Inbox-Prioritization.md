@@ -726,8 +726,8 @@ session's waits:
   daemon lists it once, as its own item, and leaves out the hub's copy.
   ☐ Proposed, approval pending (FM25, 2026-11-24): the start in the id (`<session id>@<ms>`) is the one the session's
   origin recorded, the timestamp of the event that began the wait. The hub,
-  which receives the event by upload, takes the start from the event and
-  never derives it again (not from when the upload arrived), so its copy and
+  which receives the event by upload, takes the start from the event, not
+  from when the upload arrived, so its copy and
   the origin's carry one id, and a claim or a decision names one item on
   both.
 - **The scheduler reads this inbox.** It evaluates the merged list, and not
