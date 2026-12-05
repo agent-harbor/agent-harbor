@@ -1,0 +1,83 @@
+#+TITLE: A session branch is authorized by read access to its source session alone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ ddb1c012c
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (create_session_branch_from_request), specs/Agent-Time-Travel.md § Security and Privacy
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-12 (deep-think review of the session-core cluster, batch x001), checked 2026-12-04
+  :END:
+
+* Observed
+
+  =POST /api/v1/sessions/{id}/branch= creates a session with a writable
+  workspace and starts an agent in it. Its only authorization is access to
+  the source session. =create_session_branch_from_request= in
+  =handlers/sessions.rs=:
+
+  #+begin_example
+      // THE authorization. Everything read after this is read because the branch
+      // needs it, not to decide whether the caller may have one — which is why
+      // the two reads below may come back empty for a session this one admits.
+      let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+  #+end_example
+
+  So a workspace member who may only observe sessions can start agent work
+  by branching one. Before this batch =specs/Agent-Time-Travel.md= § Security
+  and Privacy allowed exactly that reading ("SessionTimeline/seek/SessionBranch
+  require the same permissions as session access"), while
+  =specs/Session-Sharing.md= § Read-Only Viewer withheld branching from a
+  viewer only by hiding the control ("a follower starts no branch").
+
+* Expected
+
+  =specs/Agent-Time-Travel.md= § Security and Privacy, as amended in this
+  batch: "SessionBranch starts new agent work with a writable workspace, so
+  it requires, besides access to the source session, the right to start
+  agent work in the session's workspace (`task.create` in Organizational
+  Context); reading a session never confers it, and neither does a share
+  grant".
+
+* Evidence
+
+  Measured by reading the handler at agent-harbor =ddb1c012c=; no program
+  was run.
+
+  #+begin_example
+  $ grep -n 'THE authorization' -A3 crates/ah-rest-server/src/handlers/sessions.rs
+  7636:    // THE authorization. Everything read after this is read because the branch
+  7637-    // needs it, not to decide whether the caller may have one — which is why
+  7638-    // the two reads below may come back empty for a session this one admits.
+  7639-    let parent = require_tenant_session(state, tenant_ctx, parent_session_id).await?;
+  #+end_example
+
+  =require_tenant_session= admits any caller of the session's tenant who can
+  see the session; no =task.create= (or other capability) check follows in
+  the function. An independent reader upheld the finding in part (kind
+  =contradiction=, severity =low=): share-token grantees do not reach the
+  branch route, so the exposure is authenticated read-only members.
+
+  Searched =issues/= (live and history) for =branch=, "Agent-Time-Travel",
+  =SessionBranch=: related records are about hosted branch placement
+  (=2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org=,
+  =2026-10-20-a-hosted-branch-child-is-restored-by-prompt-replay-never-resumed-natively.org=),
+  not authorization.
+
+* Related
+
+  - [[file:../specs/Agent-Time-Travel.md][Agent-Time-Travel.md]] § Security and Privacy.
+  - [[file:../specs/Session-Sharing.md][Session-Sharing.md]] § Read-Only Viewer.
+  - [[file:../specs/Organizational-Context.md][Organizational-Context.md]] (=task.create=).
+  - [[file:2026-12-04-branchsession-is-not-role-gated-so-any-sdk-caller-can-start-a-new-execution-with-a-role-of-its-choosing.org][2026-12-04-branchsession-is-not-role-gated-...org]] (the SDK side of the same route).
+
+* Confirmation
+
+  Demonstrated by the code reading under * Evidence. The regression test the
+  fix owes, in =crates/ah-rest-server/tests/=: an organization whose
+  =reader= role grants session observation and not =task.create=; a reader
+  calls =POST /sessions/{id}/branch= on a session they can view and gets
+  =403= with no session created. Control: a member whose role grants
+  =task.create= branches the same session.

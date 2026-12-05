@@ -733,6 +733,15 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=sds3_keying_end_to_end)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
+# The isolated-server end-to-end test (REST-Service API.md § Answer a held
+# question) starts a real `ah server` and waits up to 60 s for it to serve,
+# up to 120 s for the scripted agent's held permission gate, and up to 120 s
+# for the turn to end once the gate is answered. Its own deadlines add up to
+# more than the default budget, so it gets a budget that covers them.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=isolated_server_drives_scripted_agent)'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
+
 # RA-M3's `fifty_wrappers_make_one_hub_connection` holds fifty wrapper feeds
 # idle for 5 minutes by design (the plan's verification counts the hub
 # requests over that window), after starting a hub and a workstation daemon:
@@ -3195,6 +3204,18 @@ filter = 'package(=ah-cli) & binary(=session_state_scenarios_e2e) & test(/test_n
 test-group = 'host-interactive-e2e'
 threads-required = 6
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+# ── the hub against the real call engine (VCP-M1b) ────────────────────────
+# `vcp_m1b_engine_bridge_against_the_conductor` starts the voice prototypes'
+# conductor as a process (its Python, its cascade talker on local stubs), waits
+# for it to prepare a call while it rings, then answers and hangs up
+# (milestones/2026-11-27-Voice-Calls-In-Product.milestones.org, VCP-M1b). The
+# conductor's start and the opening it makes take longer than the default 60 s
+# on a loaded host; 240 s holds them. The test is ignored by default (it needs
+# the conductor's venv), so this budget applies only when it is asked for.
+[[profile.default.overrides]]
+filter = 'package(=ah-rest-server) & binary(=voice_engine_conductor)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 # ── the remote traffic report's connection reuse (RA-M10) ─────────────────
 # `the_remote_traffic_report_reuses_one_connection` keeps a remote-mode relay's

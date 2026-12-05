@@ -161,6 +161,11 @@ fn records_a_resume(event: &SessionEvent) -> bool {
     }
 }
 
+/// How long a resume waits for a finished launch to be swept from
+/// `running_tasks` before reading it as still running: several runs of the
+/// once-a-second sweep.
+const FINISHED_LAUNCH_SWEEP_WAIT: Duration = Duration::from_secs(10);
+
 /// Request cooperative retirement and join it.
 ///
 /// Awaiting an [`AgentProcessHandle`] resolves only after its owner has
@@ -741,11 +746,21 @@ enum LaunchLayer4BuildOutcome {
 /// the session there with the launcher defaults. The server-owned
 /// `ah.launch.*` / `ah.workspace.*` labels describe THIS daemon's launch and
 /// workspace and are not forwarded (the target would refuse them anyway).
+///
+/// `extensions` is the Extension selection stored with the session
+/// ([`stored_task_extensions_request`]). It is delivered unresolved as the
+/// target's `extensions`, which the target server resolves at its own launch, so
+/// the task is never started there without it (Department SaaS Connectors
+/// M8; platform TPWI § "Department SaaS connector hosts through the out-of-uid
+/// broker", rule 11, decision 13). A selection whose serialized `extensions` is
+/// over 1 MiB refuses the hand-off before anything is sent (decision 20;
+/// [`ah_extensions::handoff::remote_rest_handoff_extensions`]).
 fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
     origin: Option<ah_rest_api_contract::ChannelOrigin>,
     under_launch_envelope: bool,
+    extensions: Option<&ah_rest_api_contract::ExtensionsRequest>,
 ) -> Result<CreateTaskRequest> {
     if under_launch_envelope {
         anyhow::bail!(
@@ -765,6 +780,15 @@ fn remote_rest_create_task_request_for_session(
             session.id
         );
     }
+    // The refusal is folded into the error's own message rather than wrapped
+    // as a context layer: the session's recorded failure is the error's
+    // `Display` (`record_remote_rest_dispatch_error`), which prints only the
+    // outermost layer, so a `session …` context would hide the reason.
+    let extensions = ah_extensions::handoff::remote_rest_handoff_extensions(
+        &format!("the remote REST target for workspace '{target_workspace_identity}'"),
+        extensions,
+    )
+    .map_err(|refusal| anyhow::anyhow!("session {}: {refusal}", session.id))?;
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -812,7 +836,7 @@ fn remote_rest_create_task_request_for_session(
         delivery: None,
         output,
         task_executor: None,
-        extensions: None,
+        extensions,
         manager: None,
         labels: session
             .task
@@ -4081,8 +4105,21 @@ impl TaskExecutor {
                 resuming.remove(&reserved_session_id);
             }
         });
-        if self.running_tasks.read().await.contains_key(session_id) {
-            anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+        // A launch that has finished stays listed until the once-a-second
+        // sweep (`cleanup_completed_tasks`) joins and removes it, while the
+        // session already reads its end. A follow-up's resume waits for that
+        // removal instead of reading the launch as running (Note 764,
+        // finding (2)); a launch that still runs refuses it.
+        let deadline = tokio::time::Instant::now() + FINISHED_LAUNCH_SWEEP_WAIT;
+        loop {
+            let finished = match self.running_tasks.read().await.get(session_id) {
+                None => break,
+                Some(launch) => launch.is_finished(),
+            };
+            if !finished || tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(reservation)
     }
@@ -7795,12 +7832,32 @@ impl TaskExecutor {
                 return Err(error);
             }
         };
-        let target_request = match remote_rest_create_task_request_for_session(
-            &internal_session.session,
-            &target_workspace_identity,
-            origin,
-            under_launch_envelope,
-        ) {
+        // Decision 18 (platform TPWI rule 11; DSC M8 decision D2): a session
+        // under a third-party grant is not handed off to a remote REST
+        // target, which could not authenticate the grant and would treat the
+        // session as trusted. Read from this process's grant marker, the input
+        // of every other launch-time refusal of a third-party session here
+        // (`refuse_unlaunchable_connector_set`), and checked before the
+        // request is built or anything is sent. The session's stored
+        // Extension selection is read next: one that cannot be read refuses
+        // the hand-off rather than sending the task without it.
+        let target_request =
+            ah_extensions::handoff::refuse_remote_rest_handoff_under_third_party_grant(
+                ah_config_types::session_trust::third_party_grant_presence_from_env(),
+                &target_rest_url,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|()| stored_task_extensions_request(internal_session, session_id))
+            .and_then(|extensions| {
+                remote_rest_create_task_request_for_session(
+                    &internal_session.session,
+                    &target_workspace_identity,
+                    origin,
+                    under_launch_envelope,
+                    extensions.as_ref(),
+                )
+            });
+        let target_request = match target_request {
             Ok(request) => request,
             Err(error) => {
                 self.fail_task_start_after_workspace_error(
@@ -11175,21 +11232,27 @@ impl TurnControls {
         let (sender, mut frames) = mpsc::unbounded_channel();
         self.links.lock().await.insert(session_id.clone(), (id, sender));
         let (mut reader, mut writer) = tokio::io::split(stream);
-        loop {
-            tokio::select! {
-                frame = frames.recv() => match frame {
-                    Some(frame) => {
-                        if frame.write_to(&mut writer).await.is_err() {
+        // The echo of the registration tells the client this task manager
+        // serves the link (`ah_agents::turn_control::connect`): only then does
+        // it hold the agent's permission requests for answers sent here.
+        let echo = TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec());
+        if echo.write_to(&mut writer).await.is_ok() {
+            loop {
+                tokio::select! {
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if frame.write_to(&mut writer).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    // The client sends nothing after its opener: a read that ends
+                    // is the link closing.
+                    read = TaskManagerMessage::read_from(&mut reader) => {
+                        if read.is_err() {
                             break;
                         }
-                    }
-                    None => break,
-                },
-                // The client sends nothing after its opener: a read that ends
-                // is the link closing.
-                read = TaskManagerMessage::read_from(&mut reader) => {
-                    if read.is_err() {
-                        break;
                     }
                 }
             }

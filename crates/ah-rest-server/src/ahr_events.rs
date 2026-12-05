@@ -1185,6 +1185,59 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// A session's `events.ahr` opened for reading, with its length when it
+    /// was opened, `None` when it has none: what
+    /// [`Self::read_session_file`] reads, without reading it into memory
+    /// (HHP-M2 F10: the AHR download streams it).
+    ///
+    /// The cached writer is flushed and the file opened under the session's
+    /// events lock, so the length ends at a block boundary, as
+    /// [`Self::read_session_file`]'s copy does. The handle is opened before
+    /// the lock is released: a re-import that truncates the recording
+    /// afterwards removes `events.ahr` and writes a new file under the name
+    /// ([`Self::truncate_session`]), and the handle still reads the file it
+    /// opened, so a reader of the first `len` bytes gets exactly the flushed
+    /// prefix it measured. Blocking IO: call it off the async workers. The
+    /// tail hint beside the file (`events.ahr.tail`) is not part of it.
+    pub fn flushed_session_file(&self, session_id: &str) -> Result<Option<(std::fs::File, u64)>> {
+        anyhow::ensure!(
+            is_safe_session_id_component(session_id),
+            "refusing to read AHR events for unsafe session_id"
+        );
+        // As in `read_session_file`: a read never creates the session's
+        // directory, which locking would.
+        let has_writer =
+            self.writers.lock().is_ok_and(|writers| writers.map.contains_key(session_id));
+        if !has_writer && !events_ahr_path(&self.recordings_dir, session_id).exists() {
+            return Ok(None);
+        }
+        let _file_lock = self.lock_session_events(session_id)?;
+        if let Ok(writers) = self.writers.lock() {
+            if let Some(cached) = writers.map.get(session_id) {
+                if let Ok(mut writer) = cached.writer.lock() {
+                    writer.flush_current_block().with_context(|| {
+                        format!("flushing the AHR writer of session {session_id}")
+                    })?;
+                }
+            }
+        }
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let file = match std::fs::File::open(&events_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("opening {}", events_path.display()))
+                );
+            }
+        };
+        let len = file
+            .metadata()
+            .with_context(|| format!("reading the length of {}", events_path.display()))?
+            .len();
+        Ok(Some((file, len)))
+    }
+
     /// Empty a session's `events.ahr` so its recording can be uploaded again
     /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
     /// re-import truncates the recording).
@@ -2757,6 +2810,60 @@ pub fn is_safe_session_id_component(session_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// HHP-M2 F10: the AHR download's file handle covers what the writer had
+    /// buffered (it is flushed first), and still reads exactly that prefix
+    /// after a re-import truncates the recording, which removes the file and
+    /// writes a new one under its name.
+    #[test]
+    fn a_flushed_session_file_reads_its_prefix_after_a_truncation() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = super::AhrEventWriterRegistry::new(
+            dir.path().to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let session = "f10-session";
+        assert!(
+            registry.flushed_session_file(session).expect("open").is_none(),
+            "no recording"
+        );
+        for index in 0..50_u32 {
+            registry
+                .write_event(
+                    session,
+                    &ah_rest_api_contract::SessionEvent::status(
+                        ah_rest_api_contract::SessionStatus::Running,
+                        1_000 + u64::from(index),
+                    ),
+                    index,
+                )
+                .expect("write event");
+        }
+        // Not flushed by the caller: the open flushes the buffered block.
+        let (mut file, len) =
+            registry.flushed_session_file(session).expect("open").expect("a recording");
+        let on_disk = std::fs::read(super::events_ahr_path(dir.path(), session)).expect("read");
+        assert_eq!(
+            len,
+            on_disk.len() as u64,
+            "the length is the flushed file's"
+        );
+        assert!(len > 0);
+        assert_eq!(
+            registry.read_session_file(session).expect("read").expect("bytes"),
+            on_disk,
+            "the same bytes read_session_file returns"
+        );
+
+        registry.truncate_session(session).expect("truncate");
+        let mut streamed = Vec::new();
+        (&mut file).take(len).read_to_end(&mut streamed).expect("read the handle");
+        assert_eq!(
+            streamed, on_disk,
+            "the handle still reads the prefix it measured"
+        );
+    }
 
     /// M16 review finding 8: a delivered `user_input` record is a release
     /// record whatever order its payload's keys come in. Without

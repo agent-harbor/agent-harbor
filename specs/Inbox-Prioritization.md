@@ -818,8 +818,9 @@ the operator is typing, never moves for a change the operator did not cause
 inbox.
 
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
-under the header while the operator arrived through Next, with the position
-("2 of 5").
+in the status bar
+([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
+while the operator arrived through Next, with the position ("2 of 5").
 
 ## CLI and Streaming
 
@@ -886,6 +887,46 @@ needs reminding.
 the item's question card shows it pre-selected or pre-filled with its rationale,
 confidence, and a **Send draft** button. The explanation line gains
 "draft ready". A draft does not change the item's place in the order.
+
+<a id="manager-composing"></a>
+
+## Manager Composing
+
+_Approved 2026-11-26 by ZK (B35)._ The user must see
+that a Manager is composing an answer for an item, without that blocking
+them from typing their own answer, and has a button to stop the Manager's
+activity. The user's send always claims the item at send time and wins,
+cancelling the Manager's evaluation of it
+([Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
+The inbox views show "Manager composing" on the item and offer the stop
+action.
+
+☐ Proposed, approval pending (FM25, 2026-11-28):
+
+- **What the server serves.** An item a Manager is composing an answer for
+  carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in
+  `GET /api/v1/inbox`: the live claim a Manager holds on it where the item's
+  claims are held
+  ([REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The inbox
+  stream lists the item under `claims` when a Manager starts or stops
+  composing it, so a view reads the inbox again then
+  ([REST-Service/API.md → The inbox stream](REST-Service/API.md#inbox-stream)).
+  On a daemon's merged inbox, a fleet item carries the value its owning
+  server serves. A direct session's item on the hub carries none: its
+  claims are held at its origin.
+- **The badge.** The item's card (WebUI inbox and session pages, TUI
+  dashboard card) shows "Manager composing" while `managerComposing` is
+  present, beside the explanation line, with how long it has composed
+  (from `since`). The composer stays enabled: typing and sending are never
+  disabled or delayed by it. Sending ends the badge (the server ends the
+  claim).
+- **The stop button.** Beside the badge, "Stop Manager" calls
+  `POST /api/v1/inbox/items/{itemId}/stop-manager`
+  ([REST-Service/API.md → Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+  The item stays in the inbox, with the operator, until its wait ends; the
+  Manager does not take it again.
+- The views are not built yet; the request to their owner is
+  `issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org`.
 
 ## WebUI Changes
 

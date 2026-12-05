@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: CKS-M0: the operator reviews Configuration.md § "Key scopes: daemon-wide and task-scoped keys" (drafted 2026-11-24, uncommitted on badges-launchers), answers its open questions 1 to 3 at least (database org/team layers for host keys, the daemon's environment, keys a task may narrow), and approves or amends the scope names, layer sets and reporting. Nothing is built before that approval. Then CKS-M1 (declarations and classification of every key, enforced at load, --explain-security from the declarations, the [repository-fetcher] filter replaced), CKS-M2 (one per-task resolver in the daemon and the launched process), CKS-M3 (database layers, the REST server's TOML file, the remaining open questions).
-  :last_updated: 2026-11-24
+  :next_steps: CKS-M0: open questions 2 (environment and command line only where declared) and 3 (a fourth scope, host-narrowable) were decided 2026-12-04 (relayed by fm-mgr). Open question 1 waits on the operator's review of option C (organization-scoped values, drafted 2026-12-04, approval: pending). Nothing is built before that. Then CKS-M1 (declarations and classification of every key, enforced at load, --explain-security from the declarations, the [repository-fetcher] filter replaced), CKS-M2 (one per-task resolver in the daemon and the launched process), CKS-M3 (database layers, the REST server's TOML file, the remaining open questions).
+  :last_updated: 2026-12-04
   :current_milestone: CKS-M0
   :executive_summary: Proposed, not started. Every configuration key declares a scope: host (daemon-wide, read only from system, managed and user files), task (resolved per task from that task's workspace and repository) or invocation (the foreground ah process). One declaration feeds the loader, the daemon, the per-task resolver and ah config --explain-security, so they cannot disagree.
   :END:
@@ -117,7 +117,7 @@
     - [X] =specs/Configuration.md= § "Key scopes: daemon-wide and task-scoped keys" (☐ Planned): CKS-AREQ1 to CKS-AREQ5 restating the direction; the proposed scopes (=host=, =task=, =invocation=), the declaration, enforcement at load, per-task resolution, reporting, the default and migration rule, and the open questions.
     - [X] Cross-references: Configuration.md "[repository-fetcher] Section" and Repository-State-Fetcher.md § "Configuration" ("Where the daemon reads it") point at the new section as the replacement of amendment 27's filter (proposed).
     - [X] This plan file and the triggering issue.
-    - [ ] Operator review: open questions 1 to 3 answered (still open); scope names, layer sets and the reporting format _Approved 2026-12-01 by ZK (per-key configuration scopes)._ with the section text (625781a0cd).
+    - [ ] Operator review: open questions 2 and 3 answered (_Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._ _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._); open question 1: the operator chose neither A nor B (2026-12-04) and asked for scoping of the value itself, drafted as option C (Configuration.md § "Organization-scoped values"), approval: pending; scope names, layer sets and the reporting format _Approved 2026-12-01 by ZK (per-key configuration scopes)._ with the section text (625781a0cd).
 
 *** Verification
     - test_name: milestone-lint and markdown hooks on the changed files
@@ -137,7 +137,7 @@
       approval: _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._
 
 *** Outstanding Tasks
-    - [ ] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them.
+    - [ ] Operator decisions on the open questions of Configuration.md § "Key scopes", at least 1 (database org/team layers for host keys), 2 (the daemon's environment and command line) and 3 (keys with a daemon default a task may narrow); CKS-M1's classification depends on them. 2 and 3 decided 2026-12-04 as proposed (relayed by fm-mgr); 1 awaits the operator's review of option C.
 
 ** CKS-M1: Declarations, enforcement at load and reporting
    :PROPERTIES:
@@ -190,7 +190,7 @@
       approval: pending
 
 *** Outstanding Tasks
-    - [ ] Decide, with CKS-M0's answers, the scope of each key named in open question 3 before classifying them.
+    - [ ] Classify the keys named in open question 3 as =host-narrowable= (decided 2026-12-04) and state each one's narrowing direction.
 
 ** CKS-M2: Per-task resolution in the daemon
    :PROPERTIES:

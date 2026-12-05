@@ -90,6 +90,8 @@ use crate::aws_query::{
 };
 use crate::aws_roles_anywhere::{CreateSessionRequest, X509Identity, create_session};
 use crate::aws_rotation::{RotationOptions, RotationOutcome, rotate_static_key};
+// The tag whose value narrows a session: `<prefix>run`.
+use crate::aws_tags::RUN_TAG;
 use crate::creds::{CredentialSource, CredentialsError};
 
 /// The cloud identifier used in credential errors.
@@ -109,9 +111,6 @@ pub const DEFAULT_ROTATE_AFTER_DAYS: u32 = 30;
 
 /// The tag-key prefix when none is configured (`tags.prefix`).
 pub const DEFAULT_TAG_PREFIX: &str = "ah:";
-
-/// The tag whose value narrows a session: `<prefix>run`.
-const RUN_TAG: &str = "run";
 
 /// STS limits the packed session policy to 2048 characters
 /// (<https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRole.html>).
@@ -688,6 +687,10 @@ pub struct SessionMinter {
     policy: String,
     rotation_options: RotationOptions,
     last_rotation: Mutex<Option<AutoRotation>>,
+    /// The principal of the latest session STS minted (`AssumedRoleUser`'s
+    /// ARN); `None` before the first mint and for a source that passes the
+    /// identity's own credentials through unnarrowed.
+    principal: Mutex<Option<String>>,
 }
 
 /// What the automatic rotation of the static key did at the latest mint that
@@ -812,6 +815,7 @@ impl SessionMinter {
             policy,
             rotation_options: RotationOptions::default(),
             last_rotation: Mutex::new(None),
+            principal: Mutex::new(None),
         })
     }
 
@@ -832,6 +836,7 @@ impl SessionMinter {
             policy,
             rotation_options: self.rotation_options.clone(),
             last_rotation: Mutex::new(None),
+            principal: Mutex::new(None),
         })
     }
 
@@ -933,6 +938,17 @@ impl SessionMinter {
         if let Ok(mut guard) = self.last_rotation.lock() {
             *guard = Some(result);
         }
+    }
+
+    /// The principal of the session this minter minted last: the
+    /// `AssumedRoleUser` ARN STS returned
+    /// (`arn:aws:sts::<account>:assumed-role/<role>/ah-<session>`). It is the
+    /// value of the `ah:owner` tag (AWC-AREQ4, "the minting principal").
+    /// `None` before the first mint, and for `profile` and `ambient` without
+    /// `credential.role-arn`, which pass the identity's own credentials
+    /// through without an `AssumeRole`.
+    pub fn principal(&self) -> Option<String> {
+        self.principal.lock().ok().and_then(|g| g.clone())
     }
 
     /// The source this minter uses.
@@ -1227,6 +1243,9 @@ impl SessionMinter {
     ) -> Result<AwsCredentials, CredentialsError> {
         let sts = parse_sts_credentials(body)
             .map_err(|e| self.fail(format!("the STS response is unusable: {e}")))?;
+        if let Ok(mut principal) = self.principal.lock() {
+            *principal = sts.assumed_role_arn.clone();
+        }
         Ok(AwsCredentials {
             access_key_id: sts.access_key_id,
             secret_access_key: sts.secret_access_key,

@@ -1143,8 +1143,8 @@ The first production integration is in place:
   writes only `ca.pem` to `--out-dir` for the child's trust environment
   (RLP-AREQ3). On macOS, when the local proxy's persistent device CA
   exists, `ah` reads its key from the Keychain without a dialog and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key (decision Q108); the listener then signs with it, so
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled
+  pipe that carries the key (decision Q108); the listener then signs with it, so
   agents that verify only against the system trust settings accept it, and
   falls back to a per-session CA with a warning when it does not permit a
   routed host. When `ah` cannot read the key it refuses the launch of such
@@ -1710,18 +1710,17 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/v1/`.
   - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
     Google login):
-    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
-    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
-      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
-      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
-      `:connectInstance` and `:proxyCommand`.
-    - This host is a namespace less a denylist: agy adds methods between
-      releases, and no agy 1.4 binary was available to observe. It is the
-      weakest of the allowlists: a minting or account method Google adds
-      later is forwarded until it is added to the denylist. The exposure is
-      bounded because agy's Google login is not held (decision Q32) and its
-      token serves Code Assist only; an allowlist of methods should replace
-      the denylist once an agy 1.4 binary can be observed.
+    - Allowed: the `GET|POST /v1internal:<method>` methods the supported agy
+      release (1.4.5) is observed to call, listed with that version in
+      `llm_api_proxy::remote::path_policy`, and `GET /v1internal/**` (its
+      long-running operations and catalogs).
+    - Every other method is refused, among them the ones that mint, list or
+      revoke device credentials or write settings (`:getBundleWriteMint`,
+      `:listAuthorizedDevices`, `:revokeAuthorizedDevice`, `:registerWebPush`,
+      `:setUserSettings`, `:setCodeAssistGlobalUserSetting`,
+      `:listInstances`, `:connectInstance`, `:proxyCommand`). A method a new
+      agy release starts calling is added from an observation of that
+      release and its real-binary test, never admitted by its namespace.
   - `opencode.ai` (OpenCode's Zen and Go gateways; two generations of
     paths, because the gateway serves both and the proxy must pass whichever
     the installed OpenCode sends):
@@ -2425,7 +2424,9 @@ the account, the window headers and the time. It reaches the live viewer, the
 Records are de-duplicated by provider request id, so a held, replayed or
 retried request is counted once. A stream cut before its final usage is
 counted from its first usage event (Anthropic `message_start`) plus output
-estimated from the streamed text, and marked estimated. _Why_: the cost and
+estimated from the streamed text, and marked estimated; a stream the agent
+cancels (it closes the connection, resets its HTTP/2 stream, or closes its
+WebSocket during a turn) is cut too, and still yields its record. _Why_: the cost and
 occupancy figures must not depend on the agent or on the proxy mode.
 _Observed_: a remote-proxy Claude Code session with one subagent call and one
 compaction delivers each record once, live.
@@ -2810,7 +2811,9 @@ With the setting on:
   most 5 seconds, half of the proxy's 10-second post limit, and answers `503`
   with `Retry-After` when it cannot commit within it (the write lock not taken
   in time, the database failing); it answers `429` with `Retry-After` when its
-  writer is saturated and it does not try. Both are transient to the proxy,
+  writer is saturated and it does not try: at most four posts commit at once,
+  since SQLite takes one writer at a time and a fifth would wait past the
+  bound anyway. Both answers carry `Retry-After: 1`. Both are transient to the proxy,
   which keeps the items at the front of its backlog and posts them again. A
   busy hub never answers a final `4xx`, which would drop the batch. No commit
   the hub waits for outlasts the proxy's limit, so the proxy never re-posts a
@@ -2825,8 +2828,12 @@ With the setting on:
   already stores (LRC-AREQ1, "A binding outlasts a hub restart"); it is not
   written as a usage row.
 - **A retention bound.** A row is deleted `llm-proxy.usage-retention-days`
-  days after it was written (default 30), and with its session. The in-memory bounds of LRC-AREQ1 still bound the live channel;
-  they no longer drop what is stored.
+  days after it was written (default 30), by a sweep the hub runs at start
+  and hourly. A session deleted through the API
+  (`DELETE /api/v1/sessions/{id}`) takes its rows with it at once; the rows
+  of a session that ends any other way, or that the hub holds no row for,
+  go with the sweep. The in-memory bounds of LRC-AREQ1 still bound the live
+  channel; they no longer drop what is stored.
 - **Readers resume from the rows.** After a restart the hub serves a session's
   stored rows on `GET /api/v1/sessions/{id}/events`, ordered by capture
   session and `seq`, before the live records, so the device recorder and the

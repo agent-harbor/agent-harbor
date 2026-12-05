@@ -340,4 +340,4 @@ pub use dependencies::{
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};
+pub use server::{BadgeOrgInclusionsReader, BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

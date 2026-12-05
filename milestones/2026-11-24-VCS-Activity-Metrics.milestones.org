@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: VAM-M1 to VAM-M4 completed (VAM-M4, the forge import, 2026-11-29, 369439fdae); their spec amendments were approved 2026-11-29 by operator (relayed by fm-mgr), and so were Q4 (never verify signatures) and Q2 (add *.snap and *.designer.cs to the generated list, and a documentation file type). VAM-M6 (Q2) completed 2026-11-29 (e47fe37a82); its spec amendments (the documentation class's place, attribute-only marking, the file-type map version 2) await operator review. Next: VAM-M5 once FOBS-M8 exists.
-  :last_updated: 2026-11-29
-  :current_milestone: VAM-M5
+  :next_steps: VAM-M1 to VAM-M4 completed (VAM-M4, the forge import, 2026-11-29, 369439fdae); their spec amendments were approved 2026-11-29 by operator (relayed by fm-mgr), and so were Q4 (never verify signatures) and Q2 (add *.snap and *.designer.cs to the generated list, and a documentation file type). VAM-M6 (Q2) completed 2026-11-29 (e47fe37a82); its spec amendments (the documentation class's place, attribute-only marking, the file-type map version 2) await operator review. Next: VAM-M7 (check-attr reads only the commit's .gitattributes, decided 2026-12-04), and VAM-M5 once FOBS-M8 exists.
+  :last_updated: 2026-12-05
+  :current_milestone: VAM-M7
   :executive_summary: Approved 2026-11-26; VAM-M1 (local counting), VAM-M2 (OTLP export, Grafana recipes), VAM-M3 (author registry from local features), VAM-M4 (forge import) and VAM-M6 (Q2: snapshot and designer files generated, a documentation file type) completed. The daemon counts, from the repository state fetcher's mirrors, every author's commits and lines added, removed and edited per file type per repository, over 7d/30d/90d windows of authored dates, deduplicated across branches, rebases and forks with the badges' patch-id and message-digest rules. The counts are gauges built for one max and one sum in Grafana, exported over the daemon's OTLP exporter (and later the FOBS-M8 Prometheus surface), off by default, never public.
   :END:
 
@@ -444,3 +444,26 @@
       summary: As implemented in VAM-M6 (amended in VAM-M6, _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._). (1) The documentation class comes after vendored, generated and lockfile and before the exact names and extensions: a documentation path that is also vendored, generated or a lock file keeps that class, so file_type!~"generated|vendored|lockfile" excludes exactly what it excluded before; Linguist applies its three attributes independently (each only removes a file from the language statistics, docs/overrides.md) and orders nothing, so the order is the label's. (2) Only a set linguist-documentation marks a path: the map adopts none of Linguist's built-in documentation paths (docs/, README, ...), which -linguist-documentation exists to undo in Linguist, because the decision names only the paths .gitattributes marks; so unset, false and unspecified mark nothing and have nothing to undo. (3) The version bumped is FILE_TYPE_MAP_VERSION (1 to 2, file_type_map="2"), by § File types' own rule, not COUNTING_RULES_VERSION as the milestone's deliverable says; counting_rules stays 2. Also recorded, as the decision's literal reading rather than an amendment: .snap is any file so named, and names are compared lowercased as before. The Q2 entry now says implemented.
       commits: e47fe37a82 (feat(vcs-activity): snapshot and designer files, documentation class (VAM-M6))
       approval: _Approved 2026-12-01 by ZK (the VAM-M6 amendments)._
+
+** VAM-M7: Attributes from the commit's .gitattributes only
+   :PROPERTIES:
+   :status: planned
+   :depends_on: VAM-M1
+   :complexity: small
+   :END:
+
+   § Generated, vendored and lock files: =check-attr= ignores the user's global
+   =core.attributesFile= and the system attributes file, so two machines that
+   mirror the same remotes classify alike (VAM-AREQ2). Today the reader runs
+   =check-attr= with Git's defaults, and a global =linguist-generated= entry
+   reclassifies a path (measured with git 2.54.0, 2026-12-01).
+
+*** Deliverables
+    - [ ] =attributes_of= (=crates/ah-vcs-activity/src/engine.rs=) runs =check-attr= with =-c core.attributesFile=/dev/null= and =GIT_ATTR_NOSYSTEM=1=; =MirrorReader= (=crates/ah-repository-fetcher/src/reader.rs=) gains a way to pass them, since =bytes= takes the command name first.
+    - [ ] The counting-rules or file-type-map version is bumped if cached classifications may differ, so cached commits are read again.
+
+*** Verification
+    - test_name: vam_global_attributes_do_not_change_classification
+      file: crates/ah-vcs-activity/tests/
+      description: A planted global attributes file (=GIT_CONFIG_GLOBAL= pointing at a config whose =core.attributesFile= marks =gen.rs= =linguist-generated=, and a system file under =GIT_CONFIG_SYSTEM=) leaves =gen.rs= in its language class. Control: the same path marked in the commit's =.gitattributes= counts as =generated=.
+      status: pending

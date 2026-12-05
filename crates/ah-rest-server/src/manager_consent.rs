@@ -757,6 +757,7 @@ pub mod guarded {
     use axum::{
         Extension, Json,
         extract::{Path, State},
+        http::HeaderMap,
         response::Response,
     };
     use serde_json::Value;
@@ -772,6 +773,42 @@ pub mod guarded {
         RespondToFeedbackRequest, RespondToFeedbackResponse, SessionPromptRequest,
     };
 
+    /// Whether the caller's send is the user's: neither a Manager's (its
+    /// token names its session) nor an agent's (a session capability token
+    /// or an SDK token). Only the user's send wins over a composing Manager,
+    /// and only the user stops one
+    /// ([`crate::handlers::inbox::stop_inbox_item_manager`]).
+    pub(crate) fn users(headers: &HeaderMap, manager: Option<&ManagerCaller>) -> bool {
+        manager.is_none_or(|caller| caller.0.is_none())
+            && !crate::data_auth::presents_agent_credential(headers)
+    }
+
+    /// Carry out `send`, the caller's answer to `session_id`. The user's
+    /// send wins over a composing Manager (`specs/Manager-Agent.md` § The
+    /// evaluation scheduler, "The user's send wins"; B35, decided 2026-11-26
+    /// by operator, relayed by fm-mgr): before it is delivered, the session's
+    /// items are taken for the operator, which ends every Manager's claim on
+    /// them and cancels their evaluations here, so nothing a Manager decides
+    /// afterwards is delivered. It is never refused for a claim. A send that
+    /// fails gives the items back (the cancelled evaluations are retried).
+    async fn sent<T>(
+        state: &AppState,
+        headers: &HeaderMap,
+        manager: Option<&ManagerCaller>,
+        session_id: &str,
+        send: impl std::future::Future<Output = ServerResult<T>>,
+    ) -> ServerResult<T> {
+        let users = users(headers, manager);
+        if users {
+            crate::handlers::inbox::the_user_answers(state, session_id);
+        }
+        let sent = send.await;
+        if users && sent.is_err() {
+            state.config.inbox_claims.operator_withdraws(session_id);
+        }
+        sent
+    }
+
     /// `POST /api/v1/sessions/{id}/prompt`: [`ActKind::Prompt`].
     pub async fn prompt_session(
         Extension(tenant_ctx): Extension<TenantContext>,
@@ -779,24 +816,19 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path(session_id): Path<String>,
+        headers: HeaderMap,
         Json(payload): Json<SessionPromptRequest>,
     ) -> ServerResult<Response> {
-        enforce_manager_consent(
-            &state,
-            &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
-            &session_id,
-            ActKind::Prompt,
-        )
-        .await?;
-        sessions::prompt_session(
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
+        enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
+        let send = sessions::prompt_session(
             Extension(tenant_ctx),
             Extension(principal),
-            State(state),
-            Path(session_id),
+            State(state.clone()),
+            Path(session_id.clone()),
             Json(payload),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/sessions/{id}/input`: [`ActKind::Prompt`].
@@ -806,24 +838,19 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path(session_id): Path<String>,
+        headers: HeaderMap,
         Json(payload): Json<running_agent::RunningAgentInputRequest>,
     ) -> ServerResult<Json<running_agent::RunningAgentInputResponse>> {
-        enforce_manager_consent(
-            &state,
-            &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
-            &session_id,
-            ActKind::Prompt,
-        )
-        .await?;
-        running_agent::post_input(
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
+        enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, ActKind::Prompt).await?;
+        let send = running_agent::post_input(
             Extension(tenant_ctx),
             Extension(principal),
-            State(state),
-            Path(session_id),
+            State(state.clone()),
+            Path(session_id.clone()),
             Json(payload),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/sessions/{id}/interrupt`: [`ActKind::Prompt`] (a
@@ -847,6 +874,7 @@ pub mod guarded {
 
     /// `POST /api/v1/sessions/{id}/permissions/{req_id}`:
     /// [`ActKind::DecidePermission`].
+    #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn post_respond_permission(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
@@ -854,25 +882,27 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, req_id)): Path<(String, String)>,
+        headers: HeaderMap,
         Json(payload): Json<running_agent::RunningAgentPermissionRequest>,
     ) -> ServerResult<Json<running_agent::RunningAgentPermissionResponse>> {
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(
             &state,
             &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
+            caller,
             &session_id,
             ActKind::DecidePermission,
         )
         .await?;
-        running_agent::post_respond_permission(
+        let send = running_agent::post_respond_permission(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
-            State(state),
-            Path((session_id, req_id)),
+            State(state.clone()),
+            Path((session_id.clone(), req_id)),
             Json(payload),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision`:
@@ -883,23 +913,25 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, request_id)): Path<(String, u64)>,
+        headers: HeaderMap,
         Json(body): Json<ah_rest_api_contract::sudo::ResolveSudoApprovalRequest>,
     ) -> ServerResult<Json<ah_rest_api_contract::sudo::ResolveSudoApprovalResponse>> {
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(
             &state,
             &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
+            caller,
             &session_id,
             ActKind::DecidePermission,
         )
         .await?;
-        crate::handlers::sudo_approvals::resolve_sudo_approval(
+        let send = crate::handlers::sudo_approvals::resolve_sudo_approval(
             Extension(tenant_ctx),
-            State(state),
-            Path((session_id, request_id)),
+            State(state.clone()),
+            Path((session_id.clone(), request_id)),
             Json(body),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/sessions/{id}/domain-approvals/{rid}/decision`:
@@ -909,28 +941,31 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, request_id)): Path<(String, u64)>,
+        headers: HeaderMap,
         Json(body): Json<ah_rest_api_contract::domain::ResolveDomainApprovalRequest>,
     ) -> ServerResult<Json<ah_rest_api_contract::domain::ResolveDomainApprovalResponse>> {
+        let caller = manager.as_ref().map(|Extension(caller)| caller);
         enforce_manager_consent(
             &state,
             &tenant_ctx,
-            manager.as_ref().map(|Extension(caller)| caller),
+            caller,
             &session_id,
             ActKind::DecidePermission,
         )
         .await?;
-        crate::handlers::domain_approvals::resolve_domain_approval(
+        let send = crate::handlers::domain_approvals::resolve_domain_approval(
             Extension(tenant_ctx),
-            State(state),
-            Path((session_id, request_id)),
+            State(state.clone()),
+            Path((session_id.clone(), request_id)),
             Json(body),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/sessions/{id}/feedback/{request}/respond`:
     /// [`ActKind::AnswerQuestion`], or [`ActKind::DecidePermission`] when the
     /// request is a held permission gate.
+    #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn respond_to_session_question(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
@@ -938,6 +973,7 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((session_id, request_id)): Path<(String, String)>,
+        headers: HeaderMap,
         Json(request): Json<RespondToFeedbackRequest>,
     ) -> ServerResult<Json<Value>> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
@@ -953,21 +989,22 @@ pub mod guarded {
             ActKind::AnswerQuestion
         };
         enforce_manager_consent(&state, &tenant_ctx, caller, &session_id, act).await?;
-        session_question_answer::respond_to_session_question(
+        let send = session_question_answer::respond_to_session_question(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
-            State(state),
-            Path((session_id, request_id)),
+            State(state.clone()),
+            Path((session_id.clone(), request_id)),
             Json(request),
-        )
-        .await
+        );
+        sent(&state, &headers, caller, &session_id, send).await
     }
 
     /// `POST /api/v1/tasks/{id}/feedback/{fid}/respond`:
     /// [`ActKind::AnswerQuestion`] on the session the request names; a request
     /// that names none has no session to consent, so a Manager caller is
     /// refused.
+    #[allow(clippy::too_many_arguments)] // Each argument is one axum extractor.
     pub async fn respond_to_feedback(
         Extension(tenant_ctx): Extension<TenantContext>,
         Extension(principal): Extension<RequestPrincipal>,
@@ -975,19 +1012,21 @@ pub mod guarded {
         manager: Option<Extension<ManagerCaller>>,
         State(state): State<AppState>,
         Path((task_id, feedback_id)): Path<(String, String)>,
+        headers: HeaderMap,
         Json(request): Json<RespondToFeedbackRequest>,
     ) -> ServerResult<Json<RespondToFeedbackResponse>> {
         let caller = manager.as_ref().map(|Extension(caller)| caller);
+        // Only a request of this task decides; anything else is the
+        // handler's own not-found.
+        let record = match feedback_id.parse::<i64>() {
+            Ok(fid) => FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx)
+                .get(FeedbackRequestId(fid))
+                .await?
+                .filter(|record| record.task_id == task_id),
+            Err(_) => None,
+        };
+        let session_id = record.as_ref().and_then(|record| record.session_id.clone());
         if caller.is_some_and(|caller| caller.0.is_some()) {
-            // Only a request of this task decides; anything else is the
-            // handler's own not-found.
-            let record = match feedback_id.parse::<i64>() {
-                Ok(fid) => FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx)
-                    .get(FeedbackRequestId(fid))
-                    .await?
-                    .filter(|record| record.task_id == task_id),
-                Err(_) => None,
-            };
             if let Some(record) = record {
                 match record.session_id.as_deref() {
                     Some(session_id) => {
@@ -1011,14 +1050,56 @@ pub mod guarded {
                 }
             }
         }
-        feedback::respond_to_feedback(
+        let send = feedback::respond_to_feedback(
             Extension(tenant_ctx),
             Extension(principal),
             Extension(authenticated),
-            State(state),
+            State(state.clone()),
             Path((task_id, feedback_id)),
             Json(request),
-        )
-        .await
+        );
+        // A request that names a session is an answer to it: the user's
+        // wins over a Manager composing one.
+        match session_id {
+            Some(session_id) => sent(&state, &headers, caller, &session_id, send).await,
+            None => send.await,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use axum::http::HeaderValue;
+
+        fn presenting(authorization: Option<&'static str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(value) = authorization {
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    HeaderValue::from_static(value),
+                );
+            }
+            headers
+        }
+
+        /// FM25 S7 (B35): only the user's send wins over a composing
+        /// Manager, and only the user stops one (the stop route asks the
+        /// same question). A person's UI credential, or none (a local
+        /// caller), is the user's; an agent's credential (a session
+        /// capability token, an SDK token) and a Manager's token naming its
+        /// session are not (review of FM25 S7: the integration harness
+        /// refuses these credentials on the prompt and stop routes before
+        /// their handlers, so only this pins the rule).
+        #[test]
+        fn only_the_users_send_is_the_users() {
+            let manager = ManagerCaller(Some("manager-session".to_string()));
+            let nobody = ManagerCaller(None);
+            assert!(users(&presenting(None), None));
+            assert!(users(&presenting(Some("AhUiToken ui")), Some(&nobody)));
+            assert!(!users(&presenting(Some("AhSessionToken t")), None));
+            assert!(!users(&presenting(Some("AhSdkToken t")), Some(&nobody)));
+            assert!(!users(&presenting(Some("Bearer jwt")), Some(&manager)));
+            assert!(!users(&presenting(None), Some(&manager)));
+        }
     }
 }

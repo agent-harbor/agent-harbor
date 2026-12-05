@@ -628,6 +628,12 @@ pub struct ServerConfig {
     /// Rate limiting configuration
     pub rate_limit: RateLimitConfig,
 
+    /// The per-host limits of the two session-import routes
+    /// (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
+    /// routes"). Not read from the TOML file: the defaults are the decided
+    /// limits, and tests lower them to keep their windows short.
+    pub session_import_rate_limit: SessionImportRateLimitConfig,
+
     /// Agent Client Protocol gateway configuration
     pub acp: AcpConfig,
 
@@ -1367,6 +1373,19 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// `[llm-proxy] persist-usage`: commit each usage record the remote proxy
+    /// posts (`POST /api/v1/llm-proxy/usage`) as a database row before
+    /// answering the post, so a hub restart, or a session no recorder reads,
+    /// loses none (`specs/LLM-Request-Capture.md` LRC-AREQ7). `false` by
+    /// default: the records are kept in memory only (LRC-AREQ1).
+    pub llm_proxy_persist_usage: bool,
+
+    /// `[llm-proxy] usage-retention-days`: with
+    /// [`Self::llm_proxy_persist_usage`] on, how many days a stored usage
+    /// record is kept after it was written (LRC-AREQ7, "A retention bound").
+    /// [`DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS`] by default.
+    pub llm_proxy_usage_retention_days: std::num::NonZeroU32,
+
     /// How often the usage-summary stream
     /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
     /// `: keep-alive` comment while it has nothing else to send, so a quiet
@@ -1714,6 +1733,7 @@ impl Default for ServerConfig {
             hub_mountinfo_path: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
+            session_import_rate_limit: SessionImportRateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
             starting_point: None,
@@ -1837,6 +1857,8 @@ impl Default for ServerConfig {
             vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
+            llm_proxy_persist_usage: false,
+            llm_proxy_usage_retention_days: DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
@@ -2618,6 +2640,57 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// The per-host request limits of `POST /api/v1/sessions/import/held` and
+/// `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
+/// "Request limits of the import routes";
+/// [`crate::middleware::session_import_rate_limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionImportRateLimitConfig {
+    /// Held lookups (up to 500 keys each) one device, or one token's
+    /// executor, may make per [`Self::window`]. Default 12.
+    pub held_per_window: u32,
+    /// Registrations (one session each) one device, or one token's executor,
+    /// may make per [`Self::window`]. Default 120.
+    pub register_per_window: u32,
+    /// Held lookups all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential (tokens are not
+    /// counted). Default 60.
+    pub held_backstop_per_window: u32,
+    /// Registrations all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential. Default 600.
+    pub register_backstop_per_window: u32,
+    /// The sliding window every limit counts over. Default one minute.
+    pub window: std::time::Duration,
+    /// The clock the limits read. The system clock; a test passes
+    /// [`crate::middleware::rate_limit::LimiterClock::manual`] to cross a window without waiting.
+    pub clock: crate::middleware::rate_limit::LimiterClock,
+}
+
+/// The decided limit of the held lookup, per device or token and minute.
+pub const SESSION_IMPORT_HELD_PER_MINUTE: u32 = 12;
+
+/// The decided limit of the registration, per device or token and minute.
+pub const SESSION_IMPORT_REGISTER_PER_MINUTE: u32 = 120;
+
+/// The decided backstop of the held lookup, per tenant and minute.
+pub const SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE: u32 = 60;
+
+/// The decided backstop of the registration, per tenant and minute.
+pub const SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE: u32 = 600;
+
+impl Default for SessionImportRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            held_per_window: SESSION_IMPORT_HELD_PER_MINUTE,
+            register_per_window: SESSION_IMPORT_REGISTER_PER_MINUTE,
+            held_backstop_per_window: SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE,
+            register_backstop_per_window: SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE,
+            window: std::time::Duration::from_secs(60),
+            clock: crate::middleware::rate_limit::LimiterClock::system(),
+        }
+    }
+}
+
 // ============================================================================
 // TOML Configuration File Support
 // ============================================================================
@@ -2744,6 +2817,11 @@ pub fn responsibility_bindings_from_toml(
     Ok(out)
 }
 
+/// `[llm-proxy] usage-retention-days` when unset: a stored usage record is
+/// kept 30 days (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+pub const DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(30).expect("30 is not zero");
+
 /// `[llm-proxy]` section of the server's TOML config
 /// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2752,6 +2830,13 @@ pub struct TomlLlmProxyConfig {
     /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
     #[serde(rename = "allow-plain-http")]
     pub allow_plain_http: Option<bool>,
+    /// `persist-usage` ([`ServerConfig::llm_proxy_persist_usage`]).
+    #[serde(rename = "persist-usage")]
+    pub persist_usage: Option<bool>,
+    /// `usage-retention-days` ([`ServerConfig::llm_proxy_usage_retention_days`]);
+    /// at least 1, so `0` fails the load.
+    #[serde(rename = "usage-retention-days")]
+    pub usage_retention_days: Option<std::num::NonZeroU32>,
 }
 
 impl TomlLlmProxyConfig {
@@ -2765,6 +2850,8 @@ impl TomlLlmProxyConfig {
     pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
         Self {
             allow_plain_http: section.map(|section| section.allow_plain_http),
+            persist_usage: section.map(|section| section.persist_usage),
+            usage_retention_days: section.and_then(|section| section.usage_retention_days),
         }
     }
 }
@@ -3227,6 +3314,12 @@ impl ServerConfig {
     pub fn apply_llm_proxy_section(&mut self, section: &TomlLlmProxyConfig) {
         if let Some(allow) = section.allow_plain_http {
             self.llm_proxy_allow_plain_http = allow;
+        }
+        if let Some(persist) = section.persist_usage {
+            self.llm_proxy_persist_usage = persist;
+        }
+        if let Some(days) = section.usage_retention_days {
+            self.llm_proxy_usage_retention_days = days;
         }
     }
 
@@ -4143,6 +4236,51 @@ mod toml_tests {
             ServerConfig::default().load_toml_file(path.to_str().unwrap()).is_err(),
             "a misspelled key fails the load"
         );
+    }
+
+    /// LRC-AREQ7: `[llm-proxy] persist-usage` is off and
+    /// `usage-retention-days` is 30 by default; both are read from the
+    /// server's TOML file under exactly these names, and a retention of `0`
+    /// fails the load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_llm_proxy_usage_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let path_str = path.to_str().unwrap();
+        let defaults = ServerConfig::default();
+        assert!(!defaults.llm_proxy_persist_usage);
+        assert_eq!(defaults.llm_proxy_usage_retention_days.get(), 30);
+
+        std::fs::write(
+            &path,
+            "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(loaded.llm_proxy_usage_retention_days.get(), 7);
+
+        std::fs::write(&path, "[llm-proxy]\npersist-usage = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(
+            loaded.llm_proxy_usage_retention_days.get(),
+            30,
+            "unset retention keeps the default"
+        );
+
+        for refused in [
+            "[llm-proxy]\nusage-retention-days = 0\n",
+            "[llm-proxy]\npersist_usage = true\n",
+            "[llm-proxy]\npersist-usage = 1\n",
+        ] {
+            std::fs::write(&path, refused).unwrap();
+            assert!(
+                ServerConfig::default().load_toml_file(path_str).is_err(),
+                "refused: {refused}"
+            );
+        }
     }
 
     #[test]
