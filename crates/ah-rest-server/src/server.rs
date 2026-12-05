@@ -380,6 +380,12 @@ impl Server {
         // history into `history.sqlite` (SDS3), in the background and once:
         // no request waits for it, and none has to start it.
         crate::session_index::start_background_open(&state);
+        // A sudo or egress gate a person must decide is an inbox item: its
+        // park and its decision wake the inbox's readers.
+        state.sudo_approvals.wake_on_change(state.inbox.change_signal());
+        state.domain_approvals.wake_on_change(state.inbox.change_signal());
+        // So does an AREQ that comes to await approval, or stops awaiting it.
+        state.config.areq_ledger.wake_on_change(state.inbox.change_signal());
         // RSF-M1 stage 4: a multi-tenant server refuses to start with
         // `[repository-fetcher] mirror-location = "reprobuild-clones"`, however
         // the configuration reached it (its TOML file refuses it on load).
@@ -1514,6 +1520,14 @@ impl Server {
                 post(handlers::voice_engine_calls::hang_up_call),
             )
             .route(
+                "/voice/calls/:call_id/verdicts",
+                get(handlers::voice_engine_calls::list_verdicts),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts/:n",
+                post(handlers::voice_engine_calls::answer_verdict),
+            )
+            .route(
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),
             )
@@ -2050,6 +2064,21 @@ impl Server {
             .route(
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
+            )
+            // An operator-trusted front-end decides requests itself
+            // (APR-AREQ12): enrolled once, it signs a decision challenge.
+            .route(
+                "/approval-requests/:id/decision-challenge",
+                post(handlers::approval_front_ends::decision_challenge),
+            )
+            .route(
+                "/approval-front-ends",
+                post(handlers::approval_front_ends::enrol_front_end)
+                    .get(handlers::approval_front_ends::list_front_ends),
+            )
+            .route(
+                "/approval-front-ends/:name",
+                delete(handlers::approval_front_ends::revoke_front_end),
             )
             // The hosted person credential (APR-AREQ6): a passkey assertion
             // with user verification confirms the person on a multi-tenant
@@ -5388,7 +5417,9 @@ fn capability_policy_routes() -> Router<AppState> {
 }
 
 /// The budget-approval routes, relative to `/api/v1`
-/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail").
+/// (`specs/Spend-Circuit-Breakers.md` § "Authority Check and Audit Trail",
+/// and the workspace breaker's approval, § "Workspace-Template Circuit
+/// Breaker" item 11).
 /// Built here, not in `build_app`'s route chain, whose frame in an
 /// unoptimized build is already close to a test thread's stack (see
 /// [`ServerFuture`]).
@@ -5402,6 +5433,12 @@ fn budget_approval_routes() -> Router<AppState> {
         .route(
             "/tasks/:id/approve-budget",
             post(crate::budget_approval::approve_task_budget),
+        )
+        // The approval of a tripped workspace circuit breaker's window
+        // (§ "Workspace-Template Circuit Breaker", item 11).
+        .route(
+            "/workspaces/:id/breaker/approve",
+            post(crate::workspace_breaker_approval::approve_workspace_breaker),
         )
 }
 

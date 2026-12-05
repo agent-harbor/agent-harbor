@@ -243,7 +243,7 @@ a seeded launch with a server target (`--server`, `--api-base-url`)
 or `--acp` is refused, because the seed is written and carried only by a launch
 on this machine.
 
-**A seeded parent's history exposure.** ☐ Reworked, not built in this form (FM2
+**A seeded parent's history exposure.** ✓ (FM2
 Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the REST read of record 17,
 approved 2026-12-01). This is the reading of "It inherits the parent's repository
 history".
@@ -288,9 +288,10 @@ that moves or copies a session reads the handoff from that one data package:
 A branch pushed to VCS, with or without unpersisted patches, does not carry the
 exposure: it carries the tree, not the resources the transcript saw (a repository
 that was parked or removed, or whose history came from the parent's own parent, leaves
-no trace in it). The current build hands over no history exposure for a parent on
-another server: it inherits that parent's account when permitted, from
-`accountAffinity`, and nothing else of its affinity.
+no trace in it). For a recording that carries no account handoff (the open case
+below), the current build keeps what it did before: the parent's row in this
+machine's daemon database when the parent is one of its sessions, else the account
+the server's session view names (`accountAffinity`), with no history exposure.
 
 Open for the operator: a recording written before the AHR carried the account
 handoff has none, and this text does not yet say how a seed from such a recording

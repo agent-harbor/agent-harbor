@@ -5767,6 +5767,59 @@
           }
         }
       },
+      "ApprovalFrontEnd": {
+        "type": "object",
+        "description": "An enrolled approval front-end (APR-AREQ12).",
+        "required": [
+          "name",
+          "enrolledBy",
+          "enrolledAt"
+        ],
+        "properties": {
+          "enrolledAt": {
+            "type": "string",
+            "description": "When it was enrolled."
+          },
+          "enrolledBy": {
+            "type": "string",
+            "description": "The person who enrolled it; its decisions are that person's."
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it last decided a request."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name."
+          },
+          "revokedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was revoked; a revoked front-end's decisions are refused."
+          }
+        }
+      },
+      "ApprovalFrontEndList": {
+        "type": "object",
+        "description": "Response of `GET /api/v1/approval-front-ends`.",
+        "required": [
+          "frontEnds"
+        ],
+        "properties": {
+          "frontEnds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalFrontEnd"
+            },
+            "description": "The organization's front-ends, revoked ones included, by name."
+          }
+        }
+      },
       "ApprovalListQuery": {
         "type": "object",
         "description": "Query of the approval request list.",
@@ -11887,6 +11940,29 @@
           }
         }
       },
+      "DecisionChallenge": {
+        "type": "object",
+        "description": "Response of `POST /api/v1/approval-requests/{id}/decision-challenge`: a\nsingle-use challenge an enrolled front-end has its platform sign to decide\nthe request (`specs/Interactive-Login-Requests.md` APR-AREQ12). It is bound\nto the request and to the decision it was asked for (the body of the\nchallenge request: `decision`, `editedText`, `reason`).",
+        "required": [
+          "challenge",
+          "expiresAt",
+          "signedMessage"
+        ],
+        "properties": {
+          "challenge": {
+            "type": "string",
+            "description": "The challenge, base64url; sent back in `Ah-Decision-Challenge`."
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "When it stops being accepted (ISO 8601, UTC): five minutes from now."
+          },
+          "signedMessage": {
+            "type": "string",
+            "description": "The bytes the platform signs (ECDSA P-256 with SHA-256), base64url:\n`ah-approval-decision-v1`, the request id, the challenge and the\nSHA-256 of the decision, one per line. The signature (DER or the\n64-byte `r || s`, base64url) goes in `Ah-Decision-Signature`."
+          }
+        }
+      },
       "DecisionKind": {
         "type": "string",
         "description": "Who settled a request (APR-AREQ9).",
@@ -13501,6 +13577,24 @@
           }
         ],
         "description": "A human's answer to a pending endpoint operation."
+      },
+      "EnrolApprovalFrontEnd": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/approval-front-ends`: enrol a front-end to decide\napproval requests itself (APR-AREQ12).",
+        "required": [
+          "name",
+          "publicKey"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Its name (`codetracer`): 1..=64 ASCII letters, digits, `-`, `_`, `.`."
+          },
+          "publicKey": {
+            "type": "string",
+            "description": "The public half of its decision key, held in its platform's key store:\na P-256 point, uncompressed SEC1, base64url."
+          }
+        }
       },
       "EnrollFactor": {
         "type": "string",
@@ -24592,6 +24686,26 @@
         ],
         "description": "Session information"
       },
+      "SessionAccountHandoffEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session's account handoff, as it stands when\nthe event is written ([`SessionEvent::SessionAccountHandoff`]). Account\nlabels and policy only, never credential material.",
+        "required": [
+          "handoff",
+          "timestamp"
+        ],
+        "properties": {
+          "handoff": {
+            "type": "object",
+            "description": "The handoff, a JSON object in the form of\n[`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,\n`associated_provider`, `effective_allowed_providers`,\n`effective_allowed_accounts`, `history_exposed_repositories`,\n`governing_data_sources`). Stored as JSON bytes so the SSZ union stays\na flat list; the JSON surface renders the object."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionAccountSwitchedEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the session was **re-bound to another account**\n(`RAR-AREQ6`, `RAR-AREQ8`), updating its durable `associated_account`. The\n`reason` is one of `rate_limit`, `auth_failure`,\n`resume_account_unavailable` and `executor_migration`\n([`ah_domain_types::AccountLineageReason`]). Account labels only — never\ncredential material.",
@@ -27914,6 +28028,29 @@
               }
             ],
             "description": "A session runner's report to its local daemon: a heartbeat or the end\nrecord of its execution. A carrier of the runner's control\nconnection, never a stored, uploaded or served event: it travels in a\nframe of sequence number 0, which a reader that does not know it\ndrops. Appended last so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAccountHandoffEvent",
+                "description": "Session-lifecycle: the session's **account handoff** (its associated\naccount and provider, effective allowed providers and accounts, and\nexposure record), written when the session starts and again whenever\nit changes, so the recording carries it and a replay reconstructs it\n([`replay_account_handoff`]). A leadership migration binds the handoff\nof the flushed recording, and a seed takes it from the recording it\nimports (`specs/Persistent-Agents.md` § Seeding a session, \"A seeded\nparent's history exposure\"). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_account_handoff"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session's **account handoff** (its associated\naccount and provider, effective allowed providers and accounts, and\nexposure record), written when the session starts and again whenever\nit changes, so the recording carries it and a replay reconstructs it\n([`replay_account_handoff`]). A leadership migration binds the handoff\nof the flushed recording, and a seed takes it from the recording it\nimports (`specs/Persistent-Agents.md` § Seeding a session, \"A seeded\nparent's history exposure\"). Appended last so every earlier SSZ union\nindex is unchanged; a reader that does not know it drops it."
           }
         ]
       },
@@ -32993,7 +33130,7 @@
           },
           "error": {
             "type": "string",
-            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget` or `spend_ancestor_top_up_required` (409,\nwith [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
+            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget`, `breaker_not_tripped` (the approval of a\nworkspace breaker's window) or `spend_ancestor_top_up_required` (409,\nthe last with [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
           },
           "nextApprover": {
             "oneOf": [
@@ -33903,7 +34040,7 @@
       },
       "SwitchOsAccountHandoff": {
         "type": "object",
-        "description": "The account-affinity part of a `switch-os` handoff: what the target\nexecutor must preserve (`specs/Credentials-Management.md` § Executor\nMigration).",
+        "description": "A session's **account handoff**: its account and provider, its effective\nallowed providers and accounts, and its exposure record. The session's\nrecording carries it ([`crate::SessionEvent::SessionAccountHandoff`]), a\n`switch-os` target binds the one the flushed recording carries, and a seed\ntakes it from the recording it imports (`specs/Credentials-Management.md`\n§ Durable Persistence and Lifecycle Preservation, item 3;\n`specs/Persistent-Agents.md` § Seeding a session).",
         "properties": {
           "associated_account": {
             "type": [

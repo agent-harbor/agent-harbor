@@ -1372,6 +1372,9 @@ async fn run() -> Result<()> {
         },
         Some(Commands::Policy(args)) => args.run().await,
         Some(Commands::Extensions(args)) => args.run(&config_result).await,
+        Some(Commands::AgentConfig(args)) => {
+            args.run(cli.repo.clone(), cli.config.as_deref(), cli.json).await
+        }
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,

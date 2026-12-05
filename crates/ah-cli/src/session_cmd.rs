@@ -1276,8 +1276,9 @@ pub struct ImportArgs {
     #[arg(long, requires = "upload")]
     pub dry_run: bool,
     /// Count this host's sessions that the import would upload against what
-    /// the server holds of each (held as it is now, held but older, upload
-    /// unfinished, missing), with the import's local markers. Read-only:
+    /// the server holds of each (held as it is now, held but older, growing
+    /// with its finalize deferred, upload unfinished, missing), with the
+    /// import's local markers. Read-only:
     /// uploads nothing and writes nothing (Fleet-Session-Archive.md §3,
     /// "Which of a host's sessions the server holds").
     #[arg(long, conflicts_with_all = ["upload", "output", "all", "since", "dry_run", "agent"])]

@@ -438,6 +438,17 @@ above does.
 | `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
 | `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
 
+Each hop to the database is protected on its own. PgBouncer reaches
+PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
+Unix socket or loopback, which `pgbouncer.listenAddress` (default
+`127.0.0.1`) gives. A non-loopback `pgbouncer.listenAddress` requires client
+TLS on the pool's own listener: a certificate and key for PgBouncer,
+`client_tls_sslmode = require` or stricter, and `hostssl` rules with
+`scram-sha-256` for the admitted networks in the pool's HBA file. The module
+refuses a non-loopback listener without them; PostgreSQL's
+`database.enableSSL` does not satisfy this, because it protects only
+PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
 #### Backup Options
 
 | Option                         | Type   | Default                 | Description                    |
@@ -467,6 +478,9 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
 
+postgres_exporter reads the database over the local Unix socket, never
+over TCP to another host.
+
 #### Streaming Replication
 
 With `replication.enable`, this instance is a streaming-replication primary
@@ -478,6 +492,14 @@ for each replica is `hostssl replication <replicationUser> <host>/32
 scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
+
+The replication role's password comes from `replication.passwordFile`, which
+`replication.enable` requires. The setup unit fails when the file is missing,
+unreadable or empty. It runs every statement with `psql -X -v ON_ERROR_STOP=1`
+and passes the password as a psql variable (`ALTER ROLE ... PASSWORD :'pw'`),
+never spliced into the SQL text. It reports success only after an
+authenticated replication connection as the replication user
+(`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
 
 Each listed replica has one physical replication slot, named after it. The
 list is the set of slots the module owns: the setup unit creates the slot of

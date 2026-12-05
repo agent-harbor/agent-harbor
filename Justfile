@@ -1299,6 +1299,24 @@ test-nsp10-plain-ami-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# AWP2 (AWC-AREQ5 L2): the guest's own dead-man
+# (crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs). A contract launch of the
+# plain base image against the recording EC2 endpoint; its user data, booted
+# unchanged on two local QEMU/KVM VMs of the pinned plain base image, powers
+# each off at its own deadline with no client present. About eight minutes.
+# Needs /dev/kvm, QEMU, cloud-localds and the cloud image, as
+# test-nsp10-plain-ami-fallback.
+[positional-arguments]
+test-awp2-dead-man *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cloud-vm --test aws_awp2_dead_man "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user
@@ -2836,6 +2854,25 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# The WebUI's calls against a real hub and a real call engine
+# (webui/e2e-tests/voice-calls; VCP-M1d's vcp_1d_call_survives_navigation): the
+# voice prototypes' conductor as the engine on its local stubs, an `ah server
+# start` hub pointed at it, and a browser that answers a call and keeps it
+# across pages. Needs the conductor's Python environment
+# (PoC/voice-mode/conductor/run.sh once, or AH_VOICE_CONDUCTOR_PYTHON). The
+# browser's microphone is Chromium's fake device and its audio is muted.
+[positional-arguments]
+test-voice-calls-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=voice-calls/playwright.config.ts "$@"
 
 # The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
 # hub on this host serving the CSR build from disk, reached by a USB phone on

@@ -19,8 +19,8 @@ this design and complete all milestones with their associated automated tests.
 
 | Feature            | Supported | Tier Required | Notes                       |
 | ------------------ | --------- | ------------- | --------------------------- |
-| `ExtendedThinking` | Partial   | Plus/Pro      | Model-dependent (o1, o3)    |
-| `DeepResearch`     | Yes       | Plus/Pro      | Via "Research" mode toggle  |
+| `ExtendedThinking` | Yes       | Per account   | Power slider, top step Pro  |
+| `DeepResearch`     | Yes       | Per account   | "+" › Deep research         |
 | `AgentMode`        | Yes       | Plus/Pro      | Autonomous task execution   |
 | `WebSearch`        | Yes       | Free          | "Search" toggle             |
 | `CodeExecution`    | Yes       | Plus/Pro      | Code interpreter            |
@@ -28,10 +28,25 @@ this design and complete all milestones with their associated automated tests.
 | `FileUpload`       | Yes       | Free          | Images, documents           |
 | `VoiceInput`       | Yes       | Free          | Voice mode button           |
 | `Canvas`           | Yes       | Plus/Pro      | Collaborative editing       |
-| `ModelSelection`   | Yes       | Free          | GPT-4o, GPT-4o mini, o1, o3 |
+| `ModelSelection`   | Yes       | Free          | "Select ChatGPT model" menu |
 | `ChatHistory`      | Yes       | Free          | Sidebar with conversations  |
 | `ChatExport`       | Yes       | Free          | Conversation read from page |
 | `ChatSharing`      | Yes       | Free          | Share chat link             |
+
+## Reasoning and Deep Research
+
+Reasoning depth is the "Power" slider in the "Select ChatGPT model" menu, five
+steps whose top step is "Pro" (offered on the Pro, Business and Enterprise
+plans). `set_extended_thinking` maps `Instant` to "Instant", `Think` to "High",
+`XThink` to "Extra High" and `DeepThink` to "Pro"; when the account has no Pro
+step it selects the highest step offered and reports why (`not_offered` by
+plan, else `quota_exhausted`). Deep research is the "+" ("Add files and more")
+menu's "Deep research" item, which a temporary chat does not offer. Which steps
+an account offers is recorded per profile
+(`specs/Agent-Browsers/Agent-Browser-Profiles.md`, "Account capabilities"). The
+observed controls are in
+`electron-app/src/main/browser-automation/adapters/docs/ChatGPT.status.md`,
+"Live UI state".
 
 ## Selectors
 
@@ -134,13 +149,14 @@ fn new_chat_selector(&self) -> Selector {
 ### Feature Selectors
 
 ```rust
-// Model selection
-const MODEL_SELECTOR_BUTTON: &str = "[data-testid=\"model-switcher-dropdown-button\"]";
-const MODEL_OPTION_PREFIX: &str = "[data-testid=\"model-option-\"]";
+// Model and reasoning: the button's text is the current level, e.g. "Extra High"
+const MODEL_SELECTOR_BUTTON: &str = "button[aria-label=\"Select ChatGPT model\"]";
+const POWER_SLIDER: &str = "[data-model-picker-power-slider] [role=\"slider\"]"; // aria-valuenow 0..4
 
 // Mode toggles
 const SEARCH_TOGGLE: &str = "button:has-text(\"Search\")";
-const RESEARCH_TOGGLE: &str = "button:has-text(\"Research\")";
+const ADD_MENU_BUTTON: &str = "button[aria-label=\"Add files and more\"]";
+const DEEP_RESEARCH_ITEM: &str = "[data-mention-section-items] button:has-text(\"Deep research\")";
 const AGENT_TOGGLE: &str = "button:has-text(\"Agent\")";
 const CANVAS_BUTTON: &str = "button:has-text(\"Canvas\")";
 
@@ -485,6 +501,7 @@ async fn test_chatgpt_streaming() {
 - [ ] Yields TextDelta events during generation
 - [ ] Yields Completed only for a finished new turn; Stopped or Failed otherwise
 - [ ] Stream can be collected into full response
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 

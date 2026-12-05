@@ -763,6 +763,26 @@ impl ExtensionManifest {
             });
         }
         let servers: HashSet<&str> = self.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        let wrapped: HashSet<&str> =
+            self.gate_mcp_tools.iter().map(|t| t.server.as_str()).collect();
+        for server in &self.mcp_servers {
+            let Some(digest) = &server.tools_digest else {
+                continue;
+            };
+            if !wrapped.contains(server.name.as_str()) {
+                return fail(format!(
+                    "mcp server '{}' sets tools_digest but no gate_mcp_tools entry names it, so \
+                     it pins nothing",
+                    server.name
+                ));
+            }
+            if !crate::gate_mcp::is_tools_digest(digest) {
+                return fail(format!(
+                    "mcp server '{}' tools_digest '{digest}' is not `sha256:` and 64 lowercase hex digits",
+                    server.name
+                ));
+            }
+        }
         for (i, tool) in self.gate_mcp_tools.iter().enumerate() {
             if !servers.contains(tool.server.as_str()) {
                 return fail(format!(

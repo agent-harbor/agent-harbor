@@ -49,7 +49,8 @@ plausible but unverified.
 
 ## Issue 2 — AgentHarborFS-FUSE snapshot-usage marker missing from bench
 
-**Status:** DONE
+**Status:** OPEN (the FUSE `snap=taken` cell does not yet report integer
+`used` and `referenced`)
 
 **Symptom.** Bench JSON for `sandbox-agentharborfs-fuse / snap=taken` has
 `phase_snap_usage_keys=[]` even though Milestone 3
@@ -109,11 +110,17 @@ snapshot-usage:id=0000019e88d737be0000000000000002 used=- referenced=- captures_
 ```
 
 Both lines now emit; `captures_content=1` confirms FUSE-path (vs
-interpose's `=0`). `used`/`referenced=-` is a secondary observation
-(the SnapshotInfo RPC is not returning real bytes through this
-discovery path yet) — separate follow-up tracked below.
+interpose's `=0`). `used=-` and `referenced=-` fail the third acceptance criterion: the
+SnapshotInfo RPC does not return bytes through this discovery path.
 
-Status: PASS — proceeding to commit.
+**Remaining.** `snapshot_usage` for a snapshot taken through
+`try_snapshot_via_fuse_env` returns integer `used_bytes` and
+`referenced_bytes` from the SnapshotInfo RPC, and reports a failed RPC as a
+failed measurement, not as an unavailable one. The bench marks the FUSE
+`snap=taken` cell failed when either value is missing, and the issue closes
+when that cell's JSON carries both integers.
+
+Status: the marker emits; the byte counts are still to do.
 
 ## Issue 3 — ZFS provider in-sandbox `zfs list` returns no bytes
 

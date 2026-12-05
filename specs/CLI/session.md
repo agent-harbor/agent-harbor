@@ -1183,8 +1183,8 @@ DESCRIPTION
   directory that does not exist here fail before anything is installed. A
   failed agent still registers its continuation (status failed), and the
   command then fails. When registering or uploading fails, the local
-  recording is kept and its path printed. The continuation belongs to
-  SESSION_ID's team (none for an organization-level session).
+  recording is kept and its path printed. The continuation takes
+  SESSION_ID's owner (its team or its personal profile).
 
   With --executor <EXECUTOR> other than `local`: the server places the
   continuation on that enrolled executor
@@ -1475,9 +1475,15 @@ With `--upload`, imports this host's native sessions into a central server as
 imported sessions (Fleet-Session-Archive.md §3, "Bulk import"): it discovers
 the stores as `ah session-file audit` does, converts each session the server
 lacks, registers it (`POST /api/v1/sessions/import`) and uploads the frames
-past the server's acknowledged sequence. Per-file state under
-`$AH_HOME/session-import/` makes a re-run upload only grown or rewritten
-sessions, and a killed run resumes. Left out: files written within the last
+past the server's acknowledged sequence, then finalizes the recording. A
+session that only grew is not finalized while its native file changed within
+the last six hours: its new frames are uploaded, and the first run after the
+file has been quiet for six hours finalizes it, with or without new frames.
+A first upload, a re-import and the rest of a first upload a killed run left
+are finalized at once (Fleet-Session-Archive.md §3, "Finalize of a grown
+session"). Per-file state under `$AH_HOME/session-import/` makes a re-run
+upload only grown or rewritten sessions, keeps a session whose finalize waits
+in scope until it is finalized, and lets a killed run resume. Left out: files written within the last
 60 seconds, Agent Harbor's own agent homes, `[import] exclude`, Agent
 Harbor's own test sessions, and sessions the recorder listed as recorded by
 Agent Harbor. A `SESSION_FILE` given with `--upload` is imported alone.
@@ -1502,7 +1508,9 @@ OPTIONS
 
 The report counts sessions per action (`created`, `appended`, `reimported`,
 `resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
-`failed`), exclusions per reason and files left out per reason. The exit
+`failed`), exclusions per reason and files left out per reason, and the
+sessions whose finalize waits for their file to be quiet
+(`finalize_deferred`, also set on each such session's result). The exit
 status is non-zero when a session failed to upload; a session the converter
 refuses does not fail the run. Bandwidth, concurrency and IO priority are
 the `[import]` section's (Configuration.md).
@@ -1519,9 +1527,19 @@ origin node. Each session falls into one category:
   is now (converter version, length and SHA-256 of the covered native bytes);
 - `held_older`: held and finalized, from an older state of the session, so
   the next import run uploads it again;
-- `upload_unfinished`: registered, but its recording is not finalized (a run
-  killed mid-upload, or a growth registered and not yet uploaded);
+- `growing`: growing (finalize deferred): held, every frame the import
+  uploaded acknowledged, and its recording not finalized because the
+  session grew and its finalize waits for the native file to be quiet. The
+  per-file state records the deferral with the server's high-water mark and
+  stored values; the session counts here when the server's `acknowledged_seq`,
+  converter version, length and SHA-256 equal them. It counts here also when
+  the file grew again since, which the next run appends;
+- `upload_unfinished`: registered, but its recording is not finalized for
+  any other reason (a run killed mid-upload, or a growth registered and not
+  yet uploaded);
 - `missing`: not held.
+
+Neither `growing` nor `upload_unfinished` counts as held.
 
 A session that the dry run reports `unchanged` is compared using the values
 the import state recorded. A session that it would upload and the server
@@ -1568,6 +1586,7 @@ The JSON report (`ah.session-import-count.v1`):
     "local": 5,
     "held_current": 1,
     "held_older": 1,
+    "growing": 0,
     "upload_unfinished": 1,
     "missing": 2
   },
@@ -1576,6 +1595,7 @@ The JSON report (`ah.session-import-count.v1`):
       "local": 5,
       "held_current": 1,
       "held_older": 1,
+      "growing": 0,
       "upload_unfinished": 1,
       "missing": 2
     }
@@ -1594,7 +1614,7 @@ The JSON report (`ah.session-import-count.v1`):
 }
 ```
 
-`local` is the sum of the four categories. `agents` is keyed by the import's
+`local` is the sum of the five categories. `agents` is keyed by the import's
 format names. A missing session from a SQLite store also names its
 `store_session_id`. `requests` is the number of lookups sent; a host with no
 sessions sends one empty lookup.
@@ -2516,7 +2536,7 @@ The WebUI sidebar and the TUI tree view show the same tree, rooted at the manage
 
 #### Branching / Forking Agent-Native Sessions
 
-When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
+Branching or forking a session without filesystem snapshots (an `agent_native` session discovered via federated search, or an imported one) follows [Federated-Session-Search.md §7.2](../Federated-Session-Search.md#72-forking-ah-session-fork-id--ah-session-branch-id): past filesystem states at historical turns cannot be restored.
 
 - **Mandatory Disclaimer**: The CLI displays a prominent warning banner:
   > `⚠️ WARNING: Forking from an external native agent session (<agent>).`

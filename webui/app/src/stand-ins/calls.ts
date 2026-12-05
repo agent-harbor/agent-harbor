@@ -19,7 +19,7 @@ import type {
   RingResponse,
   Surface,
 } from '~/lib/voice/calls/rings';
-import type { CallEvent, CallServices } from '~/lib/voice/calls/call';
+import type { CallEvent, CallServices, CallVerdict } from '~/lib/voice/calls/call';
 
 /** An urgent call, as the hub lists it. */
 export const STORY_URGENT_RING: Ring = {
@@ -182,6 +182,8 @@ export interface StandInCallOptions {
   elapsedSecs?: number;
   /** Whether a hang-up fails. Default: it succeeds and the stream ends the call. */
   hangUpFails?: boolean;
+  /** Whether a verdict's answer is refused. Default: the hub keeps it and says so on the stream. */
+  verdictAnswerFails?: boolean;
 }
 
 export interface StandInCall {
@@ -202,7 +204,15 @@ export function createStandInCall(options: StandInCallOptions = {}): StandInCall
   let listener: ((event: CallEvent) => void) | undefined;
   let now = STORY_ANSWERED_AT + (options.elapsedSecs ?? 247) * 1000;
   const ticks = new Set<() => void>();
-  const emit = (event: CallEvent) => listener?.(event);
+  // The verdicts the stream has carried, as the hub keeps them.
+  const verdicts = new Map<number | null, CallVerdict>();
+  const emit = (event: CallEvent) => {
+    if (event.event === 'verdict') {
+      const { event: _e, ...verdict } = event;
+      verdicts.set(verdict.n, verdict);
+    }
+    listener?.(event);
+  };
   return {
     log,
     emit,
@@ -214,7 +224,7 @@ export function createStandInCall(options: StandInCallOptions = {}): StandInCall
       subscribeCall(callId, onEvent) {
         log.push(`subscribe ${callId}`);
         listener = onEvent;
-        for (const frame of options.events ?? STORY_CALL_EVENTS) onEvent(frame);
+        for (const frame of options.events ?? STORY_CALL_EVENTS) emit(frame);
         return () => {
           listener = undefined;
         };
@@ -223,6 +233,18 @@ export function createStandInCall(options: StandInCallOptions = {}): StandInCall
         log.push(`hangup ${callId}`);
         if (options.hangUpFails) throw new Error('The hub did not answer.');
         emit({ event: 'ended', reason: 'user_requested' });
+      },
+      async answerVerdict(callId, n, action, text) {
+        log.push(`verdict ${callId} ${n} ${action}${text === undefined ? '' : ' edited'}`);
+        if (options.verdictAnswerFails) throw new Error('The hub did not answer.');
+        const kept = verdicts.get(n) ?? { n, state: 'to_confirm' };
+        const decided: CallVerdict = {
+          ...kept,
+          state: action === 'confirm' ? 'confirmed' : 'discarded',
+          ...(action === 'confirm' && text !== undefined ? { text } : {}),
+        };
+        emit({ event: 'verdict', ...decided });
+        return decided;
       },
       now: () => now,
       every(_ms, tick) {

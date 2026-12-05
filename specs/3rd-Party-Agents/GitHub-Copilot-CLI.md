@@ -1,3 +1,5 @@
+<!-- cspell:words timeoutSec userPromptTransformed agentStop errorOccurred applyTo modelPolicy bashEnv disabledSkills skillDirectories ignoredSkillsLocations -->
+
 # GitHub Copilot CLI — Integration Notes
 
 ## Overview
@@ -86,9 +88,13 @@ GitHub Copilot CLI can be started in several ways:
 
 ### Support for custom hooks
 
-**Status: UNKNOWN**
+Copilot CLI has a hooks system (<https://docs.github.com/en/copilot/reference/hooks-reference>, checked 2026-12-04):
 
-No information found about custom hooks or per-step command execution. Investigation needed to determine if Agent Time Travel integration is possible.
+- **Locations:** the policy directory; `.github/hooks/*.json`; `~/.copilot/hooks/*.json`; `hooks` in `.github/copilot/settings.json`, `.github/copilot/settings.local.json` and `~/.copilot/settings.json`; plugin `hooks.json`; agent-scoped hooks.
+- **Events (camelCase):** `sessionStart`, `sessionEnd`, `userPromptSubmitted`, `userPromptTransformed`, `preToolUse`, `postToolUse`, `postToolUseFailure`, `permissionRequest`, `preCompact`, `subagentStart`, `subagentStop`, `agentStop`, `errorOccurred`, `notification`. The PascalCase Claude Code names are accepted too, with tool names mapped.
+- **Shape:** `{"version": 1, "hooks": {"<event>": [ … ]}}`; each entry has `bash`, `powershell` or `command` (or `exec` + `args`), `cwd`, `env`, `timeoutSec` (default 30); types `command`, `http`, `prompt`. A `preToolUse` command hook **fails closed**: any non-zero exit denies the tool call. `disableAllHooks` turns them off.
+
+Agent Harbor's turn-boundary hooks for TUI injection use this system (`TurnHookFormat::Copilot`).
 
 **Authentication via Environment Variables** (verified):
 
@@ -108,8 +114,7 @@ copilot -p "task description" --allow-all-tools
 - `GH_TOKEN` or `GITHUB_TOKEN`: Authentication token
 - `COPILOT_ALLOW_ALL`: Set to "true" to auto-approve tools
 - `COPILOT_MODEL`: Set default model (gpt-5, claude-sonnet-4, claude-sonnet-4.5)
-- `XDG_CONFIG_HOME`: Override config directory (default: `$HOME/.copilot`)
-- `XDG_STATE_HOME`: Override state directory (default: `$HOME/.copilot`)
+- `COPILOT_HOME`: Relocates the whole configuration and state directory (default `$HOME/.copilot`); the `--config-dir` option is deprecated in its favour. `XDG_CONFIG_HOME` and `XDG_STATE_HOME` are read only by Copilot's migration code. Source: <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>, checked 2026-12-04
 
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
@@ -142,18 +147,11 @@ native-id cell of `test_session_supervision_native_resume_history_matrix`
 
 ### Where are chat sessions stored?
 
-**Confirmed locations** (from environment help):
-
-- **Linux/macOS**: `$HOME/.copilot/` (default)
-- **Windows**: `%USERPROFILE%\.copilot\` (default)
-- **Custom locations**: Override via `XDG_CONFIG_HOME` and `XDG_STATE_HOME`
-
-**Configuration**: `$XDG_CONFIG_HOME` (defaults to `$HOME/.copilot`)
-**State files**: `$XDG_STATE_HOME` (defaults to `$HOME/.copilot`)
+Sessions live in `$COPILOT_HOME/session-state/<session-id>/` (`COPILOT_HOME` defaults to `$HOME/.copilot` on Linux and macOS and `%USERPROFILE%\.copilot\` on Windows). Source: <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>, checked 2026-12-04. Agent Harbor sets `HOME`, `USERPROFILE` and `COPILOT_HOME=<home>/.copilot` on every launch.
 
 ### How to run the agent with a set of MCP servers?
 
-Details of your configured MCP servers are stored in the `mcp-config.json` file, which is located, by default, in the `$HOME/.copilot/` (for Linux/macOS) and `%USERPROFILE%\.copilot\` (for Windows) directory. This location can be changed by setting the XDG_CONFIG_HOME environment variable. For information about the JSON structure of a MCP server definition, see [Extending GitHub Copilot coding agent with the Model Context Protocol (MCP)](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/extend-coding-agent-with-mcp#writing-a-json-configuration-for-mcp-servers).
+User MCP servers are stored in `$COPILOT_HOME/mcp-config.json` (default `~/.copilot/mcp-config.json`); custom agents carry their own `mcp-servers`, `copilot mcp` manages them, and `enabledMcpServers`/`disabledMcpServers` select them (<https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>, checked 2026-12-04). For information about the JSON structure of a MCP server definition, see [Extending GitHub Copilot coding agent with the Model Context Protocol (MCP)](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/coding-agent/extend-coding-agent-with-mcp#writing-a-json-configuration-for-mcp-servers).
 
 **Agent Harbor Implementation:**
 
@@ -204,7 +202,7 @@ Agent Harbor configures MCP servers programmatically through the `AgentLaunchCon
 
 6. **Multiple Server Support**: The configuration supports multiple MCP servers simultaneously, each with different transport types and settings.
 
-This generates an `mcp-config.json` file and launches GitHub Copilot CLI with `--additional-mcp-config @/path/to/mcp-config.json`, enabling seamless integration of MCP servers.
+This generates an `mcp-config.json` file and launches GitHub Copilot CLI with `--additional-mcp-config @/path/to/mcp-config.json`. The flag was not found in the current command reference (<https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference>, checked 2026-12-04) and Copilot is not installed on the survey hosts, so the Extensions translator keeps Copilot's MCP facet **unverified** until a launch against a current Copilot confirms it.
 
 ### Credentials
 
@@ -362,9 +360,30 @@ ah agent start --agent copilot --model claude-sonnet-4
 
 ### Skill Files
 
-GitHub Copilot CLI discovers skill files from `.copilot/skills/<skill-name>/SKILL.md` in the project directory or `~/.copilot/skills/` in the user's home.
+Copilot CLI reads Agent Skills (`<name>/SKILL.md`). Locations (<https://docs.github.com/en/enterprise-cloud@latest/copilot/reference/customization-cheat-sheet> and <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>, checked 2026-12-04):
 
-Agent Harbor's `supports_skills()` returns `true` for Copilot. When `--use-desktop-skill` is set, the desktop automation skill is written to `.copilot/skills/desktop-automation/SKILL.md`.
+| Scope    | Location                                                                                             |
+| -------- | ---------------------------------------------------------------------------------------------------- |
+| Project  | `.github/skills/`, `.agents/skills/`, `.claude/skills/`, and `.github/skills/` in parent directories |
+| Personal | `$COPILOT_HOME/skills/` (default `~/.copilot/skills/`), `~/.agents/skills/`                          |
+| Other    | plugins, `COPILOT_SKILLS_DIRS`, `--add-dir`, bundled, remote organisation skills                     |
+
+The first skill found with a name wins. Frontmatter: `name` and `description` (required, at most 1024 characters), `argument-hint`, `allowed-tools`, `user-invocable`, `disable-model-invocation`. Settings `disabledSkills`, `skillDirectories`, `ignoredSkillsLocations`; `copilot skill add|list|enable|disable`. There is no project `.copilot/skills/`.
+
+Agent Harbor delivery:
+
+- `supports_skills()` returns `true`. The launcher writes each skill (including `--use-desktop-skill`'s `desktop-automation`) to `$COPILOT_HOME/skills/<name>/SKILL.md`, i.e. `<home>/.copilot/skills/<name>/SKILL.md`, the documented personal location under the `COPILOT_HOME` it sets.
+- The Extensions translator's skill facet is supported at `.agents/skills/<name>/SKILL.md` relative to its root: a documented project location for a workspace root, and the documented personal `~/.agents/skills/` for a delivery home.
+
+### Configuration concepts
+
+Sources: <https://docs.github.com/en/enterprise-cloud@latest/copilot/reference/customization-cheat-sheet>, <https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference>, <https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/invoke-custom-agents>, checked 2026-12-04.
+
+- **Settings:** `~/.copilot/settings.json` (JSONC; `$COPILOT_HOME/settings.json`) holds user settings; `config.json` keeps only internal state such as stored tokens and trusted folders. Repository settings are `.github/copilot/settings.json` and `.github/copilot/settings.local.json`. Notable keys: `model` (`auto` allowed), `effortLevel`, `defaultPermissionMode` (`manual`/`assisted`/`allow-all`), `defaultMode` (`interactive`/`plan`/`autopilot`), `sandbox.*`, `allowedUrls`/`deniedUrls`, `respectGitignore` (default true), `bashEnv`, `statusLine.command`, `theme`.
+- **Instruction files** (merged together): `CLAUDE.md`, `GEMINI.md`, `AGENTS.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md` and `.claude/rules/**/*.md` in the git root and the cwd; `~/.copilot/copilot-instructions.md`, `~/.copilot/instructions/**/*.instructions.md`; `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`. Scoped files use frontmatter `paths:` or `applyTo:`. `AGENTS.md`, `CLAUDE.md` and `copilot-instructions.md` support recursive `@path` imports. `--no-custom-instructions` disables them.
+- **Commands:** no dedicated format. `.claude/commands/*.md` is read as a lower-priority alternative to skills; `.github/prompts/*.prompt.md` is not supported in the CLI.
+- **Custom agents:** `*.agent.md` files; the ID comes from the path. Order: `~/.copilot/agents/` (highest) > `.github/agents/` (cwd up to the git root) > `.claude/agents/` > `--add-dir` > plugins > organisation. Frontmatter `description` (required), `name`, `tools` (default `["*"]`), `model`, `models[]`, `modelPolicy` (`preferred`/`required`), `reasoningEffort`, `mcp-servers`, `infer`, `include-custom-instructions`. Settings `subagents.{agents, disabledSubagents, maxConcurrency, maxDepth}`; `--agent <name>`.
+- **Permissions:** `--allow-tool`/`--deny-tool` with `shell(git:*)`, `read(.env)`, `write(src/*.ts)`, `url(github.com)`, `memory`, `<server>(tool)`; deny always beats allow, even with `--allow-all`. Also `--allow-all-tools`, `--allow-all-paths`, `--allow-all-urls`, `--yolo`, `--available-tools`, `--excluded-tools`, `--allow-url`, `--deny-url`. Saved approvals go to `~/.copilot/permissions-config.json`.
 
 ### Known issues and quirks
 

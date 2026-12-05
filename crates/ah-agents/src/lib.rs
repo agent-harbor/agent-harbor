@@ -154,6 +154,7 @@ pub mod acp_pool;
 pub mod acp_running_agent;
 pub mod acp_session;
 pub mod agent_compaction;
+pub mod agent_config;
 pub mod agent_fork;
 pub mod agent_init;
 pub mod agent_process_group;
@@ -307,6 +308,10 @@ pub mod muse;
 
 #[cfg(feature = "zcode")]
 pub mod zcode;
+
+// The ZCode version probe guard (also used by the recovery probe, which is
+// not feature-gated): never run the ZCode desktop app.
+pub mod zcode_probe;
 
 // ZCode session writer
 #[cfg(feature = "zcode")]
@@ -752,6 +757,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

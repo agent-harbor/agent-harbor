@@ -206,3 +206,36 @@ export function voiceRingResponseRequest(
     body: response === 'later' ? { response, surface, laterUntil } : { response, surface },
   };
 }
+
+/**
+ * One of an answered call's verdicts, as the hub keeps it
+ * (`GET`/`POST /api/v1/voice/calls/{callId}/verdicts`; specs/WebUI-PRD.md
+ * WCALL-AREQ5): its number (the item's, 1 for a call's one verdict; `null`
+ * where the engine numbers it so), its state, its text, the error of one the
+ * engine could not write, and the assistant's confidence when the engine
+ * gives it.
+ */
+export interface VoiceCallVerdict {
+  n: number | null;
+  /** `to_confirm`, `confirmed`, `discarded`, `delegated` or `failed`. */
+  state: string;
+  text?: string | undefined;
+  error?: string | undefined;
+  confidence?: string | undefined;
+}
+
+/** What the user does with a verdict. */
+export type VoiceCallVerdictAction = 'confirm' | 'discard';
+
+/** Reads a verdict, or `null` when the value is not one. */
+export function readVoiceCallVerdict(value: unknown): VoiceCallVerdict | null {
+  if (!isRecord(value) || typeof value['state'] !== 'string') return null;
+  const n = value['n'];
+  if (n !== null && typeof n !== 'number') return null;
+  const verdict: VoiceCallVerdict = { n, state: value['state'] };
+  for (const key of ['text', 'error', 'confidence'] as const) {
+    const field = value[key];
+    if (typeof field === 'string') verdict[key] = field;
+  }
+  return verdict;
+}
