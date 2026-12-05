@@ -75,7 +75,8 @@ pub struct LedgerRecord {
     /// The run id (the `ah:run` tag).
     pub run: String,
     /// The EC2 resource type, as `TagSpecification.N.ResourceType` names it:
-    /// `instance`, `volume`, `network-interface`, `image`, `snapshot`.
+    /// `instance`, `volume`, `network-interface`, `image`, `snapshot`,
+    /// `security-group` (a contract launch's per-run group).
     pub kind: String,
     /// The resource id (`i-…`, `vol-…`, `eni-…`, `ami-…`, `snap-…`).
     pub id: String,
@@ -83,8 +84,9 @@ pub struct LedgerRecord {
     pub region: String,
     /// When it happened (UTC, RFC 3339, whole seconds).
     pub at: String,
-    /// The EC2 action: the create call (`RunInstances`, `CreateImage`) on a
-    /// `created` record, the delete call on the others.
+    /// The EC2 action: the create call (`RunInstances`, `CreateImage`,
+    /// `CreateSecurityGroup`) on a `created` record, the delete call on the
+    /// others.
     pub call: String,
     /// The session id the run's STS session is named after (`created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

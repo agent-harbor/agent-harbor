@@ -8453,6 +8453,7 @@ async fn test_mcp_config_tilde_expansion() {
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -8609,6 +8610,7 @@ async fn test_mcp_config_absolute_path() {
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -12404,6 +12406,7 @@ fn vm_orch_test_args(
         allow_desktop_sharing: false,
         use_desktop_skill: false,
         print_launch_secret_needs: false,
+        show_agent_config: false,
         with_extras: Vec::new(),
         without_extras: Vec::new(),
         role_with_extras: Vec::new(),
@@ -19044,6 +19047,36 @@ fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
     )
     .expect_err("--model refused");
     assert!(error.to_string().contains("--model"), "{error}");
+}
+
+/// The armed broker's preambles go in front of the launch's prompt, the
+/// domain one first; under `--acp-stdio` they do not, since that launch has
+/// no prompt of its own and the bridge refuses one (review finding on
+/// Inbox-Prioritization M15: the skip had no test).
+#[cfg(unix)]
+#[test]
+fn broker_preambles_lead_the_prompt_but_not_under_acp_stdio() {
+    let sudo = || Some("SUDO-PREAMBLE".to_string());
+    let domain = || Some("DOMAIN-PREAMBLE".to_string());
+
+    let mut prompt = Some("the task".to_string());
+    apply_broker_preambles(&mut prompt, sudo(), domain(), false);
+    assert_eq!(
+        prompt.as_deref(),
+        Some("DOMAIN-PREAMBLE\nSUDO-PREAMBLE\nthe task")
+    );
+
+    // No prompt of its own: the preamble becomes the prompt.
+    let mut prompt = None;
+    apply_broker_preambles(&mut prompt, sudo(), None, false);
+    assert_eq!(prompt.as_deref(), Some("SUDO-PREAMBLE"));
+
+    // Under `--acp-stdio` nothing is added, with or without a prompt.
+    for start in [None, Some(String::new())] {
+        let mut prompt = start.clone();
+        apply_broker_preambles(&mut prompt, sudo(), domain(), true);
+        assert_eq!(prompt, start, "no prompt is made for an --acp-stdio launch");
+    }
 }
 
 /// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's

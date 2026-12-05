@@ -2486,6 +2486,12 @@ pub struct AppState {
     /// APR-AREQ6).
     pub person_credentials: Arc<crate::person_credential::PersonCredentials>,
 
+    /// The decision challenges this server issued to enrolled approval
+    /// front-ends and has not seen used
+    /// (`crate::handlers::approval_front_ends`, APR-AREQ12).
+    pub approval_front_end_challenges:
+        Arc<crate::handlers::approval_front_ends::DecisionChallenges>,
+
     /// The browsers hosting approval requests' surfaces, driven over their
     /// debugging pipes (`crate::approval_surface_hosts`, APR-AREQ6).
     pub approval_surface_hosts: Arc<crate::approval_surface_hosts::ApprovalSurfaceHosts>,

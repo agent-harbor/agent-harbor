@@ -29,6 +29,7 @@
 
 mod answer;
 pub mod capabilities;
+pub mod config_facet;
 mod launch;
 pub mod modes;
 pub mod screen_facts;
@@ -42,6 +43,10 @@ pub use capabilities::{
     QuestionAgent, QuestionMechanism, QuestionTransport, QuestionValidity, REGISTRY, VersionScope,
     capability_for, classify, classify_native, classify_question, genuine_question_tool_names,
     resolve_mode_entry, resolve_version_scoped, version_at_or_above,
+};
+pub use config_facet::{
+    Basis, CONFIG_FACETS, CommandFile, ConfigFacet, ConfigFacetEntry, ConfigSupport, NativeForm,
+    TemplateDialect, config_facet, normalize_agent_version,
 };
 pub use launch::question_agent_from_software;
 pub use modes::{

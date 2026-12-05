@@ -3110,9 +3110,15 @@ and `project_id` query filters.
   `reframes` naming it. The field is in the contract
   (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
   server fills it yet.
-- ☐ Proposed (2026-12-04, the inbox page's ended-turn card in WebUI-PRD.md; the field is in the contract, no
-  server fills it yet): `lastMessage`, on an `ended_turn` item, the agent's
-  last message of the turn, bounded, which the inbox page's card shows.
+- `lastMessage` (2026-12-04, the inbox page's ended-turn card in
+  WebUI-PRD.md; filled since 2026-12-05): on an `ended_turn` item, the
+  agent's last message of the turn (its thinking left out), kept to 2000
+  characters, then `…` where it was cut. User input or a resume starts a new
+  turn, so a turn with no message of its own has none; a message recorded
+  just after the turn's end still counts. A wait the server stored before has
+  it from its session's next turn end. For an ACP agent the message is the
+  last thought chunk the bridge received (`AgentThoughtChunk`), which may be
+  reasoning rather than what it said.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `managerComposing`: a Manager is composing an answer for the item now
@@ -4867,11 +4873,12 @@ them identically:
     ],
     "total_hits": 1,
     "truncated": false,
+    "index_pending": 0,
     "elapsed_ms": 12
   }
   ```
 
-  With `stream=true` the hits arrive as `hit` events, then the server's `progress` and a `done` event ([Federated-Session-Search.md §3.1](../Federated-Session-Search.md#31-asynchronous-streaming-architecture)): Server-Sent Events when the request accepts `text/event-stream`, newline-delimited `{"event": …, "data": …}` objects otherwise. Before searching, the server indexes the tenant's sessions whose entry is missing or older than their recording. `503 history-unavailable` when the server has no chat history master key.
+  With `stream=true` the hits arrive as `hit` events, then the server's `progress` and a `done` event ([Federated-Session-Search.md §3.1](../Federated-Session-Search.md#31-asynchronous-streaming-architecture)): Server-Sent Events when the request accepts `text/event-stream`, newline-delimited `{"event": …, "data": …}` objects otherwise. Before searching, the server catches up the tenant's index as [Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4 describes, and `index_pending` counts what it has not reached. `503 history-unavailable` when the server has no chat history master key.
 
   On a single-user server this route and the excerpt below are SDS5 **data endpoints** of the `session-history` source ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon authentication as implemented (SDS5)): they accept the GUI token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated REST credential, or a session capability token whose grant lists `session-history`; anything else is `401` `data-auth-required`, and a session token without the grant `403` `data-source-not-granted`. Each read is charged to the caller's read budget (a search one snippet per hit, an excerpt one transcript; over budget `403 step-up-required` for a human, `429 read-budget-exhausted` otherwise), credentials in titles, snippets, paths and turns are masked, and the read is audited (SDS6). A multi-tenant server keeps its tenant authentication and scoping and applies the same defenses per caller (Fleet-Session-Archive FSA11; [Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Read budgets on a multi-tenant server): the read budget is per organization and user (the authenticated platform user; callers that name no user, such as an `AhSdkToken`, share one per organization), held in the server process's memory and reset on a restart; over budget is `429 read-budget-exhausted` with `errors.retryAfterSeconds`; hits and excerpts are always masked (hosted has no step-up); and each read is recorded in the organization's audit chain, or not served (`503`).
 
@@ -7022,8 +7029,8 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `GET /api/v1/voice/calls/{callId}/events` — Server-Sent Events of an answered call: `state`, `transcript` (`role`, `turn`, `text`), `assistant` (a question asked, then `finding`, `nothing` or `failed`, with seconds; `reported` when a finding is handed to the talker), `timing` (each with `what`; `first_audio` is the hub's own measure, from the answer reaching the engine to the call's first audio reaching the surface, with `prepared`: whether the opening was prepared), `readback`, `decision` (with its `source`: the thinking assistant, or a yes to the talker's read-back), `open`, `item` and `item_done` (the inbox voice mode), `ended` (`reason`) and `verdict` (its number, state, text and confidence). On connect it replays the call's events so far.
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
-- `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its text and state (`to_confirm`, `confirmed`, `discarded`, `delegated`).
-- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm is a no-op.
+- `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
+- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)).

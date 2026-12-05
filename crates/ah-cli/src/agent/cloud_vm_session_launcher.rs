@@ -1451,11 +1451,18 @@ pub fn aws_ec2_config_from(
         table.get("limits").unwrap_or(&serde_json::Value::Null),
     )
     .map_err(|e| anyhow::anyhow!("invalid AWS limits configuration: {e}"))?;
+    // `[cloud.aws.network]`: what a contract launch's per-run security group
+    // admits (`ingress`).
+    let network = ah_cloud_vm::aws_launch_contract::AwsNetwork::from_config_table(
+        table.get("network").unwrap_or(&serde_json::Value::Null),
+    )
+    .map_err(|e| anyhow::anyhow!("invalid AWS network configuration: {e}"))?;
     Ok(ah_cloud_vm::aws::AwsEc2Config {
         endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
         launch,
         credential,
         limits,
+        network,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
 }

@@ -2752,17 +2752,45 @@ compaction delivers each record once, live.
   each refusal took four pooled connections, and on 2026-12-02 the fleet hub
   answered about 1,270 slow ones an hour). The hub refuses the stream (`404`)
   while it does not serve the session's records, which is before the proxy
-  announces the capture session, and for a session it never serves. A stream
-  it served ends when the hub restarts, or when a session with no row loses
-  its binding. The recorder's feed reconnects after every refusal, failure or
-  end for as long as the recorder wants records, and never gives up. A host
+  posts the session's first record, again 24 hours after its last one, and
+  for a session it never serves. A stream it served ends when the hub
+  restarts, or when a session with no row loses its binding. The recorder's
+  feed keeps the session's records coming for as long as the recorder runs,
+  but a session the hub does not serve is asked again only when the recorder
+  sees a new request of its own, or after a ceiling of about 40 minutes; a
+  hub that fails (a `5xx` or `429` answer, a timeout, a connection error) is
+  retried as before. Nothing is dropped by waiting: a late connection reads
+  from the feed's cursor, or from the session's start on the first, so only
+  the first request's records (and a request's after a 24-hour lull) arrive
+  at the request's end rather than live (OBS-M16's hub volume review,
+  2026-12-01: idle recorders' refused asks were 98% of this route). A host
   runs one feed per session, and every wait is drawn at random so that the
   feeds of a host do not reach the hub together (`ah_rest_client::herd::StreamPacer`,
   RA-M11 of the Single-Instance Work plan, after the 2026-11-27 hub restart
   storms):
-  - **First connection.** The first connection waits up to 3 seconds. A
-    session's records still show almost at once, and a fleet that relaunches
-    every wrapper together connects over seconds rather than in one instant.
+  - **First connection.** A recorder that sees the session's requests itself
+    (the agent's transcript is read: Claude Code) waits for the first one,
+    since the hub refuses the session until its first record, then connects
+    2-5 seconds later, letting the proxy's post land first; with no request
+    in 40 minutes (±20 %) it connects anyway. Any other recorder connects
+    within 3 seconds, so a fleet that relaunches every wrapper together
+    connects over seconds rather than in one instant.
+  - **While the hub refuses the session.** A recorder that sees the
+    session's requests waits for the next one (then 2-5 seconds), or for 40
+    minutes ±20 % at most, so an idle session asks at most twice an hour.
+    Any other recorder's wait is a backoff whose step starts at 1 second and
+    doubles to 40 minutes, drawn with full jitter, and at that ceiling is
+    drawn within ±20 % of it: after its first hour an idle session asks at
+    most twice an hour. A device relay that told the recorder of each request
+    would give the other agents the first rule; it does not yet.
+  - **When the agent exits.** A recorder that sees the session's requests
+    tells its feed when the agent exits and it starts reading the last
+    records: the feed asks the hub at once, skipping any wait for a request
+    and the 2-5 seconds after one, and after a refusal asks again every 2
+    seconds until the recorder stops reading. A session shorter than the
+    wait after its first request still has its records read from the hub
+    rather than only from the transcript, at the cost of one ask (a few for
+    a session the hub never serves) when each session ends.
   - **After a disconnect.** When a stream the hub had accepted ends (a hub
     restart, a dropped connection), the wait is drawn uniformly over 0-30
     seconds. A restart's reconnects then arrive spread over half a minute,
@@ -2774,10 +2802,8 @@ compaction delivers each record once, live.
     fails the connection (a `5xx` or `429` answer, a timeout or a connection
     error), the draw is at most 1 minute. It is never sooner than the hub's
     `Retry-After` (seconds or an HTTP date), which is honoured up to 10
-    minutes; a longer one is logged and read as 10 minutes. While the hub
-    refuses the session (another `4xx`), the step grows to 5 minutes. A
-    session refused for an hour costs the hub about 30 requests from each
-    recorder.
+    minutes; a longer one is logged and read as 10 minutes. A refusal (a
+    `4xx` other than `429`) waits as the previous item says.
   - **Reset on progress.** The step returns to 1 second only when a
     connection delivers a record the feed had not received before. A
     connection that opens and ends without a new record, such as the hub's
@@ -2785,7 +2811,9 @@ compaction delivers each record once, live.
     session's records on each connection, so a wait delays records and never
     loses them. A launch whose capture session opens after the recorder
     started (the REST executor's `ah agent start`) is connected within the
-    current wait, at most 5 minutes.
+    current wait: at its first request for a recorder that sees requests,
+    and otherwise within the backoff's step, which is still seconds in the
+    session's first minutes.
   - **Logging.** The first refusal or failure is logged at info, with the
     hub's answer (its HTTP status, or the connection error), whether the hub
     is failing or refusing, and the wait before the next attempt. A stream
@@ -2817,7 +2845,10 @@ compaction delivers each record once, live.
   arrives; otherwise it is passed on with `source: transcript`, so a session with a
   working proxy feed never carries transcript figures. Records still waiting when
   the session ends are passed on after the hub's last records (read until the feed
-  is quiet for 1.5 seconds, at most 10).
+  is quiet for 1.5 seconds, at most 10; for 5 seconds while a feed that waits on
+  the session's requests has delivered nothing yet, since such a feed may make
+  its first ask only when the agent exits, and asks again 2 seconds after a
+  refusal).
 - **A cut stream** (`ah_llm_cost::live_usage::stream_usage`): an Anthropic stream
   with a `message_start` and no `message_delta` usage keeps `message_start`'s counts
   and takes as output the larger of its output count and ⌈characters / 4⌉ of the

@@ -1770,6 +1770,19 @@ fleet:
   `statusChanged`, `sessionRemoved`, `inboxItem` (added, with `kind` and
   `text`) and `inboxItemAnswered`. Later milestones add their own
   (initiative progress, FES-M3; test-run events, FES-M6) without changing these.
+
+  <!-- cspell:ignore inboxitemanswered (the issue file's name) -->
+
+  _Proposed amendment 2026-11-30 (issue
+  `2026-11-28-a-fleet-scenarios-inboxitemanswered-leaves-the-question-waiting-in-the-mocks-inbox`):
+  `inboxItemAnswered` answers the question the session's `inboxItem`
+  asked, as a person's answer does. The session receives the answer as its
+  input and runs on. Its item leaves `GET /api/v1/inbox`, and
+  `GET /api/v1/inbox/events` names it in `left`. Until this amendment the
+  mock only set the session `running`. A question outlives its agent's run,
+  so the item stayed listed. The mock's inbox follows the events a scenario
+  plays, as a server's does, so its feed moves as items arrive and leave._
+
 - **Compatibility.** Every existing scenario stays valid and is not a fleet
   scenario. The loader accepts a fleet scenario only from a file with a
   `sessions:` list; a fleet of one session with no `fleet:` events plays as that

@@ -40,10 +40,17 @@ class FakeEventSource {
   }
 }
 
-const api = (): AnsweredCallApi & { hangUpVoiceCall: ReturnType<typeof vi.fn> } => ({
+const api = (): AnsweredCallApi & {
+  hangUpVoiceCall: ReturnType<typeof vi.fn>;
+  answerVoiceCallVerdict: ReturnType<typeof vi.fn>;
+} => ({
   voiceCallEventsUrl: id => `/api/v1/voice/calls/${id}/events`,
   voiceCallMediaUrl: (id, surface) => `/api/v1/voice/calls/${id}/media?surface=${surface}`,
   hangUpVoiceCall: vi.fn(async () => undefined),
+  answerVoiceCallVerdict: vi.fn(async (_callId: string, n: number, action: string) => ({
+    n,
+    state: action === 'confirm' ? 'confirmed' : 'discarded',
+  })),
 });
 
 const surface = { id: 'web-1', label: 'Firefox on Linux' };
@@ -74,6 +81,16 @@ describe('the answered call services', () => {
     const services = createApiAnsweredCallServices(client, surface);
     await services.call.hangUp('call-1');
     expect(client.hangUpVoiceCall).toHaveBeenCalledWith('call-1');
+  });
+
+  it("answer a verdict through the REST client, and give back the hub's verdict", async () => {
+    const client = api();
+    const services = createApiAnsweredCallServices(client, surface);
+    await expect(services.call.answerVerdict('call-1', 1, 'confirm', 'Edited.')).resolves.toEqual({
+      n: 1,
+      state: 'confirmed',
+    });
+    expect(client.answerVoiceCallVerdict).toHaveBeenCalledWith('call-1', 1, 'confirm', 'Edited.');
   });
 
   it('have no media without the browser objects (server rendering, stories)', () => {

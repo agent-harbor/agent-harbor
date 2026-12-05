@@ -18,7 +18,7 @@
 //!   then `session/load` and `session/set_model` of the new conversation
 //!   ([`ah_agents::agent_fork::agy`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -186,9 +186,52 @@ impl AhAgentStartStarter {
 impl ManagerAcpAgentStarter for AhAgentStartStarter {
     async fn start(&self) -> anyhow::Result<StartedAgent> {
         let session = uuid::Uuid::new_v4().to_string();
-        if self.kind == ManagerAcpAgentKind::ClaudeCodeAcp {
-            create_private_dir(&self.feed_state_dir(&session))?;
+        // claude-code-acp's capture wrapper reads the sessions the host
+        // registers from a state directory of the process's own, removed
+        // when the process ends (`AcpForkHostAgent::shutdown`), when its
+        // launch fails, or, left by a previous run, at install
+        // (`sweep_feed_state_root`).
+        let feed_state = (self.kind == ManagerAcpAgentKind::ClaudeCodeAcp)
+            .then(|| self.feed_state_dir(&session));
+        if let Some(dir) = &feed_state {
+            create_private_dir(dir)?;
         }
+        // Removed if the start fails or is cancelled (the host drops a start
+        // it gives up on, so this guard's drop is the only code that runs).
+        let mut unlaunched = UnlaunchedFeedState(feed_state.clone());
+        let started = self.start_in(session, feed_state).await?;
+        unlaunched.0 = None;
+        Ok(started)
+    }
+}
+
+/// Removes the feed state directory of a launch that failed or was
+/// cancelled, when dropped still holding it. Synchronous: the directory is
+/// empty or nearly (the host registers nothing before the process runs),
+/// and a drop cannot wait.
+struct UnlaunchedFeedState(Option<PathBuf>);
+
+impl Drop for UnlaunchedFeedState {
+    fn drop(&mut self) {
+        let Some(dir) = self.0.take() else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(dir = %dir.display(), %error, "could not remove an unlaunched Manager ACP process's feed state");
+            }
+        }
+    }
+}
+
+impl AhAgentStartStarter {
+    /// [`ManagerAcpAgentStarter::start`] once the process's state directory
+    /// (`feed_state`, claude-code-acp's) exists.
+    async fn start_in(
+        &self,
+        session: String,
+        feed_state: Option<PathBuf>,
+    ) -> anyhow::Result<StartedAgent> {
         if let Some(recorder) = &self.recorder {
             recorder
                 .open_manager(&session)
@@ -202,7 +245,7 @@ impl ManagerAcpAgentStarter for AhAgentStartStarter {
             recorder: self.recorder.clone(),
             session: session.clone(),
         };
-        match self.launch(&session).await {
+        match self.launch(&session, feed_state).await {
             Ok(started) => {
                 unlaunched.recorder = None;
                 Ok(started)
@@ -278,8 +321,13 @@ impl AhAgentStartStarter {
         }
     }
 
-    /// Launch the process whose Manager session is `session`.
-    async fn launch(&self, session: &str) -> anyhow::Result<StartedAgent> {
+    /// Launch the process whose Manager session is `session`, with
+    /// `feed_state` its state directory, when it has one.
+    async fn launch(
+        &self,
+        session: &str,
+        feed_state: Option<PathBuf>,
+    ) -> anyhow::Result<StartedAgent> {
         let session = session.to_string();
         std::fs::create_dir_all(&self.log_dir).map_err(|error| {
             anyhow::anyhow!("could not create {}: {error}", self.log_dir.display())
@@ -294,6 +342,7 @@ impl AhAgentStartStarter {
             ManagerAcpAgentKind::ClaudeCodeAcp => Arc::new(AcpForkHostAgent {
                 host,
                 cwd: self.workdir.clone(),
+                feed_state,
             }),
             ManagerAcpAgentKind::Agy => Arc::new(AgyForkAgent::new(
                 host,
@@ -383,12 +432,57 @@ fn create_private_dir(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Remove a process's feed state directory, off the async runtime's threads.
+/// Best effort: a directory that cannot be removed is reported and left for
+/// the next install's sweep.
+async fn remove_feed_state_dir(dir: &Path) {
+    let dir = dir.to_path_buf();
+    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err((dir, error)),
+        _ => Ok(()),
+    })
+    .await;
+    if let Ok(Err((dir, error))) = removed {
+        tracing::warn!(dir = %dir.display(), %error, "could not remove a Manager ACP process's feed state");
+    }
+}
+
+/// Remove every process's feed state directory under `root` (the ACP host's
+/// [`AhAgentStartStarter::feed_state_root`]). Called at install, before the
+/// host starts a process: what is there then was left by a previous run,
+/// whose processes have ended or are ended as leftovers, and whose
+/// registrations nothing reads any more. Best effort, like
+/// [`remove_feed_state_dir`].
+pub fn sweep_feed_state_root(root: &Path) {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(root = %root.display(), %error, "could not list the Manager ACP host's feed state");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(error) = removed {
+            tracing::warn!(path = %path.display(), %error, "could not remove a previous run's Manager feed state");
+        }
+    }
+}
+
 /// The Manager's ACP agent over its stdio: claude-code-acp, forking with
 /// `session/fork`.
 pub struct AcpForkHostAgent {
     host: AcpForkHost,
     /// The directory every session is opened in.
     cwd: PathBuf,
+    /// The process's feed state directory, removed once it has stopped.
+    feed_state: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -423,6 +517,11 @@ impl ManagerAcpAgent for AcpForkHostAgent {
     async fn shutdown(&self) {
         if let Err(error) = self.host.shutdown(SHUTDOWN_GRACE).await {
             tracing::warn!("could not stop the Manager's ACP agent: {error:#}");
+        }
+        // Once the process (and with it its capture wrapper) has stopped,
+        // nothing reads its registrations any more.
+        if let Some(dir) = &self.feed_state {
+            remove_feed_state_dir(dir).await;
         }
     }
 }
@@ -876,6 +975,80 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        // The abandoned process's feed state went with it; its root was made
+        // for it, so the directory did exist.
+        assert!(
+            dir.path().join("feed").is_dir(),
+            "the feed state root was made"
+        );
+        assert!(
+            !dir.path().join("feed").join(&opened[0]).exists(),
+            "an abandoned launch leaves no feed state"
+        );
+    }
+
+    /// A stand-in `ah` in `dir` that answers every JSON-RPC request on its
+    /// stdin with an `initialize`-shaped result carrying the request's id:
+    /// enough for the host to start and stop a process. A real agent would
+    /// need a provider; what is tested is the launch's own bookkeeping.
+    fn answering_ah(dir: &Path) -> PathBuf {
+        let ah = dir.join("ah");
+        std::fs::write(
+            &ah,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  \
+             id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9][0-9]*\\).*/\\1/p')\n  \
+             [ -n \"$id\" ] && printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"fork\":{}}}}}\\n' \"$id\"\n\
+             done\n",
+        )
+        .expect("script");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ah, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        ah
+    }
+
+    /// A claude-code-acp process's feed state directory is made for it and
+    /// removed once it has stopped (`specs/Manager-Agent.md` § The long-lived
+    /// ACP agent host, "The wrapper's role").
+    #[tokio::test]
+    async fn a_stopped_process_leaves_no_feed_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut starter = starter(ManagerAcpAgentKind::ClaudeCodeAcp);
+        starter.ah = answering_ah(dir.path());
+        starter.workdir = dir.path().to_path_buf();
+        starter.feed_state_root = dir.path().join("feed");
+        starter.log_dir = dir.path().join("logs");
+        starter.recorder = None;
+        let started = tokio::time::timeout(Duration::from_secs(30), starter.start())
+            .await
+            .expect("the stand-in answers")
+            .expect("the process starts");
+        let state = dir.path().join("feed").join(&started.manager_session);
+        assert!(state.is_dir(), "the running process has its feed state");
+        started.agent.shutdown().await;
+        assert!(
+            !state.exists(),
+            "the stopped process's feed state was removed"
+        );
+    }
+
+    /// At install, what a previous run left under the feed state root is
+    /// removed, files and directories alike; a root that does not exist yet
+    /// is not an error.
+    #[test]
+    fn the_install_sweep_removes_a_previous_runs_feed_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("acp-host");
+        sweep_feed_state_root(&root);
+        assert!(!root.exists(), "nothing is made for an absent root");
+        std::fs::create_dir_all(root.join("a/sessions")).expect("dir");
+        std::fs::write(root.join("a/sessions/x.json"), "{}").expect("file");
+        std::fs::create_dir_all(root.join("b")).expect("dir");
+        std::fs::write(root.join("stray"), "").expect("file");
+        sweep_feed_state_root(&root);
+        assert!(root.is_dir(), "the root itself stays");
+        assert_eq!(std::fs::read_dir(&root).expect("list").count(), 0);
     }
 
     /// Only claude-code-acp's sessions carry the strict MCP option.

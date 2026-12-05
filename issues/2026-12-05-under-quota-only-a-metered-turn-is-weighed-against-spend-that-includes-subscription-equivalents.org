@@ -1,0 +1,76 @@
+#+TITLE: Under quota_only, a metered turn is weighed against spend that includes subscription equivalents
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0190b401c8
+  :area: crates/ah-llm-cost/src/spend.rs (check_turn_admission), crates/ah-local-db/src/spend_ledger.rs, specs/Spend-Circuit-Breakers.md § Precision and Accounting Rules, § Database Tables
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the usage-limits-and-telemetry cluster, batch u001), checked 2026-12-05
+  :END:
+
+* Observed
+
+  The ledger records the API-equivalent cost of a subscription-served turn
+  (Spend-Circuit-Breakers.md § "Precision and Accounting Rules", item 3: "the
+  enforcer records: - the API-equivalent microdollar cost from =PriceTable=")
+  in the same =cost_microdollars= and =spent_microdollars= as a metered
+  turn. Neither =spend_ledger_entries= nor =spend_window_rollups= records how
+  a turn was paid for: a search of =crates/ah-local-db/src/= and
+  =crates/ah-llm-cost/src/spend.rs= for =funding= and
+  =subscription_microdollars= finds nothing.
+
+  =check_turn_admission= exempts only the subscription turn itself:
+
+  #+begin_example
+  let usd_applies = request
+      .subscription
+      .is_none_or(|_| self.policy.subscription_accounting.enforces_usd());
+  ...
+  spent.map_or(0, |row| row.spent_microdollars),
+  #+end_example
+
+  So under =subscription_accounting = "quota_only"= a metered turn is held to
+  the USD cap against a total that includes every subscription equivalent of
+  the window: $50 of subscription use refuses the first paid request under a
+  $50 cap.
+
+* Expected
+
+  [[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]]
+  § "Precision and Accounting Rules", item 3, "Funding", and § "Database
+  Tables" (Proposed, campaign batch u001): every entry records =funding=
+  (=metered= | =subscription=), the rollups keep =subscription_microdollars=
+  apart, and under ="quota_only"= a USD cap weighs
+  =spent_microdollars - subscription_microdollars=.
+
+* Evidence
+
+  Inferred from reading at =0190b401c8=; nothing was run. An independent
+  checker upheld the claim narrowed to =quota_only= (under the other modes
+  counting the equivalent is the specified policy), found that a price
+  revision can be rebuilt from the dated price table, and did not find the
+  claimed telemetry date mismatch (the proxy span and the usage counters
+  both price on the current UTC day). Searched =issues/= for equivalent,
+  quota_only and subscription: no record.
+
+* Related
+
+  - [[file:../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend-Circuit-Breakers.milestones.org]].
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. A test over the real
+  =SpendGate= and a migrated SQLite ledger: policy =quota_only=, an
+  organization daily USD cap of $50. Settle subscription-served turns worth
+  $50 at API-equivalent prices, then ask the gate to admit a metered turn.
+  - Assertion 1: the metered turn is admitted (metered spend is $0).
+  - Assertion 2: the rollup still reports $50 of subscription-equivalent
+    spend, so the usage report is whole.
+  - Control: under =api_equivalent= the same metered turn is refused with
+    =budget_exhausted=.
+  The test belongs with =crates/ah-spend-gate= or =crates/ah-llm-cost= tests;
+  it cannot be written as an expected failure today because the ledger has
+  no field that tells the two costs apart, so it lands with the fix.
