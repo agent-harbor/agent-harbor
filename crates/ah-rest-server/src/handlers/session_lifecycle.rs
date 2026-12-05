@@ -265,10 +265,28 @@ fn lifecycle_frame(
 }
 
 fn resync_frame(cursor: String, reason: SessionLifecycleResyncReason) -> Event {
+    // Each resync makes a daemon read the whole session list
+    // (REST-Service/API.md HPA-AREQ4): counted by reason, as it is sent.
+    ah_hub_metrics::hub()
+        .lifecycle_feed_resyncs_total
+        .with(&[resync_reason_label(reason)])
+        .inc();
     json_frame(
         SESSION_LIFECYCLE_RESYNC_SSE_EVENT,
         &SessionLifecycleResync { cursor, reason },
     )
+}
+
+/// The `reason` label of `ah_hub_lifecycle_feed_resyncs_total`: the reason's
+/// wire name (`SessionLifecycleResyncReason` is `snake_case` on the wire).
+fn resync_reason_label(reason: SessionLifecycleResyncReason) -> &'static str {
+    match reason {
+        SessionLifecycleResyncReason::NoCursor => "no_cursor",
+        SessionLifecycleResyncReason::InvalidCursor => "invalid_cursor",
+        SessionLifecycleResyncReason::UnknownEpoch => "unknown_epoch",
+        SessionLifecycleResyncReason::CursorExpired => "cursor_expired",
+        SessionLifecycleResyncReason::Lagged => "lagged",
+    }
 }
 
 fn json_frame(event: &str, payload: &impl serde::Serialize) -> Event {

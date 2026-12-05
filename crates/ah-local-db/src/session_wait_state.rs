@@ -1228,6 +1228,36 @@ impl SessionWaitStateStore {
         Ok(drift)
     }
 
+    /// The `sessions` table's status of each of `session_ids` that has a
+    /// row, by id: one statement per [`IN_CHUNK`] ids, each a search of the
+    /// primary key (REST-Service/API.md HPA-AREQ4: the inbox re-projects the
+    /// rows it shows with these, so it agrees with the list and the detail at
+    /// once, whatever another writer did to the status behind the roster).
+    ///
+    /// On the caller's connection: the inbox reads it in the tenant read
+    /// transaction it reads the rows' handles in, one read-pool connection.
+    pub async fn session_statuses_on(
+        conn: &mut sqlx::AnyConnection,
+        session_ids: &[String],
+    ) -> crate::Result<std::collections::HashMap<String, String>> {
+        let mut statuses = std::collections::HashMap::with_capacity(session_ids.len());
+        for chunk in session_ids.chunks(IN_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = portable_conn(
+                conn,
+                &format!("SELECT id, status FROM sessions WHERE id IN ({placeholders})"),
+            );
+            let mut query = sqlx::query(&sql);
+            for id in chunk {
+                query = query.bind(id);
+            }
+            for row in query.fetch_all(&mut *conn).await? {
+                statuses.insert(row.try_get("id")?, row.try_get("status")?);
+            }
+        }
+        Ok(statuses)
+    }
+
     /// Remove the row of `session_id`, if any.
     pub async fn delete(pool: &AnyPool, session_id: &str) -> crate::Result<()> {
         let sql = portable(pool, "DELETE FROM session_wait_state WHERE session_id = ?").await?;

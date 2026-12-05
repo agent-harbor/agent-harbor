@@ -306,3 +306,45 @@ async fn a_re_registration_after_a_restart_publishes_only_a_changed_status() {
     assert_eq!(frame.previous_status, Some(SessionStatus::Running));
     second.shutdown();
 }
+
+/// The resyncs sent so far for `reason` (`ah_hub_lifecycle_feed_resyncs_total`).
+fn resyncs_sent(reason: &str) -> u64 {
+    ah_hub_metrics::hub().lifecycle_feed_resyncs_total.with(&[reason]).get()
+}
+
+/// REST-Service/API.md HPA-AREQ4: each resync frame the feed sends is
+/// counted by its reason, as it is sent. Each one makes a daemon read the
+/// whole session list, so the count tells a resync storm from a quiet feed.
+///
+/// Revert check: no count in `resync_frame`: both counts stay where they
+/// were.
+#[tokio::test]
+async fn test_each_lifecycle_resync_sent_is_counted_by_its_reason() {
+    let harness = harness().await;
+    let api = client(&harness, AuthConfig::with_api_key(API_KEY));
+    let (no_cursor, invalid) = (resyncs_sent("no_cursor"), resyncs_sent("invalid_cursor"));
+
+    let mut feed = api.open_event_stream(FEED).await.expect("open the feed");
+    assert_eq!(
+        resync(&next_event(&mut feed).await).reason,
+        SessionLifecycleResyncReason::NoCursor
+    );
+    let mut malformed = api
+        .open_event_stream(&format!("{FEED}?after={}", urlencode("not-a-cursor!")))
+        .await
+        .expect("open");
+    assert_eq!(
+        resync(&next_event(&mut malformed).await).reason,
+        SessionLifecycleResyncReason::InvalidCursor
+    );
+
+    assert_eq!(
+        (
+            resyncs_sent("no_cursor") - no_cursor,
+            resyncs_sent("invalid_cursor") - invalid
+        ),
+        (1, 1),
+        "each resync frame sent is counted once, by its reason"
+    );
+    harness.shutdown();
+}

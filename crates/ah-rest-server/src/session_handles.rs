@@ -148,7 +148,7 @@ async fn shown_handles(
 /// parent was written after it. So the session's own binding wins, and the
 /// parent's is used only when it has none; a parent with a binding exists,
 /// since a binding's session row does.
-async fn handle_views_on(
+pub(crate) async fn handle_views_on(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     session_ids: &[&str],
@@ -183,11 +183,26 @@ pub async fn handle_views(
     tenant: &TenantContext,
     session_ids: &[&str],
 ) -> ah_local_db::Result<HashMap<String, SessionHandleView>> {
+    handle_views_reading(db, tenant, session_ids, false).await
+}
+
+/// [`handle_views`], in a tenant read transaction on the read pool when
+/// `reads` (the session list, REST-Service/API.md HPA-AREQ4).
+pub async fn handle_views_reading(
+    db: &Database,
+    tenant: &TenantContext,
+    session_ids: &[&str],
+    reads: bool,
+) -> ah_local_db::Result<HashMap<String, SessionHandleView>> {
     if session_ids.is_empty() || !serves_handles(db) {
         return Ok(HashMap::new());
     }
     let org_id = tenant.org_id().as_str();
-    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let mut tx = if reads {
+        db.begin_tenant_read_tx(org_id).await?
+    } else {
+        db.begin_tenant_tx(org_id).await?
+    };
     let views = handle_views_on(tx.as_mut(), org_id, session_ids).await?;
     tx.commit().await?;
     Ok(views)

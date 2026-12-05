@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL Referer -->
+<!-- cspell:words unenroll underutilization readbacks shuold prefilter autoc WCALL Referer waitstate -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -341,6 +341,128 @@ requirement is approved the gate runs report-only: it stores the baseline and
 publishes the table (step summary and artifact) and a `REGRESSION` line, but
 does not fail the build. The repository variable `HUB_PERF_GATE=enforce` makes
 it blocking.
+
+##### HPA-AREQ4: A read path writes nothing, and a session list's use of the database is bounded `☐ Proposed 2026-12-04`
+
+Proposed by hub-perf-lead for the 0.6.18 hotfix hff15, awaiting the
+operator's approval. Production (hff12, 2026-12-04 10:09–10:57Z): `GET
+/api/v1/sessions` took 52.5 s on average and up to 234 s, against its
+100 ms target (HPA-AREQ2), with 7–8 lists always in flight. The main pool
+was 10 of 10 in use with about 25 waiting, so terminal waits and prompts
+queued behind the lists for seconds. Each list took about eleven main-pool
+connections one after another. It also opened a write transaction to catch
+up the wait-state rows it listed, holding a main-pool connection while it
+waited for the SQLite writer.
+
+- **A read path writes nothing.** A request that only reads opens no write
+  transaction, before or after it answers. This covers the session list,
+  the session detail, the inbox, a watch card and the plugin
+  `sessions.read` source. Where such a read finds a wait-state row whose
+  status differs from its session's, it answers with the row re-projected
+  in memory: the projection the catch-up writes
+  ([Session-Activity-States.md § The wait state is kept per session](../Session-Activity-States.md#the-wait-state-is-kept-per-session)).
+  The write is left to the background catch-up. That catch-up runs one task
+  at a time per database. The task drains every drifted id pending and
+  writes each once, 256 to a transaction, however many reads saw it. At
+  most 10,000 ids wait per database. A read that finds the pending set full
+  queues nothing more, and a later read queues those ids again.
+  The list, the detail and the inbox agree at once, not only once the
+  catch-up has written. The inbox re-projects the rows it shows with the
+  `sessions` table's status, read once for all of them by id on the read
+  pool. It does not use the roster's copy, which lags a status written
+  behind the roster's back.
+- **A session list takes no main-pool connection.** Every query of one
+  `GET /api/v1/sessions` runs on the database's read pool
+  (`Database::read_pool`), through one connection at a time. On SQLite
+  these are read-only connections: no writer holds them, and under WAL they
+  see every committed write without waiting for a writer. On a database
+  with no separate read pool (PostgreSQL), the list uses the shared pool,
+  still one connection at a time.
+- **A page read by offset costs its own rows.** A page that starts past the
+  list's first sessions (`offset`, or `page` greater than 1) reads only its
+  own rows from the store, through `OFFSET`, never the rows before it, and
+  `total` still counts the whole list. This holds when that is exactly the
+  page the whole list would give:
+  - the store answers the list, not the roster of active sessions;
+  - there is no keyset cursor, no `status` or `agent` filter, and no full
+    reconciliation with the recordings;
+  - nothing but the store's rows can be listed (no recording-only session
+    and no connected server's session is added);
+  - no session held only in the server's memory, and no session whose
+    memory gives a start its row lacks, could sort among the rows.
+
+  Any other page reads its prefix and is cut from it, as before. A daemon's
+  lifecycle resync pages by offset: one of 20,000 sessions in pages of 200
+  decoded about a million rows before, and decodes 20,000 now.
+
+- **At most two session lists read at once.** A third list waits for one of
+  them to finish, holding no connection while it waits. The read pool's
+  four connections then always leave two free for the other readers that
+  rely on it (search, the LLM proxy's token introspection, the watch cards'
+  first reads). A list that has waited 30 s for its turn answers `503
+Service Unavailable` with `Retry-After`, never a list it did not read.
+- **A background reader reads only what it needs.** The paused-process
+  retirer (`paused_by_budget` sessions) and the eager upgrade check
+  (`running` sessions) read the sessions in that status through an indexed
+  query, or the roster of active sessions. They never read the whole store
+  to filter it in memory.
+- **Observed.** `ah_hub_session_list_requests_total` counts each
+  `GET /api/v1/sessions` once it answers, and
+  `ah_hub_session_list_request_duration_seconds` is its time, both labelled
+  by:
+  - `per_page_bucket`: `0` (the whole list), `<=50`, `<=200` or `>200`;
+  - `status_filter`: `yes` or `no`;
+  - `path`: `roster` (answered from the roster of active sessions) or
+    `store`;
+  - `offset`: `yes` when the request names an `offset`, otherwise `no`. A
+    daemon's lifecycle resync reads its pages by offset, and the WebUI and
+    the CLI never send one, so `offset="yes"` counts the resyncs' pages,
+    old daemons' included.
+
+  The persisted rows the lists decode are counted in
+  `ah_hub_session_list_rows_read_total`. A list's wait for its turn is
+  counted apart, in
+  `ah_hub_session_list_waits_total` and
+  `ah_hub_session_list_wait_seconds`, and the lists reading now in
+  `ah_hub_session_lists_reading`. The rows the lists hold decoded right
+  now, from the store's read to the answer, are in
+  `ah_hub_session_list_rows_in_flight`, so a memory spike can be put down
+  to the lists or ruled out. Each resync frame the session
+  lifecycle feed sends ([Session Lifecycle Feed](#session-lifecycle-feed-federated-remote-daemon-m2))
+  is counted in `ah_hub_lifecycle_feed_resyncs_total`, labelled by its
+  `reason` (`no_cursor`, `invalid_cursor`, `unknown_epoch`,
+  `cursor_expired`, `lagged`).
+
+  When reading them against the hff12 production readings above, note
+  that the fleet's clients changed too, on 2026-12-04, as each host pulls
+  dotfiles `main`. `tmux-needs-input` now polls every 180 s, not 45 s, with
+  a 90 s timeout (`71a5134`). `fleet-campaign harvest --hub` asks for
+  `--status queued,running,paused` (the roster's path) and reads the whole
+  list only when told `--all` (`6d9fb5f`). Fewer lists after hff15 are
+  partly theirs.
+
+- **Tested** by counting, per request:
+  - a list over rows whose status drifted opens no write transaction, and
+    shows the re-projected status;
+  - the drifted rows are caught up afterwards, by one catch-up however many
+    lists saw them;
+  - the list, the detail and the inbox agree on every wait fixture with no
+    wait for the catch-up, a status written outside the store included,
+    and an inbox read makes exactly one read of the `sessions` table (the
+    shown rows' status, by id), whatever the history holds;
+  - known gap of the 0.6.18 hotfix gate (hff15): the offset window
+    (`LIMIT ? OFFSET ?`) and the read pool's tenant read transactions were
+    run on SQLite only, which is what production's hub runs. The package's
+    PostgreSQL tests are a required step of hff15's merge into `agents`;
+  - over about 20,000 sessions of mixed statuses, a page read by offset
+    (at 0, 200 and 19,800) equals the same page cut from the whole list
+    (same sessions, order and fields), and decodes only its own rows. A page
+    outside the conditions above reads its prefix and is still right;
+  - a list takes no main-pool connection, and at most one read-pool
+    connection at a time;
+  - with four lists started at once, at most two read, and a search still
+    gets a read-pool connection;
+  - a pass of each background reader reads no session outside its status.
 
 #### The enrollment channel (server ⇄ executor)
 
@@ -2959,6 +3081,7 @@ and `project_id` query filters.
   yet, these among them. A recording-only session whose recording changed
   more than 1 h ago is derived on its first read too: its events are not
   in the store, so the check above cannot see them.
+
 - `cacheWarmth` is absent from an item whose session's estimate has not been
   computed yet; the server computes it in the background and a later read
   carries it.

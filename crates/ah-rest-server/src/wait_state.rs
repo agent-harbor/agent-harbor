@@ -1030,11 +1030,15 @@ pub fn copy_into(activity: &mut SessionActivity, record: Option<&SessionWaitStat
     }
 }
 
-/// Copy each of `sessions`' rows into its activity ([`copy_into`]), after any
-/// row whose status the `sessions` table has since changed is caught up
-/// ([`catch_up_statuses`]). A failure to read the rows is logged and leaves
-/// the sessions as they are: a read answers without the rows rather than
-/// failing.
+/// Copy each of `sessions`' rows into its activity ([`copy_into`]). A row
+/// whose status the `sessions` table has since changed is copied
+/// re-projected in memory with that status (the projection its catch-up
+/// writes, [`set_status`]), and its catch-up is left to the background
+/// ([`catch_up_coalesced`]): a read path writes nothing
+/// (REST-Service/API.md HPA-AREQ4; the session list's catch-up held a
+/// main-pool connection waiting for the SQLite writer, hff12). A failure to
+/// read the rows is logged and leaves the sessions as they are: a read
+/// answers without the rows rather than failing.
 ///
 /// A session with no current row is queued for its derivation
 /// ([`derive_if_stale`], 0.6.18 HF-waitstate); the read answers without it.
@@ -1042,7 +1046,14 @@ pub async fn copy_rows_into<'a>(
     state: &crate::state::AppState,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
-    for session_id in copy_rows_reporting_stale(state.db.pool(), sessions).await {
+    let catch_up = |drifted: Vec<String>| {
+        for session_id in &drifted {
+            catch_up_coalesced(state, session_id);
+        }
+    };
+    // Reads only, on the read pool (HPA-AREQ4); the catch-up writes on the
+    // main pool, in the background.
+    for session_id in copy_rows_reporting_stale(state.db.read_pool(), sessions, catch_up).await {
         derive_if_stale(state, &session_id, None);
     }
 }
@@ -1662,6 +1673,10 @@ fn database_scope(state: &crate::state::AppState) -> usize {
 type PendingCatchUps =
     std::collections::HashMap<usize, (sqlx::AnyPool, std::collections::HashSet<String>)>;
 
+/// The most drifted ids [`catch_up_coalesced`] holds per database
+/// (REST-Service/API.md HPA-AREQ4).
+const MAX_PENDING_CATCH_UPS: usize = 10_000;
+
 static PENDING_CATCH_UPS: std::sync::LazyLock<std::sync::Mutex<PendingCatchUps>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -1677,11 +1692,15 @@ fn catch_up_coalesced(state: &crate::state::AppState, session_id: &str) {
     let start = {
         let mut pending = PENDING_CATCH_UPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let start = !pending.contains_key(&scope);
-        pending
+        let ids = &mut pending
             .entry(scope)
             .or_insert_with(|| (state.db.pool().clone(), std::collections::HashSet::new()))
-            .1
-            .insert(session_id.to_string());
+            .1;
+        // Bounded (HPA-AREQ4): a full set queues nothing more; a later read
+        // that still sees the row drifted queues it again.
+        if ids.len() < MAX_PENDING_CATCH_UPS {
+            ids.insert(session_id.to_string());
+        }
         start
     };
     if !start {
@@ -1730,24 +1749,47 @@ pub async fn copy_rows_from_pool_into<'a>(
     pool: &sqlx::AnyPool,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
 ) {
-    copy_rows_reporting_stale(pool, sessions).await;
+    // No server state here: the drifted rows go to the pool's one background
+    // catch-up ([`catch_up_in_background`]).
+    let catch_up = |drifted: Vec<String>| catch_up_in_background(pool, drifted);
+    copy_rows_reporting_stale(pool, sessions, catch_up).await;
 }
 
 /// [`copy_rows_from_pool_into`], returning the ids of the sessions whose row
 /// is missing or not current ([`is_current`]); none when the rows could not
 /// be read.
+///
+/// A drifted row is copied as its catch-up will write it, and its id is
+/// handed to `catch_up` (after the rows are read; never a write here,
+/// HPA-AREQ4).
 async fn copy_rows_reporting_stale<'a>(
     pool: &sqlx::AnyPool,
     sessions: impl IntoIterator<Item = &'a mut ah_rest_api_contract::Session>,
+    catch_up: impl FnOnce(Vec<String>),
 ) -> Vec<String> {
     let mut sessions = sessions.into_iter().collect::<Vec<_>>();
     if sessions.is_empty() {
         return Vec::new();
     }
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-    if let Err(error) = catch_up_statuses(pool, Some(&ids)).await {
-        tracing::warn!("catching the wait states up with the session statuses failed: {error:#}");
-    }
+    // The rows whose status the `sessions` table has since changed, with that
+    // status (a status this build does not know is still caught up: the
+    // writer decides, and the read shows the row as stored).
+    let drift = match SessionWaitStateStore::status_drift(pool, Some(&ids)).await {
+        Ok(drift) => drift,
+        Err(error) => {
+            tracing::warn!("reading the wait states' status drift failed: {error:#}");
+            Vec::new()
+        }
+    };
+    let drifted_ids = drift.iter().map(|drift| drift.session_id.clone()).collect::<Vec<_>>();
+    let drifted = drift
+        .into_iter()
+        .filter_map(|drift| {
+            SessionStatus::from_wire_str(&drift.session_status)
+                .map(|status| (drift.session_id, status))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
     let records = match SessionWaitStateStore::get_many(pool, &ids).await {
         Ok(records) => records,
         Err(error) => {
@@ -1765,9 +1807,27 @@ async fn copy_rows_reporting_stale<'a>(
         if !record.is_some_and(is_current) {
             stale.push(session.id.clone());
         }
-        copy_into(&mut session.activity, record);
+        // A drifted row as its catch-up will write it.
+        let reprojected = record.and_then(|record| {
+            drifted.get(session.id.as_str()).and_then(|status| reprojected(record, status))
+        });
+        copy_into(&mut session.activity, reprojected.as_ref().or(record));
+    }
+    if !drifted_ids.is_empty() {
+        catch_up(drifted_ids);
     }
     stale
+}
+
+/// `record` re-projected with `status`, as [`catch_up_status`] would write
+/// it; `None` when the projection leaves it as it is, or the row is one this
+/// build cannot read (the stored row is shown until a write decides).
+fn reprojected(
+    record: &SessionWaitStateRecord,
+    status: &SessionStatus,
+) -> Option<SessionWaitStateRecord> {
+    let row = WaitStateRow::from_record(record).ok()?;
+    set_status(row, status.clone())?.to_record().ok()
 }
 
 /// The wait `record` says once re-projected with `status`, its session's

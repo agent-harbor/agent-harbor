@@ -133,16 +133,18 @@ impl RecentRecordings {
             return true;
         }
         lock(&self.inner).since_load = Some(Vec::new());
-        let pool = state.db.pool();
-        let ids =
-            match RecordingSummaries::listable_ids(pool, None, Some(RECENT_RECORDINGS_HELD)).await {
-                Ok(ids) => ids,
-                Err(error) => {
-                    tracing::warn!("loading the newest recordings failed: {error:#}");
-                    lock(&self.inner).since_load = None;
-                    return false;
-                }
-            };
+        // The list's newest recordings, read on the read pool (HPA-AREQ4).
+        let pool = state.db.read_pool();
+        let ids = match RecordingSummaries::listable_ids(pool, None, Some(RECENT_RECORDINGS_HELD))
+            .await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                tracing::warn!("loading the newest recordings failed: {error:#}");
+                lock(&self.inner).since_load = None;
+                return false;
+            }
+        };
         let rows = match RecordingSummaries::listed(pool, &ids).await {
             Ok(rows) => rows,
             Err(error) => {

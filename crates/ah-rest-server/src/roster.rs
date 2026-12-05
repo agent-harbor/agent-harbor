@@ -678,7 +678,9 @@ async fn enter_live_recorders(
     if missing.is_empty() {
         return Ok(());
     }
-    let summaries = ah_local_db::RecordingSummaries::listable(state.db.pool(), &missing).await?;
+    // A read of the list's path, on the read pool (HPA-AREQ4).
+    let summaries =
+        ah_local_db::RecordingSummaries::listable(state.db.read_pool(), &missing).await?;
     let rows = state.session_store.roster_rows(Some(&missing)).await?;
     // Ended projections are not entered by the feeds; these are, so that
     // the list can revive them. They are evicted like any ended topic.
@@ -930,10 +932,12 @@ async fn attach_handles(
     }
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
-    let mut handles = crate::session_handles::handle_views(
+    // The list's and the inbox's reads, on the read pool (HPA-AREQ4).
+    let mut handles = crate::session_handles::handle_views_reading(
         &state.db,
         &ah_local_db::TenantContext::default(),
         &ids,
+        true,
     )
     .await?;
     for session in sessions {
@@ -1048,7 +1052,36 @@ pub(crate) async fn inbox_sessions(
             answered.sessions.push(Session::clone(session));
         }
     }
-    attach_handles(state, &mut answered.sessions).await?;
+    // The roster's copy of a status lags a write behind its back (the
+    // daemon's recorder, its start-up interruption): the rows are re-projected
+    // with the `sessions` table's status, read once for all of them, and their
+    // handles are read in the same tenant read transaction: one read-pool
+    // connection for the inbox (REST-Service/API.md HPA-AREQ4; the list and
+    // the detail no longer write the row first, and the three agree at once).
+    if !answered.stored_status.is_empty() {
+        let tenant = ah_local_db::TenantContext::default();
+        let org = tenant.org_id().as_str();
+        let mut tx = state.db.begin_tenant_read_tx(org).await?;
+        let ids = answered.stored_status.keys().cloned().collect::<Vec<_>>();
+        let stored =
+            ah_local_db::SessionWaitStateStore::session_statuses_on(tx.as_mut(), &ids).await?;
+        for (session_id, status) in stored {
+            if let Some(status) = SessionStatus::from_wire_str(&status) {
+                answered.stored_status.insert(session_id, status);
+            }
+        }
+        if !answered.sessions.is_empty() && crate::session_handles::serves_handles(&state.db) {
+            let shown =
+                answered.sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let shown = shown.iter().map(String::as_str).collect::<Vec<_>>();
+            let mut handles =
+                crate::session_handles::handle_views_on(tx.as_mut(), org, &shown).await?;
+            for session in &mut answered.sessions {
+                session.handle = handles.remove(&session.id);
+            }
+        }
+        tx.commit().await?;
+    }
     crate::models::DatabaseSessionStore::apply_session_filters(&mut answered.sessions, filters);
     Ok(Some(answered))
 }

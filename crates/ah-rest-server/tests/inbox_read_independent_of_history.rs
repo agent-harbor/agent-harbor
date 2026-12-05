@@ -7,7 +7,10 @@
 //! `inbox_read_is_independent_of_history` (Hub Hot-Path Performance HHP-M3;
 //! `milestones/2026-11-24-Hub-Hot-Path-Performance.milestones.org`): a read
 //! of the inbox with 5 waiting sessions among 10,000 historical ones issues
-//! no query over the `sessions` or `recording_summaries` tables.
+//! no query over the `recording_summaries` table and one over `sessions`:
+//! the stored status of the rows it shows, by their ids
+//! (`specs/REST-Service/API.md` HPA-AREQ4, hotfix hff15: the inbox agrees
+//! with the list and the detail at once, which no longer write the row).
 //!
 //! A single-user server keeps each session's wait state in its row. Its
 //! database holds 10,000 ended sessions, each with its complete row, and 5
@@ -115,6 +118,11 @@ impl Statements {
     }
 
     /// The statements a measured operation ran since `mark`.
+    /// Every statement since `mark`, measured or not, for the test's log.
+    fn all_since(&self, mark: usize) -> Vec<(String, bool)> {
+        self.0.lock().expect("statements")[mark..].to_vec()
+    }
+
     fn measured_since(&self, mark: usize) -> Vec<String> {
         self.0.lock().expect("statements")[mark..]
             .iter()
@@ -153,6 +161,14 @@ where
             .is_some_and(|mut scope| scope.any(|span| span.metadata().target() == MEASURED_TARGET));
         self.0.lock().expect("statements").push((normalized, in_measured));
     }
+}
+
+/// Whether `statement` is the inbox's one read of the shown rows' stored
+/// status: by their ids, a search of the primary key (HPA-AREQ4).
+fn reads_shown_statuses(statement: &str) -> bool {
+    // The log gives sqlx's summary first (`select id, status from … `), then
+    // the statement.
+    statement.contains("select id, status from sessions where id in (")
 }
 
 /// Whether `statement` queries the `sessions` or `recording_summaries`
@@ -301,9 +317,19 @@ async fn inbox_read_is_independent_of_history() {
             .log_statements(log::LevelFilter::Trace)
             .log_slow_statements(log::LevelFilter::Trace, Duration::from_secs(3600));
         pool.set_connect_options(with_log);
+        // Every connection the pool can hold, so one a background task held
+        // while it was counted is replaced too: a connection opened before
+        // logs nothing, and the read pool's (HPA-AREQ4: the inbox reads the
+        // shown rows' statuses and handles there) went unlogged when only
+        // `pool.size()` were cycled.
         let mut opened = Vec::new();
-        for _ in 0..pool.size() {
-            opened.push(pool.acquire().await.expect("acquire"));
+        for _ in 0..pool.options().get_max_connections() {
+            opened.push(
+                tokio::time::timeout(Duration::from_secs(30), pool.acquire())
+                    .await
+                    .expect("a connection within 30 s")
+                    .expect("acquire"),
+            );
         }
         for connection in opened {
             connection.close().await.expect("close");
@@ -347,6 +373,16 @@ async fn inbox_read_is_independent_of_history() {
     for statement in &read_statements {
         log.line(format!("  {statement}"));
     }
+    // Every statement of the window, the unmeasured ones marked: a read whose
+    // log event fell outside the measured span shows here.
+    log.line("all statements of the window:");
+    for (statement, measured) in statements.all_since(mark) {
+        let tag = if measured { "measured" } else { "UNMEASURED" };
+        log.line(format!(
+            "  [{tag}] {}",
+            statement.chars().take(220).collect::<String>()
+        ));
+    }
     assert!(
         !read_statements.is_empty(),
         "the read's own statements are captured (it reads the waiting sessions' rows)"
@@ -356,12 +392,17 @@ async fn inbox_read_is_independent_of_history() {
     assert_eq!(listed, waiting_ids, "the waiting sessions, and only them");
     let history_reads = read_statements
         .iter()
-        .filter(|s| reads_history_tables(s))
+        .filter(|s| reads_history_tables(s) && !reads_shown_statuses(s))
         .cloned()
         .collect::<Vec<_>>();
     assert!(
         history_reads.is_empty(),
-        "no query over the sessions or recording_summaries tables: {history_reads:#?}"
+        "no query over the sessions or recording_summaries tables but the shown rows' statuses: {history_reads:#?}"
+    );
+    assert_eq!(
+        read_statements.iter().filter(|s| reads_shown_statuses(s)).count(),
+        1,
+        "exactly one read of the shown rows' stored status, by their ids (HPA-AREQ4): {read_statements:#?}"
     );
     assert_eq!(
         (inbox.backfill, inbox.unknown),
@@ -412,10 +453,14 @@ async fn inbox_read_is_independent_of_history() {
         "the claim check's own statements are captured"
     );
     assert!(
-        claim_statements.len() <= 2,
-        "the claim check reads the one session's row, not the inbox: {claim_statements:#?}"
+        claim_statements.len() <= 3,
+        "the claim check reads the one session's row and its stored status, not the inbox: {claim_statements:#?}"
     );
-    assert!(!claim_statements.iter().any(|s| reads_history_tables(s)));
+    assert!(
+        !claim_statements
+            .iter()
+            .any(|s| reads_history_tables(s) && !reads_shown_statuses(s))
+    );
     let stale = format!("{}@1", inbox.items[0].session.id);
     assert!(
         !ah_rest_server::inbox::item_waits(

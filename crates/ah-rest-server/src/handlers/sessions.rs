@@ -5440,18 +5440,186 @@ pub async fn list_sessions_route(
         .into_response())
 }
 
-/// List sessions with optional filtering
+/// How many session lists read the database at once (REST-Service/API.md
+/// HPA-AREQ4): the read pool's four connections then always leave two to
+/// its other readers (search, token introspection, the watch cards).
+const SESSION_LISTS_AT_ONCE: usize = 2;
+
+/// How long a session list waits for its turn before it answers `503`.
+const SESSION_LIST_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The `Retry-After` of a list that waited [`SESSION_LIST_TURN_WAIT`].
+const SESSION_LIST_RETRY_AFTER_SECS: u64 = 5;
+
+/// The turns of the session lists, one gate per database (two in tests never
+/// share one).
+static SESSION_LIST_TURNS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, Arc<tokio::sync::Semaphore>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Rows a session list holds decoded, counted in
+/// `ah_hub_session_list_rows_in_flight` until the list returns (HPA-AREQ4).
+struct SessionListRowsHeld(f64);
+
+impl SessionListRowsHeld {
+    fn new(rows: usize) -> Self {
+        let rows = rows as f64;
+        ah_hub_metrics::hub().session_list_rows_in_flight.with(&[]).add(rows);
+        Self(rows)
+    }
+}
+
+impl Drop for SessionListRowsHeld {
+    fn drop(&mut self) {
+        ah_hub_metrics::hub().session_list_rows_in_flight.with(&[]).add(-self.0);
+    }
+}
+
+/// A session list's turn to read: held until the list returns, counted in
+/// `ah_hub_session_lists_reading` meanwhile.
+struct SessionListTurn {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for SessionListTurn {
+    fn drop(&mut self) {
+        ah_hub_metrics::hub().session_lists_reading.with(&[]).dec();
+    }
+}
+
+/// Wait for a session list's turn ([`SESSION_LISTS_AT_ONCE`]), holding no
+/// connection meanwhile; `503` with `Retry-After` after
+/// [`SESSION_LIST_TURN_WAIT`], never a list it did not read.
+async fn session_list_turn(state: &AppState) -> ServerResult<SessionListTurn> {
+    let gate = {
+        let mut turns = SESSION_LIST_TURNS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            turns
+                .entry(Arc::as_ptr(&state.db) as usize)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(SESSION_LISTS_AT_ONCE))),
+        )
+    };
+    let metrics = ah_hub_metrics::hub();
+    let permit = match Arc::clone(&gate).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            metrics.session_list_waits_total.with(&[]).inc();
+            let started = std::time::Instant::now();
+            let waited = tokio::time::timeout(SESSION_LIST_TURN_WAIT, gate.acquire_owned()).await;
+            metrics
+                .session_list_wait_seconds
+                .with(&[])
+                .observe(started.elapsed().as_secs_f64());
+            match waited {
+                Ok(Ok(permit)) => permit,
+                // The wait ran out, or the gate closed (never: it is not).
+                _ => {
+                    return Err(ServerError::SessionListBusy {
+                        retry_after_secs: SESSION_LIST_RETRY_AFTER_SECS,
+                    });
+                }
+            }
+        }
+    };
+    metrics.session_lists_reading.with(&[]).inc();
+    Ok(SessionListTurn { _permit: permit })
+}
+
+/// One `GET /api/v1/sessions`, counted in `ah_hub_session_list_requests_total`
+/// and timed in `ah_hub_session_list_request_duration_seconds` when it is
+/// dropped, so a request that fails is counted too (REST-Service/API.md
+/// HPA-AREQ4): the request mix production could not tell, since the hub logs
+/// no query strings.
+struct SessionListObservation {
+    started: std::time::Instant,
+    per_page_bucket: &'static str,
+    status_filter: &'static str,
+    /// `store` until the roster answers the list.
+    path: &'static str,
+    offset: &'static str,
+}
+
+impl SessionListObservation {
+    fn new(filters: &FilterQuery) -> Self {
+        let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+        Self {
+            started: std::time::Instant::now(),
+            per_page_bucket: match per_page {
+                0 => "0",
+                1..=50 => "<=50",
+                51..=200 => "<=200",
+                _ => ">200",
+            },
+            status_filter: if filters.status.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+            path: "store",
+            // A daemon's lifecycle resync pages by offset; the WebUI and the
+            // CLI never send one.
+            offset: if filters.offset.is_some() {
+                "yes"
+            } else {
+                "no"
+            },
+        }
+    }
+}
+
+impl Drop for SessionListObservation {
+    fn drop(&mut self) {
+        let labels = [
+            self.per_page_bucket,
+            self.status_filter,
+            self.path,
+            self.offset,
+        ];
+        let metrics = ah_hub_metrics::hub();
+        metrics.session_list_requests_total.with(&labels).inc();
+        metrics
+            .session_list_request_duration_seconds
+            .with(&labels)
+            .observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// List sessions with optional filtering.
+///
+/// Boxed: the list's future is large (its reads, guards and windows), and a
+/// caller that awaits it directly holds it on its own stack, which a debug
+/// build's test thread could not (REST-Service/API.md HPA-AREQ4's guards
+/// grew it past a test thread's 2 MiB). The body's futures stay on the heap.
 pub async fn list_sessions(
+    tenant_ctx: Extension<TenantContext>,
+    team_ctx: Extension<ah_local_db::TeamContext>,
+    state: State<AppState>,
+    filters: Query<FilterQuery>,
+    extensions: axum::http::Extensions,
+) -> ServerResult<Json<SessionListResponse>> {
+    Box::pin(list_sessions_body(
+        tenant_ctx, team_ctx, state, filters, extensions,
+    ))
+    .await
+}
+
+/// The body of [`list_sessions`].
+async fn list_sessions_body(
     Extension(tenant_ctx): Extension<TenantContext>,
     Extension(team_ctx): Extension<ah_local_db::TeamContext>,
     State(state): State<AppState>,
     Query(filters): Query<FilterQuery>,
     extensions: axum::http::Extensions,
 ) -> ServerResult<Json<SessionListResponse>> {
+    // Counted and timed however it ends (REST-Service/API.md HPA-AREQ4).
+    let mut observed = SessionListObservation::new(&filters);
     crate::session_list_filters::validate(&filters)?;
     // Hub Hot-Path Performance L4: a keyset page, `400` for a malformed
     // cursor before anything is read.
     let cursor = crate::session_list_cursor::requested(&filters)?;
+    // HPA-AREQ4: at most two lists read at once; this one waits for its turn
+    // holding no connection, and reads until it returns.
+    let _turn = session_list_turn(&state).await?;
     let live_recorder_session_ids = recorder_processes().await.session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
@@ -5489,6 +5657,9 @@ pub async fn list_sessions(
         }
     };
     let from_roster = roster_sessions.is_some();
+    if from_roster {
+        observed.path = "roster";
+    }
     let legacy_candidates = if from_roster {
         Vec::new()
     } else {
@@ -5516,6 +5687,25 @@ pub async fn list_sessions(
         .session_store
         .existing_session_ids_for_team(&legacy_candidates, &org_id, team, allow_unscoped)
         .await?;
+    // REST-Service/API.md HPA-AREQ4: a page that starts past the first
+    // sessions (`offset`, or `page` > 1) reads only its own rows when nothing
+    // but the store's rows can be listed and nothing filters them after the
+    // read: no roster, no cursor, no status or agent filter, no full
+    // reconciliation, no legacy recording or connected server's session to
+    // add. The store declines when its cache could move a row; the prefix is
+    // read then. Before, a daemon's lifecycle resync of 20,000 sessions in
+    // pages of 200 decoded about a million rows.
+    let window_skip = session_list_window_skip(
+        &filters,
+        from_roster,
+        cursor.is_some(),
+        legacy_candidates.is_empty()
+            && crate::handlers::fleet_sessions::fleet_session_ids(&state, &filters).is_empty(),
+        session_list_requests_full_reconciliation(&filters)
+            || filtered_list_requires_recording_reconciliation,
+    );
+    // The sessions before the rows read, when only a window was read.
+    let mut skipped = 0;
     let snapshot = match roster_sessions {
         Some(sessions) => crate::models::SessionListSnapshot {
             total: sessions.len(),
@@ -5523,18 +5713,45 @@ pub async fn list_sessions(
             persisted_agent_config_states: HashMap::new(),
         },
         None => {
-            state
-                .session_store
-                .list_session_prefix_for_team(
-                    &store_filters,
-                    &org_id,
-                    team,
-                    allow_unscoped,
-                    prefix_limit,
-                )
-                .await?
+            let window = match window_skip {
+                Some((skip, limit)) => state
+                    .session_store
+                    .list_session_window_for_team(
+                        &store_filters,
+                        &org_id,
+                        team,
+                        allow_unscoped,
+                        skip,
+                        limit,
+                    )
+                    .await?
+                    .map(|snapshot| (skip, snapshot)),
+                None => None,
+            };
+            match window {
+                Some((skip, snapshot)) => {
+                    skipped = skip;
+                    snapshot
+                }
+                None => {
+                    state
+                        .session_store
+                        .list_session_prefix_for_team(
+                            &store_filters,
+                            &org_id,
+                            team,
+                            allow_unscoped,
+                            prefix_limit,
+                        )
+                        .await?
+                }
+            }
         }
     };
+
+    // The rows this list holds decoded from here until it returns
+    // (`ah_hub_session_list_rows_in_flight`, HPA-AREQ4).
+    let _rows_held = (!from_roster).then(|| SessionListRowsHeld::new(snapshot.sessions.len()));
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
@@ -5632,8 +5849,9 @@ pub async fn list_sessions(
         // Every source cut at the cursor, as the store cut its rows.
         filtered_sessions.retain(|session| cursor.precedes(session));
     }
+    // With a window read, the rows collected are the list from `skipped` on.
     let (mut start, mut end, mut more) =
-        session_list_page_window(&filters, total, filtered_sessions.len())?;
+        session_list_page_window(&filters, total, filtered_sessions.len() + skipped)?;
     let mut total = total;
     // `total` comes from the store's count and the reconciliation's
     // bookkeeping, the rows from separate reads. When they disagree (seen
@@ -5641,17 +5859,22 @@ pub async fn list_sessions(
     // `issues/2026-11-21-a-test-daemons-database-reads-fail-with-sqlite-short-read-and-its-session-list-can-panic.org`)
     // slicing by the count panicked the request. The rows collected are what
     // the page can show, so the count follows them.
-    if end > filtered_sessions.len() {
+    if end > filtered_sessions.len() + skipped {
         tracing::warn!(
             counted = total,
-            collected = filtered_sessions.len(),
+            collected = filtered_sessions.len() + skipped,
             "the session list counted more sessions than it collected; listing those collected"
         );
-        total = filtered_sessions.len();
-        (start, end, more) = session_list_page_window(&filters, total, filtered_sessions.len())?;
+        total = filtered_sessions.len() + skipped;
+        (start, end, more) =
+            session_list_page_window(&filters, total, filtered_sessions.len() + skipped)?;
     }
     let listed_from = filters.offset.map(|_| start);
-    filtered_sessions = filtered_sessions[start..end].to_vec();
+    // `start..end` counts from the list's first session; the rows collected
+    // start `skipped` sessions in.
+    let from = start.saturating_sub(skipped).min(filtered_sessions.len());
+    let to = end.saturating_sub(skipped).clamp(from, filtered_sessions.len());
+    filtered_sessions = filtered_sessions[from..to].to_vec();
     // The next page starts after this one's last session, before any is
     // left out of it below.
     let next_page = more
@@ -5792,6 +6015,37 @@ fn session_list_prefix_limit(
     Ok(Some(session_list_window_end(filters, page, per_page)))
 }
 
+/// The rows a page reads past the list's first ones, `Some((skip, limit))`,
+/// when its page can be read as a window of the store's rows
+/// (REST-Service/API.md HPA-AREQ4): the store path (no roster answer), no
+/// keyset cursor, no status or agent filter, no full reconciliation, nothing
+/// but the store's rows to list, and a bounded page that starts past the
+/// first session. `None` reads the prefix, as before.
+fn session_list_window_skip(
+    filters: &FilterQuery,
+    from_roster: bool,
+    keyset: bool,
+    store_rows_only: bool,
+    full_reconciliation: bool,
+) -> Option<(usize, usize)> {
+    let page = filters.page.unwrap_or(DEFAULT_SESSION_LIST_PAGE);
+    let per_page = filters.per_page.unwrap_or(DEFAULT_SESSION_LIST_PER_PAGE);
+    if from_roster
+        || keyset
+        || !store_rows_only
+        || full_reconciliation
+        || filters.status.is_some()
+        || filters.agent.is_some()
+        || per_page == 0
+        || page == 0
+    {
+        return None;
+    }
+    let end = session_list_window_end(filters, page, per_page);
+    let skip = end.saturating_sub(per_page as usize);
+    (skip > 0).then_some((skip, per_page as usize))
+}
+
 /// Where the requested page ends in the list: the prefix of the list it
 /// needs.
 fn session_list_window_end(filters: &FilterQuery, page: u32, per_page: u32) -> usize {
@@ -5899,7 +6153,9 @@ fn session_list_next_page(
 /// flight stalled the whole hub; lists took 13 s at p50). A panic in `work`
 /// is raised again here, as if it ran inline; a task the shutting-down runtime
 /// cancelled is a `503`.
-pub(crate) async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> ServerResult<T> {
+pub(crate) async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> ServerResult<T> {
     joined(tokio::task::spawn_blocking(work)).await
 }
 
@@ -5922,7 +6178,10 @@ async fn joined<T>(handle: tokio::task::JoinHandle<T>) -> ServerResult<T> {
 
 /// [`apply_recording_reconciled_filters`] over the whole list, off the async
 /// worker ([`off_worker`]).
-async fn filter_listed_off_worker(sessions: &mut Vec<Session>, filters: &FilterQuery) -> ServerResult<()> {
+async fn filter_listed_off_worker(
+    sessions: &mut Vec<Session>,
+    filters: &FilterQuery,
+) -> ServerResult<()> {
     let mut owned = std::mem::take(sessions);
     let filters = filters.clone();
     *sessions = off_worker(move || {
@@ -24810,7 +25069,6 @@ mod list_off_worker_tests {
     }
 }
 
-
 #[cfg(test)]
 mod hf6_tests {
     use std::sync::Arc;
@@ -24882,7 +25140,11 @@ mod hf6_tests {
             let agent_config = serde_json::to_string(&sample.agent).expect("agent config");
             let mut tx = db.pool().begin().await.expect("tx");
             for index in 0..SESSIONS {
-                let status = if index % 3 == 0 { "completed" } else { "running" };
+                let status = if index % 3 == 0 {
+                    "completed"
+                } else {
+                    "running"
+                };
                 sqlx::query(
                     "INSERT INTO sessions (id, org_id, status, started_at, agent_config) \
                      VALUES (?, ?, ?, ?, ?)",
@@ -24922,8 +25184,15 @@ mod hf6_tests {
                 }
             })
             .await;
-            assert_eq!(snapshot.sessions.len(), SESSIONS - SESSIONS.div_ceil(3), "every running row");
-            assert!(took >= Duration::from_millis(60), "premise: the store list took {took:?}");
+            assert_eq!(
+                snapshot.sessions.len(),
+                SESSIONS - SESSIONS.div_ceil(3),
+                "every running row"
+            );
+            assert!(
+                took >= Duration::from_millis(60),
+                "premise: the store list took {took:?}"
+            );
             assert!(
                 held < took / 3,
                 "the store list held the async worker {held:?} of its {took:?}"
@@ -24940,7 +25209,10 @@ mod hf6_tests {
                 took_and_held(async move { serialize_off_worker(response).await.expect("bytes") })
                     .await;
             assert_eq!(bytes, expected, "the same bytes as inline");
-            assert!(took >= Duration::from_millis(60), "premise: serializing took {took:?}");
+            assert!(
+                took >= Duration::from_millis(60),
+                "premise: serializing took {took:?}"
+            );
             assert!(
                 held < took / 3,
                 "serializing held the async worker {held:?} of its {took:?}"
@@ -24948,7 +25220,6 @@ mod hf6_tests {
         });
     }
 }
-
 
 #[cfg(test)]
 mod off_worker_cancel_tests {

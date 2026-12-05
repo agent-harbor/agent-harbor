@@ -1,0 +1,71 @@
+#+TITLE: running_list_is_constant_in_history fails on the hff13 tree: the read with no history counts 5 more reads of the sessions table than the read with 10,000
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ tree 40be72c4 (hff13 r3, ingest patch f09209d1, not yet landed); also with hotfix hff15 on top
+  :area: crates/ah-rest-server/tests/roster_running_list.rs (running_list_is_constant_in_history); the list's cost path (handlers/usage_summary.rs attach_list_costs, handlers/sessions.rs require_tenant_session_row / session_launcher_in_org)
+  :kind: test-reliability or regression (undecided)
+  :severity: medium
+  :source: hub-perf-roster, hotfix hff15 gate on arch (32 cores), 2026-12-04
+  :END:
+
+* Observed
+
+  The test lists the running sessions twice: first with no history (H=0),
+  then after 10,000 ended sessions are inserted (H=10000). It then compares
+  the statements over the tables that grow with the history (=from sessions=,
+  =join sessions=, =recording_summaries=). On the hff13 tree it failed 3 runs
+  out of 3, with the same counts each time:
+
+  #+begin_example
+  assertion `left == right` failed: as many reads of the history tables with 10000 ended sessions as with none
+    left: 6
+   right: 11
+  #+end_example
+
+  The extra statements are in the read WITHOUT history, not the one with
+  10,000 sessions. The H=0 window held:
+  - 1 wait-state drift join;
+  - 5 card reads (=select s.id as card_session_id ... from sessions s=);
+  - 5 launcher lookups (=select s.id as session_id, t.created_by_user_id as
+    task_launcher, d.session_id as direct_session_id ... from sessions s left
+    join tasks t ... left join direct_sessions d=);
+  - per-session =session_events= reads.
+
+  The H=10000 window held the drift join and the 5 card reads, but no
+  launcher lookups.
+
+  Runs (raw output kept on arch,
+  =~/ah/hub-perf-roster/hff14-gate/base-roster-{1,2,3}.raw=):
+  - the base tree, hff15's diff reversed and verified as tree 40be72c4: 3/3
+    fail, 6 vs 11;
+  - with hff15: 1/1 fail, 6 vs 11.
+
+* What is known
+
+  - It is not hff15's: the base tree fails the same way.
+  - The card reads and launcher lookups match =require_tenant_session_row=
+    (=card_row_of=, on the read pool) and =session_launcher_in_org=, which
+    =attach_list_costs= calls per session through =authorize=. That happens
+    for a session the LLM proxy owns, or when =list_costs= returns =None=
+    (no recording-summary maintainer); the latter then also reads each
+    session's events.
+  - The 5 sessions written through the store after start are fed to the
+    roster by the lifecycle journal. In the first read the roster may not
+    hold their rows yet, so =roster_holds_tenant_row= is false and the
+    store is read. INFERRED: the difference between the two reads is that
+    timing (the roster catching up between them), not history size.
+
+* Next steps
+
+  1. Log which branch of =attach_list_costs= runs for each listed session in
+     the H=0 read (proxy-owned, or no summaries maintainer).
+  2. If it is the roster catching up: wait for the roster to hold all 10
+     rows before the first measured read (as the test waits for quiet), and
+     count the cost path's reads apart. If it is a cost path that scales
+     with sessions not yet in the roster, decide whether that is a
+     regression of HHP-M3.
+  3. Find the last tree where the test passed (it passed when HHP-M3
+     landed), to bisect.

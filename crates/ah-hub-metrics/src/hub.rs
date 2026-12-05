@@ -35,6 +35,9 @@ pub const JOB_BOUNDS: &[f64] = &[
 /// Process-table walks: 0.1 ms .. 1 s.
 pub const WALK_BOUNDS: &[f64] = &[0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0];
 
+/// The labels of the session-list metrics (HPA-AREQ4), in order.
+pub const SESSION_LIST_LABELS: &[&str] = &["per_page_bucket", "status_filter", "path", "offset"];
+
 /// Every metric the hub exports.
 pub struct HubMetrics {
     // HTTP (the handoff's names).
@@ -103,6 +106,27 @@ pub struct HubMetrics {
     pub wait_state_catch_ups_total: Family<Counter>,
     pub wait_state_catch_up_rows_total: Family<Counter>,
     pub wait_state_catch_up_ms_total: Family<Counter>,
+    /// `GET /api/v1/sessions` once answered, and its time, by
+    /// `per_page_bucket` (`0`, `<=50`, `<=200`, `>200`), `status_filter`,
+    /// `path` (`roster`, `store`) and `offset` (a daemon's lifecycle resync
+    /// pages by offset): the request mix (REST-Service/API.md HPA-AREQ4).
+    pub session_list_requests_total: Family<Counter>,
+    pub session_list_request_duration_seconds: Family<Histogram>,
+    /// The persisted rows session lists decoded and merged (HPA-AREQ4): an
+    /// offset page costs its own rows, never the ones before it.
+    pub session_list_rows_read_total: Family<Counter>,
+    /// Session lists that waited for their turn (at most two read at once,
+    /// HPA-AREQ4), the time they waited, and the lists reading now.
+    pub session_list_waits_total: Family<Counter>,
+    pub session_list_wait_seconds: Family<Histogram>,
+    pub session_lists_reading: Family<Gauge>,
+    /// The persisted rows session lists hold decoded right now, from the
+    /// store's read to the list's answer: attributes a memory spike to lists
+    /// (HPA-AREQ4; production's 11:57Z spike to 10.35 GB, 2026-12-04).
+    pub session_list_rows_in_flight: Family<Gauge>,
+    /// The resync frames the session lifecycle feed sent, by `reason`
+    /// (HPA-AREQ4): each one makes a daemon read the whole session list.
+    pub lifecycle_feed_resyncs_total: Family<Counter>,
     pub process_walks_total: Family<Counter>,
     pub process_walk_duration_seconds: Family<Histogram>,
     // Active-session topics (HHP-M4).
@@ -638,6 +662,54 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            session_list_requests_total: Family::new(
+                "ah_hub_session_list_requests_total",
+                "Session lists answered, by page size bucket, status filter, path and whether an offset was named.",
+                SESSION_LIST_LABELS,
+                Counter::default,
+            ),
+            session_list_request_duration_seconds: Family::new(
+                "ah_hub_session_list_request_duration_seconds",
+                "Time a session list took to answer, by page size bucket, status filter, path and offset.",
+                SESSION_LIST_LABELS,
+                || Histogram::new(HTTP_DURATION_BOUNDS),
+            ),
+            session_list_rows_read_total: Family::new(
+                "ah_hub_session_list_rows_read_total",
+                "Persisted session rows the session lists decoded and merged.",
+                &[],
+                Counter::default,
+            ),
+            session_list_waits_total: Family::new(
+                "ah_hub_session_list_waits_total",
+                "Session lists that waited for their turn to read (at most two read at once).",
+                &[],
+                Counter::default,
+            ),
+            session_list_wait_seconds: Family::new(
+                "ah_hub_session_list_wait_seconds",
+                "Time a session list waited for its turn to read.",
+                &[],
+                || Histogram::new(HTTP_DURATION_BOUNDS),
+            ),
+            session_lists_reading: Family::new(
+                "ah_hub_session_lists_reading",
+                "Session lists reading the database now (at most two).",
+                &[],
+                Gauge::default,
+            ),
+            session_list_rows_in_flight: Family::new(
+                "ah_hub_session_list_rows_in_flight",
+                "Persisted session rows the session lists hold decoded right now.",
+                &[],
+                Gauge::default,
+            ),
+            lifecycle_feed_resyncs_total: Family::new(
+                "ah_hub_lifecycle_feed_resyncs_total",
+                "Resync frames the session lifecycle feed sent, by reason.",
+                &["reason"],
+                Counter::default,
+            ),
             history_gap_sources_total: Family::new(
                 "ah_hub_history_gap_sources_total",
                 "How store-numbered topics' catch-ups read their gaps (ranged, unnumbered, unknown).",
@@ -702,6 +774,14 @@ impl HubMetrics {
             &self.wait_state_catch_ups_total,
             &self.wait_state_catch_up_rows_total,
             &self.wait_state_catch_up_ms_total,
+            &self.session_list_requests_total,
+            &self.session_list_request_duration_seconds,
+            &self.session_list_rows_read_total,
+            &self.session_list_waits_total,
+            &self.session_list_wait_seconds,
+            &self.session_lists_reading,
+            &self.session_list_rows_in_flight,
+            &self.lifecycle_feed_resyncs_total,
             &self.process_walks_total,
             &self.process_walk_duration_seconds,
             &self.topic_history_only_total,

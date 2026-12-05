@@ -193,6 +193,13 @@ pub enum ServerError {
     #[error("Session inspection in progress; retry after {retry_after_secs}s")]
     InspectionInProgress { retry_after_secs: u64 },
 
+    /// A session list that waited its turn too long: at most two read at once
+    /// (REST-Service/API.md HPA-AREQ4). Retryable: `503` with `Retry-After`,
+    /// problem type `…/errors/session-list-busy` and `code:
+    /// "session_list_busy"`, never a list it did not read.
+    #[error("Session list busy; retry after {retry_after_secs}s")]
+    SessionListBusy { retry_after_secs: u64 },
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -752,6 +759,13 @@ impl ServerError {
                 detail: message.clone(),
                 errors: Default::default(),
             },
+            ServerError::SessionListBusy { .. } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/session-list-busy".to_string(),
+                title: "Session List Busy".to_string(),
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                detail: "the hub is answering other session lists; retry shortly".to_string(),
+                errors: Default::default(),
+            },
             ServerError::InspectionInProgress { .. } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/inspection-in-progress".to_string(),
                 title: "Inspection In Progress".to_string(),
@@ -1027,11 +1041,20 @@ impl IntoResponse for ServerError {
         // standard `Retry-After` header for HTTP clients, and in the body
         // (RFC 9457 extension members) because a server relaying the answer
         // for a direct session carries the body, not the origin's headers.
-        if let ServerError::InspectionInProgress { retry_after_secs } = &self {
+        let retryable = match &self {
+            ServerError::InspectionInProgress { retry_after_secs } => {
+                Some(("inspection_in_progress", retry_after_secs))
+            }
+            ServerError::SessionListBusy { retry_after_secs } => {
+                Some(("session_list_busy", retry_after_secs))
+            }
+            _ => None,
+        };
+        if let Some((code, retry_after_secs)) = retryable {
             let mut body =
                 serde_json::to_value(self.to_problem()).unwrap_or_else(|_| serde_json::json!({}));
             if let Some(fields) = body.as_object_mut() {
-                fields.insert("code".to_string(), "inspection_in_progress".into());
+                fields.insert("code".to_string(), code.into());
                 fields.insert("retryAfterSeconds".to_string(), (*retry_after_secs).into());
             }
             return (

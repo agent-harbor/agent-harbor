@@ -1554,6 +1554,24 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
             persisted_agent_config_states: HashMap::new(),
         })
     }
+    /// One page of the REST list that starts `skip` sessions in: the `limit`
+    /// sessions after the first `skip`, read without the ones before them,
+    /// with the whole list's count (REST-Service/API.md HPA-AREQ4). `Ok(None)`
+    /// when this store cannot read that page so that it is exactly the
+    /// prefix's cut; the caller then reads the prefix. Only the database
+    /// store reads one.
+    async fn list_session_window_for_team(
+        &self,
+        _filters: &FilterQuery,
+        _org_id: &str,
+        _team: Option<&str>,
+        _allow_unscoped: bool,
+        _skip: usize,
+        _limit: usize,
+    ) -> anyhow::Result<Option<SessionListSnapshot>> {
+        Ok(None)
+    }
+
     /// Identify candidate session IDs already represented by the store.
     ///
     /// This default is intended for in-memory and test stores. Persistent
@@ -3056,6 +3074,164 @@ impl Drop for UncommittedSessionCache {
 }
 
 impl DatabaseSessionStore {
+    /// The REST list's rows: the newest-first prefix of `prefix_limit`
+    /// sessions, or, with `skip` > 0, the `prefix_limit` sessions after the
+    /// first `skip` (an offset page, REST-Service/API.md HPA-AREQ4). A window
+    /// is read only when it is exactly the prefix's cut: no agent filter (it
+    /// is decoded from JSON, in memory), no keyset cursor, no session only in
+    /// the cache (it would sort among the rows), and no cached session whose
+    /// row has no `started_at` (the cache's start would move it). Otherwise
+    /// `Ok(None)`, and the caller reads the prefix.
+    async fn list_session_rows(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+        prefix_limit: Option<usize>,
+        skip: usize,
+    ) -> anyhow::Result<Option<SessionListSnapshot>> {
+        let window = skip > 0;
+        if window && (filters.agent.is_some() || filters.after.is_some() || prefix_limit.is_none())
+        {
+            return Ok(None);
+        }
+        if filters.org_id.as_deref().is_some_and(|filter_org_id| filter_org_id != org_id) {
+            return Ok(Some(SessionListSnapshot {
+                sessions: Vec::new(),
+                total: 0,
+                persisted_agent_config_states: HashMap::new(),
+            }));
+        }
+        let tenant = Self::tenant_context(org_id)?;
+        let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
+        // Every read of the REST list on the read pool (HPA-AREQ4).
+        let session_store = self.db_session_reads(&tenant).with_team(active_team);
+        let task_store = self.db_task_reads(&tenant);
+        let cached_team_scopes = self.session_team_ids.read().await.clone();
+        let cache_only_sessions = self.cache_only_sessions(&tenant, true).await?;
+        let cache_only_task_ids = self.session_task_ids.read().await;
+        let cache_only_sessions = if let Some(task_id) = filters.task_id.as_deref() {
+            cache_only_sessions
+                .into_iter()
+                .filter(|(session_id, _)| {
+                    cache_only_task_ids.get(session_id).is_some_and(|cached| cached == task_id)
+                })
+                .collect()
+        } else {
+            cache_only_sessions
+        };
+        drop(cache_only_task_ids);
+        if window {
+            if !cache_only_sessions.is_empty() {
+                return Ok(None);
+            }
+            let cached_ids = self.sessions.read().await.keys().cloned().collect::<Vec<_>>();
+            if !self.db_session_reads(&tenant).ids_without_start(&cached_ids).await?.is_empty() {
+                return Ok(None);
+            }
+        }
+
+        // Agent software lives in serialized agent_config, so that uncommon
+        // filter retains full decoding. Status/project/task are native columns
+        // and remain eligible for the bounded production path.
+        let mut db_filter = SessionListFilter {
+            status: filters.status.clone(),
+            project_id: filters.project_id.clone(),
+            task_id: filters.task_id.clone(),
+            ..SessionListFilter::default()
+        };
+        // Handle, manager and parent are evaluated in SQL too, so a filtered
+        // page costs its matches, not the table.
+        crate::session_list_filters::store_filter(filters, &mut db_filter);
+        // A keyset page reads the index from the cursor on; the count is the
+        // whole list's.
+        let cursor = list_cursor(filters)?;
+        db_filter.after = cursor.as_ref().map(crate::session_list_cursor::Cursor::store_key);
+        db_filter.skip = skip;
+        let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
+        let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
+        // The rows a list decodes and merges (HPA-AREQ4): an offset page
+        // costs its own rows, not those before it.
+        ah_hub_metrics::hub()
+            .session_list_rows_read_total
+            .with(&[])
+            .add(u64::try_from(page.records.len()).unwrap_or(u64::MAX));
+        let page_total = page.total;
+        // Per row, off the async worker (production 0.6.18 HF6): a
+        // status-filtered list holds every row of the store.
+        let (page_record_ids, persisted_agent_config_states, records) =
+            crate::handlers::sessions::off_worker(move || {
+                let page_record_ids =
+                    page.records.iter().map(|record| record.id.clone()).collect::<HashSet<_>>();
+                let persisted_agent_config_states = page
+                    .records
+                    .iter()
+                    .map(|record| {
+                        let state =
+                            PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
+                        state.report_if_invalid(&record.id);
+                        (record.id.clone(), state)
+                    })
+                    .collect::<HashMap<_, _>>();
+                (page_record_ids, persisted_agent_config_states, page.records)
+            })
+            .await?;
+        let mut sessions_map = self
+            .merge_persisted_records_over_cache(records, &task_store, Some(org_id), true)
+            .await?;
+        Self::add_cached_sessions_not_in_db(
+            &mut sessions_map,
+            cache_only_sessions,
+            &cached_team_scopes,
+            None,
+            Some(org_id),
+            team,
+            allow_unscoped,
+        );
+
+        // The filters, the sort, the count and the cut over the whole list:
+        // off the async worker (production 0.6.18 HF6).
+        let filters = filters.clone();
+        let (sessions, total, persisted_agent_config_states) =
+            crate::handlers::sessions::off_worker(move || {
+                let mut persisted_agent_config_states = persisted_agent_config_states;
+                let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
+                Self::apply_session_filters(&mut sessions, &filters);
+                sort_sessions_newest_first(&mut sessions);
+
+                let total = if filters.agent.is_some() {
+                    sessions.len()
+                } else {
+                    session_prefix_total(
+                        page_total,
+                        &page_record_ids,
+                        sessions.iter().map(|session| session.id.as_str()),
+                    )
+                };
+                // The sessions only in memory are cut at the cursor as the rows
+                // were, after they are counted.
+                if let Some(cursor) = cursor.as_ref() {
+                    sessions.retain(|session| cursor.precedes(session));
+                }
+                if let Some(prefix_limit) = prefix_limit {
+                    sessions.truncate(prefix_limit);
+                }
+                let listed_ids =
+                    sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+                persisted_agent_config_states
+                    .retain(|session_id, _| listed_ids.contains(session_id.as_str()));
+                (sessions, total, persisted_agent_config_states)
+            })
+            .await?;
+
+        Ok(Some(SessionListSnapshot {
+            sessions,
+            total,
+            persisted_agent_config_states,
+        }))
+    }
+
     /// The owning-team scope this process recorded for `session_id`, for a
     /// lifecycle record (`None` when it recorded none: the feed then asks the
     /// store when a team-scoped caller needs it).
@@ -3552,6 +3728,28 @@ impl DatabaseSessionStore {
         match self.database_access {
             SessionDatabaseAccess::Request => DbTaskStore::for_database(&self.db, tenant),
             SessionDatabaseAccess::BackgroundWorker => DbTaskStore::new(self.db.pool(), tenant),
+        }
+    }
+
+    /// [`Self::db_session_store`] for reads only, on the database's read pool
+    /// (REST-Service/API.md HPA-AREQ4: the session list takes no main-pool
+    /// connection).
+    fn db_session_reads(&self, tenant: &TenantContext) -> DbSessionStore {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbSessionStore::for_database_reads(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => {
+                DbSessionStore::new(self.db.read_pool(), tenant)
+            }
+        }
+    }
+
+    /// [`Self::db_task_store`] for reads only, on the read pool (HPA-AREQ4).
+    fn db_task_reads<'a>(&'a self, tenant: &'a TenantContext) -> DbTaskStore<'a> {
+        match self.database_access {
+            SessionDatabaseAccess::Request => DbTaskStore::for_database_reads(&self.db, tenant),
+            SessionDatabaseAccess::BackgroundWorker => {
+                DbTaskStore::new(self.db.read_pool(), tenant)
+            }
         }
     }
 
@@ -4055,9 +4253,10 @@ impl DatabaseSessionStore {
         records: Vec<SessionRecord>,
         task_store: &DbTaskStore<'_>,
         org_id: Option<&str>,
+        reads: bool,
     ) -> anyhow::Result<HashMap<String, Session>> {
         Ok(self
-            .merge_persisted_internal_records_over_cache(records, task_store, org_id)
+            .merge_persisted_internal_records_over_cache(records, task_store, org_id, reads)
             .await?
             .into_iter()
             .map(|(session_id, internal)| (session_id, internal.session))
@@ -4066,11 +4265,14 @@ impl DatabaseSessionStore {
 
     /// [`Self::merge_persisted_records_over_cache`], keeping the whole
     /// sessions (their Manager settings, for the roster).
+    /// `reads`: the handles are read on the read pool (the REST list,
+    /// HPA-AREQ4); `task_store` is then a reading one too.
     async fn merge_persisted_internal_records_over_cache(
         &self,
         records: Vec<SessionRecord>,
         task_store: &DbTaskStore<'_>,
         org_id: Option<&str>,
+        reads: bool,
     ) -> anyhow::Result<HashMap<String, InternalSession>> {
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         // Only the listed rows' entries are copied, never the cache.
@@ -4079,10 +4281,11 @@ impl DatabaseSessionStore {
         let task_records = task_store.list_by_sessions(&session_ids).await?;
         // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
         let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
-        let mut handles = crate::session_handles::handle_views(
+        let mut handles = crate::session_handles::handle_views_reading(
             &self.db,
             &handle_tenant,
             &session_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            reads,
         )
         .await?;
 
@@ -4193,16 +4396,23 @@ impl DatabaseSessionStore {
     /// The sessions cached and not yet written to the database (the create
     /// race), of the organization: the cached ids are checked against the
     /// organization's rows, and only the unwritten ones copied.
+    /// `reads`: classified on the read pool (the REST list, HPA-AREQ4).
     async fn cache_only_sessions(
         &self,
         tenant: &TenantContext,
+        reads: bool,
     ) -> anyhow::Result<HashMap<String, InternalSession>> {
         let cached_ids = self.sessions.read().await.keys().cloned().collect::<Vec<_>>();
         // Classify against every persisted row in the organization, not just
         // the rows a team sees: a row owned by team A is absent from team B's
         // scoped query by design, and treating that absence as "cache only"
         // would re-add team A's warm entry after the scoped query left it out.
-        let persisted = self.db_session_store(tenant).existing_ids(&cached_ids).await?;
+        let store = if reads {
+            self.db_session_reads(tenant)
+        } else {
+            self.db_session_store(tenant)
+        };
+        let persisted = store.existing_ids(&cached_ids).await?;
         let unwritten = cached_ids.iter().filter(|session_id| !persisted.contains(*session_id));
         Ok(self.sessions.read().await.copies_of(unwritten.map(String::as_str)))
     }
@@ -5628,7 +5838,7 @@ impl SessionStore for DatabaseSessionStore {
             .collect::<HashMap<_, _>>();
         let task_store = self.db_task_store(&tenant);
         let sessions = self
-            .merge_persisted_internal_records_over_cache(records, &task_store, Some(org_id))
+            .merge_persisted_internal_records_over_cache(records, &task_store, Some(org_id), false)
             .await?;
         // The owning teams this process does not hold, in one read (after a
         // restart it holds none; one read per session made the seed cost a
@@ -6405,6 +6615,47 @@ impl SessionStore for DatabaseSessionStore {
         let session_store = self.db_session_store(&tenant);
         let task_store = self.db_task_store(&tenant);
 
+        // A status filter is read in SQL, through the organization's index
+        // (REST-Service/API.md HPA-AREQ4): the paused-process retirer and the
+        // eager upgrade check ask for `paused_by_budget` and `running`
+        // sessions every 30 s, and each read and decoded the whole store to
+        // filter it in memory. Only sessions held in the cache alone are then
+        // added from it: a cached copy of a row the filter left out (its
+        // stored status is another) is never listed.
+        if filters.task_id.is_none() {
+            if let Some(status) = filters.status.as_ref() {
+                let page = session_store
+                    .list_filtered_prefix(
+                        &SessionListFilter {
+                            status: Some(status.clone()),
+                            ..SessionListFilter::default()
+                        },
+                        None,
+                    )
+                    .await?;
+                ah_hub_metrics::hub()
+                    .session_list_rows_read_total
+                    .with(&[])
+                    .add(u64::try_from(page.records.len()).unwrap_or(u64::MAX));
+                let cache_only = self.cache_only_sessions(&tenant, false).await?;
+                let mut sessions_map = self
+                    .merge_persisted_records_over_cache(page.records, &task_store, None, false)
+                    .await?;
+                let cached_team_scopes = self.session_team_ids.read().await.clone();
+                Self::add_cached_sessions_not_in_db(
+                    &mut sessions_map,
+                    cache_only,
+                    &cached_team_scopes,
+                    None,
+                    None,
+                    None,
+                    true,
+                );
+                let mut sessions: Vec<Session> = sessions_map.into_values().collect();
+                Self::apply_session_filters(&mut sessions, filters);
+                return Ok(sessions);
+            }
+        }
         let session_records = if let Some(ref task_id) = filters.task_id {
             session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
         } else {
@@ -6418,7 +6669,7 @@ impl SessionStore for DatabaseSessionStore {
         });
 
         let mut sessions_map = self
-            .merge_persisted_records_over_cache(session_records, &task_store, None)
+            .merge_persisted_records_over_cache(session_records, &task_store, None, false)
             .await?;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
         Self::add_cached_sessions_not_in_db(
@@ -6462,7 +6713,7 @@ impl SessionStore for DatabaseSessionStore {
         let active_team = team.and_then(|t| ah_local_db::TeamId::new(t).ok());
         let session_store = self.db_session_store(&tenant).with_team(active_team);
         let task_store = self.db_task_store(&tenant);
-        let mut cache_only_sessions = self.cache_only_sessions(&tenant).await?;
+        let mut cache_only_sessions = self.cache_only_sessions(&tenant, false).await?;
         if let Some(task_id) = filters.task_id.as_deref() {
             let cache_only_task_ids = self.session_task_ids.read().await;
             cache_only_sessions.retain(|session_id, _| {
@@ -6492,7 +6743,7 @@ impl SessionStore for DatabaseSessionStore {
             session_store.list().await?
         };
         let mut sessions_map = self
-            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id), false)
             .await?;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
         Self::add_cached_sessions_not_in_db(
@@ -6546,7 +6797,7 @@ impl SessionStore for DatabaseSessionStore {
             .collect::<HashMap<_, _>>();
         let session_records = session_store.list_by_ids(session_ids).await?;
         let mut sessions_map = self
-            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id))
+            .merge_persisted_records_over_cache(session_records, &task_store, Some(org_id), false)
             .await?;
         let cached_team_scopes = self.session_team_ids.read().await.clone();
         Self::add_cached_sessions_not_in_db(
@@ -6580,122 +6831,22 @@ impl SessionStore for DatabaseSessionStore {
         allow_unscoped: bool,
         prefix_limit: Option<usize>,
     ) -> anyhow::Result<SessionListSnapshot> {
-        if filters.org_id.as_deref().is_some_and(|filter_org_id| filter_org_id != org_id) {
-            return Ok(SessionListSnapshot {
-                sessions: Vec::new(),
-                total: 0,
-                persisted_agent_config_states: HashMap::new(),
-            });
-        }
-        let tenant = Self::tenant_context(org_id)?;
-        let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
-        let session_store = self.db_session_store(&tenant).with_team(active_team);
-        let task_store = self.db_task_store(&tenant);
-        let cached_team_scopes = self.session_team_ids.read().await.clone();
-        let cache_only_sessions = self.cache_only_sessions(&tenant).await?;
-        let cache_only_task_ids = self.session_task_ids.read().await;
-        let cache_only_sessions = if let Some(task_id) = filters.task_id.as_deref() {
-            cache_only_sessions
-                .into_iter()
-                .filter(|(session_id, _)| {
-                    cache_only_task_ids.get(session_id).is_some_and(|cached| cached == task_id)
-                })
-                .collect()
-        } else {
-            cache_only_sessions
-        };
-        drop(cache_only_task_ids);
+        self.list_session_rows(filters, org_id, team, allow_unscoped, prefix_limit, 0)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("a session list prefix is always read"))
+    }
 
-        // Agent software lives in serialized agent_config, so that uncommon
-        // filter retains full decoding. Status/project/task are native columns
-        // and remain eligible for the bounded production path.
-        let mut db_filter = SessionListFilter {
-            status: filters.status.clone(),
-            project_id: filters.project_id.clone(),
-            task_id: filters.task_id.clone(),
-            ..SessionListFilter::default()
-        };
-        // Handle, manager and parent are evaluated in SQL too, so a filtered
-        // page costs its matches, not the table.
-        crate::session_list_filters::store_filter(filters, &mut db_filter);
-        // A keyset page reads the index from the cursor on; the count is the
-        // whole list's.
-        let cursor = list_cursor(filters)?;
-        db_filter.after = cursor.as_ref().map(crate::session_list_cursor::Cursor::store_key);
-        let persisted_limit = filters.agent.is_none().then_some(prefix_limit).flatten();
-        let page = session_store.list_filtered_prefix(&db_filter, persisted_limit).await?;
-        let page_total = page.total;
-        // Per row, off the async worker (production 0.6.18 HF6): a
-        // status-filtered list holds every row of the store.
-        let (page_record_ids, persisted_agent_config_states, records) =
-            crate::handlers::sessions::off_worker(move || {
-                let page_record_ids =
-                    page.records.iter().map(|record| record.id.clone()).collect::<HashSet<_>>();
-                let persisted_agent_config_states = page
-                    .records
-                    .iter()
-                    .map(|record| {
-                        let state =
-                            PersistedAgentConfigState::from_raw(record.agent_config.as_deref());
-                        state.report_if_invalid(&record.id);
-                        (record.id.clone(), state)
-                    })
-                    .collect::<HashMap<_, _>>();
-                (page_record_ids, persisted_agent_config_states, page.records)
-            })
-            .await?;
-        let mut sessions_map =
-            self.merge_persisted_records_over_cache(records, &task_store, Some(org_id)).await?;
-        Self::add_cached_sessions_not_in_db(
-            &mut sessions_map,
-            cache_only_sessions,
-            &cached_team_scopes,
-            None,
-            Some(org_id),
-            team,
-            allow_unscoped,
-        );
-
-        // The filters, the sort, the count and the cut over the whole list:
-        // off the async worker (production 0.6.18 HF6).
-        let filters = filters.clone();
-        let (sessions, total, persisted_agent_config_states) =
-            crate::handlers::sessions::off_worker(move || {
-                let mut persisted_agent_config_states = persisted_agent_config_states;
-                let mut sessions = sessions_map.into_values().collect::<Vec<_>>();
-                Self::apply_session_filters(&mut sessions, &filters);
-                sort_sessions_newest_first(&mut sessions);
-
-                let total = if filters.agent.is_some() {
-                    sessions.len()
-                } else {
-                    session_prefix_total(
-                        page_total,
-                        &page_record_ids,
-                        sessions.iter().map(|session| session.id.as_str()),
-                    )
-                };
-                // The sessions only in memory are cut at the cursor as the rows
-                // were, after they are counted.
-                if let Some(cursor) = cursor.as_ref() {
-                    sessions.retain(|session| cursor.precedes(session));
-                }
-                if let Some(prefix_limit) = prefix_limit {
-                    sessions.truncate(prefix_limit);
-                }
-                let listed_ids =
-                    sessions.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
-                persisted_agent_config_states
-                    .retain(|session_id, _| listed_ids.contains(session_id.as_str()));
-                (sessions, total, persisted_agent_config_states)
-            })
-            .await?;
-
-        Ok(SessionListSnapshot {
-            sessions,
-            total,
-            persisted_agent_config_states,
-        })
+    async fn list_session_window_for_team(
+        &self,
+        filters: &FilterQuery,
+        org_id: &str,
+        team: Option<&str>,
+        allow_unscoped: bool,
+        skip: usize,
+        limit: usize,
+    ) -> anyhow::Result<Option<SessionListSnapshot>> {
+        self.list_session_rows(filters, org_id, team, allow_unscoped, Some(limit), skip)
+            .await
     }
 
     async fn existing_session_ids_for_team(
@@ -6710,8 +6861,10 @@ impl SessionStore for DatabaseSessionStore {
         }
         let tenant = Self::tenant_context(org_id)?;
         let active_team = team.and_then(|team| ah_local_db::TeamId::new(team).ok());
+        // A read only: on the read pool (HPA-AREQ4; the session list asks it
+        // twice per request).
         let mut existing = self
-            .db_session_store(&tenant)
+            .db_session_reads(&tenant)
             .with_team(active_team)
             .existing_ids(session_ids)
             .await?;

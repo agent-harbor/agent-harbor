@@ -2191,7 +2191,8 @@ pub(crate) async fn list_costs(
     session_ids: &[String],
 ) -> Option<HashMap<String, Option<ah_rest_api_contract::SessionListCost>>> {
     let maintainer = Arc::clone(state.ahr_event_writers.as_ref()?.recording_summaries()?);
-    let folds = match RecordingSummaries::usage_folds(state.db.pool(), session_ids).await {
+    // The list's costs, read on the read pool (REST-Service/API.md HPA-AREQ4).
+    let folds = match RecordingSummaries::usage_folds(state.db.read_pool(), session_ids).await {
         Ok(folds) => folds,
         Err(error) => {
             warn!("reading the listed sessions' usage folds failed: {error:#}");
@@ -2232,7 +2233,8 @@ pub(crate) async fn usage_fold_of(state: &AppState, session_id: &str) -> UsageFo
     if let Some(ledger) = maintainer.and_then(|maintainer| maintainer.usage_ledger(session_id)) {
         return ledger.state;
     }
-    let pool = state.db.pool();
+    // A read only, on the read pool (HPA-AREQ4: a list item's cost).
+    let pool = state.db.read_pool();
     let Ok(Some(row)) = RecordingSummaries::get(pool, session_id).await else {
         return UsageFoldState::default();
     };
@@ -2379,7 +2381,8 @@ async fn listed_summaries_from_store(
 ) -> HashMap<String, LegacySessionEventSummary> {
     #[cfg(test)]
     STORE_SUMMARY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    match RecordingSummaries::listed(state.db.pool(), session_ids).await {
+    // A read of the list's path, on the read pool (HPA-AREQ4).
+    match RecordingSummaries::listed(state.db.read_pool(), session_ids).await {
         // Parsed on the blocking pool: a list's page of rows, each fold state
         // parsed one after another, held an async worker for 100-700 ms on
         // production (0.6.18, 2026-11-30, two lists in flight on its workers).
@@ -2437,7 +2440,8 @@ pub(crate) async fn listable_session_ids(
             return ids;
         }
     }
-    match RecordingSummaries::listable_ids(state.db.pool(), since_ms, limit).await {
+    // A read of the list's path, on the read pool (HPA-AREQ4).
+    match RecordingSummaries::listable_ids(state.db.read_pool(), since_ms, limit).await {
         Ok(ids) => ids,
         Err(error) => {
             warn!("listing the recording summaries failed: {error:#}");
@@ -3627,7 +3631,6 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod recent_recordings_tests {
     use std::sync::Arc;
@@ -3671,12 +3674,16 @@ mod recent_recordings_tests {
         let mut state = deps.into_state();
         let tmp = tempfile::tempdir().expect("tempdir");
         state.db = Arc::new(
-            ah_local_db::Database::open_sqlite_path(&tmp.path().join("hub.sqlite"), &Default::default())
-                .await
-                .expect("a file database"),
+            ah_local_db::Database::open_sqlite_path(
+                &tmp.path().join("hub.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("a file database"),
         );
-        state.session_store =
-            Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+            &state.db,
+        )));
         let topics = state.session_store.active_sessions().expect("a store with a roster");
         for index in 0..300_i64 {
             RecordingSummaries::upsert(
@@ -3690,7 +3697,10 @@ mod recent_recordings_tests {
 
         let first = listable_session_ids(&state, None, Some(200)).await;
         assert_eq!(first.len(), 200);
-        assert_eq!(first[0], "rec-299", "newest first, as the store orders them");
+        assert_eq!(
+            first[0], "rec-299",
+            "newest first, as the store orders them"
+        );
         assert_eq!(first[199], "rec-100");
         let summaries = listed_summaries(&state, &first).await;
         assert_eq!(summaries.len(), 200, "every candidate's summary");
@@ -3721,7 +3731,10 @@ mod recent_recordings_tests {
         RecordingSummaries::delete(state.db.pool(), "rec-299").await.expect("delete");
         crate::roster::recording_folded(Some(&topics), "rec-299", None);
         let ids = listable_session_ids(&state, None, Some(200)).await;
-        assert!(!ids.contains(&"rec-299".to_string()), "a removed recording leaves at once");
+        assert!(
+            !ids.contains(&"rec-299".to_string()),
+            "a removed recording leaves at once"
+        );
         assert_eq!(topics.recent_recordings.loads(), 1, "no reload for either");
     }
 }

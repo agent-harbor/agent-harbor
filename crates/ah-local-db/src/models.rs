@@ -1693,6 +1693,9 @@ pub struct SessionStore {
     tenant: crate::tenant::TenantContext,
     /// Active team sub-scope (Org-Team OT4). See [`TaskStore::with_team`].
     team: Option<crate::tenant::TeamId>,
+    /// Whether its transactions are the database's tenant read transactions
+    /// ([`crate::Database::begin_tenant_read_tx`]): [`Self::for_database_reads`].
+    reads: bool,
 }
 
 #[async_trait::async_trait]
@@ -1782,6 +1785,12 @@ pub struct SessionListFilter {
     /// a keyset page. It narrows the rows read, never the count, and always
     /// within the organization and team scope.
     pub after: Option<SessionListKey>,
+    /// Rows of the listing's order skipped before the ones read (`OFFSET`),
+    /// for a page that starts past the first rows: the page then reads only
+    /// its own rows, never the ones before it (REST-Service/API.md
+    /// HPA-AREQ4). It narrows the rows read, never the count, and needs a
+    /// limit ([`SessionStore::list_filtered_prefix`] refuses one without).
+    pub skip: usize,
 }
 
 /// A row's place in the listing's order, `started_at` then `id`, both
@@ -1982,6 +1991,9 @@ pub(crate) fn session_list_rows_sql(
     sql.push_str(" ORDER BY started_at DESC, id DESC");
     if limited {
         sql.push_str(" LIMIT ?");
+        if filter.skip > 0 {
+            sql.push_str(" OFFSET ?");
+        }
     }
     sql
 }
@@ -2024,6 +2036,7 @@ impl SessionStore {
             database: None,
             tenant: tenant.clone(),
             team: None,
+            reads: false,
         }
     }
 
@@ -2035,12 +2048,34 @@ impl SessionStore {
             database: Some(database.clone()),
             tenant: tenant.clone(),
             team: None,
+            reads: false,
+        }
+    }
+
+    /// [`Self::for_database`] for reads only, on the database's read pool
+    /// ([`crate::Database::begin_tenant_read_tx`]): on a SQLite file, a
+    /// read-only connection no writer holds (REST-Service/API.md HPA-AREQ4:
+    /// the session list takes no main-pool connection). A write through it
+    /// fails there (`query_only`).
+    pub fn for_database_reads(
+        database: &crate::Database,
+        tenant: &crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.read_pool().clone(),
+            reads: true,
+            ..Self::for_database(database, tenant)
         }
     }
 
     async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'_, Any>> {
         if let Some(database) = self.database.as_ref() {
-            database.begin_tenant_tx(self.tenant.org_id().as_str()).await
+            let org_id = self.tenant.org_id().as_str();
+            if self.reads {
+                database.begin_tenant_read_tx(org_id).await
+            } else {
+                database.begin_tenant_tx(org_id).await
+            }
         } else {
             Ok(self.pool.begin().await?)
         }
@@ -2123,6 +2158,11 @@ impl SessionStore {
             crate::Error::Generic(format!("invalid negative session count: {total_i64}"))
         })?;
 
+        if filter.skip > 0 && limit.is_none() {
+            return Err(crate::Error::Generic(
+                "a session list that skips rows needs a limit".to_string(),
+            ));
+        }
         let sql_limit = limit
             .map(|limit| {
                 i64::try_from(limit).map_err(|_| {
@@ -2149,6 +2189,15 @@ impl SessionStore {
         }
         if let Some(limit) = sql_limit {
             rows_query = rows_query.bind(limit);
+            if filter.skip > 0 {
+                let skip = i64::try_from(filter.skip).map_err(|_| {
+                    crate::Error::Generic(format!(
+                        "session list skip is too large: {}",
+                        filter.skip
+                    ))
+                })?;
+                rows_query = rows_query.bind(skip);
+            }
         }
 
         let rows = rows_query.fetch_all(tx.as_mut()).await?;
@@ -2163,6 +2212,28 @@ impl SessionStore {
     /// sessions that SQLite already represents, and to distinguish cache-only
     /// create-race entries from stale cached copies of persisted sessions.
     pub async fn existing_ids(&self, session_ids: &[String]) -> crate::Result<HashSet<String>> {
+        self.ids_where(session_ids, "").await
+    }
+
+    /// Which of `session_ids` have a row in this store's scope with no
+    /// `started_at`: rows the listing's order puts last, `started_at` being
+    /// NULL (REST-Service/API.md HPA-AREQ4: a page read by offset is the
+    /// prefix's cut only when no cached session starts elsewhere than its row
+    /// says).
+    pub async fn ids_without_start(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashSet<String>> {
+        self.ids_where(session_ids, " AND started_at IS NULL").await
+    }
+
+    /// The ids of `session_ids` with a row in this store's scope that also
+    /// meets `condition` (a fixed SQL fragment, `""` for none).
+    async fn ids_where(
+        &self,
+        session_ids: &[String],
+        condition: &'static str,
+    ) -> crate::Result<HashSet<String>> {
         const CHUNK_SIZE: usize = 500;
 
         let mut tx = self.begin_operation().await?;
@@ -2174,6 +2245,7 @@ impl SessionStore {
             }
             let mut sql = "SELECT id FROM sessions WHERE ".to_string();
             push_session_list_scope(&mut sql, self.team.as_ref(), postgres);
+            sql.push_str(condition);
             sql.push_str(" AND id IN (");
             for index in 0..chunk.len() {
                 if index > 0 {
@@ -4075,6 +4147,9 @@ pub struct TaskLaunchParamsStore<'a> {
     pool: &'a AnyPool,
     database: Option<&'a crate::Database>,
     tenant: &'a crate::tenant::TenantContext,
+    /// Whether its transactions are tenant read transactions
+    /// ([`Self::for_database_reads`]).
+    reads: bool,
 }
 
 impl<'a> TaskLaunchParamsStore<'a> {
@@ -4086,6 +4161,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
             pool,
             database: None,
             tenant,
+            reads: false,
         }
     }
 
@@ -4097,12 +4173,31 @@ impl<'a> TaskLaunchParamsStore<'a> {
             pool: database.pool(),
             database: Some(database),
             tenant,
+            reads: false,
+        }
+    }
+
+    /// [`Self::for_database`] for reads only, on the database's read pool
+    /// (REST-Service/API.md HPA-AREQ4), as [`SessionStore::for_database_reads`].
+    pub fn for_database_reads(
+        database: &'a crate::Database,
+        tenant: &'a crate::tenant::TenantContext,
+    ) -> Self {
+        Self {
+            pool: database.read_pool(),
+            reads: true,
+            ..Self::for_database(database, tenant)
         }
     }
 
     async fn begin_operation(&self) -> crate::Result<sqlx::Transaction<'a, Any>> {
         if let Some(database) = self.database {
-            database.begin_tenant_tx(self.tenant.org_id().as_str()).await
+            let org_id = self.tenant.org_id().as_str();
+            if self.reads {
+                database.begin_tenant_read_tx(org_id).await
+            } else {
+                database.begin_tenant_tx(org_id).await
+            }
         } else {
             Ok(self.pool.begin().await?)
         }

@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use ah_local_db::{SessionWaitStateRecord, SessionWaitStateStore, TenantContext, WaitStateOrigin};
 use ah_recorder::format::{RecAgentEvent, Record, session_event_kind_tag};
+use ah_rest_api_contract::FilterQuery;
 use ah_rest_api_contract::{
     DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionAgentQuestionKind,
     SessionDeliverer, SessionEvent, SessionStatus,
@@ -33,7 +34,7 @@ use ah_rest_server::state::AppState;
 use axum::Extension;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue};
 
 const SESSION: &str = "wait-state-ingest-session";
@@ -385,8 +386,10 @@ async fn ahr_only_events_after_a_restart_still_advance_the_row() {
 /// server's store (here directly, as the daemon's start-up interruption and
 /// the recorder's terminal status write it) is brought into the row by the
 /// row's readers, through the one projection: reading the session (`GET
-/// /api/v1/sessions/{id}`) catches the row up before it copies it (review
-/// of milestone M16, finding 3: the catch-up must have a production caller).
+/// /api/v1/sessions/{id}`) shows the row re-projected with it, and its
+/// catch-up writes the row in the background (review of milestone M16,
+/// finding 3: the catch-up must have a production caller; REST-Service/API.md
+/// HPA-AREQ4: never on the read's own path).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_status_written_outside_the_store_is_caught_up_into_the_row() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -408,12 +411,7 @@ async fn a_status_written_outside_the_store_is_caught_up_into_the_row() {
     .unwrap_or_else(|_| panic!("the session reads back"))
     .0
     .session;
-    let after = row(&state).await.expect("row");
-    assert_eq!(
-        after.status.as_deref(),
-        Some("interrupted"),
-        "the reader caught it up"
-    );
+    let after = caught_up_row(&state, "interrupted").await;
     assert_eq!(after.state.as_deref(), Some("interrupted"));
     assert_eq!(after.state_source.as_deref(), Some("session-status"));
     assert_eq!(
@@ -796,4 +794,164 @@ async fn test_a_delivered_answer_leaves_the_inbox_without_the_backfill() {
         inbox.items.len(),
         inbox.unknown
     );
+}
+
+/// The row once its background catch-up has written `status` (within 10 s).
+async fn caught_up_row(state: &AppState, status: &str) -> SessionWaitStateRecord {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = row(state).await.expect("row");
+        if row.status.as_deref() == Some(status) {
+            return row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the background catch-up wrote {status} within 10 s; the row: {row:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// `GET /api/v1/sessions` as the CLI sends it, through `filters`.
+async fn list(state: &AppState, filters: FilterQuery) -> Vec<ah_rest_api_contract::Session> {
+    ah_rest_server::handlers::sessions::list_sessions(
+        Extension(TenantContext::default()),
+        Extension(ah_local_db::TeamContext::new(
+            TenantContext::default(),
+            None,
+        )),
+        State(state.clone()),
+        Query(filters),
+        axum::http::Extensions::new(),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("the list is refused: {refusal:?}"))
+    .0
+    .items
+}
+
+/// REST-Service/API.md HPA-AREQ4 (hotfix hff15): the session list and the
+/// session detail write nothing on their request path. Production hff12:
+/// the list caught the drifted wait rows it listed up in a write
+/// transaction before answering, holding a main-pool connection while it
+/// waited for the SQLite writer (`GET /api/v1/sessions` 52.5 s on average).
+///
+/// Here another connection holds the SQLite write lock while three lists
+/// and a detail read a row whose status drifted: each answers within 5 s,
+/// with the status the `sessions` table holds (the row re-projected in
+/// memory). Once the lock is released, the background catch-up writes the
+/// row, once however many reads saw it drift.
+///
+/// Revert check: the catch-up before the copy (`catch_up_statuses` in
+/// `copy_rows_reporting_stale`): the first list waits for the writer and
+/// the 5 s bound fails ("waited for the SQLite writer").
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_session_list_over_a_drifted_row_writes_nothing_and_shows_its_new_status() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = server(dir.path()).await;
+    assert_eq!(
+        settled_row(&state).await.expect("row").status.as_deref(),
+        Some("running")
+    );
+    sqlx::query("UPDATE sessions SET status = 'interrupted' WHERE id = ?")
+        .bind(SESSION)
+        .execute(state.db.pool())
+        .await
+        .expect("an outside status write");
+    let metrics = ah_hub_metrics::hub();
+    let rows_written_before = metrics.wait_state_catch_up_rows_total.with(&[]).get();
+
+    // Another writer holds the SQLite write lock for the whole read.
+    let mut writer = state.db.pool().acquire().await.expect("a connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .expect("take the write lock");
+
+    let reads = async {
+        let lists = futures::future::join3(
+            list(&state, FilterQuery::default()),
+            list(&state, FilterQuery::default()),
+            list(&state, FilterQuery::default()),
+        );
+        let detail = ah_rest_server::handlers::sessions::get_session(
+            Extension(TenantContext::default()),
+            State(state.clone()),
+            Path(SESSION.to_string()),
+        );
+        futures::future::join(lists, detail).await
+    };
+    let ((first, second, third), detail) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), reads).await.expect(
+            "a read waited for the SQLite writer: it wrote on its request path (HPA-AREQ4)",
+        );
+    for listed in [&first, &second, &third] {
+        let shown = listed
+            .iter()
+            .find(|session| session.id == SESSION)
+            .expect("the session is listed");
+        assert_eq!(
+            shown.activity.state.as_deref(),
+            Some("interrupted"),
+            "the list shows the row re-projected with the session's status"
+        );
+    }
+    let detail = detail.unwrap_or_else(|_| panic!("the session reads back")).0.session;
+    assert_eq!(detail.activity.state.as_deref(), Some("interrupted"));
+    assert_eq!(
+        row(&state).await.expect("row").status.as_deref(),
+        Some("running"),
+        "nothing was written while the lock was held"
+    );
+
+    sqlx::query("ROLLBACK").execute(&mut *writer).await.expect("release the lock");
+    drop(writer);
+    let after = caught_up_row(&state, "interrupted").await;
+    assert_eq!(after.state.as_deref(), Some("interrupted"));
+    assert_eq!(
+        metrics.wait_state_catch_up_rows_total.with(&[]).get() - rows_written_before,
+        1,
+        "the drifted row is written once, however many reads saw it"
+    );
+}
+
+/// REST-Service/API.md HPA-AREQ4: each `GET /api/v1/sessions` is counted by
+/// page size bucket, status filter, path and offset, the request mix the
+/// hub's log could not give (it logs no query strings).
+///
+/// Revert check: no `SessionListObservation` in `list_sessions`: no count
+/// moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_each_session_list_is_counted_by_page_size_status_path_and_offset() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state = server(dir.path()).await;
+    let count =
+        |labels: [&str; 4]| ah_hub_metrics::hub().session_list_requests_total.with(&labels).get();
+    let cases = [
+        (FilterQuery::default(), ["<=50", "no", "store", "no"]),
+        (
+            FilterQuery {
+                per_page: Some(200),
+                offset: Some(0),
+                ..FilterQuery::default()
+            },
+            ["<=200", "no", "store", "yes"],
+        ),
+        (
+            FilterQuery {
+                per_page: Some(0),
+                ..FilterQuery::default()
+            },
+            ["0", "no", "store", "no"],
+        ),
+    ];
+    for (filters, labels) in cases {
+        let before = count(labels);
+        list(&state, filters).await;
+        assert_eq!(
+            count(labels) - before,
+            1,
+            "one list counted under {labels:?}"
+        );
+    }
 }

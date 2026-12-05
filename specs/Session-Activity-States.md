@@ -1241,11 +1241,15 @@ grants are designed, and its reads stay as they were.
   row is not read with a status the session had changed before the read
   began; only the server's readers do this, and only where rows are kept.
   The drifted rows are re-projected 256 to a transaction, so a restart that
-  interrupted thousands of sessions costs a few commits, not one each. The
-  inbox does not wait for those writes: it reads each drifted row as its
-  catch-up will write it (the same projection, with the status the
-  `sessions` table holds when the read begins) and starts the writes in the
-  background once it has answered, so they do not compete with the read.
+  interrupted thousands of sessions costs a few commits, not one each. No
+  reader waits for those writes, and none makes them on its request path
+  ([REST-Service/API.md HPA-AREQ4](REST-Service/API.md#hot-path-performance-architecture)).
+  This covers the inbox, the session list, the session detail and the
+  plugin `sessions.read` source. Each reads a drifted row as its catch-up
+  will write it: the same projection, with the status the `sessions` table
+  holds when the read begins. It then leaves the write to the background
+  catch-up, which runs one task at a time per database and writes each
+  pending row once, however many reads saw it drift.
 - **Reads.** The inbox, the session list and the session detail copy the
   row's columns and never fold or re-apply a status, so they agree by
   construction. The list and the detail copy `awaiting_input`,
@@ -1314,6 +1318,9 @@ note and plan this section was written from:
     delivered session's row at once; drifted statuses are caught up in
     batches, and the inbox reads drifted rows re-projected in memory while
     they are written in the background (third review of M16, 2026-11-24).
+13. Every reader does as the inbox does: the session list, the detail and
+    the plugin source write nothing on their request path either
+    (REST-Service/API.md HPA-AREQ4, hotfix hff15, 2026-12-04).
 
 ### Recording summaries are kept as recordings are written
 
