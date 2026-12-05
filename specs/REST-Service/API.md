@@ -3024,16 +3024,23 @@ and `project_id` query filters.
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
   in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
-  `.command`). A server lists `security_approval` items: one for each
-  sudo or egress request its sudo and domain approval bridges hold parked
-  for a person (the same requests `GET /sessions/{id}/sudo-approvals` and
-  `…/domain-approvals` list), on a session the caller's inbox scopes in,
-  since the request was parked; a request leaves when it is decided or
-  times out. A park and a decision wake the inbox stream. Only a request a
-  broker parks on the bridge's registry is listed, as for those list
-  routes: the launch path registers a sudo registry for a session that
-  arms the broker, but no broker parks on it yet, and no domain registry is
-  registered, so in practice nothing is listed until that wiring is built.
+  `.command`). A server lists a `security_approval` item for each sudo or
+  egress request parked for a person on a session the caller's inbox scopes
+  in, since the request was parked, beside the session's own wait:
+  - a request a launcher's broker parked, which reaches every server that
+    holds the session's timeline as an `approval_required` event of
+    `category` `sudo` or `egress` (`request` `sudo:<id>` or `egress:<id>`,
+    `summary` the command, or the domain and port) and leaves at its
+    `session_activity_observation` named `ah.gate.decided`, or when the
+    launcher's execution ends (the session stops, is interrupted or ends, or
+    a later execution starts)
+    ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport));
+  - a request a broker in the server's own process parked on its sudo or
+    domain approval bridge (the requests `GET /sessions/{id}/sudo-approvals`
+    and `…/domain-approvals` list), which leaves when it is decided or times
+    out.
+
+  A park and a decision wake the inbox stream.
   A server lists `areq_approval` items too: one for each AREQ in its
   ledger's `proposed` stage, on the Manager session behind it (the session
   that answered the proposal's conversation last, its `currentSessionId`,
@@ -3065,6 +3072,7 @@ and `project_id` query filters.
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the

@@ -186,6 +186,48 @@ fn is_thinking(thought: &ah_rest_api_contract::SessionThoughtEvent) -> bool {
     thought.reasoning.as_deref() == Some(b"session-file:thinking".as_slice())
 }
 
+/// The name of the activity observation a launcher's recorder appends once
+/// the broker answers a parked gate, or it expires
+/// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport).
+pub const GATE_DECIDED: &str = "ah.gate.decided";
+
+/// The payload of a [`GATE_DECIDED`] observation: the gate's `request`.
+#[derive(serde::Deserialize)]
+struct GateDecided {
+    request: String,
+}
+
+/// A sudo or egress request a launcher's broker parked, as the session's
+/// `approval_required` event announced it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GateWait {
+    pub gate: ah_rest_api_contract::InboxSecurityGate,
+    /// The broker's request id, the `{requestId}` of the gate's decision
+    /// route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line.
+    pub summary: String,
+    /// When the broker parked it.
+    pub since: DateTime<Utc>,
+}
+
+/// The gate and broker request id of an `approval_required` event that is a
+/// gate's: category `sudo` or `egress`, request `<category>:<id>`.
+fn gate_of(
+    approval: &ah_rest_api_contract::SessionApprovalRequiredEvent,
+) -> Option<(ah_rest_api_contract::InboxSecurityGate, u64)> {
+    use ah_rest_api_contract::InboxSecurityGate;
+    let gate = match approval.category.as_slice() {
+        b"sudo" => InboxSecurityGate::Sudo,
+        b"egress" => InboxSecurityGate::Egress,
+        _ => return None,
+    };
+    let request = std::str::from_utf8(&approval.request).ok()?;
+    let (prefix, id) = request.split_once(':')?;
+    (prefix.as_bytes() == approval.category.as_slice()).then_some(())?;
+    Some((gate, id.parse().ok()?))
+}
+
 /// How many characters of the agent's last message an ended turn keeps.
 pub const LAST_MESSAGE_MAX_CHARS: usize = 2000;
 
@@ -290,6 +332,15 @@ pub struct WaitFold {
     /// ended turn's wait takes it as its `last_message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     turn_message: Option<String>,
+    /// The sudo and egress requests a launcher's broker parked and has not
+    /// answered, by their `request` (`sudo:<id>`, `egress:<id>`): each a
+    /// `security_approval` item beside the session's own wait
+    /// (`specs/Sandboxing/Sudo-Broker.md` § Approval transport). A gate's
+    /// `approval_required` adds one, its `ah.gate.decided` observation takes
+    /// it out, and a final status (the broker ended with the session) takes
+    /// them all.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    gates: std::collections::BTreeMap<String, GateWait>,
 }
 
 /// A ceiling an approval raised, as [`WaitFold`] remembers it.
@@ -438,6 +489,62 @@ impl WaitFold {
             SessionEvent::Status(status) => status.status.is_terminal(),
             SessionEvent::SessionActivityObservation(observation) => {
                 observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
+                    || observation.name.as_slice() == GATE_DECIDED.as_bytes()
+            }
+            _ => false,
+        }
+    }
+
+    /// A gate's event, which changes only [`Self::gates`]: `true` when
+    /// `event` was one (a final status also clears the gates, and goes on to
+    /// the session's own wait).
+    fn apply_gate(&mut self, event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::ApprovalRequired(approval) => {
+                let Some((gate, request_id)) = gate_of(approval) else {
+                    return false;
+                };
+                let Some(since) =
+                    crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp())
+                else {
+                    return true;
+                };
+                let request = String::from_utf8_lossy(&approval.request).into_owned();
+                let summary = String::from_utf8_lossy(&approval.summary);
+                self.gates.entry(request).or_insert(GateWait {
+                    gate,
+                    request_id,
+                    summary: summary.split_whitespace().collect::<Vec<_>>().join(" "),
+                    since,
+                });
+                true
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice() == GATE_DECIDED.as_bytes() =>
+            {
+                if let Ok(decided) = serde_json::from_slice::<GateDecided>(&observation.payload) {
+                    self.gates.remove(&decided.request);
+                }
+                true
+            }
+            // The launcher's broker ends with its execution: a final status
+            // (a stop or an interruption included) voids every request it
+            // parked, and so does the start of a later execution (`queued`,
+            // `provisioning`, `resuming`), whose launcher has a broker of its
+            // own. A `session_resumed` does not: an answered question, an
+            // approved budget pause or a released AREQ step records one while
+            // the same launcher, and its broker, keeps running.
+            SessionEvent::Status(status)
+                if status.status.is_terminal()
+                    || matches!(
+                        status.status,
+                        ah_rest_api_contract::SessionStatus::Queued
+                            | ah_rest_api_contract::SessionStatus::Provisioning
+                            | ah_rest_api_contract::SessionStatus::Resuming
+                    ) =>
+            {
+                self.gates.clear();
+                false
             }
             _ => false,
         }
@@ -465,13 +572,31 @@ impl WaitFold {
                 | SessionEvent::SessionAwaitingInputKind(_)
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
-                | SessionEvent::ApprovalRequired(_)
                 | SessionEvent::BudgetCircuitBreakerTripped(_)
-        )
+        ) || matches!(event, SessionEvent::ApprovalRequired(approval) if gate_of(approval).is_none())
+    }
+
+    /// The gates the session's broker parked and has not answered.
+    pub fn gates(&self) -> impl Iterator<Item = &GateWait> {
+        self.gates.values()
+    }
+
+    /// Whether `event` is a gate's park or decision ([`Self::gates`]).
+    pub fn touches_gates(event: &SessionEvent) -> bool {
+        match event {
+            SessionEvent::ApprovalRequired(approval) => gate_of(approval).is_some(),
+            SessionEvent::SessionActivityObservation(observation) => {
+                observation.name.as_slice() == GATE_DECIDED.as_bytes()
+            }
+            _ => false,
+        }
     }
 
     /// Apply one event.
     pub fn apply(&mut self, event: &SessionEvent) {
+        if self.apply_gate(event) {
+            return;
+        }
         match event {
             SessionEvent::Thought(thought) if !is_thinking(thought) => {
                 let said = bounded_message(&String::from_utf8_lossy(&thought.thought));
@@ -953,8 +1078,10 @@ impl SessionEventObserver for InboxTracker {
         let changed = match sessions.get_mut(session_id) {
             Some(tracked) if tracked.hydrated => {
                 let before = tracked.fold.waiting().cloned();
+                let gates_before = tracked.fold.gates().cloned().collect::<Vec<_>>();
                 tracked.fold.apply(event);
                 tracked.fold.waiting() != before.as_ref()
+                    || !tracked.fold.gates().eq(gates_before.iter())
             }
             Some(tracked) if tracked.loading > 0 => {
                 // A history load is in flight: it may have read the store
@@ -963,11 +1090,12 @@ impl SessionEventObserver for InboxTracker {
                     tracked.buffered.pop_front();
                 }
                 tracked.buffered.push_back(event.clone());
-                WaitFold::parks(event)
+                WaitFold::parks(event) || WaitFold::touches_gates(event)
             }
             // Not read yet and no load in flight: the history the first read
-            // loads holds this event. A park may still be a new item.
-            _ => WaitFold::parks(event),
+            // loads holds this event. A park, or a gate's park or decision,
+            // may still be a new item or one that left.
+            _ => WaitFold::parks(event) || WaitFold::touches_gates(event),
         };
         drop(sessions);
         // Only a change of what some session waits on wakes the notifier, not
@@ -1128,6 +1256,27 @@ impl InboxTracker {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(session_id);
+    }
+
+    /// The gates a session's broker parked and has not answered
+    /// ([`WaitFold::gates`]): from the hydrated fold, else from `history`
+    /// (which a caller that just asked [`Self::waiting`] has loaded already).
+    pub async fn gates<F, Fut>(&self, session_id: &str, history: F) -> Vec<GateWait>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Vec<SessionEvent>>,
+    {
+        let hydrated = {
+            let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
+            sessions
+                .get(session_id)
+                .filter(|tracked| tracked.hydrated)
+                .map(|tracked| tracked.fold.gates().cloned().collect::<Vec<_>>())
+        };
+        match hydrated {
+            Some(gates) => gates,
+            None => WaitFold::of(&history().await).gates().cloned().collect(),
+        }
     }
 
     /// What a hydrated `session_id` waits on, from its kept fold.
@@ -1392,6 +1541,7 @@ async fn ranked_inbox(
         ))
         .await?;
         let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+        side.extend(gates_from_rows(state, filters, org_id, team, allow_unscoped).await?);
         side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
         let mut ranked = rank_waiting_sessions(state, waiting, side).await;
         ranked.completeness = progress;
@@ -1406,11 +1556,95 @@ async fn ranked_inbox(
         crate::wait_state::catch_up_in_background(state.db.pool(), drifted);
         return Ok(ranked);
     }
-    let waiting =
+    let (waiting, gate_items) =
         waiting_sessions_from_history(state, filters, org_id, team, allow_unscoped).await?;
     let mut side = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+    side.extend(gate_items);
     side.extend(areq_approvals(state, filters, org_id, team, allow_unscoped).await?);
     Ok(rank_waiting_sessions(state, waiting, side).await)
+}
+
+/// A gate a session's broker parked, as a `security_approval` side item.
+fn gate_item(session: Session, gate: GateWait) -> SideItem {
+    SideItem {
+        priority: session.priority,
+        session,
+        kind: ah_inbox::InboxItemKind::SecurityApproval,
+        request_id: Some(gate.request_id.to_string()),
+        security: Some(ah_rest_api_contract::InboxSecurityApproval {
+            gate: gate.gate,
+            request_id: gate.request_id,
+            summary: gate.summary,
+        }),
+        areq: None,
+        since: gate.since,
+    }
+}
+
+/// The gates the caller's sessions' brokers parked, read from the rows that
+/// hold any ([`ah_local_db::SessionWaitStateStore::gated`]): the rows path's
+/// side of [`WaitFold::gates`], beside each session's own wait.
+async fn gates_from_rows(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<SideItem>> {
+    let rows =
+        ah_local_db::SessionWaitStateStore::gated(state.db.pool(), org_id, allow_unscoped).await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut gates: Vec<(String, GateWait)> = Vec::new();
+    for (session_id, json) in rows {
+        match serde_json::from_str::<Vec<GateWait>>(&json) {
+            Ok(parked) => gates.extend(parked.into_iter().map(|gate| (session_id.clone(), gate))),
+            Err(error) => {
+                tracing::warn!(session_id = %session_id, "a row's gates could not be read: {error}")
+            }
+        }
+    }
+    let mut ids: Vec<String> = gates.iter().map(|(id, _)| id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    let mut sessions = state
+        .session_store
+        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
+        .await?;
+    // A session that exists only as a recording keeps a row too: read under
+    // the list's tenant and filter rules, as the rows path's own waits are.
+    let among = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !sessions.iter().any(|session| session.id == *id))
+        .collect::<std::collections::HashSet<_>>();
+    if !among.is_empty() {
+        let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
+            state,
+            org_id,
+            team,
+            allow_unscoped,
+            filters,
+            &sessions,
+            Some(&among),
+            |status| !status.is_terminal(),
+        )
+        .await?;
+        sessions.extend(recorded);
+    }
+    let sessions: HashMap<String, Session> = sessions
+        .into_iter()
+        .filter(|session| {
+            !session.status.is_terminal()
+                && !crate::manager_session::is_feed_session(&session.task.labels)
+        })
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    Ok(gates
+        .into_iter()
+        .filter_map(|(session_id, gate)| Some(gate_item(sessions.get(&session_id)?.clone(), gate)))
+        .collect())
 }
 
 /// The AREQs in the ledger's `proposed` stage, each an `areq_approval` item
@@ -1762,7 +1996,7 @@ async fn waiting_sessions_from_history(
     org_id: &str,
     team: Option<&str>,
     allow_unscoped: bool,
-) -> anyhow::Result<Vec<WaitingSession>> {
+) -> anyhow::Result<(Vec<WaitingSession>, Vec<SideItem>)> {
     let mut sessions = state
         .session_store
         .list_sessions_for_team(filters, org_id, team, allow_unscoped)
@@ -1784,6 +2018,7 @@ async fn waiting_sessions_from_history(
     .await?;
     sessions.extend(recorded);
     let mut waiting_sessions = Vec::new();
+    let mut gate_items = Vec::new();
     // A Manager baseline's own sessions (its start and its feeds) are the
     // Manager's machinery, answered by the proxy and ended by their host:
     // never inbox items (`specs/Manager-Agent.md` § the proxy-fed baseline
@@ -1808,11 +2043,15 @@ async fn waiting_sessions_from_history(
         };
         // The session's own status decides too: a store may hold a stop the
         // timeline has no event for (`WaitFold::waiting_in`).
-        let Some(waiting) = state
-            .inbox
-            .waiting(&session.id, load)
-            .await
-            .filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
+        let waiting = state.inbox.waiting(&session.id, load).await;
+        // A stopped, interrupted or ended session's broker ended with it.
+        if !session.status.is_terminal() {
+            for gate in state.inbox.gates(&session.id, load).await {
+                gate_items.push(gate_item(session.clone(), gate));
+            }
+        }
+        let Some(waiting) =
+            waiting.filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
         else {
             continue;
         };
@@ -1823,7 +2062,7 @@ async fn waiting_sessions_from_history(
             cache_warmth,
         });
     }
-    Ok(waiting_sessions)
+    Ok((waiting_sessions, gate_items))
 }
 
 /// Rank `waiting` at the server clock's now: one item per session, the
