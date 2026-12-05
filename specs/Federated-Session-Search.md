@@ -574,7 +574,7 @@ Because native sessions were executed without Agent Harbor's copy-on-write files
 
 #### Mandatory Disclaimer Policy
 
-Whenever an `agent_native` session is forked, the system MUST enforce an explicit warning:
+The warning follows the session's snapshots, not its kind. Whenever a session without filesystem snapshots is forked, that is every `agent_native` session and every `agent_harbor` session whose `has_filesystem_snapshots` is `false` (an imported session, for one), the system MUST enforce an explicit warning, and the fork starts from the current files of the target workspace:
 
 > **⚠️ Warning: Forking Native Agent Session Without Filesystem Snapshots**
 >
@@ -599,7 +599,7 @@ For non-interactive scripts and CI workflows, the disclaimer can be acknowledged
 
 #### TUI & WebUI Modal
 
-In the TUI and WebUI, clicking **Fork** or pressing `F` on an `agent_native` task card opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
+In the TUI and WebUI, clicking **Fork** or pressing `F` on the card of a session without filesystem snapshots opens a modal dialog featuring an amber caution icon, explaining the snapshotless condition, with `[Proceed with Fork]` and `[Cancel]` buttons.
 
 ---
 

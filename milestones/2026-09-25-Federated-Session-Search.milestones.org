@@ -208,7 +208,8 @@
 *** Deliverables
     - [ ] Implement `ah session resume <id>` for native sessions: route to executor, locate native session file, and spawn native CLI or supervised runner.
     - [ ] Implement `ah session fork <id>` for native sessions: convert history up to fork point, initialize new Agent Harbor session with imported events.
-    - [ ] Implement mandatory disclaimer enforcement:
+    - [ ] Fork an `agent_harbor` session whose =has_filesystem_snapshots= is false (an imported session) the same way, from the current workspace files with the disclaimer, instead of refusing it as =branch_session_from_moment= does today ("no filesystem snapshots exist for session"); spec §7.2.
+    - [ ] Implement mandatory disclaimer enforcement, keyed on the session having no filesystem snapshots, not on its kind:
       - Prompt developer with clear warning banner regarding lack of historical filesystem snapshots.
       - Require explicit confirmation in interactive mode.
       - Support non-interactive bypass via `--yes` / `-y` or `--no-snapshot-warning`.
