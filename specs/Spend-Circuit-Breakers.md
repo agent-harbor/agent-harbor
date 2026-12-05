@@ -1562,8 +1562,12 @@ response's `ancestors` field keep their round D names.
 #### Authority Check and Audit Trail
 
 Every budget approval — whether from `ah session resume --approve-budget`, the
-Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — executes inside
-a single database transaction:
+Smart Inbox WebUI, or `POST /api/v1/sessions/{id}/approve-budget` — writes its
+ledger part (steps 1 and 2, and the ceiling check of step 3) in a single
+database transaction. The resume of step 3 follows the commit. An approval
+whose commit is not followed by its resume, because the server stopped in
+between, is completed by the next start of the server: no cap blocks the
+session any more, so § "Release when no cap blocks" releases it.
 
 1. **Authenticate principal and resolve `OrgContext`**:
    - In solo-developer mode (no `[org]` configuration), the local operator holds
@@ -1908,7 +1912,8 @@ A `paused_by_budget` session resumes by itself once no cap blocks it. The
 server re-evaluates every current cap of each paused session, in the window
 instances of now, when a window the session was paused by rolls over (a
 `daily`, `weekly` or `monthly` window reaching its next UTC calendar
-instance) and when the session's effective policy changes. A session that no
+instance), when the session's effective policy changes, when an approval of a
+ceiling it is paused on commits, and when the server starts. A session that no
 cap blocks (its tripped window has rolled over, or the policy no longer caps
 that window in the tripped unit) has its budget hold cleared: it leaves
 `paused_by_budget` in one conditional write and gets
