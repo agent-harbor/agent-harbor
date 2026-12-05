@@ -8236,18 +8236,19 @@ workspace-preparation endpoints below instead.
 The server does not initiate any connections to executors. Multi‑OS execution (sync‑fence, run‑everywhere) is performed by the leader over SSH. For connectivity, clients use the server’s HTTP CONNECT tunnel to reach each executor’s local sshd, as defined in Executor‑Enrollment. To keep the UI and automations informed, the leader pushes timeline events to the server.
 
 - Control‑plane event flow: Session timeline events (`fence*`, `host*`, etc.) are delivered over the QUIC control channel from the leader to the server and rebroadcast on the session SSE stream. No REST ingestion endpoint is exposed for these events.
+- Identity and order: every event carries `seq` and `ts` ([schema](../Schemas/session-events.schema.json)). `seq` numbers the leader's events of one session from 0, one per event, in the order the leader produced them. The server stores an event once per session and `seq`, so an event the leader sends again after a reconnect is a duplicate and is dropped, orders the timeline by `seq`, and acknowledges the highest `seq` it has stored without a gap. A leader that reconnects or restarts resumes after that acknowledged `seq`.
 
 Accepted event types (minimum set):
 
 ```json
-{ "type": "followersCatalog", "hosts": [{"name":"win-01","os":"windows","tags":["os=windows"]}] }
-{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "...", "origin": "leader", "transport": "ssh" }
-{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"win-01": {"state": "consistent", "tookMs": 842}}, "ts": "..." }
-{ "type": "hostStarted",    "host": "mac-02", "ts": "..." }
-{ "type": "hostLog",        "host": "win-01", "stream": "stdout", "message": "Running tests...", "ts": "..." }
-{ "type": "hostExited",     "host": "mac-02", "code": 0, "ts": "..." }
-{ "type": "summary",        "passed": ["mac-02","lin-03"], "failed": ["win-01"], "ts": "..." }
-{ "type": "note",           "message": "optional annotation", "ts": "..." }
+{ "type": "followersCatalog", "hosts": [{"name":"win-01","os":"windows","tags":["os=windows"]}], "seq": 0, "ts": "..." }
+{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "seq": 1, "ts": "...", "origin": "leader", "transport": "ssh" }
+{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"win-01": {"state": "consistent", "tookMs": 842}}, "seq": 2, "ts": "..." }
+{ "type": "hostStarted",    "host": "mac-02", "seq": 3, "ts": "..." }
+{ "type": "hostLog",        "host": "win-01", "stream": "stdout", "message": "Running tests...", "seq": 4, "ts": "..." }
+{ "type": "hostExited",     "host": "mac-02", "code": 0, "seq": 5, "ts": "..." }
+{ "type": "summary",        "passed": ["mac-02","lin-03"], "failed": ["win-01"], "seq": 6, "ts": "..." }
+{ "type": "note",           "message": "optional annotation", "seq": 7, "ts": "..." }
 ```
 
 #### Capability Discovery
