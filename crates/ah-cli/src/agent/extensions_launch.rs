@@ -2179,6 +2179,10 @@ pub struct ExtensionsTeardownGuard {
     /// What else ends with the session: the session's connector egress broker
     /// (M7d), which stops, and removes its CA file, when dropped here.
     held: Vec<Box<dyn Send>>,
+    /// Whether a held resource must be released after the agent exits and
+    /// before this process ends ([`hold_until_agent_exits`](Self::hold_until_agent_exits)),
+    /// so the launch must not `exec` the agent.
+    outlive_agent: bool,
     /// Set once the artifacts have been removed (by an explicit
     /// [`teardown_now`](Self::teardown_now) or a prior [`Drop`]), so teardown
     /// runs at most once.
@@ -2192,6 +2196,7 @@ impl ExtensionsTeardownGuard {
             materializations: vec![(materialized.outcome.clone(), materialized.root.clone())],
             injected_secrets: materialized.injected_secrets.clone(),
             held: Vec::new(),
+            outlive_agent: false,
             torn_down: false,
         }
     }
@@ -2204,6 +2209,7 @@ impl ExtensionsTeardownGuard {
             materializations: Vec::new(),
             injected_secrets,
             held: Vec::new(),
+            outlive_agent: false,
             torn_down: false,
         }
     }
@@ -2217,6 +2223,23 @@ impl ExtensionsTeardownGuard {
     /// the session's connector egress broker (M7d) stops then.
     pub fn hold(&mut self, resource: Box<dyn Send>) {
         self.held.push(resource);
+    }
+
+    /// Hold `resource` until the session ends, like [`hold`](Self::hold), and
+    /// require the launch to outlive its agent so the resource is released
+    /// after the agent exits: a raw `exec` would skip it. The Shared Agent
+    /// Configuration delivery (`crate::agent_config_launch`) needs this, since
+    /// its session directory and workspace files must be removed at teardown
+    /// (`specs/Shared-Agent-Configuration/README.md` § Delivery).
+    pub fn hold_until_agent_exits(&mut self, resource: Box<dyn Send>) {
+        self.held.push(resource);
+        self.outlive_agent = true;
+    }
+
+    /// Whether a held resource requires the launch to outlive its agent
+    /// ([`hold_until_agent_exits`](Self::hold_until_agent_exits)).
+    pub fn must_outlive_agent(&self) -> bool {
+        self.outlive_agent
     }
 
     /// Add a further `(outcome, root)` — a per-role materialization (EX14) — to be
