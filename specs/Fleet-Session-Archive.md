@@ -495,13 +495,18 @@ for each session file:
     compare-and-set comes first: it locks the row and proves the
     placeholder is still there, so of two registrations that both stored it
     only the first truncates, and the other is answered `409` without
-    touching a recording the first one's client may already be uploading. A
-    crash before the commit leaves the placeholder, so the next registration
-    re-imports again. The same transaction raises the session's
-    `recording_generation` by one (`sessions.recording_generation`, 1 at
-    creation; Session properties above), so the new generation and the empty recording commit or
-    roll back together. The server takes the session's events lock (below)
-    before that transaction and releases it after the commit. `append`
+    touching a recording the first one's client may already be uploading. The
+    same transaction raises the session's `recording_generation` by one
+    (`sessions.recording_generation`, 1 at creation; Session properties
+    above). The removal of `events.ahr` is a filesystem change, which a
+    rollback does not undo: a crash or an error after it and before the
+    commit leaves the placeholder with the old generation, the old
+    `acknowledged_seq` and no recording. The placeholder marks that state.
+    While a session's stored hash is the placeholder, its `recording/append`
+    and `recording/finalize` are answered `409` whatever generation they
+    name, so no upload writes into the emptied recording, and the next
+    registration re-imports again. The server takes the session's events
+    lock (below) before that transaction and releases it after the commit. `append`
     reopens a finalized recording before it stores the grown values, for the
     same reason as the placeholder, and raises the generation in the
     transaction that stores them, holding the events lock across both. A
@@ -551,8 +556,9 @@ for each session file:
     Session properties above; today an imported session) carries the header `X-AH-Recording-Generation` (decimal
     `u64`), the `recording_generation` of the registration response the
     client is uploading for. One without it is `400`.
-  - When it is not the stored generation, the request is `409`, and it
-    changes neither `events.ahr` nor the index row. The body names the
+  - When it is not the stored generation, or a re-import holds the session
+    (its stored hash is the placeholder, Native-file check above), the
+    request is `409`, and it changes neither `events.ahr` nor the index row. The body names the
     stored generation and the one received, for example
     `{"error": "stale recording generation", "recording_generation": 2, "received_recording_generation": 1}`.
     The client stops that upload and registers again, then follows the
