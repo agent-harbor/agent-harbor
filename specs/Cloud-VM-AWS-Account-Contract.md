@@ -11,7 +11,7 @@ related:
   - Credential-Threat-Model.md
 ---
 
-<!-- cspell:words principalmapper ROLESANYWHERE -->
+<!-- cspell:words principalmapper ROLESANYWHERE bootcmd boothook -->
 
 # Cloud VM AWS Account Contract
 
@@ -371,10 +371,9 @@ longest deadline of AWC-AREQ5 L5. They refine those requirements and change none
 
 - **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
   never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
-  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s. These are all the adapter creates
-  today: the security group, key pair and subnet a launch uses are configured ones it only references. A
-  resource kind the adapter later creates (the per-run security group of AWP2's launch parameters) is tagged
-  the same way.
+  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s; `CreateSecurityGroup` tags the
+  run's own `security-group` ("Launch parameters" below). The key pair and subnet a launch uses are configured
+  ones it only references, as is a configured security group.
 - **The values.** `managed` is `true`; `run` is the run id the launch's session is narrowed to (the launch's
   instance lease id, see "The minted session"); `session` is the session id the STS session is named after;
   `owner`, "the minting principal", is the principal STS returned for the launch's session
@@ -410,6 +409,72 @@ session's lifetime deadline is beyond what its substrate admits`, with both valu
   fallback (creation plus the maximum session lifetime, 24 hours by default) exceeds the cap; the launch log
   says so (`the launch requested no deadline: its deadline defaults to the request time plus
 limits.max_deadline`, with the run and the deadline) and the `ah:deadline` tag carries that value.
+
+## Launch parameters
+
+AWP2 recorded these details while it put the launch parameters of AWC-AREQ5 L2 and L5 into the adapter
+(`crates/ah-cloud-vm/src/aws_launch_contract.rs`). Like the tags, they apply on an adapter that mints
+sessions; the legacy chain (`legacy-ambient`) is unchanged and applies none of them.
+
+- **Allowlists.** `regions` and `instance_types` are `[cloud.aws.limits] regions` and
+  `[cloud.aws.limits] instance-types` in the host's own configuration (`Configuration.md`), never a
+  workspace's, and a launch cannot override them. A launch whose region or instance type is outside them is
+  refused before any create call (and before any EC2 call), with a diagnostic naming the key to change. The
+  defaults (`[us-east-1]`, `[t3.small, t3.medium]`) are deliberately small: larger types will be wanted, and an
+  operator raises `instance-types` (and adds regions) in the host's configuration. A launch sized by CPU count
+  (`m5.xlarge`, `m5.2xlarge`) is refused under the defaults rather than silently downsized.
+- **Terminate on shutdown.** Every contract launch sets `InstanceInitiatedShutdownBehavior=terminate`,
+  whatever its caller asks. This includes the plain base launch of a starting-point bundle delivery (NSP7),
+  whose builds run over the SSH channel and which without the contract keeps EC2's default (`stop`): under the
+  contract a guest power-off ends that instance too.
+- **Volumes `DeleteOnTermination`.** A contract launch always sends the root volume's mapping
+  (`BlockDeviceMapping.1` on the AMI's `rootDeviceName`, so it describes the image first) with
+  `Ebs.DeleteOnTermination=true`, rather than trusting the AMI's mapping; the network interface a public-IP
+  choice creates carries `DeleteOnTermination=true` as before.
+- **The guest's dead-man.** Every contract launch's user data, on the session image's path, the plain base
+  path and a plain user-data launch alike, carries a cloud-init `bootcmd` (it runs on every boot) that writes
+  the deadline to `/var/lib/ah-deadman/deadline` (when that file is missing or belongs to another instance,
+  as in an image made from an earlier one) and starts a transient unit that powers the machine off once the
+  clock reaches the deadline the file holds, re-reading it every 10 seconds; an unreadable deadline powers it
+  off too. The deadline is the one value the `ah:deadline` tag carries, resolved once per launch. A
+  `#cloud-config` document gains the entry, keeping its other keys (the session image's reader takes
+  `write_files[0].content`); a `#!` script or a `#cloud-boothook` becomes a MIME multi-part document with a
+  `#cloud-config` part; any other user data is refused. The result is held to AWS's 8 KiB in-band limit like
+  every launch document. Because the deadline is kept in one file on the guest, a later extension that keeps
+  an instance alive while work is scheduled could renew it by replacing that file atomically (with the
+  `ah:deadline` tag); nothing renews it today.
+- **The per-run security group.** A contract launch with no configured `security-group-ids` (the contract's
+  `network.mode = default-vpc`) creates its run's own group, `ah-run-<run id>`, in the VPC of the configured
+  subnet (`DescribeSubnets`), else the default VPC, tagged in `CreateSecurityGroup` with the contract's tags,
+  and launches in it alone. It admits TCP 22 from the CIDRs of `[cloud.aws.network] ingress` only (the plain
+  base path is reached over SSH; the session image's guest dials out): empty by default, in which case the
+  group admits nothing and a plain base launch is refused before any AWS call, naming the key; `ah` never
+  guesses the operator's address and refuses a CIDR of prefix 0. Configured `security-group-ids`
+  (`network.mode = given`) are used as they are and no group is created. A retried create of the same launch
+  finds the group by its name and run tag instead of making a second one. A launch that fails after the group
+  was created deletes it again; teardown deletes it once the instance is gone (next section).
+- **One place reports what was created.** The instance, an image and the security group are each created
+  through one path that reports the new id (`AwsEc2Orchestrator::record_created`); the ledger records it
+  there.
+
+## Teardown verification
+
+After a session's instance is terminated, its run's teardown is finished and proven (AWC-AREQ5 L1) by
+`AwsEc2Orchestrator::verify_run_teardown`, under the launch's own session narrowed to the run:
+
+- Each attempt describes every kind by the run tag (`tag:ah:run=<run id>`): instances (one in state
+  `terminated` is gone), volumes, network interfaces, addresses, snapshots and images (`Owner=self`),
+  security groups and key pairs. An attempt that finds nothing proves the teardown.
+- Otherwise, once no instance of the run remains, the run's security groups are deleted (EC2 refuses with
+  `DependencyViolation` while an instance uses one), and the run is described again after a pause that
+  doubles (eight attempts, 2 s doubling to 30 s by default, about two and a half minutes).
+- After the last attempt the report names every remaining resource by kind and id and the last errors, and
+  is logged as an error.
+- The instance's own termination result is reported as it is and recorded first (the lease is marked
+  terminated before the verification runs); a security group that cannot be deleted, or anything else that
+  remains, is reported separately and never turns the instance's teardown into a failure.
+- The session's end status carries the result: the delete operation's result is
+  `{"teardown": {"run", "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`.
 
 ## Reference module decisions
 
@@ -543,6 +608,14 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   (AWP2) and the doctor's report (AWP3) only; in a dedicated account the
   alarms work as described above. Tracked in
   [the limit-alarms issue](../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
+- **Known gap: images and snapshots are outside the ledger** (_the manager,
+  2026-12-05_). The images and snapshots `CreateImage` makes carry the
+  contract's tags from their creation (AWP2), but the per-run ledger does
+  not record them and teardown does not delete them; teardown verification
+  reports them as remaining. Until the reaper and the doctor list and handle
+  `ah:managed` AMIs and snapshots (AWP3), an image a run made outlives the
+  run's teardown and rests on the reaper's deadline alone. Closing it is an
+  entry criterion of the proof run (AWP6).
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition

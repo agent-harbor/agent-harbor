@@ -41,6 +41,13 @@
 //!   ([`AwsEc2Orchestrator::with_deadline`], AWC-AREQ5 L5), and clamps a
 //!   session's lifetime deadline to that cap
 //!   ([`AwsEc2Orchestrator::with_session_deadline`]).
+//! - On such an adapter also applies the contract's launch parameters
+//!   ([`crate::aws_launch_contract`]): the region and instance-type
+//!   allowlists, `InstanceInitiatedShutdownBehavior=terminate` and the
+//!   guest's dead-man in the user data on every launch, and a per-run
+//!   security group admitting the configured ingress only. Every resource it
+//!   creates is reported in one place ([`AwsEc2Orchestrator::record_created`]),
+//!   and teardown is proven by [`crate::aws_teardown`].
 //!
 //! # SDK choice
 //!
@@ -87,6 +94,7 @@ use crate::aws_images::{
     BaseImageRequest, Ec2Image, PLAIN_BASE_OWNER, SessionImageLookup, lookup_base_image_at,
     plain_base_name_prefix, select_plain_base_image_at,
 };
+use crate::aws_launch_contract::{AwsNetwork, INGRESS_PORT, check_allowlists, with_dead_man};
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
 use crate::aws_session::{
@@ -190,6 +198,9 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     // A nested table read by `AwsLimits::from_config_table`
     // (`[cloud.aws.limits]`), not a launch parameter.
     "limits",
+    // A nested table read by `AwsNetwork::from_config_table`
+    // (`[cloud.aws.network]`), not a launch parameter.
+    "network",
 ];
 
 impl AwsLaunchOptions {
@@ -355,6 +366,9 @@ pub struct AwsEc2Config {
     /// among them `limits.max_deadline`
     /// ([`AwsEc2Orchestrator::with_deadline`]).
     pub limits: AwsLimits,
+    /// `[cloud.aws.network]`: what the per-run security group of a contract
+    /// launch admits ([`crate::aws_launch_contract::AwsNetwork`]).
+    pub network: AwsNetwork,
 }
 
 impl Default for AwsEc2Config {
@@ -368,6 +382,7 @@ impl Default for AwsEc2Config {
             credential: AwsCredentialConfig::default(),
             session: None,
             limits: AwsLimits::default(),
+            network: AwsNetwork::default(),
         }
     }
 }
@@ -810,21 +825,232 @@ impl AwsEc2Orchestrator {
     /// a run there, and such an adapter is not contract-conformant
     /// (`legacy-ambient`, AWC-AREQ2).
     fn contract_tags(&self) -> Result<Vec<(String, String)>, VmError> {
+        Ok(self.launch_contract()?.map(|c| c.tags).unwrap_or_default())
+    }
+
+    /// The contract of what this adapter creates next: its tags and the one
+    /// deadline they carry, resolved once ([`Self::resolve_deadline`]) so the
+    /// `ah:deadline` tag and the guest's dead-man
+    /// ([`crate::aws_launch_contract::with_dead_man`]) hold the same value.
+    /// `None` on an adapter that mints no session (the legacy chain and fixed
+    /// credentials), which applies none of the contract.
+    fn launch_contract(&self) -> Result<Option<LaunchContract>, VmError> {
         let Some(minter) = &self.minter else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         self.creds
             .current()
             .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
         let context = minter.context();
         let deadline = self.resolve_deadline(context)?;
-        Ok(contract_tags(
-            &self.config.credential.tag_prefix,
-            &context.run_id,
-            &context.session_id,
-            Some(deadline),
-            minter.principal().as_deref(),
-        ))
+        Ok(Some(LaunchContract {
+            tags: contract_tags(
+                &self.config.credential.tag_prefix,
+                &context.run_id,
+                &context.session_id,
+                Some(deadline),
+                minter.principal().as_deref(),
+            ),
+            deadline,
+        }))
+    }
+
+    /// The run id this adapter's session is narrowed to (the `ah:run` tag's
+    /// value); `None` on an adapter that mints no session.
+    pub fn run_id(&self) -> Option<&str> {
+        self.minter.as_ref().map(|m| m.context().run_id.as_str())
+    }
+
+    /// The contract's tag prefix (`ah:` by default).
+    pub(crate) fn tag_prefix(&self) -> &str {
+        &self.config.credential.tag_prefix
+    }
+
+    /// The one place a resource this adapter created is reported, for every
+    /// kind (the instance, an image, the per-run security group): each create
+    /// goes through [`Self::create_resource`], which calls this once the
+    /// create call has returned the id. AWP2's ledger records the id here.
+    pub(crate) fn record_created(&self, kind: &str, id: &str) {
+        tracing::info!(
+            kind,
+            id,
+            run = self.run_id().unwrap_or(""),
+            "created a resource"
+        );
+    }
+
+    /// A create call: `action` with `params`, the new resource's id read from
+    /// the response by `id_of`, then reported ([`Self::record_created`]).
+    pub(crate) fn create_resource(
+        &self,
+        action: &str,
+        kind: &str,
+        params: Vec<(String, String)>,
+        id_of: impl FnOnce(&str) -> Result<String, VmError>,
+    ) -> Result<String, VmError> {
+        let body = self.call_owned(action, params)?;
+        let id = id_of(&body)?;
+        self.record_created(kind, &id);
+        Ok(id)
+    }
+
+    /// The region this adapter's calls target.
+    pub(crate) fn region(&self) -> Result<String, VmError> {
+        if let Some(region) = &self.region_override {
+            return Ok(region.clone());
+        }
+        Ok(self
+            .creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?
+            .region)
+    }
+
+    /// `call_owned` made visible to the crate's other AWS modules
+    /// ([`crate::aws_teardown`]).
+    pub(crate) fn query(
+        &self,
+        action: &str,
+        params: Vec<(String, String)>,
+    ) -> Result<String, VmError> {
+        self.call_owned(action, params)
+    }
+
+    /// Create the per-run security group of a contract launch, tagged at
+    /// creation with `tags` (AWC-AREQ4), in the VPC of the configured subnet
+    /// (else the default VPC), admitting TCP [`INGRESS_PORT`] from
+    /// `[cloud.aws.network] ingress` only; with no ingress it admits nothing.
+    /// A failed ingress rule deletes the group again and fails the launch.
+    ///
+    /// The group's name is the run's (`ah-run-<run id>`), so a retried create
+    /// of the same launch (the same `ClientToken`) finds the group the first
+    /// attempt made instead of making a second one, and its `RunInstances`
+    /// names the same group, as EC2's idempotency requires.
+    fn create_run_security_group(
+        &self,
+        launch: &AwsLaunchOptions,
+        tags: &[(String, String)],
+    ) -> Result<String, VmError> {
+        let vpc = match &launch.subnet_id {
+            Some(subnet) => Some(self.subnet_vpc(subnet)?),
+            None => None,
+        };
+        let name = format!("ah-run-{}", self.run_id().unwrap_or("run"));
+        let mut params = vec![
+            ("GroupName".to_string(), name.clone()),
+            (
+                "GroupDescription".to_string(),
+                "Agent Harbor per-run security group (AWC-AREQ5)".to_string(),
+            ),
+        ];
+        if let Some(vpc) = vpc {
+            params.push(("VpcId".to_string(), vpc));
+        }
+        let mut group_tags = vec![("Name".to_string(), name.clone())];
+        group_tags.extend(tags.iter().filter(|(k, _)| k != "Name").cloned());
+        push_tag_specification(&mut params, 1, "security-group", &group_tags);
+        let created =
+            self.create_resource("CreateSecurityGroup", "security-group", params, |body| {
+                xml_element_text(body, "groupId").ok_or_else(|| {
+                    VmError::OperationFailed(format!(
+                        "ec2 CreateSecurityGroup returned no groupId: {body}"
+                    ))
+                })
+            });
+        let group = match created {
+            Ok(group) => group,
+            Err(VmError::OperationFailed(m)) if m.contains("InvalidGroup.Duplicate") => {
+                self.existing_run_security_group(&name)?
+            }
+            Err(e) => return Err(e),
+        };
+        if self.config.network.ingress.is_empty() {
+            return Ok(group);
+        }
+        let mut rule = vec![
+            ("GroupId".to_string(), group.clone()),
+            ("IpPermissions.1.IpProtocol".to_string(), "tcp".to_string()),
+            (
+                "IpPermissions.1.FromPort".to_string(),
+                INGRESS_PORT.to_string(),
+            ),
+            (
+                "IpPermissions.1.ToPort".to_string(),
+                INGRESS_PORT.to_string(),
+            ),
+        ];
+        let (mut v4, mut v6) = (0, 0);
+        for cidr in &self.config.network.ingress {
+            if cidr.contains(':') {
+                v6 += 1;
+                rule.push((
+                    format!("IpPermissions.1.Ipv6Ranges.{v6}.CidrIpv6"),
+                    cidr.clone(),
+                ));
+            } else {
+                v4 += 1;
+                rule.push((
+                    format!("IpPermissions.1.IpRanges.{v4}.CidrIp"),
+                    cidr.clone(),
+                ));
+            }
+        }
+        match self.call_owned("AuthorizeSecurityGroupIngress", rule) {
+            Ok(_) => Ok(group),
+            // A retried launch's group already has the rule.
+            Err(VmError::OperationFailed(m)) if m.contains("InvalidPermission.Duplicate") => {
+                Ok(group)
+            }
+            Err(e) => {
+                self.delete_security_group_after_failed_launch(&group);
+                Err(e)
+            }
+        }
+    }
+
+    /// The run's security group named `name` that an earlier attempt of the
+    /// same launch created (found by its name and run tag).
+    fn existing_run_security_group(&self, name: &str) -> Result<String, VmError> {
+        let run = self.run_id().unwrap_or("run").to_string();
+        let body = self.call_owned(
+            "DescribeSecurityGroups",
+            vec![
+                ("Filter.1.Name".to_string(), "group-name".to_string()),
+                ("Filter.1.Value.1".to_string(), name.to_string()),
+                (
+                    "Filter.2.Name".to_string(),
+                    format!("tag:{}run", self.tag_prefix()),
+                ),
+                ("Filter.2.Value.1".to_string(), run),
+            ],
+        )?;
+        xml_element_text(&body, "groupId").ok_or_else(|| {
+            VmError::OperationFailed(format!(
+                "the security group {name} exists but does not carry this run's tag"
+            ))
+        })
+    }
+
+    /// Delete the per-run security group of a launch that failed before its
+    /// instance existed. A failure is logged loudly and left to the teardown's
+    /// verification and the reaper, which find the group by its run tag.
+    fn delete_security_group_after_failed_launch(&self, group: &str) {
+        if let Err(e) = self.call("DeleteSecurityGroup", &[("GroupId", group.to_string())]) {
+            tracing::error!(
+                group,
+                run = self.run_id().unwrap_or(""),
+                error = %e,
+                "the per-run security group of a failed launch could not be deleted"
+            );
+        }
+    }
+
+    /// The VPC of `subnet` (`DescribeSubnets`).
+    fn subnet_vpc(&self, subnet: &str) -> Result<String, VmError> {
+        let body = self.call("DescribeSubnets", &[("SubnetId.1", subnet.to_string())])?;
+        xml_element_text(&body, "vpcId").ok_or_else(|| {
+            VmError::OperationFailed(format!("ec2 DescribeSubnets found no VPC for {subnet}"))
+        })
     }
 
     /// `tags` (the caller's: the lease and labelling tags) followed by
@@ -1284,15 +1510,10 @@ impl VmOrchestrator for AwsEc2Orchestrator {
         if !contract.is_empty() {
             push_tag_specification(&mut params, 2, "snapshot", &tags);
         }
-        let body = self.call_owned("CreateImage", params)?;
-        // Extract the new AMI id.
-        if let Some(start) = body.find("<imageId>") {
-            let after = &body[start + "<imageId>".len()..];
-            if let Some(end) = after.find("</imageId>") {
-                return Ok(after[..end].to_string());
-            }
-        }
-        Ok(image_name.to_string())
+        self.create_resource("CreateImage", "image", params, |body| {
+            // The new AMI id; the name for a canned response without one.
+            Ok(xml_element_text(body, "imageId").unwrap_or_else(|| image_name.to_string()))
+        })
     }
 }
 
@@ -1546,6 +1767,22 @@ impl AwsEc2Orchestrator {
         per_launch: &AwsLaunchOptions,
         terminate_on_guest_shutdown: bool,
     ) -> Result<PlainBaseLaunch, VmError> {
+        // A contract launch's per-run security group admits only the
+        // configured ingress, and a plain base instance is reached over SSH:
+        // with none configured it would be unreachable, so it is refused
+        // before any call. Configured security groups (`network.mode =
+        // given`) are the operator's to open.
+        if self.mints_sessions()
+            && self.config.network.ingress.is_empty()
+            && self.effective_launch_options(per_launch).security_group_ids.is_empty()
+        {
+            return Err(VmError::OperationFailed(
+                "a plain base instance is reached over SSH, but cloud.aws.network.ingress names no \
+                 network to admit; set [cloud.aws.network] ingress (CIDRs) in the host's \
+                 configuration. The launch is refused before any AWS call"
+                    .into(),
+            ));
+        }
         let user_data = plain_base_user_data(access)?;
         let image = self.resolve_plain_base_image(per_launch)?;
         let instance_id = self.run_instances(
@@ -1584,18 +1821,65 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
-        // The contract's tags (AWC-AREQ4), before any EC2 request: the
-        // session they name is minted here.
-        let contract = self.contract_tags()?;
-        let launch = self.config.launch.overlay(per_launch);
+        // The contract's tags (AWC-AREQ4) and deadline, before any EC2
+        // request: the session they name is minted here.
+        let launch_contract = self.launch_contract()?;
+        let contract = launch_contract.as_ref().map(|c| c.tags.clone()).unwrap_or_default();
+        let mut launch = self.config.launch.overlay(per_launch);
         // The per-launch disk size (`VmCreateOptions::disk_gb`) is the
         // root volume's size when the launch options name none.
         let root_volume_size_gb = per_launch
             .root_volume_size_gb
             .or(opts.disk_gb.filter(|gb| *gb > 0))
             .or(self.config.launch.root_volume_size_gb);
-        let needs_block_mapping =
-            root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some();
+        // A contract launch states `DeleteOnTermination` on the root volume
+        // itself (AWC-AREQ5 L2) rather than trusting the AMI's mapping, so it
+        // always sends the mapping, which needs the AMI's root device name.
+        let root_delete_on_termination = launch_contract.is_some();
+        let needs_block_mapping = root_volume_size_gb.is_some()
+            || launch.root_volume_encrypted.is_some()
+            || root_delete_on_termination;
+        // Per-launch choices first (an explicit type, then the CPU-count
+        // heuristic), then the configured type, then the adapter default.
+        let instance_type = if let Some(t) = requested_type
+            .filter(|t| !t.is_empty())
+            .or_else(|| per_launch.instance_type.clone())
+        {
+            t
+        } else if let Some(cpus) = opts.cpus.filter(|c| *c >= 4) {
+            if cpus >= 8 {
+                "m5.2xlarge".to_string()
+            } else {
+                "m5.xlarge".to_string()
+            }
+        } else {
+            self.config
+                .launch
+                .instance_type
+                .clone()
+                .unwrap_or_else(|| self.config.default_instance_type.clone())
+        };
+
+        // The contract's launch parameters (AWC-AREQ5 L2 and L5), before any
+        // other EC2 request: the allowlists; then the guest's dead-man at the
+        // deadline the tags carry, and terminate-on-shutdown, on every
+        // contract launch whatever the caller asked for.
+        let mut user_data_b64 = user_data_b64;
+        let mut terminate_on_guest_shutdown = terminate_on_guest_shutdown;
+        if let Some(contract) = &launch_contract {
+            check_allowlists(&self.config.limits, &self.region()?, &instance_type)
+                .map_err(VmError::OperationFailed)?;
+            let plain = ah_cloud_bootstrap::base64_decode(&user_data_b64)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| {
+                    VmError::OperationFailed("the launch's user data is not UTF-8 text".into())
+                })?;
+            user_data_b64 = ah_cloud_bootstrap::base64_encode(
+                with_dead_man(&plain, contract.deadline)?.as_bytes(),
+            );
+            terminate_on_guest_shutdown = true;
+        }
 
         // 2. Resolve image_ref. An explicit `ami-…` is used verbatim;
         // anything else (the CLI's `default` sentinel or an AH-canonical
@@ -1618,6 +1902,16 @@ impl AwsEc2Orchestrator {
         } else {
             self.resolve_base_image(opts.image, launch.architecture.as_deref())?
         };
+        // An image found without a request (an explicit `ami-…` the launcher
+        // looked up) names no root device; the mapping needs it.
+        let image = if needs_block_mapping && image.root_device_name.is_none() {
+            Ec2Image {
+                root_device_name: self.describe_image(&image.image_id)?.root_device_name,
+                ..image
+            }
+        } else {
+            image
+        };
         let image_id = image.image_id.clone();
 
         // 3. RunInstances.
@@ -1625,26 +1919,6 @@ impl AwsEc2Orchestrator {
             .name
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{}{}", self.config.tag_prefix, uuid::Uuid::new_v4()));
-        // Per-launch choices first (an explicit type, then the CPU-count
-        // heuristic), then the configured type, then the adapter default.
-        let instance_type = if let Some(t) = requested_type
-            .filter(|t| !t.is_empty())
-            .or_else(|| per_launch.instance_type.clone())
-        {
-            t
-        } else if let Some(cpus) = opts.cpus.filter(|c| *c >= 4) {
-            if cpus >= 8 {
-                "m5.2xlarge".to_string()
-            } else {
-                "m5.xlarge".to_string()
-            }
-        } else {
-            self.config
-                .launch
-                .instance_type
-                .clone()
-                .unwrap_or_else(|| self.config.default_instance_type.clone())
-        };
 
         let mut params: Vec<(String, String)> = vec![
             ("ImageId".to_string(), image_id.clone()),
@@ -1682,17 +1956,36 @@ impl AwsEc2Orchestrator {
         if !contract.is_empty() {
             push_tag_specification(&mut params, next, "network-interface", &resource_tags);
         }
+        // The per-run security group (a contract launch with no configured
+        // groups), created last, right before the instance, so a refusal or a
+        // failed lookup above leaves nothing behind.
+        let run_group = if launch_contract.is_some() && launch.security_group_ids.is_empty() {
+            let group = self.create_run_security_group(&launch, &resource_tags)?;
+            launch.security_group_ids = vec![group.clone()];
+            Some(group)
+        } else {
+            None
+        };
         if terminate_on_guest_shutdown {
             params.push((
                 "InstanceInitiatedShutdownBehavior".to_string(),
                 "terminate".to_string(),
             ));
         }
-        params.extend(launch_parameters(
+        match launch_parameters(
             &launch,
             root_volume_size_gb,
+            root_delete_on_termination,
             image.root_device_name.as_deref(),
-        )?);
+        ) {
+            Ok(extra) => params.extend(extra),
+            Err(e) => {
+                if let Some(group) = &run_group {
+                    self.delete_security_group_after_failed_launch(group);
+                }
+                return Err(e);
+            }
+        }
         // M4 §4/§5: AWS's native idempotency. A non-empty ClientToken makes a
         // retried RunInstances with the SAME token a provider no-op (AWS holds
         // it ~24h) — so a duplicate create from a stale shard owner returns the
@@ -1700,19 +1993,23 @@ impl AwsEc2Orchestrator {
         if let Some(token) = idempotency_token.filter(|t| !t.is_empty()) {
             params.push(("ClientToken".to_string(), token.to_string()));
         }
-        let body = self.call_owned("RunInstances", params)?;
-
-        // 4. Extract instance id from the response.
-        let instance_id = match parse_instances(&body) {
-            Ok(instances) if !instances.is_empty() => instances[0].instance_id.clone(),
-            _ => {
-                // Fall back to vm_id for tests where the mock returns a
-                // canned response without `<instanceId>`.
-                let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
-                format!("i-{}", &seed[..8.min(seed.len())])
-            }
-        };
-        Ok(instance_id)
+        let created = self.create_resource("RunInstances", "instance", params, |body| {
+            // 4. Extract instance id from the response.
+            Ok(match parse_instances(body) {
+                Ok(instances) if !instances.is_empty() => instances[0].instance_id.clone(),
+                _ => {
+                    // Fall back to vm_id for tests where the mock returns a
+                    // canned response without `<instanceId>`.
+                    let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
+                    format!("i-{}", &seed[..8.min(seed.len())])
+                }
+            })
+        });
+        if let (Err(_), Some(group)) = (&created, &run_group) {
+            // No instance uses the group: delete it now.
+            self.delete_security_group_after_failed_launch(group);
+        }
+        created
     }
 }
 
@@ -1724,9 +2021,13 @@ impl AwsEc2Orchestrator {
 /// request that specifies a network interface must carry its subnet and
 /// security groups there rather than at the top level, so the two shapes are
 /// exclusive.
+///
+/// `root_delete_on_termination` (every contract launch) states
+/// `Ebs.DeleteOnTermination=true` on the root volume's mapping.
 fn launch_parameters(
     launch: &AwsLaunchOptions,
     root_volume_size_gb: Option<u32>,
+    root_delete_on_termination: bool,
     root_device_name: Option<&str>,
 ) -> Result<Vec<(String, String)>, VmError> {
     let mut params: Vec<(String, String)> = Vec::new();
@@ -1771,11 +2072,14 @@ fn launch_parameters(
             }
         }
     }
-    if root_volume_size_gb.is_some() || launch.root_volume_encrypted.is_some() {
+    if root_volume_size_gb.is_some()
+        || launch.root_volume_encrypted.is_some()
+        || root_delete_on_termination
+    {
         let device = root_device_name.ok_or_else(|| {
             VmError::OperationFailed(
-                "the root volume's size or encryption is set, but DescribeImages reported no \
-                 rootDeviceName for the AMI"
+                "the root volume's size, encryption or deletion on termination is set, but \
+                 DescribeImages reported no rootDeviceName for the AMI"
                     .into(),
             )
         })?;
@@ -1789,6 +2093,12 @@ fn launch_parameters(
                 encrypted.to_string(),
             );
         }
+        if root_delete_on_termination {
+            push(
+                "BlockDeviceMapping.1.Ebs.DeleteOnTermination".into(),
+                "true".into(),
+            );
+        }
     }
     if let Some(required) = launch.require_imdsv2 {
         push("MetadataOptions.HttpEndpoint".into(), "enabled".into());
@@ -1798,6 +2108,25 @@ fn launch_parameters(
         );
     }
     Ok(params)
+}
+
+/// The contract of one launch ([`AwsEc2Orchestrator::launch_contract`]).
+struct LaunchContract {
+    /// The contract's tags (AWC-AREQ4).
+    tags: Vec<(String, String)>,
+    /// The deadline the `ah:deadline` tag carries, which the guest's
+    /// dead-man also powers off at.
+    deadline: DateTime<Utc>,
+}
+
+/// The text of the first element named `name` anywhere in an EC2 response.
+pub(crate) fn xml_element_text(body: &str, name: &str) -> Option<String> {
+    let doc = roxmltree::Document::parse(body.trim()).ok()?;
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == name)
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
 }
 
 /// Launch-specific `RunInstances` inputs (see [`AwsEc2Orchestrator::run_instances`]).

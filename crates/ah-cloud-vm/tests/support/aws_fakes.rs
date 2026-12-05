@@ -571,14 +571,337 @@ fn handle_iam(state: &IamState, req: &CapturedRequest) -> CannedResponse {
     }
 }
 
+/// One resource the fake EC2 holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeResource {
+    /// `instance`, `volume`, `network-interface`, `security-group`, `image`,
+    /// `snapshot`, `address` or `key-pair`.
+    pub kind: String,
+    /// The resource id.
+    pub id: String,
+    /// Its tags.
+    pub tags: BTreeMap<String, String>,
+    /// An instance's state (`running`, `terminated`); empty for the others.
+    pub state: String,
+    /// A security group's name; an instance's or a volume's attachment
+    /// (the instance for a volume or interface, the groups for an instance).
+    pub links: Vec<String>,
+}
+
+/// What the fake EC2 holds, and how it misbehaves on request.
+#[derive(Debug, Default)]
+pub struct Ec2Inventory {
+    /// Every resource, terminated instances included (EC2 shows them for a
+    /// while).
+    pub resources: Vec<FakeResource>,
+    /// Keep an instance's volumes after it is terminated (a volume created
+    /// without `DeleteOnTermination`, or one detached before termination).
+    pub keep_volumes_after_termination: bool,
+    /// Answer every `DeleteSecurityGroup` with `DependencyViolation`.
+    pub refuse_security_group_deletes: bool,
+    next: u32,
+}
+
+impl Ec2Inventory {
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}-0awp2{:04}", self.next)
+    }
+}
+
+/// The `TagSpecification.N` of `form` for `kind`.
+fn tags_for(form: &BTreeMap<String, String>, kind: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for spec in 1.. {
+        let Some(k) = form.get(&format!("TagSpecification.{spec}.ResourceType")) else {
+            break;
+        };
+        if k != kind {
+            continue;
+        }
+        for n in 1.. {
+            let Some(key) = form.get(&format!("TagSpecification.{spec}.Tag.{n}.Key")) else {
+                break;
+            };
+            let value = form
+                .get(&format!("TagSpecification.{spec}.Tag.{n}.Value"))
+                .cloned()
+                .unwrap_or_default();
+            out.insert(key.clone(), value);
+        }
+    }
+    out
+}
+
+/// The `Name.N` values of `form` (`InstanceId.1`, `SecurityGroupId.2`, …).
+fn numbered(form: &BTreeMap<String, String>, name: &str) -> Vec<String> {
+    (1..).map_while(|n| form.get(&format!("{name}.{n}")).cloned()).collect()
+}
+
+/// Whether `resource` matches the `Filter.N` of `form` (`tag:<key>`,
+/// `tag-key`, `group-name`; other filters are not modelled and fail the
+/// request's match).
+fn matches_filters(form: &BTreeMap<String, String>, resource: &FakeResource) -> bool {
+    (1..)
+        .map_while(|n| {
+            let name = form.get(&format!("Filter.{n}.Name"))?;
+            Some((name.clone(), numbered(form, &format!("Filter.{n}.Value"))))
+        })
+        .all(|(name, values)| {
+            if let Some(key) = name.strip_prefix("tag:") {
+                resource.tags.get(key).is_some_and(|v| values.contains(v))
+            } else if name == "tag-key" {
+                values.iter().any(|k| resource.tags.contains_key(k))
+            } else if name == "group-name" {
+                resource.links.first().is_some_and(|n| values.contains(n))
+            } else {
+                false
+            }
+        })
+}
+
+fn tag_set(tags: &BTreeMap<String, String>) -> String {
+    let items: String = tags
+        .iter()
+        .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
+        .collect();
+    format!("<tagSet>{items}</tagSet>")
+}
+
+fn ec2_error(code: &str, message: &str) -> CannedResponse {
+    xml(
+        400,
+        format!(
+            "<Response><Errors><Error><Code>{code}</Code><Message>{message}</Message></Error>\
+             </Errors><RequestID>fake</RequestID></Response>"
+        ),
+    )
+}
+
+fn ec2_ok(action: &str, inner: &str) -> CannedResponse {
+    CannedResponse::ok_xml(format!(
+        "<{action}Response xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">{inner}</{action}Response>"
+    ))
+}
+
+/// Answer one EC2 request against `inv`.
+fn ec2_answer(
+    inv: &mut Ec2Inventory,
+    action: &str,
+    form: &BTreeMap<String, String>,
+) -> CannedResponse {
+    let describe = |inv: &Ec2Inventory, kind: &str, set: &str, id_tag: &str| {
+        let items: String = inv
+            .resources
+            .iter()
+            .filter(|r| r.kind == kind && matches_filters(form, r))
+            .map(|r| {
+                format!(
+                    "<item><{id_tag}>{}</{id_tag}>{}</item>",
+                    r.id,
+                    tag_set(&r.tags)
+                )
+            })
+            .collect();
+        ec2_ok(action, &format!("<{set}>{items}</{set}>"))
+    };
+    let has_tag_filter = (1..)
+        .map_while(|n| form.get(&format!("Filter.{n}.Name")))
+        .any(|n| n.starts_with("tag:"));
+    match action {
+        // The base image the launches resolve (shaped as Canonical's plain
+        // base, so a plain base lookup finds it too), or the image a launch
+        // names (`ImageId.1`), which a contract launch describes for its root
+        // device's name.
+        "DescribeImages" if !has_tag_filter => {
+            let image = form.get("ImageId.1").cloned().unwrap_or_else(|| "ami-0awp1".into());
+            ec2_ok(
+                action,
+                &format!(
+                    "<imagesSet><item><imageId>{image}</imageId><architecture>x86_64</architecture>\
+                     <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
+                     <name>ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261017</name>\
+                     <imageOwnerId>099720109477</imageOwnerId><imageState>available</imageState>\
+                     <creationDate>2026-10-17T00:00:00.000Z</creationDate></item></imagesSet>"
+                ),
+            )
+        }
+        "RunInstances" => {
+            let instance_id = if inv.resources.iter().any(|r| r.kind == "instance") {
+                inv.next_id("i")
+            } else {
+                "i-0awp1launched".to_string()
+            };
+            let mut groups = numbered(form, "SecurityGroupId");
+            groups.extend(numbered(form, "NetworkInterface.1.SecurityGroupId"));
+            let volume = inv.next_id("vol");
+            let interface = inv.next_id("eni");
+            inv.resources.push(FakeResource {
+                kind: "instance".into(),
+                id: instance_id.clone(),
+                tags: tags_for(form, "instance"),
+                state: "running".into(),
+                links: groups,
+            });
+            for (kind, id) in [("volume", volume), ("network-interface", interface)] {
+                inv.resources.push(FakeResource {
+                    kind: kind.into(),
+                    id,
+                    tags: tags_for(form, kind),
+                    state: String::new(),
+                    links: vec![instance_id.clone()],
+                });
+            }
+            ec2_ok(
+                action,
+                &format!(
+                    "<instancesSet><item><instanceId>{instance_id}</instanceId>\
+                     <instanceState><code>0</code><name>pending</name></instanceState></item>\
+                     </instancesSet>"
+                ),
+            )
+        }
+        "CreateImage" => {
+            let snapshot = inv.next_id("snap");
+            for (kind, id) in [
+                ("image", "ami-0awp2created".to_string()),
+                ("snapshot", snapshot),
+            ] {
+                inv.resources.push(FakeResource {
+                    kind: kind.into(),
+                    id,
+                    tags: tags_for(form, kind),
+                    state: String::new(),
+                    links: Vec::new(),
+                });
+            }
+            ec2_ok(action, "<imageId>ami-0awp2created</imageId>")
+        }
+        "DeregisterImage" => {
+            let image = form.get("ImageId").cloned().unwrap_or_default();
+            inv.resources.retain(|r| !(r.kind == "image" && r.id == image));
+            ec2_ok(action, "<return>true</return>")
+        }
+        "CreateSecurityGroup" => {
+            let name = form.get("GroupName").cloned().unwrap_or_default();
+            if inv
+                .resources
+                .iter()
+                .any(|r| r.kind == "security-group" && r.links.first() == Some(&name))
+            {
+                return ec2_error(
+                    "InvalidGroup.Duplicate",
+                    &format!("The security group '{name}' already exists"),
+                );
+            }
+            let id = inv.next_id("sg");
+            inv.resources.push(FakeResource {
+                kind: "security-group".into(),
+                id: id.clone(),
+                tags: tags_for(form, "security-group"),
+                state: String::new(),
+                links: vec![name],
+            });
+            ec2_ok(
+                action,
+                &format!("<return>true</return><groupId>{id}</groupId>"),
+            )
+        }
+        "AuthorizeSecurityGroupIngress" => ec2_ok(action, "<return>true</return>"),
+        "DeleteSecurityGroup" => {
+            let group = form.get("GroupId").cloned().unwrap_or_default();
+            let in_use = inv.resources.iter().any(|r| {
+                r.kind == "instance" && r.state != "terminated" && r.links.contains(&group)
+            });
+            if inv.refuse_security_group_deletes || in_use {
+                return ec2_error(
+                    "DependencyViolation",
+                    &format!("resource {group} has a dependent object"),
+                );
+            }
+            let before = inv.resources.len();
+            inv.resources.retain(|r| !(r.kind == "security-group" && r.id == group));
+            if inv.resources.len() == before {
+                return ec2_error(
+                    "InvalidGroup.NotFound",
+                    &format!("The security group '{group}' does not exist"),
+                );
+            }
+            ec2_ok(action, "<return>true</return>")
+        }
+        "TerminateInstances" => {
+            let ids = numbered(form, "InstanceId");
+            for r in inv.resources.iter_mut() {
+                if r.kind == "instance" && ids.contains(&r.id) {
+                    r.state = "terminated".into();
+                }
+            }
+            let keep_volumes = inv.keep_volumes_after_termination;
+            inv.resources.retain(|r| {
+                let attached = r.links.first().is_some_and(|i| ids.contains(i));
+                !(attached
+                    && (r.kind == "network-interface" || (r.kind == "volume" && !keep_volumes)))
+            });
+            ec2_ok(action, "<instancesSet/>")
+        }
+        "DescribeInstances" => {
+            let ids = numbered(form, "InstanceId");
+            let items: String = inv
+                .resources
+                .iter()
+                .filter(|r| r.kind == "instance")
+                .filter(|r| ids.is_empty() || ids.contains(&r.id))
+                .filter(|r| matches_filters(form, r))
+                .map(|r| {
+                    format!(
+                        "<item><instanceId>{}</instanceId><instanceState><name>{}</name>\
+                         </instanceState>{}</item>",
+                        r.id,
+                        r.state,
+                        tag_set(&r.tags)
+                    )
+                })
+                .collect();
+            ec2_ok(
+                action,
+                &format!(
+                    "<reservationSet><item><instancesSet>{items}</instancesSet></item></reservationSet>"
+                ),
+            )
+        }
+        "DescribeVolumes" => describe(inv, "volume", "volumeSet", "volumeId"),
+        "DescribeNetworkInterfaces" => describe(
+            inv,
+            "network-interface",
+            "networkInterfaceSet",
+            "networkInterfaceId",
+        ),
+        "DescribeAddresses" => describe(inv, "address", "addressesSet", "allocationId"),
+        "DescribeSnapshots" => describe(inv, "snapshot", "snapshotSet", "snapshotId"),
+        "DescribeImages" => describe(inv, "image", "imagesSet", "imageId"),
+        "DescribeSecurityGroups" => describe(inv, "security-group", "securityGroupInfo", "groupId"),
+        "DescribeKeyPairs" => describe(inv, "key-pair", "keySet", "keyPairId"),
+        "DescribeSubnets" => ec2_ok(
+            action,
+            "<subnetSet><item><subnetId>subnet-0awp2</subnetId><vpcId>vpc-0awp2</vpcId></item></subnetSet>",
+        ),
+        _ => ec2_ok(action, "<return>true</return>"),
+    }
+}
+
 /// The fake EC2: records every request and verifies its signature against the
-/// shared key store. Answers `DescribeInstances` with no instances,
-/// `DescribeImages` with one image, `RunInstances` with one instance and
-/// `CreateImage` with one image id.
+/// shared key store. It keeps an inventory ([`Ec2Inventory`]): `RunInstances`
+/// creates an instance with a volume and a network interface, `CreateImage`
+/// an image and a snapshot, `CreateSecurityGroup` a group, each with the tags
+/// of its `TagSpecification`; `TerminateInstances` terminates the instance
+/// and deletes its volume and interface; the `Describe*` calls answer from
+/// the inventory with the request's tag filters applied. `DescribeImages`
+/// without a tag filter answers the one base image the launches resolve.
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
     signers: Arc<Mutex<Vec<Result<String, String>>>>,
+    inventory: Arc<Mutex<Ec2Inventory>>,
 }
 
 impl Ec2Fake {
@@ -586,7 +909,9 @@ impl Ec2Fake {
     pub fn start(keys: KeyStore, events: EventLog) -> Self {
         let server = MockServer::start();
         let signers: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let inventory: Arc<Mutex<Ec2Inventory>> = Arc::default();
         let recorded = signers.clone();
+        let held = inventory.clone();
         let base_url = server.base_url.clone();
         server.route(Method::Post, "/", move |req: &CapturedRequest| {
             let form = parse_form(&req.body);
@@ -597,30 +922,18 @@ impl Ec2Fake {
             if let Err(e) = verified {
                 return error_response(403, "AuthFailure", &e);
             }
-            match action.as_str() {
-                "DescribeImages" => CannedResponse::ok_xml(
-                    "<DescribeImagesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <imagesSet><item><imageId>ami-0awp1</imageId><architecture>x86_64</architecture>\
-                     <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
-                     </item></imagesSet></DescribeImagesResponse>",
-                ),
-                "RunInstances" => CannedResponse::ok_xml(
-                    "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <instancesSet><item><instanceId>i-0awp1launched</instanceId>\
-                     <instanceState><code>0</code><name>pending</name></instanceState></item>\
-                     </instancesSet></RunInstancesResponse>",
-                ),
-                "CreateImage" => CannedResponse::ok_xml(
-                    "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <imageId>ami-0awp2created</imageId></CreateImageResponse>",
-                ),
-                _ => CannedResponse::ok_xml(
-                    "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <reservationSet/></DescribeInstancesResponse>",
-                ),
-            }
+            ec2_answer(&mut held.lock().unwrap(), &action, &form)
         });
-        Self { server, signers }
+        Self {
+            server,
+            signers,
+            inventory,
+        }
+    }
+
+    /// Change or read the inventory.
+    pub fn with_inventory<T>(&self, f: impl FnOnce(&mut Ec2Inventory) -> T) -> T {
+        f(&mut self.inventory.lock().unwrap())
     }
 
     /// The endpoint URL.

@@ -890,6 +890,7 @@ async fn process_delete(
     let vm_for_blocking = vm_id.clone();
     let lease_for_blocking = lease_id.clone();
     let session_id = lease.session_id.clone();
+    let teardown_session = lease.session_id.clone();
     let confirmed = tokio::task::spawn_blocking(move || -> Result<bool, VmError> {
         // An AWS teardown is part of its launch: it runs under the launch's
         // own session, narrowed to the launch's run (AWC-AREQ2).
@@ -918,8 +919,29 @@ async fn process_delete(
     match confirmed {
         Ok(true) => {
             let _ = store.mark_terminated(&lease_id, true).await;
+            // AWC-AREQ5 L1: the run's teardown is finished and proven after
+            // the instance's termination, which is recorded first and as it
+            // is; what remains is reported in the op's result, apart from it.
+            let teardown = {
+                let lease_id = lease_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    aws_teardown_result(
+                        adapter.as_ref(),
+                        &lease_id,
+                        teardown_session.as_deref(),
+                        &ah_cloud_vm::aws_teardown::TeardownPolicy::default(),
+                    )
+                })
+                .await
+                .unwrap_or(None)
+            };
             let _ = ops
-                .mark_succeeded(&op.operation_id, Some(&vm_id), None, Some(worker_node))
+                .mark_succeeded(
+                    &op.operation_id,
+                    Some(&vm_id),
+                    teardown.as_deref(),
+                    Some(worker_node),
+                )
                 .await;
         }
         Ok(false) => {
@@ -939,6 +961,35 @@ async fn process_delete(
             let _ = ops.requeue(&op.operation_id, 15, Some(worker_node)).await;
         }
     }
+}
+
+/// The teardown verification of an AWS session's run
+/// ([`ah_cloud_vm::aws::AwsEc2Orchestrator::verify_run_teardown`]), as the
+/// delete op's result: `{"teardown": {"run", "verified", "attempts",
+/// "remaining": [{"kind", "id"}], "errors"}}`. Runs under the launch's own
+/// session, narrowed to the run, as the termination does. `None` for another
+/// substrate and for the legacy chain, which names no run. A run whose
+/// adapter cannot be built is reported unverified with the error. Blocking:
+/// it describes the account and pauses between attempts.
+fn aws_teardown_result(
+    adapter: &dyn CloudOrchestrator,
+    lease_id: &str,
+    session_id: Option<&str>,
+    policy: &ah_cloud_vm::aws_teardown::TeardownPolicy,
+) -> Option<String> {
+    let aws = adapter.as_aws_ec2()?;
+    let report = match aws_adapter_for_launch(aws, lease_id, session_id, None) {
+        Ok(Some(launch)) => serde_json::to_value(launch.verify_run_teardown(policy)?).ok()?,
+        Ok(None) => return None,
+        Err(e) => {
+            tracing::error!(run = lease_id, error = %e, "the run's teardown could not be verified");
+            serde_json::json!({
+                "run": lease_id, "verified": false, "attempts": 0,
+                "remaining": [], "errors": [e.to_string()],
+            })
+        }
+    };
+    Some(serde_json::json!({ "teardown": report }).to_string())
 }
 
 /// M10: reconstruct the always-on tenant-labeling tags from the isolation
@@ -1244,7 +1295,7 @@ mod tests {
 
     use super::{
         Arc, BTreeMap, CloudOrchestrator, CreateOutcome, PreparedCreate, aws_adapter_for_launch,
-        build_bootstrap_payload, parse_launch_deadline, vm_name_for_lease,
+        aws_teardown_result, build_bootstrap_payload, parse_launch_deadline, vm_name_for_lease,
     };
     use ah_local_db::{DesiredState, InstanceLease, LeaseKind, LeaseState};
 
@@ -1566,7 +1617,21 @@ mod tests {
         });
         let ec2 = MockServer::start();
         ec2.route(Method::Post, "/", |req| {
-            if String::from_utf8_lossy(&req.body).contains("Action=RunInstances") {
+            let body = String::from_utf8_lossy(&req.body);
+            // A contract launch describes its image for the root device and
+            // creates its run's security group first (AWP2).
+            if body.contains("Action=DescribeImages") {
+                CannedResponse::ok_xml(
+                    "<DescribeImagesResponse><imagesSet><item><imageId>ami-0clamp</imageId>\
+                     <rootDeviceName>/dev/xvda</rootDeviceName></item></imagesSet>\
+                     </DescribeImagesResponse>",
+                )
+            } else if body.contains("Action=CreateSecurityGroup") {
+                CannedResponse::ok_xml(
+                    "<CreateSecurityGroupResponse><groupId>sg-0clamped</groupId>\
+                     </CreateSecurityGroupResponse>",
+                )
+            } else if body.contains("Action=RunInstances") {
                 CannedResponse::ok_xml(
                     "<RunInstancesResponse><instancesSet><item>\
                      <instanceId>i-0clamped</instanceId>\
@@ -1720,5 +1785,133 @@ mod tests {
             1,
             "no clamp for a lifetime under the cap"
         );
+    }
+
+    /// AWP2 teardown verification: the delete op's result (the session's end
+    /// status) carries the run's verification. Through the worker's own
+    /// helper over a minted-session adapter against a recording EC2 whose
+    /// `DescribeVolumes` by the run tag returns a volume, the result names it
+    /// unverified; with nothing remaining it is verified. Negative control:
+    /// a legacy adapter (no run) gives no result. Vacuity guard: the
+    /// describes the endpoint recorded are filtered by the lease's run tag.
+    ///
+    /// Mocks: STS and EC2 are recording `MockServer`s (AWS has no local
+    /// mode); the adapter, the narrowing and the verification are the
+    /// production code (their own tests are in
+    /// `crates/ah-cloud-vm/tests/aws_awp2_teardown.rs`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aws_delete_result_carries_the_run_teardown_verification() {
+        use ah_cloud_vm::aws::{AwsCredentials, AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+        use ah_cloud_vm::aws_session::{
+            AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+        };
+        use ah_cloud_vm::aws_teardown::TeardownPolicy;
+        use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let token_file = temp.path().join("oidc-token");
+        std::fs::write(&token_file, "worker-oidc-token").unwrap();
+        let sts = MockServer::start();
+        sts.route(Method::Post, "/", |_| {
+            CannedResponse::ok_xml(format!(
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+                 <Credentials><AccessKeyId>ASIATEARDOWN0000001</AccessKeyId>\
+                 <SecretAccessKey>teardown-secret</SecretAccessKey>\
+                 <SessionToken>teardown-token</SessionToken>\
+                 <Expiration>{}</Expiration></Credentials>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ))
+        });
+        let leaking = Arc::new(AtomicBool::new(true));
+        let ec2 = MockServer::start();
+        let leak = leaking.clone();
+        ec2.route(Method::Post, "/", move |req| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("Action=DescribeVolumes") && leak.load(Ordering::SeqCst) {
+                CannedResponse::ok_xml(
+                    "<DescribeVolumesResponse><volumeSet><item><volumeId>vol-0kept</volumeId>\
+                     </item></volumeSet></DescribeVolumesResponse>",
+                )
+            } else {
+                CannedResponse::ok_xml("<Response/>")
+            }
+        });
+        let (sts_url, ec2_url) = (sts.base_url.clone(), ec2.base_url.clone());
+        let policy = TeardownPolicy {
+            attempts: 2,
+            first_backoff: std::time::Duration::from_millis(5),
+            max_backoff: std::time::Duration::from_millis(5),
+        };
+        let results = tokio::task::spawn_blocking(move || {
+            let shared = AwsEc2Orchestrator::from_session_credentials(
+                AwsEnvironment {
+                    endpoint_sts: Some(sts_url),
+                    region: Some("us-east-1".to_string()),
+                    ..AwsEnvironment::default()
+                },
+                AwsEc2Config {
+                    endpoint_override: Some(ec2_url.clone()),
+                    credential: AwsCredentialConfig {
+                        selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
+                        role_arn: Some("arn:aws:iam::123456789012:role/ah-provisioner".to_string()),
+                        web_identity: WebIdentityConfig {
+                            token_file: Some(token_file),
+                            role_arn: None,
+                        },
+                        ..AwsCredentialConfig::default()
+                    },
+                    ..AwsEc2Config::default()
+                },
+                None,
+            )
+            .expect("the shared adapter");
+            let leaked = aws_teardown_result(&shared, "lease-td", Some("sess-td"), &policy);
+            leaking.store(false, Ordering::SeqCst);
+            let clean = aws_teardown_result(&shared, "lease-td", Some("sess-td"), &policy);
+            let legacy = AwsEc2Orchestrator::new(
+                AwsCredentials {
+                    access_key_id: "AKIALEGACY0000000001".to_string(),
+                    secret_access_key: "legacy-secret".to_string(),
+                    session_token: None,
+                    region: "us-east-1".to_string(),
+                    expiration: None,
+                },
+                AwsEc2Config {
+                    endpoint_override: Some(ec2_url),
+                    ..AwsEc2Config::default()
+                },
+            )
+            .unwrap();
+            let none = aws_teardown_result(&legacy, "lease-td", None, &policy);
+            (leaked, clean, none)
+        })
+        .await
+        .unwrap();
+        let (leaked, clean, none) = results;
+        let leaked: serde_json::Value = serde_json::from_str(&leaked.expect("a result")).unwrap();
+        assert_eq!(leaked["teardown"]["run"], "lease-td");
+        assert_eq!(leaked["teardown"]["verified"], false);
+        assert_eq!(leaked["teardown"]["remaining"][0]["kind"], "volume");
+        assert_eq!(leaked["teardown"]["remaining"][0]["id"], "vol-0kept");
+        let clean: serde_json::Value = serde_json::from_str(&clean.expect("a result")).unwrap();
+        assert_eq!(clean["teardown"]["verified"], true, "{clean}");
+        assert!(none.is_none(), "the legacy chain names no run");
+        let describes: Vec<String> = ec2
+            .captured()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).to_string())
+            .filter(|b| b.contains("Action=Describe"))
+            .collect();
+        assert!(!describes.is_empty());
+        for body in &describes {
+            assert!(
+                body.contains("Filter.1.Name=tag%3Aah%3Arun")
+                    && body.contains("Filter.1.Value.1=lease-td"),
+                "{body}"
+            );
+        }
     }
 }

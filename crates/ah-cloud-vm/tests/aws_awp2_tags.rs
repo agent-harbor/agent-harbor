@@ -101,6 +101,9 @@ fn created_types(action: &str) -> BTreeSet<&'static str> {
     match action {
         "RunInstances" => ["instance", "volume", "network-interface"].into(),
         "CreateImage" => ["image", "snapshot"].into(),
+        // The per-run security group of a contract launch with no configured
+        // groups (AWP2's launch parameters).
+        "CreateSecurityGroup" => ["security-group"].into(),
         other => panic!("the adapter made an unexpected create call {other}"),
     }
 }
@@ -423,7 +426,13 @@ fn aws_adapter_tags_every_created_resource_at_creation() {
         1,
         "{actions:?}"
     );
-    assert_eq!(walked, 3);
+    // Two launches, each with its per-run security group, and the image.
+    assert_eq!(walked, 5);
+    assert_eq!(
+        actions.iter().filter(|a| *a == "CreateSecurityGroup").count(),
+        2,
+        "{actions:?}"
+    );
     // Tags are set in the create calls only, never afterwards.
     assert!(
         !actions.iter().any(|a| a == "CreateTags"),
@@ -504,7 +513,10 @@ fn aws_launch_refuses_a_deadline_beyond_the_cap() {
     let at_cap = requested_at + cap;
     let (outcome, creates, _, _, deadlines) = try_launch(at_cap, requested_at);
     outcome.expect("a deadline exactly at the cap proceeds");
-    assert_eq!(creates, 1, "the proceeding launch made its create call");
+    assert_eq!(
+        creates, 2,
+        "the proceeding launch made its create calls (its security group and instance)"
+    );
     assert!(!deadlines.is_empty());
     assert!(
         deadlines.iter().all(|d| d.as_deref() == Some(deadline_tag(at_cap).as_str())),
@@ -515,7 +527,7 @@ fn aws_launch_refuses_a_deadline_beyond_the_cap() {
     let (outcome, creates, _, _, _) =
         try_launch(at_cap - chrono::Duration::seconds(1), requested_at);
     outcome.expect("one second inside the cap proceeds");
-    assert_eq!(creates, 1);
+    assert_eq!(creates, 2);
 
     // The cap counts from the request, not from when the adapter was built:
     // a deadline over the cap of the adapter's construction time but inside
@@ -523,7 +535,7 @@ fn aws_launch_refuses_a_deadline_beyond_the_cap() {
     let later = requested_at + chrono::Duration::minutes(30);
     let (outcome, creates, _, _, _) = try_launch(later + cap, later);
     outcome.expect("the cap is counted from the request");
-    assert_eq!(creates, 1);
+    assert_eq!(creates, 2);
 
     // The production entry point counts from now.
     let refused = shared
@@ -535,6 +547,7 @@ fn aws_launch_refuses_a_deadline_beyond_the_cap() {
     // A configured `limits.max_deadline` replaces the default.
     let tight = world.shared_adapter(AwsLimits {
         max_deadline: Duration::from_secs(30 * 60),
+        ..AwsLimits::default()
     });
     let ec2_before = world.ec2.requests().len();
     let err = tight
@@ -606,13 +619,13 @@ fn aws_launch_without_a_deadline_takes_the_cap_as_its_deadline() {
         let after = Utc::now();
         log.line(format!("{lease}: {vm}; log:\n{text}"));
         let deadlines = create_deadlines(&world.ec2, ec2_before);
-        // Vacuity guard: the endpoint recorded the launch's two creates, and
-        // every resource type of them was walked.
-        assert_eq!(world.create_calls() - creates_before, 2);
+        // Vacuity guard: the endpoint recorded the launch's three creates,
+        // and every resource type of them was walked.
+        assert_eq!(world.create_calls() - creates_before, 3);
         assert_eq!(
             deadlines.len(),
-            5,
-            "instance, volume, interface, image, snapshot"
+            6,
+            "security group, instance, volume, interface, image, snapshot"
         );
         let tag = deadlines[0].clone().expect("the create carries ah:deadline");
         assert!(
@@ -651,6 +664,7 @@ fn aws_launch_without_a_deadline_takes_the_cap_as_its_deadline() {
     let tight_span = launch_without_deadline(
         AwsLimits {
             max_deadline: Duration::from_secs(30 * 60),
+            ..AwsLimits::default()
         },
         "lease-awp2-default-2",
     );
@@ -674,7 +688,11 @@ fn aws_launch_without_a_deadline_takes_the_cap_as_its_deadline() {
             .expect("the launch proceeds")
     });
     let deadlines = create_deadlines(&world.ec2, ec2_before);
-    assert_eq!(deadlines.len(), 3, "instance, volume, interface");
+    assert_eq!(
+        deadlines.len(),
+        4,
+        "security group, instance, volume, interface"
+    );
     assert!(
         deadlines.iter().all(|d| d.as_deref() == Some(deadline_tag(wanted).as_str())),
         "{deadlines:?}"
