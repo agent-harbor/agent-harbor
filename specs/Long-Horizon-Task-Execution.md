@@ -150,7 +150,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 | `planning`       | Creates plan.org file for planning strategy                  |
 | `research`       | Conducts web research for novel tasks                        |
 | `implementation` | Primary coding agent executing milestone work                |
-| `coordinator`    | Detects abandonment and selects reviewers                    |
+| `auditor`        | Detects abandonment and selects reviewers                    |
 | `reviewer`       | Specialized review agent (security, test integrity, etc.)    |
 | `supervisor`     | Merges fixes, verifies integrity, decides next step          |
 
@@ -325,7 +325,7 @@ See [Feature-Catalog.md](../ah-lib/specs/Feature-Catalog.md) for the complete fe
 
 #### Research & Feature Discovery Prompts
 
-The following prompts are used by the loop driver during the research and feature discovery phases. Like the coordinator, reviewer, and supervisor prompts, they are structured for LLM API cache efficiency — static framework content first, task-specific content last.
+The following prompts are used by the loop driver during the research and feature discovery phases. Like the auditor, reviewer, and supervisor prompts, they are structured for LLM API cache efficiency — static framework content first, task-specific content last.
 
 ##### Broad Feature Discovery Prompt (Phase 1)
 
@@ -730,7 +730,7 @@ Reference feature IDs in the `:features:` property.
 +-------------------v---------------------+
 | Main Execution Loop |
 | ┌──────────────────────────────────┐ |
-| │ Implementation → Coordinator → │ |
+| │ Implementation → Auditor → │ |
 | │ Reviews → Supervisor (iterate) │ |
 | └──────────────────────────────────┘ |
 +-------------------+---------------------+
@@ -812,7 +812,7 @@ For complex tasks requiring structured development with milestones and iterative
 **Characteristics:**
 
 - Creates a plan.org file with milestones, deliverables, and verification criteria
-- Full loop execution (implementation → coordinator → reviews → supervisor) via the
+- Full loop execution (implementation → auditor → reviews → supervisor) via the
   `ah implement` milestone-execution engine
 - Multiple iterations until all milestones complete
 - Progress tracked via milestone file updates
@@ -1197,7 +1197,7 @@ the REST task-launch API (see [CLI.md](CLI.md)). The available inner loops:
   loop keeps working until it is genuinely done rather than handing a rough first
   pass upward. **Review is not the inner loop's job** — it drives implementation
   only. When the inner loop reports the milestone done, the **Axis-A outer loop**
-  reviews it (coordinator + reviewers) and runs the `ah milestone complete` gate,
+  reviews it (auditor + reviewers) and runs the `ah milestone complete` gate,
   which is what actually flips `:status:` to `completed`; a failed review sends the
   milestone back to the inner loop with the findings.
 - **rigid curated-backlog loop** — the same "milestone file is the backlog" engine
@@ -1449,9 +1449,9 @@ The long-horizon execution loop is driven by a simple state machine that launche
                                     │
                                     ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│  STEP 2: Prepare Workspace, Then Launch Coordinator Review Agent        │
+│  STEP 2: Prepare Workspace, Then Launch Auditor Review Agent            │
 │                                                                         │
-│  The coordinator examines the implementation agent's changes and logs   │
+│  The auditor examines the implementation agent's changes and logs       │
 │  to determine:                                                          │
 │    a) Whether abandonment occurred (agent deviated due to blockers)     │
 │    b) Which review agents should be invoked for this milestone          │
@@ -1522,7 +1522,7 @@ Its output is a small Markdown file at `<workspace>/.ah/learned-context.md` with
 
 **Token-economics constraint:** the Synthesizer's prompt explicitly demands citations over paraphrase. Each Recent entry must reference commit SHAs and file paths; future implementation agents `git show` those SHAs as input tokens (often cached) rather than reading paraphrased prose embedded in the prompt as output tokens.
 
-**Injection point:** the implementation, coordinator, supervisor, and review prompts each render a `[STATIC base] [STATIC learned-context-as-of-last-milestone] [DYNAMIC current task]` cache layout. The learned-context block sits between the framework's static base (cached across all sessions) and the dynamic per-milestone content (charged at full rate). It is therefore static for the duration of one milestone — the cache is invalidated only at the milestone boundary when the Synthesizer rewrites the file.
+**Injection point:** the implementation, auditor, supervisor, and review prompts each render a `[STATIC base] [STATIC learned-context-as-of-last-milestone] [DYNAMIC current task]` cache layout. The learned-context block sits between the framework's static base (cached across all sessions) and the dynamic per-milestone content (charged at full rate). It is therefore static for the duration of one milestone — the cache is invalidated only at the milestone boundary when the Synthesizer rewrites the file.
 
 **Pruning policy:** the Synthesizer is responsible for keeping `.ah/learned-context.md` under a configurable size cap (default 10k tokens). When the cap is approached, the Synthesizer compresses older Recent entries to Archive form and drops Archive entries that no longer cite live commits. Because the Synthesizer is itself an LLM session, it can apply judgment about which entries are still load-bearing for the campaign — not just oldest-first eviction.
 
@@ -1881,7 +1881,7 @@ Example conversations:
 ### 2. PLANNING
 Complex tasks requiring structured development with milestones.
 - Creates a plan.org file with milestones, deliverables, verification criteria
-- Full loop execution (implementation → coordinator → reviews → supervisor)
+- Full loop execution (implementation → auditor → reviews → supervisor)
 - Multiple iterations until all milestones complete
 
 Example tasks:
@@ -2023,7 +2023,7 @@ The loop driver monitors the ACP session for completion signals:
 2. **Session End**: Agent terminates normally (exit code 0)
 3. **Implicit Idle**: Agent produces no tool calls for a configured duration (with anti-halting measures having been attempted)
 
-Upon detecting completion, the loop driver proceeds to Step 2 (Coordinator).
+Upon detecting completion, the loop driver proceeds to Step 2 (Auditor).
 
 ## Manager Agent (Step 4)
 
@@ -2049,16 +2049,16 @@ The Manager Agent's lifecycle is:
    - **Stop Development**: If insurmountable blockers are encountered
 6. **Terminate**: The supervisor session ends. The loop driver reads its decision and proceeds accordingly.
 
-### Coordinator Review Agent (Step 2)
+### Auditor Review Agent (Step 2)
 
-The coordinator review agent is the first agent launched after the implementation agent completes. Its dual responsibility is to:
+The auditor review agent is the first agent launched after the implementation agent completes. Its dual responsibility is to:
 
 1. **Detect abandonment**: Determine if the implementation agent deviated from the plan due to technical blockers (in which case, research intervention is needed)
 2. **Select reviewers**: If no abandonment, decide which specialized review agents should examine the changes
 
 This two-in-one design avoids launching expensive review loops when the implementation work needs research intervention first.
 
-### Coordinator Prompt
+### Auditor Prompt
 
 ```text
 Your role is Senior Engineering Manager
@@ -2129,17 +2129,17 @@ If abandonment is detected:
 3. It creates a **forked session** via the REST API (using `POST /api/v1/sessions` with `from_snapshot` parameter) from the "best moment" (the branch point) where the implementation agent took a wrong turn.
 4. It injects targeted, helpful instructions to unstuck the agent.
 
-### Coordinator Decision Flow (Step 2)
+### Auditor Decision Flow (Step 2)
 
-The Coordinator examines the implementation agent's work and decides the next action:
+The Auditor examines the implementation agent's work and decides the next action:
 
 ```mermaid
 flowchart TD
-    start[Coordinator Launch] --> analyze[Analyze Changes & Logs]
+    start[Auditor Launch] --> analyze[Analyze Changes & Logs]
     analyze --> abandonment{Abandonment Detected?}
 
     abandonment -->|Yes| research[Output: deliver-expert-help]
-    research --> done_coord[Coordinator Done]
+    research --> done_coord[Auditor Done]
 
     abandonment -->|No| select[Select Reviewers]
     select --> output[Output: request-reviews]
@@ -2294,7 +2294,7 @@ Produce a JSON object in `/tmp/supervisor_decision.json`.
 
 ## Automated Code Review (Step 3)
 
-After the Coordinator (Step 2) determines which reviewers are needed, the loop driver launches those review agents. Each agent focuses on a specific quality aspect. Crucially, following the **"Fix, Don't Just Complain"** philosophy, reviewers are expected to **confirm findings** (e.g., by creating a reproduction test case) and **implement fixes** directly in their workspace. They report back with the specific improvements made.
+After the Auditor (Step 2) determines which reviewers are needed, the loop driver launches those review agents. Each agent focuses on a specific quality aspect. Crucially, following the **"Fix, Don't Just Complain"** philosophy, reviewers are expected to **confirm findings** (e.g., by creating a reproduction test case) and **implement fixes** directly in their workspace. They report back with the specific improvements made.
 
 ### Review Concurrency
 
@@ -2412,7 +2412,7 @@ While the Team Lead orchestrates the process, the system enforces a final integr
 
 ### Process Meta-Reviewer (Per-Milestone Self-Critique)
 
-In addition to the code-focused reviewers above, the Coordinator may invoke a **Process Meta-Reviewer** that critiques _how the milestone was executed_, not the code itself. The meta-reviewer's outputs feed `.ah/process-observations.md`, which the Synthesizer (Learned-Context Supplement above) consumes when building cross-milestone memory.
+In addition to the code-focused reviewers above, the Auditor may invoke a **Process Meta-Reviewer** that critiques _how the milestone was executed_, not the code itself. The meta-reviewer's outputs feed `.ah/process-observations.md`, which the Synthesizer (Learned-Context Supplement above) consumes when building cross-milestone memory.
 
 **Cache-friendly invocation pattern:** instead of spawning a fresh agent that has to re-read the milestone's transcripts and prompts, the meta-reviewer is invoked as a **follow-up message appended to the existing implementation session**. From ACP's perspective the implementation session has already exited; the meta-review reuses the session's transcript via cached prompt prefix and asks the agent to critique its own work. This saves the cost of re-uploading the transcript to a fresh agent and is the dominant cost-saving for this reviewer type — full-transcript re-reads would otherwise dwarf the value the meta-reviewer adds.
 
@@ -2883,7 +2883,7 @@ The `ah long-horizon run` command:
 The initial Rust loop driver POC (v1) has the following limitations:
 
 - **No Start-Up Agent**: Tasks go directly to implementation without strategy selection.
-- **No Research Agent**: The coordinator will detect abandonment but cannot invoke external research. Instead, it will flag the situation for human intervention.
+- **No Research Agent**: The auditor will detect abandonment but cannot invoke external research. Instead, it will flag the situation for human intervention.
 - **Limited review fan-out**: Workspace-isolated concurrent reviews require an
   available isolation provider; otherwise the POC defaults to one in-place
   reviewer unless the operator explicitly overrides the job count.

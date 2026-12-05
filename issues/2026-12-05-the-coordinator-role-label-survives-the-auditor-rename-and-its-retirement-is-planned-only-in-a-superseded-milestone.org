@@ -1,0 +1,120 @@
+#+TITLE: The =coordinator= role label survives the Auditor rename, and its retirement is planned only in a superseded milestone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 69f3f2d870
+  :area: ah-lib/roles/auditor/full-prompt.md, ah-lib/loops/milestone-execution.ts, packages/loop-driver, crates/ah-rest-api-contract/src/workflow.rs (SUB_SESSION_ROLES), crates/ah-rest-server/src/handlers/sdk.rs, crates/ah-cli/src/review/resolver.rs, crates/llm-api-proxy/src/scenario/mod.rs, js-libs/sdk/src/index.ts (SubSessionRole)
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of the cov-agent-harbor-ah-lib-roles cluster, batch u012), checked 2026-12-05
+  :END:
+
+* Observed
+
+  The role that checks deliverables against evidence and selects reviewers
+  is the Auditor. =specs/Glossary.md= § "Auditor": "*Code*: =auditor=
+  session role; prompt at =ah-lib/roles/auditor/lite-prompt.md=;
+  configured under =[prompts.roles.auditor]=." =ah-lib/roles/README.md=
+  § "Roles" lists =auditor=, and
+  =crates/ah-prompt-assembly/src/role.rs= =BUILT_IN_ROLES= carries
+  =auditor= and no =coordinator=.
+
+  The Auditor's own full-tier prompt still names itself after the old
+  role. =ah-lib/roles/auditor/full-prompt.md= opens "# Agent Harbor
+  Coordinator — Full System Prompt" and "You are an expert autonomous
+  software coordinator", while its lite tier says "You are operating as
+  the *Auditor Agent*". The loop, the SDK, the server's sub-session role
+  check, =ah review='s resolver and the proxy's role detection still launch
+  or accept =coordinator= (search under * Evidence). No prompt resolves for
+  that label, and =specs/Coordinator-Agent.md= § "The name, and the role
+  that used to hold it" requires that "the label is retired: the
+  coordination phase and the reviewer-selection step launch =auditor=, the
+  review conflict-resolution step launches =implementation= ... and the
+  server refuses =coordinator= as a sub-session role".
+
+  The only plan for that work is a deliverable of EP12 in
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= ("Retire the
+  =coordinator= sub-session role label before the role gets a prompt"),
+  with its test =e2e_coordinator_role_label_retired=. EP12 is
+  =:status: superseded= (by the fleet manager, FM3), so no live plan
+  carries the retirement.
+
+* Expected
+
+  =specs/Glossary.md= § "Auditor" and =specs/Coordinator-Agent.md= § "The
+  name, and the role that used to hold it": every session that audits an
+  implementation pass or selects reviewers starts as =auditor=, both tiers
+  of its prompt call it the Auditor, the review conflict-resolution
+  sub-session starts as =implementation=, and no route accepts
+  =coordinator= as a sub-session role.
+  =specs/Long-Horizon-Task-Execution.md= § "Session Roles (Loop Driver
+  Concept)" lists =auditor=.
+
+* Evidence
+
+  Measured by a search over the code at agent-harbor =69f3f2d870= (branch
+  =agents=), tests and goldens excluded:
+
+  #+begin_example
+  $ git grep -n -e "role: 'coordinator'" -e '"coordinator",' \
+      -e 'role: Some("coordinator"' -e '"role": "coordinator"' \
+      -e 'You are a Coordinator Agent' -e '^# Agent Harbor Coordinator' \
+      -e "| 'coordinator'" -- ah-lib crates packages js-libs \
+      ':(exclude,glob)**/tests/**' ':(exclude,glob)**/*.golden'
+  ah-lib/loops/milestone-execution.ts:706:        role: 'coordinator',
+  ah-lib/roles/auditor/full-prompt.md:1:# Agent Harbor Coordinator — Full System Prompt
+  crates/ah-cli/src/review/resolver.rs:207:                    "role": "coordinator",
+  crates/ah-local-db/src/fork_sessions.rs:144:            role: Some("coordinator".to_string()),
+  crates/ah-rest-api-contract/src/workflow.rs:88:    "coordinator",
+  crates/ah-rest-server/src/handlers/sdk.rs:5587:            "coordinator",
+  crates/llm-api-proxy/src/scenario/mod.rs:2676:                ("coordinator", "You are a Coordinator Agent"),
+  js-libs/sdk/src/index.ts:92:  | 'coordinator'
+  packages/loop-driver/src/prompts/coordinator-prompt.ts:94:You are a Coordinator Agent in a long-horizon task execution system. Your role is to
+  packages/loop-driver/src/strategies/planning.ts:1417:      role: 'coordinator',
+  packages/loop-driver/src/strategies/planning.ts:1445:      role: 'coordinator',
+  packages/loop-driver/src/strategies/planning.ts:1457:        role: 'coordinator',
+  packages/workspace-manager-harness/src/harness-types.ts:60:  role?: 'implementation' | 'coordinator' | 'reviewer' | 'supervisor' | 'startup' | undefin
+  $ grep -n -A2 '^\*\* EP12' milestones/2026-10-06-Enabled-Practices.milestones.org
+  1187:** EP12: The Coordinator
+  1188-   :PROPERTIES:
+  1189-   :status: superseded
+  #+end_example
+
+  The full-tier prompt is also frozen in three goldens
+  (=crates/ah-cli/tests/golden/enabled-practices-ep2/{default,none,practices}/auditor-full.golden=),
+  which follow the prompt when it changes. The fixture
+  =crates/ah-cli/tests/fixtures/enabled-practices-ep3/pre-extraction/= is a
+  snapshot of the library before extraction and does not.
+
+  The finding as reviewed also said that the role fragment's "six roles
+  times two tiers is twelve prompts" disagreed with five role
+  directories. That part does not hold: =ah-lib/roles/= has six role
+  directories (=auditor=, =implementation=, =planning=, =research=,
+  =reviewer=, =supervisor=), each with both tiers.
+
+  Searched =issues/= (=grep -il= for =SubSessionRole=, =role label=,
+  =auditor=) and its history (=git log -i -S= over =issues/= and
+  =milestones/= for =SubSessionRole= and ="role: 'coordinator'"=): no
+  record of this.
+
+* Related
+
+  - =milestones/2026-10-06-Enabled-Practices.milestones.org= EP12 (the
+    superseded plan that held the retirement).
+  - =issues/2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org=
+    (the same superseded oracle, from the question-automation side).
+  - =issues/2026-11-29-the-ep2-prompt-goldens-were-not-regenerated-after-two-ah-lib-prompt-changes.org=
+    (the goldens a prompt change must regenerate).
+
+* Confirmation
+
+  Confirmed by the search under * Evidence. The regression test for the fix
+  is EP12's =e2e_coordinator_role_label_retired= carried into a live plan:
+  the milestone loop's coordination phase and the =loop-driver=
+  reviewer-selection step launch =auditor=, the review conflict-resolution
+  step launches =implementation=, the server refuses a sub-session with
+  role =coordinator=, and the proxy attributes the reviewer-selection
+  request to =auditor=. Control: a sub-session with role =auditor= is
+  accepted.
