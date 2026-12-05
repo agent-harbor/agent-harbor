@@ -1209,6 +1209,11 @@ refresh, and the lifetime is the one the session token has. A launch that cannot
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
+The launcher the executor records for the session (`ah <agent> --no-record` under `ah agent record`) runs the
+agent where the executor started it and does not take that `AH_API_BASE_URL` as its own target; the agent's own
+launches do. _Approved 2026-12-05 by ZK (FM25 S5: pin only the executor's recorded launch)._ The rule that
+identifies that launch is in `specs/Self-Hosted-Fleet.md`, "Per-agent launchers and `ah session new`" (approval
+pending).
 
 **A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
 by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
@@ -1870,7 +1875,11 @@ without executor selection: a resume or a fork finds the baseline's transcript o
 on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
 default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
 one fails the launch, naming the part
-(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
+carries a launch configuration runs in the launching user's own home
+(`--home-isolation host`, `manager_feed_cli_args`), where the command-line launch
+keeps the conversation, so each fork the host starts resumes it there; the host's
+own baseline and its forks run in the AH-managed agent home they share.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds

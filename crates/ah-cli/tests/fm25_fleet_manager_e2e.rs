@@ -37,6 +37,11 @@
 //! session on A, and delivers the decision to the hub, which relays it down
 //! B's reverse stream to B's recorder, which types the keys.
 //!
+//! FM25 S5 runs the same fleet with the Manager on the hub instead of A
+//! (`ManagerOn::Hub`; no machine A): the hub's scheduler reads B's direct
+//! session from its own inbox, claims it at B down B's reverse stream
+//! (`claimItem`), and delivers its decision there (`managerDecision`).
+//!
 //! Every test writes one log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) on failure; each process logs beside it.
 
@@ -47,6 +52,7 @@ mod direct_machine;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -128,7 +134,9 @@ sleep 900
 ///
 /// Every invocation's arguments go to `__ARGV__` (for a failure's log). A
 /// `--version` probe is answered. Otherwise each invocation appends its
-/// prompt to `__ASKED__` as one line, newlines flattened: the Manager runs
+/// prompt to `__ASKED__` as one line, newlines flattened, and decides only
+/// once the file `__GATE__` exists (or after a minute), so that a test can
+/// look at the item while the Manager holds its claim. The Manager runs
 /// Claude Code with `--print`, whose prompt `ah` sends on stdin so that it
 /// never shows in the process's arguments (`ah-agents` `claude.rs`); an
 /// interactive launch passes it as the argument after `--`. The reply is
@@ -151,6 +159,7 @@ for a in "$@"; do
 done
 [ -n "$print" ] && prompt=$(cat)
 { printf '%s' "$prompt" | tr '\n\r' '  '; printf '\n'; } >> __ASKED__
+i=0; while [ ! -e __GATE__ ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done
 [ -n "$sid" ] || sid=$(cat /proc/sys/kernel/random/uuid)
 cwd=$(pwd -P)
 now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
@@ -210,30 +219,131 @@ fn manager_transcript_template() -> String {
     format!("{user}\n{assistant}\n")
 }
 
-/// The hub, machine A (its daemon running the Manager's scheduler) and
-/// machine B (where the sessions run).
+/// Which server runs the Manager and its evaluation scheduler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ManagerOn {
+    /// Daemon A, a second machine connected to the hub (S4).
+    DaemonA,
+    /// The hub itself, with no daemon but B's (S5).
+    Hub,
+}
+
+/// Machine A and its daemon, which runs the Manager's scheduler.
+struct DaemonA {
+    /// Kept for its [`Drop`], which stops what the machine started.
+    _machine: Machine,
+    daemon: ChildGuard,
+}
+
+/// The hub, machine B (where the sessions run) and, for [`ManagerOn::DaemonA`],
+/// machine A.
 struct Fleet {
     hub: Hub,
     hub_process: ChildGuard,
-    a_daemon: ChildGuard,
+    /// `None` when the hub runs the Manager.
+    a: Option<DaemonA>,
     /// B's daemon, started here rather than auto-started by B's first
     /// launch, so that the guard ends it with the test.
     b_daemon: ChildGuard,
-    a: Machine,
     b: Machine,
-    /// One line per prompt A's Manager was given.
+    /// One line per prompt the Manager was given.
     manager_asked: PathBuf,
+    /// The Manager decides only once this file exists.
+    manager_gate: PathBuf,
+    /// The log of the server whose scheduler runs the Manager.
+    manager_server_log: PathBuf,
     /// The process ids of B's agents, ended when the fleet is dropped.
     agent_pids: PathBuf,
     /// Dropped last: every directory above lives in it.
     _tmp: tempfile::TempDir,
 }
 
+/// Write the Manager's fake agent to `bin/claude`, its records under `root`.
+/// Returns the file its prompts go to and its gate.
+fn install_manager_agent(bin: &Path, root: &Path) -> Result<(PathBuf, PathBuf)> {
+    let asked = root.join("manager-asked");
+    let gate = root.join("manager-gate");
+    let template = root.join("manager-transcript.tmpl");
+    std::fs::write(&template, manager_transcript_template())?;
+    std::fs::create_dir_all(bin)?;
+    let agent = bin.join("claude");
+    std::fs::write(
+        &agent,
+        MANAGER_AGENT
+            .replace("__ARGV__", &root.join("manager-argv").to_string_lossy())
+            .replace("__ASKED__", &asked.to_string_lossy())
+            .replace("__GATE__", &gate.to_string_lossy())
+            .replace("__TEMPLATE__", &template.to_string_lossy())
+            .replace("__REPLY__", &manager_reply()),
+    )?;
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
+    Ok((asked, gate))
+}
+
+/// The Manager's configuration, as an operator writes it: the Manager's
+/// agent, acting as an item enters (an acting lifetime below the one-minute
+/// fire margin).
+const MANAGER_CONFIG: &str = "\n[manager]\nagent = \"claude\"\nacting-lifetime = \"30s\"\n";
+
+/// The scheduler's debug logging, for a failure's log.
+const MANAGER_RUST_LOG: &str = "info,ah_server=debug,ah_rest_server::evaluation_scheduler=debug";
+
 impl Fleet {
-    async fn start(log: &mut TestLog) -> Result<Self> {
+    /// Start the hub and B, and the Manager on `manager_on`. The Manager's
+    /// gate is open unless `hold_manager`: then it waits for
+    /// [`Self::release_manager`] before it decides.
+    async fn start(manager_on: ManagerOn, hold_manager: bool, log: &mut TestLog) -> Result<Self> {
         let tmp = tempfile::Builder::new().prefix("ah-fm25-").tempdir_in("/tmp")?;
         let hub = Hub::new(tmp.path().join("hub"), "fm25")?;
-        let hub_process = hub.start(&[], log, "hub").await?;
+        let manager_root = tmp.path().join("mgr");
+        std::fs::create_dir_all(&manager_root)?;
+        let (manager_asked, manager_gate) =
+            install_manager_agent(&manager_root.join("bin"), &manager_root)?;
+        if !hold_manager {
+            std::fs::write(&manager_gate, "")?;
+        }
+
+        let (hub_process, hub_log) = match manager_on {
+            ManagerOn::DaemonA => {
+                let process = hub.start(&[], log, "hub").await?;
+                (process, log.process_log("server-hub"))
+            }
+            ManagerOn::Hub => {
+                // The hub's Manager, enabled the way an operator enables it,
+                // and seeded from a working copy on the hub's host.
+                let work = manager_root.join("w");
+                std::fs::create_dir_all(&work)?;
+                direct_machine::git(&work, &["init", "-q", "-b", "main"])?;
+                direct_machine::git(
+                    &work,
+                    &[
+                        "-c",
+                        "user.email=fixture@test.invalid",
+                        "-c",
+                        "user.name=Fixture",
+                        "commit",
+                        "-q",
+                        "--allow-empty",
+                        "-m",
+                        "base",
+                    ],
+                )?;
+                append_config(&hub.ah_home.join("config.toml"), MANAGER_CONFIG)?;
+                let env: [(&str, OsString); 5] = [
+                    (
+                        "AH_CLAUDE_BINARY",
+                        manager_root.join("bin").join("claude").into(),
+                    ),
+                    ("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key".into()),
+                    ("AH_MANAGER_WORKSPACE_ROOT", work.into()),
+                    ("AH_MANAGER_MECHANISM", "fresh-spawn".into()),
+                    ("RUST_LOG", MANAGER_RUST_LOG.into()),
+                ];
+                let process = hub.start_with_env(&[], &[], &env, log, "hub").await?;
+                (process, log.process_log("server-hub"))
+            }
+        };
 
         // B: its agent asks the question; its recorder only surfaces it.
         let mut b = Machine::new(tmp.path(), "b", log)?;
@@ -248,52 +358,57 @@ impl Fleet {
         b.add_server("hub", &hub, log)?;
         let b_daemon = b.serve_daemon(log)?;
 
-        // A: the Manager, seeded from its working copy, acting as an item
-        // enters (an acting lifetime below the one-minute fire margin).
-        let mut a = Machine::new(tmp.path(), "a", log)?;
-        let manager_asked = a.root.join("manager-asked");
-        let template = a.root.join("manager-transcript.tmpl");
-        std::fs::write(&template, manager_transcript_template())?;
-        a.install_agent(
-            &MANAGER_AGENT
-                .replace("__ARGV__", &a.root.join("manager-argv").to_string_lossy())
-                .replace("__ASKED__", &manager_asked.to_string_lossy())
-                .replace("__TEMPLATE__", &template.to_string_lossy())
-                .replace("__REPLY__", &manager_reply()),
-        )?;
-        a.add_server("hub", &hub, log)?;
-        append_config(
-            &a.ah_home.join("config.toml"),
-            "\n[manager]\nagent = \"claude\"\nacting-lifetime = \"30s\"\n",
-        )?;
-        a.env.extend([
-            (
-                "AH_MANAGER_WORKSPACE_ROOT".to_string(),
-                a.work.to_string_lossy().into_owned(),
-            ),
-            (
-                "AH_MANAGER_MECHANISM".to_string(),
-                "fresh-spawn".to_string(),
-            ),
-            (
-                "RUST_LOG".to_string(),
-                "info,ah_server=debug,ah_rest_server::evaluation_scheduler=debug".to_string(),
-            ),
-        ]);
-        let a_daemon = a.serve_daemon(log)?;
+        // A: the Manager, seeded from its working copy.
+        let (a, manager_server_log) = match manager_on {
+            ManagerOn::Hub => (None, hub_log),
+            ManagerOn::DaemonA => {
+                let mut a = Machine::new(tmp.path(), "a", log)?;
+                std::fs::copy(
+                    manager_root.join("bin").join("claude"),
+                    a.bin.join("claude"),
+                )?;
+                a.add_server("hub", &hub, log)?;
+                append_config(&a.ah_home.join("config.toml"), MANAGER_CONFIG)?;
+                a.env.extend([
+                    (
+                        "AH_MANAGER_WORKSPACE_ROOT".to_string(),
+                        a.work.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "AH_MANAGER_MECHANISM".to_string(),
+                        "fresh-spawn".to_string(),
+                    ),
+                    ("RUST_LOG".to_string(), MANAGER_RUST_LOG.to_string()),
+                ]);
+                let daemon = a.serve_daemon(log)?;
+                let a_log = a.log.clone();
+                (
+                    Some(DaemonA {
+                        _machine: a,
+                        daemon,
+                    }),
+                    a_log,
+                )
+            }
+        };
         Ok(Self {
             hub,
             hub_process,
-            a_daemon,
-            b_daemon,
             a,
+            b_daemon,
             b,
             manager_asked,
+            manager_gate,
+            manager_server_log,
             agent_pids,
             _tmp: tmp,
         })
     }
 
+    /// Let a held Manager decide.
+    fn release_manager(&self) -> Result<()> {
+        std::fs::write(&self.manager_gate, "").context("open the Manager's gate")
+    }
     /// Launch a session on B with the launcher flags `extra`.
     fn launch_on_b(&self, extra: &[&str], log: &mut TestLog) -> Result<String> {
         Ok(self.b.launch_detached_with(extra, log)?.0)
@@ -356,6 +471,16 @@ impl Fleet {
     /// taken. The claim's status: `200` when nobody held it, `409` when a
     /// Manager does, `404` when the item is not waiting.
     async fn probe_claim(&self, item: &str, log: &mut TestLog) -> Result<reqwest::StatusCode> {
+        Ok(self.probe_claim_answer(item, log).await?.0)
+    }
+
+    /// [`Self::probe_claim`], with the answer's body: on `409`, the claim
+    /// that is held (`claimant`, `expiresAt`).
+    async fn probe_claim_answer(
+        &self,
+        item: &str,
+        log: &mut TestLog,
+    ) -> Result<(reqwest::StatusCode, serde_json::Value)> {
         let client = reqwest::Client::new();
         let url = format!("{}/api/v1/inbox/items/{item}/claim", self.hub.rest_base());
         let response = client
@@ -380,7 +505,10 @@ impl Fleet {
                 .context("release the probe's claim")?;
             log.record(format!("probe release of {item}: {}", released.status()));
         }
-        Ok(status)
+        Ok((
+            status,
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null),
+        ))
     }
 
     /// The labels B's agent of `session` chose.
@@ -405,17 +533,17 @@ impl Fleet {
             }
             ensure!(
                 Instant::now() < deadline,
-                "B's agent of {session} never received an answer; manager prompts {:?}; A's \
-                 daemon log {}; {}",
+                "B's agent of {session} never received an answer; manager prompts {:?}; the \
+                 Manager's server log {}; {}",
                 self.manager_prompts(),
-                self.a.log.display(),
+                self.manager_server_log.display(),
                 log.context()
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
-    /// The prompts A's Manager was given, one per line.
+    /// The prompts the Manager was given, one per line.
     fn manager_prompts(&self) -> Vec<String> {
         std::fs::read_to_string(&self.manager_asked)
             .unwrap_or_default()
@@ -427,7 +555,7 @@ impl Fleet {
     /// The consenting session's whole answer, asserted in the order that
     /// points a failure at its layer: the hub lists the question with its
     /// consent; B's agent gets option 2 once; the hub's terminal shows it;
-    /// the item leaves the hub's inbox; A's Manager was asked once, about
+    /// the item leaves the hub's inbox; the Manager was asked once, about
     /// the question. Returns the item's id.
     async fn assert_answered(&self, session: &str, log: &mut TestLog) -> Result<String> {
         let item = self.wait_for_question(session, log).await?;
@@ -499,7 +627,7 @@ impl Fleet {
         ));
         ensure!(
             prompts.len() == 1 && prompts[0].contains(QUESTION),
-            "A's Manager must be asked once, about {QUESTION:?}; got {} prompts; {}",
+            "the Manager must be asked once, about {QUESTION:?}; got {} prompts; {}",
             prompts.len(),
             log.context()
         );
@@ -522,7 +650,9 @@ impl Drop for Fleet {
         // run then: one that finds none starts a new one.
         self.b.end_detached();
         self.b_daemon.stop();
-        self.a_daemon.stop();
+        if let Some(a) = &mut self.a {
+            a.daemon.stop();
+        }
         self.hub_process.stop();
     }
 }
@@ -550,7 +680,7 @@ fn append_config(path: &Path, text: &str) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daemons_manager_answers_a_consenting_direct_session_on_another_daemon() -> Result<()> {
     let mut log = TestLog::create(SUITE, "manager_answers_consenting_session")?;
-    let fleet = Fleet::start(&mut log).await?;
+    let fleet = Fleet::start(ManagerOn::DaemonA, false, &mut log).await?;
     let session = fleet.launch_on_b(
         &[
             "--auto-answer",
@@ -582,7 +712,7 @@ async fn a_daemons_manager_answers_a_consenting_direct_session_on_another_daemon
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_without_consent_is_left_to_the_operator() -> Result<()> {
     let mut log = TestLog::create(SUITE, "session_without_consent")?;
-    let fleet = Fleet::start(&mut log).await?;
+    let fleet = Fleet::start(ManagerOn::DaemonA, false, &mut log).await?;
     let silent = fleet.launch_on_b(&[], &mut log)?;
     let permissions = fleet.launch_on_b(&["--auto-answer", "permissions"], &mut log)?;
     let mut items = Vec::new();
@@ -634,6 +764,115 @@ async fn a_session_without_consent_is_left_to_the_operator() -> Result<()> {
         prompts.len() == 1,
         "A's Manager must be asked only about the consenting session, got {} prompts; {}",
         prompts.len(),
+        log.context()
+    );
+    Ok(())
+}
+
+/// FM25 S5: the Manager on the hub answers the question of a session started
+/// directly on daemon B and streamed up to the hub (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Sessions on other servers": "The claim of a
+/// direct session's item is taken at the session's origin"). No other daemon
+/// runs a Manager. While the hub's Manager decides, the item's claim is held
+/// at B: a claim posted to the hub is relayed to B (`claimItem`) and B answers
+/// it with the hub scheduler's claim. The decision then reaches B's recorder
+/// down B's reverse stream, and B's agent receives the Manager's option once.
+///
+/// Its negative control: a session of B launched without `--auto-answer`,
+/// waiting before the consenting one, is never claimed or answered, and the
+/// hub's Manager is asked only about the consenting one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manager_on_the_hub_answers_a_native_question_on_a_daemon() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "hub_manager_answers_daemon_session")?;
+    let fleet = Fleet::start(ManagerOn::Hub, true, &mut log).await?;
+    let silent = fleet.launch_on_b(&[], &mut log)?;
+    let silent_item = fleet.wait_for_question(&silent, &mut log).await?;
+    let silent_item = silent_item["id"].as_str().context("the item has an id")?.to_string();
+    let session = fleet.launch_on_b(
+        &[
+            "--auto-answer",
+            "questions",
+            "--auto-answer-timing",
+            "earliest",
+        ],
+        &mut log,
+    )?;
+    let item = fleet.wait_for_question(&session, &mut log).await?;
+    let item = item["id"].as_str().context("the item has an id")?.to_string();
+
+    // The hub's Manager is asked, and holds off deciding.
+    let deadline = Instant::now() + DEADLINE;
+    while fleet.manager_prompts().is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "the hub's Manager was never asked; the hub's log {}; {}",
+            fleet.manager_server_log.display(),
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // A claim on the hub for a direct session's item is relayed to B and
+    // answered from B's own claims, so a 409 naming an evaluation scheduler
+    // is the claim held at B. A claim the hub took in its own claims would
+    // not be seen here: B would grant the probe (200). B runs no scheduler of
+    // its own (it has no Manager), so that scheduler is the hub's.
+    let b_log = std::fs::read_to_string(&fleet.b.log).unwrap_or_default();
+    ensure!(
+        b_log.contains("the evaluation scheduler does not run"),
+        "B must run no evaluation scheduler of its own, so that a claim held at B is the hub's; \
+         B's log {}; {}",
+        fleet.b.log.display(),
+        log.context()
+    );
+    let (status, held) = fleet.probe_claim_answer(&item, &mut log).await?;
+    ensure!(
+        status == reqwest::StatusCode::CONFLICT
+            && held["claimant"]
+                .as_str()
+                .is_some_and(|claimant| claimant.starts_with("evaluation-scheduler:")),
+        "while the hub's Manager decides, B must hold the item's claim for the hub's scheduler, \
+         got {status} {held}; {}",
+        log.context()
+    );
+    let chosen = fleet.chosen(&session);
+    ensure!(
+        chosen.is_empty(),
+        "B's agent must receive nothing before the Manager decides, got {chosen:?}; {}",
+        log.context()
+    );
+    fleet.release_manager()?;
+
+    let answered = fleet.assert_answered(&session, &mut log).await?;
+    ensure!(
+        answered == item,
+        "the answered item {answered} must be {item}"
+    );
+    let status = fleet.probe_claim(&item, &mut log).await?;
+    ensure!(
+        status == reqwest::StatusCode::NOT_FOUND,
+        "the answered item must be gone from the hub with no claim on it, got {status}; {}",
+        log.context()
+    );
+
+    // The session without consent was waiting before the consenting one,
+    // so its acting point has passed: it is still listed, nobody holds it,
+    // and its agent received nothing.
+    let listed = fleet.hub_inbox().await.context("read the hub's inbox")?;
+    ensure!(
+        item_of(&listed, &silent).is_some(),
+        "a session without consent must stay in the hub's inbox: {silent}; {}",
+        log.context()
+    );
+    let status = fleet.probe_claim(&silent_item, &mut log).await?;
+    ensure!(
+        status == reqwest::StatusCode::OK,
+        "nobody may hold the item of a session without consent, got {status}; {}",
+        log.context()
+    );
+    let chosen = fleet.chosen(&silent);
+    ensure!(
+        chosen.is_empty(),
+        "the agent of a session without consent must receive nothing, got {chosen:?}; {}",
         log.context()
     );
     Ok(())
