@@ -579,6 +579,13 @@ pub(crate) async fn bootstrapped_monitor_cannot_resolve(
         // unreadable for another reason.
         _ => return None,
     }
+    // A database this process may not open while a daemon runs
+    // (`AH_DAEMON_DB_DIRECT_OPEN=refuse`) proves nothing either.
+    if crate::daemon::direct_db_open::skip_direct_daemon_db_open(
+        "checking the session record before the monitor bootstrap",
+    ) {
+        return None;
+    }
     let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
     let unknown = |error: &dyn std::fmt::Display| {
         tracing::debug!(

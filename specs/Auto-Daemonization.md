@@ -961,8 +961,10 @@ already degrades when the database cannot be opened: the run's notification chan
 (queue and workspace feed: the run publishes no notifications), the write probe for the
 agent's own monitor (the Active Proxy note is withheld), account affinity (the launch
 scores accounts without live counts, and a resumed session re-runs selection), the
-prompt snapshot (not recorded), and sub-session reporting (no report file). Reading
-the affinity and recording the rest through the daemon are the later fix.
+prompt snapshot (not recorded), sub-session reporting (no report file), and the check
+of the session record before the monitor bootstrap (it cannot tell, so the bootstrap
+stays armed). Reading the affinity and recording the rest through the daemon are the
+later fix.
 
 A refusal says what was not opened and why, naming the daemon's pid and PID file (or
 its instance lock, before it has written a PID file). Without a daemon holding the
