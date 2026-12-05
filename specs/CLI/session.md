@@ -2524,7 +2524,7 @@ The WebUI sidebar and the TUI tree view show the same tree, rooted at the manage
 
 #### Branching / Forking Agent-Native Sessions
 
-When branching or forking an `agent_native` session discovered via federated search, the session is treated as a regular session **without filesystem snapshots**. Because the external agent ran outside Agent Harbor, past filesystem states at historical turns cannot be restored.
+Branching or forking a session without filesystem snapshots (an `agent_native` session discovered via federated search, or an imported one) follows [Federated-Session-Search.md §7.2](../Federated-Session-Search.md#72-forking-ah-session-fork-id--ah-session-branch-id): past filesystem states at historical turns cannot be restored.
 
 - **Mandatory Disclaimer**: The CLI displays a prominent warning banner:
   > `⚠️ WARNING: Forking from an external native agent session (<agent>).`

@@ -1,0 +1,72 @@
+#+TITLE: The session-index backlog drains only when a search arrives, and a search does not say it is incomplete
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ 0190b401c8
+  :area: crates/ah-rest-server/src/session_index.rs (catch_up, start_background_open), crates/ah-rest-server/src/handlers/session_search.rs, specs/Fleet-Session-Archive.md § 4 Index
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the session-import-search-archive cluster, batch u001), checked 2026-12-05
+  :END:
+
+* Observed
+
+  A =recording/finalize= schedules the entry's rebuild and answers without
+  waiting; a stopped or folded rebuild leaves the entry missing or older than
+  its recording, which Fleet-Session-Archive.md § 4 leaves to "the next
+  search's catch-up". The backlog is durable (an entry's =index_source_seq=
+  against its recording's =acknowledged_seq=), but only a request drains it:
+
+  - =session_index::catch_up= is called from
+    =crates/ah-rest-server/src/handlers/session_search.rs= and a test only.
+  - =start_background_open=, which "The server calls ... at startup", opens
+    the store and starts no catch-up.
+  - =catch_up= indexes its budget of 32 sessions, then spawns the rest in the
+    background and the search answers. =SessionSearchResponse= has =query=,
+    =hits=, =total_hits=, =truncated= and =elapsed_ms=; =truncated= covers the
+    2,000-candidate cap only.
+
+  So after a large import and a restart, a search answered before the
+  catch-up ends can omit an imported session that finalize accepted, and
+  nothing in the answer says so.
+
+* Expected
+
+  [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] § 4
+  (Proposed, campaign batch u001): "The server starts that task for every
+  tenant when it starts", and "A search's answer counts the tenant's
+  sessions still waiting at that moment (=index_pending=)".
+
+* Evidence
+
+  Inferred from reading at =0190b401c8=; nothing was run. An independent
+  checker upheld it in narrowed form: the backlog survives a crash and is
+  recovered once a search arrives (the claim that no durable queue exists
+  did not hold); the defect is the search-only drain and the missing
+  coverage signal. Searched =issues/= for index rebuild, backlog and
+  catch-up: the two 2026-12-03 records about index rebuilds concern memory
+  growth and live-session event loss, not this.
+
+* Related
+
+  - [[file:2026-12-03-a-session-index-rebuild-of-a-very-long-recording-grows-without-bound.org]],
+    [[file:2026-12-03-live-sessions-lose-structured-events-while-the-daemon-rebuilds-their-index-data-loss.org]].
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor. An =ah-rest-server=
+  integration test with a real SQLite store and history key: import 100
+  short sessions with indexing disabled (so every entry is missing), start
+  the server with indexing on, and issue no search.
+  - Assertion 1: within a bounded wait every entry's =index_source_seq=
+    equals its recording's =acknowledged_seq= (today none is rebuilt until a
+    search arrives).
+  - Assertion 2: a search issued immediately after start, before the
+    catch-up ends, answers with =index_pending= greater than 0, and one
+    issued after it with 0 (today the field does not exist).
+  - Control: a server whose entries are all current answers
+    =index_pending= 0 and rebuilds nothing at start.
+  The test belongs in =crates/ah-rest-server/tests/=, Linux; the 100-session
+  size is above the 32-session foreground budget on purpose.

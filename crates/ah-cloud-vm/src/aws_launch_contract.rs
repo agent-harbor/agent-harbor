@@ -10,7 +10,9 @@
 //!
 //! - is refused before any create call when its region is not in
 //!   `[cloud.aws.limits] regions` or its instance type not in
-//!   `[cloud.aws.limits] instance-types` ([`check_allowlists`]);
+//!   `[cloud.aws.limits] instance-types` ([`check_allowlists`]), or when
+//!   the root volume it configures or requests is larger than
+//!   `[cloud.aws.limits] volume-gib` ([`check_volume_size`]);
 //! - carries the guest's own **dead-man** in its user data
 //!   ([`with_dead_man`]): a `bootcmd` that powers the machine off at the
 //!   deadline the `ah:deadline` tag carries, with no client present, so with
@@ -172,6 +174,29 @@ pub fn check_allowlists(
         ));
     }
     Ok(())
+}
+
+/// Refuse a contract launch whose root volume, as configured
+/// (`[cloud.aws] root-volume-size-gb`) or requested for the launch, is larger
+/// than `[cloud.aws.limits] volume-gib` (AWC-AREQ5 L5, `limits.volume_gib`).
+/// The permission boundary is the backstop; `ah` refuses first, before any
+/// create call, naming the key. A launch that names no size keeps the
+/// image's own root volume and is not checked: the size is not known before
+/// the image is resolved, and the contract's images are small.
+pub fn check_volume_size(
+    limits: &AwsLimits,
+    root_volume_size_gb: Option<u32>,
+) -> Result<(), String> {
+    match root_volume_size_gb {
+        Some(gib) if gib > limits.volume_gib => Err(format!(
+            "the root volume of {gib} GiB is larger than cloud.aws.limits.volume-gib ({} GiB); \
+             the launch is refused before any create call (AWC-AREQ5 L5). Raise \
+             [cloud.aws.limits] volume-gib in the host's configuration, or request a smaller \
+             volume",
+            limits.volume_gib
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The dead-man's boot script for `deadline`. On every boot it writes the
@@ -348,6 +373,16 @@ mod tests {
         assert!(region.contains("cloud.aws.limits.regions"), "{region}");
         let kind = check_allowlists(&limits, "us-east-1", "m5.xlarge").unwrap_err();
         assert!(kind.contains("cloud.aws.limits.instance-types"), "{kind}");
+    }
+
+    #[test]
+    fn the_volume_limit_admits_its_value_and_refuses_one_gib_more_naming_the_key() {
+        let limits = AwsLimits::default();
+        assert!(check_volume_size(&limits, None).is_ok());
+        assert!(check_volume_size(&limits, Some(limits.volume_gib)).is_ok());
+        let over = check_volume_size(&limits, Some(limits.volume_gib + 1)).unwrap_err();
+        assert!(over.contains("cloud.aws.limits.volume-gib"), "{over}");
+        assert!(over.contains("101 GiB"), "{over}");
     }
 
     #[test]
