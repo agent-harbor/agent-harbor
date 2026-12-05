@@ -447,6 +447,14 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   disabled one stays on record), so the request role gets no DELETE. Its
 ///   text key has no sequence.
 ///
+/// * `approval_front_ends`: the front-ends a person enrolled to decide approval
+///   requests themselves (Interactive-Login-Requests.md APR-AREQ12; migration
+///   `20261205000200_approval_front_ends`). The front-end routes enrol one
+///   (INSERT), read an organization's front-ends (SELECT) and record a
+///   decision or revoke one (UPDATE), each in the organization's signed tenant
+///   transaction. Nothing deletes a front-end (a revoked one stays on record),
+///   so the request role gets no DELETE. Its text key has no sequence.
+///
 /// * `chat_backfill_cursors`, `chat_sync_conversations`, `chat_sync_listings`,
 ///   `chat_sync_accounts`, `chat_sync_account_throttle`, `chat_accounts`,
 ///   `chat_session_aliases`: the chat history's sync state
@@ -504,7 +512,8 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 32] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 33] = [
+    ("approval_front_ends", "SELECT, INSERT, UPDATE"),
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_accounts", "SELECT, INSERT, UPDATE, DELETE"),
     ("chat_backfill_cursors", "SELECT, INSERT, UPDATE, DELETE"),
