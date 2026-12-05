@@ -28,13 +28,48 @@
   =waiting_on_operator=. A turn the ledger saw start but never end leaves
   the session =working= indefinitely, which hides it from the operator.
 
-* Not verified
+* Findings (2026-12-06, attention-empty)
 
-  - Which transcript line ends a turn that a Stop hook blocked and the
-    /goal feature paused, and whether the ledger reads it.
-  - Whether idle compaction writes lines the ledger reads as a new turn.
+  Three different causes; only the first is in the ledger.
 
-* Possible directions
+  1. *Goal paused (fixed here).* 4d422e66 runs Claude Code session
+     e88c3d17 on bare-002 (2.1.322). At 2026-12-05T13:50:55Z its
+     transcript shows the shape: each block of the goal's Stop hook writes
+     the meta line =Stop hook feedback: …= after the Stop hooks ran (so
+     after ah's =awaiting-input= reached the recorder), then
+     =stop_hook_summary=. After the 9th block Claude Code writes the
+     =informational= lines "A hook blocked the turn from ending 9
+     consecutive times — overriding and ending turn" and "Goal paused …",
+     then =turn_duration=, and no Stop hook runs again. The ledger read the
+     last feedback line as turn evidence newer than the Stop and nothing
+     ended the turn. Every turn end in the transcript has a =turn_duration=
+     line (941 of them; the 216 extra =stop_hook_summary= lines are blocked
+     Stops), so the ledger now ends the turn there
+     (Session-Activity-States.md § Turn starts; scenario
+     =stop_hook_block_cap_ends_the_turn=).
 
-  - Read one affected transcript (d00e0a2c, 72592fd3 or 4d422e66 run on
-    bare-002) from its last user prompt on; add the shape as a scenario.
+  2. *The hub's state is stale; the host's is right.* On 2026-12-06 the hub
+     reports =working= since 12-02T19:07Z for d00e0a2c, since 12-02T19:01Z
+     for 72592fd3 and since 12-04T06:40Z for 4d422e66. The daemons on
+     bare-002 report =waiting_on_operator= for d00e0a2c (since 12-04T13:41Z)
+     and 72592fd3 (since 12-04T15:24Z), and =waiting_on_background= (one
+     Monitor) for 4d422e66. Their transcripts end with ordinary Stops. The
+     state changes after those dates did not reach the hub, or the hub did
+     not apply them: a hub or relay matter, reported to hub-perf-lead.
+
+  3. *Idle compaction, cause not found.* 9a094da8 (bare-003, Claude session
+     2c8d6210) ended its turn at 12-04T03:27:00Z (=stop_hook_summary=,
+     =turn_duration=); its pane's hook state has been =idle= since 03:28Z.
+     Both the host and the hub report =working= since 12-04T04:21:32Z,
+     9 s before the lines of an idle compaction (04:21:41Z:
+     =compact_boundary=, the compaction summary, attachments, "Compacted
+     while idle"). None of those lines gives the ledger turn evidence, no
+     =UserPromptSubmit= or =PostToolUse= hook fired (the dotfiles hook kept
+     =idle=), and the recorder did not restart (it runs since
+     12-03T22:26Z). What started the turn at the compaction's start is not
+     known; reading the recording's events around 04:21:32Z would tell.
+
+  Not checked: 04ae3532 and 061f6312, whose recordings are on none of
+  bare-002, bare-003 and m4 (bare-001 did not answer on 2026-12-06); and
+  6d444d74 and b096866d on bare-003, whose daemon now reports them
+  =unknown= and =interrupted=.
