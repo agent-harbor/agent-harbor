@@ -2906,7 +2906,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
 ** FM25: The Manager Sees and Answers Fleet Sessions Through the Substrate (Bridge Manager BRM8)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: large
    :executor: mgr-substrate@fm-mgr (nixos-ci-bare-003)
@@ -2956,57 +2956,382 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
      interim rule: any user REST credential that can see the item; agent
      credentials are refused.
 
-*** Spec Changes
-    - =specs/Manager-Agent.md= (approval: pending): FM-AREQ2 "Wherever the
-      sessions run" and § The evaluation scheduler, "Sessions on other
-      servers" (which Manager evaluates a fleet item, its claim on the owning
-      server, the per-server claimant, what the owner supplies, delivery to
-      the owning server, consent), with the "Which boundary", "Delivering to
-      the same wait" and "Its claim" bullets of "How it is built". S1b
-      (approval: pending) adds, under "Sessions on other servers": the claim
-      on another server as a lease (renewed, lapsing on its own; what a
-      degraded server's kept claim means), the claimant as a server instance
-      id (not the device id), who may claim and deliver on another server
-      (a server's fleet-connection credential; agent and UI credentials
-      refused; what a hub's relay forwards to the origin), one item id on
-      every server, and two schedulers on one item.
-    - =specs/Inbox-Prioritization.md= (approval: pending) § A fleet's inbox
-      through the local daemon: the item's owning server, request id, manager
-      block and manager role; local sessions are not repeated from the hub;
-      the scheduler reads the merged inbox; a degraded server's items keep
-      their claims. S1b: the item id's start is the origin's; a degraded
-      server's kept claim is the scheduler's record, not a claim past its
-      =expiresAt=.
-    - =specs/REST-Service/API.md= (approval: pending): § Deliver a Manager
-      decision (new), the inbox item's new fields, § Claim an inbox item (the
-      owning server, the per-server claimant, the relay to a direct session's
-      origin), the fleet route of § Send Prompt to Existing Session, and the
-      daemon-channel request kinds =managerDecision=, =claimItem= and
-      =releaseClaim=. S1b: § Claim an inbox item gains the lease, the
-      instance-id claimant, the origin's item ids and "Who may claim" (with
-      an open choice for the operator: any REST credential that sees the
-      item, or a credential only a server holds); § Deliver a Manager
-      decision gains "Who may call", the relay's caller identity and "Two
-      schedulers, one answer"; the =managerDecision=, =claimItem= and
-      =releaseClaim= kinds say whom the origin answers them for.
-      B36 (/Approved 2026-11-26 by ZK (B36)./): the open
-      choice is decided, option (a).
-    - =specs/Manager-Agent.md= (S6; /Approved 2026-11-26 by ZK (B34)./, not approval-pending): § The evaluation scheduler,
-      "Which boundary" and "Sessions on other servers", "Consent": a session with no stored set gets no evaluation (not
-      =continue=); the scheduler checks the session's auto-answer categories
-      against the item's kind before it evaluates (no Manager spawn, no
-      claim) and leaves non-permitted items to the operator; the owner's
-      re-check stays as a race guard.
-    - S7 (/Approved 2026-11-26 by ZK (B35)./; the
-      details /Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)./):
-      =specs/Manager-Agent.md= § The evaluation scheduler, "The user's send
-      wins" (and "Re-planning and cancelling"); =specs/Inbox-Prioritization.md=
-      § Manager Composing (new); =specs/REST-Service/API.md= § Inbox
-      (=managerComposing=), § Claim an inbox item, "The user's send wins",
-      § Stop the Manager's activity on an item (new), § The inbox stream
-      (=claims=), daemon-channel kind =stopManager=;
-      =specs/Agent-Question-Automation.md= § The answering timeline, "The
-      operator's answer ends the timeline".
+*** Spec Changes — The fleet inbox and its items
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; What an item carries for the Manager; A server's own sessions are not repeated from the hub; The scheduler reads this inbox; A degraded server's items keep their claims
+      summary: The daemon's evaluation scheduler reads the merged fleet inbox, whose items carry their owning server, requestId, manager block and managerRole, list a registered direct session once, and keep a degraded server's claims.
+      commits: dc271a609e d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; What an item carries for the Manager (manager is optional)
+      summary: An item's manager block may be absent from a polled read, and the scheduler then reads it from the owning server's GET /api/v1/sessions/{id}.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A server's own sessions are not repeated from the hub (the start in the id)
+      summary: The start in an item id is the one the session's origin recorded, so the hub's copy of an uploaded session's item and the origin's carry one id.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A degraded server's items keep their claims (what keeping means)
+      summary: For a degraded server's item the scheduler keeps its own timer and record and evaluates nothing, while the claim on the server still lapses at its expiresAt and is taken afresh when the server is read again.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (requestId, manager, managerRole)
+      summary: Each inbox item carries requestId, the session's manager block and managerRole when the session has them, so a scheduler on another server can evaluate it.
+      commits: dc271a609e d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (manager is optional)
+      summary: An inbox item's manager may be absent although the session has a block, and a scheduler then reads it from the session's GET /api/v1/sessions/{id}.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Get session (manager)
+      summary: GET /api/v1/sessions/{id} carries the session's stored manager block, from which a scheduler on another server reads the session's consent and timing mode.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The Manager on any server
+    - spec: specs/Manager-Agent.md
+      sections: FM-AREQ2 (Wherever the sessions run)
+      summary: A Manager on the hub and a Manager on a user's daemon both see and answer every fleet session's waits within each session's consent, and only the decision crosses to the owning server.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: The evaluation scheduler; Sessions on other servers (Which items; The Manager on the hub and the Manager on a daemon both work; Consent; The claim is taken on the owning server; What the owner supplies; Only the decision crosses the substrate)
+      summary: A scheduler evaluates every item of its server's merged inbox, takes the claim and the session's history, consent and still-waiting check from the owning server, and sends only its decision there.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Consent (an item without manager)
+      summary: When an item carries no manager block the scheduler reads it from the owner's session, once when it starts tracking the item and once per evaluation.
+      commits: d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary (the stored settings of another server's item)
+      summary: For another server's item the stored Manager settings are the item's manager as the owner serves it, or the owner's session's when the item carries none.
+      commits: dc271a609e 868916cc2b d8ded3626f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Delivering to the same wait (another server's item)
+      summary: For another server's item the still-waiting check before delivery reads the owner's inbox, and the owner checks again when the decision arrives.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Its claim (the per-server key; claims on the owning server)
+      summary: The scheduler claims under its per-server key, takes and releases another server's item's claim on that server, releases only its own claim there when the item leaves, and keeps a degraded server's claim.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Claims on another server
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claim is a lease
+      summary: A claim on another server is that server's ordinary claim, renewed halfway to each lapse and just before delivery, and a lost scheduler's claim lapses there on its own.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claimant names its server instance
+      summary: Each scheduler claims as evaluation-scheduler:<instance id>, an id its server draws afresh at each start, never the machine's device id.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Who may claim and deliver on another server
+      summary: Only a daemon or the hub acting as a Manager's scheduler, with its fleet connection's credential, claims and delivers on another server, and a hub's relay to a direct session's origin is the origin's trusted caller.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; One item, one id on every server
+      summary: An item's id is its session and the start of its wait as the origin recorded it, so a claim, release or decision names one item wherever it is sent.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Two schedulers on one item
+      summary: When two schedulers evaluate one item only one holds its claim, and a decision sent without the claim is refused with 409 claim_not_held.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Two schedulers on one item (an item already answered)
+      summary: Once the owner delivered a decision for an item it refuses every further decision for it with 409 no_longer_waiting until the item leaves the inbox, so the session gets exactly one answer.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; What the owner supplies (a degraded server's kept claim)
+      summary: Keeping a degraded server's claim means the scheduler keeps its timer and record and evaluates nothing, while the owner's claim lapses at its expiresAt and is taken afresh later.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Its claim (the instance-id claimant and its renewal)
+      summary: The scheduler's claimant is evaluation-scheduler:<instance id>, renewed on the owning server halfway to each lapse and before delivery, and a degraded server's kept claim is only the scheduler's record.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (a fleet item is claimed at its owner; the per-server claimant)
+      summary: A scheduler claims a fleet item on the server that owns it, under evaluation-scheduler:<instance id> with an instance id drawn at each start of its server.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The claim is a lease
+      summary: A scheduler's claim is the ordinary claim with this server's expiresAt, renewed by the same POST, and nothing waits for a scheduler that stopped renewing.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The item ids are the origin's
+      summary: An item id's start is the origin's recorded start of the wait, so a hub and a direct session's origin list, claim and release the item under one id.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; Who may claim
+      summary: Scheduler claims and decisions come only over a server's fleet connection credential, and session capability tokens, SDK tokens and UI credentials are refused with 403.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; Who may claim (Decided: option (a))
+      summary: The interim rule admits any user REST credential that sees the item and refuses every agent and UI credential.
+      commits: 868916cc2b d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The claim relay to a direct session's origin
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; The claim is taken on the owning server (the hub's own scheduler)
+      summary: The hub's own scheduler claims, renews and releases a direct session's item at its origin and sends its decision there, holding no claim of its own.
+      commits: 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (the relay to a direct session's origin)
+      summary: A claim on a direct session's item and its release are relayed to the origin down its reverse stream, and answered 503 origin_unreachable while no stream is live.
+      commits: dc271a609e 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (renewals and releases through the relay)
+      summary: A relayed renewal or release while the stream is down renews or releases nothing, an unanswered relay is 503 origin_no_answer after 4 s, and the hub keeps no claim of its own.
+      commits: 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (who the origin trusts)
+      summary: The relaying server authorizes the caller itself, and the origin answers the relayed request as for a local caller, trusting the reverse stream and the relayed claimant.
+      commits: 28e1efc3e5 3f531e40f3
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Delivering a Manager decision
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (request; the checks; a direct session; response)
+      summary: POST /api/v1/sessions/{id}/manager-decision delivers another server's Manager decision after checking the claim, the wait and the session's own consent, and a direct session's origin delivers it.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; Who may call
+      summary: Only a server acting as a Manager's scheduler with its fleet connection's credential may deliver a decision, and agent and UI credentials are refused with 403.
+      commits: 28e1efc3e5 868916cc2b
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; At most once
+      summary: A retry under the same operationId is answered as the first delivery was, and an operationId in flight or naming another item is a plain 409.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; An item already answered
+      summary: Once a decision was delivered for an item every further decision for it is refused with 409 no_longer_waiting until the item leaves the inbox.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (the consent check: held_on_question; response reason)
+      summary: A session held on its question receives only an answer, and any other permitted action is answered 200 deferred with reason held_on_question.
+      commits: 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision (a direct session: who the origin trusts)
+      summary: The relaying server authorizes the caller before it relays a decision, and the origin's own claim, wait and consent checks decide the delivery.
+      commits: 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Deliver a Manager decision; Two schedulers, one answer
+      summary: When two schedulers evaluate one item only one claim succeeds, a decision without the claim is refused 409 claim_not_held, and the session gets exactly one answer.
+      commits: 28e1efc3e5 0ea50c1fbc
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Send Prompt to Existing Session (a fleet session on a daemon)
+      summary: A daemon delivers a prompt for a fleet session by sending it to the owning server's prompt route with the catalog entry's credential and relaying the answer.
+      commits: dc271a609e
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Daemon-channel request kinds
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (managerDecision; the answer format)
+      summary: The managerDecision kind carries a Manager decision to a direct session's origin, which answers it as its manager-decision route would for a local caller, only for a session it uploads.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (claimItem and releaseClaim)
+      summary: The claimItem and releaseClaim kinds claim and release a direct session's item at its origin under the relayed claimant, as the origin's ordinary lease.
+      commits: dc271a609e 28e1efc3e5
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Consent gates evaluation (S6, B34)
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary; Consent is checked before the evaluation; The owner checks again
+      summary: Consent is the session's auto-answer configuration, so a session without one gets no automated Manager action, and the scheduler checks the item's kind against it before it claims or asks the Manager.
+      commits: 868916cc2b d33069093c 6a900b987f
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Which boundary (the rewording by the merge of origin/agents)
+      summary: The merge of 2026-12-03 rewrote the approved passage around the B34 rule, naming FM-AREQ52 as saying the same of none, with no change to the rule it states.
+      commits: 6a900b987f
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Sessions on other servers; Consent (read before the claim)
+      summary: A session without a block, or an item its categories do not cover, is never claimed on the owner or handed to the Manager.
+      commits: 868916cc2b d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: How it is built; At the fire time
+      summary: At the fire time the scheduler first checks that the session's auto-answer set covers the item, then decides under that boundary.
+      commits: 868916cc2b
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: Mapping onto ConsentBoundary (the evaluation scheduler)
+      summary: A session whose set names no category of the Manager's boundary gets no automated Manager action from the scheduler, and its items are left to the operator.
+      commits: 868916cc2b d33069093c 6a900b987f
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The user's send wins (S7, B35)
+    - spec: specs/Manager-Agent.md
+      sections: The evaluation scheduler; No double decisions; The user's send wins
+      summary: The user's send or stop takes the item for the operator, ends the Manager's claim and cancels its evaluation here or, at its next renewal or check, on another server.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: Re-planning and cancelling
+      summary: The operator's answer cancels the item's timer and an evaluation running then.
+      commits: e2febb3445 d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: Manager Composing
+      summary: The inbox views show "Manager composing" from the item's managerComposing with a Stop Manager button, and never disable or delay the user's own send.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Inbox (managerComposing)
+      summary: An inbox item carries managerComposing, the live claim a Manager holds on it where its claims are held, and none while the operator holds it.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item; The user's send wins
+      summary: A user's send through a route that answers a session takes the session's items for the operator for one claim lifetime, ends every claim and cancels the evaluations, also through a relaying daemon or hub.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Stop the Manager's activity on an item
+      summary: POST /api/v1/inbox/items/{itemId}/stop-manager ends the Manager's claim and evaluation and keeps the item with the operator until its wait ends, taken where the item's claims are held.
+      commits: e2febb3445 d33069093c b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: Daemon channel (stopManager)
+      summary: The stopManager kind stops the Manager on a direct session's item at its origin, answered as the origin's stop-manager route would.
+      commits: e2febb3445 b55662b9aa
+      approval: approved 2026-12-04 by ZK (relayed by fm-mgr)
+
+    - spec: specs/REST-Service/API.md
+      sections: The inbox stream (claims)
+      summary: A Manager starting or ending its composition of an item and the operator taking an item are claim changes, and the scheduler's own claims wake the stream.
+      commits: e2febb3445
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Agent-Question-Automation.md
+      sections: The answering timeline; The operator's answer ends the timeline
+      summary: A Manager composing an answer never delays or refuses the operator's send, which ends the Manager's claim and cancels its evaluation.
+      commits: e2febb3445 d33069093c
+      approval: approved 2026-11-26 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Configuration
+    - spec: specs/Configuration.md
+      sections: [manager] Section (acting-lifetime and acting-bias: ENV; Precedence; Validation)
+      summary: The server and the daemon read acting-lifetime and acting-bias from the host's layers for the evaluation scheduler, and a malformed value is logged and the default applies.
+      commits: 2cbd489294
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — The recorded launch runs here (S5)
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: Per-agent launchers and ah session new (the recorded launch)
+      summary: The executor's recorded launch of a session runs on its own machine and does not take an ambient AH_API_BASE_URL as its target, while the agent's own launches keep it.
+      commits: 20fccb1eed
+      approval: approved 2026-12-05 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: Per-agent launchers and ah session new (the rule identifying the recorded launch)
+      summary: A launch is the recorded launch when it carries --no-record and runs with AH_TASK_MANAGER_SOCKET and AH_SESSION_ID set.
+      commits: 20fccb1eed
+      approval: approved 2026-12-06 by ZK (relayed by fm-mgr)
+
+    - spec: specs/Manager-Agent.md
+      sections: How the credential reaches the session (the recorded launcher)
+      summary: The launcher the executor records for a Manager session runs the agent where the executor started it and does not take the session's AH_API_BASE_URL as its target.
+      commits: 20fccb1eed
+      approval: approved 2026-12-05 by ZK (relayed by fm-mgr)
+
+*** Spec Changes — Wording only
+    - spec: specs/Manager-Agent.md
+      sections: The user's send wins; Sessions on other servers (Which items; The claimant names its server instance); Which boundary; The owner checks again
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
+
+    - spec: specs/REST-Service/API.md
+      sections: Claim an inbox item (the per-server claimant; The item ids are the origin's; Who may claim; Decided: option (a)); Stop the Manager's activity on an item
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
+
+    - spec: specs/Inbox-Prioritization.md
+      sections: A fleet's inbox through the local daemon; A server's own sessions are not repeated from the hub (the start in the id)
+      summary: Removes change narration from FM25 passages, including approved ones; no specified behaviour changes.
+      commits: 2aafaff072
+      approval: editorial
 
 *** Deliverables
     - [X] S1 Spec changes above, approval pending; fm-mgr told.
@@ -3670,6 +3995,22 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
         for a fleet session. A scheduler's own decision never takes that
         route (=manager-decision= and =managerDecision=), so it cannot cancel
         itself this way.
+    - Spec wording (2026-12-05, operator rule: the specs state the product as
+      it works; the deltas live here). The FM25 passages no longer narrate
+      their history. The deltas they carried:
+      - B34 replaces the approved rule under which a session with no stored
+        =--auto-answer= set was evaluated under a boundary allowing only
+        =continue= (removed from Manager-Agent.md, "Which boundary").
+      - The scheduler's claimant was first proposed as the machine's device
+        id; S1b made it the server instance id (removed from Manager-Agent.md,
+        "The claimant names its server instance", and API.md § Claim an inbox
+        item). The spec keeps why it is not the device id.
+      - The hub takes an uploaded wait's start from the event rather than
+        deriving it again on arrival (Inbox-Prioritization.md and API.md,
+        "The item ids are the origin's").
+      - The Spec Changes subsections hold one record per spec passage, not
+        one per spec file as =ah-lib/specs/Milestones-Files.md= describes, so
+        that the operator's partial approvals can be recorded (fm-mgr).
 
 ** FM26: The Conversation Router, "Send to … Instead" and the Start Page Setting
    :PROPERTIES:
