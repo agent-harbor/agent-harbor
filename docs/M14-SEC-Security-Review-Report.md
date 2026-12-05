@@ -21,6 +21,9 @@
 > fingerprint, in the transaction of the mutation
 > (`record_admin_audit_event_on`, `platform/crates/ah-admin-api/src/audit.rs`).
 > § 6 and the "Incomplete Audit Logging" items below describe no current code.
+> `list_api_keys` lists a tenant's keys, and the portal's key check refuses a
+> revoked or expired key (`platform/crates/ah-admin-api/src/portal/auth.rs`),
+> so § 10 and recommendation 4 are done.
 
 ## Executive Summary
 
