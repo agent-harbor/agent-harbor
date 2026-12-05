@@ -425,6 +425,38 @@ impl TaskExecutor {
             return RunnerPlacement::Child;
         }
         let run_dir = ah_core::task_manager_wire::runner_manifests_dir();
+        // A unit runs in the user manager's mount namespace, not this
+        // daemon's: where the daemon is hosted in a sandboxed service (a
+        // private /tmp, a hidden /home), the unit would not find the run
+        // directory its output goes to, or the `ah` it executes, and would
+        // fail before it runs (`status=209/STDOUT`). The runner is then this
+        // daemon's child, which sees what the daemon sees.
+        #[cfg(unix)]
+        {
+            let probe_dir = run_dir.parent().unwrap_or(&run_dir).to_path_buf();
+            let refusal = match std::env::current_exe() {
+                Ok(program) => {
+                    runner_unit_refusal(
+                        move || {
+                            ah_proc_contain::runner_env::user_manager_sees(&probe_dir, &program)
+                        },
+                        RUNNER_UNIT_PROBE_BOUND,
+                    )
+                    .await
+                }
+                Err(error) => Some(format!("this executable's path is unknown: {error}")),
+            };
+            if let Some(why) = refusal {
+                info!(
+                    session_id,
+                    why = %why,
+                    "the systemd user manager does not see this daemon's files: the runner is \
+                     started as this daemon's child, in its unit, and does not outlive a stop \
+                     of that unit (Live-Upgrades.md § Who starts the runner, rule 3)"
+                );
+                return RunnerPlacement::Child;
+            }
+        }
         match UserUnitRunner::first_runner(session_id, &run_dir) {
             Some(runner) => {
                 info!(
@@ -662,4 +694,92 @@ async fn probe_admission_capability(spawn: &ManagedSpawn) -> Result<AdmissionCap
         );
     }
     Ok(decided)
+}
+
+/// The bound on the whole user-manager probe of `runner_placement`, above the
+/// probe's own ([`ah_proc_contain::runner_env::USER_MANAGER_PROBE_TIMEOUT`],
+/// which stops its unit): a launch never waits longer than this to learn
+/// where its runner goes.
+#[cfg(unix)]
+const RUNNER_UNIT_PROBE_BOUND: std::time::Duration =
+    ah_proc_contain::runner_env::USER_MANAGER_PROBE_TIMEOUT
+        .saturating_add(std::time::Duration::from_secs(2));
+
+/// Run `probe` (a blocking check that the user manager sees this daemon's
+/// files) for at most `bound`; `None` when it passed, otherwise why the
+/// runner must stay this daemon's child: the probe's refusal, a probe that
+/// panicked, or one that did not answer in time.
+#[cfg(unix)]
+async fn runner_unit_refusal<F>(probe: F, bound: std::time::Duration) -> Option<String>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    match tokio::time::timeout(bound, tokio::task::spawn_blocking(probe)).await {
+        Ok(Ok(Ok(()))) => None,
+        Ok(Ok(Err(why))) => Some(why),
+        Ok(Err(error)) => Some(format!("the probe did not complete: {error}")),
+        Err(_) => Some(format!(
+            "the probe did not answer within {} s",
+            bound.as_secs_f64()
+        )),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runner_unit_probe_tests {
+    use super::runner_unit_refusal;
+    use std::time::{Duration, Instant};
+
+    /// A probe that passes lets the runner be a unit.
+    #[tokio::test]
+    async fn a_passing_probe_allows_a_unit() {
+        assert_eq!(
+            runner_unit_refusal(|| Ok(()), Duration::from_secs(5)).await,
+            None
+        );
+    }
+
+    /// A probe that refuses keeps the runner the daemon's child, with the
+    /// probe's reason.
+    #[tokio::test]
+    async fn a_failed_probe_keeps_the_runner_a_child() {
+        let why = runner_unit_refusal(
+            || Err("did not find /tmp/x".to_string()),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("a refusal");
+        assert_eq!(why, "did not find /tmp/x");
+    }
+
+    /// A probe that does not answer keeps the runner the daemon's child once
+    /// the bound passes, not when the probe ends.
+    #[tokio::test]
+    async fn a_probe_that_does_not_answer_keeps_the_runner_a_child_in_time() {
+        let started = Instant::now();
+        let why = runner_unit_refusal(
+            || {
+                std::thread::sleep(Duration::from_secs(3));
+                Ok(())
+            },
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("a refusal");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(why.contains("did not answer"), "{why}");
+    }
+
+    /// A probe that panics keeps the runner the daemon's child.
+    #[tokio::test]
+    async fn a_panicking_probe_keeps_the_runner_a_child() {
+        let why = runner_unit_refusal(|| panic!("probe"), Duration::from_secs(5))
+            .await
+            .expect("a refusal");
+        assert!(why.contains("did not complete"), "{why}");
+    }
 }
