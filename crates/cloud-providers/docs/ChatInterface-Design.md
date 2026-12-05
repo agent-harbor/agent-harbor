@@ -373,15 +373,15 @@ pub trait ChatHistoryProvider: ChatCapabilities {
 
     /// Load a specific chat by ID
     ///
-    /// Returns a ChatSession that provides access to the chat's messages
-    /// and the ChatInterface for sending new messages.
+    /// Returns a ChatSession bound to `page`; while it lives, the chat
+    /// operations on that page go through it.
     async fn load_chat(
         &self,
         page: &Page,
         chat_id: &str,
     ) -> Result<ChatSession, ChatError>;
 
-    /// Create a new chat session
+    /// Create a new chat session bound to `page`
     async fn new_chat(&self, page: &Page) -> Result<ChatSession, ChatError>;
 
     /// Delete a chat
@@ -490,6 +490,17 @@ pub struct ChatSummary {
 /// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
 /// submission is acknowledged; the session then adopts the conversation ID the
 /// service assigns and checks it from then on.
+///
+/// The session does not hand out its `ChatInterface`, and a caller that has
+/// opened a session on a page performs that page's chat operations through the
+/// session until it drops it. `submit` borrows the session mutably for as long
+/// as its stream lives, so no other operation of the session runs while a response is being
+/// observed. Before each event it yields, the stream checks that the page still
+/// shows the session's conversation; if it does not, the stream ends with
+/// `ChatError::ConversationMismatch` and emits no further text. Dropping the
+/// stream stops the observer on the page; it does not stop the service's
+/// generation. `messages` is the snapshot taken when the chat was loaded or by
+/// the last `refresh_messages`; a submission does not change it.
 pub struct ChatSession {
     pub id: Option<String>,
     pub title: Option<String>,
@@ -501,16 +512,12 @@ pub struct ChatSession {
     page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
-    /// Reference to the chat interface for sending new messages
+    /// The service's chat interface; private, so every page operation goes
+    /// through the session
     interface: Arc<dyn ChatInterface>,
 }
 
 impl ChatSession {
-    /// Get the chat interface for sending messages
-    pub fn interface(&self) -> &dyn ChatInterface {
-        self.interface.as_ref()
-    }
-
     /// Get loaded messages
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
@@ -528,14 +535,23 @@ impl ChatSession {
         &mut self,
         prompt: &str,
         options: &SubmitOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError> {
         self.verify_page().await?;
-        self.interface.submit_prompt(&self.page, prompt, options).await
+        // The returned stream borrows `self` and re-checks the page before each event
+        self.observed_submission(prompt, options).await
     }
 
     /// Fails with `ConversationMismatch` unless the page shows this session's
     /// conversation under this session's account
     async fn verify_page(&self) -> Result<(), ChatError>;
+
+    /// Submits on the session's page and observes the response element of this
+    /// submission (see [DOM Observation Strategy](#dom-observation-strategy))
+    async fn observed_submission(
+        &mut self,
+        prompt: &str,
+        options: &SubmitOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError>;
 }
 ```
 
@@ -957,10 +973,16 @@ For streaming observation, implementations use a MutationObserver on the one
 response element that belongs to this submission, and emit text by comparing
 that element's whole text with what has already been emitted:
 
-- **Which element.** Before submitting, the adapter records the response
-  containers already on the page. The response element is the first
-  `response_selector` match that was not among them. Observation starts on it,
-  not on the first match of the selector in the document.
+- **Which element.** Before submitting, the adapter marks the response
+  containers already on the page (a per-submission attribute set on each). The
+  response element is the first `response_selector` match that carries no
+  mark. Observation starts on it, not on the first match of the selector in the
+  document, and never on a match found by its position: earlier turns may be
+  removed, inserted or virtualized while the response streams.
+- **Detachment.** When the observed element leaves the document (the page
+  re-rendered the turn), the observer resolves the response element again by
+  the same rule and re-reads its whole text, which the next rule then emits as
+  a `TextDelta` or a `TextReplace`.
 - **What is emitted.** After each batch of mutations the observer reads the
   element's whole text (`innerText`, so added element subtrees count). When it
   extends the emitted text, the new suffix is a `TextDelta`. When it does not
@@ -971,36 +993,45 @@ that element's whole text with what has already been emitted:
   emitted text, the adapter emits a `TextReplace` with the extracted text before
   `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
   (or since `Started`) therefore always yields the final response.
+- **No generated source.** The selector and the mark are passed to the page
+  script as serialized arguments, never formatted into its source.
 
 ```rust
-/// Observe one response element and emit text deltas
+/// Observe the response element of one submission and emit text events.
+/// `mark` names the attribute set on the containers that existed before it.
 async fn observe_streaming(
     page: &Page,
     response_selector: &str,
-    existing_responses: usize,
+    mark: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
-    let js = format!(r#"
-        const target = document.querySelectorAll('{}')[{}];
-        let emitted = '';
-        const flush = () => {{
-            const text = target.innerText;
-            if (text === emitted) return;
-            if (text.startsWith(emitted)) {{
-                window.__streamCallback({{ type: 'text_delta', content: text.slice(emitted.length) }});
-            }} else {{
-                window.__streamCallback({{ type: 'text_replace', content: text }});
-            }}
-            emitted = text;
-        }};
-        const observer = new MutationObserver(flush);
-        observer.observe(target, {{ childList: true, subtree: true, characterData: true }});
-        flush();
-        return observer;
-    "#, response_selector, existing_responses);
-
-    // Wait for the element at index `existing_responses`, execute, and
-    // forward callbacks as TextDelta / TextReplace
+    const OBSERVE_JS: &str = r#"
+        ({ selector, mark }) => {
+            const resolve = () => [...document.querySelectorAll(selector)]
+                .find((el) => !el.hasAttribute(mark));
+            let target = null;
+            let emitted = '';
+            const flush = () => {
+                if (!target || !target.isConnected) target = resolve();
+                if (!target) return;
+                const text = target.innerText;
+                if (text === emitted) return;
+                if (text.startsWith(emitted)) {
+                    window.__streamCallback({ type: 'text_delta', content: text.slice(emitted.length) });
+                } else {
+                    window.__streamCallback({ type: 'text_replace', content: text });
+                }
+                emitted = text;
+            };
+            const observer = new MutationObserver(flush);
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+            flush();
+            return observer;
+        }
+    "#;
+    page.evaluate(OBSERVE_JS, json!({ "selector": response_selector, "mark": mark }))
+        .await?;
+    // Forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```
@@ -1060,8 +1091,29 @@ Each implementation must provide:
 2. **Capability tests** - Verify feature support flags are accurate
 3. **Mock integration tests** - Test against mock chat service
 4. **Live integration tests** (optional) - Test against real service with auth
+5. **Streaming contract suite** - One shared suite, run against every adapter
+   on a mock page built from that adapter's selectors, that holds the adapter
+   to the guarantees of [§ 3](#3-chathistoryprovider---history-management),
+   [§ 4](#4-streaming-event-model) and the
+   [DOM Observation Strategy](#dom-observation-strategy). Each scenario asserts
+   the exact event sequence and the final text:
+   - a conversation that already has several assistant turns: only the new
+     turn's text is emitted;
+   - a response element that appears only after a delay;
+   - a stop during generation: `Stopped`, never `Completed`;
+   - no response before the timeout: `Failed`, never `Completed` and no text;
+   - a re-render that replaces the response element or rewrites earlier text:
+     the `TextDelta`s since the last `TextReplace` concatenate to the final
+     text, with nothing lost or repeated;
+   - earlier turns removed or inserted while the response streams;
+   - navigation to another conversation, or a different signed-in account,
+     during streaming: the stream ends with `ConversationMismatch`;
+   - a signed-out page during streaming: `Failed`;
+   - two consecutive submissions: each stream carries only its own turn.
 
-See individual service design documents for specific test requirements.
+See individual service design documents for specific test requirements. A
+service's streaming milestone is complete only when its adapter passes the
+streaming contract suite.
 
 ## File Organization
 
