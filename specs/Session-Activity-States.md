@@ -785,6 +785,8 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   longer reads could open or end any task. Once the agent has exited they
   are known and empty, as T6 says, whichever came first.
 
+  _Approved 2026-12-05 by ZK (T0: counts unobservable after the watcher fails closed)._
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed

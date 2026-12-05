@@ -596,44 +596,146 @@ pub const FAKE_INSTANCE_TYPES: &[(&str, u32)] = &[
     ("c5.4xlarge", 16),
 ];
 
-/// The fake EC2 account's state.
-#[derive(Default)]
-struct Ec2Account {
-    /// The instances the account holds, in creation order.
-    instances: Vec<FakeInstance>,
-    /// The most instances one `DescribeInstances` page returns, whatever
-    /// `MaxResults` asks for (to exercise pagination); `None` is no cap.
-    page_size: Option<usize>,
-    /// Whether a `RunInstances` adds its instance (with the request's type
-    /// and instance tags) to [`Self::instances`].
-    record_launches: bool,
-    launched: u32,
+/// One resource the fake EC2 holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeResource {
+    /// `instance`, `volume`, `network-interface`, `security-group`, `image`,
+    /// `snapshot`, `address` or `key-pair`.
+    pub kind: String,
+    /// The resource id.
+    pub id: String,
+    /// Its tags.
+    pub tags: BTreeMap<String, String>,
+    /// An instance's state (`running`, `terminated`); empty for the others.
+    pub state: String,
+    /// An instance's type (`InstanceType`); empty for the others.
+    pub instance_type: String,
+    /// A security group's name; an instance's or a volume's attachment
+    /// (the instance for a volume or interface, the groups for an instance).
+    pub links: Vec<String>,
 }
 
-/// The fake EC2: records every request and verifies its signature against the
-/// shared key store. Answers `DescribeInstances` with the instances the
-/// account holds (none unless seeded), honouring the `tag:<key>`,
-/// `instance-state-name` and `instance-id` filters and `InstanceId.N`, and
-/// paginating with `MaxResults` and `NextToken` as EC2 does;
-/// `DescribeInstanceTypes` with [`FAKE_INSTANCE_TYPES`]; `DescribeImages`
-/// with one image, `RunInstances` with one instance and `CreateImage` with
-/// one image id.
-///
-/// [`Ec2Fake::start`] answers every `RunInstances` with the same instance and
-/// every `CreateImage` with the same image, as the AWP1 tests expect.
-/// [`Ec2Fake::start_numbered`] (the AWP2 ledger tests) answers each create
-/// with fresh ids, as EC2 does: `RunInstances` returns an instance with a
-/// root volume and a network interface (`i-`, `vol-` and `eni-0awp2l<n>`),
-/// `CreateImage` an image (`ami-0awp2l<n>`); every id it returned is kept
-/// ([`Ec2Fake::created_ids`]), and `DeregisterImage` of an image named by
-/// [`Ec2Fake::refuse_deregister`] fails.
-pub struct Ec2Fake {
-    /// The endpoint.
-    pub server: MockServer,
-    signers: Arc<Mutex<Vec<Result<String, String>>>>,
-    created: Arc<Mutex<Vec<(String, String)>>>,
-    refused_images: Arc<Mutex<BTreeSet<String>>>,
-    account: Arc<Mutex<Ec2Account>>,
+/// What the fake EC2 holds, and how it misbehaves on request.
+#[derive(Debug, Default)]
+pub struct Ec2Inventory {
+    /// Every resource, terminated instances included (EC2 shows them for a
+    /// while).
+    pub resources: Vec<FakeResource>,
+    /// Keep an instance's volumes after it is terminated (a volume created
+    /// without `DeleteOnTermination`, or one detached before termination).
+    pub keep_volumes_after_termination: bool,
+    /// Answer every `DeleteSecurityGroup` with `DependencyViolation`.
+    pub refuse_security_group_deletes: bool,
+    /// The most instances one `DescribeInstances` page returns, whatever
+    /// `MaxResults` asks for (to exercise pagination); `None` is no cap.
+    pub page_size: Option<usize>,
+    /// Answer each create with fresh ids, as EC2 does (`i-`, `vol-`, `eni-`
+    /// and `ami-0awp2l<n>`, [`Ec2Fake::start_numbered`]).
+    numbered: bool,
+    /// The numbered mode's counter, shared by `RunInstances` and
+    /// `CreateImage`.
+    numbered_next: u32,
+    /// Every `(resource type, id)` a numbered fake's creates returned.
+    issued: Vec<(String, String)>,
+    /// The images whose `DeregisterImage` fails.
+    refused_images: BTreeSet<String>,
+    next: u32,
+}
+
+impl Ec2Inventory {
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next += 1;
+        format!("{prefix}-0awp2{:04}", self.next)
+    }
+
+    /// The instances the account holds, as the limits' view reads them.
+    fn instances(&self) -> Vec<FakeInstance> {
+        self.resources
+            .iter()
+            .filter(|r| r.kind == "instance")
+            .map(|r| FakeInstance {
+                id: r.id.clone(),
+                instance_type: r.instance_type.clone(),
+                state: r.state.clone(),
+                tags: r.tags.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The `TagSpecification.N` of `form` for `kind`.
+fn tags_for(form: &BTreeMap<String, String>, kind: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for spec in 1.. {
+        let Some(k) = form.get(&format!("TagSpecification.{spec}.ResourceType")) else {
+            break;
+        };
+        if k != kind {
+            continue;
+        }
+        for n in 1.. {
+            let Some(key) = form.get(&format!("TagSpecification.{spec}.Tag.{n}.Key")) else {
+                break;
+            };
+            let value = form
+                .get(&format!("TagSpecification.{spec}.Tag.{n}.Value"))
+                .cloned()
+                .unwrap_or_default();
+            out.insert(key.clone(), value);
+        }
+    }
+    out
+}
+
+/// The `Name.N` values of `form` (`InstanceId.1`, `SecurityGroupId.2`, …).
+fn numbered(form: &BTreeMap<String, String>, name: &str) -> Vec<String> {
+    (1..).map_while(|n| form.get(&format!("{name}.{n}")).cloned()).collect()
+}
+
+/// Whether `resource` matches the `Filter.N` of `form` (`tag:<key>`,
+/// `tag-key`, `group-name`; other filters are not modelled and fail the
+/// request's match).
+fn matches_filters(form: &BTreeMap<String, String>, resource: &FakeResource) -> bool {
+    (1..)
+        .map_while(|n| {
+            let name = form.get(&format!("Filter.{n}.Name"))?;
+            Some((name.clone(), numbered(form, &format!("Filter.{n}.Value"))))
+        })
+        .all(|(name, values)| {
+            if let Some(key) = name.strip_prefix("tag:") {
+                resource.tags.get(key).is_some_and(|v| values.contains(v))
+            } else if name == "tag-key" {
+                values.iter().any(|k| resource.tags.contains_key(k))
+            } else if name == "group-name" {
+                resource.links.first().is_some_and(|n| values.contains(n))
+            } else {
+                false
+            }
+        })
+}
+
+fn tag_set(tags: &BTreeMap<String, String>) -> String {
+    let items: String = tags
+        .iter()
+        .map(|(k, v)| format!("<item><key>{k}</key><value>{v}</value></item>"))
+        .collect();
+    format!("<tagSet>{items}</tagSet>")
+}
+
+fn ec2_error(code: &str, message: &str) -> CannedResponse {
+    xml(
+        400,
+        format!(
+            "<Response><Errors><Error><Code>{code}</Code><Message>{message}</Message></Error>\
+             </Errors><RequestID>fake</RequestID></Response>"
+        ),
+    )
+}
+
+fn ec2_ok(action: &str, inner: &str) -> CannedResponse {
+    CannedResponse::ok_xml(format!(
+        "<{action}Response xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">{inner}</{action}Response>"
+    ))
 }
 
 /// EC2's filter semantics: an instance matches when, for every filter, one
@@ -666,7 +768,7 @@ fn instance_matches(form: &BTreeMap<String, String>, instance: &FakeInstance) ->
     true
 }
 
-fn describe_instances(account: &Ec2Account, form: &BTreeMap<String, String>) -> CannedResponse {
+fn describe_instances(inv: &Ec2Inventory, form: &BTreeMap<String, String>) -> CannedResponse {
     for f in 1.. {
         let Some(name) = form.get(&format!("Filter.{f}.Name")) else {
             break;
@@ -679,15 +781,16 @@ fn describe_instances(account: &Ec2Account, form: &BTreeMap<String, String>) -> 
             );
         }
     }
+    let instances = inv.instances();
     let matching: Vec<&FakeInstance> =
-        account.instances.iter().filter(|i| instance_matches(form, i)).collect();
+        instances.iter().filter(|i| instance_matches(form, i)).collect();
     let start: usize = form.get("NextToken").map_or(0, |t| {
         t.strip_prefix("fake-page-")
             .and_then(|n| n.parse().ok())
             .expect("a NextToken the fake issued")
     });
     let mut size = form.get("MaxResults").map_or(usize::MAX, |m| m.parse().unwrap());
-    if let Some(cap) = account.page_size {
+    if let Some(cap) = inv.page_size {
         size = size.min(cap);
     }
     let end = start.saturating_add(size).min(matching.len());
@@ -746,28 +849,260 @@ fn describe_instance_types(form: &BTreeMap<String, String>) -> CannedResponse {
     ))
 }
 
-/// The tags of the request's `instance` `TagSpecification`.
-fn instance_tags(form: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut tags = BTreeMap::new();
-    for spec in 1.. {
-        let Some(kind) = form.get(&format!("TagSpecification.{spec}.ResourceType")) else {
-            break;
-        };
-        if kind != "instance" {
-            continue;
+/// Answer one EC2 request against `inv`.
+fn ec2_answer(
+    inv: &mut Ec2Inventory,
+    action: &str,
+    form: &BTreeMap<String, String>,
+) -> CannedResponse {
+    let describe = |inv: &Ec2Inventory, kind: &str, set: &str, id_tag: &str| {
+        let items: String = inv
+            .resources
+            .iter()
+            .filter(|r| r.kind == kind && matches_filters(form, r))
+            .map(|r| {
+                format!(
+                    "<item><{id_tag}>{}</{id_tag}>{}</item>",
+                    r.id,
+                    tag_set(&r.tags)
+                )
+            })
+            .collect();
+        ec2_ok(action, &format!("<{set}>{items}</{set}>"))
+    };
+    let has_tag_filter = (1..)
+        .map_while(|n| form.get(&format!("Filter.{n}.Name")))
+        .any(|n| n.starts_with("tag:"));
+    match action {
+        // The base image the launches resolve (shaped as Canonical's plain
+        // base, so a plain base lookup finds it too), or the image a launch
+        // names (`ImageId.1`), which a contract launch describes for its root
+        // device's name.
+        "DescribeImages" if !has_tag_filter => {
+            let image = form.get("ImageId.1").cloned().unwrap_or_else(|| "ami-0awp1".into());
+            ec2_ok(
+                action,
+                &format!(
+                    "<imagesSet><item><imageId>{image}</imageId><architecture>x86_64</architecture>\
+                     <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
+                     <name>ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261017</name>\
+                     <imageOwnerId>099720109477</imageOwnerId><imageState>available</imageState>\
+                     <creationDate>2026-10-17T00:00:00.000Z</creationDate></item></imagesSet>"
+                ),
+            )
         }
-        for n in 1.. {
-            let Some(key) = form.get(&format!("TagSpecification.{spec}.Tag.{n}.Key")) else {
-                break;
+        "RunInstances" => {
+            let (instance_id, volume, interface) = if inv.numbered {
+                inv.numbered_next += 1;
+                let n = inv.numbered_next;
+                let ids = (
+                    format!("i-0awp2l{n:04}"),
+                    format!("vol-0awp2l{n:04}"),
+                    format!("eni-0awp2l{n:04}"),
+                );
+                inv.issued.push(("instance".into(), ids.0.clone()));
+                inv.issued.push(("volume".into(), ids.1.clone()));
+                inv.issued.push(("network-interface".into(), ids.2.clone()));
+                ids
+            } else {
+                let instance = if inv.resources.iter().any(|r| r.kind == "instance") {
+                    inv.next_id("i")
+                } else {
+                    "i-0awp1launched".to_string()
+                };
+                (instance, inv.next_id("vol"), inv.next_id("eni"))
             };
-            let value = form
-                .get(&format!("TagSpecification.{spec}.Tag.{n}.Value"))
-                .cloned()
-                .unwrap_or_default();
-            tags.insert(key.clone(), value);
+            let mut groups = numbered(form, "SecurityGroupId");
+            groups.extend(numbered(form, "NetworkInterface.1.SecurityGroupId"));
+            inv.resources.push(FakeResource {
+                kind: "instance".into(),
+                id: instance_id.clone(),
+                tags: tags_for(form, "instance"),
+                state: "running".into(),
+                instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
+                links: groups,
+            });
+            for (kind, id) in [
+                ("volume", volume.clone()),
+                ("network-interface", interface.clone()),
+            ] {
+                inv.resources.push(FakeResource {
+                    kind: kind.into(),
+                    id,
+                    tags: tags_for(form, kind),
+                    state: String::new(),
+                    instance_type: String::new(),
+                    links: vec![instance_id.clone()],
+                });
+            }
+            ec2_ok(
+                action,
+                // The shape of the API reference's example, with the root
+                // volume and the network interface the launch created
+                // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html).
+                &format!(
+                    "<instancesSet><item><instanceId>{instance_id}</instanceId>\
+                     <instanceState><code>0</code><name>pending</name></instanceState>\
+                     <blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>\
+                     <ebs><volumeId>{volume}</volumeId><status>attaching</status>\
+                     <deleteOnTermination>true</deleteOnTermination></ebs></item></blockDeviceMapping>\
+                     <networkInterfaceSet><item><networkInterfaceId>{interface}</networkInterfaceId>\
+                     </item></networkInterfaceSet></item></instancesSet>"
+                ),
+            )
         }
+        "CreateImage" => {
+            let image = if inv.numbered {
+                inv.numbered_next += 1;
+                let image = format!("ami-0awp2l{:04}", inv.numbered_next);
+                inv.issued.push(("image".into(), image.clone()));
+                image
+            } else {
+                "ami-0awp2created".to_string()
+            };
+            let snapshot = inv.next_id("snap");
+            for (kind, id) in [("image", image.clone()), ("snapshot", snapshot)] {
+                inv.resources.push(FakeResource {
+                    kind: kind.into(),
+                    id,
+                    tags: tags_for(form, kind),
+                    state: String::new(),
+                    instance_type: String::new(),
+                    links: Vec::new(),
+                });
+            }
+            ec2_ok(action, &format!("<imageId>{image}</imageId>"))
+        }
+        "DeregisterImage" => {
+            let image = form.get("ImageId").cloned().unwrap_or_default();
+            if inv.refused_images.contains(&image) {
+                return error_response(503, "Unavailable", "the fake refuses this image");
+            }
+            inv.resources.retain(|r| !(r.kind == "image" && r.id == image));
+            ec2_ok(action, "<return>true</return>")
+        }
+        "CreateSecurityGroup" => {
+            let name = form.get("GroupName").cloned().unwrap_or_default();
+            if inv
+                .resources
+                .iter()
+                .any(|r| r.kind == "security-group" && r.links.first() == Some(&name))
+            {
+                return ec2_error(
+                    "InvalidGroup.Duplicate",
+                    &format!("The security group '{name}' already exists"),
+                );
+            }
+            let id = inv.next_id("sg");
+            inv.resources.push(FakeResource {
+                kind: "security-group".into(),
+                id: id.clone(),
+                tags: tags_for(form, "security-group"),
+                state: String::new(),
+                instance_type: String::new(),
+                links: vec![name],
+            });
+            ec2_ok(
+                action,
+                &format!("<return>true</return><groupId>{id}</groupId>"),
+            )
+        }
+        "AuthorizeSecurityGroupIngress" => ec2_ok(action, "<return>true</return>"),
+        "DeleteSecurityGroup" => {
+            let group = form.get("GroupId").cloned().unwrap_or_default();
+            let in_use = inv.resources.iter().any(|r| {
+                r.kind == "instance" && r.state != "terminated" && r.links.contains(&group)
+            });
+            if inv.refuse_security_group_deletes || in_use {
+                return ec2_error(
+                    "DependencyViolation",
+                    &format!("resource {group} has a dependent object"),
+                );
+            }
+            let before = inv.resources.len();
+            inv.resources.retain(|r| !(r.kind == "security-group" && r.id == group));
+            if inv.resources.len() == before {
+                return ec2_error(
+                    "InvalidGroup.NotFound",
+                    &format!("The security group '{group}' does not exist"),
+                );
+            }
+            ec2_ok(action, "<return>true</return>")
+        }
+        "TerminateInstances" => {
+            let ids = numbered(form, "InstanceId");
+            for r in inv.resources.iter_mut() {
+                if r.kind == "instance" && ids.contains(&r.id) {
+                    r.state = "terminated".into();
+                }
+            }
+            let keep_volumes = inv.keep_volumes_after_termination;
+            inv.resources.retain(|r| {
+                let attached = r.links.first().is_some_and(|i| ids.contains(i));
+                !(attached
+                    && (r.kind == "network-interface" || (r.kind == "volume" && !keep_volumes)))
+            });
+            ec2_ok(action, "<instancesSet/>")
+        }
+        "DescribeInstances" => describe_instances(inv, form),
+        "DescribeInstanceTypes" => describe_instance_types(form),
+        "DescribeVolumes" => describe(inv, "volume", "volumeSet", "volumeId"),
+        "DescribeNetworkInterfaces" => describe(
+            inv,
+            "network-interface",
+            "networkInterfaceSet",
+            "networkInterfaceId",
+        ),
+        "DescribeAddresses" => describe(inv, "address", "addressesSet", "allocationId"),
+        "DescribeSnapshots" => describe(inv, "snapshot", "snapshotSet", "snapshotId"),
+        "DescribeImages" => describe(inv, "image", "imagesSet", "imageId"),
+        "DescribeSecurityGroups" => describe(inv, "security-group", "securityGroupInfo", "groupId"),
+        "DescribeKeyPairs" => describe(inv, "key-pair", "keySet", "keyPairId"),
+        "DescribeSubnets" => ec2_ok(
+            action,
+            "<subnetSet><item><subnetId>subnet-0awp2</subnetId><vpcId>vpc-0awp2</vpcId></item></subnetSet>",
+        ),
+        _ => ec2_ok(action, "<return>true</return>"),
     }
-    tags
+}
+
+/// The fake EC2: records every request and verifies its signature against the
+/// shared key store. It keeps an inventory ([`Ec2Inventory`]): `RunInstances`
+/// creates an instance with a volume and a network interface, `CreateImage`
+/// an image and a snapshot, `CreateSecurityGroup` a group, each with the tags
+/// of its `TagSpecification`; `TerminateInstances` terminates the instance
+/// and deletes its volume and interface; the `Describe*` calls answer from
+/// the inventory with the request's tag filters applied. `DescribeImages`
+/// without a tag filter answers the one base image the launches resolve.
+/// `DescribeInstances` also honours the `instance-state-name` and
+/// `instance-id` filters and `InstanceId.N`, and paginates with `MaxResults`
+/// and `NextToken` as EC2 does; `DescribeInstanceTypes` answers
+/// [`FAKE_INSTANCE_TYPES`].
+///
+/// [`Ec2Fake::start`] answers the first `RunInstances` with `i-0awp1launched`
+/// and every `CreateImage` with the same image, as the AWP1 tests expect.
+/// [`Ec2Fake::start_numbered`] (the AWP2 ledger tests) answers each create
+/// with fresh ids: `RunInstances` an instance with a root volume and a
+/// network interface (`i-`, `vol-` and `eni-0awp2l<n>`), `CreateImage` an
+/// image (`ami-0awp2l<n>`); every id it returned is kept
+/// ([`Ec2Fake::created_ids`]). `DeregisterImage` of an image named by
+/// [`Ec2Fake::refuse_deregister`] fails.
+///
+/// Each fake owns a temporary directory for the run ledgers of the adapters
+/// that launch against it: [`Ec2Fake::config`] is the adapter configuration
+/// a test starts from, so a contract launch never writes a ledger into the
+/// user's state directory. When the fake is dropped it fails the test if a
+/// ledger of a run it saw created was written there all the same (an
+/// adapter built with `AwsEc2Config::default()` instead).
+pub struct Ec2Fake {
+    /// The endpoint.
+    pub server: MockServer,
+    signers: Arc<Mutex<Vec<Result<String, String>>>>,
+    inventory: Arc<Mutex<Ec2Inventory>>,
+    /// The run ledgers of the adapters [`Ec2Fake::config`] configures.
+    ledger_dir: tempfile::TempDir,
+    /// When the fake started, for the drop check.
+    started: std::time::SystemTime,
 }
 
 impl Ec2Fake {
@@ -784,14 +1119,12 @@ impl Ec2Fake {
     fn start_with(keys: KeyStore, events: EventLog, numbered: bool) -> Self {
         let server = MockServer::start();
         let signers: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
-        let created: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let refused_images: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
-        let account: Arc<Mutex<Ec2Account>> = Arc::default();
+        let inventory = Arc::new(Mutex::new(Ec2Inventory {
+            numbered,
+            ..Ec2Inventory::default()
+        }));
         let recorded = signers.clone();
-        let issued = created.clone();
-        let refused = refused_images.clone();
-        let counter = Arc::new(AtomicU32::new(0));
-        let state = account.clone();
+        let held = inventory.clone();
         let base_url = server.base_url.clone();
         server.route(Method::Post, "/", move |req: &CapturedRequest| {
             let form = parse_form(&req.body);
@@ -802,143 +1135,115 @@ impl Ec2Fake {
             if let Err(e) = verified {
                 return error_response(403, "AuthFailure", &e);
             }
-            match action.as_str() {
-                "DescribeImages" => CannedResponse::ok_xml(
-                    "<DescribeImagesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <imagesSet><item><imageId>ami-0awp1</imageId><architecture>x86_64</architecture>\
-                     <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
-                     </item></imagesSet></DescribeImagesResponse>",
-                ),
-                "RunInstances" if numbered => {
-                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let (instance, volume, eni) = (
-                        format!("i-0awp2l{n:04}"),
-                        format!("vol-0awp2l{n:04}"),
-                        format!("eni-0awp2l{n:04}"),
-                    );
-                    let mut account = state.lock().unwrap();
-                    if account.record_launches {
-                        account.instances.push(FakeInstance {
-                            id: instance.clone(),
-                            instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
-                            state: "pending".into(),
-                            tags: instance_tags(&form),
-                        });
-                    }
-                    drop(account);
-                    let mut ids = issued.lock().unwrap();
-                    ids.push(("instance".into(), instance.clone()));
-                    ids.push(("volume".into(), volume.clone()));
-                    ids.push(("network-interface".into(), eni.clone()));
-                    // The shape of the API reference's example
-                    // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html).
-                    CannedResponse::ok_xml(format!(
-                        "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                         <instancesSet><item><instanceId>{instance}</instanceId>\
-                         <instanceState><code>0</code><name>pending</name></instanceState>\
-                         <blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>\
-                         <ebs><volumeId>{volume}</volumeId><status>attaching</status>\
-                         <deleteOnTermination>true</deleteOnTermination></ebs></item></blockDeviceMapping>\
-                         <networkInterfaceSet><item><networkInterfaceId>{eni}</networkInterfaceId>\
-                         <privateIpAddress>10.0.0.{n}</privateIpAddress></item></networkInterfaceSet>\
-                         </item></instancesSet></RunInstancesResponse>"
-                    ))
-                }
-                "DescribeInstanceTypes" => describe_instance_types(&form),
-                "RunInstances" => {
-                    let mut account = state.lock().unwrap();
-                    let id = if account.record_launches {
-                        account.launched += 1;
-                        let id = format!("i-0awp1launched{:04}", account.launched);
-                        account.instances.push(FakeInstance {
-                            id: id.clone(),
-                            instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
-                            state: "pending".into(),
-                            tags: instance_tags(&form),
-                        });
-                        id
-                    } else {
-                        "i-0awp1launched".to_string()
-                    };
-                    CannedResponse::ok_xml(format!(
-                        "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                         <instancesSet><item><instanceId>{id}</instanceId>\
-                         <instanceState><code>0</code><name>pending</name></instanceState></item>\
-                         </instancesSet></RunInstancesResponse>"
-                    ))
-                }
-                "CreateImage" if numbered => {
-                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                    let image = format!("ami-0awp2l{n:04}");
-                    issued.lock().unwrap().push(("image".into(), image.clone()));
-                    CannedResponse::ok_xml(format!(
-                        "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                         <imageId>{image}</imageId></CreateImageResponse>"
-                    ))
-                }
-                "CreateImage" => CannedResponse::ok_xml(
-                    "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <imageId>ami-0awp2created</imageId></CreateImageResponse>",
-                ),
-                "DeregisterImage"
-                    if form
-                        .get("ImageId")
-                        .is_some_and(|id| refused.lock().unwrap().contains(id)) =>
-                {
-                    error_response(503, "Unavailable", "the fake refuses this image")
-                }
-                "DescribeInstances" => describe_instances(&state.lock().unwrap(), &form),
-                _ => CannedResponse::ok_xml(
-                    "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
-                     <reservationSet/></DescribeInstancesResponse>",
-                ),
-            }
+            ec2_answer(&mut held.lock().unwrap(), &action, &form)
         });
         Self {
             server,
             signers,
-            created,
-            refused_images,
-            account,
+            inventory,
+            ledger_dir: tempfile::tempdir().expect("a temporary ledger directory"),
+            started: std::time::SystemTime::now(),
         }
+    }
+
+    /// The adapter configuration a test against this fake starts from
+    /// (`..ec2.config()`): its endpoint, and its own temporary ledger
+    /// directory ([`Self::ledger_dir`]) in place of the user's state
+    /// directory.
+    pub fn config(&self) -> ah_cloud_vm::aws::AwsEc2Config {
+        ah_cloud_vm::aws::AwsEc2Config {
+            endpoint_override: Some(self.url().to_string()),
+            ledger_dir: Some(self.ledger_dir.path().to_path_buf()),
+            ..ah_cloud_vm::aws::AwsEc2Config::default()
+        }
+    }
+
+    /// The temporary directory [`Self::config`] keeps the run ledgers in.
+    pub fn ledger_dir(&self) -> &std::path::Path {
+        self.ledger_dir.path()
+    }
+
+    /// The runs (`<prefix>run` tag values) of every create request received.
+    fn created_runs(&self) -> BTreeSet<String> {
+        let mut runs = BTreeSet::new();
+        for form in self.server.captured().iter().map(|r| parse_form(&r.body)) {
+            for (key, value) in &form {
+                let Some(stem) = key.strip_suffix(".Key") else {
+                    continue;
+                };
+                if key.starts_with("TagSpecification.") && value.ends_with("run") {
+                    if let Some(run) = form.get(&format!("{stem}.Value")) {
+                        runs.insert(run.clone());
+                    }
+                }
+            }
+        }
+        runs
+    }
+
+    /// Change or read the inventory.
+    pub fn with_inventory<T>(&self, f: impl FnOnce(&mut Ec2Inventory) -> T) -> T {
+        f(&mut self.inventory.lock().unwrap())
+    }
+
+    /// Every `(resource type, id)` a numbered fake's creates returned, in
+    /// order.
+    pub fn created_ids(&self) -> Vec<(String, String)> {
+        self.with_inventory(|inv| inv.issued.clone())
+    }
+
+    /// Make `DeregisterImage` of `image` fail (`true`) or succeed again.
+    pub fn refuse_deregister(&self, image: &str, refuse: bool) {
+        self.with_inventory(|inv| {
+            if refuse {
+                inv.refused_images.insert(image.to_string());
+            } else {
+                inv.refused_images.remove(image);
+            }
+        });
     }
 
     /// Put an instance in the account, as another run or another workload
     /// launched it (no local state of the code under test knows it).
     pub fn seed_instance(&self, id: &str, instance_type: &str, state: &str, tags: &[(&str, &str)]) {
-        self.account.lock().unwrap().instances.push(FakeInstance {
-            id: id.to_string(),
-            instance_type: instance_type.to_string(),
-            state: state.to_string(),
-            tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+        self.with_inventory(|inv| {
+            inv.resources.push(FakeResource {
+                kind: "instance".into(),
+                id: id.to_string(),
+                tags: tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                state: state.to_string(),
+                instance_type: instance_type.to_string(),
+                links: Vec::new(),
+            })
         });
     }
 
     /// Move an instance the account holds to `state`.
     pub fn set_state(&self, id: &str, state: &str) {
-        let mut account = self.account.lock().unwrap();
-        let instance = account
-            .instances
+        let mut inv = self.inventory.lock().unwrap();
+        let instance = inv
+            .resources
             .iter_mut()
-            .find(|i| i.id == id)
+            .find(|r| r.kind == "instance" && r.id == id)
             .unwrap_or_else(|| panic!("the fake account holds no {id}"));
         instance.state = state.to_string();
     }
 
     /// The instances the account holds.
     pub fn instances(&self) -> Vec<FakeInstance> {
-        self.account.lock().unwrap().instances.clone()
+        self.inventory.lock().unwrap().instances()
     }
 
     /// Cap each `DescribeInstances` page at `size` instances.
     pub fn set_page_size(&self, size: usize) {
-        self.account.lock().unwrap().page_size = Some(size);
+        self.inventory.lock().unwrap().page_size = Some(size);
     }
 
-    /// Make each `RunInstances` add its instance to the account.
-    pub fn record_launches(&self) {
-        self.account.lock().unwrap().record_launches = true;
-    }
+    /// Make each `RunInstances` add its instance to the account. Every
+    /// launch is recorded since the fake keeps an inventory (AWP2's teardown
+    /// verification needs the run's instance and security group), so this
+    /// only states a test's reliance on it.
+    pub fn record_launches(&self) {}
 
     /// The endpoint URL.
     pub fn url(&self) -> &str {
@@ -955,20 +1260,32 @@ impl Ec2Fake {
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.server.captured()
     }
+}
 
-    /// Every `(resource type, id)` a numbered fake's creates returned, in
-    /// order.
-    pub fn created_ids(&self) -> Vec<(String, String)> {
-        self.created.lock().unwrap().clone()
-    }
-
-    /// Make `DeregisterImage` of `image` fail (`true`) or succeed again.
-    pub fn refuse_deregister(&self, image: &str, refuse: bool) {
-        let mut refused = self.refused_images.lock().unwrap();
-        if refuse {
-            refused.insert(image.to_string());
-        } else {
-            refused.remove(image);
+impl Drop for Ec2Fake {
+    /// A test whose adapter was not configured from [`Ec2Fake::config`] (or
+    /// another temporary `ledger_dir`) wrote its runs' ledgers into the
+    /// user's state directory: fail it, naming the file. Only a ledger
+    /// modified since the fake started counts, so an older file of the same
+    /// name is never blamed on this test.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(dir) = ah_cloud_vm::aws_ledger::default_ledger_dir() else {
+            return;
+        };
+        for run in self.created_runs() {
+            let path = dir.join(ah_cloud_vm::aws_ledger::ledger_file_name(&run));
+            let written = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|modified| modified >= self.started);
+            assert!(
+                !written,
+                "run {run}'s ledger was written into the user's state directory ({}): \
+                 configure the test's adapter from `Ec2Fake::config()` (a temporary ledger_dir)",
+                path.display()
+            );
         }
     }
 }

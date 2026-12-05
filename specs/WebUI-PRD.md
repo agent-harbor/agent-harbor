@@ -3353,8 +3353,9 @@ tenant.
 Connecting a _group_ room is per-workspace, not per-user. The flow
 lives on the workspace settings page (not the account menu), because:
 
-- The binding scope is `(channel_type, platform_chat_id) → (tenant,
-workspace)`, so the workspace context must be explicit.
+- A room binds to one `(tenant, workspace)`
+  ([External-Conversation-Routing.md](External-Conversation-Routing.md#chat_room_bindings--group-chat-pinned-to-a-workspace)),
+  so the workspace context must be explicit.
 - A workspace admin (not every user) is the appropriate authorizer.
 
 On a workspace's settings page, a "Chat rooms" section shows:

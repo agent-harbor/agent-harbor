@@ -881,7 +881,9 @@
    state, and keeps only pull request, check rollup and CI facts on the forge
    side (RSF-AREQ8: the fetcher does not query forge APIs). The operator
    decided all six on 2026-11-26 (relayed by the promotions manager); each
-   decision is recorded under its item. Nothing here is built yet.
+   decision is recorded under its item. The framework side landed with RSF-M3
+   and RSF-M4; the monitor's side was built on 2026-12-05 (Implementation
+   Details).
 
    Which fact comes from where (the monitor's reads today are the four calls
    of =forge-reader.mjs= over =core:github=):
@@ -1016,7 +1018,7 @@
     - [X] (landed with RSF-M3 and RSF-M4 as protocol 1.7 and 1.8, =84a39f4194=, =bd0cfc517b=) =repositories.read=: protocol minor (=PROTOCOL_MINOR= in =messages.rs= and =protocol.ts=), schema, goldens (=repositories_query=, =repositories_result=, =repositories_result_refused=, =repositories_changed=), a recorded freeze of the previous minor and an additive test over every recorded minor; the install prompt names the grant on its own.
     - [X] (landed with RSF-M3 and RSF-M4; interest is =repositories/register=) Server bridge (=crates/ah-rest-server/src/plugin_repositories.rs=): answers =repositories/query=, =repositories/compare= and =repositories/watch= from =RepositoryFetcher::state(org)= and =MirrorReader= for the plugin's tenant, re-checking the grant against the plugin's hello; forwards =RepositoryEvent=s for watched remotes as =repositories/changed=; =unavailable= when no fetcher runs.
     - [X] (landed with RSF-M4, =bd0cfc517b=) Host: the capability's API in the worker context (=ctx.repositories=), as =ctx.sessions=.
-    - [ ] Monitor: =repo-state-reader.mjs= builds the Git half of the facts =phases.mjs= takes from =repositories.read=, =forge-reader.mjs= keeps only =listPullRequestHeads=; a =repositories/changed= for a watched repository's =dev=, =agents= or =agents-to-dev-*= refreshes that repository; the manifest declares =capabilities {sessions:[read], repositories:[read]}= and =consumes forge.provider 1.1=, no =network=, no secret. The phase of every repository is unchanged on the recorded campaign.
+    - [X] (implemented 2026-12-05; =forge-reader.mjs= keeps its three Git reads only as the fallback where the fetcher cannot answer, see Implementation Details) Monitor: =repo-state-reader.mjs= builds the Git half of the facts =phases.mjs= takes from =repositories.read=, =forge-reader.mjs= keeps only =listPullRequestHeads=; a =repositories/changed= for a watched repository's =dev=, =agents= or =agents-to-dev-*= refreshes that repository; the manifest declares =capabilities {sessions:[read], repositories:[read]}= and =consumes forge.provider 1.1=, no =network=, no secret. The phase of every repository is unchanged on the recorded campaign.
     - [ ] Plugins stay experimental and off by default (=experimental.plugins=).
 
 *** Spec Changes
@@ -1042,13 +1044,62 @@
     - test_name: promotion monitor phases from repository state
       file: js-libs/plugin-host/tests/promotion-monitor-phases.test.ts
       description: The recorded 2026-11-04 campaign, its Git facts served through a recorded repositories.read and its pull requests through the recorded core:github, gives every repository the phase PMON-M1 recorded.
-      status: pending
+      status: passing
     - test_name: promotion monitor live refresh on branch change
       file: js-libs/plugin-host/tests/promotion-monitor-live.test.ts
       description: The real host: a repositories/changed for one repository's agents branch re-reads that repository only, and the forge is polled only for pull requests.
-      status: pending
+      status: passing
 
 *** Implementation Details
+    - =repo-state-reader.mjs= asks per repository, at once,
+      =ctx.repositories.query(url, { branchPrefix: "agents" })= (the model's
+      =agents= and =agents-to-dev-*= tips, =confirmedAt=) and
+      =ctx.repositories.compare(url, "dev", { branchPrefix: "agents" })= (=dev=
+      exists when =baseTip= is set; per branch =ahead=, =behind=,
+      =committedAt=), reads the remote a round confirmed last, and builds the
+      same GraphQL-shaped node as before, so =phases.mjs= is unchanged. A
+      repository named =owner/name= or by bare name is queried by its GitHub
+      URL (=https://github.com/<owner>/<name>=).
+    - =forge-reader.mjs= gains =fetchPullRequests= (=listPullRequestHeads=
+      only, needing only the =prChecks= capability); its four-call
+      =fetchRepos= stays as the fallback below.
+    - Fallback (the specs are silent on it; chosen so the panel keeps working
+      on a server without a fetcher): when the first repository's read is
+      refused =unavailable=, =not-granted= or =shared-tier= (or the host has no
+      =ctx.repositories=), every repository is read from the forge as in
+      PMON-M4 (the capability is asked once per refresh, not per repository);
+      a repository that is =fetched: false=, whose read failed (=failed=,
+      =invalid=), whose comparison is =truncated=, or whose =agents= the
+      mirror cannot compare is read wholly from the forge alone.
+    - Interest: =registerInterest= for each repository the options name by
+      URL (=urlNamedRepos= in =settings.mjs=), at every refresh until the core
+      accepts it. The manifest's =repos= and =campaigns= items are =anyOf=
+      =owner/name= (=repos= also a bare name) and a GitHub URL; only the URL
+      branch carries =format: repository-url=. The core's
+      =repository_url_values= walks into the marked =anyOf= branch for every
+      item, so an =owner/name= value reaches =canonicalize_remote=, which has
+      no canonical form for it (no scheme, no =host:=); =named_repositories=
+      drops it without refusing the option, and the option set stays valid
+      (neither validator asserts =format=). Such a repository gets no interest
+      and no change notices: it is read from the model when the model already
+      holds it (an enrolled workspace or a checkout on that server), else
+      from the forge, at every poll. A URL entry is shown as =owner/name=, and
+      both spellings are one row.
+    - Refresh: the forge is polled at =refresh-interval= for pull requests;
+      each poll also re-reads the fetcher's model (local, and notices are not
+      durable). A =repositories/changed= whose =branches= name =dev=, =agents=
+      or an =agents-to-dev-*= branch of a watched repository re-reads that
+      repository alone (its Git facts and its pull requests) and replaces its
+      row; a notice of other branches or of a state change alone reads
+      nothing. Reads are serialized, so a re-read never races a full refresh.
+    - Tests: =repositories-read-2026-11-04.json= is the recorded
+      =repositories.read=, derived from the 2026-11-04 capture by
+      =tests/helpers.ts= =repositoriesReadFromCapture= (=BLESS_GOLDENS=1=
+      rewrites it; the capture lacks =dev='s tip, so an existing =dev=
+      resolves to a placeholder, and a stabilisation branch's =behind=). The
+      live tests' core answers =repositories.read= =unavailable= unless a
+      test serves the recording, so the PMON-M2..M4 live tests now cover the
+      forge fallback.
 
 *** Key Source Files
 
