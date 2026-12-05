@@ -4966,6 +4966,9 @@
     - [ ] `[[gate_mcp_tools]]`: the gateway maps an upstream tool to an operation, hides and refuses unmapped upstream tools, pins `tools_digest` and reports drift once.
     - [ ] The wrapped stdio server's `env` for proxy use and a digest-pinned command inside the Extension payload, run by the M7e executor with the executor credential.
     - [ ] A built-in Extension of one service wrapping that vendor's own MCP server, as the proof.
+    - [X] Extension-crate half of the wrapped-MCP gate: the `tools_digest` field, the per-tool `schema_digest`, `tool_digest`/`tools_digest`, and `ToolMap::assess` (changed and new tools held back, unchanged tools keep working); tests in `crates/ah-extensions/tests/gate_mcp_digest.rs`.
+    - [ ] Gateway hook: `tools/list` and `tools/call` apply `ToolMap::assess` (hide and refuse held-back tools, map the vendor name to its operation) and report drift once to the session's owner; a small hook, reviewed by saas-connectors before `gateway.rs` is touched.
+    - [ ] Follow-up milestone after M9 (to be written once the operator approves the spec section): auto-updated classification resources. Bundle format and validator, signed fetch with rollback and offline rules, the unknown-digest fetch in the gateway (M9 leaves that call returning "no newer bundle"), `ah resources status|rollback`, and tests with a local bundle server and corrupted, expired, replayed and revoked bundles. Spec: DSC § "Auto-updated classification resources" (approval pending).
 
 *** Verification
     - test_name: test_gate_manifest_validation_refuses_each_rule
