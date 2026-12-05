@@ -6445,7 +6445,11 @@ taken ahead of, the decisions OD-5 (admission on the binding window of 24 hours 
    - `ah accounts rotate`'s pick (`pick_claude_account`) ranks it on the same terms and reports
      its 5-hour state, not the superseded share.
 5. **Present and unknown.** `present`, and `unknown` with either reason (`no_evidence`,
-   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table).
+   `signals_disagree`), read exactly as before AL48 (row 1 of the decision table), with one
+   exception at the admission stage: an `unknown` account that reports no window of 24 hours or
+   less, read or not, and has a weekly reading is gated on its weekly window (`MAS-INV31`,
+   [Weekly-window admission](#mas-weekly-admission)). An `unknown` account that reports a 5-hour
+   window keeps the 5-hour gate even while that window is unread.
 
 <a id="al48-sel-decisions"></a>
 
