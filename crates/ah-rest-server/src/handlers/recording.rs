@@ -1276,7 +1276,12 @@ pub async fn finalize_recording(
                 .await?;
             drop(guard);
             if finalized_now {
-                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+                session_index::schedule_rebuild(
+                    &state,
+                    tenant_ctx.org_id().as_str(),
+                    &session_id,
+                    session_index::RebuildCause::Finalize,
+                );
             }
             Ok(response)
         }
@@ -1289,7 +1294,12 @@ pub async fn finalize_recording(
             let (response, finalized_now) =
                 finalize_checked(&state, &tenant_ctx, &session_id, &body, async {}).await?;
             if finalized_now {
-                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+                session_index::schedule_rebuild(
+                    &state,
+                    tenant_ctx.org_id().as_str(),
+                    &session_id,
+                    session_index::RebuildCause::Finalize,
+                );
             }
             Ok(response)
         }
@@ -1314,7 +1324,12 @@ pub async fn finalize_recording(
             let (response, finalized_now) =
                 finalize_checked(&state, &tenant_ctx, &session_id, &body, close).await?;
             if finalized_now {
-                session_index::schedule_rebuild(&state, tenant_ctx.org_id().as_str(), &session_id);
+                session_index::schedule_rebuild(
+                    &state,
+                    tenant_ctx.org_id().as_str(),
+                    &session_id,
+                    session_index::RebuildCause::Finalize,
+                );
             }
             Ok(response)
         }

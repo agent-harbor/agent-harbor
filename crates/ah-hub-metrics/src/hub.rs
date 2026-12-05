@@ -177,6 +177,12 @@ pub struct HubMetrics {
     // history.sqlite's 4-connection pool: acquires that timed out, by caller
     // (0.6.18 HF-pool-timeouts).
     pub history_pool_timeouts_total: Family<Counter>,
+    // Whole-entry session-index rebuilds by cause, and the background
+    // catch-up's backlog (0.6.18 HF-append-requeue).
+    pub session_index_rebuilds_total: Family<Counter>,
+    pub session_index_rebuilds_skipped_total: Family<Counter>,
+    pub session_index_backlog_entries: Family<Gauge>,
+    pub session_index_backlog_bytes: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -604,6 +610,36 @@ impl HubMetrics {
                 &["caller"],
                 Counter::default,
             ),
+            session_index_rebuilds_total: Family::new(
+                "ah_hub_session_index_rebuilds_total",
+                "Whole-entry session-index rebuilds that took the rebuild turn, by cause \
+                 (finalize; live_missing: a live append found no entry; queue_cap: the live-append \
+                 queue dropped the session's frames; search_catch_up; listing_catch_up; \
+                 background_catch_up; excerpt).",
+                &["cause"],
+                Counter::default,
+            ),
+            session_index_rebuilds_skipped_total: Family::new(
+                "ah_hub_session_index_rebuilds_skipped_total",
+                "Whole-entry session-index rebuilds skipped because the entry was already current, \
+                 by cause (finalize: the session's metadata was refreshed with one entry update \
+                 instead).",
+                &["cause"],
+                Counter::default,
+            ),
+            session_index_backlog_entries: Family::new(
+                "ah_hub_session_index_backlog_entries",
+                "Sessions whose session-index entry is missing or older than the recording, as \
+                 the background catch-up last read them, less those it has indexed since.",
+                &[],
+                Gauge::default,
+            ),
+            session_index_backlog_bytes: Family::new(
+                "ah_hub_session_index_backlog_bytes",
+                "The recording bytes of ah_hub_session_index_backlog_entries' sessions.",
+                &[],
+                Gauge::default,
+            ),
             wait_state_operator_wait_checks_total: Family::new(
                 "ah_hub_wait_state_operator_wait_checks_total",
                 "Old completed or failed sessions the wait-state backfill checked for a stored \
@@ -818,6 +854,10 @@ impl HubMetrics {
             &self.history_segment_reindex_bytes,
             &self.history_write_failures_total,
             &self.history_pool_timeouts_total,
+            &self.session_index_rebuilds_total,
+            &self.session_index_rebuilds_skipped_total,
+            &self.session_index_backlog_entries,
+            &self.session_index_backlog_bytes,
             &BuildInfo,
         ]
     }
@@ -1062,6 +1102,66 @@ mod tests {
             text.lines().any(|line| line == "ah_hub_wait_facts_watched 0"),
             "the watched gauge at 0 in:\n{text}"
         );
+    }
+
+    /// Every metric family is registered under its own name, and the scrape
+    /// parses: two families under one name (two hotfixes each adding one,
+    /// 0.6.18 hff15 + hff16) would render two `# TYPE` lines for it, which a
+    /// Prometheus scrape rejects. With every label-less counter at 0 and one
+    /// series of each session-index family, each `# TYPE` name appears once
+    /// and every sample line is `name{labels} value` with a numeric value.
+    ///
+    /// Revert check: a family registered under another family's name, and
+    /// the check names it.
+    #[test]
+    fn every_metric_family_is_registered_once_and_the_scrape_parses() {
+        let metrics = HubMetrics::new();
+        let mut seen = std::collections::HashMap::new();
+        for name in metrics.families().iter().filter_map(|family| family.family_name()) {
+            *seen.entry(name).or_insert(0usize) += 1;
+        }
+        let twice: Vec<_> = seen.iter().filter(|(_, n)| **n > 1).map(|(name, _)| *name).collect();
+        assert!(
+            twice.is_empty(),
+            "every metric family is registered once; twice: {twice:?}"
+        );
+
+        metrics.export_zeros();
+        metrics.session_index_rebuilds_total.with(&["finalize"]).inc();
+        metrics.session_index_rebuilds_skipped_total.with(&["finalize"]).inc();
+        metrics.session_index_backlog_entries.with(&[]).set(1.0);
+        metrics.session_index_backlog_bytes.with(&[]).set(1.0);
+        let text = metrics.render();
+        let mut types = std::collections::HashMap::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let name = rest.split_whitespace().next().unwrap_or_default();
+                *types.entry(name.to_string()).or_insert(0usize) += 1;
+            } else if !line.starts_with('#') && !line.is_empty() {
+                let (series, value) = line.rsplit_once(' ').unwrap_or((line, ""));
+                assert!(
+                    value.parse::<f64>().is_ok(),
+                    "a numeric sample value in {line:?}"
+                );
+                let name = series.split('{').next().unwrap_or_default();
+                assert!(
+                    !name.is_empty()
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':'),
+                    "a valid metric name in {line:?}"
+                );
+            }
+        }
+        let repeated: Vec<_> = types.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(
+            repeated.is_empty(),
+            "each # TYPE name appears once in the scrape: {repeated:?}"
+        );
+        for name in [
+            "ah_hub_session_index_rebuilds_total",
+            "ah_hub_session_index_rebuilds_skipped_total",
+        ] {
+            assert_eq!(types.get(name), Some(&1), "{name} renders once");
+        }
     }
 
     /// The `job` label values are a contract with the dashboards: renaming

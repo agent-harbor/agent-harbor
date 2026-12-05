@@ -343,6 +343,9 @@ pub struct SessionIndexService {
     /// Sessions whose entry is large ([`COALESCE_ENTRY_BYTES`]), with when
     /// it was last written whole or updated (0.6.18 HF-flush-coalesce).
     large_entries: Mutex<HashMap<String, Instant>>,
+    /// Sessions whose last live-append update failed transiently: the retry
+    /// count and when the flusher may try again (0.6.18 HF-append-requeue).
+    append_backoff: Mutex<HashMap<String, (u32, Instant)>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
 }
@@ -482,6 +485,38 @@ fn update_deferred(service: &SessionIndexService, session_id: &str, queued: &Que
     last.elapsed() < window && queued.last_arrival.elapsed() < idle
 }
 
+/// The first retry delay of a live-append update that failed transiently
+/// (0.6.18 HF-append-requeue); it doubles per failure.
+pub const APPEND_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest retry delay of a live-append update.
+pub const APPEND_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// Whether `session_id`'s flusher waits before retrying a failed update.
+fn append_backing_off(service: &SessionIndexService, session_id: &str) -> bool {
+    service
+        .append_backoff
+        .lock()
+        .ok()
+        .and_then(|backoff| backoff.get(session_id).map(|(_, until)| *until))
+        .is_some_and(|until| Instant::now() < until)
+}
+
+/// Note a transient failure of `session_id`'s update: the next retry waits
+/// [`APPEND_RETRY_FIRST`], doubling to [`APPEND_RETRY_MAX`]. The delay.
+fn back_off_append(service: &SessionIndexService, session_id: &str) -> Duration {
+    let Ok(mut backoff) = service.append_backoff.lock() else {
+        return APPEND_RETRY_FIRST;
+    };
+    let attempt = backoff.get(session_id).map_or(0, |(attempt, _)| *attempt);
+    let delay = APPEND_RETRY_FIRST.saturating_mul(1u32 << attempt.min(16)).min(APPEND_RETRY_MAX);
+    backoff.insert(
+        session_id.to_string(),
+        (attempt + 1, Instant::now() + delay),
+    );
+    delay
+}
+
 /// Whether `session_id`'s large entry has an update queued for later
 /// ([`update_deferred`]): current within the window, so a catch-up skips it.
 fn update_pending(service: &SessionIndexService, session_id: &str) -> bool {
@@ -544,6 +579,7 @@ impl Default for SessionIndexService {
             entry_updates: tokio::sync::Semaphore::new(ENTRY_UPDATES_AT_ONCE),
             entry_update_work: IndexWork::default(),
             large_entries: Mutex::default(),
+            append_backoff: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: Mutex::default(),
         }
@@ -580,6 +616,10 @@ mod test_hooks {
         pub(super) turn_waits: Option<tokio::sync::mpsc::UnboundedSender<String>>,
         pub(super) rebuild_scheduled: HashMap<String, usize>,
         pub(super) rebuild_done: HashMap<String, usize>,
+        /// Per session: whole rebuilds that took the rebuild turn, and the
+        /// finalize rebuilds skipped for a current entry (HF-finalize-current).
+        pub(super) whole_rebuilds: HashMap<String, usize>,
+        pub(super) rebuilds_skipped_current: HashMap<String, usize>,
         /// Per session: the debounced index appends made, and the frames
         /// they carried ([`super::queue_appended_frames`]).
         pub(super) index_appends: HashMap<String, (usize, usize)>,
@@ -624,6 +664,38 @@ impl SessionIndexService {
             .ok()
             .and_then(|hooks| hooks.rebuild_done.get(session_id).copied())
             .unwrap_or(0)
+    }
+
+    /// How many whole rebuilds of `session_id` took the rebuild turn
+    /// ([`index_session_full`]).
+    pub fn whole_rebuilds(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.whole_rebuilds.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// How many finalize rebuilds of `session_id` found its entry current and
+    /// refreshed its metadata instead (0.6.18 HF-finalize-current).
+    pub fn rebuilds_skipped_current(&self, session_id: &str) -> usize {
+        self.hooks
+            .lock()
+            .ok()
+            .and_then(|hooks| hooks.rebuilds_skipped_current.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn count_whole_rebuild(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.whole_rebuilds.entry(session_id.to_string()).or_default() += 1;
+        }
+    }
+
+    fn count_rebuild_skipped_current(&self, session_id: &str) {
+        if let Ok(mut hooks) = self.hooks.lock() {
+            *hooks.rebuilds_skipped_current.entry(session_id.to_string()).or_default() += 1;
+        }
     }
 
     /// How many debounced index appends `session_id` got, and how many
@@ -1741,6 +1813,7 @@ pub async fn index_session_full(
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
+    cause: RebuildCause,
 ) -> IndexResult<()> {
     // A deleted session's recording is not a session (NI-OD6,
     // `crate::session_deletion`): it gets no entry, whichever caller asks.
@@ -1757,6 +1830,13 @@ pub async fn index_session_full(
     let _turn = state.session_index.rebuild_turn().await;
     let _work = state.session_index.index_work.enter();
     let turn_taken = Instant::now();
+    ah_hub_metrics::hub().session_index_rebuilds_total.with(&[cause.as_str()]).inc();
+    #[cfg(feature = "test-support")]
+    state.session_index.count_whole_rebuild(session_id);
+    #[cfg(test)]
+    if let Ok(mut seen) = REBUILD_CAUSES.lock() {
+        seen.push((session_id.to_string(), cause));
+    }
     let memory_before = crate::allocator::memory_mib();
     let row = row_metadata(state, org_id, session_id, has_session_row).await?;
     let events_path =
@@ -1839,6 +1919,7 @@ pub async fn index_session_full(
     .await;
     after_whole_rebuild(
         session_id,
+        cause,
         turn_taken.elapsed(),
         text_bytes,
         events,
@@ -1880,6 +1961,43 @@ pub async fn index_session_full(
 /// segment-format upgrade wait for.
 pub const REBUILD_TURN_HELD_LOG: Duration = Duration::from_secs(60);
 
+/// Why a whole-entry rebuild ran (0.6.18 HF-append-requeue): the `cause` of
+/// the turn-held INFO and of `ah_hub_session_index_rebuilds_total`, so a
+/// train of rebuilds reads as what started them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildCause {
+    /// A finalize that just finalized the recording.
+    Finalize,
+    /// A live append that found no entry to add to.
+    LiveMissing,
+    /// The live-append queue dropped the session's frames.
+    QueueCap,
+    /// A search's catch-up of missing and stale entries.
+    SearchCatchUp,
+    /// A listing's catch-up of missing entries.
+    ListingCatchUp,
+    /// The background catch-up of a tenant's backlog.
+    BackgroundCatchUp,
+    /// An excerpt's refresh of its session's stale entry.
+    Excerpt,
+}
+
+impl RebuildCause {
+    /// The label value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finalize => "finalize",
+            Self::LiveMissing => "live_missing",
+            Self::QueueCap => "queue_cap",
+            Self::SearchCatchUp => "search_catch_up",
+            Self::ListingCatchUp => "listing_catch_up",
+            Self::BackgroundCatchUp => "background_catch_up",
+            Self::Excerpt => "excerpt",
+        }
+    }
+}
+
 /// A rebuild whose entry held at least this much text gives the memory it
 /// freed back to the system (0.6.18 HF-rebuild-bound).
 pub const REBUILD_TRIM_TEXT_BYTES: usize = 8 << 20;
@@ -1890,6 +2008,7 @@ pub const REBUILD_TRIM_TEXT_BYTES: usize = 8 << 20;
 /// transient otherwise stay resident until a later trim).
 async fn after_whole_rebuild(
     session_id: &str,
+    cause: RebuildCause,
     held: Duration,
     text_bytes: usize,
     events: u64,
@@ -1919,6 +2038,7 @@ async fn after_whole_rebuild(
         info!(
             target: "ah_rest_server::session_index",
             session_id,
+            cause = cause.as_str(),
             held_s = held.as_secs(),
             text_bytes,
             events,
@@ -1980,6 +2100,16 @@ async fn release_off_runtime<T: Send + 'static>(value: T, trim: bool) -> Option<
     };
     tokio::task::spawn_blocking(release).await.ok().flatten()
 }
+
+/// Tests only: each rebuild that took the turn, with its cause.
+#[cfg(test)]
+static REBUILD_CAUSES: Mutex<Vec<(String, RebuildCause)>> = Mutex::new(Vec::new());
+
+/// Tests only: each value the backlog gauges were set to, with the session
+/// the background catch-up was at (the first of a batch it read; the one it
+/// just indexed).
+#[cfg(test)]
+static BACKLOG_SEEN: Mutex<Vec<(String, usize, u64)>> = Mutex::new(Vec::new());
 
 /// Tests only: the trims [`after_whole_rebuild`] ran.
 #[cfg(test)]
@@ -2229,7 +2359,7 @@ fn enqueue_frames(
     if let Ok(mut overflowed) = service.queue_overflowed.lock() {
         overflowed.insert(session_id.to_string());
     }
-    schedule_rebuild(state, org_id, session_id);
+    schedule_rebuild(state, org_id, session_id, RebuildCause::QueueCap);
     Enqueued::Dropped
 }
 
@@ -2271,7 +2401,9 @@ fn spawn_flusher(state: &AppState, session_id: &str) {
                 }
                 // A large entry's frames wait for its window or its idle time
                 // (0.6.18 HF-flush-coalesce).
-                if update_deferred(&state.session_index, &session_id, queued) {
+                if update_deferred(&state.session_index, &session_id, queued)
+                    || append_backing_off(&state.session_index, &session_id)
+                {
                     None
                 } else {
                     Some((
@@ -2318,7 +2450,10 @@ pub async fn flush_queued_appends(state: &AppState, org_id: &str, only: Option<&
                         Some(only) => only == session_id.as_str(),
                         // A search's flush leaves a large entry's frames for
                         // its window: its text cannot grow (HF-flush-coalesce).
-                        None => !update_deferred(&state.session_index, session_id, queued),
+                        None => {
+                            !update_deferred(&state.session_index, session_id, queued)
+                                && !append_backing_off(&state.session_index, session_id)
+                        }
                     }
             })
             .map(|(session_id, queued)| {
@@ -2440,6 +2575,9 @@ pub async fn index_appended_frames(
     match outcome {
         Ok(SessionIndexAppendOutcome::Appended { added }) => {
             debug!(session_id, added, "session index: appended events");
+            if let Ok(mut backoff) = state.session_index.append_backoff.lock() {
+                backoff.remove(session_id);
+            }
             let entry_bytes = note_entry_size(state, &store, org_id, session_id).await;
             after_large_entry_update(session_id, large, entry_bytes, update_time, frames.len())
                 .await;
@@ -2479,11 +2617,27 @@ pub async fn index_appended_frames(
             // Built whole in the background: the append does not wait for
             // the rebuild turn (§4 "When"). Its snapshot is taken after these
             // frames were written, so it holds them.
-            schedule_rebuild(state, org_id, session_id);
+            schedule_rebuild(state, org_id, session_id, RebuildCause::LiveMissing);
         }
         Err(error) => {
             count_history_write_failure("append", &error);
-            warn!(session_id, error = %error, "session index: appending events failed");
+            if ah_local_db::history::is_transient_reindex_error(&error) {
+                // A transient failure never makes the entry stale (0.6.18
+                // HF-append-requeue): its frames go back to the head of the
+                // queue, bounded by the queue's cap, and the flusher retries
+                // after a backoff; a dropped update made a stale entry that a
+                // catch-up then rebuilt whole.
+                let delay = back_off_append(&state.session_index, session_id);
+                requeue_frames(state, org_id, session_id, frames.to_vec(), acknowledged_seq);
+                info!(
+                    session_id,
+                    retry_in_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+                    error = %error,
+                    "session index: appending events failed for now; requeued"
+                );
+            } else {
+                warn!(session_id, error = %error, "session index: appending events failed");
+            }
         }
     }
 }
@@ -2619,12 +2773,18 @@ async fn create_entry_from_frames(
 /// changed it first (Fleet-Session-Archive.md §4 "Never twice").
 const APPEND_ATTEMPTS: usize = 3;
 
-/// Rebuild a finalized recording's entry (eager indexing only).
-pub async fn index_finalized_recording(state: &AppState, org_id: &str, session_id: &str) {
+/// Rebuild a session's entry in the background (eager indexing only), for
+/// `cause` ([`schedule_rebuild`]).
+pub async fn index_finalized_recording(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    cause: RebuildCause,
+) {
     let Some(store) = eager_store(state).await else {
         return;
     };
-    if let Err(error) = index_session_full(state, &store, org_id, session_id, true).await {
+    if let Err(error) = index_session_full(state, &store, org_id, session_id, true, cause).await {
         count_history_write_failure("rebuild", &error);
         warn!(session_id, error = %error, "session index: indexing a finalized recording failed");
     }
@@ -2640,7 +2800,7 @@ pub async fn index_finalized_recording(state: &AppState, org_id: &str, session_i
 /// A request folded into a running rebuild (a re-import's new generation
 /// finalized while the old one's rebuild runs) can leave the entry older than
 /// the recording; the next search's catch-up rebuilds it.
-pub fn schedule_rebuild(state: &AppState, org_id: &str, session_id: &str) {
+pub fn schedule_rebuild(state: &AppState, org_id: &str, session_id: &str, cause: RebuildCause) {
     if !state.config.index_recordings_on_upload {
         return;
     }
@@ -2672,18 +2832,142 @@ pub fn schedule_rebuild(state: &AppState, org_id: &str, session_id: &str) {
         // during a rebuild (0.6.18 HF-append-queue-cap): that rebuild's
         // snapshot may predate them. A drop before a rebuild's snapshot is
         // covered by it.
+        let mut cause = cause;
         loop {
             take_queue_overflowed(&state.session_index, &session_id);
-            index_finalized_recording(&state, &org_id, &session_id).await;
+            // A finalize of an entry that is already current refreshes its
+            // metadata instead of a whole rebuild (0.6.18 HF-finalize-current).
+            if cause == RebuildCause::Finalize
+                && refresh_current_entry(&state, &org_id, &session_id).await
+            {
+                #[cfg(feature = "test-support")]
+                state.session_index.count_rebuild_skipped_current(&session_id);
+            } else {
+                index_finalized_recording(&state, &org_id, &session_id, cause).await;
+            }
             if !take_queue_overflowed(&state.session_index, &session_id) {
                 break;
             }
+            cause = RebuildCause::QueueCap;
             #[cfg(feature = "test-support")]
             state.session_index.count_rebuild_scheduled(&session_id);
         }
         #[cfg(feature = "test-support")]
         state.session_index.count_rebuild_done(&session_id);
     });
+}
+
+/// Whether a finalize's whole rebuild of `session_id` can be skipped (0.6.18
+/// HF-finalize-current), and if so its metadata refreshed. The session's
+/// queued live-append frames go in first, past a large entry's deferral (a
+/// finalize covers a session's end). Then the entry must exist and reach the
+/// recording's acknowledged sequence (a re-import removed its entry), and a
+/// merge must express the session's metadata ([`merge_expresses`]): the
+/// metadata goes in with one entry update and no events, under an update
+/// permit like any live append, and the answer is `true`. Anything else (no
+/// store, an entry behind or missing, a metadata change a merge cannot make,
+/// an error) answers `false`: the caller rebuilds the entry whole.
+async fn refresh_current_entry(state: &AppState, org_id: &str, session_id: &str) -> bool {
+    let Some(store) = eager_store(state).await else {
+        return false;
+    };
+    if !tenant_transactions_available(state) {
+        return false;
+    }
+    flush_queued_appends(state, org_id, Some(session_id)).await;
+    let checked: IndexResult<Option<SessionIndexAppend>> = async {
+        let Some(record) = RecordingsIndexStore::new(state.db.pool()).get(session_id).await? else {
+            return Ok(None);
+        };
+        let acknowledged = record.acknowledged_seq;
+        let (source_seq, entry) = {
+            let mut tx = state.db.begin_tenant_tx(org_id).await?;
+            let source_seq =
+                store.session_index_source_seq(tx.as_mut(), org_id, session_id).await?;
+            let entry = if source_seq.is_some_and(|seq| seq >= acknowledged) {
+                store.session_index_entry(tx.as_mut(), org_id, session_id).await?
+            } else {
+                None
+            };
+            tx.commit().await.map_err(ah_local_db::Error::from)?;
+            (source_seq, entry)
+        };
+        let (Some(source_seq), Some(entry)) = (source_seq, entry) else {
+            return Ok(None);
+        };
+        let stored = SessionIndexMetadata::read_back(&entry);
+        // A capped entry's decrypted copy is freed off the runtime.
+        drop(tokio::task::spawn_blocking(move || drop(entry)));
+        let row = row_metadata(state, org_id, session_id, true).await?;
+        if !merge_expresses(&stored, &row) {
+            return Ok(None);
+        }
+        Ok(Some(SessionIndexAppend {
+            org_id: org_id.to_string(),
+            session_id: session_id.to_string(),
+            metadata: row,
+            entries: Vec::new(),
+            urls: Vec::new(),
+            source_seq,
+        }))
+    }
+    .await;
+    let append = match checked {
+        Ok(Some(append)) => append,
+        Ok(None) => return false,
+        Err(error) => {
+            warn!(session_id, error = %error, "session index: checking a finalized entry failed; rebuilding it");
+            return false;
+        }
+    };
+    let outcome = {
+        let _permit = state.session_index.entry_updates.acquire().await.ok();
+        store.append_session_index_retrying(&state.db, &append, APPEND_ATTEMPTS).await
+    };
+    match outcome {
+        Ok(SessionIndexAppendOutcome::Appended { .. }) => {
+            ah_hub_metrics::hub()
+                .session_index_rebuilds_skipped_total
+                .with(&[RebuildCause::Finalize.as_str()])
+                .inc();
+            info!(
+                target: "ah_rest_server::session_index",
+                session_id,
+                source_seq = append.source_seq,
+                "session index: a finalized entry is current; its metadata was refreshed, no whole rebuild"
+            );
+            true
+        }
+        Ok(_) => false,
+        Err(error) => {
+            count_history_write_failure("append", &error);
+            warn!(session_id, error = %error, "session index: refreshing a finalized entry failed; rebuilding it");
+            false
+        }
+    }
+}
+
+/// Whether merging `row` into the `stored` metadata
+/// ([`SessionIndexMetadata::merge_from`]) gives what a whole rebuild would
+/// write: a merge never clears a field, so a provenance field the session no
+/// longer carries (its origin node; with provenance, its origin host, native
+/// session id or path) needs the rebuild. Times need none: a rebuild, like
+/// the merge, keeps the earliest creation and the latest update time of the
+/// row and the recorded events.
+fn merge_expresses(stored: &SessionIndexMetadata, row: &SessionIndexMetadata) -> bool {
+    let set = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let cleared = |stored: &Option<String>, row: &Option<String>| set(stored) && !set(row);
+    if cleared(&stored.origin_node, &row.origin_node) {
+        return false;
+    }
+    if set(&row.origin_node)
+        && (cleared(&stored.origin_host, &row.origin_host)
+            || cleared(&stored.native_session_id, &row.native_session_id)
+            || cleared(&stored.native_path, &row.native_path))
+    {
+        return false;
+    }
+    true
 }
 
 /// Whether the live-append queue dropped `session_id`'s frames since this
@@ -2743,6 +3027,7 @@ pub async fn catch_up(state: &AppState, org_id: &str, budget: usize) -> IndexRes
             org_id,
             &item.session_id,
             item.has_session_row,
+            RebuildCause::SearchCatchUp,
         )
         .await
         {
@@ -2790,6 +3075,7 @@ pub async fn catch_up_unlisted(state: &AppState, org_id: &str, budget: usize) ->
             org_id,
             &item.session_id,
             item.has_session_row,
+            RebuildCause::ListingCatchUp,
         )
         .await
         {
@@ -2912,6 +3198,8 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                     }
                 };
                 let batch_len = batch.len();
+                let (mut backlog_left, mut backlog_bytes) =
+                    (batch_len, publish_backlog(&state, &batch).await);
                 let pending: Vec<_> =
                     batch.into_iter().filter(|item| !tried.contains(&item.session_id)).collect();
                 if pending.is_empty() {
@@ -2930,6 +3218,7 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                             &org_id,
                             &item.session_id,
                             item.has_session_row,
+                            RebuildCause::BackgroundCatchUp,
                         ),
                     )
                     .await;
@@ -2942,7 +3231,11 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
                         }
                     }
                     // Paced by the recording it read (0.6.18 HF-history-wal).
-                    pacer.read(recording_bytes(&state, &item.session_id)).await;
+                    let bytes = recording_bytes(&state, &item.session_id);
+                    backlog_left = backlog_left.saturating_sub(1);
+                    backlog_bytes = backlog_bytes.saturating_sub(bytes);
+                    set_backlog_gauges(&item.session_id, backlog_left, backlog_bytes);
+                    pacer.read(bytes).await;
                     tried.insert(item.session_id);
                     left = total.saturating_sub(tried.len());
                     if tried.len().is_multiple_of(CATCH_UP_PROGRESS_EVERY) {
@@ -2973,6 +3266,41 @@ fn spawn_background_catch_up(state: &AppState, store: IndexStore, org_id: &str) 
     ));
 }
 
+/// Publish the backlog the background catch-up just read (0.6.18
+/// HF-append-requeue): its sessions and their recordings' bytes, read on the
+/// blocking pool (a backlog can hold many sessions). Returns the bytes.
+async fn publish_backlog(state: &AppState, items: &[ah_local_db::SessionIndexBacklogItem]) -> u64 {
+    let dir = state.config.recordings_dir.clone();
+    let ids: Vec<String> = items.iter().map(|item| item.session_id.clone()).collect();
+    let bytes = tokio::task::spawn_blocking(move || {
+        dir.map_or(0, |dir| {
+            ids.iter()
+                .filter_map(|id| std::fs::metadata(events_ahr_path(&dir, id)).ok())
+                .map(|metadata| metadata.len())
+                .sum::<u64>()
+        })
+    })
+    .await
+    .unwrap_or(0);
+    set_backlog_gauges(
+        items.first().map_or("", |item| item.session_id.as_str()),
+        items.len(),
+        bytes,
+    );
+    bytes
+}
+
+/// `ah_hub_session_index_backlog_entries` and `_bytes`.
+fn set_backlog_gauges(_at: &str, entries: usize, bytes: u64) {
+    #[cfg(test)]
+    if let Ok(mut seen) = BACKLOG_SEEN.lock() {
+        seen.push((_at.to_string(), entries, bytes));
+    }
+    let hub = ah_hub_metrics::hub();
+    hub.session_index_backlog_entries.with(&[]).set(entries as f64);
+    hub.session_index_backlog_bytes.with(&[]).set(bytes as f64);
+}
+
 /// Bring one session's entry up to date before it is excerpted.
 ///
 /// # Errors
@@ -2996,7 +3324,15 @@ pub async fn refresh_session(
     if stored.is_some_and(|seq| seq >= acknowledged) {
         return Ok(());
     }
-    index_session_full(state, store, org_id, session_id, has_session_row).await
+    index_session_full(
+        state,
+        store,
+        org_id,
+        session_id,
+        has_session_row,
+        RebuildCause::Excerpt,
+    )
+    .await
 }
 
 /// Remove `session_id`'s entry from the session index on `conn` (the
@@ -3490,6 +3826,74 @@ mod tests {
                 ))
             }
         });
+    }
+
+    /// 0.6.18 HF-append-requeue (hub-perf-lead): every whole-entry rebuild
+    /// names its cause, and the background catch-up publishes the backlog it
+    /// works through, so production can tell whether a loop of stale entries
+    /// drains. Three sessions with 8 KiB recordings have no entry; a search's
+    /// catch-up with no budget hands them all to the background task. Each is
+    /// rebuilt once with the cause `background_catch_up`, counted in
+    /// `ah_hub_session_index_rebuilds_total`; the backlog gauges start at the
+    /// three sessions and their recordings' bytes and fall to zero.
+    ///
+    /// Revert check: the background catch-up's rebuilds pass
+    /// `RebuildCause::SearchCatchUp`, and the causes are wrong.
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(catch_up_rate)]
+    async fn a_background_catch_up_counts_its_rebuilds_and_its_backlog() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, ids, bytes) = state_with_recordings(dir.path(), "7a0c5e21", 3, 8).await;
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let counter = || {
+            ah_hub_metrics::hub()
+                .session_index_rebuilds_total
+                .with(&["background_catch_up"])
+                .get()
+        };
+        let counted_before = counter();
+        catch_up(&state, &org, 0).await.expect("catch-up");
+        wait_for_background(&state, &org).await;
+        let ours = |id: &str| ids.iter().any(|ours| ours == id);
+        let causes: Vec<(String, RebuildCause)> = REBUILD_CAUSES
+            .lock()
+            .expect("causes")
+            .iter()
+            .filter(|(id, _)| ours(id))
+            .cloned()
+            .collect();
+        let mut rebuilt: Vec<&str> = causes.iter().map(|(id, _)| id.as_str()).collect();
+        rebuilt.sort_unstable();
+        assert_eq!(
+            rebuilt,
+            ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            "each session rebuilt once"
+        );
+        assert!(
+            causes.iter().all(|(_, cause)| *cause == RebuildCause::BackgroundCatchUp),
+            "the background catch-up's rebuilds name their cause: {causes:?}"
+        );
+        assert!(
+            counter() - counted_before >= 3,
+            "ah_hub_session_index_rebuilds_total{{cause=background_catch_up}} counted them"
+        );
+        let seen: Vec<(String, usize, u64)> = BACKLOG_SEEN
+            .lock()
+            .expect("backlog")
+            .iter()
+            .filter(|(id, _, _)| ours(id))
+            .cloned()
+            .collect();
+        assert_eq!(
+            seen.first().map(|(_, entries, bytes)| (*entries, *bytes)),
+            Some((3, bytes)),
+            "the backlog as the catch-up first read it: {seen:?}"
+        );
+        assert_eq!(
+            seen.last().map(|(_, entries, bytes)| (*entries, *bytes)),
+            Some((0, 0)),
+            "the backlog drained: {seen:?}"
+        );
     }
 
     /// HHP-M5 (I8): a live session's appends do not each update its index
@@ -4075,7 +4479,9 @@ mod tests {
         let (a, b) = (ids[0].clone(), ids[1].clone());
         for id in [&a, &b] {
             acknowledge(id.clone()).await;
-            index_session_full(&state, &store, &org, id, true).await.expect("an entry");
+            index_session_full(&state, &store, &org, id, true, RebuildCause::SearchCatchUp)
+                .await
+                .expect("an entry");
         }
         assert_eq!(
             stale(&state, &store).await,
@@ -4208,7 +4614,9 @@ mod tests {
         let store = index_store(&state).await.expect("store");
         for id in &ids {
             set_acknowledged(&state, dir, id, None).await;
-            index_session_full(&state, &store, &org, id, true).await.expect("an entry");
+            index_session_full(&state, &store, &org, id, true, RebuildCause::SearchCatchUp)
+                .await
+                .expect("an entry");
         }
         (state, store, org, ids)
     }
@@ -4697,7 +5105,9 @@ mod tests {
         }
         writers.flush_session(id);
         set_acknowledged(&state, dir.path(), id, None).await;
-        index_session_full(&state, &store, &org, id, true).await.expect("a large entry");
+        index_session_full(&state, &store, &org, id, true, RebuildCause::SearchCatchUp)
+            .await
+            .expect("a large entry");
         let bytes = store
             .session_index_entry_bytes(&state.db, &org, id)
             .await
@@ -4727,6 +5137,76 @@ mod tests {
         assert_eq!(
             updates, 1,
             "one deferred update per window through history.sqlite: {updates}"
+        );
+    }
+
+    /// 0.6.18 HF-append-requeue (hub-perf-lead, hff16): a live-append update
+    /// that fails transiently (here: no pooled connection of history.sqlite
+    /// within its 10 s acquire timeout, every connection held) puts its
+    /// frames back and retries after a backoff; once the pool is free the
+    /// entry is current, and no rebuild was scheduled. A dropped update used
+    /// to leave the entry stale for a catch-up to rebuild WHOLE, which on
+    /// production fed long rebuild holds.
+    ///
+    /// Revert check: the frames are dropped on any failure, and the entry
+    /// went stale.
+    #[cfg(feature = "test-support")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(coalescing)]
+    async fn a_transient_update_failure_leaves_the_entry_current_with_no_rebuild() {
+        reset_coalescing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (state, store, org, ids) = current_entries_in(dir.path(), "7a0c5e9a", 1, true).await;
+        let id = &ids[0];
+        let idx = read_recording(
+            &events_ahr_path(dir.path(), id),
+            None,
+            &mut IndexAccumulator::default(),
+        )
+        .expect("recording")
+            + 1;
+        // Every connection of history.sqlite's pool (4) held past the acquire
+        // timeout: the update fails with a pool timeout.
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(store.hold_connection_for_tests().await.expect("a pooled connection"));
+        }
+        let pool_failures = || {
+            ah_hub_metrics::hub()
+                .history_write_failures_total
+                .with(&["append", "pool"])
+                .get()
+        };
+        let failures_before = pool_failures();
+        live_append(&state, dir.path(), &org, id, idx).await;
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while pool_failures() <= failures_before {
+            assert!(
+                Instant::now() < deadline,
+                "the update never failed on the held pool"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let requeued = !state.session_index.append_backoff.lock().expect("backoff").is_empty();
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while source_seq(&state, &store, &org, id).await != Some(i64::from(idx))
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let covered = source_seq(&state, &store, &org, id).await;
+        let stale = stale_ids(&state, &store, &org).await;
+        assert!(
+            covered == Some(i64::from(idx)) && stale.is_empty(),
+            "a transient update failure must not leave the entry behind; the entry went stale: \
+             covers {covered:?}, wanted {idx}; stale {stale:?}"
+        );
+        assert!(requeued, "the failed update was requeued with a backoff");
+        assert_eq!(
+            state.session_index.rebuilds_scheduled(id),
+            0,
+            "no rebuild was scheduled"
         );
     }
 }

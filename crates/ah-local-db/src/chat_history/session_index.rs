@@ -436,7 +436,10 @@ impl SessionIndexMetadata {
         extra.remove(keys::RETIRED_IMPORTED);
     }
 
-    fn read_back(session: &DecryptedChatSession) -> Self {
+    /// The metadata a stored entry holds (its payload's extra metadata), as a
+    /// whole rebuild or an append would merge it.
+    #[must_use]
+    pub fn read_back(session: &DecryptedChatSession) -> Self {
         let extra = &session.payload.extra_metadata;
         let get = |key: &str| extra.get(key).filter(|v| !v.is_empty()).cloned();
         let pull_requests = session

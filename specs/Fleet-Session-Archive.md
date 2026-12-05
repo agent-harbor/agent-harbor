@@ -1163,6 +1163,64 @@ stores, searches and excerpts entries).
   drop is logged at INFO with its session and bytes. Other sessions' queued
   frames are untouched. Test: `crossing_the_append_queue_cap_drops_only_that_sessions_frames`.
 
+  **A transient failure of a live-append update never makes the entry stale
+  (0.6.18 HF-append-requeue).** An update that fails on a pooled connection
+  it could not get in time, or on SQLite's writer being busy or locked
+  (`is_transient_reindex_error`: `PoolTimedOut`, SQLite codes 5 and 6 with
+  their extended codes), puts its frames back at the head of its session's
+  queue, before any frames queued after them, and the session's flusher
+  retries after a backoff of 1 s, doubling to at most 30 s
+  (`APPEND_RETRY_FIRST`, `APPEND_RETRY_MAX`), cleared by the next update
+  that succeeds; a search's flush waits for the backoff too, a rebuild's and
+  a shutdown's do not. The queue's bound (above) still holds: a requeue that
+  would cross it drops the session's frames and schedules one rebuild. Any
+  other failure drops the frames as before (the entry is then older than its
+  recording, for the next catch-up). Why: a dropped update left its entry
+  stale, and every search's or background catch-up rebuilt it WHOLE under
+  the rebuild turn; on production (hff12, 2026-12-04) that fed itself:
+  long holds made updates time out on the pool, those entries went stale,
+  and their whole rebuilds made the next long holds. Test:
+  `a_transient_update_failure_leaves_the_entry_current_with_no_rebuild`.
+
+  Each whole-entry rebuild names why it ran (`RebuildCause`): `finalize`,
+  `live_missing` (a live append found no entry), `queue_cap` (the queue's
+  bound dropped the session's frames, also a rebuild that runs again for a
+  drop during it), `search_catch_up`, `listing_catch_up`,
+  `background_catch_up` and `excerpt`. 'A rebuild held the rebuild turn for
+  over a minute' carries it as `cause`, and
+  `ah_hub_session_index_rebuilds_total{cause}` counts every rebuild that took
+  the turn. The background catch-up publishes the backlog it works through:
+  `ah_hub_session_index_backlog_entries` and `_bytes` (the sessions it last
+  read as missing or stale and their recordings' bytes, less each one it
+  indexed since; after the last batch, what it tried and left). Why: without
+  them a train of long holds cannot be split between a loop of stale
+  entries and other rebuilds, nor told to drain. Test:
+  `a_background_catch_up_counts_its_rebuilds_and_its_backlog`.
+
+  **A finalize rebuilds an entry only when it is behind (0.6.18
+  HF-finalize-current).** The rebuild a finalize schedules first adds the
+  session's queued live-append frames to its entry (past a large entry's
+  deferral: a finalize still covers a session's end), then compares the
+  entry with the recording: when the entry exists and its recording
+  sequence reaches the recording's acknowledged sequence, it does not
+  rebuild the entry whole. It refreshes the entry's session metadata
+  instead (the session row's title, agent, repository, branch and times, and
+  an imported session's provenance), with one entry update and no new
+  events. A re-import removes the entry, so its finalize still rebuilds; so
+  does any finalize whose metadata a merge cannot express (a provenance field
+  the registration no longer carries; times are merged as a rebuild merges
+  them: earliest creation, latest update), and any whose entry is behind. Each skip is logged at INFO.
+  Why: every finalize rebuilt its entry whole under the rebuild turn, 10-12
+  min for a capped entry, even when its live appends had already brought the
+  entry up to date; on production (hff12, 2026-12-04) importers re-finalized
+  growing store sessions (action `append`) and back-to-back capped rebuilds
+  held the turn while the live appends behind them timed out on the pool. An
+  imported append's frames reach the entry only with HF-import-append (next
+  hotfix); until then such an entry is behind at its finalize and is still
+  rebuilt. Tests:
+  `a_live_session_finalize_of_a_current_entry_runs_no_whole_rebuild`,
+  `a_reimport_finalize_still_rebuilds_the_entry`.
+
   <!-- cspell:ignore entrys -->
 
   **Live-append updates of large entries are coalesced and bounded (0.6.18

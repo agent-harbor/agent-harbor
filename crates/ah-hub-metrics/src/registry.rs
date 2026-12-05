@@ -305,11 +305,21 @@ impl<T: Metric> Family<T> {
 /// Anything the registry can render.
 pub trait Render: Send + Sync {
     fn render(&self, out: &mut String);
+
+    /// The metric name it renders under, for a registry check that no two
+    /// families share one; `None` for a hand-written renderer.
+    fn family_name(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 impl<T: Metric> Render for Family<T> {
     fn render(&self, out: &mut String) {
         Family::render(self, out)
+    }
+
+    fn family_name(&self) -> Option<&'static str> {
+        Some(self.name)
     }
 }
 

@@ -1038,7 +1038,14 @@ fn a_rebuild_neither_holds_up_appends_nor_loses_their_events() {
         );
 
         let (mut held, permits) = state.session_index.hold_rebuilds_after_snapshot();
-        ah_rest_server::session_index::schedule_rebuild(&state, &org, session_id);
+        ah_rest_server::session_index::schedule_rebuild(
+            &state,
+            &org,
+            session_id,
+            // A cause the finalize-current check never skips (HF-finalize-current):
+            // this test needs the whole rebuild to run.
+            ah_rest_server::session_index::RebuildCause::QueueCap,
+        );
         let snapshotted = tokio::time::timeout(Duration::from_secs(60), held.recv())
             .await
             .expect("the rebuild takes its snapshot");
@@ -1120,7 +1127,14 @@ fn a_rebuild_overtaken_by_a_reimport_discards_its_entry() {
         );
 
         let (mut held, permits) = state.session_index.hold_rebuilds_after_snapshot();
-        ah_rest_server::session_index::schedule_rebuild(&state, &org, session_id);
+        ah_rest_server::session_index::schedule_rebuild(
+            &state,
+            &org,
+            session_id,
+            // A cause the finalize-current check never skips (HF-finalize-current):
+            // this test needs the whole rebuild to run.
+            ah_rest_server::session_index::RebuildCause::QueueCap,
+        );
         let snapshotted = tokio::time::timeout(Duration::from_secs(60), held.recv())
             .await
             .expect("the rebuild takes its snapshot");

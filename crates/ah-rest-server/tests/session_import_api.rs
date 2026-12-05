@@ -2635,6 +2635,7 @@ async fn a_rebuild_waiting_for_its_turn_holds_no_events_lock() {
                 &default_org(),
                 session_id,
                 true,
+                ah_rest_server::session_index::RebuildCause::SearchCatchUp,
             )
             .await
         }
@@ -2749,4 +2750,170 @@ async fn four_first_appends_do_not_stall_the_servers_workers() {
         );
         assert_eq!(recorded(&h, session_id), messages("first", 1, 2));
     }
+}
+
+// --- 0.6.18 HF-finalize-current: a finalize rebuilds an entry only when it is behind.
+
+/// The entry of `session_id` in the default tenant: its recording sequence
+/// and its metadata.
+async fn index_entry(
+    server: &OwnRuntimeServer,
+    session_id: &str,
+) -> (Option<i64>, Option<ah_local_db::SessionIndexMetadata>) {
+    let org = default_org();
+    let store = ah_rest_server::session_index::index_store_when_ready(
+        &server.state,
+        Duration::from_secs(30),
+    )
+    .await
+    .expect("index store");
+    let mut tx = server.state.db.begin_tenant_tx(&org).await.expect("tenant tx");
+    let seq = store
+        .session_index_source_seq(tx.as_mut(), &org, session_id)
+        .await
+        .expect("source seq");
+    let entry = store.session_index_entry(tx.as_mut(), &org, session_id).await.expect("entry");
+    tx.commit().await.expect("commit");
+    (
+        seq,
+        entry.as_ref().map(ah_local_db::SessionIndexMetadata::read_back),
+    )
+}
+
+/// Wait until `session_id` has at least `scheduled` rebuilds scheduled, all
+/// of them done, and no frames queued for its entry.
+async fn rebuilds_settled(server: &OwnRuntimeServer, session_id: &str, scheduled: usize) {
+    let index = Arc::clone(&server.state.session_index);
+    within("the session's scheduled rebuilds", async {
+        loop {
+            let now = index.rebuilds_scheduled(session_id);
+            if now >= scheduled
+                && index.rebuilds_done(session_id) >= now
+                && !index.append_queued(session_id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+/// Register an import with the single-user importer and return the answer.
+async fn register_import(server: &OwnRuntimeServer, imp: &Importer, body: Value) -> Value {
+    let response = imp
+        .auth
+        .apply(server.client.post(format!("{}/api/v1/sessions/import", server.base_url)))
+        .json(&imp.body(body))
+        .send()
+        .await
+        .expect("register");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+/// An ordinary live session whose appends already reached its entry: its
+/// finalize refreshes the entry's metadata and runs no whole rebuild, and
+/// the entry stays current. Before the fix every finalize rebuilt the entry
+/// whole under the rebuild turn (10-12 min for a capped one).
+///
+/// Revert check: the finalize always rebuilds (`&& false` before the guard),
+/// and one more whole rebuild runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_session_finalize_of_a_current_entry_runs_no_whole_rebuild() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let index = Arc::clone(&server.state.session_index);
+    let session_id = "live-finalize-current";
+    ah_local_db::test_insert_minimal_session_row(
+        server.state.db.pool(),
+        session_id,
+        &default_org(),
+    )
+    .await
+    .expect("live session");
+    let (status, ack) = server.append(session_id, None, 1, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3)),
+        "{ack}"
+    );
+    within("the live entry", async {
+        while index_entry(&server, session_id).await.0 != Some(3) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let rebuilt = index.whole_rebuilds(session_id);
+    let scheduled = index.rebuilds_scheduled(session_id);
+    assert_eq!(server.finalize(session_id, None, 3).await, StatusCode::OK);
+    rebuilds_settled(&server, session_id, scheduled + 1).await;
+    assert_eq!(
+        index.whole_rebuilds(session_id),
+        rebuilt,
+        "a live session's finalize of a current entry runs no whole rebuild"
+    );
+    assert_eq!(index.rebuilds_skipped_current(session_id), 1);
+    assert_eq!(index_entry(&server, session_id).await.0, Some(3));
+}
+
+/// A re-import (a native file that no longer matches its prefix) removes the
+/// entry and moves the recording to a new generation: its upload and
+/// finalize still rebuild the entry whole, and it reaches the new recording.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reimport_finalize_still_rebuilds_the_entry() {
+    let server = spawn_own_runtime_server(2, true).await;
+    let imp = Importer::single_user();
+    let index = Arc::clone(&server.state.session_index);
+    let v1 = Native::lines(&[r#"{"type":"user"}"#]);
+    let created = register_import(&server, &imp, v1.body("finalize-reimport", 1)).await;
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, _) = server.append(&session_id, Some(1), 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server.finalize(&session_id, Some(1), 2).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, 1).await;
+    let rebuilt = index.whole_rebuilds(&session_id);
+
+    let other = Native::lines(&[
+        r#"{"type":"system"}"#,
+        r#"{"type":"user"}"#,
+        r#"{"type":"assistant"}"#,
+    ]);
+    let mut body = other.body("finalize-reimport", 1);
+    body["native_prefix"] =
+        json!({"len": v1.bytes.len(), "sha256": sha256_hex(b"not the stored prefix")});
+    let again = register_import(&server, &imp, body).await;
+    assert_eq!(
+        (
+            again["action"].clone(),
+            again["recording_generation"].clone()
+        ),
+        (json!("reimport"), json!(2)),
+        "{again}"
+    );
+    let (status, ack) = server.append(&session_id, Some(2), 1, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3)),
+        "{ack}"
+    );
+    let scheduled = index.rebuilds_scheduled(&session_id);
+    assert_eq!(
+        server.finalize(&session_id, Some(2), 3).await,
+        StatusCode::OK
+    );
+    rebuilds_settled(&server, &session_id, scheduled).await;
+    assert!(
+        index.whole_rebuilds(&session_id) > rebuilt,
+        "a re-import's upload and finalize rebuild the entry"
+    );
+    assert_eq!(
+        index_entry(&server, &session_id).await.0,
+        Some(3),
+        "the entry reaches the new recording"
+    );
 }
