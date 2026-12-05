@@ -439,7 +439,10 @@ product-owner = { monthly_usd = 500 }
    window rows with scope `""` and a period kind (`rolling_5h`, `daily`,
    `weekly`, `monthly`), the highest `used_percent` as shown at the time of
    the check, where a window that has rolled over reads 0
-   (`ah_account_limits::peak_used_percent`). Per-model and per-feature
+   (`ah_account_limits::peak_used_percent`). The `rolling_5h` row of an
+   account whose five-hour limit is `absent` is superseded and is not one of
+   them ([Account Limits Dashboard § Accounts with no 5-hour limit](Account-Limits-Dashboard.md#accounts-with-no-5-hour-limit-al48-operator-2026-11-03)).
+   Per-model and per-feature
    windows, per-minute API windows, balances, overage and load reports are
    not counted. A turn trips the cap when that reading is at or above
    `subscription_window_max_percent`.
