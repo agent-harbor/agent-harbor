@@ -11,6 +11,9 @@
 > `status`, so one `500` in 1000 requests reports 1, not 0.001. The queries also
 > read `ah_http_requests_total`, which nothing exports. Open:
 > `issues/2026-12-05-the-observability-modules-error-rate-rule-reports-1-for-any-5xx-and-its-queries-read-a-metric-nothing-exports.org`.
+> Item 3 of § 3's alternative, tenant filtering in Grafana dashboards, is not
+> access control: the stack is operator-only (`nix/nixos-modules/README.md`
+> § `services.agent-harbor.observability`).
 
 ## Executive Summary
 

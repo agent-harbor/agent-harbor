@@ -35,6 +35,14 @@
 //!   dialog. The recorder parks it as a permission gate. The session lets the
 //!   Manager answer permissions, and the Manager's approval is mapped onto
 //!   the gate's allow-once option.
+//! - Case 4: the seeded launch's event forks (dotfiles BRM5b; FM21). The
+//!   Manager's baseline S is seeded as `ah manager tui` seeds it, from a
+//!   workspace directory W whose `bin/` only S's launch PATH supplies, and
+//!   the server adopts it as its `POST /api/v1/manager/baseline` route does.
+//!   The ended turns of two leaves are then each evaluated by a fork of S, which runs
+//!   W's tool: the fork had S's PATH, directory and role. The second fork's
+//!   first request starts with the first's without its question, the prefix
+//!   the first fork wrote to the provider's cache.
 //!
 //! The leaf is a session the server launches, so the headless passthrough
 //! recorder records it; its control bridge runs the question pipe
@@ -111,7 +119,27 @@ enum Case {
     /// Case 3: the leaf holds on Claude Code's tool-permission dialog; the
     /// Manager, which the session lets answer permissions, approves it.
     Permission,
+    /// Case 4: two leaves each end a turn; each is continued by a fork of a
+    /// baseline seeded as `ah manager tui` seeds it and adopted by the
+    /// server, and each fork runs a tool only S's launch PATH supplies.
+    SeededLaunch,
 }
+
+/// Case 4: what the second leaf, B, is asked to do; the scenario's `leaf_b`
+/// role matches it.
+const LEAF_B_PROMPT: &str = "FULL-LOOP-LEAF-B-TASK";
+/// Case 4: leaf B's reply to its first turn.
+const LEAF_B_TURN_1: &str = "FULL-LOOP-LEAF-B-TURN-1-DONE";
+/// Case 4: the Manager's message to leaf B, which its second turn starts
+/// with.
+const CONTINUE_MESSAGE_2: &str = "FULL-LOOP-CONTINUE-2";
+/// Case 4: leaf B's reply to its second turn.
+const LEAF_B_TURN_2: &str = "FULL-LOOP-LEAF-B-TURN-2-DONE";
+/// Case 4: what W's behaviour file says, which S's seeded Read puts into its
+/// conversation.
+const SEEDED_BEHAVIOUR: &str = "SEEDED-LAUNCH-BEHAVIOUR-MARKER";
+/// Case 4: the file W's tool appends a line to, in its working directory.
+const SEED_TOOL_MARKER: &str = "seed-tool-ran";
 
 /// What the Manager is asked, as each case's scenario routes it: the
 /// heading of the Manager's prompt template for the situation.
@@ -137,13 +165,14 @@ impl Case {
             Case::EndedTurn => "manager-full-loop-native-continue.yaml",
             Case::Question => "manager-full-loop-native-question.yaml",
             Case::Permission => "manager-full-loop-native-permission.yaml",
+            Case::SeededLaunch => "manager-full-loop-native-seeded.yaml",
         };
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/manager").join(file)
     }
 
     fn leaf_prompt(self) -> &'static str {
         match self {
-            Case::EndedTurn => LEAF_PROMPT,
+            Case::EndedTurn | Case::SeededLaunch => LEAF_PROMPT,
             Case::Question => QUESTION_LEAF_PROMPT,
             Case::Permission => PERMISSION_LEAF_PROMPT,
         }
@@ -156,7 +185,7 @@ impl Case {
     /// one.
     fn consent(self) -> Option<Value> {
         match self {
-            Case::EndedTurn => Some(json!({ "autoAnswer": ["questions"] })),
+            Case::EndedTurn | Case::SeededLaunch => Some(json!({ "autoAnswer": ["questions"] })),
             Case::Question => Some(json!({ "autoAnswer": ["questions"] })),
             Case::Permission => Some(json!({ "autoAnswer": ["permissions"] })),
         }
@@ -166,7 +195,7 @@ impl Case {
     /// ended turn's acting point (54 minutes), or well past the question's.
     fn clock_move(self) -> ChronoDuration {
         match self {
-            Case::EndedTurn => ChronoDuration::minutes(55),
+            Case::EndedTurn | Case::SeededLaunch => ChronoDuration::minutes(55),
             Case::Question | Case::Permission => ChronoDuration::hours(2),
         }
     }
@@ -455,6 +484,266 @@ async fn a_permission_request_is_approved_by_the_native_manager() -> Result<()> 
     full_loop(Case::Permission, ManagerUi::Native).await
 }
 
+/// Case 4, the seeded launch (dotfiles BRM5b; FM21; `specs/Manager-Agent.md`
+/// § The seed script). The Manager's baseline S is planned and started as
+/// `ah manager tui --workspace W` does from W (`plan`, then `ah claude
+/// --non-interactive` with the seed in its feed spec), and hands off. The
+/// server adopts it from the registration body the command sends. W's `bin/`
+/// is on S's launch PATH only, and W's Claude Code settings allow its tool.
+///
+/// The ended turns of two leaves are each evaluated by a fork of S that the
+/// server launches through its executor, in S's launch configuration. W turns
+/// the sandbox off (`[manager_agent.seed] sandbox = "none"`): the mock's
+/// placeholder key is an inherited `ANTHROPIC_API_KEY`, which the local
+/// sandbox's environment allow-list drops by design (only a configured
+/// credential crosses it), so a sandboxed Claude Code here would answer "Not
+/// logged in". The default posture's launcher arguments and task request are
+/// unit-tested (`manager_seeded_launch_tests.rs`, `manager_fresh_spawn.rs`).
+/// It checks:
+///
+/// - **the tool ran**: each fork ran `seed-tool`, which records
+///   `AH_MANAGER_FORK_ROLE` and its directory: `event`, in W;
+/// - **seeded**: the first fork's first request carries S's seeded Read of
+///   W's behaviour file, and the server never started a baseline of its own;
+/// - **the prefix**: the second fork's first request starts, part for part,
+///   with the first's without its question: the prefix the first fork wrote
+///   to the provider's cache, which the second reads. The mock supplies its
+///   own cache signal, so this asserts on the bytes, not on cache tokens.
+///
+/// The operator's interactive fork is not part of it (it needs a terminal);
+/// its arguments are unit-tested (`manager_seeded_launch_tests.rs`).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-seed-script-the-seeded-starts-format-fm-areq36
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_seeded_launchs_event_forks_run_its_tools() -> Result<()> {
+    full_loop(Case::SeededLaunch, ManagerUi::Native).await
+}
+
+/// Case 4's workspace W: a behaviour file the seed reads, Claude Code
+/// settings that allow W's tool, and the tool in `bin/`. The tool appends
+/// `<AH_MANAGER_FORK_ROLE> <its directory>` to [`SEED_TOOL_MARKER`] in its
+/// working directory.
+fn seeded_workspace(w: &Path) -> Result<()> {
+    std::fs::create_dir_all(w.join("bin"))?;
+    std::fs::create_dir_all(w.join(".claude"))?;
+    // The default behaviour paths, both of which must exist: `AGENTS.md` and
+    // the `.ah/manager` directory.
+    std::fs::create_dir_all(w.join(".ah/manager"))?;
+    std::fs::write(
+        w.join("AGENTS.md"),
+        format!("# Manager behaviour\n\n{SEEDED_BEHAVIOUR}\n"),
+    )?;
+    std::fs::write(
+        w.join(".ah/manager/role.md"),
+        "# The Manager's role here\n\nContinue sessions that end a step.\n",
+    )?;
+    std::fs::write(
+        w.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(seed-tool)","Bash(seed-tool:*)"]}}"#,
+    )?;
+    // The sandbox off: see the test's documentation.
+    std::fs::create_dir_all(w.join(".agents"))?;
+    std::fs::write(
+        w.join(ah_cli::manager_seed_assembly::WORKSPACE_CONFIG),
+        "[manager_agent.seed]\nsandbox = \"none\"\n",
+    )?;
+    let tool = w.join("bin/seed-tool");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"${{AH_MANAGER_FORK_ROLE:-unset}}\" \"$(pwd -P)\" >> \
+             {SEED_TOOL_MARKER}\necho seed-tool ran\n"
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))?;
+    }
+    // A Manager workspace is a git repository: the seed's journal step
+    // (`ah manager journal`) reads the journal at its HEAD.
+    seed_workspace(w)
+}
+
+/// Case 4: seed S from `w` as `ah manager tui --workspace w` does from `w`,
+/// with `env` (the test's agent environment) under it, wait for its
+/// hand-off, and adopt it into `slot` from the registration body. Returns S.
+async fn seed_and_adopt(
+    w: &Path,
+    dir: &Path,
+    home: &Path,
+    env: &[(String, String)],
+    slot: &ah_rest_server::manager_proxy_fed::AdoptedBaselineSlot,
+    progress: &Progress,
+) -> Result<String> {
+    use ah_cli::manager_seed_assembly as assembly;
+    use ah_cli::manager_seeded_launch as seeded;
+    let ah = resolve_or_build_binary("ah").context("the ah binary")?;
+    // W's tool, then `ah` (the seed's journal step runs `ah manager
+    // journal`), then this process's PATH.
+    let ah_dir = ah.parent().context("the ah binary's directory")?;
+    let launch_path =
+        std::env::join_paths([w.join("bin"), ah_dir.to_path_buf()].into_iter().chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))?
+        .to_string_lossy()
+        .into_owned();
+    let role_prompt = ah_lib_loader::AhLib::embedded()
+        .agent_prompt("Manager-Agent")
+        .context("the embedded Manager role prompt")?;
+    let launching_env = |name: &str| (name == "PATH").then(|| launch_path.clone());
+    let ctx = assembly::LaunchContext {
+        workspace: w,
+        home,
+        role_prompt: &role_prompt,
+        env: &launching_env,
+    };
+    let config = assembly::read_workspace_config(w)?;
+    let seed = assembly::assemble(&config, &ctx)?;
+    ensure!(
+        seed.sandbox == ah_domain_types::manager_feed_launch::ManagerSandbox::Disabled,
+        "W's sandbox = \"none\" did not reach the seed: {:?}",
+        seed.sandbox
+    );
+    let conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+    let fork_conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+    let resume = |conversation: &str| -> Result<Vec<String>> {
+        ah_recovery_capability::registry()
+            .native_resume(AgentSoftware::Claude)
+            .context("Claude Code's native resume recipe")?
+            .passthrough_args(conversation)
+            .context("Claude Code's resume of the Manager's baseline")
+    };
+    let launch = seeded::plan(
+        &seed,
+        w,
+        &dir.join("ah-state"),
+        &conversation,
+        &fork_conversation,
+        &resume,
+    )?;
+
+    // `seeded::seed_baseline`, with this test's `ah` in place of the
+    // running one and its output kept.
+    std::fs::create_dir_all(&launch.state_dir)?;
+    std::fs::write(&launch.system_prompt_file, &seed.system_prompt)?;
+    let mut command = tokio::process::Command::new(&ah);
+    command.args(&launch.baseline.args).env_clear();
+    // The local sandbox's delegated systemd scope is made over the user's
+    // bus, which `ah manager tui` reaches through the launching environment.
+    for key in [
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    command
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .envs(&launch.baseline.env_set)
+        .current_dir(w)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(dir.join("seed-baseline.stdout"))?)
+        .stderr(std::fs::File::create(dir.join("seed-baseline.stderr"))?)
+        .kill_on_drop(true);
+    for name in &launch.baseline.env_remove {
+        command.env_remove(name);
+    }
+    progress.record(format!("seeding S {conversation}"));
+    let status = tokio::time::timeout(TURN_TIMEOUT, command.status())
+        .await
+        .context("S did not end in time")??;
+    let ledger = std::fs::read_to_string(&launch.baseline_ledger).unwrap_or_default();
+    match seeded::seed_outcome(&ledger, &conversation) {
+        seeded::SeedOutcome::HandedOff => {}
+        outcome => bail!(
+            "S exited {status} without handing off ({outcome:?}); its ledger is {}, its stderr \
+             {}",
+            launch.baseline_ledger.display(),
+            dir.join("seed-baseline.stderr").display()
+        ),
+    }
+    progress.record("S handed off");
+
+    // What the route adopts from the body `ah manager tui` sends.
+    let body = seeded::registration(&launch, w);
+    let launch_config = ah_domain_types::manager_feed_launch::ManagerLaunchConfig::from_value(
+        &body["launchConfig"],
+    )?;
+    slot.adopt(ah_rest_server::manager_proxy_fed::AdoptedBaseline {
+        conversation: body["conversation"].as_str().context("S in the body")?.to_string(),
+        state_dir: PathBuf::from(body["stateDir"].as_str().context("stateDir in the body")?),
+        launch_config,
+    });
+    Ok(conversation)
+}
+
+/// Stop session `id` on the server (`POST /api/v1/sessions/{id}/stop`).
+async fn stop_leaf(base_url: &str, id: &str, reason: &str) -> Result<()> {
+    let response = http()?
+        .post(format!("{base_url}/api/v1/sessions/{id}/stop"))
+        .json(&json!({ "reason": reason }))
+        .send()
+        .await
+        .with_context(|| format!("stop session {id}"))?;
+    ensure!(
+        response.status().is_success(),
+        "stopping session {id}: {}",
+        response.status()
+    );
+    Ok(())
+}
+
+/// The request body of a mock record.
+fn record_body(record: &Value) -> Value {
+    match &record["body"] {
+        Value::String(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
+        body => body.clone(),
+    }
+}
+
+/// Case 4: each event fork's first request, in order: a Manager request that
+/// carries S's seeded conversation (W's behaviour file) and no result of the
+/// fork's own tool call yet.
+fn event_fork_first_requests(request_log: &Path) -> Vec<Value> {
+    mock_records(request_log)
+        .iter()
+        .filter(|record| record["type"] != "response")
+        .map(record_body)
+        .filter(|body| {
+            let text = body.to_string();
+            text.contains("Heartbeat Decision")
+                && text.contains(SEEDED_BEHAVIOUR)
+                && !text.contains("seeded-event-tool-")
+        })
+        .collect()
+}
+
+/// Whether `later` starts, part for part, with `earlier` without its
+/// question: `earlier`'s messages up to its last user message, which the
+/// provider cached at the breakpoint before it. Cache-control markers are
+/// not part of the comparison (`cache_prefix_parts`).
+fn starts_with_inherited(earlier: &Value, later: &Value) -> bool {
+    use ah_agents::agent_fork::matrix::{WireFormat, cache_prefix_parts};
+    let mut inherited = earlier.clone();
+    if let Some(messages) = inherited.get_mut("messages").and_then(Value::as_array_mut) {
+        // Claude Code may append a `system`-role entry after the user
+        // message it sends; the question is everything from that message on.
+        if let Some(last_user) = messages.iter().rposition(|message| message["role"] == "user") {
+            messages.truncate(last_user);
+        }
+    }
+    let prefix = cache_prefix_parts(WireFormat::AnthropicMessages, &inherited);
+    let parts = cache_prefix_parts(WireFormat::AnthropicMessages, later);
+    prefix.len() < parts.len()
+        && prefix.iter().zip(&parts).all(|(a, b)| a.label == b.label && a.bytes == b.bytes)
+}
+
 /// Case 1 in the ACP mode: the same leaf, but the server's UI style is `ah`,
 /// so the Manager is the long-lived ACP host on claude-code-acp. The host
 /// holds the baseline in one process and forks it with `session/fork`. Its
@@ -681,6 +970,15 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     });
     let manager_dir = dir.join("manager-run");
     let feed_state = dir.join("manager-feed");
+    // Case 4: the workspace S is launched from, and the server's adopted
+    // baseline, filled once S has handed off.
+    let seeded = case == Case::SeededLaunch;
+    let seeded_w = dir.join("w");
+    if seeded {
+        seeded_workspace(&seeded_w)?;
+    }
+    let adopted = ah_rest_server::manager_proxy_fed::AdoptedBaselineSlot::default();
+    let server_adopted = adopted.clone();
     let mut builder = RestTaskHarnessBuilder::new_real_agent("claude")
         .agent_software(AgentSoftware::Claude)
         .model(MODEL)
@@ -716,6 +1014,9 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
                 workdir: manager_dir.clone(),
                 feed_state: feed_state.clone(),
             });
+            if seeded {
+                config.manager_adopted = server_adopted.clone();
+            }
         });
     for (key, value) in &env {
         builder = builder.agent_env_override(key, value);
@@ -727,7 +1028,13 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     // interactive session never ends by itself, and the harness stops only
     // the session it launched.
     let leaf_id = std::sync::Mutex::new(None::<String>);
+    // Case 4's second leaf.
+    let leaf_b_id = std::sync::Mutex::new(None::<String>);
     let outcome: Result<()> = async {
+        if seeded {
+            let s = seed_and_adopt(&seeded_w, &dir, &home, &env, &adopted, &progress).await?;
+            progress.record(format!("adopted S {s}"));
+        }
         // The leaf: a direct session, interactive, so it outlives its turn
         // and takes the Manager's message as its next one. (A task's session
         // is single-turn.)
@@ -759,7 +1066,7 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
         *leaf_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(leaf.clone());
 
         match case {
-            Case::EndedTurn => {
+            Case::EndedTurn | Case::SeededLaunch => {
                 wait_until(
                     "the mock served the leaf's first turn",
                     TURN_TIMEOUT,
@@ -819,7 +1126,7 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
         ));
 
         match case {
-            Case::EndedTurn => {
+            Case::EndedTurn | Case::SeededLaunch => {
                 wait_until(
                     "the leaf sent the Manager's message",
                     LOOP_TIMEOUT,
@@ -891,12 +1198,126 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
             }
         }
 
+        let all_role = |session: &Value| {
+            session["task"]["labels"][MANAGER_ROLE_LABEL].as_str().map(str::to_string)
+        };
+        if seeded {
+            // The second event: a second leaf, B, ends its first turn, so a
+            // second fork of S evaluates it. The clock still stands where it
+            // was moved, past B's acting point, so B's item is due as soon as
+            // it is listed; the clock is not moved again, which would lapse
+            // the claim of the evaluation already running.
+            // Leaf A is stopped first: its second turn has ended too, and
+            // moving the clock on would make that item due as well, so a
+            // fork for it would take leaf B's scripted decision.
+            stop_leaf(&base_url, &leaf, "the second event is leaf B's").await?;
+            progress.record("leaf A stopped");
+            let mut request_b = request.clone();
+            request_b["prompt"] = LEAF_B_PROMPT.into();
+            let created: Value = http()?
+                .post(format!("{base_url}/api/v1/sessions"))
+                .json(&request_b)
+                .send()
+                .await
+                .context("create leaf B")?
+                .json()
+                .await?;
+            let leaf_b = created["session_id"]
+                .as_str()
+                .with_context(|| format!("leaf B's id: {created}"))?
+                .to_string();
+            progress.record(format!("leaf B session {leaf_b}"));
+            *leaf_b_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(leaf_b.clone());
+            wait_until(
+                "the mock served leaf B's first turn",
+                TURN_TIMEOUT,
+                &progress,
+                || {
+                    let log = request_log.clone();
+                    async move { Ok(mock_served(&log, LEAF_B_TURN_1)) }
+                },
+            )
+            .await?;
+            wait_until(
+                "leaf B's wait is in the inbox",
+                TURN_TIMEOUT,
+                &progress,
+                || {
+                    let (base_url, leaf_b) = (base_url.clone(), leaf_b.clone());
+                    async move { Ok(get_text(&base_url, "/api/v1/inbox").await?.contains(&leaf_b)) }
+                },
+            )
+            .await?;
+            wait_until(
+                "leaf B sent the Manager's message",
+                LOOP_TIMEOUT,
+                &progress,
+                || {
+                    let log = request_log.clone();
+                    async move { Ok(leaf_sent(&log, CONTINUE_MESSAGE_2)) }
+                },
+            )
+            .await?;
+            wait_until(
+                "the mock served leaf B's second turn",
+                TURN_TIMEOUT,
+                &progress,
+                || {
+                    let log = request_log.clone();
+                    async move { Ok(mock_served(&log, LEAF_B_TURN_2)) }
+                },
+            )
+            .await?;
+
+            // Each fork ran W's tool, found on S's launch PATH, as an event's
+            // fork, in W.
+            let ran = std::fs::read_to_string(seeded_w.join(SEED_TOOL_MARKER))
+                .context("W's tool never ran")?;
+            let w = std::fs::canonicalize(&seeded_w)?;
+            let expected = format!("event {}", w.display());
+            ensure!(
+                ran.lines().count() == 2 && ran.lines().all(|line| line == expected),
+                "W's tool recorded {ran:?}, not two lines of {expected:?}"
+            );
+
+            // The prefix: every later fork reproduces what the first sent
+            // before its question.
+            let firsts = event_fork_first_requests(&request_log);
+            ensure!(
+                firsts.len() >= 2,
+                "at least two event forks' first requests carrying S's seeded conversation, \
+                 not {}",
+                firsts.len()
+            );
+            for (index, later) in firsts.iter().enumerate().skip(1) {
+                ensure!(
+                    starts_with_inherited(&firsts[0], later),
+                    "event fork {index}'s first request does not start with the first fork's \
+                     without its question (the requests are in {})",
+                    request_log.display()
+                );
+            }
+
+            // The server forked the adopted S: it never started a baseline
+            // of its own, and both evaluations ran.
+            let all = sessions(&base_url).await?;
+            ensure!(
+                !all.iter().any(|session| all_role(session).as_deref() == Some("feed")),
+                "the server started a baseline of its own: {all:#?}"
+            );
+            let evaluations = all
+                .iter()
+                .filter(|session| all_role(session).as_deref() == Some("evaluation"))
+                .count();
+            ensure!(evaluations >= 2, "two evaluation sessions: {all:#?}");
+            return Ok(());
+        }
+
         // The Manager's sessions: the baseline's start is the Manager
         // session, and the evaluation is its sub-agent session.
         let all = sessions(&base_url).await?;
-        let role = |session: &Value| {
-            session["task"]["labels"][MANAGER_ROLE_LABEL].as_str().map(str::to_string)
-        };
+        let role = all_role;
         let starts: Vec<&Value> = all
             .iter()
             .filter(|session| {
@@ -946,13 +1367,13 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
             let _ = std::fs::write(dir.join(file), text);
         }
     }
-    let leaf = leaf_id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if let (Some(leaf), Some(client)) = (leaf, harness.rest_client()) {
-        let _ = tokio::time::timeout(
-            CLEANUP_LIMIT,
-            client.stop_session(&leaf, Some("test cleanup")),
-        )
-        .await;
+    // Through the server's own route: a server-only harness has no REST
+    // client of its own.
+    let leaves = [&leaf_id, &leaf_b_id]
+        .map(|id| id.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+    for leaf in leaves.into_iter().flatten() {
+        let _ =
+            tokio::time::timeout(CLEANUP_LIMIT, stop_leaf(&base_url, &leaf, "test cleanup")).await;
     }
     let _ = tokio::time::timeout(CLEANUP_LIMIT, harness.shutdown_runtime()).await;
     match outcome {

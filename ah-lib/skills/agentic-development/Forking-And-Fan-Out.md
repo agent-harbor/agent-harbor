@@ -3,8 +3,10 @@
 Part of [Agentic Development with Agent Harbor](../Agentic-Development-With-Agent-Harbor.md).
 
 Forking creates a session from a point another one reached; fan-out is the sessions
-a run spawned. Both are copy-on-write and cost tens of kilobytes
-([Sessions § Workspaces](Sessions.md#workspaces)). Fork without hesitation and
+a run spawned. On a copy-on-write provider each costs tens of kilobytes; on the
+`worktree` fallback each is a full checkout
+([Sessions § Workspaces](Sessions.md#workspaces) says how to tell which you
+got). Fork without hesitation where branches are copy-on-write, and
 [clean up](Cleanup-And-Resources.md) on the way out.
 
 ## Fork a session you are driving (from outside)
