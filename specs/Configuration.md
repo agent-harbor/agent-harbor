@@ -4721,10 +4721,11 @@ toggle; with any of them the proxy shields in `strict` mode even when `mode` is
 `off`, and a launch whose LLM traffic would not pass through the proxy is refused.
 Every launch path derives the patterns from the session's own Extension selection
 and hands them to the session's proxy: the local launch and a task the REST server
-launches itself do so; as of 2026-11-30 a task an image starting point hands off,
-a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
-Extension set refuse such connectors instead, until their hand-off delivers the
-selection
+launches itself do so, including (since 2026-12-04) one an image starting point hands
+to a remote REST access point, which delivers the selection; a task an image starting
+point may run in a delegated cloud VM, a launch on a remote executor
+(`--sandbox-type devcontainer` or `vm`) and a role's Extension set refuse such
+connectors instead, until their hand-off delivers the selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the
