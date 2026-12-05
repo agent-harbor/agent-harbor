@@ -275,9 +275,11 @@ that moves or copies a session reads the handoff from that one data package:
   ([Session Leadership Migration](Session-Leadership-Migration.md) § Migration
   Flow, steps 1 and 6).
 - A seed takes the handoff from the AHR it already imports, as of the cut. It makes
-  no other read of the parent's server and keeps no connection to the parent's
-  executor, so there is no case of a parent's server that answers the AHR download
-  and not the handoff. A parent of this machine's daemon and a parent on another
+  no other read of the parent's server for the handoff and keeps no connection to the
+  parent's executor, so there is no case of a parent's server that answers the AHR
+  download and not the handoff. The seed's other read of that server, the parent's
+  session view, names the parent's agent and carries none of the handoff (☐ precision
+  proposed, approval pending: FM2 Spec Changes record 21). A parent of this machine's daemon and a parent on another
   server hand over the same set, because they hand over the same recording. The
   seeded row inherits the handoff's account and exposure as a migrated session's
   continuation does, and the launch re-binds them within its own repository policy.
