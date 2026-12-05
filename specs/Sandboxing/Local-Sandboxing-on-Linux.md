@@ -193,10 +193,11 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 ---
 
-### 5.5 Discard branches: writes the host would allow `[status:proposed]`
+### 5.5 Discard branches: writes the host would allow `[status:approved]`
 
-> Proposed 2026-12-04. Not yet approved. Realizes
-> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusproposed)
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes
+> [Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved)
 > on Linux.
 
 Every posture applies it: static mode, dynamic mode and the REST
@@ -284,7 +285,7 @@ the clone's `written`).
 through the daemon, after the mount namespace is gone. Destroy failures are
 retried by the orphan reclaim, never left to accumulate silently.
 
-**What changes in this document.** When approved, these statements change:
+**What changes in this document.** These earlier statements are superseded as follows:
 
 - §5.1 "Flip the majority of the tree to read‑only": the tree is sealed
   read‑only, and every discovered user‑writable mount is then re‑opened

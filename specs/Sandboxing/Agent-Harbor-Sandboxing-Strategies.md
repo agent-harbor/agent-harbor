@@ -77,8 +77,8 @@ what a session may read or reach.
 
 ### Consequences for the specifications
 
-Each consequence below is a requirement. The detailed designs are proposed
-separately, and change the documents linked here when approved.
+Each consequence below is a requirement. The detailed designs, approved
+separately, are in the documents linked here.
 
 - **Starting-point maintenance**
   ([Session Starting Points](../Session-Starting-Points.md)): admission of a
@@ -141,24 +141,16 @@ separately, and change the documents linked here when approved.
 - **Dynamic read allow‑list (default)**: first access to a non‑allowed path **blocks** until the develop interactively approves or denies the access; Access can be granted without restarting the sandbox session. The developer choice can be saved in a user, project or company configuration file.
 - **Relaxed model with blacklists (opt-in):** read‑only view with a configurable **blacklist** for sensitive directories and a configurable set of writable overlays; no interactive gating. We provide reasonable defaults for both lists.
 
-`[status:proposed]` The "read‑only baseline" and "read‑only view" above
-change under §3.1 when it is approved: a path the launching user can write
-stays writable in the sandbox, and only where its writes land changes.
+`[status:approved]` The "read‑only baseline" and "read‑only view" above
+are superseded by §3.1: a path the launching user can write stays writable
+in the sandbox, and only where its writes land changes.
 
-### 3.1) The sandbox never blocks development progress `[status:proposed]`
+### 3.1) The sandbox never blocks development progress `[status:approved]`
 
-> Proposed 2026-12-04, from the operator's direction of the same day. Not yet
-> approved.
-
-The operator's words: "The agent harbor sandbox is designed to never block
-development progress. This is achieved by creating the illusion that the
-development session can write everywhere where the user launching the
-sandbox can write. For the paths outside of the workspace and the explicitly
-designated writable host directories (configured by the user launching the
-sandbox or by agent harbor itself), writes go to a created file system branch
-that will be discarded. This requires all datasets currently mounted within
-the filesystem and writable to the user to be snapshotted and branched on
-startup if zfs or btrfs branches are being used."
+> Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+> rq-reform-mgr). Proposed 2026-12-04. Realizes the principle
+> [The sandbox never blocks development progress](#the-sandbox-never-blocks-development-progress),
+> which holds the operator's words; this section is its detailed design.
 
 **The rule.** Inside the sandbox, a write to a path succeeds exactly when the
 launching user could write that path on the host, with the exceptions listed
@@ -268,7 +260,7 @@ it has, and states it in its own document:
 ## Acceptance criteria (applies to any chosen strategy)
 
 - Launch/teardown completes in seconds; leaves no host residue.
-- Default policy prevents writes outside approved locations; **no secrets readable** without explicit approval. `[status:proposed]` Under §3.1: no write outside the workspace and the designated writable host directories reaches the host, and a write the host would allow succeeds in the sandbox.
+- Default policy prevents writes outside approved locations; **no secrets readable** without explicit approval. `[status:approved]` Under §3.1: no write outside the workspace and the designated writable host directories reaches the host, and a write the host would allow succeeds in the sandbox.
 - Debugging of in‑session processes works; host processes remain invisible/inaccessible.
 - Enabling internet egress or container/VM support is a **conscious, explicit action** documented by the tooling.
 - Clear test matrix validating isolation (process, filesystem, network) and resource limits.
