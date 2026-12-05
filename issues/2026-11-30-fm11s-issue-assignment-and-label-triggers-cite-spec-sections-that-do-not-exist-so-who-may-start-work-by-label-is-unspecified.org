@@ -1,0 +1,121 @@
+#+TITLE: FM11's issue-assignment and label triggers cite spec sections that do not exist, so who may start work by a label is unspecified
+
+* Issue
+  :PROPERTIES:
+  :status: open (awaiting decision)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org (FM11), specs/External-Conversation-Routing.md
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-crates-ah-cli, batch d004; the review read the plan's frozen copy in crates/ah-cli/tests/fixtures/milestone-lint-parity/), checked against the live plan 2026-11-30
+  :END:
+
+* Observed
+
+  FM11 (=planned=) adds two new ways to start work from a tracker.
+  § Deliverables: "Trigger on GitHub/Linear *issue assignment*
+  (=issues.assigned= / =assigneeId=) and *label addition* (=issues.labeled=
+  / label trigger) in addition to =@ah= comment mentions."
+
+  It names its governing spec text as
+  "=specs/External-Conversation-Routing.md= (=§Zero-Ceremony @ah PR & Issue
+  Bot=, =§ah connect=)" (§ Spec Changes), and its requirements as
+  =FM-AREQ27= and =FM-AREQ28= among others. Neither section exists in
+  =External-Conversation-Routing.md=, and in =specs/Manager-Agent.md=
+  =FM-AREQ27= is "Sticky Manager conversations, restarted from the latest
+  journal" and =FM-AREQ28= "Evaluating every operator message for AREQs,
+  Manager behavior, or host memory", neither about tracker intake.
+  No spec mentions =issues.labeled=, =issues.assigned= or a label trigger.
+
+  What =External-Conversation-Routing.md= does specify covers conversation
+  deliveries: installation binding by =installation.id=, per-install
+  delivery keys, and "A redelivered webhook or a re-polled update finds its
+  dispatch and launches nothing". Its authority rule is the RBAC default:
+  "empty mappings table → \"every room member can invoke the agent as the
+  workspace's service account.\""
+
+  So for the two new triggers nothing says who may start work (a label
+  can be added by any participant with triage rights, and under the
+  default mapping that starts paid work as the service account), nor how
+  an assignment and a label on one issue, two separate deliveries, are
+  deduplicated into one task.
+
+* Expected
+
+  Proposed (the authority rule needs the operator's decision, below):
+  =External-Conversation-Routing.md= specifies the assignment and label
+  triggers: the actor whose action counts (the assigner or labeller, not
+  the issue's author), that the actor must map to a principal allowed to
+  launch in the bound workspace, and that triggers correlated on one issue
+  (assignment, label, mention) start at most one task, keyed by the issue.
+  FM11's Spec Changes and AREQ references then name sections and
+  requirements that exist.
+
+* Evidence
+
+  Demonstrated by a search of the documents at =7a089ee96= (=agents=).
+  Nothing was run.
+
+  #+begin_example
+  $ grep -n "Zero-Ceremony @ah PR\|§ah connect" milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+  1731:    - =specs/External-Conversation-Routing.md= (`§Zero-Ceremony @ah PR & Issue Bot`, `§ah connect`)
+  $ grep -n -i "zero-ceremony\|^#\+ .*ah connect" specs/External-Conversation-Routing.md
+  (no output; exit 1)
+  $ grep -n "^### FM-AREQ2[678]" specs/Manager-Agent.md
+  413:### FM-AREQ26: Mandatory spec/log reading before deciding and pointer-rich Manager Journal entries
+  423:### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
+  443:### FM-AREQ28: Evaluating every operator message for AREQs, Manager behavior, or host memory (`Spawn-to-Distill`)
+  $ grep -n -i "issues.labeled\|issues.assigned\|label trigger" specs/*.md specs/**/*.md
+  specs/Outbound-Secret-Shielding.md:374:  and tokens retaining a sensitive label triggered safety refusals in ~15–20% of
+  #+end_example
+
+  An independent checker, given only the review's claim, upheld it in
+  part (gap, medium): the retry and installation-binding halves are
+  already specified (quoted above), and only the new triggers are
+  unspecified. It also found that FM11's verification signs its positive
+  webhooks "by the adapter's own =verify_signature= logic"; the test-design
+  guide was amended in this batch (commit =7e2782ba2=) to require
+  known-answer vectors first.
+
+  Searched =issues/= and the full history of =issues/= for =webhook=,
+  =label=, =issues.assigned=: the 2026-11-28 shared-webhook-secret record
+  is about tenant routing of deliveries, not these triggers.
+
+  2026-11-30, by reading =origin/agents= =617fa42f8= (a later review,
+  batch d076, upheld by an independent checker): the same missing
+  =§ah connect= leaves FM11's =ah connect= deliverable (nine services:
+  github, gitlab, linear, slack, discord, teams, matrix, mattermost,
+  webhook) with no stated authentication, operations, or cleanup of a
+  binding left half made (a webhook registered at the provider, the
+  channel binding never persisted). FM11's only check of it is
+  =ah connect github --dry-run= against =wiremock=. That section, once
+  written, also states what a failed setup undoes.
+
+* Related
+
+  - =issues/2026-11-28-a-webhook-secret-shared-by-two-tenants-delivers-one-tenants-forge-payload-to-the-other.org=
+  - =docs/contributors/Designing-Automated-Tests.md= § Mocking
+    Third-Party External Services → Anti-patterns.
+
+* Confirmation
+
+  Awaiting decision. Nothing implements the triggers yet (FM11 is
+  =planned=), so no test can show the behaviour; the search above is the
+  check that stands in for one, and it passes once the sections exist and
+  FM11 cites them. Once the rule is written, FM11's verification gains
+  the negative cases: a label added by a participant who may not launch
+  starts nothing; an assignment and a label on one issue start one task;
+  a redelivery of either starts nothing.
+
+* Decision needed
+
+  Who may start paid work by assigning the bot or adding its label?
+
+  - A. Only an actor who maps to a principal allowed to launch in the
+    bound workspace (proposed). The default "every room member" mapping
+    does not apply to these two triggers. Cost: a repository must map
+    its triagers before labels work.
+  - B. Anyone the repository lets assign or label, as for =@ah= mentions
+    under the default mapping. Cost: anyone with triage rights spends the
+    workspace's budget; the channel's budget ledger is the only limit.

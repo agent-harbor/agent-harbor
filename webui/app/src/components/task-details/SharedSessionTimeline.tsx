@@ -7,10 +7,12 @@
  * Brings the native follower viewer's timeline-scrubber + moment↔AgentHarborFS-snapshot
  * browse/diff to the read-only shared session (`SharedSessionView`). It:
  *
- *   1. fetches the M13 moment index (`GET .../recording/moments`) and feeds it to
- *      the reused generic `SessionTimelineScrubber`;
- *   2. on a moment click, raises the seek RPC (`POST .../recording/seek`) and
- *      renders the returned terminal grid (scrub to that moment);
+ *   1. fetches the M13 moment index (`GET .../recording/moments`) and draws it
+ *      on the task page's activity strip (`ActivityStrip`, TDP-AREQ7), a tick
+ *      per moment;
+ *   2. on a click on the strip (a time, or a moment's "See the agent's screen
+ *      then"), raises the seek RPC (`POST .../recording/seek`) for the moment
+ *      at that time and renders the returned terminal grid;
  *   3. when the scrubbed moment carries (or resolves to the nearest) AgentHarborFS
  *      filesystem-snapshot correlation, exposes a browse/diff affordance that
  *      reuses the existing `/snapshots/{id}` + `/diff` consumption via the
@@ -21,8 +23,8 @@
  *      "Current" node so a follower can browse the whole snapshot tree at that
  *      moment — complementing, not replacing, the single-moment diff.
  *
- * Read-only: no branch-creation or reclamation is wired. The scrubber flags no
- * moment as a branch point and no `onCreateBranch` handler is passed; the
+ * Read-only: no branch-creation or reclamation is wired. The strip's ticks
+ * carry no snapshot and no `onCreateBranch` handler is passed; the
  * full-tree browser is mounted `readOnly` (its per-snapshot "Create fork"
  * button is suppressed) with no `onReclaim`/`onFootprintChange`/`recordedChanges`
  * data, so the shared viewer gains no write action.
@@ -31,12 +33,14 @@
 import { Present } from '@agent-harbor/webui-shared/components/common/Present';
 import { For, Show, createResource, createSignal } from 'solid-js';
 
-import { SessionTimelineScrubber } from '@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber';
+import { ActivityStrip } from '@agent-harbor/webui-shared/components/task-details/ActivityStrip';
 import { DiffViewer } from '@agent-harbor/webui-shared/components/task-details/DiffViewer';
 import { SnapshotBrowser } from '@agent-harbor/webui-shared/components/task-details/SnapshotBrowser';
 import {
   applySeekResponse,
-  momentIndexToTimeline,
+  momentAt,
+  momentIndexToStrip,
+  tsNsToMs,
   type SeekResult,
 } from '@agent-harbor/webui-shared/viewmodel/recording-seek-vm';
 import {
@@ -145,18 +149,23 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
     return agentHarborFsBranchesToBrowserBranches(resp.branches);
   };
 
-  const timeline = () => {
+  const strip = () => {
     // A session without a recording 404s on `/recording/moments`; swallow the
-    // error so the read-only viewer simply renders no scrubber (not a crash).
+    // error so the read-only viewer simply renders no strip (not a crash).
     if (index.error) return undefined;
     const idx = index();
-    if (!idx || idx.moments.length === 0) return undefined;
-    return momentIndexToTimeline(idx, currentMomentId());
+    return idx ? (momentIndexToStrip(idx) ?? undefined) : undefined;
+  };
+  /** The scrubbed moment's time: the strip's viewing marker. */
+  const viewingMs = () => {
+    const id = currentMomentId();
+    const moment = id === undefined ? undefined : index()?.moments.find(m => m.id === id);
+    return moment ? tsNsToMs(moment.tsNs) : undefined;
   };
 
   const handleMomentClick = async (momentId: string) => {
     const idx = index();
-    if (!idx) return;
+    if (!idx || seeking()) return;
     setSeeking(true);
     try {
       const response = await props.recording.seek(props.sessionId, {
@@ -187,17 +196,30 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
   };
 
   return (
-    <Present when={timeline()}>
-      {tl => (
+    <Present when={strip()}>
+      {bar => (
         <section
           class="border-t border-bdr bg-surface-muted px-4 py-3"
           data-testid="shared-session-timeline"
           aria-label="Session recording timeline"
+          aria-busy={seeking()}
         >
-          <SessionTimelineScrubber
-            timeline={tl()}
-            onMomentClick={handleMomentClick}
-            disabled={seeking()}
+          {/* The task page's activity strip (TDP-AREQ7), over the recording's moments. */}
+          <ActivityStrip
+            startMs={bar().startMs}
+            endMs={bar().endMs}
+            idleSpans={bar().idleSpans}
+            events={bar().events}
+            nowMs={Date.now()}
+            placement="above"
+            {...(viewingMs() !== undefined ? { viewingMs: viewingMs()! } : {})}
+            onScrub={(ms, phase) => {
+              const moment = ms === undefined ? undefined : momentAt(index()?.moments ?? [], ms);
+              if (phase === 'commit' && moment) void handleMomentClick(moment.id);
+            }}
+            onLink={link => {
+              if (link.kind === 'seek') void handleMomentClick(link.momentId);
+            }}
           />
 
           <Present when={seekState()}>

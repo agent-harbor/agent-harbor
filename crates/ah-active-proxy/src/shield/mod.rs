@@ -24,7 +24,7 @@
 //! patterns as strings; [`resolve_patterns`] turns them into variants and
 //! **refuses** an unknown name rather than ignoring it, because a pattern that
 //! silently does not run is a connector that leaks while appearing shielded.
-//! (`ExtraManifest::validate` deliberately defers this membership check to
+//! (`ExtensionManifest::validate` deliberately defers this membership check to
 //! "where the patterns are applied", which is here.)
 //!
 //! | name                      | detects                                              |

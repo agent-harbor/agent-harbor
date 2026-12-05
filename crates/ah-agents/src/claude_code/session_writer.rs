@@ -545,6 +545,34 @@ fn generate_tool_id() -> String {
     format!("toolu_{}", &hex[..24])
 }
 
+/// The id a regenerated `tool_use` block takes for the call `event_id`
+/// names: that id itself when it is a Claude Code tool-use id not yet used in
+/// this file, else a fresh one ([`generate_tool_id`]).
+///
+/// A timeline reconstructed from a session's recorded history names each tool
+/// call by the id the agent gave it. Keeping it makes the resumed conversation
+/// the one the agent had, block for block, rather than a copy with new ids: a
+/// provider that recognises its own earlier answers, or a prompt cache keyed
+/// on the conversation's bytes, sees the same turns. Any other event id (an
+/// `ahr-<n>` position, a command-trace id, another agent's call id) is not a
+/// Claude Code id and gets a fresh one. The Messages API requires a tool-use id
+/// to match `^[a-zA-Z0-9_-]+$`
+/// (<https://docs.anthropic.com/en/api/messages>), which the check below
+/// keeps.
+fn tool_id_for_event(event_id: &str, used: &mut std::collections::HashSet<String>) -> String {
+    let recorded = event_id.strip_prefix("toolu_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    });
+    let id = if recorded && !used.contains(event_id) {
+        event_id.to_string()
+    } else {
+        generate_tool_id()
+    };
+    used.insert(id.clone());
+    id
+}
+
 /// Claude Code session writer implementation.
 ///
 /// This writer generates session files in the JSONL format used by Claude Code,
@@ -796,6 +824,7 @@ impl ClaudeCodeSessionWriter {
         version: &str,
     ) -> Vec<ClaudeSessionEntry> {
         let mut entries: Vec<ClaudeSessionEntry> = Vec::new();
+        let mut tool_ids = std::collections::HashSet::new();
 
         for event in timeline.events.iter().take(up_to_event_index) {
             let parent_uuid = entries.last().map(|e| e.uuid.clone());
@@ -851,8 +880,9 @@ impl ClaudeCodeSessionWriter {
                     result,
                     ..
                 } => {
-                    // Create tool_use entry (assistant message)
-                    let tool_id = generate_tool_id();
+                    // Create tool_use entry (assistant message), under the
+                    // call's own id when the timeline recorded one.
+                    let tool_id = tool_id_for_event(&event.id, &mut tool_ids);
                     let tool_use_entry = ClaudeSessionEntry::tool_use(
                         tool_name.clone(),
                         tool_id.clone(),
@@ -1846,6 +1876,22 @@ mod tests {
             encode_project_path(Path::new("/home/user/my-project/src")),
             "-home-user-my-project-src"
         );
+    }
+
+    /// A recorded Claude Code call id is kept once; a second use of it, a
+    /// position id and an id outside the Messages API's alphabet get fresh
+    /// ones.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_recorded_tool_id_is_kept_once_and_others_are_fresh() {
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(tool_id_for_event("toolu_0000", &mut used), "toolu_0000");
+        for other in ["toolu_0000", "ahr-3", "call_abc", "toolu_", "toolu_a b"] {
+            let id = tool_id_for_event(other, &mut used);
+            assert_ne!(id, other, "{other}");
+            assert!(id.starts_with("toolu_") && id.len() == 30, "{other}: {id}");
+        }
+        assert_eq!(used.len(), 6, "every id is distinct: {used:?}");
     }
 
     /// Test generate_tool_id format.

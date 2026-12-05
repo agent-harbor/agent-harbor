@@ -177,10 +177,11 @@ that does not resolve on this host fails the launch, as it fails a
   dialling the old address and its requests fail until the agent is
   launched again. A proxy host on a reserved or static address avoids it.
 - A name that also resolves through DNS inside the sandbox (a name of the
-  public DNS rather than a `.local` one) has the addresses it resolves to
-  there admitted by the filtering resolver, as any allowlisted name's are,
-  without the port restriction. The relay never dials them; the name is
-  kept on the allowlist only so the sandbox's DNS stays filtered.
+  public DNS rather than a `.local` one) keeps the sandbox on its filtering
+  resolver, and every address the resolver admits for it there is narrowed
+  to the proxy's port as the dialled address is, for as long as it is
+  admitted. The relay never dials them; the agent, which shares the
+  sandbox, reaches no other port of any of them.
 
 Before Q93 the allowlist admitted the proxy by name and left the relay to
 resolve it inside the sandbox. A name this host resolves by other means than
@@ -525,7 +526,7 @@ refusals itself, logged them only on its stderr, which in an interactive
 session is the agent's terminal and is drawn over by the agent's screen, and
 it did not log the most frequent ones at all (a target it could not dial from
 the device, a proxy it could not reach). The fleet report behind Q104 (an
-interactive `ai --ah-lite --no-tmux claude` that never got a reply, with no
+interactive host-home `ah claude` outside tmux that never got a reply, with no
 `/v1/messages` in the proxy host's log) could therefore not say which tunnel
 was refused.
 
@@ -587,9 +588,9 @@ without a line before: a target outside its routes
 (`remote_proxy_capture_session_required`).
 
 **What the fleet reports show, read with this rule.** 🚧 The cause is not
-established. Two reports, both Claude Code 2.1.312 under `ai --ah-lite`:
+established. Two reports, both Claude Code 2.1.312 under a host-home `ah claude`:
 
-- Linux, interactive (`--no-tmux`): `ERR_PROXY_TUNNEL`, retried; the proxy
+- Linux, interactive (outside tmux): `ERR_PROXY_TUNNEL`, retried; the proxy
   host logged the capture session issued, the two path refusals above
   (answered `403` inside an open tunnel, not tunnel refusals) and no
   `/v1/messages`. One-shot `-p` on Linux answers.
@@ -664,10 +665,10 @@ agent's. Devcontainer and VM guests get the same variable (Q65's payload is
 built from the same overrides).
 
 _Which launches._ Only a launch of Claude Code in remote mode: `[llm-proxy]
-url` is set and `claude` is not in `direct-agents` (Q5, Q31). `ai --ah-lite`
-runs `ah claude …`, so on a device in remote mode it is covered; the device
+url` is set and `claude` is not in `direct-agents` (Q5, Q31). The fleet's
+launches run `ah claude …`, so on a device in remote mode they are covered; the device
 of the fleet report was (the proxy host issued its capture session). A local
-launch, `ai --ah-lite` on a device without a remote proxy among them, does
+launch, `ah claude …` on a device without a remote proxy among them, does
 not set the variable, and Claude Code may update itself there as before. 🚧
 Open: whether local launches should set it too is the operator's decision
 (nothing in a local launch rests on a measured Claude Code version the way
@@ -683,7 +684,7 @@ environment given to `ah` does not set it.
 **The real Claude Code.** `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
 `e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal`
 runs the real Claude Code TUI through `ah claude --no-sandbox --working-copy
-in-place --fs-snapshots disable --home-isolation host` (the `ai --ah-lite`
+in-place --fs-snapshots disable --home-isolation host` (the fleet's
 composition) in a private tmux pane, without the switches that turn its
 non-essential traffic, telemetry and auto-updater off, on the proxy host's
 held claude.ai login and on its setup token: each turn is answered through
@@ -1051,6 +1052,31 @@ remote_relay_proxy_lookup_failed (…); every tunnel is logged in <path>`.
   never changed: each directory is opened without following a link, and its
   owner and mode are checked and changed through that descriptor. A launch directory given by `AH_REQUEST_CAPTURE_OUT_DIR` is
   made `0700`, and its parents are left as the operator made them.
+- **The launch's directory lives as long as the launch** (amended 2026-11-30;
+  issue
+  `2026-11-30-the-tmp-cleaner-deletes-a-live-sessions-proxy-ca-file-ten-days-after-its-launch`).
+  - The session reads files from the directory long after the launch wrote
+    them. The agent's trust variables name the CA copy there
+    (`remote-proxy-ca.pem`, `ca.pem`), and a process reads it each time it
+    starts.
+  - systemd's `tmp.conf` ages `/tmp` at ten days. Before this amendment it
+    deleted those files from sessions that ran longer than that, and every
+    process the agent started afterwards failed TLS through the tunnel
+    (`SELF_SIGNED_CERT_IN_CHAIN`, home-pc, 2026-11-30).
+  - So the process that runs the launch holds a shared BSD lock (`flock(2)`)
+    on the directory, from the time it creates it until the agent has
+    exited. That process is the device relay in remote mode, and the capture
+    wrapper in local mode.
+  - `systemd-tmpfiles` skips a locked directory and everything below it. It
+    documents this, in `tmpfiles.d(5)`, as the way to exclude a subtree from
+    aging.
+  - The lock goes with the process, so after the session the directory ages
+    as before.
+  - A lock that cannot be taken is logged, and the launch goes on.
+  - 🚧 macOS: it is not yet measured whether the cleaner of
+    `/var/folders/…/T/` honours the lock.
+  - `ah health --checks session-trust` reports a running process whose trust
+    file is gone ([CLI/repo.md § Check registry and issues](CLI/repo.md#check-registry-and-issues-proposed)).
 
 **Recovery.** Nothing in the relay caches a failure. A dial looks the name up
 again on every attempt, the remembered address changes only after a completed
@@ -1170,6 +1196,13 @@ forwards the guest's header: it builds its own `CONNECT` with the device
 credential, as for any agent. The key is useless anywhere but at that one
 listener: the remote proxy and the server never see it, and it does not
 outlive the session.
+
+The key is not a guest's alone. A host-network container and a QEMU guest's
+`10.0.2.2` reach every port of this host's loopback, so every relay that
+listens there requires its session's access key the same way, a host
+agent's included: a host agent receives it as the credentials of its own
+`HTTPS_PROXY`, as a guest does. A relay inside the default
+Linux sandbox listens on the sandbox's own loopback, which no guest reaches.
 
 **What the guest receives (Q65).** In remote mode the launch does not read
 the host's credentials at all: the scoped credential payload that the session
@@ -1396,7 +1429,7 @@ ah-guest:<key>`, required on every request (`407`
   object) would need a handle list of its own.
 
 - **A refused tunnel nobody could name; connector paths; a self-updating
-  Claude Code.** An interactive `ai --ah-lite --no-tmux claude` on a fleet
+  Claude Code.** An interactive host-home `ah claude` outside tmux on a fleet
   device never got a reply: Claude Code 2.1.312 (updated by itself from the
   pinned 2.1.300) retried `ERR_PROXY_TUNNEL` while the proxy host's log held
   only the refusals of `POST api.anthropic.com/api/artifacts/mcp` and `GET

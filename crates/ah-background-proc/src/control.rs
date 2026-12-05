@@ -96,10 +96,10 @@ pub const CLIENT_DEADLINE: Duration = Duration::from_secs(20);
 /// The most connections the endpoint holds at once.
 pub const MAX_CONNECTIONS: usize = 16;
 
-/// How long the accept loop waits on the socket before re-reading its stop
-/// flag — so dropping the endpoint is noticed promptly without the loop
-/// spinning while nothing connects.
-const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 250;
+/// The accept loop's `poll` timeout: none. It sleeps until a client connects
+/// or the endpoint is dropped, which closes the wake descriptor it also
+/// watches. An idle recorder's accept thread is therefore never scheduled.
+const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = -1;
 
 /// How long the accept loop waits after an error that says this process is
 /// out of a resource (descriptors, memory), rather than spinning on it.
@@ -406,6 +406,8 @@ pub fn sessions() -> Vec<(String, PathBuf)> {
 pub struct ControlEndpoint {
     path: PathBuf,
     stopping: Arc<AtomicBool>,
+    /// Dropping this wakes the accept loop out of its wait.
+    wake: Option<UnixStream>,
     accept: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -468,12 +470,15 @@ impl ControlEndpoint {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
         let stopping = Arc::new(AtomicBool::new(false));
+        // The accept loop waits on the listener and on `wake_rx`. Dropping
+        // `wake_tx` (see `Drop`) hangs `wake_rx` up, which ends the wait.
+        let (wake_tx, wake_rx) = UnixStream::pair()?;
         let accept = {
             let stopping = Arc::clone(&stopping);
             let handler = Arc::clone(&handler);
             std::thread::Builder::new()
                 .name("ah-background-control".into())
-                .spawn(move || serve(&listener, &stopping, &handler))?
+                .spawn(move || serve(&listener, &wake_rx, &stopping, &handler))?
         };
         tracing::info!(
             component = "ah-background-proc",
@@ -486,6 +491,7 @@ impl ControlEndpoint {
         Ok(Self {
             path,
             stopping,
+            wake: Some(wake_tx),
             accept: Some(accept),
         })
     }
@@ -500,8 +506,9 @@ impl ControlEndpoint {
 impl Drop for ControlEndpoint {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::SeqCst);
-        // The accept loop polls the flag between accepts; removing the socket
-        // makes a late client fail fast rather than hang.
+        // Closing the wake descriptor wakes the accept loop out of its wait;
+        // removing the socket makes a late client fail fast rather than hang.
+        self.wake = None;
         let _ = std::fs::remove_file(&self.path);
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
@@ -560,7 +567,12 @@ fn injected_accept_error() -> Option<std::io::Error> {
 }
 
 /// Accept and answer connections until the endpoint is dropped.
-fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn BackgroundControl>) {
+fn serve(
+    listener: &UnixListener,
+    wake: &UnixStream,
+    stopping: &AtomicBool,
+    handler: &Arc<dyn BackgroundControl>,
+) {
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stopping.load(Ordering::SeqCst) {
         let accepted = match injected_accept_error() {
@@ -596,16 +608,24 @@ fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn Backg
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // Wait on the socket rather than spinning: an idle recorder
-                // wakes this thread only when a client connects, and the
-                // timeout is only how long `Drop` waits to be noticed.
-                let mut poll = libc::pollfd {
-                    fd: listener.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one live pollfd, owned by this thread's listener.
-                unsafe { libc::poll(&mut poll, 1, ACCEPT_POLL_TIMEOUT_MS) };
+                // Wait on the socket and the wake descriptor rather than
+                // spinning: an idle recorder wakes this thread only when a
+                // client connects or the endpoint is dropped.
+                let mut polls = [
+                    libc::pollfd {
+                        fd: listener.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: two live pollfds, owned by this thread's listener
+                // and wake stream.
+                unsafe { libc::poll(polls.as_mut_ptr(), 2, ACCEPT_POLL_TIMEOUT_MS) };
             }
             Err(error) => {
                 // An accept error must never end the endpoint silently: the

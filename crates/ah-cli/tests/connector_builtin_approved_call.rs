@@ -28,6 +28,12 @@
 //! CRM connector handlers, "WordPress.com: every call is an approved call"),
 //! with the executor's `wordpress-com-write-oauth`.
 //!
+//! **M6** adds the legal and knowledge connectors' writes
+//! (`approving_a_held_legal_write_runs_it_once_with_the_executor_credential`).
+//! M6 S1 builds Notion's, M6 S2 PandaDoc's and M6 S3a DocuSign's (whose
+//! approved call sends nothing until the per-tenant host template exists);
+//! the Google Workspace slice adds its case to that test.
+//!
 //! What is real: the REST handlers over a real (in-memory) database, the
 //! server's Extension store with its built-in catalog, the proposal store and
 //! approver credential, the `ah` this crate builds (`AH_BIN`) running the
@@ -39,8 +45,9 @@
 //!
 //! What is a stand-in, and why: **the SaaS APIs are one loopback TLS server**
 //! (`common/connector_saas.rs`) answering for `api.stripe.com`,
-//! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com` and the
-//! CMS/social hosts and recording every request,
+//! `quickbooks.api.intuit.com`, `api.xero.com`, `api.hubapi.com`, the
+//! CMS/social hosts, `api.notion.com`, `api.pandadoc.com` and
+//! `account.docusign.com` and recording every request,
 //! because which credential and idempotency key reach the provider can only be
 //! read off a receiver. Its answers are minimal provider-shaped JSON (a USD
 //! charge for Stripe's currency check). The broker trusts its test root only
@@ -98,6 +105,10 @@ const XERO_WRITE_TOKEN: &str = "xero-M45+WRITE/xero-executor=5";
 const HUBSPOT_WRITE_TOKEN: &str = "pat-na1-M45+WRITE/hubspot-executor=2";
 const WEBFLOW_WRITE_TOKEN: &str = "wf_M45+WRITE/webflow-executor=3";
 const WORDPRESS_WRITE_TOKEN: &str = "wpcom-M45+WRITE/wordpress-executor=6";
+const NOTION_WRITE_TOKEN: &str = "secret_M6+WRITE/notion-executor=7";
+const NOTION_SESSION_TOKEN: &str = "secret_M6+READ/notion-session=8";
+const PANDADOC_WRITE_TOKEN: &str = "pandadoc-M6+WRITE/pandadoc-executor=9";
+const PANDADOC_SESSION_TOKEN: &str = "pandadoc-M6+READ/pandadoc-session=10";
 
 /// Sets the process environment the in-process server (and the `ah` it
 /// starts) runs with, and restores it when dropped. The tests of this file
@@ -985,4 +996,268 @@ async fn approving_a_held_wordpress_queue_read_runs_it_once_and_returns_the_post
             "the executor's token is in what the session can read; log: {log}"
         );
     }
+}
+
+/// M6: approving a held legal or knowledge write of a built-in connector runs
+/// it once through the real executor and the production `ah-mcp-connector`,
+/// with that connector's executor credential and never the session's
+/// (`specs/Department-SaaS-Connectors.md` § Legal and knowledge connector
+/// handlers, "Write tools", "Credentials").
+///
+/// M6 S1 covers `notion.databases.create_row` of `notion-knowledge`: the
+/// vault holds both Notion credentials, the session's read-only
+/// `notion-integration-token` and the executor's `notion-write-token`, which
+/// the manifest injects into the same `NOTION_ACCESS_TOKEN`. Notion receives
+/// one `POST /v1/pages` with the database parent, `Notion-Version:
+/// 2022-06-28` and the executor's token, and the session's token reaches no
+/// request. Notion takes no idempotency key, so none is sent; the receipt
+/// carries the proposal id with `provider_deduplicates: false`.
+///
+/// M6 S2 adds `pandadoc.documents.send` of `docusign-pandadoc-legal`, held
+/// under `contracts.send` (bundle `legal.approve`): the vault holds the
+/// session's read-only `pandadoc-oauth` and the executor's
+/// `pandadoc-write-oauth`, which the manifest injects into the same
+/// `PANDADOC_ACCESS_TOKEN`. PandaDoc receives one `POST
+/// /public/v1/documents/{id}/send` with the executor's token, the subject and
+/// message and never `silent`; the session's token reaches no request; and
+/// the recipients' signing links (`shared_link`) PandaDoc answers with reach
+/// neither the receipt nor the proposal artifact in the workspace.
+///
+/// M6 S3a adds the DocuSign writes to the same connector without a DocuSign
+/// executor credential (`docusign-write-oauth` waits on M6 S3b), and this
+/// test guards that: the vault holds only PandaDoc's credentials for the
+/// connector, as an operator who uses only PandaDoc has it, and the PandaDoc
+/// send above runs (the executor binds every executor credential the
+/// connector declares, so a declared `docusign-write-oauth` the vault lacks
+/// would fail it). Then `docusign.envelopes.send`, held under
+/// `contracts.send`, is approved: the executor binds `pandadoc-write-oauth`
+/// only, the production `ah-mcp-connector` has no DocuSign client until the
+/// per-tenant host template exists, and the call ends `execution_failed`
+/// with that server's tool error stating that nothing was sent; nothing
+/// reaches DocuSign's host (the mock answers for it, and records nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn approving_a_held_legal_write_runs_it_once_with_the_executor_credential() {
+    const DATABASE: &str = "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f";
+    const ROW: &str = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+    const DOCUMENT: &str = "msFYActMfJHqNTKH8YSvF1";
+    const SIGNING_LINK: &str = "https://app.pandadoc.com/document/v2?token=a1b2c3d4e5f6M6signing";
+    let responder: Responder = Arc::new(|method: &str, target: &str| match (method, target) {
+        ("POST", "/public/v1/documents/msFYActMfJHqNTKH8YSvF1/send") => (
+            200,
+            json!({"id": DOCUMENT, "name": "Acme MSA", "status": "document.sent",
+                   "date_created": "2026-11-10T10:00:00.000000Z",
+                   "date_modified": "2026-11-29T11:00:00.000000Z",
+                   "expiration_date": null, "version": "2", "uuid": DOCUMENT,
+                   "recipients": [{"id": "JQVqawXtDdsDzaaSxWQvff", "first_name": "Jordan",
+                                   "last_name": "Blake", "email": "jordan@acme.example",
+                                   "recipient_type": "signer", "signing_order": 1,
+                                   "shared_link": SIGNING_LINK, "type": "recipient"}]})
+            .to_string(),
+        ),
+        ("POST", "/v1/pages") => (
+            200,
+            json!({"object": "page", "id": ROW, "url": "https://www.notion.so/Initech-3c4d5e6f",
+                   "last_edited_time": "2026-11-29T10:20:00.000Z",
+                   "parent": {"type": "database_id", "database_id": DATABASE},
+                   "properties": {"Name": {"id": "title", "type": "title",
+                                           "title": [{"plain_text": "Initech"}]}}})
+            .to_string(),
+        ),
+        _ => (
+            404,
+            json!({"object": "error", "status": 404, "code": "object_not_found"}).to_string(),
+        ),
+    });
+    let fx = fixture(
+        "approving_a_held_legal_write_runs_it_once_with_the_executor_credential",
+        &[
+            Sealed {
+                name: "notion-write-token",
+                service: "notion",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: NOTION_WRITE_TOKEN,
+                host: "api.notion.com",
+            },
+            Sealed {
+                name: "notion-integration-token",
+                service: "notion",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: NOTION_SESSION_TOKEN,
+                host: "api.notion.com",
+            },
+            Sealed {
+                name: "pandadoc-write-oauth",
+                service: "pandadoc",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: PANDADOC_WRITE_TOKEN,
+                host: "api.pandadoc.com",
+            },
+            Sealed {
+                name: "pandadoc-oauth",
+                service: "pandadoc",
+                kind: ServiceCredentialKind::BearerToken,
+                secret: PANDADOC_SESSION_TOKEN,
+                host: "api.pandadoc.com",
+            },
+        ],
+        &["api.notion.com", "api.pandadoc.com", "account.docusign.com"],
+        responder,
+    )
+    .await;
+    let log = fx.log.display().to_string();
+    let properties = json!({"Name": {"title": [{"text": {"content": "Initech"}}]},
+                            "Status": {"status": {"name": "Onboarding"}}});
+    let done = hold_and_approve(
+        &fx,
+        "notion-knowledge",
+        "notion.databases.create_row",
+        json!({"database_id": DATABASE, "properties": properties}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    assert_eq!(done.approval_category, "publication.approve");
+    assert!(
+        done.artifact_path.starts_with("departments/ops/outbox/notion-rows/"),
+        "{}",
+        done.artifact_path
+    );
+
+    let posts = fx.requests("POST", "/v1/pages");
+    assert_one_write_with(&fx, &posts, NOTION_WRITE_TOKEN);
+    assert_eq!(
+        posts[0].header("notion-version").as_deref(),
+        Some("2022-06-28"),
+        "log: {log}"
+    );
+    let body: Value = serde_json::from_slice(&posts[0].body).unwrap_or(Value::Null);
+    assert_eq!(
+        body,
+        json!({"parent": {"database_id": DATABASE}, "properties": properties}),
+        "log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        1,
+        "nothing else was sent; log: {log}"
+    );
+    for request in fx.mock.requests() {
+        assert!(
+            !leaks(&request.raw, NOTION_SESSION_TOKEN),
+            "the session's Notion token reached Notion; log: {log}"
+        );
+        assert!(
+            request.header("idempotency-key").is_none(),
+            "Notion takes no idempotency key; log: {log}"
+        );
+    }
+
+    let receipt = done.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let output = &receipt.response["result"]["structuredContent"];
+    assert_eq!(output["record"]["source_id"], ROW, "log: {log}");
+    assert_eq!(
+        output["idempotency"],
+        json!({"key": done.id, "provider_deduplicates": false}),
+        "log: {log}"
+    );
+
+    // M6 S2: a PandaDoc send for signature.
+    let done = hold_and_approve(
+        &fx,
+        "docusign-pandadoc-legal",
+        "pandadoc.documents.send",
+        json!({"document_id": DOCUMENT, "subject": "Please sign: Acme MSA",
+               "message": "The MSA is ready for your signature."}),
+    )
+    .await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    assert_eq!(done.approval_category, "legal.approve");
+    assert!(
+        done.artifact_path.starts_with("departments/legal/outbox/signature-requests/"),
+        "{}",
+        done.artifact_path
+    );
+    let sends = fx.requests("POST", &format!("/public/v1/documents/{DOCUMENT}/send"));
+    assert_one_write_with(&fx, &sends, PANDADOC_WRITE_TOKEN);
+    let body: Value = serde_json::from_slice(&sends[0].body).unwrap_or(Value::Null);
+    assert_eq!(
+        body,
+        json!({"subject": "Please sign: Acme MSA",
+               "message": "The MSA is ready for your signature."}),
+        "never `silent`; log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        2,
+        "nothing else was sent; log: {log}"
+    );
+    for request in fx.mock.requests() {
+        assert!(
+            !leaks(&request.raw, PANDADOC_SESSION_TOKEN),
+            "the session's PandaDoc token reached a provider; log: {log}"
+        );
+        assert!(
+            request.header("idempotency-key").is_none(),
+            "PandaDoc takes no idempotency key; log: {log}"
+        );
+    }
+    let receipt = done.execution.receipt.as_ref().expect("an executed proposal's receipt");
+    assert_eq!(receipt.outcome, "effect_performed", "log: {log}");
+    let output = &receipt.response["result"]["structuredContent"];
+    assert_eq!(output["kind"], "contract", "log: {log}");
+    assert_eq!(output["record"]["status"], "sent", "log: {log}");
+    assert_eq!(
+        output["record"]["recipients"],
+        json!([{"signer_name": "Jordan Blake", "email": "jordan@acme.example"}]),
+        "log: {log}"
+    );
+    let shown = serde_json::to_string(&done).unwrap();
+    assert!(
+        !shown.contains("shared_link") && !shown.contains("M6signing"),
+        "no signing link reaches the session's proposal; log: {log}"
+    );
+    let artifact = std::fs::read_to_string(fx.workspace().join(&done.artifact_path))
+        .expect("the proposal artifact in the workspace");
+    assert!(
+        artifact.contains("## Execution receipt") && artifact.contains("jordan@acme.example"),
+        "the receipt is in the artifact: {artifact}"
+    );
+    assert!(
+        !artifact.contains("shared_link") && !artifact.contains("M6signing"),
+        "no signing link reaches the workspace; log: {log}"
+    );
+
+    // M6 S3a: a DocuSign send, held under `contracts.send` and approved. The
+    // production server has no DocuSign client, so the approved call is its
+    // tool error that nothing was sent; it is not a refusal to bind the
+    // executor's credentials (the connector declares only
+    // `pandadoc-write-oauth`, which the vault holds).
+    let done = hold_and_approve(
+        &fx,
+        "docusign-pandadoc-legal",
+        "docusign.envelopes.send",
+        json!({"account_id": "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f",
+               "envelope_id": "93be49ab-afa0-4adf-933c-f752070d71ec"}),
+    )
+    .await;
+    assert_eq!(done.approval_category, "legal.approve");
+    assert!(
+        done.artifact_path.starts_with("departments/legal/outbox/signature-requests/"),
+        "{}",
+        done.artifact_path
+    );
+    assert_eq!(done.execution.state, "failed", "{done:#?}; log: {log}");
+    let receipt = done.execution.receipt.as_ref().expect("a failed proposal's receipt");
+    assert_eq!(receipt.outcome, "execution_failed", "log: {log}");
+    let answer = receipt.response.to_string();
+    assert!(
+        answer.contains("cannot reach DocuSign yet") && answer.contains("Nothing was sent"),
+        "the server ran the call and refused it for want of a DocuSign host: {answer}; log: {log}"
+    );
+    assert_eq!(
+        fx.mock.requests().len(),
+        2,
+        "nothing reached DocuSign or any other provider; log: {log}"
+    );
 }

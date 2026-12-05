@@ -248,6 +248,10 @@ pub struct RemoteStatus {
     pub switching: SwitchingStatus,
     /// The limit reporter's buffer, when the proxy reports to a server.
     pub ingest: Option<IngestSnapshot>,
+    /// The usage feed's drops by reason (LRC-AREQ1, LSM8-D16), when the proxy
+    /// posts usage records to a server; only of the metrics exposition.
+    #[serde(skip)]
+    pub usage_feed: Option<super::usage_feed::FeedDrops>,
     /// The server verifier's last good answers (decision Q117); `None`
     /// (`null`) with a file verifier.
     pub verifier: Option<super::auth::VerifierStatus>,
@@ -668,6 +672,9 @@ impl RemoteStatus {
                     statuses.iter().map(|status| (status.agent.clone(), status.account.clone())),
                 ),
         );
+        // M6c: each served account's plan, for the `plan` label of its token
+        // counter, resolved before the counter's series are seeded.
+        accounts.usage_metrics.set_plans(accounts.source.served_plan_tiers().await);
         // RUM-AREQ5: the rare usage series of every account served exist at 0
         // before their first event.
         accounts.usage_metrics.seed_accounts(served.iter().cloned());
@@ -719,8 +726,19 @@ impl RemoteStatus {
                 passed_on,
             },
             ingest: accounts.book.ingest_snapshot(),
+            usage_feed: accounts.usage.get().and_then(|sink| sink.drops()),
             verifier: sources.verifier.clone(),
-            cold_cache_loss: accounts.cold_cache.snapshot(),
+            cold_cache_loss: {
+                // LOSS-AREQ3/AREQ7: every served account's cold-cache series
+                // exist at 0 from the first scrape, for the fixed cause set.
+                accounts.cold_cache.declare(served.iter().map(|(agent, name)| {
+                    crate::cold_cache_loss::ColdCacheLabels {
+                        agent: agent.cli_arg().to_string(),
+                        account: name.clone(),
+                    }
+                }));
+                accounts.cold_cache.snapshot()
+            },
             loss,
             usage: accounts.usage_metrics.snapshot(),
             selection: SelectionSnapshot {
@@ -831,7 +849,7 @@ pub fn render_cold_cache_classes(text: &mut PrometheusText, snapshot: &ColdCache
 /// # Cardinality (LOSS-INV3)
 ///
 /// Labels are the agent, as `account_bindings_total` writes it, and closed
-/// sets: per agent 4 reset-order, 30 admission, 9 over-cap and 9 limit-event
+/// sets: per agent 4 reset-order, 90 admission, 9 over-cap and 9 limit-event
 /// series; per account served one cap series and 3 interrupted-session series.
 /// No session id, prompt, model or path.
 #[derive(Debug, Default)]
@@ -846,12 +864,13 @@ struct SelectionCounts {
     agents: std::collections::BTreeSet<String>,
     /// New bindings by (agent, reset-order outcome).
     reset_order: std::collections::BTreeMap<(String, super::selection::ResetOrderOutcome), u64>,
-    /// Openings by (agent, decision, cause).
+    /// Openings by (agent, decision, cause, window).
     admission: std::collections::BTreeMap<
         (
             String,
             super::selection::AdmissionDecision,
             super::selection::AdmissionCause,
+            super::selection::AdmissionWindow,
         ),
         u64,
     >,
@@ -942,16 +961,21 @@ impl SelectionCounters {
     }
 
     /// Count one capture-session opening of `agent` decided as `decision`
-    /// for `cause` (`admission_decisions_total`).
+    /// for `cause`, on an account gated on `window`
+    /// (`admission_decisions_total`).
     pub fn record_admission(
         &self,
         agent: &str,
         decision: super::selection::AdmissionDecision,
         cause: super::selection::AdmissionCause,
+        window: super::selection::AdmissionWindow,
     ) {
         let mut counts = self.counts();
         counts.agents.insert(agent.to_string());
-        let count = counts.admission.entry((agent.to_string(), decision, cause)).or_insert(0);
+        let count = counts
+            .admission
+            .entry((agent.to_string(), decision, cause, window))
+            .or_insert(0);
         *count = count.saturating_add(1);
     }
 
@@ -967,7 +991,9 @@ impl SelectionCounters {
 
     /// The counters now, every known agent with its whole closed sets.
     pub fn snapshot(&self) -> SelectionSnapshot {
-        use super::selection::{AdmissionCause, AdmissionDecision, SelectionReason};
+        use super::selection::{
+            AdmissionCause, AdmissionDecision, AdmissionWindow, SelectionReason,
+        };
         let counts = self.counts();
         let reset_order = counts
             .agents
@@ -991,16 +1017,21 @@ impl SelectionCounters {
             .iter()
             .flat_map(|agent| {
                 AdmissionDecision::ALL.into_iter().flat_map(move |decision| {
-                    AdmissionCause::ALL.into_iter().map(move |cause| (agent, decision, cause))
+                    AdmissionCause::ALL.into_iter().flat_map(move |cause| {
+                        AdmissionWindow::ALL
+                            .into_iter()
+                            .map(move |window| (agent, decision, cause, window))
+                    })
                 })
             })
-            .map(|(agent, decision, cause)| AdmissionCount {
+            .map(|(agent, decision, cause, window)| AdmissionCount {
                 agent: agent.clone(),
                 decision: decision.as_str(),
                 cause: cause.as_str(),
+                window: window.as_str(),
                 count: counts
                     .admission
-                    .get(&(agent.clone(), decision, cause))
+                    .get(&(agent.clone(), decision, cause, window))
                     .copied()
                     .unwrap_or(0),
             })
@@ -1124,6 +1155,9 @@ pub struct AdmissionCount {
     /// `five_hour`, `weekly`, `max_concurrent`, `entitlement_unknown`,
     /// `other` or `none`.
     pub cause: &'static str,
+    /// `five_hour`, `weekly` or `none`: the window that gated the account
+    /// the decision is about (`MAS-AREQ9`).
+    pub window: &'static str,
     /// Openings since the start.
     pub count: u64,
 }
@@ -1169,8 +1203,10 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
         "admission_decisions_total",
         MetricKind::Counter,
         "Capture-session openings that reached the admission stage, by decision (admitted, \
-         denied, deferred, overridden, unavailable) and cause (five_hour, weekly, \
-         max_concurrent, entitlement_unknown, other, none). Named, affinity and associated \
+         denied, deferred, overridden, unavailable), cause (five_hour, weekly, \
+         max_concurrent, entitlement_unknown, other, none) and the window that gated the \
+         account the decision is about (five_hour, weekly; none for an opening refused \
+         with no account, the concurrency-cap wait and a load fallback). Named, affinity and associated \
          bindings are made without admission and not counted. No code path produces \
          entitlement_unknown yet, nor denied with max_concurrent (the load fallback binds \
          an opening whose candidates are all at the cap).",
@@ -1180,6 +1216,7 @@ pub fn render_selection_counters(text: &mut PrometheusText, snapshot: &Selection
                     ("agent", count.agent.clone()),
                     ("decision", count.decision.to_string()),
                     ("cause", count.cause.to_string()),
+                    ("window", count.window.to_string()),
                 ],
                 count.count as f64,
             )
@@ -1610,17 +1647,41 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         "Limit observations waiting for the server's ingest.",
         ingest,
     );
+    // AL17 sink (c), "Bound and drops" (LSM8-D14): both reasons at 0 once
+    // the reporter exists; the sum over `reason` is every dropped
+    // observation, as the unlabelled counter was before.
     text.family(
         "ingest_dropped_total",
         MetricKind::Counter,
-        "Limit observations dropped because the ingest buffer was full.",
-        status.ingest.iter().map(|ingest| (Vec::new(), ingest.dropped as f64)),
+        "Limit observations dropped because the ingest buffer was full, by reason: full_plain (a \
+         reading a newer one would have replaced) or full_transition (a first, newest-before-reset \
+         or limited reading). The sum over reason is every dropped observation.",
+        status.ingest.iter().flat_map(|ingest| {
+            [
+                ("full_plain", ingest.dropped_plain),
+                ("full_transition", ingest.dropped_transition),
+            ]
+            .map(|(reason, count)| (vec![("reason", reason.to_string())], count as f64))
+        }),
     );
     text.family(
         "ingest_rejected_total",
         MetricKind::Counter,
         "Limit observations the server's ingest refused for good.",
         status.ingest.iter().map(|ingest| (Vec::new(), ingest.rejected as f64)),
+    );
+    // LRC-AREQ1 "Record numbers", LSM8-D16: each reason at 0 once the feed
+    // exists, so a loss shows as a rise from 0.
+    text.family(
+        "usage_feed_dropped_total",
+        MetricKind::Counter,
+        "Usage records the feed to the server dropped, by reason (queue_full, backlog_full, \
+         refused, backlog_file).",
+        status.usage_feed.iter().flat_map(|drops| {
+            drops
+                .by_reason()
+                .map(|(reason, count)| (vec![("reason", reason.to_string())], count as f64))
+        }),
     );
 
     text.family(
@@ -1822,8 +1883,16 @@ mod tests {
             ingest: Some(IngestSnapshot {
                 buffered: 4,
                 capacity: 10,
-                dropped: 1,
+                dropped: 3,
                 rejected: 2,
+                dropped_plain: 1,
+                dropped_transition: 2,
+            }),
+            usage_feed: Some(super::super::usage_feed::FeedDrops {
+                queue_full: 1,
+                backlog_full: 2,
+                refused: 3,
+                backlog_file: 4,
             }),
             verifier: Some(super::super::auth::VerifierStatus {
                 last_good_tokens: 5,
@@ -1869,8 +1938,13 @@ mod tests {
             "ah_llm_proxy_live_tokens_active 1",
             "ah_llm_proxy_attached_shims 0",
             "ah_llm_proxy_ingest_buffer_entries 4",
-            "ah_llm_proxy_ingest_dropped_total 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_plain\"} 1",
+            "ah_llm_proxy_ingest_dropped_total{reason=\"full_transition\"} 2",
             "ah_llm_proxy_ingest_rejected_total 2",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"queue_full\"} 1",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"backlog_full\"} 2",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"refused\"} 3",
+            "ah_llm_proxy_usage_feed_dropped_total{reason=\"backlog_file\"} 4",
             "ah_llm_proxy_token_verifier_last_good_tokens 5",
             "ah_llm_proxy_token_verifier_stale_acceptances_total 7",
             "ah_llm_proxy_ca_not_after_timestamp_seconds 2082855845",
@@ -2004,8 +2078,8 @@ mod tests {
     }
 
     /// EWS11 T11 (the admission, cap and over-cap families): described with no
-    /// sample, then exactly their closed sets (30 admission and 9 over-cap
-    /// series per agent, one cap series per account), the account label as
+    /// sample, then exactly their closed sets (90 admission (5 decisions x 6
+    /// causes x 3 windows) and 9 over-cap series per agent, one cap series per account), the account label as
     /// the other `account_*` families write it.
     #[test]
     fn the_admission_and_cap_families_have_their_closed_sets() {
@@ -2035,7 +2109,7 @@ mod tests {
         let count = |prefix: &str| text.lines().filter(|line| line.starts_with(prefix)).count();
         assert_eq!(
             count("ah_llm_proxy_admission_decisions_total{agent=\"claude\","),
-            30,
+            90,
             "{text}"
         );
         assert_eq!(
@@ -2061,6 +2135,15 @@ mod tests {
         let text = render_metrics(&status);
         assert!(text.contains("# TYPE ah_llm_proxy_ingest_buffer_entries gauge"));
         assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_ingest_buffer_entries")));
+    }
+
+    #[test]
+    fn without_a_usage_feed_its_drop_family_has_no_sample() {
+        let mut status = status();
+        status.usage_feed = None;
+        let text = render_metrics(&status);
+        assert!(text.contains("# TYPE ah_llm_proxy_usage_feed_dropped_total counter"));
+        assert!(!text.lines().any(|line| line.starts_with("ah_llm_proxy_usage_feed_dropped")));
     }
 
     #[test]

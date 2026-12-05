@@ -1734,7 +1734,17 @@ impl SessionResumer for RestSessionResumer {
             match self.materialize_handle(session_id, &queued, previous_status.clone()).await {
                 Ok(handle) => handle,
                 Err(error) => {
-                    if local_materializer_consumes_initial {
+                    // A resume refused before anything was launched
+                    // (`NotSupported`, e.g. a generic ACP agent that cannot
+                    // load its session) delivered nothing: the operations are
+                    // rejected, not uncertain.
+                    if matches!(error, RunningAgentError::NotSupported(_)) {
+                        for operation in &initial {
+                            let _ = store
+                                .mark_rejected(&operation.operation_id, &owner, &error.to_string())
+                                .await;
+                        }
+                    } else if local_materializer_consumes_initial {
                         for operation in &initial {
                             let _ = store
                                 .mark_uncertain(&operation.operation_id, &owner, &error.to_string())
@@ -4182,6 +4192,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4308,6 +4319,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4482,6 +4494,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -4583,6 +4596,7 @@ mod tests {
             .expect("create feedback task");
         let feedback = FeedbackRequestStore::new(&pool, &tenant)
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id,
                 feedback_type: FeedbackType::Question,
                 question: "Proceed?".to_string(),
@@ -5612,7 +5626,7 @@ mod tests {
             delivery: None,
             output: OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: std::collections::HashMap::new(),
             webhooks: Vec::new(),
@@ -6302,6 +6316,7 @@ mod tests {
                 .expect("create feedback task");
             let feedback = FeedbackRequestStore::new(&pool, &tenant)
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id,
                     feedback_type: FeedbackType::Question,
                     question: "Proceed?".to_string(),

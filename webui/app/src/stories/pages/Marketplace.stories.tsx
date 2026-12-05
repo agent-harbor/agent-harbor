@@ -5,7 +5,7 @@
  * Marketplace page stories (WTA-AREQ5): the production MarketplacePageView
  * over createMarketplacePageVM and the stand-in Marketplace services
  * (`stand-ins/marketplace.ts`), in the app frame. A story is the open tab and
- * the Extras already installed.
+ * the Extensions already installed.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -26,7 +26,7 @@ import { StorybookProviders } from '../MockProviders';
 function page(tab: MarketplaceTab, effectiveDefault: string[] = []) {
   const vm = createMarketplacePageVM(
     standInServices({
-      extras: createStandInMarketplaceApi({ effectiveDefault }),
+      extensions: createStandInMarketplaceApi({ effectiveDefault }),
       connectors: createStandInDepartmentConnectorsServices(),
     }),
     { tab },
@@ -49,12 +49,12 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
-/** The Extras tab: two offered Extras, none installed. */
-export const Extras: Story = { render: () => page('extras') };
+/** The Extensions tab: two offered Extensions, none installed. */
+export const Extensions: Story = { render: () => page('extensions') };
 
-/** The Extras tab with one Extra installed. */
-export const ExtrasWithInstalled: Story = {
-  render: () => page('extras', ['figma-wireframing']),
+/** The Extensions tab with one Extension installed. */
+export const ExtensionsWithInstalled: Story = {
+  render: () => page('extensions', ['figma-wireframing']),
 };
 
 /** The Department Connectors tab: the catalog and the proposal queue. */

@@ -224,6 +224,13 @@ impl FireDispatcher for AdmittingFireDispatcher {
                         task.id
                     )));
                 }
+                if crate::handlers::tasks::task_payload_uses_retired_extras_key(task_payload_json) {
+                    return Err(DispatchError::Rejected(format!(
+                        "scheduled task {}: {}",
+                        task.id,
+                        crate::handlers::tasks::RETIRED_EXTRAS_KEY_REFUSAL
+                    )));
+                }
                 self.launch(task, run, task_payload_json).await
             }
             ScheduledTaskSpec::DelegatedAgentInbound {

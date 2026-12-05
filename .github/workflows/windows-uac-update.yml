@@ -50,6 +50,15 @@ on:
         description: The Windows golden image a missing baseline is made from
         type: string
         default: /storage/iso/golden-win11-cloudbase-ci-wulock-20261027.qcow2
+      # The metacraft-github-actions revision the build job runs
+      # setup-reprobuild and setup-dev-env from (its `.mga` checkout). Same
+      # input as ci.yml's; pinned by tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -116,20 +125,48 @@ jobs:
           }
           Write-Host "Required VS components present at $(@($satisfied)[0].installationPath)."
 
-      # The same repro pin as ci.yml, in both places that install one (see
-      # the note on this pair in ci.yml's build-electron-windows).
-      - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+      # metacraft-github-actions runs from a checkout at `mga-ref`, as in
+      # ci.yml (operator decision (7), 2026-12-01); the two steps are
+      # ci.yml's `build-electron-windows` pair, which
+      # tests/workflow_action_pins_contract.py pins in every workflow.
+      - name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
         with:
-          repro-version: v0.2.10
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+
+      # Both installers install the organisation's Reprobuild pin
+      # (`pins/reprobuild.json` in the `.mga` checkout), as in ci.yml.
+      - name: Install the pinned repro CLI
+        uses: ./.mga/setup-reprobuild
+        with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 75
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory

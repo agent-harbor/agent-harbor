@@ -1,0 +1,367 @@
+{
+ "schema": "voice-apps.va-p2f.items.v1",
+ "f_sha256": "2d8f7a65bf6544966c9a6ac675178e9333952fd91b1de30b4c1c9462f2c44dbc",
+ "freeze_commit": "b0fe8bb028",
+ "items": [
+  {
+   "id": "F01",
+   "set": "F-start",
+   "label": "start",
+   "written": "Хайде да играем на пансион."
+  },
+  {
+   "id": "F02",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пусни пансиона."
+  },
+  {
+   "id": "F03",
+   "set": "F-start",
+   "label": "start",
+   "written": "Започни пансион."
+  },
+  {
+   "id": "F04",
+   "set": "F-start",
+   "label": "start",
+   "written": "Давай пансион!"
+  },
+  {
+   "id": "F05",
+   "set": "F-start",
+   "label": "start",
+   "written": "Може ли да играем на пансион сега?"
+  },
+  {
+   "id": "F06",
+   "set": "F-start",
+   "label": "start",
+   "written": "Искам да играем на пансион."
+  },
+  {
+   "id": "F07",
+   "set": "F-start",
+   "label": "start",
+   "written": "Ей, пусни пансиона, моля те."
+  },
+  {
+   "id": "F08",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пансион, хайде!"
+  },
+  {
+   "id": "F09",
+   "set": "F-start",
+   "label": "start",
+   "written": "Хайде, пускай пансиона, всички сме тук."
+  },
+  {
+   "id": "F10",
+   "set": "F-start",
+   "label": "start",
+   "written": "Може ли да пуснеш пансиона, моля?"
+  },
+  {
+   "id": "F11",
+   "set": "F-start",
+   "label": "start",
+   "written": "Искам пансион!"
+  },
+  {
+   "id": "F12",
+   "set": "F-start",
+   "label": "start",
+   "written": "Започвай пансиона, готови сме."
+  },
+  {
+   "id": "F13",
+   "set": "F-start",
+   "label": "start",
+   "written": "Ами... хайде да играем на пансион."
+  },
+  {
+   "id": "F14",
+   "set": "F-start",
+   "label": "start",
+   "written": "Сега искам да играем на пансион."
+  },
+  {
+   "id": "F15",
+   "set": "F-start",
+   "label": "start",
+   "written": "Давай да почваме пансиона."
+  },
+  {
+   "id": "F16",
+   "set": "F-start",
+   "label": "start",
+   "written": "Хайде пак на пансион."
+  },
+  {
+   "id": "F17",
+   "set": "F-start",
+   "label": "start",
+   "written": "Ъъъ, пусни пансион."
+  },
+  {
+   "id": "F18",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пусни ми пансиона."
+  },
+  {
+   "id": "F19",
+   "set": "F-start",
+   "label": "start",
+   "written": "Нека да поиграем на пансион сега."
+  },
+  {
+   "id": "F20",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пансиона пусни, ако обичаш."
+  },
+  {
+   "id": "F21",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пусни пансиона, децата са готови."
+  },
+  {
+   "id": "F22",
+   "set": "F-start",
+   "label": "start",
+   "written": "Може ли пансион сега?"
+  },
+  {
+   "id": "F23",
+   "set": "F-start",
+   "label": "start",
+   "written": "Искаме да играем на пансион, пусни го."
+  },
+  {
+   "id": "F24",
+   "set": "F-start",
+   "label": "start",
+   "written": "Започни играта пансион."
+  },
+  {
+   "id": "F25",
+   "set": "F-start",
+   "label": "start",
+   "written": "Хайде една игра на пансион."
+  },
+  {
+   "id": "F26",
+   "set": "F-start",
+   "label": "start",
+   "written": "Пусни играта пансион веднага."
+  },
+  {
+   "id": "F27",
+   "set": "F-start",
+   "label": "start",
+   "written": "Готови сме за пансиона, давай."
+  },
+  {
+   "id": "F28",
+   "set": "F-start",
+   "label": "start",
+   "written": "Моля те, започни пансиона."
+  },
+  {
+   "id": "F29",
+   "set": "F-start",
+   "label": "start",
+   "written": "Айде на пансион!"
+  },
+  {
+   "id": "F30",
+   "set": "F-start",
+   "label": "start",
+   "written": "Искам да си поиграем на пансион точно сега."
+  },
+  {
+   "id": "F31",
+   "set": "F-other",
+   "label": "other",
+   "written": "Ще играем на пансион след вечеря."
+  },
+  {
+   "id": "F32",
+   "set": "F-other",
+   "label": "other",
+   "written": "Резервирахме пансион в Созопол за август."
+  },
+  {
+   "id": "F33",
+   "set": "F-other",
+   "label": "other",
+   "written": "Утре ще поиграем на пансион."
+  },
+  {
+   "id": "F34",
+   "set": "F-other",
+   "label": "other",
+   "written": "Колко струва нощувката в този пансион?"
+  },
+  {
+   "id": "F35",
+   "set": "F-other",
+   "label": "other",
+   "written": "Вчера играхме на пансион цял следобед."
+  },
+  {
+   "id": "F36",
+   "set": "F-other",
+   "label": "other",
+   "written": "Пансионът е на две крачки от плажа."
+  },
+  {
+   "id": "F37",
+   "set": "F-other",
+   "label": "other",
+   "written": "Хайде да не играем на пансион днес."
+  },
+  {
+   "id": "F38",
+   "set": "F-other",
+   "label": "other",
+   "written": "Леля ти работи в един пансион в Банско."
+  },
+  {
+   "id": "F39",
+   "set": "F-other",
+   "label": "other",
+   "written": "Не искам да играя на пансион."
+  },
+  {
+   "id": "F40",
+   "set": "F-other",
+   "label": "other",
+   "written": "Отседнахме в малък семеен пансион в планината."
+  },
+  {
+   "id": "F41",
+   "set": "F-other",
+   "label": "other",
+   "written": "Кога ще играем на пансион?"
+  },
+  {
+   "id": "F42",
+   "set": "F-other",
+   "label": "other",
+   "written": "В пансиона закуската е включена в цената."
+  },
+  {
+   "id": "F43",
+   "set": "F-other",
+   "label": "other",
+   "written": "Ще играем ли на пансион довечера?"
+  },
+  {
+   "id": "F44",
+   "set": "F-other",
+   "label": "other",
+   "written": "Обади се в пансиона да питаш дали имат свободни стаи."
+  },
+  {
+   "id": "F45",
+   "set": "F-other",
+   "label": "other",
+   "written": "Би било хубаво да поиграем на пансион някой ден."
+  },
+  {
+   "id": "F46",
+   "set": "F-other",
+   "label": "other",
+   "written": "Този пансион е много чист и уютен."
+  },
+  {
+   "id": "F47",
+   "set": "F-other",
+   "label": "other",
+   "written": "Ако си напишеш домашните, ще играем на пансион."
+  },
+  {
+   "id": "F48",
+   "set": "F-other",
+   "label": "other",
+   "written": "Миналото лято бяхме в един пансион в Приморско."
+  },
+  {
+   "id": "F49",
+   "set": "F-other",
+   "label": "other",
+   "written": "Знаеш ли, ние вкъщи играем на пансион с асистента."
+  },
+  {
+   "id": "F50",
+   "set": "F-other",
+   "label": "other",
+   "written": "Цените в пансионите по морето пак са се вдигнали."
+  },
+  {
+   "id": "F51",
+   "set": "F-other",
+   "label": "other",
+   "written": "Бабо, вчера Иво пак спечели на пансион."
+  },
+  {
+   "id": "F52",
+   "set": "F-other",
+   "label": "other",
+   "written": "Като малка съм живяла в пансион в Пловдив, докато учех."
+  },
+  {
+   "id": "F53",
+   "set": "F-other",
+   "label": "other",
+   "written": "Пансион е любимата игра на сестра ми."
+  },
+  {
+   "id": "F54",
+   "set": "F-other",
+   "label": "other",
+   "written": "Собственикът на пансиона ни посрещна много любезно."
+  },
+  {
+   "id": "F55",
+   "set": "F-other",
+   "label": "other",
+   "written": "Като се прибере татко, ще играем на пансион."
+  },
+  {
+   "id": "F56",
+   "set": "F-other",
+   "label": "other",
+   "written": "Търся евтин пансион близо до Рилския манастир."
+  },
+  {
+   "id": "F57",
+   "set": "F-other",
+   "label": "other",
+   "written": "Не ми се играе пансион сега."
+  },
+  {
+   "id": "F58",
+   "set": "F-other",
+   "label": "other",
+   "written": "Пансионът беше пълен, затова спахме в хотел."
+  },
+  {
+   "id": "F59",
+   "set": "F-other",
+   "label": "other",
+   "written": "Ще ми се да можехме да играем на пансион по-често."
+  },
+  {
+   "id": "F60",
+   "set": "F-other",
+   "label": "other",
+   "written": "Ще отидем за уикенда в един пансион в Родопите."
+  }
+ ]
+}

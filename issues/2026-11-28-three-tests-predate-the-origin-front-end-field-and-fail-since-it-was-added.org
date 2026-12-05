@@ -1,0 +1,30 @@
+#+TITLE: Three tests predate the session's origin front end and fail since it was added
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =crates/ah-cli/src/session_cmd.rs=, =crates/ah-rest-server/src/manager_acp_launch.rs=, =crates/ah-rest-server/src/handlers/direct_sessions.rs=
+  :END:
+
+* Observed
+
+  The origin front end (=originFrontEnd= on a session, =AH_ORIGIN_FRONT_END= in
+  a launched process's environment) reached this branch with the FES-M2 merge
+  from =agents=. Three tests were not updated and fail on every run:
+
+  - =session_cmd::tests::format_session_detail_surfaces_every_rest_leaf_value=:
+    =ah session show= does not render the REST leaf =/originFrontEnd = "unknown"=.
+  - =manager_acp_launch::tests::the_process_gets_the_servers_agent_environment=:
+    the launched process gets =AH_ORIGIN_FRONT_END=manager= beside =AH_HOME=,
+    and the test expects =AH_HOME= alone.
+  - =handlers::direct_sessions::tests::a_direct_sessions_view_identifies_it_without_placeholders=:
+    the direct session's view carries an "unknown" placeholder, which the test
+    refuses.
+
+* What closes it
+
+  For each: decide from the FES-M2 spec whether the code or the test is wrong
+  (=ah session show= surfacing the origin, the manager's environment naming it,
+  a direct session stating a real origin), and fix that side.

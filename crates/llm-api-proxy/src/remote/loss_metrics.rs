@@ -34,34 +34,52 @@
 //! history that cannot be read is skipped and logged, and the process
 //! [`LossLedger`] keeps every counter from falling because of it.
 //!
-//! # Zero-born series and what a restart can still do
+//! # A scrape never waits on the hub (LOSS-AREQ6)
+//!
+//! [`LossFeed::collect`], which the status document and `/metrics` call,
+//! returns the last computed totals at once. When they are older than
+//! [`REFRESH_INTERVAL_MS`] it spawns one background refresh; a refresh already
+//! running is marked by a flag that a drop guard clears, so later scrapes start
+//! no other and a refresh that fails or panics never blocks the next one.
+//! Each history read has its own [`READ_TIMEOUT`], at most
+//! [`READ_CONCURRENCY`] run at once, so a refresh over `n` account-windows ends
+//! within `ceil(n / 8) x 5` seconds however slow the hub is. Two more families
+//! keep a hub outage visible while the counters hold their last values:
+//! `ah_llm_proxy_loss_last_refresh_timestamp_seconds` and
+//! `ah_llm_proxy_loss_history_reads_total{result}`. Before D9 of LSM8 the
+//! render held the cache lock across every read, and a slow hub took every
+//! proxy series out of the scrape for minutes at a time.
+//!
+//! # Counted per process, from 0 (LOSS-AREQ7)
 //!
 //! Prometheus' `increase()` ignores the first sample of a series, so a series
-//! that is born at its first loss (say 0.38) never shows that loss. The
-//! exporter therefore emits each series at 0 from the first scrape that read
-//! the account's history, before any window ended ([`ZERO_BORN_PRIORITY`]); the
-//! first loss then moves 0 to 0.38 and `increase()` sees all of it. Only the
-//! windows of an account whose history was read are seeded, because a 0 for an
-//! unreadable account would claim "nothing lost" where nothing is known
-//! ([LOSS-INV1](../../../../specs/Loss-Metrics.md#loss-invs)).
+//! born at a value hides that value: born at an account's lifetime loss (the
+//! 7 to 9 account-weeks OBS-M13 saw on 2026-12-01), it made the 7-day and
+//! 14-day rules read 0 while losses existed. The exporter therefore counts
+//! **per process**: a window counts only when it ended at or after the start
+//! of the process ([`LossFeed::count_from`]; unset, the first scrape's clock)
+//! ([`EndedWindow::ended_at_ms`](ah_credentials::unspent_loss::EndedWindow)).
+//! Every account-wide window of every account in the status is declared at 0
+//! from that first scrape, before any history is read
+//! ([`ZERO_BORN_PRIORITY`]), so every exported value starts at 0 and only
+//! rises, and a restart is an ordinary counter reset.
+//!
+//! The lifetime totals are the hub's: today the detector over its limit
+//! history, which `ah credentials status` runs (and which history retention
+//! prunes); the window-outcome rows of the Design, once they are built. The
+//! exported counters are a
+//! stated lower bound: a window that ends while no proxy runs is never in
+//! them, so `increase()` over days under-counts across restarts and outages.
+//! The refresh timestamp and the read counter (LOSS-AREQ6) and the process
+//! start time show where such a gap was.
 //!
 //! Within one process every exported value is monotone: [`LossLedger`] keeps
 //! the per-series maximum of both families (a window the hub pruned lowers no
 //! counter, and a series whose rows were all pruned keeps its last value), and
-//! the set of zero-born account-windows only grows, so no series ever
+//! the set of declared account-windows only grows, so no series ever
 //! vanishes. This state lives in the process only: the hub holds no state
 //! outside its database and the exporter adds none
 //! ([MAS-INV29](../../../../specs/Credentials-Management.md)).
-//!
-//! What a restart can still do: a fresh process starts from what the hub still
-//! holds. When the hub pruned a loss after the last export, the recomputed
-//! value is lower than the one Prometheus last saw; Prometheus reads that as a
-//! counter reset and adds the new value once, a possible double count of the
-//! windows that remain. Zero-born series do not change this (a series
-//! recomputed at 0 after a restart is a reset to 0, which adds nothing). It
-//! cannot be guarded better without persisting the last exported value outside
-//! the hub's database, which MAS-INV29 forbids; it is recorded as a known
-//! limit in the LSM2 notes of the milestone plan.
 //!
 //! # Cardinality (LOSS-INV3)
 //!
@@ -72,14 +90,16 @@
 //! while the total stays within [`MAX_SERIES`]: at 66 account-windows six
 //! levels fit (396) and `claimed`, which no production source can produce yet,
 //! is the one left to be born on its first occurrence. The account-windows
-//! first read in one scrape are granted the same number of levels, and keep
+//! first declared in one scrape are granted the same number of levels, and keep
 //! them for the life of the process (a level is never taken back, so a series
 //! never flips off); account-windows that appear later are granted what the
 //! bound still allows, which can be fewer. Seeding never takes the total past
 //! the bound, and a warning is logged when real series do.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use ah_credentials::account_health::AccountHealthRecord;
 use ah_credentials::unspent_loss::{
@@ -96,7 +116,18 @@ use crate::admin::{MetricKind, PrometheusText};
 pub const REFRESH_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 /// How many history reads run at once.
-const READ_CONCURRENCY: usize = 8;
+pub const READ_CONCURRENCY: usize = 8;
+
+/// How long one history read may take before it is skipped like a failed
+/// read (LOSS-AREQ6). The exporter's own bound, independent of the HTTP
+/// client's timeout, so no source can hold a refresh longer.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The `result` label of `loss_history_reads_total`, in render order.
+const READ_RESULTS: [&str; 3] = ["ok", "timeout", "failed"];
+const READ_OK: usize = 0;
+const READ_TIMED_OUT: usize = 1;
+const READ_FAILED: usize = 2;
 
 /// `agent, account, window label`: one account-window.
 type AccountWindow = (String, String, &'static str);
@@ -189,9 +220,16 @@ fn levels_within_bound(
 pub struct LossStatus {
     /// What the exporter serves, from the hub's history.
     pub totals: LossTotals,
-    /// The account-windows whose history was read, each with the number of
+    /// The account-windows declared so far (the accounts of the status, and
+    /// every window whose history was read), each with the number of
     /// [`ZERO_BORN_PRIORITY`] levels it is born with at 0.
     born: BTreeMap<AccountWindow, usize>,
+    /// The history reads so far by result ([`READ_RESULTS`]); `None` without
+    /// a history source, when the read counter has no series.
+    pub reads: Option<[u64; 3]>,
+    /// The clock (Unix ms) of the last refresh that read at least one
+    /// history; `None` until one has.
+    pub last_refresh_ms: Option<i64>,
 }
 
 impl LossStatus {
@@ -212,26 +250,69 @@ pub struct LossInputs<'a> {
 }
 
 /// The ULL state of one proxy: where its history comes from, its standing
-/// source, the cache of the last computation and the ledger that keeps
-/// counters from decreasing.
+/// source, the last computed totals and the ledger that keeps counters from
+/// decreasing. Cheap to share: the state lives behind one [`Arc`] so the
+/// background refresh can outlive the scrape that started it.
 #[derive(Default)]
 pub struct LossFeed {
+    state: Arc<FeedState>,
+}
+
+#[derive(Default)]
+struct FeedState {
     source: OnceLock<Arc<dyn LimitHistorySource>>,
     standing: OnceLock<Arc<dyn StandingSource>>,
     ledger: LossLedger,
-    /// The account-windows ever read, each with the zero-born levels it was
-    /// granted when first read: the set only grows and a granted level is
+    /// The account-windows ever declared or read, each with the zero-born
+    /// levels it was granted when first seen: the set only grows and a granted level is
     /// never taken back, so no exported series vanishes or flaps. Process
     /// memory only (MAS-INV29).
     seeded: Mutex<BTreeMap<AccountWindow, usize>>,
-    cache: tokio::sync::Mutex<Option<(i64, LossStatus)>>,
+    /// The last computed status and the `now_ms` it was computed for. A
+    /// scrape only clones it, under a lock held for no await.
+    last: Mutex<Option<(i64, LossStatus)>>,
+    /// Set while a background refresh runs (single flight, LOSS-AREQ6).
+    refreshing: AtomicBool,
+    /// Serializes refreshes, the background one and [`LossFeed::refresh_now`],
+    /// so the seeded set and the ledger see one computation at a time. Held
+    /// only by refreshes, never by a scrape.
+    refresh: tokio::sync::Mutex<()>,
+    /// History reads by result, indexed as [`READ_RESULTS`].
+    reads: [AtomicU64; 3],
+    /// The clock of the last refresh that read at least one history.
+    last_refresh_ms: Mutex<Option<i64>>,
+    /// The start of this feed's counting ([`LossFeed::count_from`], else the
+    /// clock of its first scrape): only windows that ended at or after it are
+    /// counted (LOSS-AREQ7).
+    counted_from_ms: OnceLock<i64>,
+}
+
+/// What a refresh reads, owned so that it can run after the scrape returned.
+struct OwnedInputs {
+    accounts: Vec<AccountStatus>,
+    health: Vec<AccountHealthRecord>,
+    now_ms: i64,
+}
+
+/// Clears [`FeedState::refreshing`] when the background refresh ends, however
+/// it ends (a panic in the detector included).
+struct RefreshFlag(Arc<FeedState>);
+
+impl Drop for RefreshFlag {
+    fn drop(&mut self) {
+        self.0.refreshing.store(false, Ordering::Release);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl std::fmt::Debug for LossFeed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LossFeed")
-            .field("source", &self.source.get().is_some())
-            .field("standing", &self.standing.get().is_some())
+            .field("source", &self.state.source.get().is_some())
+            .field("standing", &self.state.standing.get().is_some())
             .finish()
     }
 }
@@ -240,35 +321,127 @@ impl LossFeed {
     /// Read the hub's limit history from `source`. Set once; a second call is
     /// ignored and returns `false`.
     pub fn set_history_source(&self, source: Arc<dyn LimitHistorySource>) -> bool {
-        self.source.set(source).is_ok()
+        self.state.source.set(source).is_ok()
+    }
+
+    /// Count the windows that ended at or after `ms` (Unix ms), the start of
+    /// the process (LOSS-AREQ7); `serve-remote` sets it when it starts. Unset,
+    /// the clock of the first scrape is the start. Set once; a second call, or
+    /// one after the first scrape, is ignored and returns `false`.
+    pub fn count_from(&self, ms: i64) -> bool {
+        self.state.counted_from_ms.set(ms).is_ok()
     }
 
     /// Take the account standing from `standing` (the Model-Access plan's
     /// account-standing work, MRP16, once it exists). Set once; a second call
     /// is ignored and returns `false`.
     pub fn set_standing_source(&self, standing: Arc<dyn StandingSource>) -> bool {
-        self.standing.set(standing).is_ok()
+        self.state.standing.set(standing).is_ok()
     }
 
-    /// The totals to export at `inputs.now_ms`. Without a history source there
-    /// is nothing to count and the families are served empty.
+    /// The totals to export at `inputs.now_ms`, without waiting on the hub
+    /// (LOSS-AREQ6): the last computed totals, and before the first refresh
+    /// has finished only the account-windows declared at 0 (LOSS-AREQ7). When they are older than
+    /// [`REFRESH_INTERVAL_MS`] and no refresh runs, one is spawned on the
+    /// current tokio runtime (none outside a runtime). Without a history source there is nothing to
+    /// count and the families are served empty.
     pub async fn collect(&self, inputs: &LossInputs<'_>) -> LossStatus {
-        let Some(source) = self.source.get() else {
+        if self.state.source.get().is_none() {
             return LossStatus::default();
+        }
+        self.state.counted_from_ms.get_or_init(|| inputs.now_ms);
+        let (stale, status) = match lock(&self.state.last).as_ref() {
+            Some((at, status)) => (inputs.now_ms - *at >= REFRESH_INTERVAL_MS, status.clone()),
+            None => (true, LossStatus::default()),
         };
-        let mut cache = self.cache.lock().await;
-        if let Some((at, status)) = cache.as_ref() {
+        // Outside a tokio runtime nothing can run in the background: the last
+        // values are served and no refresh starts.
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) if stale && !self.state.refreshing.swap(true, Ordering::AcqRel) => {
+                Some(runtime)
+            }
+            _ => None,
+        };
+        if let Some(runtime) = runtime {
+            let flag = RefreshFlag(self.state.clone());
+            let owned = OwnedInputs {
+                accounts: inputs.accounts.to_vec(),
+                health: inputs.health.to_vec(),
+                now_ms: inputs.now_ms,
+            };
+            let state = self.state.clone();
+            runtime.spawn(async move {
+                // Moved in, so the flag clears when this task ends.
+                let _flag = flag;
+                state.refresh_if_stale(&owned).await;
+            });
+        }
+        self.state.current(status, inputs.accounts)
+    }
+
+    /// The totals at `inputs.now_ms`, waiting for a refresh when the last one
+    /// is older than [`REFRESH_INTERVAL_MS`]: for tests and offline use, never
+    /// for a scrape.
+    pub async fn refresh_now(&self, inputs: &LossInputs<'_>) -> LossStatus {
+        if self.state.source.get().is_none() {
+            return LossStatus::default();
+        }
+        self.state.counted_from_ms.get_or_init(|| inputs.now_ms);
+        let owned = OwnedInputs {
+            accounts: inputs.accounts.to_vec(),
+            health: inputs.health.to_vec(),
+            now_ms: inputs.now_ms,
+        };
+        let status = self.state.refresh_if_stale(&owned).await;
+        self.state.current(status, inputs.accounts)
+    }
+}
+
+impl FeedState {
+    /// `status` as exported now: every account-wide window of `accounts`
+    /// declared at 0 (LOSS-AREQ7), with the read counter and the refresh
+    /// timestamp as they are now.
+    fn current(&self, mut status: LossStatus, accounts: &[AccountStatus]) -> LossStatus {
+        status.born = self.grant(
+            &status.totals,
+            account_windows(accounts).map(|(.., window)| window).collect(),
+        );
+        status.reads = Some(std::array::from_fn(|index| {
+            self.reads[index].load(Ordering::Relaxed)
+        }));
+        status.last_refresh_ms = *lock(&self.last_refresh_ms);
+        status
+    }
+
+    /// Recompute the totals unless a refresh for a recent enough clock has
+    /// finished meanwhile, and store them as the last status.
+    async fn refresh_if_stale(&self, inputs: &OwnedInputs) -> LossStatus {
+        let _serial = self.refresh.lock().await;
+        if let Some((at, status)) = lock(&self.last).as_ref() {
             if inputs.now_ms - *at < REFRESH_INTERVAL_MS {
                 return status.clone();
             }
         }
-        let (recomputed, read) = self.recompute(source.as_ref(), inputs).await;
+        let Some(source) = self.source.get() else {
+            return LossStatus::default();
+        };
+        let (recomputed, read, counted) = self.recompute(source.as_ref(), inputs).await;
         // The ledger keeps every value of both families from falling below
         // what was exported (a window the hub pruned), and keeps a series
         // whose rows were all pruned.
         let totals = self.ledger.absorb(&recomputed);
         let status = self.seed(totals, read);
-        *cache = Some((inputs.now_ms, status.clone()));
+        *lock(&self.last) = Some((inputs.now_ms, status.clone()));
+        // Published only after the totals are, so a scrape that sees this
+        // refresh's reads or timestamp also sees its totals.
+        for (total, add) in self.reads.iter().zip(counted) {
+            total.fetch_add(add, Ordering::Relaxed);
+        }
+        if counted[READ_OK] > 0 {
+            // A refresh that read nothing leaves the timestamp where it was,
+            // so a hub outage shows as a timestamp that stops advancing.
+            *lock(&self.last_refresh_ms) = Some(inputs.now_ms);
+        }
         status
     }
 
@@ -277,14 +450,11 @@ impl LossFeed {
     /// levels that keep the families within the cardinality bound; the ones
     /// seen before keep what they were granted.
     fn seed(&self, totals: LossTotals, read: BTreeSet<AccountWindow>) -> LossStatus {
-        let mut seeded = self.seeded.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let fresh: BTreeSet<AccountWindow> =
-            read.into_iter().filter(|window| !seeded.contains_key(window)).collect();
-        let levels = levels_within_bound(&totals, &seeded, &fresh);
-        seeded.extend(fresh.into_iter().map(|window| (window, levels)));
+        let born = self.grant(&totals, read);
         let status = LossStatus {
             totals,
-            born: seeded.clone(),
+            born,
+            ..LossStatus::default()
         };
         let (ratio, ended) = status.samples();
         if ratio.len() + ended.len() > MAX_SERIES {
@@ -298,11 +468,29 @@ impl LossFeed {
         status
     }
 
+    /// Add `windows` to the declared set, granting the ones seen for the first
+    /// time, together, the most zero-born levels that keep the families within
+    /// the bound over `totals`; returns the declared set.
+    fn grant(
+        &self,
+        totals: &LossTotals,
+        windows: BTreeSet<AccountWindow>,
+    ) -> BTreeMap<AccountWindow, usize> {
+        let mut seeded = lock(&self.seeded);
+        let fresh: BTreeSet<AccountWindow> =
+            windows.into_iter().filter(|window| !seeded.contains_key(window)).collect();
+        if !fresh.is_empty() {
+            let levels = levels_within_bound(totals, &seeded, &fresh);
+            seeded.extend(fresh.into_iter().map(|window| (window, levels)));
+        }
+        seeded.clone()
+    }
+
     async fn recompute(
         &self,
         source: &dyn LimitHistorySource,
-        inputs: &LossInputs<'_>,
-    ) -> (LossTotals, BTreeSet<AccountWindow>) {
+        inputs: &OwnedInputs,
+    ) -> (LossTotals, BTreeSet<AccountWindow>, [u64; 3]) {
         let standing: &dyn StandingSource = match self.standing.get() {
             Some(standing) => standing.as_ref(),
             None => &NoStandingSource,
@@ -318,29 +506,14 @@ impl LossFeed {
             })
             .collect();
         // One read per account-wide window kind the proxy has observed.
-        let reads: Vec<(String, String, String, String)> =
-            inputs
-                .accounts
-                .iter()
-                .flat_map(|account| {
-                    // `<agent>:<name>`, the hub's account id (`ah_account_limits::account_id`).
-                    let id = format!("{}:{}", account.agent, account.account);
-                    account.windows.iter().filter(|window| window.scope.is_empty()).map(
-                        move |window| {
-                            (
-                                id.clone(),
-                                window.window_kind.clone(),
-                                account.agent.clone(),
-                                account.account.clone(),
-                            )
-                        },
-                    )
-                })
-                .collect();
+        let reads: Vec<(String, String, String, String)> = account_windows(&inputs.accounts)
+            .map(|(id, kind, (agent, name, _))| (id, kind, agent, name))
+            .collect();
+        let counted_from = self.counted_from_ms.get().copied().unwrap_or(inputs.now_ms);
         let clock = FixedClock::new(inputs.now_ms);
         let mut totals = LossTotals::default();
-        // The account-windows whose history was read and accepted: only those
-        // are born at 0 (an unreadable account says nothing, LOSS-INV1).
+        // The account-windows whose history was read and accepted, declared at
+        // 0 like the accounts of the status (LOSS-AREQ7).
         let mut read = BTreeSet::new();
         let mut failed = 0_usize;
         // The first failure's reason, for the one warning of the refresh: a
@@ -348,7 +521,9 @@ impl LossFeed {
         let mut first_failure: Option<String> = None;
         let mut results = futures::stream::iter(reads)
             .map(|(id, kind, agent, name)| async move {
-                let history = source.history(&id, &kind).await;
+                // A read that outlasts its timeout is dropped and skipped
+                // like a failed read (LOSS-AREQ6).
+                let history = tokio::time::timeout(READ_TIMEOUT, source.history(&id, &kind)).await;
                 (id, kind, history, (agent, name))
             })
             .buffer_unordered(READ_CONCURRENCY)
@@ -357,12 +532,27 @@ impl LossFeed {
         // The reads finish in any order; counting in key order keeps the
         // float sums of the loss counter identical from scrape to scrape.
         results.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        let mut counted = [0_u64; 3];
         for (id, kind, history, (agent, name)) in results {
-            let history = match history.map_err(|error| format!("{error:#}")).and_then(|history| {
-                WindowHistory::from_hub_history(&history).map_err(|error| error.to_string())
-            }) {
-                Ok(history) => history,
-                Err(error) => {
+            let parsed = match history {
+                Err(_elapsed) => Err((
+                    READ_TIMED_OUT,
+                    format!("timed out after {} s", READ_TIMEOUT.as_secs()),
+                )),
+                Ok(history) => history
+                    .map_err(|error| format!("{error:#}"))
+                    .and_then(|history| {
+                        WindowHistory::from_hub_history(&history).map_err(|error| error.to_string())
+                    })
+                    .map_err(|error| (READ_FAILED, error)),
+            };
+            let history = match parsed {
+                Ok(history) => {
+                    counted[READ_OK] += 1;
+                    history
+                }
+                Err((result, error)) => {
+                    counted[result] += 1;
                     failed += 1;
                     tracing::debug!(account = %id, window = %kind, %error, "loss metrics: history not read");
                     first_failure.get_or_insert(error);
@@ -375,7 +565,12 @@ impl LossFeed {
             }
             match detect_windows(&history, standing, &clock) {
                 Ok(ended) => {
-                    ended.iter().for_each(|window| totals.record(window));
+                    // Only the windows that ended while this process counts
+                    // (LOSS-AREQ7): every exported value starts at 0.
+                    ended
+                        .iter()
+                        .filter(|window| window.ended_at_ms >= counted_from)
+                        .for_each(|window| totals.record(window));
                     read.insert((agent, name, WindowClass::of_kind(&kind).label()));
                 }
                 Err(error) => {
@@ -392,12 +587,41 @@ impl LossFeed {
                  counted until the next refresh"
             );
         }
-        (totals, read)
+        (totals, read, counted)
     }
 }
 
-/// Write the two ULL families into `text`.
+/// Every account-wide window of `accounts`: `(hub account id, window kind,
+/// exported account-window)`. The hub's account id is `<agent>:<name>`
+/// (`ah_account_limits::account_id`); scoped (per-model) windows are skipped,
+/// as the detector reads the account-wide window only.
+fn account_windows(
+    accounts: &[AccountStatus],
+) -> impl Iterator<Item = (String, String, AccountWindow)> + '_ {
+    accounts.iter().flat_map(|account| {
+        let id = format!("{}:{}", account.agent, account.account);
+        account
+            .windows
+            .iter()
+            .filter(|window| window.scope.is_empty())
+            .map(move |window| {
+                (
+                    id.clone(),
+                    window.window_kind.clone(),
+                    (
+                        account.agent.clone(),
+                        account.account.clone(),
+                        WindowClass::of_kind(&window.window_kind).label(),
+                    ),
+                )
+            })
+    })
+}
+
+/// Write the two ULL families into `text`, with the refresh timestamp and the
+/// read counter that keep a hub outage visible (LOSS-AREQ6).
 pub fn render_loss(text: &mut PrometheusText, loss: &LossStatus) {
+    render_refresh(text, loss);
     let (ratio, ended) = loss.samples();
     text.family(
         "account_unspent_limit_loss_ratio_total",
@@ -433,6 +657,32 @@ pub fn render_loss(text: &mut PrometheusText, loss: &LossStatus) {
                 ],
                 count,
             )
+        }),
+    );
+}
+
+/// Write `loss_last_refresh_timestamp_seconds` and `loss_history_reads_total`.
+/// Both are described always; the counter has its three series, zero-born,
+/// once a history source is set, and the gauge its one series once a refresh
+/// has read a history.
+fn render_refresh(text: &mut PrometheusText, loss: &LossStatus) {
+    text.family(
+        "loss_last_refresh_timestamp_seconds",
+        MetricKind::Gauge,
+        "Unix time of the last refresh of the unspent-limits-loss counters that read at least one \
+         limit history from the hub; it stops advancing while the hub cannot be read.",
+        loss.last_refresh_ms.map(|at| (Vec::new(), at as f64 / 1000.0)),
+    );
+    text.family(
+        "loss_history_reads_total",
+        MetricKind::Counter,
+        "Reads of the hub's limit history for the unspent-limits-loss counters, by result: ok, \
+         timeout (no answer within the exporter's per-read timeout) or failed.",
+        loss.reads.into_iter().flat_map(|reads| {
+            READ_RESULTS
+                .iter()
+                .zip(reads)
+                .map(|(result, count)| (vec![("result", (*result).to_string())], count as f64))
         }),
     );
 }

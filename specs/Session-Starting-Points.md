@@ -365,6 +365,15 @@ must never repoint an existing artifact identity at different backing content or
 a different provider-native reference. Instead, it must create a new artifact
 record and update starting-point selection to reference the new identity.
 
+The provider-native artifact reference in either identity names content that
+cannot change: an `oci-image` reference is a manifest digest
+(`<repository>@sha256:<digest>`), and a tag given at creation is resolved to its
+digest then and kept only as mutable metadata. Other kinds record the provider's
+immutable version (a snapshot id, an AMI id, an image version, a file digest).
+A restore resolves the artifact by that reference alone and refuses a provider
+answer whose content does not match it, so a moved tag never changes what an
+identity restores.
+
 ### Portable Recipe Semantics
 
 The project recipe is the source of truth for Layer 3 and Layer 4 setup. The
@@ -993,7 +1002,7 @@ impl TaskExecutor {
 
 Long-horizon sessions use dirty starting points for session branching and review workflows:
 
-- When forking a session at a specific moment, the current workspace state becomes a dirty starting point
+- When forking a session at a specific moment, the workspace state of the snapshot that moment resolves to ([Agent-Time-Travel.md](Agent-Time-Travel.md)) becomes a dirty starting point
 - The forked session starts from that dirty starting point with the injected message
 - **Review agents**: When an implementer agent completes its work, review agents are launched using the implementer's final workspace state as their starting point. This ensures reviewers see exactly the code changes the implementer produced.
 - See [Agent-Time-Travel.md](Agent-Time-Travel.md) for session branching details

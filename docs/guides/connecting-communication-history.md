@@ -285,7 +285,7 @@ same `[data-sources.<source>]` tables:
 ```toml
 [data-sources.messages]
 agent-access = "granted"                 # never (default) | granted
-allowed-accounts = ["claude:work"]       # LLM accounts that may receive it
+allowed-accounts = ["claude:work", "custom:home-llm"]  # LLM accounts that may receive it
 human-access = "step-up"                 # open | step-up | locked
 
 [data-sources.email]
@@ -299,6 +299,13 @@ agent-access = "granted"
 [data-sources."messages:whatsapp:personal-phone"]
 allowed-accounts = ["custom:home-llm"]
 ```
+
+A partition's lists intersect with its source's, so a partition names a subset of
+the source's accounts; a partition list with nothing in common with its source
+offers the history to no account. A read of a source is judged by the source and
+all its partitions together, so with this configuration only `custom:home-llm`
+receives `messages`
+([Sensitive-Data-Sources.md](../../specs/Sensitive-Data-Sources.md#data-sources-grants-and-routing-as-implemented-sds7)).
 
 `agent-access` defaults to `never`: nothing reaches an agent until your own
 configuration offers it. Repository and workspace configuration can only
@@ -354,6 +361,9 @@ them: the history is reachable only through the daemon.
 
 ## Limitations
 
+- Removing an account from `[history-accounts]` stops its syncs only. What it
+  already imported stays in its partition, readable by every session granted
+  the source, and no command deletes it yet.
 - Background syncing on a schedule is not implemented yet; run `ah history
 sync` when you want the history refreshed.
 - Signal has no export the adapters can read yet, and Telegram is read from

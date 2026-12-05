@@ -137,6 +137,13 @@ impl AcquisitionService {
         registry.load().await?;
         registry.add_account(account.clone()).await?;
         registry.save().await?;
+        // The name is stored again: a removal of it recorded while the vault
+        // was locked must not be sealed over the added account.
+        crate::credentials::vault_bridge::drop_pending_removal(
+            &self.config,
+            &account.name,
+            &account.agent,
+        )?;
 
         let kdf = if encrypted {
             Some(self.config.kdf_params()?)

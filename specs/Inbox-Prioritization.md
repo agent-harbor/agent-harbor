@@ -1,3 +1,5 @@
+<!-- cspell:ignore throught -->
+
 # Inbox Prioritization
 
 > **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
@@ -87,6 +89,9 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
+| ☐ Security approval          | stopped on the gate        | yes           |
+| ☐ AREQ approval              | the Manager waits          | no            |
+| ☐ Interactive command        | a command waits on a TTY   | yes           |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
@@ -104,6 +109,36 @@ happen, the evidence and the expiry, and the person approves it, edits a text
 step and approves it, or rejects it with a reason. Only a person holding the
 request's category decides it, so the Manager never answers one on its own
 authority (`Organizational-Context.md`).
+
+☐ Proposed (2026-12-03, the operator: "under an active manager, I expect that
+pretty much everything will be questions and approvals"; not built): three more
+kinds, so that what a person must decide is in the inbox, not only on the
+session's page.
+
+- **Security approval** (`security_approval`): a sandbox privilege gate (sudo,
+  [Sandboxing/Sudo-Broker.md](Sandboxing/Sudo-Broker.md)) or an egress gate
+  (a domain, [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)) that
+  stopped a command. Today these have their own routes
+  (`/sessions/{id}/sudo-approvals`, `/sessions/{id}/domain-approvals`) and are
+  not inbox items, so a person sees them only on the session's page. The item
+  carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
+  through the gate's own decision route, as on the task page.
+- **AREQ approval** (`areq_approval`): an AREQ the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)); today it
+  shows only under "Needs your approval" in the changes sidebar. The item carries
+  `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
+  It is `normal`, `high` when the session that cites it is. The Manager's session
+  keeps running, so no cache ages.
+- **Interactive command** (`interactive_command`): a command the agent started
+  that waits on a terminal prompt and was handed to a person
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  The item carries `command {id, commandLine, classification, reason,
+lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
+  cache ages.
+
+A plan approval has no flow of its own today (an agent's plan is shown, never
+approved), so it is not an inbox kind; a plan the agent asks to have approved
+reaches the inbox as its blocked question.
 
 ## Session Priority
 
@@ -589,7 +624,23 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   question no question event explains is listed as a blocked question, and the
   Manager treats it as a gate. A native agent's tool-approval dialog the recorder
   recognizes is listed as a blocked question until its options are marked.
-  Async feedback requests are not collected yet.
+  ☐ An async feedback request is an item of kind `async_feedback` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): every `pending` feedback request
+  whose task the caller may list. Its agent keeps working, so it gets no cache-warmth
+  boost. Its id is `<sessionId>@<createdAt ms>` under the item-identity rules of FM25 S1b,
+  and `requestId` names the request. It leaves the inbox when the request is `answered`,
+  `expired` or `withdrawn`. It reaches the Manager by the path a blocking question takes
+  ([Manager-Agent.md → FM-AREQ55](Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)),
+  with the `feedback` category of `auto-answer` and `auto-draft` deciding the mode. The
+  operator's words (2026-11-27): "Once the request enters the system, it still goes throught
+  the typical manager review and reframing as the standard blocking questions that the
+  harnesses support. If the feedback requests ends up reaching the operator, the
+  difference in the operator UI is that it is now pointless to display the agent session
+  as it's likely moved on to other things." Every feedback request names its session
+  (operator, 2026-11-27;
+  [Agent-Feedback.md → Create the request](Agent-Feedback.md#1-create-the-request)).
+  ☐ An item the Manager owns while its reframed question is open is not listed; the
+  reframed question takes its place, with its priority and entry time
+  ([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55)).
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
 - **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
@@ -787,9 +838,9 @@ They all read the selector's order and move a shared **cursor**:
 - A **cursor** is server state per user: the item it is on and the items it visited.
   Next in inbox beside the WebUI bell (and Alt+[ back), in the session TUI's status line
   ([Agent-Activity-TUI-PRD.md → Inbox and progress in the status line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line))
-  and `ah inbox next` use the user's default cursor per client device, so the
-  terminal and the browser on one machine walk the inbox together; a tool that keeps
-  its own place names its own cursor.
+  and `ah inbox next` use the user's `default` cursor, one walk shared by all of the
+  user's devices and front-ends ([REST-Service/API.md → Inbox cursors](REST-Service/API.md#inbox-cursors-fes-m0-for-fes-m13));
+  a tool that keeps its own place names its own cursor.
 - A manager follows the items of its own campaign with
   `ah inbox watch --launched-by @<self>`, and is woken by
   `session.awaiting_input` on its notification channel
@@ -833,8 +884,48 @@ needs reminding.
 ☐ Once a manager has prepared a draft
 ([Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline)),
 the item's question card shows it pre-selected or pre-filled with its rationale,
-confidence and drafter, and a **Send draft** button. The explanation line gains
+confidence, and a **Send draft** button. The explanation line gains
 "draft ready". A draft does not change the item's place in the order.
+
+<a id="manager-composing"></a>
+
+## Manager Composing
+
+_Approved 2026-11-26 by ZK (B35)._ The user must see
+that a Manager is composing an answer for an item, without that blocking
+them from typing their own answer, and has a button to stop the Manager's
+activity. The user's send always claims the item at send time and wins,
+cancelling the Manager's evaluation of it
+([Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
+The inbox views show "Manager composing" on the item and offer the stop
+action.
+
+☐ Proposed, approval pending (FM25, 2026-11-28):
+
+- **What the server serves.** An item a Manager is composing an answer for
+  carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in
+  `GET /api/v1/inbox`: the live claim a Manager holds on it where the item's
+  claims are held
+  ([REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The inbox
+  stream lists the item under `claims` when a Manager starts or stops
+  composing it, so a view reads the inbox again then
+  ([REST-Service/API.md → The inbox stream](REST-Service/API.md#inbox-stream)).
+  On a daemon's merged inbox, a fleet item carries the value its owning
+  server serves. A direct session's item on the hub carries none: its
+  claims are held at its origin.
+- **The badge.** The item's card (WebUI inbox and session pages, TUI
+  dashboard card) shows "Manager composing" while `managerComposing` is
+  present, beside the explanation line, with how long it has composed
+  (from `since`). The composer stays enabled: typing and sending are never
+  disabled or delayed by it. Sending ends the badge (the server ends the
+  claim).
+- **The stop button.** Beside the badge, "Stop Manager" calls
+  `POST /api/v1/inbox/items/{itemId}/stop-manager`
+  ([REST-Service/API.md → Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+  The item stays in the inbox, with the operator, until its wait ends; the
+  Manager does not take it again.
+- The views are not built yet; the request to their owner is
+  `issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org`.
 
 ## WebUI Changes
 
@@ -1086,8 +1177,7 @@ test and its harness.
   threshold) with a test clock; a REST test that an item entering the inbox for an
   unfamiliar session with a stale summary schedules exactly one refresh and a
   familiar one none; a WebUI test that the summary leads only unfamiliar items.
-- **Drafts.** A Manager golden-snapshot test of the Draft answer prompt for both
-  drafters; a REST and WebUI test that a draft appears on the item, Send draft
+- **Drafts.** A Manager golden-snapshot test of the Draft answer prompt; a REST and WebUI test that a draft appears on the item, Send draft
   delivers it through `Session::deliver`, and a draft arriving after the operator
   answered is discarded; a timer test that `time-to-answer` is held while the
   item is on screen.

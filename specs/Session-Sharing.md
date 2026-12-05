@@ -378,7 +378,14 @@ same components the owner's own timeline uses, in a non-interactive shell:
   `/sessions/{id}/diff`, `/files`, `/snapshots` endpoints, filtered to what the
   scope permits.
 - **Completed**: serve the AHR recording — `/sessions/{id}/conversation`, the
-  timeline, and diffs — as a replay the viewer can scrub and seek.
+  timeline, and diffs — as a replay the viewer can scrub and seek. In the
+  WebUI the recording's moments are drawn on the owner's activity strip
+  (`ActivityStrip`, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)),
+  one tick per moment, under the feed (`SharedSessionTimeline`); a click on
+  the strip or a moment's "See the agent's screen then" seeks to the moment
+  at that time and shows the terminal grid there, with the filesystem
+  browse/diff and the read-only snapshot tree. The strip offers no "Fork
+  here": a follower starts no branch.
 
 The viewer shell **hides interactive affordances** (no InstructionsCard, no
 fork/branch controls, no Manager popup) and shows a **"viewing a shared session"**
@@ -634,12 +641,24 @@ top.
   external viewer's stream with category placeholders (`[FILE_PATH_REDACTED]`,
   `[TOOL_OUTPUT_REDACTED]`, `[FILE_CONTENT_REDACTED]`). Secrets are always scrubbed
   regardless of this setting. Owner / `org_members` views are never redacted.
-  External redaction is currently wired on the **live SSE stream** and the
-  **recording seek/moments grid**; the diff, snapshot, conversation-export, and
-  file-content builders carry the same redaction plumbing but remain owner-only
-  until externally wired, and **raw recording bytes stay owner-only** (an external
+  External redaction applies to every surface a grantee reaches: the **live SSE
+  stream**, the **recording seek/moments grid**, and the diff, file, file-content,
+  snapshot and conversation-export responses, all through one authorize-and-redact
+  step, and **raw recording bytes stay owner-only** (an external
   seek is grid-only — the base64 PTY byte stream is never scrubbed and never
   served externally, because byte-level secret scrubbing is not reliable).
+- **Authority is checked per request, and a changed grant reaches open
+  connections.** The descriptor a join resolved is not a standing
+  credential: every steering message, suggestion, approval, export and
+  stream subscription resolves the grant again, as permalink resolution
+  does, and is refused when the grant no longer allows it. When a grant is
+  revoked, downgraded or expires, a participant is removed, or the session
+  ends (a completed session offers View only), the server closes that
+  grantee's open event streams and command channels at once with a reason
+  (`share_revoked`, `share_expired`, `participant_removed`,
+  `share_downgraded`, `session_ended`). A downgraded or ended grantee may
+  reconnect, and is then served at the new mode; a draft in a composer the
+  new mode no longer allows stays in the viewer's browser and is not sent.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /
   server audit log and surfaced in the Manage panel. Every co-driver steering message

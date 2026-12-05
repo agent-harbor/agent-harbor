@@ -40,8 +40,12 @@ The host detector probes real local tools where possible:
   Windows remoting commands such as `pwsh`, `powershell`, `winrs`, or
   `evil-winrm` when present. A configured SSH host profile is runnable only
   after a bounded SSH probe succeeds. A configured WinRM profile is runnable
-  only after the local remoting command inventory exists and the configured
-  WinRM endpoint accepts a bounded TCP connection.
+  only after a bounded, non-mutating command runs on the guest through the
+  configured WinRM transport and credentials (for example
+  `[System.Environment]::OSVersion` and `$env:PROCESSOR_ARCHITECTURE` through
+  `Invoke-Command`) and exits 0; its output is recorded as the guest's OS and
+  architecture. A TCP connection to the endpoint alone is recorded as
+  `reachable`, not runnable.
 
 Unavailable backends are not treated as skipped tests. They are recorded in
 `host-capabilities.json` with explicit reasons, and any prepared guest record
@@ -55,8 +59,11 @@ The generated inventory is intentionally cross-backend. Each record has:
 - `guest_id`: stable lease identity.
 - `backend`: one of `docker`, `incus`, `qemu-vm`, `macos-ssh-host`,
   `windows-ssh-host`, or `windows-winrm-host`.
-- `base_artifact_id`: immutable base image, snapshot, VM snapshot, or host
-  profile identity.
+- `base_artifact_id`: the base image, snapshot, VM snapshot, or host profile the
+  guest starts from. A scheme that names a content-addressed artifact (a Docker
+  image ID) identifies its contents; a scheme that names a snapshot or a profile
+  identifies only the name, and the executor that restores it must verify that
+  the named artifact is the one the inventory recorded before it runs anything.
 - `resource_id`: mutable runtime resource, host endpoint, image tag, or VM
   domain id.
 - `restore_mode` and `cleanup_mode`: the executor action required before and

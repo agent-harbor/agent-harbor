@@ -815,6 +815,9 @@ pub struct InboxTracker {
     /// The drift repair and completeness count, refreshed off the request
     /// path (HHP-M3, [`crate::inbox_upkeep`]).
     upkeep: Arc<crate::inbox_upkeep::InboxUpkeep>,
+    /// The inbox cursors' moves, announced on the inbox streams of each
+    /// cursor's owner (FES-M13, [`crate::inbox_cursors`]).
+    cursor_moves: crate::inbox_cursors::CursorMoves,
 }
 
 /// A session's budget trip as the store published it.
@@ -946,6 +949,12 @@ impl InboxTracker {
     /// readers when it changes what a session waits on.
     pub fn change_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.changed)
+    }
+
+    /// The inbox cursors' moves (FES-M13): the cursor routes publish each
+    /// move, and every inbox stream follows its caller's.
+    pub fn cursor_moves(&self) -> &crate::inbox_cursors::CursorMoves {
+        &self.cursor_moves
     }
 
     /// Read each session's wait from its persisted row from now on
@@ -1155,17 +1164,24 @@ pub async fn inbox_for(
         ),
         None => (None, 0),
     };
+    let now_ms =
+        u64::try_from(state.cache_warmth.clock().now().timestamp_millis()).unwrap_or_default();
     Ok(InboxResponse {
         items: ranked
             .items
             .into_iter()
-            .map(|(item, context)| wire_item(item, context))
+            .map(|(item, context)| {
+                let mut item = wire_item(item, context);
+                item.manager_composing = manager_composing(state, &item.id, now_ms);
+                item
+            })
             .collect(),
         generated_at: ranked.now,
         next_change_at: ranked.next_change_at,
         degraded: Vec::new(),
         backfill,
         unknown,
+        cursor: None,
     })
 }
 
@@ -1533,11 +1549,16 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             });
             continue;
         }
-        // The session's `manager` block only when the read already holds it:
-        // a polled read never queries the sessions for it (HHP-M3). A
-        // scheduler on another server reads the block from the session's
-        // own server when it evaluates the item (FM25).
-        let manager = session.manager.clone();
+        // The session's `manager` block, when the read already holds it or
+        // the roster of active sessions does (kept current by the writes
+        // that keep its row current, `crate::roster::manager_of`): a polled
+        // read never queries the sessions for it (HHP-M3). A scheduler on
+        // another server reads the block from the session's own server when
+        // it evaluates the item (FM25).
+        let manager = session.manager.clone().or_else(|| {
+            let topics = state.session_store.active_sessions()?;
+            crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
+        });
         candidates.push(InboxCandidate {
             id: waiting.item_id(&session.id),
             session_id: session.id.clone(),
@@ -1726,6 +1747,30 @@ fn wire_reason(reason: ah_inbox::BoostReason) -> InboxBoostReason {
     }
 }
 
+/// The item's `managerComposing` (`specs/Inbox-Prioritization.md` § "Manager
+/// composing"): the claim a Manager holds on it in this server's claims,
+/// read from memory, so the polled read costs nothing more. A claim this
+/// server relayed to a direct session's origin is held there, and shows on
+/// the origin's inbox.
+fn manager_composing(
+    state: &AppState,
+    item_id: &str,
+    now_ms: u64,
+) -> Option<ah_rest_api_contract::InboxManagerComposing> {
+    let claim = state.config.inbox_claims.composing(item_id, now_ms)?;
+    let at = |ms: u64| {
+        i64::try_from(ms)
+            .ok()
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+    };
+    Some(ah_rest_api_contract::InboxManagerComposing {
+        since: at(claim.taken_at_ms),
+        expires_at: at(claim.expires_at_ms),
+        claimant: claim.claimant,
+    })
+}
+
 /// The wire shape of a ranked item. The stake stays behind: it is in the
 /// candidate's estimate, which is not copied out.
 fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
@@ -1762,6 +1807,7 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         request_id: context.request_id,
         manager: context.manager,
         manager_role: context.manager_role,
+        manager_composing: None,
     }
 }
 
@@ -2394,6 +2440,7 @@ pub(crate) fn merge_fleet_inboxes(
         // is its own, and its items are listed as it serves them.
         backfill: local.backfill,
         unknown: local.unknown,
+        cursor: None,
     }
 }
 

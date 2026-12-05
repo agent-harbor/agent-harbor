@@ -2,17 +2,17 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
-  :campaign_update: 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
-  :last_updated: 2026-09-21
-  :current_milestone: A.8
+  :next_steps: A.10a, A.10b and A.10d are completed (A.10a's WebUI shell call waits for ux-home); A.10c is completed (its vendor push-service test runs with PHN-M6's real devices); A.12 follows A.10a; A.13 (camera presence) follows A.10a and A.12. A.11 waits for the native-shell plan. Separately: implement planned A.8 first, then A.9 after Plugin Framework X10 exposes the injected PluginHealthSink contract. A.8 unblocks Extras EX19 generation/suppression; A.9 owns the aggregate attention and PluginHost-health source/API consumed by EX20 and the desktop campaign. A.1-A.7 remain complete and are also consumed by downstream initiatives (Delegated-Agent-Layer, AH-Browser M11 requestHumanAttention bridge).
+  :campaign_update: 2026-11-27 adds A.10a-A.10d (whereabouts, the PresenceAware sink with failover execution and the CommunicationChannel sink, the Web Push sink, and the reach order that rings one target at a time) and planned A.11 (APNs/FCM), approved by ZK in notif-routing question 1. 2026-08-25 adds planned A.8 for generic Inbox categories, level-triggered generations, and exact-generation suppression required by Extras updates, followed by A.9 for the single aggregate attention projection and persistent PluginHost crash conditions. Ported onto this file on 2026-09-21 without altering the completed A.1-A.7 records.
+  :last_updated: 2026-11-27
+  :current_milestone: A.10c
   :executive_summary: Implementation plan for [[file:../specs/Notification-Routing.md][Notification-Routing.md]]. Phase A delivers the foundational notification model (routes, deliveries, response state machine), the WebUI-inbox sink, the chat-session sink (manager-agent injection), the email sink (reusing the email channel), and webhook / SMS sinks. Each phase A milestone ships a vertical end-to-end slice with at least one integration test that exercises the public REST surface. The crate =ah-notification-routing= is the load-bearing new artifact; existing crates (ah-rest-server, ah-core) gain integration code.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation campaign has nine independently testable milestones (A.1 to A.9): A.1–A.7 are completed, while A.8–A.9 are planned.
+  :initiative_goals: Stand up the Notification Routing subsystem — a DB+REST-managed configuration layer over the existing CommunicationChannel/ChannelRouter, adding a persistent inbox, typed response state machine, pluggable Sink trait, and presence-aware routing. The implementation campaign has fifteen independently testable milestones (A.1 to A.12, with A.10 in four parts): A.1–A.7 are completed; A.8–A.9 and A.10a–A.12 are planned or in progress. A.1–A.7 left three specified behaviours unbuilt, which A.10 builds: failover execution, the CommunicationChannel sink and the PresenceAware sink with its PresenceTracker.
   :related_specs: [[file:../specs/Notification-Routing.md][Notification-Routing.md]], [[file:../specs/Communication-Channels.md][Communication-Channels.md]], [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]]
   :END:
 
@@ -644,11 +644,261 @@
       description: Snapshot and SSE replacements expose exactly outstandingCount, byCategory, revision, and computedAt; an older revision cannot replace newer source state and no snake_case or legacy attention aliases appear.
       status: pending
 
+** A.10a: Whereabouts: client attention reports and the PresenceTracker
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-28
+   :depends_on: A.3
+   :external_prereqs: none outstanding: UI-Broker M1 split with M1a built here (operator, 2026-11-27); front_end_id is an FES-M0 descriptor id (FES owner, 2026-11-27); the Electron reporter per the Agent-Harbor-GUI owner's conditions N1-N3 (2026-11-27). Pending: ux-home's OK for the one-line WebUI shell call (notif-routing question 3) and the single-user id convention (question 5)
+   :complexity: large
+   :END:
+
+   Give the router real whereabouts (Notification-Routing.md § Whereabouts):
+   every client reports whether the user is at it, and the PresenceTracker
+   aggregates the reports per device.
+
+*** Deliverables
+    - [X] Client attention report (UI-Broker § Client Attention Reports): =PUT/DELETE /api/v1/ui/clients/{client_id}= (=src/attention_handlers.rs=), 60 s lease, 20 s re-report, unknown fields refused; typed in =ah-rest-api-contract= (=client_attention.rs=); an unauthenticated report on a single-user daemon counts for =local-user=
+    - [X] =src/presence.rs=: the live attention state (=InMemoryScreens=) and the PresenceTracker per § Whereabouts; the =presence_state= match filter evaluated against it (=RouteResolver::with_screens=)
+    - [X] Reporters: WebUI and PWA (=webui/app/src/lib/attention-reporter.ts=: visibility, focus/blur, last input), the desktop app (=electron-app/src/main/attention.ts= with the =agentHarborAttention= bridge: lock state on macOS and Windows, OS idle time, Linux idle stuck at 0 as unknown), the TUI (=crates/ah-tui/src/attention.rs=: terminal focus events, last key; focus reporting enabled in =terminal.rs=)
+    - [X] The tracker keeps no document, cursor or window-title data
+    - [ ] The WebUI app shell starts the reporter (one call; waits for ux-home's OK, question 3)
+
+*** Verification
+    - test_name: presence_device_at_screen_follows_reports
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: Real reports over HTTP make a device at the screen; hidden, idle past idle_limit, locked or withdrawn make it away; input on any client counts for the device; a future last_input_at is clamped; a report with document data is refused; an unnamed report on a single-user daemon counts for local-user.
+      status: passing
+    - test_name: presence_state_filter_matches_active_and_idle
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A route with presence_state=active fires only while a device is at the screen; otherwise the lower-priority route does.
+      status: passing
+    - test_name: attention reporter (7 cases)
+      file: webui/app/src/lib/attention-reporter.test.ts
+      description: In jsdom with fake timers, the reporter reports at once and every 20 s, on visibility and focus changes, throttles input, keeps the device id and gives each tab its own client id, withdraws on pagehide, survives a failing transport, and inside the desktop app reports as ah-gui with the OS lock state and idle time. (A real-browser variant waits for the shell call.)
+      status: passing
+    - test_name: OS attention (4 cases)
+      file: electron-app/src/main/__tests__/attention.test.ts
+      description: Lock and unlock on macOS and Windows, unknown lock on Linux (N1), idle in 10 s buckets, a Linux idle stuck at 0 becomes unknown (N2).
+      status: passing
+    - test_name: tui_reports_terminal_focus
+      file: crates/ah-tui/tests/whereabouts_focus.rs
+      description: Terminal focus-out and focus-in are reported at once, focus gain counts as input, a keystroke within the throttle sends nothing, the device id is kept, and dropping the reporter withdraws the report.
+      status: passing
+
+** A.10b: PresenceAware sink, failover execution and the CommunicationChannel sink
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-27
+   :depends_on: A.6
+   :complexity: large
+   :END:
+
+   Build the three specified behaviours A.1-A.7 left out: the router executes
+   failover chains, a CommunicationChannel sink reaches Telegram and Slack,
+   and the PresenceAware sink walks the user's reach order one target at a
+   time (Notification-Routing.md § Presence-Aware Resolution, § Failover
+   execution).
+
+*** Deliverables
+    - [X] =src/escalation.rs=: the reach-order walk and failover execution, persisted in =notification_escalations= and resumed on restart (=Escalator=, swept every 500 ms; installed on the shared =SinkRegistry= so every router instance consults it)
+    - [X] Presence-aware resolution of =screen=, =push=, =push:<device>=, =last_seen_channel=, =primary_channel= and =channel:<id>= targets (=src/reach.rs=) against the =PresenceTracker= trait (=src/presence.rs=); the router walks a =PresenceAware= driver route; builtin.rs no longer substitutes WebUiInbox
+    - [X] Reach order from the route, the user's preference (=notification_preferences=, =GET/PUT /api/v1/notification-preferences=), the TOML, or the default
+    - [X] =CommunicationChannelSink= (=ah-rest-server/src/notification_reach.rs=): one per connected channel type of the shared =ChannelRouter=; =retract= where the channel supports it; the last-seen chat channel from =chat_user_bindings=
+
+*** Verification
+    - test_name: failover_delivers_next_route_and_survives_restart
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: An unanswered response-required notification delivers the next_route_id route after timeout_secs, stops at max_escalations, and a server restarted mid-wait resumes the chain from the persisted row.
+      status: passing
+    - test_name: reach_order_rings_one_target_at_a_time_in_user_order
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: With the user's order [unknown device, telegram, push], Telegram is notified first and the phone only after Telegram's timeout; a target with nothing behind it is skipped at once; Critical walks the same order with the short timeout; an invalid order is refused.
+      status: passing
+    - test_name: response_retracts_every_notified_target
+      file: crates/ah-rest-server/tests/notification_reach_order.rs
+      description: After Telegram and the phone were notified, an answer retracts the Telegram message (through TelegramChannel on the mock Bot API) and sends the phone a retract push, and a later sweep notifies nothing more. Covers the CommunicationChannel sink's send and retract.
+      status: passing
+
+** A.10c: Push sink: Web Push (VAPID) and the subscription store
+   :PROPERTIES:
+   :status: completed
+   :next_steps: done. browser_service_worker_receives_a_real_push runs with Agent-Harbor-Phone PHN-M6's real-device runs (approved 2026-12-02 by ZK, notif-routing q9c): every Playwright-driven Chromium refuses the push subscription ("Registration failed - permission denied").
+   :depends_on: A.6
+   :complexity: medium
+   :END:
+
+   The Push sink with a pluggable provider and the Web Push provider for the
+   PWA (Notification-Routing.md § Per-Sink Configuration Reference → Push).
+
+*** Deliverables
+    - [X] =push_subscriptions= (SQLite and PostgreSQL) and the five =/api/v1/push/*= endpoints
+    - [X] =PushProvider= trait; =WebPushProvider= (RFC 8030 delivery, RFC 8291 =aes128gcm= encryption, RFC 8292 VAPID); the VAPID key from the credential store
+    - [X] The payload, headers, =Topic=, the retract push and 404/410 deletion per the spec
+
+*** Verification
+    - test_name: webpush_payload_decrypts_and_vapid_verifies
+      file: crates/ah-rest-server/tests/notification_push_sink.rs
+      description: A local push-service receiver decrypts the body with the subscriber's private key and verifies the VAPID JWT against the published public key; Urgency, TTL and Topic are as specified.
+      status: passing
+    - test_name: webpush_gone_subscription_is_deleted
+      file: crates/ah-rest-server/tests/notification_push_sink.rs
+      description: A 410 from the push service deletes the subscription; a 500 records last_failure and keeps it.
+      status: passing
+    - test_name: webpush_retract_carries_same_tag_and_topic
+      file: crates/ah-rest-server/tests/notification_push_sink.rs
+      description: A response elsewhere sends a retract push with the notify's tag and Topic.
+      status: passing
+    - test_name: push_subscription_api_is_per_user_and_idempotent
+      file: crates/ah-rest-server/tests/notification_push_sink.rs
+      description: Re-posting an endpoint returns the same id; another user can neither list nor delete it.
+      status: passing
+    - test_name: hub_push_is_shown_by_the_worker
+      file: webui/e2e-tests/phone-pwa/test_notification_routing_push.spec.ts
+      description: A real hub with a VAPID key sends its device test push and an UrgentCall to a local RFC 8030 endpoint; each body, decrypted as a browser does (RFC 8291), is delivered to the real service worker through CDP, which shows the test notification with its title and the call kept on screen with Answer and Decline.
+      status: passing
+      allowed_mocks: the push service, as a local RFC 8030 endpoint and CDP delivery, because a test cannot receive a vendor push (as Agent-Harbor-Phone PHN-M2 allows)
+    - test_name: browser_service_worker_receives_a_real_push
+      file: webui/e2e-tests/phone-pwa/test_notification_routing_push.spec.ts
+      description: Chromium with a real service worker subscribes against the hub through its own push service and shows the hub's test push; skipped with a printed reason where the browser cannot subscribe or the hub cannot reach the push service. Deferred to Agent-Harbor-Phone PHN-M6's real-device runs (approved 2026-12-02 by ZK, notif-routing q9c): every Playwright-driven Chromium refuses the subscription.
+      status: pending
+
+** A.10d: The reach order for calls: ringing across devices
+   :PROPERTIES:
+   :status: completed
+   :completed: 2026-11-29
+   :depends_on: A.10a A.10b A.10c
+   :complexity: medium
+   :END:
+
+   Ring a call on the screen the user is at, then their phone, then their
+   chat channel, one at a time (Notification-Routing.md § Presence-Aware
+   Resolution; Voice-Channel.md § Urgent Calls).
+
+*** Deliverables
+    - [X] =ScreenSink= (=src/sinks/screen.rs=, per-client =ScreenHub=) and =GET /api/v1/notifications/stream= (=src/screen_handlers.rs=: =snapshot=, =delivered=, =retracted=); the =UrgentCall= notification kind
+    - [X] The built-in UrgentCall route (priority 1100: 45 s per target, 20 s when Critical, 120 s idle limit) and the Critical route on the reach order
+    - [X] Retraction across screens, push and channels within 1 s
+
+*** Verification
+    - test_name: urgent_call_rings_screen_then_phone_then_channel_in_turn
+      file: crates/ah-rest-server/tests/notification_call_ladder.rs
+      description: The present client rings; unanswered after its timeout (±1 s) it stops ringing and the push fires; unanswered again, the Telegram test server gets the message with an Open-the-call link; never two at once.
+      status: passing
+    - test_name: answer_on_phone_retracts_screen_and_channel_within_one_second
+      file: crates/ah-rest-server/tests/notification_call_ladder.rs
+      description: An answer through the push action retracts the screen delivery (a retracted stream event) and the channel message within 1 s.
+      status: passing
+    - test_name: away_user_goes_straight_to_push
+      file: crates/ah-rest-server/tests/notification_call_ladder.rs
+      description: With no device at the screen, the first ring is the push.
+      status: passing
+
+** A.11: APNs and FCM push providers for the native shell
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.10c
+   :external_prereqs: the native-shell plan (call-demo question 10 section 3, P2); the operator's Apple Developer and Firebase accounts
+   :END:
+
+   APNs (including PushKit VoIP pushes) and FCM =PushProvider=s behind the
+   A.10c Push sink, and the Declarative Web Push format for iOS 18.4+
+   subscriptions.
+
+*** Deliverables
+    - [ ] =ApnsProvider= (token-based APNs auth; alert pushes, and PushKit VoIP pushes for calls) and =FcmProvider= (HTTP v1), registered behind the =Push= sink by provider id
+    - [ ] Subscriptions with =provider= =apns= / =fcm= from the native shell, through the same =/api/v1/push/subscriptions= routes
+    - [ ] The Declarative Web Push payload for iOS 18.4+ Web Push subscriptions
+
+*** Verification
+    - test_name: apns_and_fcm_providers_send_and_retract
+      file: crates/ah-rest-server/tests/notification_push_native.rs
+      description: Against loopback stand-ins for the APNs and FCM endpoints, a notify and its retract reach the right provider with valid auth; a gone token deletes the subscription.
+      status: pending
+
+** A.12: OS lock and idle from ah-background
+   :PROPERTIES:
+   :status: in_progress
+   :next_steps: the tracker rule is done (2026-12-01). ah-background's reporting and the ah-os-attention crate wait for the ah-background owner's agreement (BPP); a Wayland report must send an old last_input_at when idle is unknown, so it never counts as input.
+   :depends_on: A.10a
+   :external_prereqs: the ah-background owner's agreement (Slint Tray and Launcher plan; Auto-Daemonization.md § Tier 1), sought by voice-mgr
+   :complexity: medium
+   :END:
+
+   ah-background reports the OS login session's lock state and idle time,
+   applied only to clients proven to be in the same session
+   (Notification-Routing.md § Whereabouts, "Lock and idle from
+   ah-background"). Approved 2026-11-27 by ZK (notif-routing
+   question 2).
+
+*** Deliverables
+    - [ ] =crates/ah-os-attention=: an =OsAttention= trait (lock state, idle seconds, a change stream) with back-ends for logind (=LockedHint=, =IdleHint=, =IdleSinceHint=) and =org.freedesktop.ScreenSaver=, macOS (=com.apple.screenIsLocked= notifications, =CGEventSourceSecondsSinceLastEventType=) and Windows (=WTSRegisterSessionNotification=, =GetLastInputInfo=); Wayland idle reported as unknown
+    - [ ] ah-background reports =surface: background= on every change and every 20 s, and hands its OS session id to the desktop app, to a local (non-SSH) TUI and to the WebUI served by the local daemon
+    - [X] The tracker applies a background report's lock and idle only to clients reporting the same =os_session_id=
+
+*** Verification
+    - test_name: background_lock_applies_only_to_same_session_clients
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A linked WebUI client becomes away on a locked background report and returns on unlock; an unlinked client on the same device (an SSH TUI) is unaffected.
+      status: passing
+    - test_name: logind_locked_hint_is_reported
+      file: crates/ah-os-attention/tests/logind.rs
+      description: Against a private dbus-daemon session bus with a test login1 service (CI cannot lock a real logind session), LockedHint and IdleSinceHint changes produce reports within 1 s, and a Wayland session's idle is reported as unknown.
+      status: pending
+    - test_name: macos_and_windows_backends_read_real_os_state
+      file: crates/ah-os-attention/tests/platform.rs
+      description: On macOS and Windows executors, idle seconds advance without input and an unlocked session reads locked=false.
+      status: pending
+
+** A.13: Camera presence
+   :PROPERTIES:
+   :status: planned
+   :depends_on: A.10a, A.12
+   :external_prereqs: Eye-Tracking.md § Privacy and Consent agreed by its owner (VUC, through voice-mgr) for the webcam gaze source to consume from the camera owner; a recogniser deployment on the inference node (Inference-Node plan) and, for the private cloud, AgentHarborOS's privacy-preserving inference (platform AgentHarborOS plan, M8)
+   :complexity: large
+   :END:
+
+   A device tells whether the person at it is in front of the screen from its
+   camera, in one of two operator-chosen modes: =face= presence on the
+   device, or =operator= recognition on the operator's own inference node or
+   an AgentHarborOS machine in the privacy-preserving cloud. One camera owner
+   per device (ah-background on desktops) serves camera presence and webcam
+   gaze alike (UI-Introspection-and-Steering-Broker.md § Client Attention
+   Reports, § Camera Owner; Notification-Routing.md § Whereabouts). Approved
+   2026-11-30 by ZK (notif-routing question 6, revised).
+
+*** Deliverables
+    - [ ] The =camera_presence= report field (=mode=, =seen_at=): REST contract, broker validation, and the tracker rule that =seen_at= stands in for input without overriding a locked session or a hidden client, also for ah-background's report applied to linked clients
+    - [ ] The camera owner: in ah-background, with the desktop app consuming from it; in the desktop app when ah-background is absent; in the WebUI and PWA, one per browser profile; one camera control naming each consumer, one stop for all, the platform indicator or an own one
+    - [ ] =face= mode: an on-device face-presence detector fed by the camera owner, at most 4 frames a second, no frame kept or written
+    - [ ] =operator= mode: a recogniser on the inference node with the operator's enrolment stored there, the authenticated and encrypted frame path from the camera owner (at most 2 frames a second), a yes/no answer only, and no =face= fallback when it cannot be reached; its AgentHarborOS deployment is delivered with the platform plan's privacy-preserving inference milestone
+    - [ ] The per-device opt-in and mode setting, changeable only on the device
+
+*** Verification
+    - test_name: camera_presence_stands_in_for_input_but_not_for_a_lock
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A visible client with no recent input and a fresh =camera_presence.seen_at= is at the screen; with its own =locked: true=, or a linked background report's, it is away; a hidden client stays away whatever its camera presence.
+      status: pending
+    - test_name: camera_presence_with_an_unknown_mode_is_refused
+      file: crates/ah-rest-server/tests/notification_whereabouts.rs
+      description: A report whose =camera_presence.mode= is neither =face= nor =operator= is refused with 400 and changes nothing.
+      status: pending
+    - test_name: one_camera_owner_serves_every_consumer
+      file: crates/ah-camera-owner/tests/owner.rs
+      description: Against a stand-in camera device (CI hosts have no camera), a second consumer gets frames without a second open of the device; stopping the camera stops both consumers; with every consumer off the device is closed.
+      status: pending
+    - test_name: operator_mode_sends_frames_only_to_the_configured_recogniser
+      file: crates/ah-camera-owner/tests/operator_mode.rs
+      description: With the recogniser unreachable the report carries =null= and no =face= fallback runs; with it reachable, no frame is sent to any address other than the configured node.
+      status: pending
+
 * References
 
 - [[file:../specs/Notification-Routing.md][Notification-Routing.md]] — the spec these milestones implement
 - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] — the underlying channel trait
-- [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — PresenceTracker consumer
+- [[file:../specs/External-Conversation-Routing.md][External-Conversation-Routing.md]] — =last_seen_at=, a PresenceTracker signal
+- [[file:2026-10-05-UI-Introspection-and-Steering-Broker.milestones.org][UI-Introspection-and-Steering-Broker.milestones.org]] — M1, whose attention half A.10a proposes to build
+- [[file:2026-11-21-Voice-Use-Cases.milestones.org][Voice-Use-Cases.milestones.org]] — VUC-C6/C7 build the urgent-call policy on A.10d
 - [[file:Email-Channel.milestones.org][Email-Channel.milestones.org]] — MailpitFixture pattern reused by A.5
 - [[file:Extras.milestones.org][Extras.milestones.org]] — EX19/EX20 consume A.8 for Marketplace update conditions and the Updates tab
 - [[file:Plugin-Framework.milestones.org][Plugin-Framework.milestones.org]] — X10 owns the generic PluginHost and injected health-sink contract consumed by A.9

@@ -62,6 +62,9 @@ class CallRecord:
         # trace entry, page event and turn recording is tagged with it, so the
         # report can tell the items apart. None for a single-item call.
         self.item = None
+        # The user's turns kept as WAVs (the operator's Q6 (b)); a product call may say
+        # not to (the engine's prepare: record.keep_audio).
+        self.keep_audio = True
 
     def rel(self, t: float) -> float:
         """`t` (time.time()) on the call's clock: seconds since the record opened."""
@@ -86,8 +89,11 @@ class CallRecord:
             entry["rel"] = round(max(0.0, t - self.data["clock"]["wall0"]), 4)
         self.data["trace"].append(entry)
 
-    def add_turn_audio(self, turn: int, pcm16k: bytes) -> str:
-        """Write one user turn as a WAV; its path relative to the record."""
+    def add_turn_audio(self, turn: int, pcm16k: bytes) -> str | None:
+        """Write one user turn as a WAV; its path relative to the record, or None
+        when the record keeps no audio."""
+        if not self.keep_audio:
+            return None
         _mkdir_private(self.dir / "turns")
         # A reset item's turns count from 1 again: the item keeps their files apart.
         rel = f"turns/turn-{turn:03d}.wav" if self.item is None else f"turns/item-{self.item}-turn-{turn:03d}.wav"

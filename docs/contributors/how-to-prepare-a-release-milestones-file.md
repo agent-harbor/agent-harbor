@@ -145,10 +145,14 @@ Every release file uses these milestones, in this order. IDs are prefixed
    be green, including the Verify jobs and the WebUI-serve checks on Linux,
    macOS and Windows. Exercise the Homebrew tap staging and the package
    repository jobs, or defer each with a stated reason. In each Verification
-   entry, record the run ID and the result of each job. Source: 0.5.0 M4
+   entry, record the run ID, the commit it ran on, and the result of each
+   job. Source: 0.5.0 M4
    deliverables 1 and 2, and the Release Checklist § "Dry-Run Mode".
 5. **Tag and publish.** Only after the all-green dry run, run
-   `just create-version-tag` and push the tag (0.5.0 M4 deliverable 3; the
+   `just create-version-tag` on the commit that run passed on, and push the
+   tag. The tag names that commit and no other: a release ref that has moved
+   since the run needs a new all-green dry run before it is tagged (0.5.0 M4
+   deliverable 3; the
    Release Checklist § "Creating a Release"). The release is not done until
    `public-channels-gate` passes
    ([Packaging.md § Release gate and daily check](../../specs/Packaging.md#release-gate-and-daily-check);

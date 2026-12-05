@@ -31,10 +31,9 @@ use sqlx::Row;
 use sqlx::any::AnyRow;
 
 use super::{
-    BLIND_TOKEN_HMAC_LEN, BlindTokenKind, ChatHistoryResult, ChatSearchHit, ChatSessionSummary,
-    DecryptedChatSession, EncryptedChatHistoryStore, SessionKind, build_session_aad,
-    compute_blind_token, decrypt_and_decompress_bytes, format_chat_timestamp, hmac_sha256,
-    rank_decrypted_candidates, sort_sessions_newest_first,
+    ChatHistoryResult, ChatSearchHit, ChatSessionSummary, DecryptedChatSession,
+    EncryptedChatHistoryStore, SessionKind, build_session_aad, decrypt_and_decompress_bytes,
+    format_chat_timestamp, hmac_sha256, rank_decrypted_candidates, sort_sessions_newest_first,
 };
 
 /// Columns read for a full session decryption (see `decrypt_session_row`).
@@ -44,10 +43,10 @@ const SESSION_ROW_COLUMNS: &str = "session_id, session_kind, provider, profile_n
      aead_alg, schema_version, created_at, updated_at, account_key, encrypted_summary_blob, \
      encrypted_payload_blob";
 
-/// Session ids bound per `IN (...)` probe when narrowing blind-index
+/// Session ids bound per `IN (...)` probe when reading a search's
 /// candidates. Stays far below SQLite's host-parameter limit (999 on builds
 /// older than 3.32) once the filter's own parameters are added.
-const CANDIDATE_CHUNK: usize = 400;
+pub(crate) const CANDIDATE_CHUNK: usize = 400;
 
 /// Rows fetched per page when a post-decryption filter may discard some of
 /// them, so a selective `model` filter does not decrypt the whole table at
@@ -480,6 +479,73 @@ pub(crate) async fn search_structured_in(
         .collect())
 }
 
+/// The structured search over `table` of the records the segment index
+/// found and scored, in the ranking's order (`ranked`, from
+/// `Fts5HistoryStore::index_scores`; `specs/Encrypted-Chat-History-Database.md`
+/// § "One ranking for chat-history and coding-session search"). The filters
+/// on the plaintext columns apply first, in SQL; then the records are read
+/// in rank order, and only until `limit` pass the filters that need content
+/// (`model`, `has`), so no other record is decompressed. A row that does not
+/// decode is skipped, as [`search_structured_in`] skips it.
+pub(crate) async fn search_structured_ranked_in(
+    table: &RecordTable<'_>,
+    probes: &super::SearchProbes,
+    ranked: Vec<super::IndexRanked>,
+    filter: &ChatHistoryFilter,
+    limit: usize,
+) -> ChatHistoryResult<Vec<ChatStructuredSearchHit>> {
+    if ranked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let predicates = filter.sql_predicates();
+    let mut admitted: BTreeSet<String> = BTreeSet::new();
+    for chunk in ranked.chunks(CANDIDATE_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT session_id FROM chat_sessions WHERE session_id IN ({placeholders}){}",
+            predicates.and_suffix()
+        );
+        let mut query = sqlx::query(&sql);
+        for record in chunk {
+            query = query.bind(record.session_id.as_str());
+        }
+        for bind in &predicates.binds {
+            query = query.bind(bind);
+        }
+        for row in &query.fetch_all(table.pool).await? {
+            admitted.insert(row.try_get("session_id")?);
+        }
+    }
+    let row_sql = format!(
+        "SELECT {} FROM chat_sessions WHERE session_id = ?",
+        table.select
+    );
+    let mut out = Vec::new();
+    for record in ranked {
+        if out.len() >= limit.max(1) {
+            break;
+        }
+        if !admitted.contains(&record.session_id) {
+            continue;
+        }
+        let Some(row) = sqlx::query(&row_sql)
+            .bind(record.session_id.as_str())
+            .fetch_optional(table.pool)
+            .await?
+        else {
+            continue;
+        };
+        let Ok(session) = (table.decode)(&row) else {
+            continue;
+        };
+        if filter.matches_decrypted(&session) {
+            let hit = super::index_search_hit(&session, probes, record.score);
+            out.push(ChatStructuredSearchHit { hit, session });
+        }
+    }
+    Ok(out)
+}
+
 /// The facets over a record table's pool (see
 /// [`EncryptedChatHistoryStore::facets`]): `store_identity` tells two
 /// databases apart in `cache`, `summary_select` selects what
@@ -658,9 +724,11 @@ impl EncryptedChatHistoryStore {
 
     /// [`Self::search_sessions_structured`] with an explicit decryptor.
     ///
-    /// The blind index yields candidate session ids; the routing-column
-    /// filters are applied to them in SQL; only the survivors are decrypted,
-    /// checked against the content filters and ranked by BM25 (§4).
+    /// The candidates are the most recently updated sessions
+    /// ([`EncryptedChatHistoryStore::search_unified`]'s rule: this store keeps
+    /// no search index, SDS30); the routing-column filters are applied to
+    /// them in SQL; only the survivors are decrypted, checked against the
+    /// content filters, verified and ranked by BM25 (§4).
     pub async fn search_sessions_structured_with(
         &self,
         text: &str,
@@ -671,7 +739,11 @@ impl EncryptedChatHistoryStore {
         let Some(probes) = super::SearchProbes::of(text) else {
             return Ok(Vec::new());
         };
-        let candidate_ids = self.blind_index_candidates(&probes).await?;
+        if !probes.has_terms() {
+            return Ok(Vec::new());
+        }
+        let candidate_ids: BTreeSet<String> =
+            self.newest_session_ids().await?.into_iter().collect();
         let decode = |row: &AnyRow| decryptor.decrypt_row(EncryptedSessionRow { row });
         search_structured_in(
             &self.record_table(&decode),
@@ -681,36 +753,6 @@ impl EncryptedChatHistoryStore {
             limit,
         )
         .await
-    }
-
-    /// Session ids whose blind-index tokens contain every word of the query
-    /// (or, failing that, its trigrams). Same probe as `search_unified`.
-    pub(crate) async fn blind_index_candidates(
-        &self,
-        probes: &super::SearchProbes,
-    ) -> ChatHistoryResult<BTreeSet<String>> {
-        let key = self.keys.blind_index_key();
-        let word_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
-            .word_tokens
-            .iter()
-            .map(|word| compute_blind_token(key, BlindTokenKind::Word, word))
-            .collect();
-        let trigram_hmacs: Vec<[u8; BLIND_TOKEN_HMAC_LEN]> = probes
-            .trigram_tokens
-            .iter()
-            .map(|tri| compute_blind_token(key, BlindTokenKind::Trigram, tri))
-            .collect();
-        let mut candidates = BTreeSet::new();
-        if !word_hmacs.is_empty() {
-            candidates
-                .extend(self.intersect_blind_tokens(&word_hmacs, BlindTokenKind::Word).await?);
-        }
-        if !trigram_hmacs.is_empty() {
-            candidates.extend(
-                self.intersect_blind_tokens(&trigram_hmacs, BlindTokenKind::Trigram).await?,
-            );
-        }
-        Ok(candidates)
     }
 
     /// Distinct providers, accounts, profiles and models with session counts.

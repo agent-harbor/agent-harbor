@@ -271,6 +271,34 @@ pub fn decrypt_credential_data(encrypted_data: &[u8], passphrase: &str) -> Resul
     Ok(serde_json::from_slice(&plaintext)?)
 }
 
+/// Re-encrypt an envelope from the passphrase `current` to `new` (a vault
+/// passphrase change, CRED-AREQ12, `specs/Credential-Automation.md` §
+/// Changing the passphrase), keeping its Argon2id cost parameters with a
+/// fresh salt. The result is a current-version envelope.
+///
+/// `Ok(None)` when `current` does not open `encrypted`: it is encrypted under
+/// another passphrase, or it is not an envelope at all. The caller leaves
+/// such a file as it is.
+pub fn reencrypt_credential_data(
+    encrypted: &[u8],
+    current: &str,
+    new: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Ok(envelope) = serde_json::from_slice::<EncryptedEnvelope>(encrypted) else {
+        return Ok(None);
+    };
+    let Ok(value) = decrypt_credential_data(encrypted, current) else {
+        return Ok(None);
+    };
+    let params = KdfParams::new(
+        envelope.kdf.memory_kib,
+        envelope.kdf.iterations,
+        envelope.kdf.parallelism,
+        None,
+    )?;
+    encrypt_credential_data(&value, new, Some(params)).map(Some)
+}
+
 /// Generate a random salt for key derivation.
 pub fn generate_salt() -> Result<Vec<u8>> {
     let mut salt = vec![0u8; SALT_LENGTH];

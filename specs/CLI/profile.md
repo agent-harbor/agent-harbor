@@ -62,8 +62,9 @@ BEHAVIOR:
 
 - **Read, change, replace.** The command reads the settings
   (`GET /api/v1/user/telemetry-badge-config`), applies the options to them and, when that
-  changes anything, sends the whole configuration back (`PUT`, which replaces it). Options
-  that change nothing send nothing. `--show-*` and `--hide-*` of one category conflict, as do
+  changes anything, sends the whole configuration back with the revision it read (`PUT`,
+  which replaces it only at that revision; on a `412` the command reads again and re-applies
+  its options once, Public-Telemetry-Badges.md § 3). Options that change nothing send nothing. `--show-*` and `--hide-*` of one category conflict, as do
   `--enable` and `--disable`.
 - **Refusals before saving.** An enabled badge without a handle, a value of `--handle` that is
   not a handle, one organization given to both `--hide-org` and `--show-org`, and
@@ -76,7 +77,10 @@ BEHAVIOR:
   confirmations) go to stderr, so `ah profile badge --snippet >> README.md` appends the
   snippet alone.
 - **`--orgs`** prints one row per organization, `ORGANIZATION  STATUS`, the status being
-  `included`, `hidden by you` or `opted out by the organization (cannot be shown)`.
+  `included`, `hidden by you` or `opted out by the organization (cannot be shown)`, followed
+  by `, no longer a member` for an organization the user had sessions in and has left (its
+  sessions still feed the badge unless it is hidden or opted out; amended in M9, approval:
+  pending).
 - **`--snippet`** prints the snippet of
   [Embed Snippet](../Public-Telemetry-Badges.md#embed-snippet) for the saved handle; it needs a
   handle and notes on stderr when the badge is disabled.

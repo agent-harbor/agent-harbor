@@ -4200,6 +4200,37 @@ mod interpose {
         use super::*;
         use ah_process_output::ReliableOutput;
 
+        /// A filled `dirent` names the entry by its NUL-terminated
+        /// `d_name` and, on macOS, by `d_namlen` too, whatever the buffer
+        /// held before (a caller's `readdir_r` buffer is not zeroed).
+        #[test]
+        fn a_filled_dirent_carries_the_name_length() {
+            // SAFETY: an all-ones `dirent` is a valid (garbage) buffer.
+            let mut dirent: libc::dirent = unsafe { std::mem::zeroed() };
+            unsafe {
+                std::ptr::write_bytes(
+                    &mut dirent as *mut libc::dirent as *mut u8,
+                    0xff,
+                    std::mem::size_of::<libc::dirent>(),
+                )
+            };
+            let entry = DirEntry {
+                name: b"tools".to_vec(),
+                kind: 1,
+                len: 0,
+                link_kind: 0,
+                file_index: 0,
+                attributes: 0,
+                windows: None,
+            };
+            fill_dirent_from_daemon_entry(&mut dirent, &entry, 0).unwrap();
+            let name = unsafe { std::ffi::CStr::from_ptr(dirent.d_name.as_ptr()) };
+            assert_eq!(name.to_bytes(), b"tools");
+            assert_eq!(dirent.d_type, libc::DT_DIR);
+            #[cfg(target_os = "macos")]
+            assert_eq!(dirent.d_namlen, 5);
+        }
+
         #[test]
         fn passthrough_to_libc_accepts_system_paths() {
             assert!(should_passthrough_path_to_libc("/proc/self/exe"));
@@ -6602,6 +6633,17 @@ mod interpose {
             *slot = *src as libc::c_char;
         }
         dirent.d_name[name_len] = 0;
+        // Apple's `struct dirent` carries the name's length in `d_namlen`,
+        // and readers take the name from it rather than from the NUL
+        // (Rust's `std::fs::DirEntry` among them,
+        // <https://github.com/rust-lang/rust/blob/master/library/std/src/sys/fs/unix.rs>);
+        // left unset, a parked repository came back with an empty or
+        // garbage name and `ah agent workspace finish-subset` found it
+        // "not parked".
+        #[cfg(target_os = "macos")]
+        {
+            dirent.d_namlen = name_len as u16;
+        }
         Ok(())
     }
 

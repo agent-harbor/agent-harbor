@@ -181,24 +181,30 @@ just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001 chmod/00.t
 
 #### 3. Testing Branch Isolation
 
-To verify branch isolation, create multiple branches and run tests concurrently:
+To verify branch isolation, create two branches, run the suite on both
+concurrently, and check that a file written in one is absent from the other:
 
 ```bash
 # Create two branches
 ah agent fs branch create --from test-snapshot --name branch-a
 ah agent fs branch create --from test-snapshot --name branch-b
 
-# Run tests on branch-a in one terminal
-just run-pjdfstest /tmp/agentharborfs/branches/0000000000000001 &
+# Their directories, by the ids the two commands printed
+A=/tmp/agentharborfs/branches/<branch-a id>
+B=/tmp/agentharborfs/branches/<branch-b id>
 
-# Run tests on branch-b in another terminal
-just run-pjdfstest /tmp/agentharborfs/branches/0000000000000002 &
+# Run both suites concurrently; each must pass
+just run-pjdfstest "$A" & pa=$!
+just run-pjdfstest "$B" & pb=$!
+wait "$pa" || echo "branch-a suite failed"
+wait "$pb" || echo "branch-b suite failed"
 
-# Wait for both to complete
-wait
-
-# Verify no cross-branch interference occurred
+# A file written in one branch must not appear in the other
+echo a > "$A/isolation-sentinel"
+test ! -e "$B/isolation-sentinel" || echo "branch-b sees branch-a's file"
 ```
+
+Any line printed after the suites is a failure.
 
 ### Branch-Specific Considerations
 

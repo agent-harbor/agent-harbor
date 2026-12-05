@@ -1,0 +1,95 @@
+#+TITLE: A login request's owner is recorded as its organization, so any member can drive another member's login surface
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 0ea27574f3
+  :area: crates/ah-rest-server/src/handlers/login.rs (login request creation, progress ownership check), the /novnc/ login-surface proxy, specs/Interactive-Login-Requests.md § Per-request ownership and lifetime
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the login-capture-and-browser-automation cluster, batch d016), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Interactive-Login-Requests.md= § Per-request ownership and
+  lifetime, "Per-request authorization", as amended by =173b7eddb1= on
+  branch =spec-review-d016=:
+
+  #+begin_quote
+  Only the request `owner` — via their
+  authenticated WebUI session — may drive the login surface. The `owner` is a
+  person: the user, within the request's organization, on whose behalf the
+  requesting session runs, fixed when the request is created. Every route that
+  reads or drives the request checks the same predicate (the caller's
+  organization and user both equal the request's): listing, metadata, the
+  surface heartbeat, the `/novnc/` proxy and its WebSocket upgrade, input,
+  cancel and complete. Another member of the same organization is refused like
+  another organization, and an open viewer socket closes when the predicate
+  stops holding.
+  #+end_quote
+
+  Before that commit the specs already disagreed: the data model's =owner=
+  row reads "Identity permitted to drive the surface (the WebUI
+  session/user that owns the request)", while
+  =specs/Login-Surface-Lifecycle.md= § API read "Owner-checked (the
+  request's authenticated tenant, same rule as the `/novnc/{id}/` proxy)".
+
+  The code follows the tenant reading. Creating a login request stores
+  =owner: Some(tenant_ctx.org_id().as_str().to_string())=, commented "the
+  tenant resolved by the tenant middleware ... so one tenant's login
+  surface is never reachable by another"; the progress lookup admits a
+  caller when =progress.owner.is_empty() || progress.owner ==
+  tenant_ctx.org_id().as_str()=. No user id is stored or compared, so in a
+  hosted organization with several members, any member who learns a
+  request id passes the check for another member's login.
+
+* Expected
+
+  The amended specification quoted above: the owner is the person, and
+  every route checks organization and user.
+
+* Evidence
+
+  Measured by a search of the code at agent-harbor =0ea27574f3=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n -E "owner: Some\(tenant_ctx.org_id|progress.owner == " crates/ah-rest-server/src/handlers/login.rs
+  139:        owner: Some(tenant_ctx.org_id().as_str().to_string()),
+  1076:        progress.owner.is_empty() || progress.owner == tenant_ctx.org_id().as_str()
+  $ git grep -n "Owner-checked" 4852c93588 -- specs/Login-Surface-Lifecycle.md
+  4852c93588:specs/Login-Surface-Lifecycle.md:100:- Owner-checked (the request's authenticated tenant, same rule as the
+  $ git grep -n "WebUI session/user that owns" 4852c93588 -- specs/Interactive-Login-Requests.md
+  4852c93588:specs/Interactive-Login-Requests.md:182:| `owner`                       | Identity permitted to drive the surface (the WebUI session/user that owns the request). ...
+  #+end_example
+
+  The second and third commands show the two disagreeing statements at
+  the pre-amendment head =4852c93588=. The =/novnc/= proxy and the
+  heartbeat route were not read line by line; the record's claim rests on
+  the stored owner being an organization id, which no later check can
+  narrow to a person. An independent reader (a fresh sub-agent given only
+  the claim and the repository) upheld the finding and noted that five
+  statements of the owner rule in the two specs differed.
+
+  Searched =issues/= (live and history) for "Login-Surface-Lifecycle",
+  "login surface", "owner-checked", =novnc= and "authenticated tenant": no
+  record of this defect.
+
+* Related
+
+  - [[file:../specs/Interactive-Login-Requests.md][Interactive-Login-Requests.md]] § Per-request ownership and lifetime; § Multi-Tenant / Hosted Considerations.
+  - [[file:../specs/Login-Surface-Lifecycle.md][Login-Surface-Lifecycle.md]] § API (now points to the predicate above).
+  - Operator question (batch d016): whether a delegated responder or a team may also drive a login surface.
+
+* Confirmation
+
+  Demonstrated by the code search under * Evidence. The regression test the
+  fix owes, in =crates/ah-rest-server/tests/=: one organization with two
+  users A and B; A's session raises a login request. Assert that B's
+  authenticated WebUI session gets =404= from the request's metadata,
+  heartbeat and surface routes and is refused the =/novnc/{id}/= upgrade,
+  while A's succeeds; then remove A from the organization while A's viewer
+  socket is open and assert it closes. Control: a user of a second
+  organization is refused, as today.

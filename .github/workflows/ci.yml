@@ -23,6 +23,21 @@ name: CI
 on:
   # Enable option to manually run the action:
   workflow_dispatch:
+    inputs:
+      # The metacraft-github-actions revision the Windows jobs run
+      # setup-reprobuild and setup-dev-env from (the `.mga` checkout in each
+      # of them). Pull request and merge-queue runs have no inputs and use
+      # `dev`. To replay a failed run at the revision it used, dispatch this
+      # workflow with the SHA its log reports; see
+      # docs/contributors/how-to-run-all-test-suites-to-fix-issues.md,
+      # "Replaying a failed CI run at the same metacraft-github-actions
+      # revision". Pinned by tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
 
   # No push trigger, and no pull requests into `agents`: no CI runs on
   # `agents` (metacraft-dev-guidelines policies/branching-policy.md,
@@ -197,6 +212,12 @@ jobs:
       - name: Verify the Linux release CLI recipes build only the shipped binaries
         run: just test-release-cli-build-bins
 
+      - name: Verify a commit hash is never taken as a package version
+        run: just test-package-version-hash
+
+      - name: Verify ah-cli gates its uses of Unix-only ah-server modules
+        run: just test-ah-cli-unix-only-server-modules
+
       - name: Verify the nFPM package's app links its CLI to the payload instead of copying it
         run: just test-stage-nfpm-electron-tree
 
@@ -358,6 +379,9 @@ jobs:
       - name: Verify the fleet-pin signing workflow (PKG-AREQ9)
         run: just test-macos-fleet-signing-contract
 
+      - name: Verify the emergency lane's device gate (PKG-AREQ8 item 3)
+        run: just test-macos-dev-profile-device-gate
+
       - name: Verify the release gate and daily check workflow structure
         run: just test-public-channels-workflow-contract
 
@@ -382,7 +406,7 @@ jobs:
       - name: Verify workflows pass repro no `..` paths
         run: just test-workflow-reprobuild-paths-contract
 
-      - name: Verify workflows pin metacraft-github-actions to commits
+      - name: Verify workflows run metacraft-github-actions from the mga-ref checkout
         run: just test-workflow-action-pins-contract
 
       - name: Verify release publisher least privilege
@@ -1869,21 +1893,99 @@ jobs:
             Get-ChildItem -Path $sdkIncludeRoot -Directory | ForEach-Object { Write-Host "    $($_.Name)" }
           }
 
-      # Pin the repro CLI release in BOTH places that install one. The pin
-      # below is for the standalone installer; `setup-dev-env` runs a nested
-      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
-      # "latest" and which the action documents as not deferring to a CLI
-      # already on PATH -- so a pin it is not given is installed and then
-      # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`, which also has the version window: every
-      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
-      # version the llm-agent catalog's fingerprints were computed at, and
-      # v0.2.10 is the newest of them.
-      - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+      # metacraft-github-actions runs from a checkout at `mga-ref` (`dev`
+      # unless a dispatch names a commit), so a failed run can be replayed at
+      # the revision it used: operator decision (7), 2026-12-01, and the
+      # pattern of that repository's README, "Following `dev`, and replaying
+      # a run at the same revision" (its replay/example-workflow.yml is the
+      # canonical copy of these two steps). The checkout must come after this
+      # job's own checkout, which cleans the workspace, and before the first
+      # `./.mga/` action. The report step logs and summarises the commit
+      # `.mga` is at, which is the value to pass as `mga-ref` to replay this
+      # run. The two steps are anchored here and reused by every job that
+      # runs these actions (tests/workflow_action_pins_contract.py).
+      # BEGIN mga-ref
+      - &mga-checkout
+        name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
         with:
-          repro-version: v0.2.10
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - &mga-report
+        name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+      # END mga-ref
+      # Both installers in this job install the organisation's Reprobuild pin,
+      # `pins/reprobuild.json` in metacraft-github-actions, read from the
+      # `.mga` checkout above. Neither is given a version or a revision, and
+      # both run from that one checkout, so they read the same pin file and
+      # install the same engine. See the note on the same pair in
+      # `test-rust-windows` for why this job must not mix two engines. This
+      # step runs first only so that the reprobuild sibling can be checked out
+      # at the engine's commit before `setup-dev-env` compiles `repro.nim`.
+      - &install-pinned-repro
+        name: Install the pinned repro CLI
+        id: pinned-repro
+        uses: ./.mga/setup-reprobuild
+        with:
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # `repro.nim` and every `dev-exec` step below compile against the libs
+      # of the reprobuild sibling (`../reprobuild`): the junction step after
+      # `setup-dev-env` exports REPROBUILD_REPO_ROOT and REPROBUILD_SOURCE_ROOT
+      # to it. Those libs must be the commit the installed engine was built
+      # from, because an interface fingerprint is hashed at the engine's
+      # EnvelopeVersion. So the sibling is not declared in
+      # `.github/sibling-repos` with a revision of its own; it is checked out
+      # here at the commit the installer reports for the pin.
+      - &reprobuild-sibling
+        name: Check out the reprobuild sibling at the pinned commit
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
+          REPRO_ORIGIN: ${{ steps.pinned-repro.outputs.origin }}
+        run: |
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-reprobuild installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this workflow passes no version or revision."
+            exit 1
+          }
+          if ($env:REPRO_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::setup-reprobuild reported no full commit for the pinned engine ('$($env:REPRO_COMMIT)')."
+            exit 1
+          }
+          $dir = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'reprobuild'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+            git init --quiet $dir
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git -C $dir fetch --quiet --depth 1 https://github.com/metacraft-labs/reprobuild.git $env:REPRO_COMMIT
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Cannot fetch reprobuild $($env:REPRO_COMMIT) into $dir."; exit 1 }
+          git -C $dir -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $head = (git -C $dir rev-parse HEAD).Trim()
+          if ($head -ne $env:REPRO_COMMIT) {
+            Write-Host "::error::The reprobuild sibling is at $head, not the pinned $($env:REPRO_COMMIT)."
+            exit 1
+          }
+          Write-Host "reprobuild sibling: $dir at $head"
 
       # Bounded because this step, not the test run, is what has consumed
       # every Windows job budget so far. Measured on run 40975859051, where
@@ -1911,10 +2013,9 @@ jobs:
       # `test-rust-windows`; 50 stays inside this job's 120 min budget.
       - name: Set up the Reprobuild dev environment
         timeout-minutes: 75
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -2127,70 +2228,40 @@ jobs:
           $proc = Start-Process -FilePath $vsInstaller -ArgumentList $args -Wait -PassThru -NoNewWindow
           Write-Host "VS Installer exited with code: $($proc.ExitCode)"
 
-      # Pin the repro CLI release in BOTH places that install one.
-      # `setup-dev-env` runs a nested `setup-reprobuild` of its own, and that
-      # input's default is `latest`:
+      # Both installers in this job must install the SAME engine.
+      # `setup-dev-env` runs a nested `setup-reprobuild` of its own that does
+      # not defer to a `repro` already on PATH, so whatever it selects is what
+      # every later step runs. Run 40853255413 showed the failure when the two
+      # disagreed: the standalone step installed 0.2.3 and the nested one then
+      # installed 0.2.17 over it.
       #
-      #   repro-version:
-      #     description: Reprobuild release tag or latest, forwarded to
-      #       setup-reprobuild when the reprobuild flavor or repro-lock
-      #       strategy installs the CLI. An unrelated CLI on PATH does not
-      #       override it. Ignored when repro-from-source is true.
-      #     default: "latest"
+      # Neither step is given a version or a revision. Each installs the
+      # organisation's Reprobuild pin, `pins/reprobuild.json` read from the
+      # one `.mga` checkout of metacraft-github-actions at `mga-ref` that both
+      # run from (see `build-electron-windows`;
+      # tests/workflow_action_pins_contract.py). The step after setup-dev-env
+      # checks that the CLI that will run is that pin.
       #
-      # The two installers are the same action at different revisions, which is
-      # why they disagree. The standalone step below is pinned at 32f11f83,
-      # whose first step probes PATH and reuses a `repro` already there -- so
-      # its `install-source` can be `path`. The nested one is
-      # setup-reprobuild@dev, which has no such probe: `install-source` there
-      # is only ever `release` or `source`, and the version selected always
-      # wins. The second install is therefore unconditional, and a pin given
-      # only to the standalone step is honoured and then OVERWRITTEN.
-      #
-      # Run 40853255413 installed both, in this order, in one job:
-      #
-      #   setup-reprobuild: installed repro 0.2.3 from release v0.2.3
-      #   setup-reprobuild: installed repro 0.2.17 from release v0.2.17
-      #
-      # The version decides whether this job can run at all. An interface
+      # The engine decides whether this job can run at all. An interface
       # fingerprint is hashed at the CLI's EnvelopeVersion over a
-      # version-gated payload, so the same unchanged `claude-code` interface
-      # hashes f002b7ee under EnvelopeVersion 20 (<= 0.2.6) and 31fbc6e0
-      # under EnvelopeVersion 29 (0.2.17). Every fingerprint the llm-agent
-      # catalog publishes was computed under 20, so the newer CLI recomputes
-      # all of them and the dev env refuses a contribution whose pin is
-      # CORRECT. That is how all three shards died ~16 minutes in on
-      # "interface mismatch: expected f002b7ee, active 31fbc6e0".
-      #
-      # WHICH release: the pin has to be one whose `EnvelopeVersion` is the 20
-      # the catalog's fingerprints were computed at, and the window is wider
-      # than it looks. Read out of
-      # `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at
-      # each tag:
-      #
-      #   v0.2.3  v0.2.5  v0.2.6  v0.2.10 | v0.2.12 | v0.2.15  v0.2.16  v0.2.18
-      #     20      20      20      20    |   28    |   29       29       29
-      #
-      # So v0.2.10 is the NEWEST release that still agrees with the catalog --
-      # seven releases of fixes past the v0.2.3 this was pinned at, and the
-      # same version `cache-substitution-windows` already pins for an
-      # unrelated reason (it needs >= v0.2.7). The lower bound is v0.2.3: it
-      # is the first release whose Windows archive ships reprobuild's sources
-      # (`repro_interface_artifacts`), and v0.2.0-v0.2.2 broke `dev-exec` on
-      # Windows. Nothing newer is reachable either: `cache-substitution-windows`
-      # records that v0.2.11 and v0.2.12 cannot run a build at all.
-      #
-      # v0.2.10 has one recorded defect and it does not reach this job: it
-      # lacks reprobuild 11e79544, so two checkout paths derive different
-      # cache keys. That matters where keys must agree ACROSS runners, which
-      # is `cache-substitution-windows`'s subject and not this job's -- the
-      # shards need the dev environment to materialise and the tests to run,
-      # not a key another runner would reproduce.
-      - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
-        with:
-          repro-version: v0.2.10
-          gh-token: ${{ secrets.GITHUB_TOKEN }}
+      # version-gated payload: the same unchanged `claude-code` interface
+      # hashes f002b7ee under EnvelopeVersion 20 and 31fbc6e0 under 29, and
+      # the dev env refuses a catalog contribution whose fingerprint was
+      # computed at another EnvelopeVersion ("interface mismatch: expected
+      # f002b7ee, active 31fbc6e0" killed all three shards ~16 minutes in).
+      # So the llm-agent catalog revision in `.github/sibling-repos` has to
+      # carry fingerprints computed at the pinned engine's EnvelopeVersion
+      # (`libs/repro_interface_artifacts/src/repro_interface_artifacts.nim`
+      # at the pinned commit), and a pin bump that moves EnvelopeVersion
+      # needs that catalog entry moved with it. The reprobuild sibling, whose
+      # libs `repro.nim` compiles against, is checked out at the engine's own
+      # commit by the step after this one, so it cannot skew.
+      - *mga-checkout
+      - *mga-report
+
+      - *install-pinned-repro
+
+      - *reprobuild-sibling
 
       # Bounded because this step, not the test run, is what has consumed
       # every Windows job budget so far. Measured on run 40975859051, where
@@ -2248,11 +2319,11 @@ jobs:
       # Strawberry Perl is absent, so the build fails in openssl-sys once it
       # reaches ah-local-db.
       - name: Set up the Reprobuild dev environment
+        id: dev-env
         timeout-minutes: 90
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Assert the POST-condition, not the mechanism. The step this replaces
@@ -2267,18 +2338,27 @@ jobs:
       - name: The pinned repro CLI is the one that will run
         shell: bash
         env:
-          REPRO_PIN: v0.2.10
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          INSTALLED_VERSION: ${{ steps.dev-env.outputs.repro-version }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+          FIRST_INSTALL_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
         run: |
           set -euo pipefail
-          active="$(repro --version 2>&1 | head -1)"
-          want="${REPRO_PIN#v}"
-          got="$(printf '%s' "${active}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
+          active="$(repro --version 2>&1 | head -1 | tr -d '\r')"
+          got="${active#repro }"
+          sibling="$(git -C "${GITHUB_WORKSPACE}/../reprobuild" rev-parse HEAD)"
           echo "active: ${active}"
-          echo "pinned: ${want}"
-          if [ "${got}" != "${want}" ]; then
-            echo "::error::The active repro CLI is '${active}', not the pinned ${REPRO_PIN}. Every installer in this job must name the same release: setup-dev-env runs a setup-reprobuild of its own whose repro-version defaults to \"latest\", so a pin it is not given is installed and then overwritten. Interface fingerprints are hashed at the CLI's EnvelopeVersion, so a newer CLI recomputes every fingerprint the llm-agent catalog publishes and the dev env then refuses a contribution whose pin is correct -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
+          echo "setup-dev-env: repro ${INSTALLED_VERSION} at ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          echo "first install: ${FIRST_INSTALL_COMMIT}; reprobuild sibling: ${sibling}"
+          fail() {
+            echo "::error::$1 Every installer in this job must install the same engine, the Reprobuild pin: setup-dev-env runs a setup-reprobuild of its own that does not defer to a CLI on PATH, and interface fingerprints are hashed at the CLI's EnvelopeVersion, so another engine recomputes every fingerprint the llm-agent catalog publishes and the dev env then refuses a contribution whose pin is correct -- see issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org."
             exit 1
-          fi
+          }
+          [ "${REPRO_ORIGIN}" = pin ] || fail "setup-dev-env installed an override ('${REPRO_ORIGIN}'), not the Reprobuild pin."
+          [ -n "${INSTALLED_VERSION}" ] && [ "${got}" = "${INSTALLED_VERSION}" ] || fail "The active repro CLI is '${active}', not the ${INSTALLED_VERSION} setup-dev-env installed."
+          [ "${REPRO_COMMIT}" = "${FIRST_INSTALL_COMMIT}" ] || fail "setup-dev-env installed ${REPRO_COMMIT}, but the first installer installed ${FIRST_INSTALL_COMMIT}."
+          [ "${sibling}" = "${REPRO_COMMIT}" ] || fail "The reprobuild sibling is at ${sibling}, not the engine's ${REPRO_COMMIT}."
 
       # Diagnostic only. Reads; never fails the job.
       #
@@ -2288,8 +2368,8 @@ jobs:
       # fingerprint under EnvelopeVersion 29 and the dev env refused a pin
       # that was CORRECT -- `f002b7ee` is what the catalog's own fingerprint
       # tool prints, what its own test suite asserts, and what agent-harbor's
-      # `repro.nim` computes under both reprobuild 0.2.6 and the v0.2.3
-      # pinned above. The step above now catches a recurrence in seconds.
+      # `repro.nim` computed under both engines the job pinned then. The step
+      # above now catches a recurrence in seconds.
       #
       # This stays for the NEXT mismatch, which will not be that one. The
       # extractor's own artifact says whether a fingerprint is computed
@@ -2696,29 +2776,19 @@ jobs:
     timeout-minutes: 120
 
     env:
-      # The engine that computes the keys. Pinned rather than taken from the
-      # runner's PATH: the runners install reprobuild's `dev` tip at bootstrap,
-      # so two runners (or one runner before and after a re-bootstrap) would
-      # derive different keys and fail this check for no reason in the code
-      # under test. v0.2.7 is the first tag whose portable roots include the
-      # recipe's repository; v0.2.7-v0.2.9 were never published, and this
-      # must name a PUBLISHED release.
-      #
-      # v0.2.10 cannot pass across runners: it lacks reprobuild 11e79544 (a
-      # directory listing above an action's outputs is the graph's view, not
-      # the checkout's), so two checkout paths derive different keys.
-      # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
-      # ranges (b5eda6c0c) against stdlib npm records that declared no
-      # version, so `npm >=10` is refused before any action runs (fixed in
-      # a49608e63, first released in v0.2.14). v0.2.20 runs the build, but
-      # every release so far runs Git's launcher as the Windows `sh`, which
-      # puts %USERPROFILE%\bin on every action's PATH, so node-build probes
-      # the runner's home and is never shareable (measured with v0.2.20 on
-      # 2026-11-11; fixed in 53ddb5bcc). Move this
-      # to the first published release containing reprobuild 53ddb5bcc
-      # (which contains both earlier fixes), and expect one failing,
-      # publishing run after the move.
-      CACHE_CHECK_REPRO_VERSION: v0.2.10
+      # The engine that computes the keys is the organisation's Reprobuild
+      # pin, which setup-dev-env installs (the `pin-<commit>` prerelease of
+      # metacraft-github-actions on this runner class), not the runner's PATH:
+      # the runners install reprobuild's `dev` tip at bootstrap, so two
+      # runners (or one runner before and after a re-bootstrap) would derive
+      # different keys and fail this check for no reason in the code under
+      # test. The engine needs reprobuild 11e79544 (a directory listing above
+      # an action's outputs is the graph's view, not the checkout's, so two
+      # checkout paths derive the same keys), a49608e63 (stdlib npm records
+      # that declare no version pass a `uses` range check) and 53ddb5bcc (the
+      # Windows `sh` is not Git's launcher, so %USERPROFILE%\bin is not on
+      # every action's PATH and node-build stays shareable). A pin bump moves
+      # keys: expect one failing, publishing run after it.
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
       # of its actions on a second checkout). Bumping either moves keys: expect
@@ -2816,43 +2886,52 @@ jobs:
           $producer = $env:REPRO_PUBLISH_CERT.Trim()
           Write-Host "publishing ENABLED as producer $($producer.Substring(0, [Math]::Min(16, $producer.Length)))..."
 
-      # Installed ahead of setup-dev-env, which then finds `repro` on PATH and
-      # reuses it. The archive carries the libraries it was built from
-      # (share/repro/source), and nothing below points the engine anywhere
-      # else, so the engine and the code it compiles are one revision.
-      - name: Install the pinned repro release
-        shell: pwsh
-        run: |
-          $tag = $env:CACHE_CHECK_REPRO_VERSION
-          $version = $tag.TrimStart('v')
-          $asset = "reprobuild-$version-windows-x86_64.zip"
-          $base = "https://github.com/metacraft-labs/reprobuild/releases/download/$tag"
-          $dir = Join-Path $env:CACHE_CHECK_ROOT 'repro-release'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          try {
-            Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $dir 'SHA256SUMS') -UseBasicParsing
-            Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $dir $asset) -UseBasicParsing
-          } catch {
-            Write-Host "::error::Cannot download $asset from reprobuild release $tag ($($_.Exception.Message)). CACHE_CHECK_REPRO_VERSION must name a PUBLISHED release at or after v0.2.7 (portable roots that include the recipe's repository)."
-            exit 1
-          }
-          $line = Get-Content (Join-Path $dir 'SHA256SUMS') | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
-          if (-not $line) { Write-Host "::error::SHA256SUMS of $tag does not list $asset."; exit 1 }
-          $expected = ($line -split '\s+')[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $asset)).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { Write-Host "::error::$asset checksum mismatch: expected $expected, got $actual."; exit 1 }
-          Expand-Archive -LiteralPath (Join-Path $dir $asset) -DestinationPath $dir -Force
-          $prefix = Join-Path $dir "reprobuild-$version-windows-x86_64"
-          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
-          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_REPRO_SOURCE=$(Join-Path $prefix 'share\repro\source')"
-          & (Join-Path $prefix 'bin\repro.exe') --version
+      # metacraft-github-actions at `mga-ref`; see `build-electron-windows`.
+      - *mga-checkout
+      - *mga-report
 
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        id: dev-env
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: ${{ env.CACHE_CHECK_REPRO_VERSION }}
           gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # The builds below compile the catalog against the libraries of the
+      # engine that runs them, so the engine and the code it compiles are one
+      # revision (no `../reprobuild` sits beside this checkout). The prerelease
+      # bundle carries them in share\repro\source; a source build is its own
+      # checkout. Either way they are found from the installed `repro`, never
+      # from a revision written here.
+      - name: Locate the pinned engine's own sources
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+          INSTALLED_VERSION: ${{ steps.dev-env.outputs.repro-version }}
+        run: |
+          Write-Host "repro $($env:INSTALLED_VERSION) at $($env:REPRO_COMMIT) (origin $($env:REPRO_ORIGIN), $($env:REPRO_INSTALL_SOURCE))"
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-dev-env installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this job passes no version or revision."
+            exit 1
+          }
+          $exe = (Get-Command repro.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+          $reported = ((& $exe --version) | Select-Object -First 1).Trim()
+          if ($reported -ne "repro $($env:INSTALLED_VERSION)") {
+            Write-Host "::error::The first repro.exe on PATH ($exe) reports '$reported', not the repro $($env:INSTALLED_VERSION) setup-dev-env installed."
+            exit 1
+          }
+          $prefix = Split-Path -Parent (Split-Path -Parent $exe)
+          $candidates = @((Join-Path $prefix 'share\repro\source'), (Split-Path -Parent $prefix))
+          $source = $candidates | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'libs\repro_project_dsl\src\repro_project_dsl.nim') } | Select-Object -First 1
+          if (-not $source) {
+            Write-Host "::error::The installed repro ($exe, $($env:REPRO_INSTALL_SOURCE)) has no reprobuild sources beside it (looked in $($candidates -join ', '))."
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_REPRO_SOURCE=$source"
+          Write-Host "engine: $exe"
+          Write-Host "sources: $source"
 
       # Activation realizes every `uses:` entry of repro.nim into the empty
       # store, which on a clean store means substituting it from the shared
@@ -2873,8 +2952,8 @@ jobs:
           $report = Join-Path $env:CACHE_CHECK_ROOT 'build-report.json'
           Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_REPORT=$($report -replace '\\', '/')"
           # The catalog's config.nims finds reprobuild's libraries through
-          # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
-          # sits beside this checkout).
+          # REPROBUILD_SRC; point it at the engine's own copy (located after
+          # setup-dev-env above).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
           # --no-runquota: one build on a dedicated runner has nothing to share
           # leases with. Archives before v0.2.14 also shipped no runquotad, and

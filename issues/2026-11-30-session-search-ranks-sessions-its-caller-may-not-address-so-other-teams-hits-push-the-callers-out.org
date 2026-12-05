@@ -1,0 +1,88 @@
+#+TITLE: Session search ranks sessions its caller may not address, so other teams' hits push the caller's out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 4852c9358
+  :area: crates/ah-rest-server/src/handlers/session_search.rs (the GET /api/v1/search/sessions handler, addressable_sessions); specs/Encrypted-Chat-History-Database.md § Search ranks from the index, "Two steps"
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the chat-history-encrypted-store cluster, batch d015), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Encrypted-Chat-History-Database.md= § Search ranks from the index,
+  "Two steps", as amended by =77936a87c= on branch =spec-review-d015=:
+
+  #+begin_quote
+  `GET /api/v1/search/sessions` ranks only the sessions
+  its caller may address (the team admission filters the candidates
+  before the ranking, so hits the caller may not see neither take a
+  place nor set `truncated`), and reads the details of the `limit` it
+  returns
+  #+end_quote
+
+  The handler asks the index for =max(4 × limit, limit + 16)= ranked hits
+  of the whole tenant, then drops the hits of sessions the caller's team may
+  not address (=addressable_sessions=), keeps the first =limit= survivors,
+  and returns the ranking's =truncated= unchanged. With =limit= 20, if 80
+  sessions of other teams of the same organization rank above the caller's
+  first hit, the caller gets no hit, and =truncated= does not say that any
+  were lost.
+
+* Expected
+
+  The amended text above: the team admission filters the candidates before
+  the ranking, as the chat-history routes' gate does, so adding sessions the
+  caller may not address changes neither the caller's hits, their order,
+  nor =truncated=. Tenant isolation is not affected: the index is read in
+  the caller's tenant transaction.
+
+* Evidence
+
+  Measured by reading the code at agent-harbor =4852c9358=
+  (=origin/agents=, 2026-11-30); no program was run.
+
+  #+begin_example
+  $ grep -n 'saturating_mul(4)\|addressable_sessions\|truncated: found.truncated\|.filter(|hit| addressable' crates/ah-rest-server/src/handlers/session_search.rs
+  233:        limit: limit.saturating_mul(4).max(limit + 16),
+  242:    let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
+  246:        .filter(|hit| addressable.contains(&hit.session_id))
+  296:        truncated: found.truncated,
+  309:async fn addressable_sessions(
+  #+end_example
+
+  The comment above line 229 states the order: "hits the caller may not
+  address are dropped after ranking". Before the amendment the specification
+  prescribed the same order ("ranks four times its limit, drops the hits its
+  caller may not address"), so the code followed the text; the text was the
+  defect. An independent reader (a fresh sub-agent given only the claim and
+  the repository) upheld the claim and found the code as quoted.
+
+  Not in this record: the session-search hits are masked after ranking, and
+  the conversation search caps its candidates before masking; both let
+  text the reader may not see decide the order. They wait on a decision
+  (latency against completeness) and are not part of this defect.
+
+  Searched =issues/= (live and history) for =addressable_sessions=,
+  =saturating_mul(4)= and "four times its limit": no record. Related, not
+  the same: =2026-10-25-history-filters-match-participants-and-partitions-before-masking.org=.
+
+* Related
+
+  - [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] § Search ranks from the index; § Tenant-scoped history (FSA12), Search.
+  - [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] § 4, Ranking.
+
+* Confirmation
+
+  Demonstrated by the code reading under * Evidence against the amended
+  text. The regression test the fix owes, an =ah-rest-server= integration
+  test beside the session-search tests: one organization, teams A and B;
+  index 100 sessions of team B and one of team A that match the query,
+  ranked below B's (older, or a weaker text class); call
+  =GET /api/v1/search/sessions?limit=20= as a member of team A. Assert that
+  team A's session is returned and =truncated= is false. Today the response
+  is empty. Control: the same store with team B's sessions removed returns
+  team A's session.

@@ -709,6 +709,7 @@ impl SystemTray {
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
         settings: TraySettings,
+        activity: crate::self_relaunch::ActivityTracker,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -721,14 +722,17 @@ impl SystemTray {
                 }
 
                 let mut model = TrayModel::new(dark, settings);
-                let components =
-                    match build_tray_components(action_tx, &model.render(unix_now_ms())) {
-                        Ok(components) => components,
-                        Err(err) => {
-                            let _ = ready_tx.send(Err(err));
-                            return;
-                        }
-                    };
+                let components = match build_tray_components(
+                    action_tx,
+                    &model.render(unix_now_ms()),
+                    activity,
+                ) {
+                    Ok(components) => components,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
                 GTK_TRAY.with(|slot| {
                     *slot.borrow_mut() = Some(GtkTray {
                         components,
@@ -893,9 +897,10 @@ impl SystemTray {
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
         settings: TraySettings,
+        activity: crate::self_relaunch::ActivityTracker,
     ) -> anyhow::Result<Self> {
         let mut model = TrayModel::new(dark, settings);
-        let components = build_tray_components(action_tx, &model.render(unix_now_ms()))?;
+        let components = build_tray_components(action_tx, &model.render(unix_now_ms()), activity)?;
         MAIN_THREAD_TRAY.with(|slot| {
             *slot.borrow_mut() = Some(MainThreadTray {
                 components,
@@ -930,6 +935,7 @@ impl SystemTray {
 fn build_tray_components(
     action_tx: mpsc::Sender<TrayAction>,
     initial: &TrayRender,
+    activity: crate::self_relaunch::ActivityTracker,
 ) -> anyhow::Result<TrayComponents> {
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent,
@@ -957,10 +963,14 @@ fn build_tray_components(
     let tray_icon = builder.build().context("failed to register ah-background tray icon")?;
 
     let tray_action_tx = action_tx.clone();
+    let menu_activity = activity.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if event.id() != &tray_id {
             return;
         }
+        // Any use of the icon (a click that opens the menu produces no
+        // action) holds off the self-relaunch for its quiet period.
+        activity.note_tray_interaction(unix_now_ms());
 
         let TrayIconEvent::Click {
             button,
@@ -988,6 +998,7 @@ fn build_tray_components(
     }));
 
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        menu_activity.note_tray_interaction(unix_now_ms());
         let input = TrayInput::MenuItem {
             id: event.id().as_ref().to_owned(),
         };

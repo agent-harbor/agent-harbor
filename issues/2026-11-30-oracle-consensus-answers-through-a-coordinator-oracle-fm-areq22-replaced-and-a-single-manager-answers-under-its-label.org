@@ -1,0 +1,139 @@
+#+TITLE: =oracle-consensus= names a Coordinator oracle that FM-AREQ22 replaced, and a single Manager answers under its label
+
+* Issue
+  :PROPERTIES:
+  :status: open (decided 2026-11-30: a configurable no-quorum strategy; the code still lets one Manager answer)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 34606cce7
+  :area: specs/Agent-Question-Automation.md (Question automation mode: who answers), specs/Manager-Agent.md (FM-AREQ22), specs/Superseded-Models.md (row 11), crates/ah-domain-types/src/task.rs (ORACLE_CONSENSUS_ORACLES)
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the agent-supervision-anti-halting cluster, batch d002), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Agent-Question-Automation.md= § "Question automation mode: who
+  answers":
+
+  #+begin_quote
+  | =oracle-consensus= | The zero-human mode. The persistent oracles =@spec-index= and =@coordinator= answer from existing textual artifacts and at least =min_review_vendors= independent model families must agree. The human Inbox is never used. |
+  #+end_quote
+
+  followed by a note that the oracle sessions and the tally do not exist
+  and that "Until it does, the Manager Agent answers the question the mode
+  has taken out of the human Inbox."
+
+  =specs/Manager-Agent.md= § "FM-AREQ22: Unified three-part Manager
+  context": "Rather than maintaining separate =@spec-index= and
+  =@coordinator= sessions, every Manager session is seeded with both
+  spec-index knowledge and a coordinator-like activity log".
+  =specs/Superseded-Models.md= row 11 lists "A separate Coordinator oracle
+  (=@coordinator=, ...)" as superseded by the fleet manager, and
+  =specs/Coordinator-Agent.md= says "the label is retired".
+
+  So the mode is defined over a session that the requirement replaced.
+  Under that label one Manager answers, with nothing on the answer or to
+  the operator that says no quorum agreed, in a mode that has removed the
+  human Inbox.
+
+* Expected
+
+  =FM-AREQ22= governs over the mode's design text: the consensus is formed
+  by Manager sessions carrying the FM-AREQ22 context, on at least the
+  configured number of independent model families. When that quorum cannot
+  be formed or does not agree, =question_automation.no_quorum= decides
+  (=specs/Agent-Question-Automation.md= § "Question automation mode: who
+  answers"): =retry= (the default) holds the question with the reason
+  =oracle_quorum_unavailable= or =oracle_disagreement= and retries
+  periodically, =alert= also notifies the operator, and =human= races the
+  operator through the human Inbox, withdrawing the item if the forks reach
+  a quorum before the operator has seen it. One Manager never answers under
+  the consensus label.
+
+* Evidence
+
+  Measured by a search over the documents and the code at agent-harbor
+  =34606cce7= (branch =agents=):
+
+  #+begin_example
+  $ grep -n 'The persistent oracles `@spec-index` and `@coordinator` answer' specs/Agent-Question-Automation.md
+  446:| `oracle-consensus` | The zero-human mode. The persistent oracles `@spec-index` and `@coordinator` answer from existing textual artifacts and at least `min_review_vendors` independent model families must agree. The human Inbox is never used. |
+  $ grep -n 'Rather than maintaining separate `@spec-index` and `@coordinator` sessions' specs/Manager-Agent.md
+  244:Rather than maintaining separate `@spec-index` and `@coordinator` sessions, every
+  $ grep -n 'A separate Coordinator oracle' specs/Superseded-Models.md | cut -c1-80
+  37:| 11  | **A separate Coordinator oracle** (`@coordinator`, the `coordinator` pra
+  $ grep -n 'the label is retired' specs/Coordinator-Agent.md
+  199:(`ah-lib/roles/coordinator/`), the label is retired: the coordination phase and the
+  $ grep -n 'ORACLE_CONSENSUS_ORACLES: ' crates/ah-domain-types/src/task.rs
+  930:pub const ORACLE_CONSENSUS_ORACLES: [&str; 2] = ["@spec-index", "@coordinator"];
+  #+end_example
+
+  An independent reader that saw only the claim and its citations upheld it
+  in part (design, medium). The fallback is disclosed in a note, not
+  silent, and the override of an explicit =--auto-answer= is deliberate
+  and logged. What holds is that the mode names a superseded role and that
+  nothing marks a consensus-labelled answer as a single Manager's.
+
+  The same oracle pair is named in =specs/Workspace-Templates.md=,
+  =specs/Persistent-Agents.md= and
+  =milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+  M8. Searched =issues/= (=grep -il= for =oracle-consensus=, =@coordinator=,
+  =min_review_vendors=) and its history (=git log origin/agents -i -S= over
+  =issues/= for =oracle=, =consensus=, =@coordinator=): no record of this.
+
+* Related
+
+  - =milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+    M8 (plans the consensus tally).
+
+* Confirmation
+
+  Confirmed by the comparison under * Evidence. No test is possible before
+  the decision; after it, a test of =route_blocking_question= under
+  =oracle-consensus= with fewer model families available than the quorum
+  asserts the chosen outcome.
+
+* Decision
+
+  The operator decided on 2026-11-30 (question Q-807): the strategy is a
+  configuration knob, with keep retrying, alert and fall back to the human
+  as its values, and the human fallback is a race that the forks may still
+  win before the operator has seen the item. The knob's name
+  (=question_automation.no_quorum=, REST =manager.questionAutomationNoQuorum=)
+  and its default (=retry=) are proposals in the spec.
+
+* Fix
+
+  1. =crates/ah-domain-types/src/task.rs=: a =NoQuorumStrategy= enum
+     (=retry=, =alert=, =human=; default =retry=) beside
+     =QuestionAutomationMode=, and the per-task field in
+     =crates/ah-rest-api-contract= (=manager.questionAutomationNoQuorum=,
+     omitted when absent).
+  2. Workspace configuration: read =question_automation.no_quorum= where
+     =question_automation.mode= is read, and refuse an unknown value.
+  3. =crates/ah-cli/src/auto_answer.rs= =route_blocking_question=: under
+     =oracle-consensus= route to the Manager-fork consensus, never to a
+     single Manager; on no quorum return a held route carrying the
+     =blocked= reason, and under =human= also an Inbox route.
+  4. The Inbox: withdraw an item answered by the forks when no viewing
+     heartbeat for its session arrived after it entered the Inbox, and
+     stop the forks once one has.
+  5. Test: under =oracle-consensus= with fewer model families reachable
+     than =min_review_vendors=, assert per strategy: =retry= leaves the
+     session =blocked= with =oracle_quorum_unavailable= and no Inbox item;
+     =alert= also emits a notification; =human= adds an Inbox item that is
+     withdrawn when the quorum forms before a viewing heartbeat and kept
+     when the heartbeat came first. Control: a reachable quorum that agrees
+     answers without an Inbox item.
+
+* Update, 2026-11-30: the mode's definition is corrected
+
+  =specs/Agent-Question-Automation.md= § "Question automation mode: who
+  answers" now forms the consensus from forks of the Manager session
+  (FM-AREQ22) and no longer describes the single-Manager fallback (commit
+  "docs(question-automation): form oracle consensus from Manager
+  forks"); =milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+  M8's deliverable was rewritten to match. What remains: the decision
+  below, the code constant =ORACLE_CONSENSUS_ORACLES=, and the same oracle
+  pair in =specs/Workspace-Templates.md= and =specs/Persistent-Agents.md=.

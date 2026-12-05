@@ -184,6 +184,18 @@
     - [ ] Allow a **follow-up snapshot** for the same tool execution when a
       detached writer finally quiesces, rather than silently capturing a torn
       filesystem state.
+    - [ ] Mark a snapshot =quiescence: "partial"= when another tool execution of
+      the session overlaps it or a process the tool left behind holds a
+      workspace descriptor, for hook-triggered snapshots as for shim-triggered
+      ones (spec § Two Orderings, § Top-Level vs Transitive Executions).
+    - [ ] Pair a snapshot only with its tool's =ToolResult=: write a =ToolUse=
+      session event at once, keep a flushed =tool_use_id= known until its
+      timeout, write a later snapshot for it as a further =RecSnapshot= and drop a
+      repeated =ToolResult= (spec § Event Pipeline). Today =EventFusionBuffer=
+      (=crates/ah-recorder/src/event_fusion.rs=) keeps one slot per
+      =tool_use_id= for any session event and for any snapshot; its only
+      production caller passes =expects_snapshot= false, so the collision is
+      latent.
 
 *** Verification
     - test_name: test_snapshot_waits_for_fd_close_and_settle_window
@@ -191,6 +203,12 @@
       status: pending
     - test_name: test_detached_writer_marks_partial_and_allows_followup
       description: A double-forked writer still holding a workspace fd yields a quiescence=partial snapshot and a permitted follow-up when it quiesces.
+      status: pending
+    - test_name: test_overlapping_tool_marks_hook_snapshot_partial
+      description: tool A's PostToolUse hook snapshots while tool B of the same session still writes a workspace file; A's RecSnapshot is quiescence=partial. Variant: A returns leaving a background writer. Control: A alone yields a complete snapshot.
+      status: pending
+    - test_name: test_tool_use_and_result_before_either_snapshot_pair_correctly
+      description: ToolUse and ToolResult for one tool_use_id arrive before a partial snapshot and its follow-up; the ToolUse is written at once, the partial snapshot pairs with the ToolResult, and the follow-up is written as a second RecSnapshot. Replaying the four observations in reverse arrival order gives the same records. Control: one ToolResult and one snapshot pair as today.
       status: pending
     - test_name: test_bounded_timeout_takes_best_effort_snapshot
       description: When quiescence is not reached within the bound, a best-effort snapshot is taken and marked partial.

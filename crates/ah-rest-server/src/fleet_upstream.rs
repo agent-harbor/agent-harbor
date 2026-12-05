@@ -110,13 +110,23 @@ pub struct FleetSession {
     /// The machine it runs on (its `workspace.host`), when its server knows
     /// it; `server` names only the server that lists it.
     pub host: Option<String>,
+    /// What a front-end shows it as, as its server shows it (FES-AREQ9):
+    /// the prompt's first line, description, handle, branch, and what its
+    /// machine withholds.
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub handle: Option<ah_rest_api_contract::SessionHandleView>,
+    pub branch: Option<String>,
+    pub withheld: Vec<String>,
 }
 
 /// A change of the daemon's index of fleet sessions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FleetSessionChange {
-    /// A session was added or its state changed.
-    Upserted(FleetSession),
+    /// A session was added or its state changed. Boxed: a fleet session
+    /// carries its display fields (title, handle, ...), so the other
+    /// variants would otherwise each take its size.
+    Upserted(Box<FleetSession>),
     /// A session left the index (deleted on its server, or gone from it).
     Removed { server: String, session_id: String },
     /// Sessions changed in bulk (a server's sessions were rebuilt from its
@@ -131,6 +141,16 @@ pub enum FleetSessionChange {
 pub struct FleetPtyFrame {
     /// The SSE event name (`pty`).
     pub event: Option<String>,
+    pub data: String,
+}
+
+/// One Server-Sent Event of a fleet session's event stream on its server
+/// (`GET /api/v1/sessions/{id}/events`), as the server sent it: its name,
+/// its id (the session event's sequence number) and its data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetEventFrame {
+    pub event: Option<String>,
+    pub id: Option<String>,
     pub data: String,
 }
 
@@ -255,6 +275,39 @@ pub trait FleetUpstream: Send + Sync {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
+    /// `server`'s own answer to `GET /api/v1/sessions/{id}/events/history`
+    /// with the caller's `query` (`limit`, `before`, `view`, `redact`, as
+    /// sent), relayed as it is: the daemon's `/events/history` of a fleet
+    /// session, whose recordings are on its server (FES-AREQ9; the daemon
+    /// federation issue, item 7).
+    async fn session_history_page(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+    ) -> Result<serde_json::Value, FleetUpstreamError> {
+        let _ = (session_id, query);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// `server`'s own event stream of `session_id` (its
+    /// `GET /api/v1/sessions/{id}/events?{query}`, resumed after
+    /// `last_event_id` when given), relayed frame by frame with the server's
+    /// ids: the daemon's `/events` of a fleet session, so a front-end that
+    /// follows it gets its history and live events, and resumes after the
+    /// last id it read, as on the server (the daemon federation issue,
+    /// item 7). The stream ends when the server's does.
+    async fn session_events(
+        &self,
+        server: &str,
+        session_id: &str,
+        query: Option<&str>,
+        last_event_id: Option<&str>,
+    ) -> Result<BoxStream<'static, FleetEventFrame>, FleetUpstreamError> {
+        let _ = (session_id, query, last_event_id);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
     /// Claim `server`'s inbox item `item_id` for `claimant` (its
     /// `POST /api/v1/inbox/items/{itemId}/claim`): a scheduler claims another
     /// server's item on that server ("The claim is taken on the owning
@@ -280,6 +333,19 @@ pub trait FleetUpstream: Send + Sync {
         claimant: &str,
     ) -> Result<(), FleetUpstreamError> {
         let _ = (item_id, claimant);
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Stop the Manager's activity on `server`'s inbox item `item_id`, for
+    /// the user (its `POST /api/v1/inbox/items/{itemId}/stop-manager`): the
+    /// stop is taken where the item's claims are held. A refusal is the
+    /// server's, relayed.
+    async fn stop_manager(
+        &self,
+        server: &str,
+        item_id: &str,
+    ) -> Result<ah_rest_api_contract::InboxManagerStopped, FleetUpstreamError> {
+        let _ = item_id;
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 

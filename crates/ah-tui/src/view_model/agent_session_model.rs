@@ -273,7 +273,7 @@ pub struct AgentSessionViewModel {
 
     /// The live recorder's relay notice, shown at the left of the footer while
     /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
     /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
@@ -340,6 +340,10 @@ pub enum AgentSessionMouseAction {
     ShowAllShortcuts,
     /// Click on the leader caption (SVSB-AREQ14): leader mode.
     EnterLeader,
+    /// Click on a `tools` chip (SVSB-AREQ13): open the workspace tool, or
+    /// focus the one already open, as its key does (TWT-AREQ2). The
+    /// switchable session, which owns the workspace tools port, takes it.
+    OpenWorkspaceTool(crate::workspace_tools::WorkspaceTool),
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -502,7 +506,7 @@ impl AgentSessionViewModel {
     }
 
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// `template-activity`, `drop-order`; SVSB-AREQ8).
+    /// `template-activity`; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
@@ -1734,10 +1738,11 @@ impl AgentSessionViewModel {
                 Some(AgentSessionMsg::RedrawRequested)
             }
             // The cost and account popups, the contributed widgets' actions, the inbox,
-            // New conversation and the leader belong to the switchable
-            // session, which takes the click before the model sees it.
+            // New conversation, the leader and the workspace tools belong to
+            // the switchable session, which takes the click before the model
+            // sees it.
             OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext | OpenInbox
-            | NewConversation | EnterLeader => None,
+            | NewConversation | EnterLeader | OpenWorkspaceTool(_) => None,
         }
     }
 

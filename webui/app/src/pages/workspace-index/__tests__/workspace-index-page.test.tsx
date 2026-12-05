@@ -9,7 +9,11 @@
  * Mock justification: the page's API is the stand-in over the generated data
  * (`stand-ins/workspace-index.ts`), because the REST endpoints are not
  * implemented yet (Workspace-Index.md § Implementation Status); the client's
- * request construction is tested in js-libs/rest-client.
+ * request construction is tested in js-libs/rest-client. The top bar search
+ * box is given no session search here (its sources are the tree's
+ * conversations), since only its shortcuts are tested; the box itself is
+ * tested in `SessionSearchBox.test.tsx` and, on this page, in the Playwright
+ * spec `session-search-box.spec.ts`.
  */
 
 import { MetaProvider } from '@solidjs/meta';
@@ -102,8 +106,31 @@ describe('workspace index page', () => {
   it('wsix_areq4_the_top_bar_search_is_the_global_search', async () => {
     renderPage('issues');
     const top = screen.getByTestId('workspace-index-top-bar');
-    expect(within(top).getByTestId('workspace-index-global-search')).toBeTruthy();
+    expect(within(top).getByTestId('session-search')).toBeTruthy();
     expect(within(top).queryByTestId('workspace-index-filter-input')).toBeNull();
+  });
+
+  it('hss_areq9_the_search_shortcuts_focus_the_top_bar_box_and_not_the_listing', async () => {
+    const page = renderPage('issues');
+    await waitFor(() => expect(rows().length).toBeGreaterThan(1));
+    const input = within(screen.getByTestId('workspace-index-top-bar')).getByTestId(
+      'session-search-input',
+    ) as HTMLInputElement;
+    expect(input.placeholder.endsWith('Type ? for help')).toBe(true);
+    // Ctrl+K is not the listing's `k` (the previous card).
+    fireEvent.keyDown(document.body, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('');
+    expect(page.item()).toBeUndefined();
+    input.blur();
+    fireEvent.keyDown(document.body, { key: 'K', ctrlKey: true, shiftKey: true });
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('title:');
+    // Not in the listing's filter box: its keys are its own.
+    const filter = filterInput();
+    filter.focus();
+    fireEvent.keyDown(filter, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(filter);
   });
 
   it('wsix_areq4_keyboard_moves_the_selection_and_the_sidebar_shows_the_file', async () => {

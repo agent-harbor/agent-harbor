@@ -144,7 +144,7 @@ talks to Discord via an API or to Mastodon via UI automation.
 ```rust
 pub struct DelegatedAgent {
     pub id: DelegatedAgentId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub workspace_id: WorkspaceId,
     pub name: String,
     pub purpose: String,
@@ -322,7 +322,7 @@ This is a deliberate simplification:
 ```rust
 pub struct WorkspaceTemplate {
     pub id: WorkspaceTemplateId,
-    pub tenant_id: TenantId,
+    pub org_id: TenantId,
     pub name: String,
     pub description: Option<String>,
     pub components: Vec<WorkspaceTemplateComponent>,
@@ -481,13 +481,18 @@ components:
 │    Burst   : "burst:<channel>:<install>:<author>"                    │
 │    Single  : "single:<delivery_id>"                                  │
 │                                                                       │
-│ 4. Look up active session:                                           │
-│    ┌── exists & !expired: append to session queue, proceed step 7    │
-│    └── none: continue step 5                                          │
-│                                                                       │
+│ 4. Look up the scope's live session, and claim the scope if there    │
+│    is none (steps 4-5 are one transaction; see                       │
+│    "Session lock serialization"):                                    │
+│    ┌── live & !expired & message_count < session_max_messages:       │
+│    │     message_count += 1, append to session queue, step 7         │
+│    ├── live but full: hold it (see Session lock serialization)       │
+│    └── none: continue step 5                                         │
+│                                                                      │
 │ 5. Check session_max_concurrent:                                     │
+│    ├── under cap: insert a Provisioning session for scope_key        │
 │    └── at cap: queue inbound or reject with rate-limit feedback      │
-│                                                                       │
+│                                                                      │
 │ 6. Create session:                                                   │
 │    a. Resolve sandbox_profile_id → sandbox launch params             │
 │    b. Resolve required_executor_features → executor placement        │
@@ -518,10 +523,40 @@ components:
 ### Session lock serialization
 
 Two messages arriving on the same `scope_key` simultaneously are
-serialized: the session's runtime processes one at a time. The
-session has an internal queue; new inbounds append to it. This avoids
+serialized: the session's runtime processes one at a time. This avoids
 races on the LLM session, on draft-approval correlation, and on
 workspace `notes/` writes.
+
+The session's queue is durable: an inbound is stored in
+`delegated_agent_inbounds` with its adapter's delivery id, unique per
+delegated agent, so a redelivered inbound is stored once, and it is
+marked processed when its turn ends. One server process at a time
+processes a session's queue: it holds a lease on the session row
+(`lease_holder`, `lease_expires_at`) and renews it while it works. A
+process that finds the lease expired takes the session over and
+continues from the first unprocessed inbound.
+
+The first messages of a scope are serialized the same way, whichever
+server process receives them. A scope has at most one live session
+(`Provisioning`, `Active` or `Awaiting`), which the database enforces
+with a unique index over the live rows (see
+[Database schema](#database-schema)). Step 4 looks up and, when there
+is none, checks `session_max_concurrent` and inserts the `Provisioning`
+row, all in one transaction (steps 4-5) that first locks the delegated
+agent's row (`SELECT … FOR UPDATE` on PostgreSQL; a write transaction,
+`BEGIN IMMEDIATE`, on SQLite), so two scopes of one agent are admitted
+one after the other and the cap holds. The same transaction counts the inbound
+against `session_max_messages`: a session accepts at most that many
+inbound messages. A further inbound is held for the scope; once the
+full session has processed its queue it ends (`max_messages_reached`),
+which frees the scope, and the held inbounds go to a fresh session,
+which recovers prior context through `delegated_agent_thread_history`
+as after expiry. A request
+whose insert loses to a concurrent one appends its inbound to the
+winner's queue. A session that stays `Provisioning` past the
+provisioning timeout (its process died between the claim and step 6)
+is marked `Failed` by the reaper, which frees the scope, and its
+queued inbounds go to a fresh session.
 
 ### Session lifetime data model
 
@@ -814,8 +849,23 @@ pub struct PendingDraft {
     pub decision_at: Option<DateTime<Utc>>,
     pub edited_body: Option<String>,
     pub reject_reason: Option<String>,
+    pub send_state: Option<DraftSendState>, // Sending | Sent | Blocked | Unknown
+    pub sent_at: Option<DateTime<Utc>>,
+    pub platform_message_id: Option<String>,
 }
 ```
+
+**From decision to send.** The decision is recorded by a conditional update
+that sets it only while it is unset, so of two approvals (the REST surface and
+a notification response) one wins and the other is refused. The same
+transaction records the send intent, `send_state = Sending`. The outbound
+policy, the installation's revocation state and the output filters then run
+again on the final body (the edited one for `EditAndApprove`); a refusal ends
+as `Blocked` and the agent is told why. When AMPA accepts the send, the draft
+records `Sent` with `sent_at` and the platform's message id. AMPA's
+`outbound/send` carries no idempotency key, so a draft found `Sending` after a
+crash is never sent again: it becomes `Unknown`, is audited, and goes back to
+its approvers with the target to check, who decide whether to send it anew.
 
 The `DraftApproval` notification's payload includes:
 
@@ -851,7 +901,12 @@ schema and resolution algorithm.
 
 ## REST surface
 
-All endpoints are tenant-scoped. Authorization: the delegated
+All endpoints are tenant-scoped. A delegated agent's sessions, pending drafts
+and audit-log rows carry no organization of their own and are reached only
+through their agent: every read or write of one resolves its agent first, which
+must be in the caller's organization, and the child must belong to that agent, or
+the answer is `404`.
+Authorization: the delegated
 agent's `created_by_ah_user_id` plus any user with the
 `delegated_agent.admin` role in the tenant can CRUD; users with
 `delegated_agent.read` see configuration without secrets.
@@ -1015,7 +1070,7 @@ register their own tool families against this registry — see
 ```sql
 CREATE TABLE delegated_agents (
     id                      TEXT PRIMARY KEY,         -- UUIDv7
-    tenant_id               TEXT NOT NULL,
+    org_id                  TEXT NOT NULL,
     workspace_id            TEXT NOT NULL,
     name                    TEXT NOT NULL,
     purpose                 TEXT NOT NULL,
@@ -1064,12 +1119,12 @@ CREATE TABLE delegated_agents (
     allow_lower_tier_sandbox INTEGER NOT NULL DEFAULT 0,
     allow_wildcard_egress    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX delegated_agents_tenant ON delegated_agents (tenant_id, status);
+CREATE INDEX delegated_agents_tenant ON delegated_agents (org_id, status);
 CREATE INDEX delegated_agents_workspace ON delegated_agents (workspace_id);
 
 CREATE TABLE delegated_agent_workspace_templates (
     id                  TEXT PRIMARY KEY,
-    tenant_id           TEXT NOT NULL,
+    org_id              TEXT NOT NULL,
     name                TEXT NOT NULL,
     description         TEXT,
     components          BLOB NOT NULL,                -- postcard Vec<WorkspaceTemplateComponent>
@@ -1078,7 +1133,7 @@ CREATE TABLE delegated_agent_workspace_templates (
     created_at          TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
-CREATE INDEX delegated_agent_workspace_templates_tenant ON delegated_agent_workspace_templates (tenant_id);
+CREATE INDEX delegated_agent_workspace_templates_tenant ON delegated_agent_workspace_templates (org_id);
 
 CREATE TABLE delegated_agent_sessions (
     id                  TEXT PRIMARY KEY,
@@ -1091,10 +1146,27 @@ CREATE TABLE delegated_agent_sessions (
     last_activity_at    TEXT NOT NULL,
     expires_at          TEXT NOT NULL,
     message_count       INTEGER NOT NULL DEFAULT 0,
+    lease_holder        TEXT,                         -- server process processing the queue
+    lease_expires_at    TEXT,
     state               TEXT NOT NULL                 -- Provisioning | Active | Awaiting:* | Expired | Terminated | Failed
 );
 CREATE INDEX delegated_agent_sessions_scope ON delegated_agent_sessions (delegated_agent_id, scope_key, state);
+-- At most one live session per scope (step 4 of the session lifecycle).
+CREATE UNIQUE INDEX delegated_agent_sessions_live_scope ON delegated_agent_sessions (delegated_agent_id, scope_key)
+    WHERE state IN ('Provisioning', 'Active') OR state LIKE 'Awaiting:%';
 CREATE INDEX delegated_agent_sessions_expiry ON delegated_agent_sessions (state, expires_at);
+
+CREATE TABLE delegated_agent_inbounds (
+    id                  TEXT PRIMARY KEY,
+    delegated_agent_id  TEXT NOT NULL REFERENCES delegated_agents(id),
+    scope_key           TEXT NOT NULL,
+    session_id          TEXT REFERENCES delegated_agent_sessions(id), -- NULL while held for the scope
+    delivery_id         TEXT NOT NULL,                -- the adapter's id for this delivery
+    received_at         TEXT NOT NULL,
+    processed_at        TEXT,
+    body                BLOB NOT NULL,
+    UNIQUE (delegated_agent_id, delivery_id)
+);
 
 CREATE TABLE delegated_agent_audit_log (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1128,7 +1200,10 @@ CREATE TABLE delegated_agent_pending_drafts (
     decision_by             TEXT,
     decision_at             TEXT,
     edited_body             TEXT,
-    reject_reason           TEXT
+    reject_reason           TEXT,
+    send_state              TEXT,                     -- Sending | Sent | Blocked | Unknown
+    sent_at                 TEXT,
+    platform_message_id     TEXT
 );
 CREATE INDEX delegated_agent_pending_drafts_da ON delegated_agent_pending_drafts (delegated_agent_id, decision, created_at);
 CREATE INDEX delegated_agent_pending_drafts_notification ON delegated_agent_pending_drafts (correlated_notification_id);
@@ -1299,6 +1374,23 @@ property; together they prove the layered safety architecture.
    `session_ttl_secs` does NOT get reaped while awaiting; the TTL
    pauses (per Notification Routing semantics) and resumes on response
    or expiry.
+
+Concurrency of first messages:
+
+45. Inbounds on one new `scope_key` delivered at once to two server
+    instances over one database produce one session, which processes
+    them one at a time; a crash between the claim and provisioning
+    leaves a `Failed` session and the next inbound gets a fresh one.
+46. With `session_max_messages = N`, the session processes exactly N
+    inbounds, including N delivered at once; inbound N+1 is processed by
+    a fresh session after the first ends with `max_messages_reached`.
+47. With one slot left under `session_max_concurrent`, first messages on
+    two different new scopes delivered at once to two server instances
+    provision one session; the other inbound is held or refused.
+48. Two server instances that both receive inbounds for one established
+    session process them one at a time under one lease; an inbound the
+    adapter redelivers is processed once; after the lease holder dies,
+    the other instance takes over once the lease expires.
 
 ### Workspace template materialization
 

@@ -392,6 +392,79 @@ pub fn check_option_value(decl: &PluginOptionDecl, value: &Value) -> Result<Valu
     }
 }
 
+/// The strings of an option `value` that its declaration marks as naming a
+/// repository by forge URL (protocol 1.7, `repositories.read`; the marking
+/// decided 2026-11-30 by the operator): the string values at the places of a
+/// `json` option's `schema` that carry `"format": "repository-url"`
+/// ([`crate::repositories::REPOSITORY_URL_FORMAT`]). The walk follows
+/// `properties`, `additionalProperties` (not for an object whose schema has
+/// `patternProperties`), `items` and `prefixItems`, and also takes a marked
+/// `anyOf` / `oneOf` / `allOf` branch; `$ref` is not followed. `value` should be the value
+/// [`check_option_value`] accepted. A declaration of another type has no
+/// schema and names no repository.
+pub fn repository_url_values(decl: &PluginOptionDecl, value: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if decl.option_type == PluginOptionType::Json {
+        if let Some(schema) = &decl.schema {
+            collect_repository_urls(schema, value, &mut out);
+        }
+    }
+    out
+}
+
+fn collect_repository_urls(schema: &Value, value: &Value, out: &mut Vec<String>) {
+    let Some(schema) = schema.as_object() else {
+        return;
+    };
+    if schema.get("format").and_then(Value::as_str)
+        == Some(crate::repositories::REPOSITORY_URL_FORMAT)
+    {
+        if let Value::String(url) = value {
+            out.push(url.clone());
+        }
+    }
+    for branch in ["anyOf", "oneOf", "allOf"] {
+        for sub in schema.get(branch).and_then(Value::as_array).into_iter().flatten() {
+            collect_repository_urls(sub, value, out);
+        }
+    }
+    match value {
+        Value::Object(object) => {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for (key, item) in object {
+                if let Some(sub) = properties.and_then(|p| p.get(key)) {
+                    collect_repository_urls(sub, item, out);
+                    continue;
+                }
+                // A key `patternProperties` may govern is not walked: telling
+                // which pattern matches would need the pattern's regular
+                // expression, and a field that is not surely marked must not
+                // name a repository.
+                if schema.contains_key("patternProperties") {
+                    continue;
+                }
+                if let Some(sub) = schema.get("additionalProperties") {
+                    collect_repository_urls(sub, item, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            let prefix = schema.get("prefixItems").and_then(Value::as_array);
+            for (index, item) in items.iter().enumerate() {
+                match prefix.and_then(|p| p.get(index)) {
+                    Some(sub) => collect_repository_urls(sub, item, out),
+                    None => {
+                        if let Some(sub) = schema.get("items") {
+                            collect_repository_urls(sub, item, out);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The most compiled program a schema pattern may need, in bytes (the `regex`
 /// crate's limit on one compiled pattern; its default is 10 MiB).
 const MAX_PATTERN_PROGRAM_BYTES: usize = 1 << 20;

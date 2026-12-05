@@ -39,6 +39,7 @@ import {
   type ChatMessage,
   type ChatStreamEvent,
   type SubmitOptions,
+  type CapabilityNotice,
   type ListChatsOptions,
   type ChatSummary,
   type LoginStatus,
@@ -51,10 +52,13 @@ import {
   grokModelSelectors,
   grokThinkingSelectors,
   grokDeepsearchSelectors,
+  grokModelMenuSelectors,
+  GROK_ANSWER_BODY_SELECTOR,
   grokImagineSelectors,
   grokFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { describeComposerState } from '../composer-state.js';
 import { voiceModeControlsFor } from '../../voice/providers.js';
 import {
   PageVoiceSession,
@@ -467,10 +471,19 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
   async *submitPrompt(
     frame: Frame,
     prompt: string,
-    options?: SubmitOptions,
+    options?: SubmitOptions & { extraNotices?: CapabilityNotice[] },
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
+
+    // Step 0: the requested reasoning level, as a model choice (the
+    // 2026-12-02 UI has no Think toggle). Never fatal; a fallback is reported.
+    const notices: CapabilityNotice[] = [];
+    if (options?.mode) {
+      const notice = await this.selectGrokMode(frame, options.mode);
+      if (notice) notices.push(notice);
+    }
+    if (options?.extraNotices) notices.push(...options.extraNotices);
 
     // Generate a unique observer ID for this streaming session
     const observerId = `grok_observer_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
@@ -479,13 +492,11 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
       typeof frame.evaluate === 'function'
         ? await frame
             .evaluate(
-              () =>
-                Array.from(
-                  document.querySelectorAll(
-                    '[data-testid="assistant-message"] .response-content-markdown, .message-bubble:not(.bg-surface-user-bubble) .response-content-markdown, [data-message-role="assistant"]',
-                  ),
-                ).filter(el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'))
-                  .length,
+              (sel: string) =>
+                Array.from(document.querySelectorAll(sel)).filter(
+                  el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'),
+                ).length,
+              `${GROK_ANSWER_BODY_SELECTOR}, [data-message-role="assistant"]`,
             )
             .catch(() => 0)
         : 0;
@@ -496,6 +507,12 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
         .$('[data-testid="response-container"], #messages')
         .then(el => el === null)
         .catch(() => false));
+
+    const countUserTurns = () =>
+      frame
+        .evaluate(() => document.querySelectorAll('[data-testid="user-message"]').length)
+        .catch(() => 0);
+    const baselineUserTurns = isRealGrokHost ? await countUserTurns() : 0;
 
     // Step 1: Type the prompt into the input field (contenteditable)
     await this.typeIntoInput(frame, prompt);
@@ -540,8 +557,22 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
     let lastChangeTime = Date.now();
     let responseAppeared = false;
 
+    // On grok.com the prompt must land (a new user turn) within a minute, or
+    // waiting for a reply is a silent hang until the timeout.
+    let submitLanded = !isRealGrokHost;
+    const submitDeadline = Date.now() + 60000;
+
     // Loop while streaming is active, checking for new mutations
     while (Date.now() - startTime < timeout) {
+      if (!submitLanded) {
+        submitLanded = (await countUserTurns()) > baselineUserTurns;
+        if (!submitLanded && Date.now() > submitDeadline) {
+          await this.cleanupStreamingObserver(frame, observerId);
+          throw ChatError.streamingError(
+            `Grok did not accept the prompt within 60s (no new turn). Page state: ${await describeComposerState(frame)}`,
+          );
+        }
+      }
       // Check if streaming has completed (stop button is gone)
       const isCurrentlyStreaming = await this.isStreaming(frame);
 
@@ -554,18 +585,19 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
       if (isRealGrokHost && typeof frame.evaluate === 'function') {
         pollResult.text.length = 0;
         const domText = await frame
-          .evaluate(minCount => {
-            const assistantNodes = Array.from(
-              document.querySelectorAll(
-                '[data-testid="assistant-message"] .response-content-markdown, .message-bubble:not(.bg-surface-user-bubble) .response-content-markdown',
-              ),
-            ).filter(el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'));
-            if (assistantNodes.length <= minCount) {
-              return '';
-            }
-            const last = assistantNodes[assistantNodes.length - 1];
-            return (last.textContent || '').trim();
-          }, initialAssistantCount)
+          .evaluate(
+            ({ minCount, sel }) => {
+              const assistantNodes = Array.from(document.querySelectorAll(sel)).filter(
+                el => !el.closest('.bg-surface-user-bubble, [data-testid="user-message"]'),
+              ) as HTMLElement[];
+              if (assistantNodes.length <= minCount) {
+                return '';
+              }
+              const last = assistantNodes[assistantNodes.length - 1];
+              return (last.innerText || last.textContent || '').trim();
+            },
+            { minCount: initialAssistantCount, sel: GROK_ANSWER_BODY_SELECTOR },
+          )
           .catch(() => '');
         if (domText && domText !== prompt) {
           pollResult.text.push(domText);
@@ -641,7 +673,9 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
           break;
         }
         const finalPoll = await this.pollStreamingObserver(frame, observerId);
-        for (const text of finalPoll.text) {
+        // On grok.com the observer also sees the user's own bubble; only the
+        // DOM read above is trusted there.
+        for (const text of isRealGrokHost ? [] : finalPoll.text) {
           if (text && text !== lastContent) {
             let delta = text;
             if (text.startsWith(lastContent)) {
@@ -675,6 +709,7 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
       event: 'completed',
       durationMs,
       ...(lastContent ? { content: lastContent } : {}),
+      ...(notices.length > 0 ? { notices } : {}),
     };
     yield completedEvent;
   }
@@ -1409,11 +1444,26 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
     query: string,
     options?: { maxDurationMs?: number },
   ): AsyncGenerator<ChatStreamEvent, void, unknown> {
-    // Enable DeepSearch mode
-    await this.setDeepsearch(frame, true);
-
-    // Wait a moment for the mode to activate
-    await frame.page()?.waitForTimeout(200);
+    // Enable DeepSearch where the toggle still exists; the 2026-12-02 UI has
+    // none (its composer offers only the model menu Auto · Fast · Expert ·
+    // Heavy · Build and an attach menu), so the deepest model is used instead
+    // and the substitution is reported.
+    const extraNotices: CapabilityNotice[] = [];
+    if (await frame.$(grokDeepsearchSelectors.deepsearchToggle).catch(() => null)) {
+      await this.setDeepsearch(frame, true);
+      await frame.page()?.waitForTimeout(200);
+    } else {
+      const modelNotice = await this.selectGrokMode(frame, 'deep-think');
+      const used = modelNotice?.used ?? 'Heavy';
+      extraNotices.push({
+        capability: 'deep-research',
+        requested: 'DeepSearch',
+        used,
+        reason: 'not_offered',
+        message: `Grok shows no DeepSearch toggle; used the "${used}" model instead`,
+      });
+      if (modelNotice) extraNotices.push(modelNotice);
+    }
 
     const timeout = options?.maxDurationMs ?? 300000; // Default 5 minutes for research
 
@@ -1431,9 +1481,87 @@ export class GrokAdapter extends ChatServiceAdapter implements GrokService, WebV
     yield researchPlanEvent;
 
     // Delegate to standard submitPrompt for streaming
-    for await (const event of this.submitPrompt(frame, query, { timeout })) {
+    for await (const event of this.submitPrompt(frame, query, {
+      timeout,
+      deepResearch: true,
+      extraNotices,
+    })) {
       yield event;
     }
+  }
+
+  /** `ah ask` thinking level → Grok model row, most preferred first. */
+  private static readonly MODE_MODELS: Record<string, string[]> = {
+    instant: ['Fast'],
+    think: ['Expert'],
+    xthink: ['Expert', 'Heavy'],
+    'deep-think': ['Heavy', 'Expert'],
+  };
+
+  /**
+   * Select the Grok model for an `ah ask` thinking level through the
+   * composer model menu ({@link grokModelMenuSelectors}). Never fails the
+   * request: a level whose model is missing or disabled falls back to the
+   * next one and is reported; no menu at all is reported and ignored.
+   *
+   * @returns a notice when the preferred model was not used, else null
+   */
+  async selectGrokMode(frame: Frame, level: string): Promise<CapabilityNotice | null> {
+    const wanted = GrokAdapter.MODE_MODELS[level] ?? [level];
+    const page = frame.page();
+    try {
+      const button = frame.locator(grokModelMenuSelectors.button).first();
+      await button.waitFor({ state: 'visible', timeout: 15000 });
+      await button.click();
+      await frame
+        .locator(grokModelMenuSelectors.row)
+        .first()
+        .waitFor({ state: 'visible', timeout: 5000 });
+    } catch {
+      await page.keyboard.press('Escape').catch(() => undefined);
+      return {
+        capability: level,
+        requested: wanted[0],
+        reason: 'not_offered',
+        message: `Grok model menu not found; answered with the current model`,
+      };
+    }
+    const rows = await frame.evaluate(
+      (sel: string) =>
+        (Array.from(document.querySelectorAll(sel)) as HTMLElement[])
+          .filter(el => el.getClientRects().length > 0)
+          .map(el => ({
+            label: (el.innerText || '').split('\n')[0].trim(),
+            checked: el.getAttribute('aria-checked') === 'true',
+            disabled:
+              el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('data-disabled'),
+          })),
+      grokModelMenuSelectors.row,
+    );
+    const choice = wanted.find(w => rows.some(r => r.label === w && !r.disabled));
+    if (choice) {
+      const row = rows.find(r => r.label === choice);
+      if (!row?.checked) {
+        await frame
+          .locator(grokModelMenuSelectors.row, { hasText: new RegExp(`^\\s*${choice}\\b`) })
+          .first()
+          .click()
+          .catch(() => undefined);
+      }
+    }
+    await page.keyboard.press('Escape').catch(() => undefined);
+    if (choice === wanted[0]) return null;
+    const missing = rows.find(r => r.label === wanted[0]);
+    return {
+      capability: level,
+      requested: wanted[0],
+      ...(choice ? { used: choice } : {}),
+      reason: missing?.disabled ? 'quota_exhausted' : 'not_offered',
+      message:
+        `Grok "${wanted[0]}" is ${missing?.disabled ? 'disabled right now' : 'not offered'} ` +
+        `(models: ${rows.map(r => r.label).join(', ')})` +
+        (choice ? `; used "${choice}"` : '; answered with the current model'),
+    };
   }
 
   // ============================================================================

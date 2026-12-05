@@ -56,12 +56,14 @@ the agent's prompt (outside any sandbox), either holds:
   `create_sub_session`, `ah review` reviewers, ah-lib fan-outs).
 
 Every sub-session launch records its parent in `parent_session_ids`, so the
-session tree and this decision come from the same fact. The launch exports the
-first of those parents to the agent as `AH_PARENT_SESSION_ID` — the session a
-blocker message names — and does **not** write the notification recipient
-(`AH_NOTIFY_SESSION_ID`), which keeps the value the launch inherited: a
-reviewer's parent is its review-run node, while its notifications belong to the
-agent that ran `ah review`
+session tree and this decision come from the same fact. The launch exports to
+the agent, as `AH_PARENT_SESSION_ID`, the session a blocker message names: the
+first of those parents, unless it is a review-run node, which no agent reads or
+answers; a reviewer's blockers go to the agent that ran `ah review`, its
+notification recipient, while `parent_session_ids` keeps the run node. The
+launch does **not** write the notification recipient (`AH_NOTIFY_SESSION_ID`),
+which keeps the value the launch inherited: a reviewer's parent is its review-run
+node, while its notifications belong to the agent that ran `ah review`
 ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The parent
 and the notification recipient are two variables"). "Is a sub-session" is a
 resolved launch fact, not task input; the fragment below is therefore selected
@@ -114,7 +116,10 @@ The shared `session-capabilities` fragment (included by every role) gains the
 parent side: read a launched session's result with `ah session report <id>`
 when its `session.finished` arrives; its `outcome:` line and verification are
 claims — check the commits and re-run what matters before relying on them;
-a launched session that raises a blocker is waiting for you. A launched
+an interactive launched session that raises a blocker is waiting for you, and
+your answer to its message resumes it; a `--print` session that hits a blocker
+ends with `outcome: blocked`, and you answer it once by resuming it with the
+help it names (`ah session resume <id>`, then `ah session prompt <id>`). A launched
 session that was stopped or interrupted arrives as its `session.finished`
 with that status, `stopped` or `interrupted`, never `cancelled`, and says it
 can be resumed with `ah session resume <id>` (the event's `status` and
@@ -165,7 +170,10 @@ with no follow-up command
   settlement reads only a regular file with one link, opened nonblocking and without following
   a final symlink, in an artifacts directory that is not a symlink, and keeps
   its **first** 200 lines / 16 KiB (the `outcome:` line leads; the final-message
-  fallback keeps its last ones instead). An empty file is absent.
+  fallback keeps its last ones instead). An empty file is absent, and so is a
+  file last written before the settling execution's latest start: a resumed
+  execution that did not rewrite the report has none of its own, and an earlier
+  execution's `outcome:` is never published as its result.
 - **Agent Harbor checks what it can.** At settle, AH compares the claim with
   what it can observe and annotates the report, never silently overriding the
   agent: uncommitted changes left in the session's working copy ("outcome says

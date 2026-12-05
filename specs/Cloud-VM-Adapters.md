@@ -76,8 +76,8 @@ A REST task launched in a cloud VM from its image sends the guest only the
 session's own LLM provider key (the task's `llmProvider` key), mapped to the
 agent's variables by the task executor's existing credential mapping. It
 never sends the operator's own account files, the operator's own keys, or
-the operator's Extras entitlement. When the session's agent needs a
-credential that cannot be carried this way, or the task requests Extras,
+the operator's Extensions entitlement. When the session's agent needs a
+credential that cannot be carried this way, or the task requests Extensions,
 the launch is refused before anything is booted (no `RunInstances`), with a
 diagnostic that names what is missing.
 _Why:_ credential privacy: a REST caller's session must not receive the
@@ -87,10 +87,10 @@ _Observed:_ `e2e_nsp10_cloud_route_sends_only_the_session_provider_key` and
 `e2e_nsp10_cloud_route_refuses_credentials_it_cannot_carry_before_boot`
 (`crates/ah-cli/tests/nsp10_cloud_image_route.rs`): the session's key
 arrives in the agent run the enrolled guest receives, and no byte of a
-planted operator account file, exported key or Extras entitlement token
+planted operator account file, exported key or Extensions entitlement token
 appears in any request EC2 received, in the decoded user data or in the
 guest's request; a Claude session without a provider of its own, and a task
-that requests Extras, are refused with zero EC2 requests and a diagnostic.
+that requests Extensions, are refused with zero EC2 requests and a diagnostic.
 
 ### CVA-AREQ3: A session whose image is absent falls back to the plain base image and a bundle
 
@@ -436,6 +436,38 @@ valid and fails the request once they are not. Long-lived keys (no
 expiry) are not re-resolved. Re-resolution never changes the region the
 first resolution settled on.
 
+#### Minted sessions (`credential.source`)
+
+The chain above is what the adapter uses, unchanged, when the host
+configuration has no `[cloud.aws.credential]` table and the vault holds no
+`aws-provisioner` credential (logged as `legacy-ambient (not
+contract-conformant)`), or when `credential.source` is `auto`, `env`, `file`
+or `imds`. With no table and that credential in the vault, the contract's
+default `vault-static-key` is used instead (the compatibility rule of
+`credential.source`, in the contract's "Configuration"). The five
+sources of the AWS account contract (`vault-static-key`, `roles-anywhere`,
+`profile`, `web-identity`, `ambient`) instead mint a **one-hour STS session
+named after the launch, narrowed by a session policy to the launch's run tag**,
+on the first request and again before it expires, and sign every EC2 call
+with it. Their parameters, exchanges and the vault credential they read are
+in [Cloud-VM-AWS-Account-Contract.md § Credential
+details](Cloud-VM-AWS-Account-Contract.md#credential-details). The
+`profile` source is the profile chain above, with its section rule (`[name]`
+in the credentials file, `[profile name]` in the config file); the shared
+helper `creds::read_profile_section` applies the same rule for other
+callers.
+
+An adapter on a minted session also puts the contract's tags (`ah:managed`,
+`ah:run`, `ah:session`, `ah:deadline`, `ah:owner`; AWC-AREQ4) on everything
+it creates, in the create call itself: the instance, its volumes and network
+interface in `RunInstances`, an image and its snapshots in `CreateImage`. The
+deadline is the session's lifetime deadline clamped to the request time plus
+`limits.max_deadline` (`[cloud.aws.limits]`; with none, that cap itself),
+and only a deadline a caller explicitly requests beyond the cap is
+refused before any AWS call
+([Cloud-VM-AWS-Account-Contract.md § Tags and the
+deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+
 ### Request signing
 
 Every request is signed with Signature Version 4
@@ -612,7 +644,7 @@ guest's QUIC connection, never in `UserData`, which any process in the
 instance can read from the instance metadata service. A key read back after
 a server restart is taken from the session's vault, as on a relaunch. The
 operator's environment is never consulted, no `credential_files` are sent,
-and no Extras are materialized or entitled for the guest. The launch is
+and no Extensions are materialized or entitled for the guest. The launch is
 refused before the backend asks the cloud launcher for anything when:
 
 - the agent needs a credential (the agents `ah agent start` refuses to
@@ -622,10 +654,10 @@ refused before the backend asks the cloud launcher for anything when:
   host it resolves to the operator's own key);
 - the session's key is not in memory and the vault cannot give it;
 - the agent takes its key or endpoint only on the command line
-  (`--llm-api-key`, or the `--llm-api` endpoint of Muse and Cursor CLI),
+  (`--llm-api-key`, or the `--llm-api` endpoint of Muse, Cursor CLI and MiniMax Code),
   which a VM session launch does not carry, or reads no provider endpoint or
   key at all (`agy`, which uses its own login);
-- the task requests Extras.
+- the task requests Extensions.
 
 Each refusal fails the session with a diagnostic naming what is missing.
 Not carried yet: per-session launch options (the instance is shaped by

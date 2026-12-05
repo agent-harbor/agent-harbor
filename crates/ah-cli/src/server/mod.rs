@@ -98,6 +98,11 @@ pub mod show_launcher;
 pub mod backup_database;
 pub mod backup_history_database;
 pub mod bootstrap_token;
+pub mod encrypt_database;
+pub mod export_key;
+pub mod first_start;
+pub mod healthcheck;
+pub mod import_census;
 pub mod tls_internal;
 
 use anyhow::Result;
@@ -263,6 +268,23 @@ pub enum ServerCommands {
     /// under the same daemon key (the fleet hub's snapshot unit runs it).
     #[command(name = "backup-database")]
     BackupDatabase(backup_database::BackupDatabaseArgs),
+    /// Count the imported sessions in `daemon.sqlite` per origin and agent
+    /// (FSA8's server census), opening the file read-only and keyed as
+    /// `backup-database` does. Changes nothing.
+    #[command(name = "import-census")]
+    ImportCensus(import_census::ImportCensusArgs),
+    /// Convert an existing plaintext `daemon.sqlite` to encryption at rest
+    /// under the daemon key: the gated, operator-run step (no start converts
+    /// a database). Needs a new backup path, a key escrow outside the
+    /// database's directory, and the server stopped.
+    #[command(name = "encrypt-database")]
+    EncryptDatabase(encrypt_database::EncryptDatabaseArgs),
+    /// Write the daemon key age-encrypted to the given recipients, with its
+    /// fingerprint beside it: the escrow a workstation commits to the infra
+    /// repository as an agenix secret before `encrypt-database
+    /// --key-escrow-declared` (SDS-AREQ15).
+    #[command(name = "export-key")]
+    ExportKey(export_key::ExportKeyArgs),
     /// Write an online, consistent copy of a hub's `history.sqlite` with
     /// `VACUUM INTO`, encrypted under the same history key, derived from the
     /// master key file given with `--key-file` (read only; never printed).
@@ -281,6 +303,11 @@ pub enum ServerCommands {
     #[cfg(unix)]
     #[command(name = "hub-select", hide = true)]
     HubSelect(hub_select::HubSelectArgs),
+    /// The probe of the hub's container image: `GET /api/v1/healthz` on the
+    /// local listener, verified against the hub's internal root; exit 0 only
+    /// when healthy. NOT user-facing.
+    #[command(name = "healthcheck", hide = true)]
+    Healthcheck(healthcheck::HealthcheckArgs),
 }
 
 impl ServerArgs {
@@ -356,10 +383,14 @@ impl ServerArgs {
             Some(ServerCommands::Maintenance(args)) => args.run().await,
             Some(ServerCommands::BootstrapToken(args)) => args.run().await,
             Some(ServerCommands::BackupDatabase(args)) => args.run().await,
+            Some(ServerCommands::ImportCensus(args)) => args.run().await,
+            Some(ServerCommands::EncryptDatabase(args)) => args.run().await,
+            Some(ServerCommands::ExportKey(args)) => args.run().await,
             Some(ServerCommands::BackupHistoryDatabase(args)) => args.run().await,
             Some(ServerCommands::TlsInternal(args)) => args.run().await,
             #[cfg(unix)]
             Some(ServerCommands::HubSelect(args)) => args.run().await,
+            Some(ServerCommands::Healthcheck(args)) => args.run().await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
@@ -379,9 +410,6 @@ async fn run_server_start(
     mut args: AccessPointArgs,
     config: &crate::config::ConfigResult,
 ) -> Result<()> {
-    // The server's heap bound (`ah_rest_server::allocator`): set before the
-    // server's own blocking threads start allocating.
-    ah_rest_server::allocator::bound_malloc_arenas();
     // A start an `ah` command asked launchd for (DMI-AREQ1 decision D6,
     // `crate::daemon::launchd_start`): it runs whatever the run-at-startup
     // setting says, and a hand-over takes over the daemon the request names
@@ -437,6 +465,20 @@ async fn run_server_start(
             let _ = writeln!(std::io::stderr(), "{note}");
         }
         return Ok(());
+    }
+    // Under a unit with `Delegate=yes` (the packaged per-user service), the
+    // daemon moves into the unit's `daemon` leaf, so the unit holds no
+    // process and a runner it forks can make its session cgroups beside it
+    // (`ah_proc_contain::linux::delegation`, Agent Session Supervision §5).
+    #[cfg(target_os = "linux")]
+    match ah_proc_contain::linux::delegation::enter_daemon_leaf(
+        &ah_proc_contain::linux::delegation::SystemctlDelegation,
+    ) {
+        Ok(Some(leaf)) => {
+            tracing::info!(leaf = %leaf.display(), "the daemon entered its cgroup leaf")
+        }
+        Ok(None) => {}
+        Err(reason) => tracing::warn!(%reason, "the daemon could not enter its cgroup leaf"),
     }
     let at_startup = args.at_startup;
     let result = apply_server_start_defaults(with_server_config(args, config)).run().await;

@@ -273,16 +273,23 @@ describe('LiveStore', () => {
 
 **Example**: Testing activity row formatting
 
+Events in tests have the shape the server sends: the `SessionEvent` wire
+contract (`crates/ah-rest-api-contract/src/types.rs`, serialized with a
+snake_case `type` tag: `thought`, `tool_use`, `tool_result`, …). A test that
+builds a client-side name the server never sends proves nothing about real
+sessions. Prefer replaying recorded wire events, as
+`activity-feed-recordings.test.tsx` does.
+
 ```typescript
 import { describe, it, expect } from 'vitest';
 import { applyEventToActivity, formatActivityRow } from '../types';
 
 describe('Activity Row Formatting', () => {
-  it('formats thinking event', () => {
+  it('formats thought event', () => {
     const activity = { rows: [] };
     const event = {
-      type: 'thinking',
-      data: { text: 'Analyzing the problem...' },
+      type: 'thought',
+      thought: 'Analyzing the problem...',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -291,11 +298,12 @@ describe('Activity Row Formatting', () => {
     expect(formatted).toBe('Thoughts: Analyzing the problem...');
   });
 
-  it('formats tool execution event', () => {
+  it('formats tool use event', () => {
     const activity = { rows: [] };
     const event = {
-      type: 'tool_execution',
-      data: { tool: 'Bash', status: 'start' },
+      type: 'tool_use',
+      tool_name: 'Bash',
+      tool_args: '{"command":"ls"}',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -309,8 +317,9 @@ describe('Activity Row Formatting', () => {
       rows: [{ type: 'tool', tool: 'Bash', lastLine: 'Running...' }],
     };
     const event = {
-      type: 'tool_execution',
-      data: { tool: 'Bash', status: 'last_line', lastLine: 'Complete!' },
+      type: 'tool_result',
+      tool_name: 'Bash',
+      tool_output: 'Complete!',
     };
 
     const updated = applyEventToActivity(activity, event);
@@ -385,14 +394,14 @@ describe('SSE Streaming Integration', () => {
 
     // Emit SSE event
     sseManager.emit('session1', {
-      type: 'thinking',
-      data: { text: 'Processing...' },
+      type: 'thought',
+      thought: 'Processing...',
     });
 
     // Activity rows should be updated
     const storedSession = store.getSession('session1');
     expect(storedSession?.activity.rows).toHaveLength(1);
-    expect(storedSession?.activity.rows[0].type).toBe('thinking');
+    expect(storedSession?.activity.rows[0].type).toBe('thought');
   });
 
   it('reconnects with exponential backoff', async () => {
@@ -511,9 +520,8 @@ timeline:
   - at: 2s
     event: sse_event
     session_id: 'session-123'
-    type: thinking
-    data:
-      text: "I'll create a Python hello world program"
+    type: thought
+    thought: "I'll create a Python hello world program"
 
   - at: 3s
     assertion:
@@ -522,8 +530,8 @@ timeline:
 
   - at: 3s
     assertion:
-      description: 'Activity row shows thinking'
-      check: sessions[0].activity.rows[0].type == "thinking"
+      description: 'Activity row shows the thought'
+      check: sessions[0].activity.rows[0].type == "thought"
 ```
 
 **Key Principles**:
@@ -730,74 +738,90 @@ test.describe('Performance', () => {
       latency: 150, // 150ms RTT
     });
 
-    // Measure TTI
+    // TTI: elapsed time from navigation start until the page accepts input.
+    // performance.now() counts from the navigation's time origin, so the value
+    // read once the draft box has taken a keystroke is that interval.
     await page.goto('/');
-
-    const tti = await page.evaluate(() => {
-      return new Promise(resolve => {
-        new PerformanceObserver(list => {
-          const entries = list.getEntries();
-          const tti = entries.find(e => e.name === 'tti');
-          if (tti) resolve(tti.startTime);
-        }).observe({ entryTypes: ['measure'] });
-
-        // Trigger TTI calculation
-        performance.measure('tti', 'navigationStart');
-      });
-    });
+    await page.locator('[data-testid="draft-textarea"]').fill('x');
+    const tti = await page.evaluate(() => performance.now());
 
     expect(tti).toBeLessThan(2000); // < 2s
   });
 
   test('SSE latency under 300ms', async ({ page }) => {
-    await page.goto('/');
-
-    // Create task to trigger SSE
-    await page.fill('[data-testid="draft-textarea"]', 'Test');
-    await page.click('[data-testid="go-button"]');
-
-    // Measure time from SSE event to DOM update
-    const latency = await page.evaluate(() => {
-      return new Promise(resolve => {
-        const startTime = Date.now();
-
-        const observer = new MutationObserver(() => {
-          const endTime = Date.now();
-          resolve(endTime - startTime);
-          observer.disconnect();
-        });
-
-        observer.observe(document.querySelector('[data-testid="activity-rows"]')!, {
-          childList: true,
-        });
-      });
+    // Record when the browser receives each SSE message, before the app sees it
+    await page.addInitScript(() => {
+      const received = ((window as any).__sseReceived = new Map<string, number>());
+      const Original = window.EventSource;
+      window.EventSource = class extends Original {
+        constructor(url: string | URL, init?: EventSourceInit) {
+          super(url, init);
+          this.addEventListener('message', e => {
+            const marker = /latency-marker-\d+/.exec((e as MessageEvent).data)?.[0];
+            if (marker && !received.has(marker)) received.set(marker, performance.now());
+          });
+        }
+      };
     });
+    await page.goto(`/tasks/${sessionId}`);
 
-    expect(latency).toBeLessThan(300); // < 300ms
+    // Wait for the row that carries this event's marker, timed on the same clock
+    const marker = `latency-marker-${Date.now()}`;
+    const rendered = page.evaluate(
+      m =>
+        new Promise<number>(resolve => {
+          const observer = new MutationObserver(() => {
+            if (document.body.innerText.includes(m)) {
+              observer.disconnect();
+              resolve(performance.now());
+            }
+          });
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+        }),
+      marker,
+    );
+    await mock.pushEvents(sessionId, [{ type: 'thought', thought: marker }]);
+    const renderedAt = await rendered;
+    const receivedAt = await page.evaluate(m => (window as any).__sseReceived.get(m), marker);
+
+    expect(receivedAt).toBeDefined(); // the event came over SSE, not some other path
+    expect(renderedAt - receivedAt).toBeLessThan(300); // receipt to rendered row < 300ms
   });
 
   test('memory usage stable during SSE streaming', async ({ page, context }) => {
-    await page.goto('/');
-
+    await page.goto(`/tasks/${sessionId}`);
     const client = await context.newCDPSession(page);
+    const heapMB = async () => {
+      await client.send('HeapProfiler.collectGarbage');
+      const { metrics } = await client.send('Performance.getMetrics');
+      return metrics.find(m => m.name === 'JSHeapUsedSize')!.value / 1024 / 1024;
+    };
+    await client.send('Performance.enable');
 
-    // Measure initial memory
-    const before = await client.send('Performance.getMetrics');
-    const initialHeap = before.metrics.find(m => m.name === 'JSHeapUsedSize')!.value;
+    const before = await heapMB();
 
-    // Stream events for 10 seconds
-    await page.waitForTimeout(10000);
+    // A stated workload: 1,000 events, all of which must render
+    const events = Array.from({ length: 1000 }, (_, i) => ({
+      type: 'thought',
+      thought: `stream-load ${i}`,
+    }));
+    await mock.pushEvents(sessionId, events);
+    await expect(page.getByText('stream-load 999')).toBeVisible();
 
-    // Measure final memory
-    const after = await client.send('Performance.getMetrics');
-    const finalHeap = after.metrics.find(m => m.name === 'JSHeapUsedSize')!.value;
+    // Leave the page so its stream is torn down, then measure what remains
+    await page.goto('/');
+    const after = await heapMB();
 
-    // Should not leak > 10MB
-    const leakMB = (finalHeap - initialHeap) / 1024 / 1024;
-    expect(leakMB).toBeLessThan(10);
+    expect(after - before).toBeLessThan(10); // < 10 MB retained
   });
 });
 ```
+
+In these examples `mock` is the suite's mock-server `TestContext`
+(`webui/e2e-tests/test-helpers/mock-server.ts`) and `sessionId` a session it
+seeded. Each measurement is the interval its name claims: navigation start to
+input accepted, SSE receipt of one identified event to its rendered row, and
+memory retained after a known number of events and the stream's teardown.
 
 **Key Principles**:
 

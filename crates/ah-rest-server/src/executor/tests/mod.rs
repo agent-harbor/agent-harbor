@@ -716,6 +716,61 @@ async fn concurrent_resumed_launch_admission_cannot_orphan_a_runtime() -> anyhow
     Ok(())
 }
 
+/// Note 764, finding (2): after a session's one-turn launch exits, the
+/// executor keeps it in `running_tasks` until its once-a-second sweep
+/// (`cleanup_completed_tasks`) joins and removes it, while the session
+/// already reads `completed`. A follow-up prompt's resume in that window was
+/// refused as "already-running". A finished launch now holds the resume only
+/// until the sweep removes it; a launch that still runs is still refused
+/// (control).
+///
+/// @tag ah-rest-server executor
+/// @spec specs/REST-Service/API.md#send-prompt-to-existing-session
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_finished_launch_not_yet_swept_does_not_refuse_a_resume() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(db, store, None);
+    let session_id = "finding-2-finished-launch";
+
+    let finished = agent_task_fixture(async { AgentProcessOutcome::failure(None, "turn ended") });
+    let _ = finished.clone().await;
+    assert!(
+        finished.is_finished(),
+        "vacuity guard: the launch has finished"
+    );
+    executor.running_tasks.write().await.insert(session_id.to_string(), finished);
+    // The sweep removes it a moment later, as `cleanup_completed_tasks` does.
+    let tasks = Arc::clone(&executor.running_tasks);
+    let sweep = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tasks.write().await.remove(session_id);
+    });
+    let reservation = executor.reserve_resumed_task(session_id).await;
+    sweep.await?;
+    if let Err(error) = &reservation {
+        panic!("a finished launch refused the resume: {error:#}");
+    }
+    drop(reservation);
+
+    executor.running_tasks.write().await.insert(
+        session_id.to_string(),
+        agent_task_fixture(async { std::future::pending::<AgentProcessOutcome>().await }),
+    );
+    let running = executor
+        .reserve_resumed_task(session_id)
+        .await
+        .expect_err("control: a launch that still runs refuses the resume");
+    assert!(
+        running.to_string().contains("already-running"),
+        "{running:#}"
+    );
+    let handle = executor.running_tasks.write().await.remove(session_id).expect("test runtime");
+    handle.abort();
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn duplicate_resume_recipe_is_rejected_before_workspace_allocation() -> anyhow::Result<()> {
@@ -2194,6 +2249,9 @@ mod credential_transport;
 // Unix or Linux, so on Windows the module would hold only unused fixtures.
 #[cfg(unix)]
 mod managed_launch;
+// The settlement of a supervised session's launcher exit (Agent Session
+// Supervision SS-15, `executor/tests/supervised_settlement.rs`).
+mod supervised_settlement;
 
 #[test]
 #[serial_test::parallel(env)]
@@ -2284,7 +2342,7 @@ async fn recorder_session_events_are_persisted_and_broadcast() -> anyhow::Result
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2415,7 +2473,7 @@ async fn test_ah_serve_emits_link_spans_for_agent_thought_text() -> anyhow::Resu
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2608,7 +2666,7 @@ async fn test_terminal_link_spans_emitted_for_webui_session() -> anyhow::Result<
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2810,7 +2868,7 @@ async fn recorder_register_runner_session_events_are_persisted() -> anyhow::Resu
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -2924,7 +2982,7 @@ async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -4577,7 +4635,7 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     );
     let mut expected_remove: Vec<String> =
         ah_otel::LAUNCHER_SCOPED_VARIABLES.iter().map(|name| name.to_string()).collect();
-    expected_remove.push(ah_extras::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
+    expected_remove.push(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV.to_string());
     assert_eq!(inputs.env_remove, expected_remove);
     Ok(())
 }
@@ -5172,9 +5230,9 @@ fn extension_mcp_home() -> tempfile::TempDir {
 
 fn extension_request(name: &str) -> CreateTaskRequest {
     let mut request = make_request();
-    request.extras = Some(ah_rest_api_contract::ExtrasRequest {
-        with: vec![ah_rest_api_contract::ExtrasWithEntry::name(name)],
-        ..ah_rest_api_contract::ExtrasRequest::default()
+    request.extensions = Some(ah_rest_api_contract::ExtensionsRequest {
+        with: vec![ah_rest_api_contract::ExtensionsWithEntry::name(name)],
+        ..ah_rest_api_contract::ExtensionsRequest::default()
     });
     request
 }
@@ -5285,8 +5343,8 @@ async fn a_relaunch_after_a_server_restart_keeps_the_extensions_mcp_servers() ->
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
     assert!(
         matches!(
-            store.get_session(&id).await?.expect("session").extras_request,
-            Some(crate::models::StoredExtrasRequest::Request { .. })
+            store.get_session(&id).await?.expect("session").extensions_request,
+            Some(crate::models::StoredExtensionsRequest::Request { .. })
         ),
         "the request was read back from the stored record"
     );
@@ -5337,7 +5395,7 @@ async fn a_relaunch_without_its_extensions_is_refused() -> anyhow::Result<()> {
         .pop()
         .expect("session");
     let mut internal = store.get_session(&unreadable).await?.expect("session");
-    internal.extras_request = Some(crate::models::StoredExtrasRequest::Unreadable {
+    internal.extensions_request = Some(crate::models::StoredExtensionsRequest::Unreadable {
         error: "planted".to_string(),
     });
     store.update_session(&unreadable, &internal).await?;
@@ -5620,7 +5678,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None, // Uses default (native for API)
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -6656,6 +6714,7 @@ async fn direct_noninteractive_feedback_answer_is_consumed_by_pending_request() 
         .await?;
     let feedback = ah_local_db::FeedbackRequestStore::new(db.pool(), &tenant)
         .create(&ah_local_db::CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.clone(),
             feedback_type: ah_local_db::FeedbackType::Question,
             question: "Which database?".to_string(),
@@ -10183,7 +10242,7 @@ async fn e2e_rest_task_creation_with_starting_point() {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -10398,7 +10457,7 @@ fn m64_request_with_runtime(
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: vec![],
@@ -15470,7 +15529,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
             delivery: None,
             output: ah_rest_api_contract::OutputConfig::default(),
             task_executor: None,
-            extras: None,
+            extensions: None,
             manager: None,
             labels: HashMap::from([("role".to_string(), role.to_string())]),
             webhooks: vec![],
@@ -16603,6 +16662,76 @@ async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyho
     Ok(())
 }
 
+/// Spend Circuit-Breakers M5-4 (round G1): retiring the agent process of a
+/// session paused by budget asks its recorder to stop and retires the process
+/// this executor owns, as a rate-limit park does, but writes no status: the
+/// session stays `paused_by_budget`, so an approval resumes it through the
+/// dormant continuation. A second retirement finds no process to retire.
+///
+/// The real task-manager listener and recorder control connection; the agent
+/// task is a pending future standing in for the process this executor owns,
+/// as in `test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop`, which
+/// is this test's negative control for the status (a park writes `paused`).
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Spend-Circuit-Breakers.md#sessionstatuspausedbybudget
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_a_budget_retirement_keeps_the_pause() -> anyhow::Result<()> {
+    let (executor, store, session_id) =
+        create_executor_session_with_status(SessionStatus::PausedByBudget).await?;
+    let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+    let (started_tx, started_rx) = oneshot::channel();
+    let handle = agent_task_fixture(async move {
+        let _ = started_tx.send(());
+        std::future::pending::<AgentProcessOutcome>().await
+    });
+    started_rx.await?;
+    executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+    assert!(
+        executor.retire_agent_process(&session_id).await?,
+        "the executor owns the process"
+    );
+    assert_eq!(
+        read_signal(&mut recorder).await?,
+        libc::SIGTERM as u32,
+        "the recorder is asked to stop"
+    );
+    assert!(
+        !executor.running_tasks.read().await.contains_key(&session_id),
+        "the process is retired"
+    );
+    let status = store.get_session(&session_id).await?.expect("session").session.status;
+    assert_eq!(
+        status,
+        SessionStatus::PausedByBudget,
+        "the pause is kept: a retirement writes no status"
+    );
+    assert!(
+        !executor.retire_agent_process(&session_id).await?,
+        "nothing is left to retire"
+    );
+
+    // Negative control (round G1 review): a session an approval has resumed
+    // is `running` in its live process, which a retirement never ends.
+    let (executor, _store, running_id) =
+        create_executor_session_with_status(SessionStatus::Running).await?;
+    let handle = agent_task_fixture(std::future::pending::<AgentProcessOutcome>());
+    executor.running_tasks.write().await.insert(running_id.clone(), handle);
+    assert!(
+        !executor.retire_agent_process(&running_id).await?,
+        "a resumed session's process is not retired"
+    );
+    assert!(
+        executor.running_tasks.read().await.contains_key(&running_id),
+        "the resumed session keeps its process"
+    );
+    Ok(())
+}
+
 /// WA3 fail-open regression (`specs/Workspace-Repositories.md` §
 /// "Server-side preparation under the admitted contract"): a task's session
 /// is bound to its task — and so launches under the task's admitted
@@ -17482,6 +17611,75 @@ async fn automatic_selection_never_picks_a_cloud_vm_image() -> anyhow::Result<()
              {launch:?}"
         );
     }
+    std::fs::write(&log_path, log)?;
+    Ok(())
+}
+
+/// Department SaaS Connectors M7f S1: the route the pre-provisioning connector
+/// check assumes (`TaskExecutor::connector_check_route`). A session whose
+/// starting point resolves to an image artifact may be handed off by the image
+/// launch (a remote REST access point or a delegated VM), which does not
+/// deliver the Extension selection yet, so it counts as `MayHandOff`; a session
+/// of the same repository with no image (a repository branch) and one working
+/// in its contract-prepared view run on this server (`ThisServer`), where the
+/// launcher is handed the task's connectors and runs their patterns.
+/// Falsifying mutation: returning `ThisServer` for an image artifact turns the
+/// first assertion red.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn connector_check_route_counts_an_image_starting_point_as_a_hand_off() -> anyhow::Result<()>
+{
+    use crate::extensions_consume::ServerLaunchRoute;
+    let log_path =
+        m64_log_path("connector_check_route_counts_an_image_starting_point_as_a_hand_off")?;
+    let mut log = String::new();
+    let repo_url = "https://example.test/m7f-s1-route.git";
+    let commit = "abc123m7fs1route";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let tenant = TenantContext::default();
+    let store = StartingPointStore::new(db.pool(), &tenant);
+    let image = store
+        .record_layer4_branch_starting_point_artifact(&cloud_vm_image_params(
+            repo_url,
+            commit,
+            "clean",
+            "ami-0m7fs1route",
+            chrono::Utc::now(),
+        ))
+        .await?;
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&session_store), None);
+    let route = |selector: Option<String>, from_named_view: bool| {
+        let session_store = Arc::clone(&session_store);
+        let executor = &executor;
+        async move {
+            let ids = session_store
+                .create_session(&m64_request(repo_url, "main", commit, selector))
+                .await?;
+            let internal = session_store.get_session(&ids[0]).await?.expect("session exists");
+            anyhow::Ok(executor.connector_check_route(&internal.session, from_named_view).await)
+        }
+    };
+
+    let image_route = route(Some(image.id.clone()), false).await?;
+    log.push_str(&format!("image starting point: {image_route:?}\n"));
+    assert_eq!(
+        image_route,
+        ServerLaunchRoute::MayHandOff,
+        "an image starting point may be handed off"
+    );
+    // No automatic selector picks a cloud image (CVA-AREQ1), so the session
+    // resolves to its repository branch.
+    let branch_route = route(None, false).await?;
+    log.push_str(&format!("repository branch: {branch_route:?}\n"));
+    assert_eq!(branch_route, ServerLaunchRoute::ThisServer);
+    let prepared_route = route(Some(image.id.clone()), true).await?;
+    log.push_str(&format!("contract-prepared view: {prepared_route:?}\n"));
+    assert_eq!(
+        prepared_route,
+        ServerLaunchRoute::ThisServer,
+        "a contract-prepared view is launched as a repository branch"
+    );
     std::fs::write(&log_path, log)?;
     Ok(())
 }

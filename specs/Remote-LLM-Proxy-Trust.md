@@ -94,7 +94,7 @@ a LAN name, an overlay name, an address), and its CA permits all of them. A
 device accepts the CA when, beyond the fingerprint check:
 
 - it is a CA with a critical name-constraints extension that permits at least
-  one DNS subtree and no subtree of another kind;
+  one DNS subtree and no subtree of a kind other than DNS and iPAddress;
 - the host of the configured proxy URL is permitted: a DNS host equal to (or
   under) a permitted DNS subtree, an IP host as a single-address permitted
   iPAddress subtree;
@@ -299,8 +299,8 @@ verification.
   with no dialog, and reports a build that may not (Q108).
 - **The local proxy.** On macOS, when the device CA exists, `ah` reads its
   key with the Keychain's dialogs off (a launch shows no prompt) and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled pipe
+  that carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
   device CA when it permits every routed host, and otherwise warns, names
   the repair command and uses a per-session CA. When the key cannot be
   read, `ah` refuses the launch of an agent that verifies only against the
@@ -1054,7 +1054,7 @@ the Keychain on Linux; **nothing in it has run on a Mac yet** (see
 **The report.** On a fleet Mac, after a pin bump installed `ah` at a new
 `/nix/store` path (`…-agent-harbor-cli-0.6.16/bin/.ah-wrapped`), `ah health`
 reported "the key's Keychain access list is not this installation's" for
-the device CA, and every `ai --ah-lite -p hi <agent>` failed until the
+the device CA, and every host-home `ah <agent> -- -p hi` failed until the
 operator approved access at the Mac's screen: `claude`, `grok` and
 `opencode` ran until the caller's 300-second timeout, `codex` and `agy`
 exited `1`. Every Mac would break this way at every upgrade.
@@ -1229,36 +1229,28 @@ a Mac that runs the signed copy.** What changes:
 
 - **One reader: `ah`.** `ah` reads the device CA's key, with the dialogs
   off, and hands it to `llm-api-proxy raw-tls-mitm-launch` on a pre-filled
-  named pipe in the launch's output directory (`--device-ca-key-fifo`, the
-  mechanism of the relay's device token,
-  `crates/llm-api-proxy/src/secret_fifo.rs`). The proxy no longer opens the
-  Keychain for it. One approval of the new `ah` is then enough, where
+  pipe the proxy inherits (`--device-ca-key-fd`). The proxy no longer opens
+  the Keychain for it. One approval of the new `ah` is then enough, where
   before the proxy could never be approved at all.
 
   _The hand-off and what it exposes._ The command line carries only the
-  pipe's path, never the key. `ah` creates a fresh `0700` directory in the
-  launch's output directory and the pipe (`0600`) inside, writes one JSON
-  line (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and
-  keeps its own descriptor open so the line stays in the kernel's pipe
-  buffer; nothing is written to disk. The proxy refuses a path that is not
-  a FIFO, a FIFO or directory not owned by its user or with any group or
-  other permission bit, and a FIFO replaced between the check and the
-  open; it opens it with `O_NOFOLLOW`, unlinks it and its directory at
-  once, and reads the line within 10 seconds. Any refusal is the launch's
-  refusal (exit status 78), so `--device-ca-key-fifo` given by hand with
-  another path does nothing else. Between `ah` creating the pipe and the
-  proxy opening it, **another process of the same user can open the pipe
-  by name and read the key first**; the proxy then finds no key and
-  refuses the launch. This is the exposure of the relay's credential pipe,
-  accepted for the same reason: a same-user process can already drive `ah`
-  itself and read the key through it (`specs/Credential-Threat-Model.md`
-  T4b). Other users cannot reach the pipe. The key buffers of the pipe's
-  reader and of `ah`'s copy of the CA are zeroed when dropped; transient
-  copies inside the JSON encoder and decoder are not, and the proxy keeps
-  the key in memory for its lifetime in any case.
+  pipe's path, never the key. `ah` creat  _The hand-off._ RLP-AREQ3 rules out any path by which another process of
+  the user can obtain the key, so the key never travels on anything a name
+  can open. `ah` creates an anonymous pipe, writes one JSON line
+  (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and starts
+  the proxy with the pipe's read end as an inherited descriptor, named on
+  the command line by its number only; it closes the read end in its own
+  process and keeps the write end open until the proxy has read the line,
+  so the line stays in the kernel's pipe buffer and nothing is written to
+  disk. No other process holds the read end or can open it, so the key
+  reaches only the process `ah` started. The proxy refuses a descriptor
+  that is not a pipe, reads the line within 10 seconds and closes it; any
+  refusal is the launch's refusal (exit status 78). The key buffers of the
+  pipe's reader and of `ah`'s copy of the CA are zeroed when dropped;
+  transient copies inside the JSON encoder and decoder are not, and the
+  proxy keeps the key in memory for its lifetime in any case.
 
-- **Fail fast where it matters, say so everywhere.** When the device CA
-  exists but cannot be loaded (its key is refused without a dialog, is
+s refused without a dialog, is
   missing, or the directory is inconsistent), `ah` decides before the agent
   is prepared, in well under a second where the store answers at once and
   within the 10-second bound of a non-interactive keystore call otherwise:
@@ -1339,12 +1331,12 @@ the current build:
    password); choose "Always Allow". The command must exit `0`.
 6. Repeat step 3 for `claude`, `codex`, `grok` and `opencode`: no notice,
    no dialog; `ps` during a run shows `raw-tls-mitm-launch --device-ca-dir
-… --device-ca-key-fifo …`. `agy` is expected to get past the refusal and
+… --device-ca-key-fd …`. `agy` is expected to get past the refusal and
    then fail against the per-session CA (see "Known limits").
 7. Repeat step 1: the `partition_id` entry must now name the new `ah`'s
    cdhash (`codesign -dvvv "$(readlink -f "$(command -v ah)")"`, the
    `CDHash=` line).
-8. For the open question: run `ai --ah-lite -p hi claude` with
+8. For the open question: run a host-home `ah claude -- -p hi` with
    `AH_LOG_LEVEL=debug` right after a pin bump, before any approval, and
    keep its output, the daemon's log and whether a Keychain dialog appeared
    on the screen.
@@ -1525,8 +1517,8 @@ prints the plan without changing anything.
 
 **How a fleet Mac runs the signed `ah`.** By path, since the store output
 itself stays ad-hoc-signed: the fleet configuration puts
-`~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH` (what
-`ai --ah-lite` resolves `ah` from) and, under nix-darwin, sets
+`~/.local/share/agent-harbor/signed-cli/current/bin` first on `PATH` (where
+the fleet's launches resolve `ah` from) and, under nix-darwin, sets
 `services.agent-harbor.launchAgentAh` to `…/current/bin/ah` so the daemon
 is the signed build too, and runs `just sign-macos-cli` with the new output
 after each pin bump. That configuration lives in the operator's dotfiles,
@@ -1747,8 +1739,8 @@ the last, lowest-priority entry — it is never implicit.
 [§ CA trust and key custody](#-ca-trust-and-key-custody) already describes,
 unchanged: [`remote::state::CaStateDir`] generates, loads, checks and
 rotates it exactly as the fleet or device CA, through the same `CaKeyStore`
-trait (the OS secret store, the systemd credential, or the key-file
-fallback), keyed by its own SHA-256 fingerprint like any other CA under
+trait (the OS secret store or the key-file fallback; the systemd credential
+is the fleet CA's alone, Q62), keyed by its own SHA-256 fingerprint like any other CA under
 service `agent-harbor.llm-proxy-ca` — there is no second, parallel secret
 scheme. The one addition is
 [`CaStateDir::with_scoped_hosts`](../crates/llm-api-proxy/src/remote/state.rs):

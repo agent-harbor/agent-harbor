@@ -15,6 +15,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
+import { MOTION_EASE_OUT, MOTION_MS } from '@agent-harbor/webui-shared/lib/motion';
+
 const css = readFileSync(join(__dirname, '..', 'app.css'), 'utf8');
 
 /** The declarations of the first rule whose selector is exactly `selector`. */
@@ -82,6 +84,14 @@ describe('motion tokens (Design-System.md, "Motion")', () => {
     expect(declarations('.question-expand').get('transition')).toBe(
       'grid-template-rows var(--motion-duration-fast) var(--motion-ease-standard)',
     );
+  });
+
+  it("script-driven motion's constants are the tokens' (lib/motion.ts MOTION_MS, MOTION_EASE_OUT)", () => {
+    const root = declarations(':root');
+    for (const [step, ms] of Object.entries(MOTION_MS)) {
+      expect(root.get(`--motion-duration-${step}`)).toBe(`calc(${ms}ms * var(--motion-scale))`);
+    }
+    expect(root.get('--motion-ease-out')).toBe(MOTION_EASE_OUT);
   });
 
   it('no stylesheet reads prefers-reduced-motion itself: data-motion is the one switch', () => {

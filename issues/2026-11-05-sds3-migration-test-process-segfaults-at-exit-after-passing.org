@@ -67,6 +67,20 @@ says nothing about teardown, and nothing permits a crash at exit.
   2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org,
   2026-11-05-cargo-nextest-runs-on-the-host-abort-with-malloc-heap-corruption-blocking-baseline-attribution.org.
 
+* Seen again 2026-12-03 (nixos-ci-bare-002, =sds-blind-drop=)
+
+=ah-local-db::sds30_ranking_from_index the_title_weighs_more_than_the_body=,
+a test that opens one SQLCipher =history.sqlite= (=Fts5HistoryStore=),
+writes two chats and searches, printed =test ... ok= and then aborted:
+
+#+begin_example
+double free or corruption (fasttop)
+(test aborted with signal 6: SIGABRT)
+#+end_example
+
+Five further runs of the whole binary (8 tests each) passed, 40 of 40.
+Another test, another binary: the crash is not specific to =sds3_migration=.
+
 * Acceptance
 
 - Reproduce under a loop (for example 200 runs of the single test with and

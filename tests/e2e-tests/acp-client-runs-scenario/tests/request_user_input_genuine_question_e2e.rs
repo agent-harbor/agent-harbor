@@ -199,7 +199,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: ah_rest_api_contract::OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -262,6 +262,7 @@ async fn seed_session_and_feedback(
     let fstore = FeedbackRequestStore::new(db.pool(), &tenant);
     fstore
         .create(&CreateFeedbackRequestParams {
+            questions: None,
             task_id: session_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: PARKED_QUESTION.into(),

@@ -931,9 +931,55 @@ pub struct DashboardResponse {
     pub result_json: Vec<u8>,
 }
 
-/// M11 (AUL-AREQ2): server-pushed on a dashboard's registration connection:
-/// show `target_json` (a JSON [`crate::dashboard_wire::OpenTarget`], already
-/// validated by the daemon). `dashboard_id` names the registration it is for,
+/// Agent Session Supervision §3.2 (operator decision 2026-11-26): ask the
+/// daemon to launch a supervised session. The daemon commits the launch
+/// obligation, starts and owns the runner, and answers once the agent has a
+/// verified process identity. `control_command_id` is the caller's stable id of
+/// this launch across retries and reconnects, `payload_hash` is
+/// [`crate::supervised_launch_wire::payload_hash`] of `request_json`, a JSON
+/// [`crate::supervised_launch_wire::SupervisedLaunchRequest`]
+/// (Daemon-Hot-Upgrades.md § Control RPC). An older daemon cannot decode it and
+/// answers [`ERROR_KIND_DECODE`].
+///
+/// `Debug` is manual: the request holds the task's prompt.
+#[derive(Clone, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchSupervisedSessionRequest {
+    pub request_id: u64,
+    pub control_command_id: Vec<u8>,
+    pub payload_hash: Vec<u8>,
+    pub request_json: Vec<u8>,
+}
+
+impl std::fmt::Debug for LaunchSupervisedSessionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSupervisedSessionRequest")
+            .field("request_id", &self.request_id)
+            .field(
+                "control_command_id",
+                &String::from_utf8_lossy(&self.control_command_id),
+            )
+            .field("payload_hash", &String::from_utf8_lossy(&self.payload_hash))
+            .field(
+                "request_json",
+                &format_args!("[REDACTED; {} bytes]", self.request_json.len()),
+            )
+            .finish()
+    }
+}
+
+/// Reply to [`LaunchSupervisedSessionRequest`]: `result_json` is a JSON
+/// [`crate::supervised_launch_wire::SupervisedLaunchResult`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchSupervisedSessionResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+/// M11 (AUL-AREQ2) and M9e: server-pushed on a registration's connection:
+/// show `target_json`, already validated by the daemon. For a dashboard it is
+/// a JSON [`crate::dashboard_wire::OpenTarget`]; for a session viewer it is a
+/// JSON [`crate::dashboard_wire::ViewerIntent`]. `dashboard_id` names the
+/// registration (dashboard or viewer) it is for,
 /// so a dashboard that registered again after a daemon restart can tell a
 /// stale push from a current one. Not a reply to any request.
 ///
@@ -1039,6 +1085,8 @@ pub enum ControlRequest {
     Dashboard(DashboardRequest),
     // RA-M1b S2: a wrapper's session-registry write. Appended.
     SessionWrite(SessionWriteWireRequest),
+    // Agent Session Supervision §3.2: a supervised launch. Appended.
+    LaunchSupervisedSession(LaunchSupervisedSessionRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -1106,6 +1154,9 @@ pub enum ControlResponse {
     DashboardPush(DashboardPush),
     /// RA-M1b S2: the reply to `SessionWrite`. Appended.
     SessionWrite(SessionWriteWireResponse),
+    // Agent Session Supervision §3.2: the reply to `LaunchSupervisedSession`.
+    // Appended.
+    LaunchSupervisedSession(LaunchSupervisedSessionResponse),
 }
 
 impl ControlRequest {
@@ -1150,6 +1201,7 @@ impl ControlRequest {
             ControlRequest::MintBrowserSession(r) => r.request_id,
             ControlRequest::Dashboard(r) => r.request_id,
             ControlRequest::SessionWrite(r) => r.request_id,
+            ControlRequest::LaunchSupervisedSession(r) => r.request_id,
         }
     }
 
@@ -1357,6 +1409,41 @@ mod tests {
         let rendered = format!("{push:?}");
         assert!(!rendered.contains("secret-token"), "{rendered}");
         assert!(rendered.contains("d1"), "{rendered}");
+    }
+
+    /// §3.2: the supervised launch round-trips, is appended after every
+    /// earlier variant (so an older daemon cannot mistake it for another
+    /// request), and its `Debug` never renders the task (its prompt).
+    #[tokio::test]
+    async fn launch_supervised_session_round_trips_appended_and_redacted() {
+        let request = ControlRequest::LaunchSupervisedSession(LaunchSupervisedSessionRequest {
+            request_id: 61,
+            control_command_id: b"cli:abc".to_vec(),
+            payload_hash: b"sha256:00".to_vec(),
+            request_json: br#"{"task":{"prompt":"secret prompt"}}"#.to_vec(),
+        });
+        round_trip_request(request.clone()).await;
+        // The variant appended just before it: RA-M1b S2's session write.
+        let previous = ControlRequest::SessionWrite(SessionWriteWireRequest {
+            request_id: 1,
+            payload_json: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(request.as_ssz_bytes()[0], previous[0] + 1);
+        let rendered = format!("{request:?}");
+        assert!(!rendered.contains("secret prompt"), "{rendered}");
+        assert!(rendered.contains("cli:abc"), "{rendered}");
+        let reply = ControlResponse::LaunchSupervisedSession(LaunchSupervisedSessionResponse {
+            request_id: 61,
+            result_json: br#"{"Ok":{}}"#.to_vec(),
+        });
+        round_trip_response(reply.clone()).await;
+        let previous = ControlResponse::SessionWrite(SessionWriteWireResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes();
+        assert_eq!(reply.as_ssz_bytes()[0], previous[0] + 1);
     }
 
     #[tokio::test]

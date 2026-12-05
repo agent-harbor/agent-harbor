@@ -8,10 +8,10 @@
  * executor resolved for it (delivered as `SessionEvent::LinkSpans`), this
  * component renders the text with the linked ranges as buttons. Clicking a
  * unique link opens the file (via `onOpenFileLink`); an ambiguous link
- * (multiple candidate targets) opens a small popover to disambiguate. Text with
- * no target is rendered inert. The component performs NO path detection of its
- * own -- it only consumes the server-provided spans (see
- * `specs/Click-To-Open-File.md`).
+ * (multiple candidate targets) opens a small popover to disambiguate. A web
+ * address (`urls`) opens in a new tab. Text with no target is rendered inert.
+ * The component performs NO path detection of its own -- it only consumes the
+ * spans it is given (see `specs/Click-To-Open-File.md`).
  */
 
 import { Present } from '../common/Present';
@@ -19,7 +19,7 @@ import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import type { LinkSpan, LinkTarget } from '../../lib/hit-test.js';
 import { spanResolution } from '../../lib/hit-test.js';
-import { linkifyActivityText } from '../../lib/linkify.js';
+import { linkifyActivityText, type UrlSpan } from '../../lib/linkify.js';
 
 /** Handler invoked when the user opens a resolved file link. */
 export type OpenFileLinkHandler = (target: LinkTarget) => void;
@@ -29,6 +29,8 @@ export interface LinkifiedTextProps {
   text: string;
   /** Activity link spans resolved for this text. */
   spans?: LinkSpan[];
+  /** Web addresses in this text; each opens in a new tab. */
+  urls?: readonly UrlSpan[];
   /** Invoked with the chosen target when a link is opened. */
   onOpenFileLink?: OpenFileLinkHandler;
   /** Optional class applied to the wrapping element. */
@@ -83,7 +85,7 @@ function FileLink(props: {
         class={`
           cursor-pointer break-all rounded-sm px-0.5 font-medium text-brand underline
           decoration-brand/40 underline-offset-2
-          hover:decoration-brand focus:outline-none focus-visible:ring-1 focus-visible:ring-brand/60
+          hover:decoration-brand focus:outline-none focus-ring
         `}
         data-testid="activity-file-link"
         data-file-path={props.span.targets[0]?.path ?? ''}
@@ -139,17 +141,48 @@ function FileLink(props: {
 }
 
 /**
+ * A web address. It opens in a new tab without giving the opened page a handle
+ * on this one (`noopener`) or the page's address (`noreferrer`):
+ * https://html.spec.whatwg.org/multipage/links.html#link-type-noopener
+ */
+function UrlLink(props: { url: string; text: string }): JSX.Element {
+  return (
+    <a
+      href={props.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      class={`
+        break-all rounded-sm px-0.5 font-medium text-brand underline decoration-brand/40
+        underline-offset-2
+        hover:decoration-brand focus:outline-none focus-ring
+      `}
+      data-testid="activity-url-link"
+      title={`Open ${props.url} in a new tab`}
+    >
+      {props.text}
+    </a>
+  );
+}
+
+/**
  * Renders `text` with the linked ranges from `spans` as clickable file links.
  * When there are no linkable spans the text renders verbatim.
  */
 export function LinkifiedText(props: LinkifiedTextProps): JSX.Element {
-  const segments = () => linkifyActivityText(props.text, props.spans ?? []);
+  const segments = () => linkifyActivityText(props.text, props.spans ?? [], props.urls ?? []);
 
   return (
     <span class={props.class} data-testid="linkified-text">
       <For each={segments()}>
         {segment => (
-          <Present when={segment.span} fallback={<span>{segment.text}</span>}>
+          <Present
+            when={segment.span}
+            fallback={
+              <Present when={segment.url} fallback={<span>{segment.text}</span>}>
+                {url => <UrlLink url={url()} text={segment.text} />}
+              </Present>
+            }
+          >
             {span => (
               <FileLink
                 span={span()}

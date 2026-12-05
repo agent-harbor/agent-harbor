@@ -1,0 +1,57 @@
+#+TITLE: A stackable-hooks library loaded with dlopen is not pinned, so dlclose would leave dangling hook nodes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: crates/stackable-hooks/src (library constructors, registration); crates/stackable-hooks/DESIGN.md § Library lifetime
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  Registration links a library's static hook and propagation nodes into
+  canonical registries owned by the first-loaded library, and readers walk
+  them without a lock; nothing unregisters them. No code under
+  crates/stackable-hooks/src pins a participating library (no RTLD_NODELETE).
+  Libraries loaded through LD_PRELOAD or DYLD_INSERT_LIBRARIES, the deployed
+  path, are never unloaded, so the hazard is limited to a participant loaded
+  with dlopen and later dlclose'd: its nodes and cached function pointers
+  would dangle.
+
+* Expected
+
+  crates/stackable-hooks/DESIGN.md § Library lifetime: a participating library
+  stays loaded until the process exits; a dlopen'd participant reopens itself
+  with RTLD_NOLOAD | RTLD_NODELETE in its constructor before registering
+  anything.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader held the finding in part and below the bar (no
+  unloading path in use). The design was changed in 6202066f1 (branch
+  campaign/spec-review-d032), which also removed the "resilient to libraries
+  loading/unloading" claim.
+
+  #+begin_example
+  $ git grep -n RTLD_NODELETE 1a3df2db91e3 -- crates/stackable-hooks/src | wc -l
+  0
+  #+end_example
+
+* Related
+
+  - none found.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix is a C test in the crate's test support (as
+  constructor_thread_close_main.c is): dlopen a test hook library that
+  registers a hook, dlclose it, then call the hooked function and walk the
+  propagation registry → no crash, and dlopen(RTLD_NOLOAD) still finds the
+  library. Control: a library built without registration unloads normally.
+  Linux and macOS.

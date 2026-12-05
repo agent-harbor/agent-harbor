@@ -8,22 +8,22 @@
 //!
 //! A view describes its row as a [`StatusRow`]: its widgets in template order
 //! in up to three groups, split by the template's `{spacer}`s (§ Layout,
-//! SVSB-AREQ14): the global shortcuts left-aligned, the indicators centred in
-//! the free room, the contextual shortcuts right-aligned; and the gutter its
-//! agent uses ([`resolve_status_row_gutter`], § Gutters). A template with one
-//! `{spacer}` keeps the two-group layout. [`render_status_row`] lays it out at
+//! SVSB-AREQ14): with the default templates' one spacer, the leader caption
+//! and the shortcuts left-aligned and the indicators right-aligned; with two,
+//! a centre group centred in the free room between them; and the gutter its
+//! agent uses ([`resolve_status_row_gutter`], § Gutters). [`render_status_row`] lays it out at
 //! the row's width, shortening labels and then giving up whole widgets in the
 //! order of § "When the row is too narrow" ([`narrowing_steps`]: the
-//! shortcut widgets by tier, the indicators in their order), so no label is
-//! ever cut mid-word. Native live recorder of a Claude Code session:
+//! shortening steps, then whole widgets by priority, SVSB-AREQ15), so no
+//! label is ever cut mid-word. Native live recorder of a Claude Code session:
 //!
 //! ```text
-//!   🔔 3 • Alt+] Next in inbox • n New conversation • ? All shortcuts      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented      Ctrl+6 then key
+//!   Ctrl+6 then key  n New conversation • ? All shortcuts • 🔔 3 • Alt+] Next in inbox      Opus 4.7 • $3.12 • 34% ctx • 0 halts prevented
 //! ```
 //!
 //! Each shortcut widget shows the keys that run its command from the user's
 //! bindings: a command behind the leader only its post-leader key, a key that
-//! needs no leader whole; the leader caption at the right end says the
+//! needs no leader whole; the leader caption at the left end says the
 //! post-leader keys follow the leader ([`StatusShortcuts`]).
 //!
 //! View-specific overlays that replace the row (the native exit-confirmation
@@ -47,6 +47,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::theme::Theme;
 use crate::view_model::context_breakdown::CostSegment;
 use crate::view_model::session_indicators::SessionIndicatorsViewModel;
+use crate::workspace_tools::WorkspaceTool;
 
 /// The gutter of a session whose agent is not in [`STATUS_ROW_INSETS`], and
 /// of the Agent Activity view and structured sessions
@@ -102,6 +103,20 @@ pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
         .unwrap_or(DEFAULT_STATUS_ROW_INSET)
 }
 
+/// The status-row facts `agent`'s own screen shows at `version`, from the
+/// capability model's record (`specs/Agent-Capability-Model.md` ACM-AREQ2):
+/// the widgets the native views hide (SVSB-AREQ16). Empty for an unknown
+/// agent, an agent with no record, or a version no record covers: with no
+/// record, nothing is hidden.
+pub fn agent_screen_facts(
+    agent: Option<AgentSoftware>,
+    version: Option<&str>,
+) -> &'static [ah_scenario_format::agent_question::ScreenFact] {
+    agent
+        .and_then(|agent| ah_scenario_format::agent_question::screen_facts(agent, version))
+        .unwrap_or_default()
+}
+
 /// Threshold-based color for the `N% ctx` figure, shared with the context
 /// breakdown's occupancy row:
 /// - `< 80%` → normal text; `80–94%` → warning; `>= 95%` → error.
@@ -155,8 +170,9 @@ pub enum WidgetKind {
     Shared,
     /// `N% ctx` (SVSB-AREQ3).
     Context,
-    /// `t Shell  g Changes  e Editor` (SVSB-AREQ13). A template may name it;
-    /// no view supplies the widget yet, so it takes no space.
+    /// `t Shell  g Changes  e Editor`, one chip per configured workspace
+    /// tool (SVSB-AREQ13, [`StatusWidget::tools`]); with no tool configured
+    /// the view supplies none and it takes no space.
     Tools,
     /// `<key> Switch to <destination> TUI` (SVSB-AREQ4).
     Switch,
@@ -224,25 +240,12 @@ impl WidgetKind {
         matches!(self, Self::Switch | Self::Acp | Self::Leader)
     }
 
-    /// The tier of a built-in shortcut widget (SVSB-AREQ14, § "When the row
-    /// is too narrow"): 1, essential (`inbox`, `next`); 2, primary (`help`,
-    /// `switch`, and the ACP label in its slot); 3, secondary (`new`,
-    /// `tools`, `leader`). `None` for an indicator.
-    pub fn default_tier(self) -> Option<u8> {
-        match self {
-            Self::Inbox | Self::Next => Some(1),
-            Self::Help | Self::Switch | Self::Acp => Some(2),
-            Self::New | Self::Tools | Self::Leader => Some(3),
-            Self::Model
-            | Self::Halts
-            | Self::Changes
-            | Self::Cost
-            | Self::CostRate
-            | Self::Runway
-            | Self::Shared
-            | Self::Context
-            | Self::Contributed => None,
-        }
+    /// The priority the widget has when its template entry writes none
+    /// (SVSB-AREQ15, the table of § "When the row is too narrow"; the one
+    /// table is `ah_config_types::status_bar_template::default_priority`).
+    pub fn default_priority(self) -> u8 {
+        use ah_config_types::status_bar_template::{CONTRIBUTED_PRIORITY, default_priority};
+        self.name().and_then(default_priority).unwrap_or(CONTRIBUTED_PRIORITY)
     }
 }
 
@@ -259,28 +262,37 @@ pub enum StatusView {
 }
 
 impl StatusView {
-    /// The view's default template (§ Layout, SVSB-AREQ14): the global
-    /// shortcuts, then the indicators in the WebUI's order (the model, spend:
-    /// the cost, its rate and the runway; context, halts prevented, changes
-    /// recorded), then the contextual shortcuts.
+    /// The view's default template (§ Layout, SVSB-AREQ14, the operator's
+    /// decision of 2026-12-02): the leader caption first, then the global
+    /// leader commands, the inbox widgets and the contextual shortcuts on the
+    /// left; one spacer; the indicators at the right edge in the WebUI's
+    /// order (the model, the spend: the cost and its rate; context, halts
+    /// prevented, changes recorded, the shared badge). No default names the
+    /// runway (SVSB-AREQ17). Every entry writes its default priority
+    /// (SVSB-AREQ15), so the row gives up widgets in the order it did before
+    /// the priorities: the contextual shortcuts first, then the global ones,
+    /// then the indicators, the inbox widgets last.
     pub fn default_template_text(self) -> &'static str {
         match self {
             // The live recorder's two views show the same row (SVSB-AREQ1):
-            // only the switch affordance's destination differs.
+            // only the switch affordance's destination differs, and the
+            // native live recorder supplies no switch (SVSB-AREQ4).
             Self::NativeLive => {
-                "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {leader}"
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {halts:70} \
+                 {changes:65} {shared:60}"
             }
             // The `.ahr` replay viewer is laid out from this template too: it
-            // supplies the leader caption where the post-record viewer
-            // supplies the switch, and neither shows the other's widget.
+            // supplies the leader caption, the post-record viewer the switch,
+            // and neither shows the other's widget.
             Self::PostRecord => {
-                "{help} {spacer} {model} {cost} {cost-rate} {context} {halts} {changes} {shared} \
-                 {spacer} {tools} {switch} {leader}"
+                "{leader:5} {help:40} {tools:10} {switch:35} {spacer} {model:75} {cost:80} \
+                 {cost-rate:50} {context:85} {halts:70} {changes:65} {shared:60}"
             }
             Self::Activity => {
-                "{inbox} {next} {new} {help} {spacer} {model} {cost} {cost-rate} {runway} \
-                 {context} {halts} {changes} {shared} {spacer} {tools} {switch} {acp} {leader}"
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {acp:30} {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} \
+                 {halts:70} {changes:65} {shared:60}"
             }
         }
     }
@@ -307,17 +319,27 @@ impl StatusView {
 pub use ah_config_types::status_bar_template::{TemplateEntry, TemplateError};
 
 /// A parsed template (SVSB-AREQ8): the widgets in order, each once, with at
-/// most two `{spacer}`s (`ah_config_types::status_bar_template`, the one
-/// grammar the configuration loader checks too).
+/// most two `{spacer}`s, and the priority each entry writes (SVSB-AREQ15)
+/// (`ah_config_types::status_bar_template`, the one grammar the
+/// configuration loader checks too).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusTemplate {
     entries: Vec<TemplateEntry>,
+    /// The priority each entry writes, by index into `entries`.
+    priorities: Vec<Option<u8>>,
 }
 
 impl StatusTemplate {
     /// Parse a template's text.
     pub fn parse(text: &str) -> Result<Self, TemplateError> {
-        ah_config_types::status_bar_template::parse_template(text).map(|entries| Self { entries })
+        ah_config_types::status_bar_template::parse_prioritized_template(text).map(|items| {
+            let (entries, priorities) =
+                items.into_iter().map(|item| (item.entry, item.priority)).unzip();
+            Self {
+                entries,
+                priorities,
+            }
+        })
     }
 
     /// The default template of `view` (§ Layout).
@@ -330,6 +352,11 @@ impl StatusTemplate {
         &self.entries
     }
 
+    /// The priority the entry at `index` writes, if any.
+    pub fn priority(&self, index: usize) -> Option<u8> {
+        self.priorities.get(index).copied().flatten()
+    }
+
     /// The contributed widgets the template names.
     pub fn contributed_names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().filter_map(|entry| match entry {
@@ -340,20 +367,15 @@ impl StatusTemplate {
 }
 
 /// The status row's configured layout (`specs/Session-Viewer-Status-Bar.md`
-/// § Configuration): `tui.status-bar.template`, the per-view templates that
-/// win over it, and `tui.status-bar.drop-order`, as read from the user file.
+/// § Configuration): `tui.status-bar.template` and the per-view templates
+/// that win over it, as read from the user file. The widgets' priorities are
+/// in the templates (SVSB-AREQ15).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatusBarLayout {
     pub template: Option<String>,
     pub template_native_live: Option<String>,
     pub template_post_record: Option<String>,
     pub template_activity: Option<String>,
-    pub drop_order: Option<Vec<String>>,
-    /// `tui.status-bar.tiers`: the shortcut widgets' tiers that override
-    /// their defaults (SVSB-AREQ14), by widget name; only valid entries (a
-    /// shortcut widget or a contributed one, 1 to 3; `ah config` reports the
-    /// rest).
-    pub tiers: Option<std::collections::BTreeMap<String, u8>>,
 }
 
 impl StatusBarLayout {
@@ -369,20 +391,6 @@ impl StatusBarLayout {
             .as_deref()
             .map(|text| (view.template_key(), text))
             .or_else(|| self.template.as_deref().map(|text| ("template", text)))
-    }
-
-    /// The drop order's entries, `None` when it is not configured. An entry
-    /// that names no widget is left out (`ah config` reports it, with its
-    /// file); a contributed widget that is not in the row drops nothing.
-    pub fn drop_order(&self) -> Option<Vec<TemplateEntry>> {
-        self.drop_order.as_ref().map(|names| {
-            names
-                .iter()
-                .filter_map(|name| {
-                    ah_config_types::status_bar_template::parse_drop_order_name(name).ok()
-                })
-                .collect()
-        })
     }
 }
 
@@ -462,8 +470,10 @@ impl StatusTemplateState {
     }
 
     /// Show `notice` from a contributed widget (an intent its Extension may
-    /// not send, INT-AREQ7) in the relay notice's place for
-    /// [`TEMPLATE_NOTICE_DURATION`] from `now`; a later notice replaces it.
+    /// not send, INT-AREQ7), or a workspace tool's report that it is not
+    /// configured or did not open (`specs/TUI-PRD.md` TWT-AREQ2), in the
+    /// relay notice's place for [`TEMPLATE_NOTICE_DURATION`] from `now`; a
+    /// later notice replaces it.
     pub fn announce_widget(&self, notice: String, now: std::time::Instant) {
         *self.widget_notice.borrow_mut() = Some((notice, now));
     }
@@ -541,6 +551,9 @@ pub struct StatusWidget<K> {
     /// Whether the keys it shows are typed after the leader: the leader
     /// caption is shown while any such widget is (SVSB-AREQ14).
     needs_leader: bool,
+    /// The priority its template entry writes (SVSB-AREQ15); `None`: the
+    /// kind's default.
+    priority: Option<u8>,
 }
 
 impl<K> StatusWidget<K> {
@@ -550,6 +563,7 @@ impl<K> StatusWidget<K> {
             name: None,
             forms,
             needs_leader: false,
+            priority: None,
         }
     }
 
@@ -561,6 +575,18 @@ impl<K> StatusWidget<K> {
     /// A contributed widget's name, `<plugin-id>.<widget-id>`.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// The widget with the priority its template entry writes (SVSB-AREQ15).
+    pub fn with_priority(mut self, priority: Option<u8>) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    /// The priority the widget gives up its space by: its template entry's,
+    /// else its kind's default (SVSB-AREQ15).
+    pub fn priority(&self) -> u8 {
+        self.priority.unwrap_or_else(|| self.kind.default_priority())
     }
 
     /// Whether this is the widget the template entry `entry` names.
@@ -591,6 +617,7 @@ impl<K> StatusWidget<K> {
             name: Some(name.to_string()),
             forms,
             needs_leader: false,
+            priority: None,
         })
     }
 
@@ -617,6 +644,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Halts,
             name: None,
             needs_leader: false,
+            priority: None,
             forms: vec![
                 vec![Piece::new(indicators.halts_label(), style, None)],
                 vec![Piece::new(indicators.halts_label_compact(), style, None)],
@@ -635,6 +663,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Changes,
             name: None,
             needs_leader: false,
+            priority: None,
             forms: vec![
                 vec![Piece::new(indicators.changes_label(), style, None)],
                 vec![Piece::new(
@@ -651,9 +680,10 @@ impl<K> StatusWidget<K> {
         })
     }
 
-    /// The session cost `$12.34` (SVSB-AREQ6), or `~$12.34` when it is the
-    /// API-equivalent figure standing in for a real cost the account does
-    /// not have yet; the value in the text color, the `~` muted (§ Colors).
+    /// The session cost `$12.34` (SVSB-AREQ6), `≈$12.34` when the real figure
+    /// holds a plan-cost estimate, or `~$12.34` when an API-equivalent figure
+    /// stands in for a real cost a request does not have; the value in the
+    /// text color, the mark muted (§ Colors).
     /// A click on it opens the cost popup.
     pub fn cost(segment: &CostSegment, theme: &Theme, hit: K) -> Self
     where
@@ -663,12 +693,8 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Cost,
             name: None,
             needs_leader: false,
-            forms: vec![approximate_pieces(
-                segment.approximate,
-                &segment.total,
-                theme,
-                hit,
-            )],
+            priority: None,
+            forms: vec![marked_pieces(segment.mark, &segment.total, theme, hit)],
         }
     }
 
@@ -682,12 +708,8 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::CostRate,
             name: None,
             needs_leader: false,
-            forms: vec![approximate_pieces(
-                segment.approximate,
-                &segment.rate,
-                theme,
-                hit,
-            )],
+            priority: None,
+            forms: vec![marked_pieces(segment.mark, &segment.rate, theme, hit)],
         }
     }
 
@@ -716,6 +738,7 @@ impl<K> StatusWidget<K> {
                 Some(hit),
             )]],
             needs_leader: false,
+            priority: None,
         }
     }
 
@@ -726,6 +749,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Context,
             name: None,
             needs_leader: false,
+            priority: None,
             forms: vec![vec![Piece::new(
                 format!("{percent}% ctx"),
                 Style::default().fg(context_color(percent, theme)),
@@ -770,6 +794,7 @@ impl<K> StatusWidget<K> {
             kind: WidgetKind::Acp,
             name: None,
             needs_leader: false,
+            priority: None,
             forms: vec![vec![Piece::new(
                 label,
                 Style::default().fg(theme.muted),
@@ -867,7 +892,75 @@ impl<K> StatusWidget<K> {
             name: None,
             forms: vec![pieces],
             needs_leader: key.after_leader && !key_text.is_empty(),
+            priority: None,
         }
+    }
+
+    /// The `tools` widget (SVSB-AREQ13): one chip per configured workspace
+    /// tool in `chips`' order, each its key (accent) and its label (text)
+    /// as a shortcut widget draws them, `t Shell  g Changes  e Editor`, the
+    /// chips set apart by [`TOOL_CHIP_SEPARATOR`]. Every chip is a click
+    /// target `hit(tool)` over exactly its own cells; the blanks between
+    /// chips are no target. A chip with no key (the post-record and replay
+    /// viewers, or a key the user unbound) shows its label alone.
+    ///
+    /// The compact form is the keys only, `t g e` (§ "When the row is too
+    /// narrow", step 5), each key still its chip's target; a keyless chip
+    /// keeps its label there. A widget none of whose chips has a key has no
+    /// compact form: `Shell  Changes  Editor` is its only one. A key typed
+    /// after the leader makes the widget one of the leader commands the
+    /// caption is shown for (SVSB-AREQ14). `None` when no tool is
+    /// configured: the widget takes no space.
+    pub fn tools(
+        chips: &[ToolChip],
+        theme: &Theme,
+        hit: impl Fn(WorkspaceTool) -> K,
+    ) -> Option<Self> {
+        if chips.is_empty() {
+            return None;
+        }
+        let key_style = Style::default().fg(theme.accent);
+        let label_style = Style::default().fg(theme.text);
+        let gap = |pieces: &mut Vec<Piece<K>>, separator: &str| {
+            if !pieces.is_empty() {
+                pieces.push(Piece::new(separator, label_style, None));
+            }
+        };
+        let mut full = Vec::with_capacity(chips.len() * 3);
+        let mut compact = Vec::with_capacity(chips.len() * 2);
+        let mut any_key = false;
+        let mut needs_leader = false;
+        for chip in chips {
+            let key = chip.key.key.trim();
+            let label = chip.tool.label();
+            gap(&mut full, TOOL_CHIP_SEPARATOR);
+            gap(&mut compact, " ");
+            if key.is_empty() {
+                full.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+                compact.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+            } else {
+                any_key = true;
+                needs_leader |= chip.key.after_leader;
+                full.push(Piece::new(
+                    format!("{key} "),
+                    key_style,
+                    Some(hit(chip.tool)),
+                ));
+                full.push(Piece::new(label, label_style, Some(hit(chip.tool))));
+                compact.push(Piece::new(key, key_style, Some(hit(chip.tool))));
+            }
+        }
+        let mut forms = vec![full];
+        if any_key {
+            forms.push(compact);
+        }
+        Some(Self {
+            kind: WidgetKind::Tools,
+            name: None,
+            forms,
+            needs_leader,
+            priority: None,
+        })
     }
 
     /// The session's current model (SVSB-AREQ14) in the text color, by its
@@ -929,6 +1022,33 @@ pub const NEW_LABEL: &str = "New conversation";
 /// See [`NEXT_LABEL`].
 pub const HELP_LABEL: &str = "All shortcuts";
 
+/// The blanks between two chips of the `tools` widget's full form
+/// (`t Shell  g Changes  e Editor`, `specs/Session-Viewer-Status-Bar.md`
+/// § Segments): the chips are one widget, so they are not set apart by `•`.
+pub const TOOL_CHIP_SEPARATOR: &str = "  ";
+
+/// One chip of the `tools` widget (SVSB-AREQ13): a configured workspace tool
+/// and the key that opens it, as its shortcut widget shows it. In the live
+/// recorder the key is the tool's follower, typed after the leader (`t`,
+/// `g`, `e`, the user's `keys:open-workspace-*`); the post-record and replay
+/// viewers, which open the tools only from their chips, give none
+/// ([`ToolChip::keyless`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolChip {
+    pub tool: WorkspaceTool,
+    pub key: ShortcutKey,
+}
+
+impl ToolChip {
+    /// The chip of `tool` with no key: its label alone.
+    pub fn keyless(tool: WorkspaceTool) -> Self {
+        Self {
+            tool,
+            key: ShortcutKey::default(),
+        }
+    }
+}
+
 /// What a view offers of the shortcut widgets, with the keys each shows
 /// (SVSB-AREQ14), resolved from the user's bindings by the view's owner. A
 /// command the view does not offer is `None` and its widget takes no space.
@@ -944,6 +1064,9 @@ pub struct StatusShortcuts {
     /// The leader as the operator types it (`Ctrl+6`), in a view with a
     /// leader: the caption `<leader> then key`.
     pub leader: Option<String>,
+    /// The `tools` widget's chips, one per configured workspace tool
+    /// (SVSB-AREQ13); empty, and the widget not shown, while none is.
+    pub tools: Vec<ToolChip>,
 }
 
 impl StatusShortcuts {
@@ -957,6 +1080,7 @@ impl StatusShortcuts {
             new: new.map(ShortcutKey::bare),
             help: Some(ShortcutKey::bare(HELP_KEY)),
             leader: None,
+            tools: Vec::new(),
         }
     }
 
@@ -978,11 +1102,14 @@ pub struct ShortcutHits<K> {
     pub new: K,
     pub help: K,
     pub leader: K,
+    /// The target of a `tools` chip, by its tool: what the tool's key does
+    /// (SVSB-AREQ13).
+    pub tool: fn(WorkspaceTool) -> K,
 }
 
 /// The shortcut widgets `shortcuts` offers (the bell, Next in inbox, New
-/// conversation, All shortcuts and the leader caption), each a click target
-/// from `hits`; the template places them.
+/// conversation, All shortcuts, the workspace tools' chips and the leader
+/// caption), each a click target from `hits`; the template places them.
 pub fn shortcut_widgets<K: Clone>(
     shortcuts: &StatusShortcuts,
     theme: &Theme,
@@ -1006,6 +1133,7 @@ pub fn shortcut_widgets<K: Clone>(
             .help
             .as_ref()
             .map(|key| StatusWidget::shortcut(WidgetKind::Help, key, HELP_LABEL, theme, hits.help)),
+        StatusWidget::tools(&shortcuts.tools, theme, hits.tool),
         StatusWidget::leader(&captions, theme, hits.leader),
     ]
 }
@@ -1043,18 +1171,20 @@ pub fn contributed_status_widgets<K: Clone>(
         .collect()
 }
 
-/// A figure with the muted `~` of an approximate one before it, both in the
-/// figure's hit zone.
-fn approximate_pieces<K: Clone>(
-    approximate: bool,
+/// A figure with its muted mark (`≈` or `~`, [`CostMark::text`]) before it,
+/// both in the figure's hit zone.
+///
+/// [`CostMark::text`]: ah_llm_cost::session_cost::CostMark::text
+fn marked_pieces<K: Clone>(
+    mark: ah_llm_cost::session_cost::CostMark,
     value: &str,
     theme: &Theme,
     hit: K,
 ) -> Vec<Piece<K>> {
     let mut pieces = Vec::with_capacity(2);
-    if approximate {
+    if !mark.text().is_empty() {
         pieces.push(Piece::new(
-            "~",
+            mark.text(),
             Style::default().fg(theme.muted),
             Some(hit.clone()),
         ));
@@ -1070,35 +1200,19 @@ fn approximate_pieces<K: Clone>(
 /// One group's widgets and the forms the plan draws them in.
 type GroupSlices<'r, K> = (&'r [StatusWidget<K>], &'r [Option<usize>]);
 
-/// The three groups of a row (§ Layout, SVSB-AREQ14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Group {
-    /// Before the first `{spacer}`: the global shortcuts, left-aligned.
-    Left,
-    /// Between the two `{spacer}`s: the indicators, centred in the free room.
-    Centre,
-    /// After the last `{spacer}`: the contextual shortcuts, right-aligned.
-    Right,
-}
-
 /// A view's status row: its widgets in template order, split into the left,
 /// centre and right groups at `spacers` (§ Layout): the left group is
 /// `widgets[..spacers[0]]`, the centre `widgets[spacers[0]..spacers[1]]`
 /// and the right `widgets[spacers[1]..]`. A template with one `{spacer}`
 /// has no centre group (`spacers[0] == spacers[1]`), one without any has
 /// only the left group. With the `gutter`'s blank columns at its two ends
-/// (§ Gutters), and the user's drop order and tiers when configured
-/// (§ "When the row is too narrow").
+/// (§ Gutters). Each widget gives up its space by its priority (SVSB-AREQ15,
+/// § "When the row is too narrow").
 #[derive(Debug, Clone)]
 pub struct StatusRow<K> {
     pub gutter: Gutter,
     pub widgets: Vec<StatusWidget<K>>,
     pub spacers: [usize; 2],
-    /// `tui.status-bar.drop-order`: replaces steps 7 to 12 for the widgets
-    /// it lists.
-    pub drop_order: Option<Vec<TemplateEntry>>,
-    /// `tui.status-bar.tiers`: tier overrides by widget name (SVSB-AREQ14).
-    pub tiers: Option<std::collections::BTreeMap<String, u8>>,
 }
 
 impl<K> StatusRow<K> {
@@ -1133,8 +1247,6 @@ impl<K> StatusRow<K> {
             gutter: gutter.into(),
             widgets,
             spacers: [first, second],
-            drop_order: None,
-            tiers: None,
         }
     }
 
@@ -1146,6 +1258,7 @@ impl<K> StatusRow<K> {
     /// name is not shown. Widgets before the first `{spacer}` form the left
     /// group, those between the two the centre group, those after the last
     /// the right group; without a spacer every widget is in the left group.
+    /// Each widget takes the priority its entry writes (SVSB-AREQ15).
     pub fn from_template(
         gutter: impl Into<Gutter>,
         template: &StatusTemplate,
@@ -1155,7 +1268,7 @@ impl<K> StatusRow<K> {
             available.into_iter().filter(Option::is_some).collect();
         let mut widgets = Vec::new();
         let mut spacers = Vec::new();
-        for entry in template.entries() {
+        for (index, entry) in template.entries().iter().enumerate() {
             if *entry == TemplateEntry::Spacer {
                 spacers.push(widgets.len());
                 continue;
@@ -1165,7 +1278,7 @@ impl<K> StatusRow<K> {
                 .find(|widget| widget.as_ref().is_some_and(|widget| widget.is(entry)))
                 .and_then(Option::take)
             {
-                widgets.push(widget);
+                widgets.push(widget.with_priority(template.priority(index)));
             }
         }
         let first = spacers.first().copied().unwrap_or(widgets.len());
@@ -1174,43 +1287,7 @@ impl<K> StatusRow<K> {
             gutter: gutter.into(),
             spacers: [first, second],
             widgets,
-            drop_order: None,
-            tiers: None,
         }
-    }
-
-    /// The row with `tui.status-bar.drop-order` (`None`: the default order).
-    pub fn with_drop_order(mut self, drop_order: Option<&[TemplateEntry]>) -> Self {
-        self.drop_order = drop_order.map(<[TemplateEntry]>::to_vec);
-        self
-    }
-
-    /// The row with `tui.status-bar.tiers` (`None`: every widget's default
-    /// tier).
-    pub fn with_tiers(mut self, tiers: Option<&std::collections::BTreeMap<String, u8>>) -> Self {
-        self.tiers = tiers.cloned();
-        self
-    }
-
-    /// The group of the widget at `index`.
-    fn group(&self, index: usize) -> Group {
-        if index < self.spacers[0] {
-            Group::Left
-        } else if index < self.spacers[1] {
-            Group::Centre
-        } else {
-            Group::Right
-        }
-    }
-
-    /// The tier of the widget at `index` (SVSB-AREQ14): its
-    /// `tui.status-bar.tiers` entry, else its default; `None` for an
-    /// indicator. A contributed widget given a tier is a shortcut.
-    fn tier(&self, index: usize) -> Option<u8> {
-        let widget = &self.widgets[index];
-        let name = widget.name().or(widget.kind.name());
-        name.and_then(|name| self.tiers.as_ref()?.get(name).copied())
-            .or(widget.kind.default_tier())
     }
 
     /// The row's three groups as `(widgets, plan)` slices.
@@ -1234,8 +1311,7 @@ enum Level {
 }
 
 /// Steps 1 to 5 of § "When the row is too narrow", which shorten widgets
-/// before any widget gives up its space; the user's drop order does not
-/// replace them.
+/// before any widget gives up its space, whatever the priorities.
 const SHORTENING_STEPS: &[&[(WidgetKind, Level)]] = &[
     // 1. The leader caption shortens to `<leader> …`.
     &[(WidgetKind::Leader, Level::Form(1))],
@@ -1250,27 +1326,6 @@ const SHORTENING_STEPS: &[&[(WidgetKind, Level)]] = &[
     &[(WidgetKind::Changes, Level::Form(2))],
     // 5. The tools widget takes its compact form (keys only).
     &[(WidgetKind::Tools, Level::Form(1))],
-];
-
-/// Step 11 of § "When the row is too narrow": the built-in indicators that
-/// give up their space, in order, after the contributed ones that are not
-/// shortcuts.
-const INDICATOR_DROP_ORDER: &[WidgetKind] = &[
-    // The spending rate.
-    WidgetKind::CostRate,
-    // The runway.
-    WidgetKind::Runway,
-    // The shared badge.
-    WidgetKind::Shared,
-    // The changes segment, then the halts segment.
-    WidgetKind::Changes,
-    WidgetKind::Halts,
-    // The model.
-    WidgetKind::Model,
-    // The cost.
-    WidgetKind::Cost,
-    // `N% ctx`, last of the indicators.
-    WidgetKind::Context,
 ];
 
 /// The form each widget of a row is drawn in; `None` for a widget given up.
@@ -1338,26 +1393,15 @@ fn shortening_steps_of<K>(row: &StatusRow<K>, indices: &[usize]) -> Vec<Step> {
 }
 
 /// The narrowing steps of `row`, in order (§ "When the row is too narrow",
-/// SVSB-AREQ14): the shortening steps 1 to 5 and the contributed widgets'
-/// shorter forms (step 6); then whole widgets: the contextual (right-group)
-/// shortcuts of tier 3, the rightmost first (7); the global ones of tier 3
-/// (8); the contextual (9) and the global (10) shortcuts of tier 2; the
-/// indicators (11: the contributed widgets that are not shortcuts, the
-/// rightmost first, then [`INDICATOR_DROP_ORDER`]); and the tier-1 shortcuts
-/// last of all (12). With a drop order, every widget of steps 7 to 12 the
-/// order does not list goes first, in that order, then the listed ones in
-/// the user's order, a contributed one taking its shorter forms before it
-/// drops.
+/// SVSB-AREQ15): the shortening steps 1 to 5 and the contributed widgets'
+/// shorter forms (step 6), the rightmost first; then whole widgets (step 7)
+/// by ascending priority ([`StatusWidget::priority`]: its template entry's,
+/// else its default), the rightmost first of equal priorities.
 ///
-/// The leader caption is not dropped by its tier while a leader command is
-/// shown: [`plan_row`] drops it with the last of them.
+/// The leader caption is not dropped by its priority while a leader command
+/// is shown: [`narrow`] drops it with the last of them.
 fn narrowing_steps<K>(row: &StatusRow<K>) -> Vec<Step> {
     let count = row.widgets.len();
-    let listed = |index: usize| -> bool {
-        row.drop_order
-            .as_deref()
-            .is_some_and(|order| order.iter().any(|entry| row.widgets[index].is(entry)))
-    };
     let mut steps: Vec<Step> = SHORTENING_STEPS
         .iter()
         .map(|step| {
@@ -1373,57 +1417,18 @@ fn narrowing_steps<K>(row: &StatusRow<K>) -> Vec<Step> {
     let contributed: Vec<usize> = (0..count)
         .filter(|&index| row.widgets[index].kind == WidgetKind::Contributed)
         .collect();
-    let unlisted_contributed: Vec<usize> =
-        contributed.iter().copied().filter(|&index| !listed(index)).collect();
-    steps.extend(shortening_steps_of(row, &unlisted_contributed));
+    steps.extend(shortening_steps_of(row, &contributed));
 
     // A leader caption shown for leader commands drops with the last of
-    // them, not by its tier.
+    // them, not by its priority.
     let has_leader_commands = row.widgets.iter().any(|widget| widget.needs_leader);
-    let by_tier = |index: usize| -> bool {
-        !(has_leader_commands && row.widgets[index].kind == WidgetKind::Leader)
-    };
-    let shortcuts = |tier: u8, contextual: bool| -> Vec<usize> {
-        (0..count)
-            .rev()
-            .filter(|&index| {
-                row.tier(index) == Some(tier)
-                    && (row.group(index) == Group::Right) == contextual
-                    && by_tier(index)
-            })
-            .collect()
-    };
-    let mut order: Vec<usize> = Vec::new();
-    for tier in [3, 2] {
-        order.extend(shortcuts(tier, true));
-        order.extend(shortcuts(tier, false));
-    }
-    order.extend(
-        unlisted_contributed
-            .iter()
-            .rev()
-            .copied()
-            .filter(|&index| row.tier(index).is_none()),
-    );
-    for &kind in INDICATOR_DROP_ORDER {
-        order.extend((0..count).filter(|&index| row.widgets[index].kind == kind));
-    }
-    order.extend(shortcuts(1, true));
-    order.extend(shortcuts(1, false));
-    steps.extend(
-        order
-            .into_iter()
-            .filter(|&index| !listed(index))
-            .map(|index| vec![(index, Level::Dropped)]),
-    );
-    for entry in row.drop_order.as_deref().unwrap_or_default() {
-        let indices: Vec<usize> =
-            (0..count).filter(|&index| row.widgets[index].is(entry)).collect();
-        if let TemplateEntry::Contributed(_) = entry {
-            steps.extend(shortening_steps_of(row, &indices));
-        }
-        steps.extend(indices.into_iter().rev().map(|index| vec![(index, Level::Dropped)]));
-    }
+    let mut order: Vec<usize> = (0..count)
+        .filter(|&index| !(has_leader_commands && row.widgets[index].kind == WidgetKind::Leader))
+        .collect();
+    // Ascending priority; of equal priorities the rightmost (the higher
+    // index) first.
+    order.sort_by_key(|&index| (row.widgets[index].priority(), std::cmp::Reverse(index)));
+    steps.extend(order.into_iter().map(|index| vec![(index, Level::Dropped)]));
     steps.retain(|step| !step.is_empty());
     steps
 }
@@ -1638,8 +1643,6 @@ pub fn fitted_left_group_spans<K: Clone>(
         gutter: Gutter::both(0),
         spacers: [widgets.len(); 2],
         widgets,
-        drop_order: None,
-        tiers: None,
     };
     let plan = plan_row(&row, max_width);
     let mut spans = Vec::new();
@@ -1717,6 +1720,16 @@ mod tests {
             new: Some(ShortcutKey::after_leader("n")),
             help: Some(ShortcutKey::after_leader("?")),
             leader: Some("Ctrl+6".to_string()),
+            tools: Vec::new(),
+        }
+    }
+
+    /// A tool chip's hit name in these tests.
+    fn tool_hit(tool: WorkspaceTool) -> &'static str {
+        match tool {
+            WorkspaceTool::Terminal => "tool:terminal",
+            WorkspaceTool::Changes => "tool:changes",
+            WorkspaceTool::Editor => "tool:editor",
         }
     }
 
@@ -1727,6 +1740,7 @@ mod tests {
             new: "new",
             help: "help",
             leader: "leader",
+            tool: tool_hit,
         }
     }
 
@@ -1854,16 +1868,41 @@ mod tests {
         }
     }
 
-    /// The narrowing order of § "When the row is too narrow" (SVSB-AREQ14):
+    /// M16 (SVSB-AREQ14, SVSB-AREQ15): each default template parses, has one
+    /// spacer, names no runway, and writes for every widget exactly the
+    /// default priority of § "When the row is too narrow", so the text and
+    /// the table cannot drift apart.
+    #[test]
+    fn the_default_templates_write_the_default_priorities() {
+        use ah_config_types::status_bar_template::{default_priority, parse_prioritized_template};
+        for view in [
+            StatusView::NativeLive,
+            StatusView::PostRecord,
+            StatusView::Activity,
+        ] {
+            let items = parse_prioritized_template(view.default_template_text())
+                .expect("the default templates parse");
+            let spacers = items.iter().filter(|item| item.entry == TemplateEntry::Spacer).count();
+            assert_eq!(spacers, 1, "{view:?}");
+            assert_eq!(items[0].entry, TemplateEntry::BuiltIn("leader"), "{view:?}");
+            for item in items.iter().filter(|item| item.entry != TemplateEntry::Spacer) {
+                let name = item.entry.name();
+                assert_ne!(name, "runway", "{view:?}");
+                assert_eq!(item.priority, default_priority(name), "{view:?}: {name}");
+            }
+        }
+    }
+
+    /// The narrowing order of § "When the row is too narrow" (SVSB-AREQ15):
     /// the labels shorten first (the caption to `Ctrl+6 …`, the switch
     /// affordance to `AH TUI`, the halts and changes to their compact forms,
-    /// the changes without their size); then whole widgets drop by tier:
-    /// New conversation (tier 3, global; the caption is not dropped by its
-    /// tier while a leader command is shown), the switch affordance (tier 2,
-    /// contextual), All shortcuts (tier 2, global) and with it the caption,
-    /// the last leader command gone; then the indicators (the changes, the
-    /// halts, `N% ctx`); and the tier-1 shortcuts last of all, Next in inbox,
-    /// then the bell.
+    /// the changes without their size); then whole widgets drop by their
+    /// default priorities: New conversation (20; the caption is not dropped
+    /// by its priority while a leader command is shown), the switch
+    /// affordance (35), All shortcuts (40) and with it the caption, the last
+    /// leader command gone; then the indicators (the changes, the halts,
+    /// `N% ctx`); and the inbox widgets last of all, Next in inbox (90), then
+    /// the bell (95).
     #[test]
     fn status_row_narrows_in_the_specified_order() {
         let row = full_row(1, true, FsSnapshotMode::Enabled);
@@ -2127,11 +2166,11 @@ mod tests {
     /// {halts} {changes}`: the WebUI's order) in the centre, `? All
     /// shortcuts` behind the leader on the left and the caption on the right,
     /// Claude Code's gutter of 2.
-    fn cost_row(approximate: bool) -> StatusRow<&'static str> {
+    fn cost_row(mark: ah_llm_cost::session_cost::CostMark) -> StatusRow<&'static str> {
         let theme = Theme::default();
         let vm = indicators(FsSnapshotMode::Enabled);
         let segment = CostSegment {
-            approximate,
+            mark,
             total: "$3.12".to_string(),
             rate: "$4.20/h".to_string(),
         };
@@ -2163,12 +2202,12 @@ mod tests {
     /// SVSB-AREQ6, SVSB-AREQ10, SVSB-AREQ14: the model, the cost and the
     /// spending rate lead the indicators, then `N% ctx`, the halts and the
     /// changes (the WebUI's order), separated by `•`. Narrowing, the labels
-    /// shorten, All shortcuts (tier 2) drops with the caption, then the
-    /// indicators in step 11's order: the spending rate, the changes, the
-    /// halts, the model, the cost and `N% ctx` last.
+    /// shorten, All shortcuts (40) drops with the caption, then the
+    /// indicators by their default priorities: the spending rate, the
+    /// changes, the halts, the model, the cost and `N% ctx` last.
     #[test]
     fn the_cost_segments_render_and_drop_in_their_order() {
-        let row = cost_row(false);
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::None);
         let full = "Opus 4.7 \u{2022} $3.12 \u{2022} $4.20/h \u{2022} 45% ctx \u{2022} 3 halts prevented \
                     \u{2022} 5 changes recorded \u{00B7} 412 MB";
         let (cells, hits) = render(202, &row);
@@ -2201,7 +2240,7 @@ mod tests {
     /// `~$4.20/h`, the `~` muted and inside the hit zone.
     #[test]
     fn an_approximate_cost_has_a_muted_tilde() {
-        let row = cost_row(true);
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::Approximate);
         let mut terminal = Terminal::new(TestBackend::new(202, 1)).expect("terminal");
         let mut hits = Vec::new();
         terminal
@@ -2220,6 +2259,38 @@ mod tests {
             .map(|(_, rect)| text_at(&cells, *rect))
             .collect();
         assert_eq!(zones, ["Opus 4.7", "~", "$3.12", "~", "$4.20/h"]);
+    }
+
+    /// § Segments, § Colors: a real figure that holds a plan-cost estimate
+    /// reads `≈$3.12` and `≈$4.20/h`, the `≈` muted and inside the hit zone.
+    #[test]
+    fn a_plan_estimate_cost_has_a_muted_almost_equal_sign() {
+        let row = cost_row(ah_llm_cost::session_cost::CostMark::PlanEstimate);
+        let mut terminal = Terminal::new(TestBackend::new(202, 1)).expect("terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| hits = render_status_row(f, f.area(), &Theme::default(), &row))
+            .expect("render");
+        let buffer = terminal.backend().buffer();
+        let cells: Vec<String> = (0..202).map(|x| buffer[(x, 0)].symbol().to_string()).collect();
+        let text = text(&cells);
+        assert!(
+            text.contains("\u{2248}$3.12 \u{2022} \u{2248}$4.20/h"),
+            "{text}"
+        );
+        assert!(!text.contains('~'), "{text}");
+        let mark = cells.iter().position(|c| c == "\u{2248}").expect("mark") as u16;
+        assert_eq!(buffer[(mark, 0)].fg, Theme::default().muted);
+        assert_eq!(buffer[(mark + 1, 0)].fg, Theme::default().text);
+        let zones: Vec<String> = hits
+            .iter()
+            .filter(|(hit, _)| *hit == "cost")
+            .map(|(_, rect)| text_at(&cells, *rect))
+            .collect();
+        assert_eq!(
+            zones,
+            ["Opus 4.7", "\u{2248}", "$3.12", "\u{2248}", "$4.20/h"]
+        );
     }
 
     /// § Colors: a shortcut's keys are accented and its label in the text
@@ -2282,5 +2353,153 @@ mod tests {
             "{text}"
         );
         assert!(words(&cells).contains("45% ctx"), "{text}");
+    }
+
+    // ── The `tools` widget (SVSB-AREQ13) ──
+
+    /// The live recorder's chips of `tools`, by their default followers
+    /// after the leader.
+    fn live_chips(tools: &[WorkspaceTool]) -> Vec<ToolChip> {
+        tools
+            .iter()
+            .map(|&tool| ToolChip {
+                tool,
+                key: ShortcutKey::after_leader(match tool {
+                    WorkspaceTool::Terminal => "t",
+                    WorkspaceTool::Changes => "g",
+                    WorkspaceTool::Editor => "e",
+                }),
+            })
+            .collect()
+    }
+
+    /// A row of `tools`' widget alone, right-aligned after a spacer, with the
+    /// leader caption docked after it.
+    fn tools_row(chips: &[ToolChip]) -> StatusRow<&'static str> {
+        let theme = Theme::default();
+        let shortcuts = StatusShortcuts {
+            leader: Some("Ctrl+6".to_string()),
+            tools: chips.to_vec(),
+            ..StatusShortcuts::default()
+        };
+        let mut widgets = shortcut_widgets(&shortcuts, &theme, hits());
+        let leader = widgets.pop().flatten();
+        let tools = widgets.pop().flatten();
+        StatusRow::new(1, [], [tools, leader])
+    }
+
+    /// No configured tool, no widget: it takes no space and no separator,
+    /// and the caption it would be shown for is not shown for it.
+    #[test]
+    fn the_tools_widget_with_no_tool_configured_takes_no_space() {
+        let theme = Theme::default();
+        assert!(StatusWidget::tools(&[], &theme, tool_hit).is_none());
+        let (cells, hits) = render(40, &tools_row(&[]));
+        assert_eq!(text(&cells).trim(), CAPTION, "{:?}", text(&cells));
+        assert!(hits.iter().all(|(hit, _)| *hit == "leader"), "{hits:?}");
+    }
+
+    /// The full form lists the configured tools only, in the order given,
+    /// each its key then its label; every chip is a hit zone over exactly
+    /// its own cells, and the blanks between chips are none.
+    #[test]
+    fn the_tools_widget_lists_each_chip_with_its_own_hit_zone() {
+        let chips = live_chips(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+        let (cells, hits) = render(60, &tools_row(&chips));
+        let row = text(&cells);
+        assert!(
+            row.ends_with(&format!("t Shell  e Editor  {CAPTION} ")),
+            "{row:?}"
+        );
+        assert!(!row.contains("Changes"), "{row:?}");
+        let zones: Vec<(&str, String)> = hits
+            .iter()
+            .filter(|(hit, _)| hit.starts_with("tool:"))
+            .map(|(hit, rect)| (*hit, text_at(&cells, *rect)))
+            .collect();
+        assert_eq!(
+            zones,
+            [
+                ("tool:terminal", "t ".to_string()),
+                ("tool:terminal", "Shell".to_string()),
+                ("tool:editor", "e ".to_string()),
+                ("tool:editor", "Editor".to_string()),
+            ]
+        );
+        // The two blanks between `Shell` and `e` belong to no zone.
+        let shell = hits.iter().find(|(_, rect)| text_at(&cells, *rect) == "Shell").unwrap().1;
+        for x in shell.x + shell.width..shell.x + shell.width + 2 {
+            assert!(
+                hits.iter().all(|(_, rect)| x < rect.x || x >= rect.x + rect.width),
+                "column {x} is a target"
+            );
+        }
+    }
+
+    /// Too narrow for the chips, the widget takes its compact form, the keys
+    /// only (`t g e`, step 5), each key still its chip's target, before it is
+    /// given up; it is one of the leader commands, so the caption drops with
+    /// it.
+    #[test]
+    fn the_tools_widget_compacts_to_its_keys_then_drops_with_the_caption() {
+        let chips = live_chips(&WorkspaceTool::ALL);
+        let row = tools_row(&chips);
+        let full = format!("t Shell  g Changes  e Editor  {CAPTION_SHORT}");
+        let compact = format!("t g e  {CAPTION_SHORT}");
+        // Wide enough for the full form with the short caption, then one
+        // column less.
+        let width = u16::try_from(full.width() + 2).unwrap();
+        let (cells, _) = render(width, &row);
+        assert_eq!(text(&cells).trim(), full);
+        let (cells, hits) = render(width - 1, &row);
+        assert_eq!(text(&cells).trim(), compact);
+        let keys: Vec<(&str, String)> = hits
+            .iter()
+            .filter(|(hit, _)| hit.starts_with("tool:"))
+            .map(|(hit, rect)| (*hit, text_at(&cells, *rect)))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("tool:terminal", "t".to_string()),
+                ("tool:changes", "g".to_string()),
+                ("tool:editor", "e".to_string()),
+            ]
+        );
+        // One column short of the compact form: nothing is left, the caption
+        // having gone with the last leader command.
+        let narrowest = u16::try_from(compact.width() + 2).unwrap();
+        let (cells, _) = render(narrowest, &row);
+        assert_eq!(text(&cells).trim(), compact);
+        let (cells, _) = render(narrowest - 1, &row);
+        assert_eq!(text(&cells).trim(), "", "{:?}", text(&cells));
+    }
+
+    /// Keyless chips (the post-record and replay viewers) show their labels
+    /// alone and have no compact form; they are no leader commands, so no
+    /// caption is shown for them. A chip whose key the user unbound keeps
+    /// its label in the compact form.
+    #[test]
+    fn keyless_chips_show_their_labels_and_have_one_form() {
+        let theme = Theme::default();
+        let keyless: Vec<ToolChip> =
+            WorkspaceTool::ALL.into_iter().map(ToolChip::keyless).collect();
+        let widget = StatusWidget::tools(&keyless, &theme, tool_hit).expect("a widget");
+        assert_eq!(widget.forms.len(), 1, "one form");
+        assert!(!widget.needs_leader);
+        let row = StatusRow::new(1, [], [Some(widget)]);
+        let (cells, _) = render(40, &row);
+        assert_eq!(text(&cells).trim(), "Shell  Changes  Editor");
+
+        let mut mixed = live_chips(&[WorkspaceTool::Terminal, WorkspaceTool::Editor]);
+        mixed[1].key = ShortcutKey::after_leader("");
+        let widget = StatusWidget::tools(&mixed, &theme, tool_hit).expect("a widget");
+        assert!(widget.needs_leader, "`t` is typed after the leader");
+        let row = StatusRow::new(1, [], [Some(widget)]);
+        let wide = "t Shell  Editor";
+        let (cells, _) = render(u16::try_from(wide.width() + 2).unwrap(), &row);
+        assert_eq!(text(&cells).trim(), wide);
+        let (cells, _) = render(u16::try_from(wide.width() + 1).unwrap(), &row);
+        assert_eq!(text(&cells).trim(), "t Editor");
     }
 }

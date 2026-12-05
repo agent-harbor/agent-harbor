@@ -164,11 +164,17 @@ mod tests {
             "issues/2026-11-12-x.md",
         )
         .unwrap();
-        assert_eq!(plan.attached, ["https://github.com/metacraft-labs/reprobuild-pm"]);
+        assert_eq!(
+            plan.attached,
+            ["https://github.com/metacraft-labs/reprobuild-pm"]
+        );
         let paths: Vec<&str> = plan.bundles.iter().map(|b| b.path.as_str()).collect();
         assert_eq!(
             paths,
-            ["issues/2026-11-12-x.reprobuild.patch", "issues/2026-11-12-x.io-mon.patch"]
+            [
+                "issues/2026-11-12-x.reprobuild.patch",
+                "issues/2026-11-12-x.io-mon.patch"
+            ]
         );
         assert!(plan.prompt_addendum.contains("issues/2026-11-12-x.io-mon.patch"));
         assert!(plan.prompt_addendum.contains("git format-patch --stdout --base="));
@@ -182,7 +188,11 @@ mod tests {
             "issues/x.md",
         )
         .unwrap();
-        assert_eq!(plan.attached, ["https://h/o/a", "https://h/o/b"], "no user information");
+        assert_eq!(
+            plan.attached,
+            ["https://h/o/a", "https://h/o/b"],
+            "no user information"
+        );
         assert!(plan.bundles.is_empty());
         assert!(plan.prompt_addendum.is_empty());
     }
@@ -204,7 +214,13 @@ mod tests {
             one(&["https://h/o/a", "https://h/p/b", "https://g/q/b"], "x.md"),
             PlanError::NameCollision("b".to_string())
         );
-        assert!(matches!(one(&["https://h/o/a", "https://h/o/b"], "../x.md"), PlanError::IssuePath(_)));
-        assert!(matches!(one(&["https://h/"], "x.md"), PlanError::Unnamed(_)));
+        assert!(matches!(
+            one(&["https://h/o/a", "https://h/o/b"], "../x.md"),
+            PlanError::IssuePath(_)
+        ));
+        assert!(matches!(
+            one(&["https://h/"], "x.md"),
+            PlanError::Unnamed(_)
+        ));
     }
 }

@@ -327,6 +327,16 @@ fn entry_value(entry: &PolicyEntry) -> String {
     if let Some(window) = entry.cancel_window_seconds {
         parts.push(format!("cancel window {window} s"));
     }
+    // An entry keyed by a capability set (`specs/Department-SaaS-Connectors.md`
+    // § "Capability sets"): the members it excludes, and how many operations
+    // it admits (the members it has not admitted are listed under the
+    // entries, from the server's listing).
+    if let Some(exclude) = entry.exclude.as_ref().filter(|exclude| !exclude.is_empty()) {
+        parts.push(format!("excludes {}", exclude.join(", ")));
+    }
+    if let Some(admitted) = &entry.admitted {
+        parts.push(format!("admits {} operation(s)", admitted.len()));
+    }
     parts.join("; ")
 }
 
@@ -350,6 +360,15 @@ pub fn render_policy(policy: &CapabilityPolicy, effects: &[CapabilitySummary]) -
             out.push("Entries:".to_string());
             for (key, entry) in &policy.policy.effects {
                 out.push(format!("  {key:<28} {}", entry_value(entry)));
+            }
+            // A set's members its entry does not admit: the entry can only
+            // make them stricter until a person admits them in the WebUI.
+            for summary in effects.iter().filter(|summary| !summary.not_admitted.is_empty()) {
+                out.push(format!(
+                    "  {:<28} not admitted: {}",
+                    summary.entry.name,
+                    summary.not_admitted.join(", ")
+                ));
             }
         }
         if !policy.policy.defaults.is_empty() {
@@ -457,6 +476,8 @@ mod tests {
             .map(|entry| CapabilitySummary {
                 entry: entry.clone(),
                 effects: rows.iter().filter(|row| row.capability == entry.name).cloned().collect(),
+                exclude: Vec::new(),
+                not_admitted: Vec::new(),
             })
             .collect();
         let policy = CapabilityPolicy {
@@ -488,9 +509,13 @@ mod tests {
     }
 
     /// The registry listing shows the connector capabilities beside the step
-    /// capabilities, with one effect line per tier, when the server's
-    /// registry holds them. The registry is built by the function the server
-    /// uses, over the built-in connector manifests (embedded, no fake).
+    /// capabilities, with one effect line per tier of each operation, when
+    /// the server's registry holds them: every top-level capability, and
+    /// beneath it the connector and tool capabilities of the installed
+    /// connectors, a tool capability carrying the effect of its calls
+    /// (`specs/Department-SaaS-Connectors.md` § "Capability sets"). The
+    /// registry is built by the function the server uses, over the built-in
+    /// connector manifests (embedded, no fake).
     #[test]
     fn the_registry_listing_shows_connector_capabilities_per_tier() {
         let catalog =
@@ -500,9 +525,8 @@ mod tests {
             .filter(|entry| entry.manifest.has_category(ah_extensions::SAAS_CONNECTOR_CATEGORY))
             .map(|entry| &entry.manifest)
             .collect();
-        let registry =
-            ah_extensions::connector_capability::connector_capability_registry(connectors)
-                .expect("a valid registry");
+        let registry = ah_extensions::connector_capability::capability_set_registry(connectors)
+            .expect("a valid registry");
         let empty = Default::default();
         let rows = effective_effects(
             &registry,
@@ -517,12 +541,35 @@ mod tests {
             .map(|entry| CapabilitySummary {
                 entry: entry.clone(),
                 effects: rows.iter().filter(|row| row.capability == entry.name).cloned().collect(),
+                exclude: Vec::new(),
+                not_admitted: Vec::new(),
             })
             .collect();
         let lines = render_registry(&summaries);
         let text = lines.join("\n");
-        assert!(text.contains("ledger.read [read_only]"), "{text}");
-        assert!(text.contains("ledger.read [write_gated]"), "{text}");
+        // A Xero read runs in the session, a QuickBooks read is write-gated;
+        // each is the tool capability of `ledger.read` for its tool.
+        assert!(
+            text.contains("ledger.read.xero_accounting.xero_invoices_list [read_only]"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "ledger.read.quickbooks_accounting.quickbooks_accounts_list [write_gated]"
+            ),
+            "{text}"
+        );
+        // The sets are listed, with no effect line of their own.
+        for set in ["ledger.read", "ledger.read.xero_accounting"] {
+            assert!(
+                lines.iter().any(|line| line.starts_with(&format!("{set} "))),
+                "{set}: {text}"
+            );
+            assert!(
+                !text.contains(&format!("  {set} [")),
+                "{set} has no operation of its own: {text}"
+            );
+        }
         assert!(text.contains("docs.suggest.legal < docs.suggest"), "{text}");
         let header_family = lines[0].find("FAMILY").expect("a header");
         let analytics = lines

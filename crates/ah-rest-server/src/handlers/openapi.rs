@@ -65,15 +65,20 @@ use utoipa::OpenApi;
         crate::handlers::health::readiness_check,
         crate::handlers::health::version,
         crate::handlers::health::server_status,
-        crate::handlers::extras::list_extras,
-        crate::handlers::extras::get_extra,
-        crate::handlers::extras::add_extra,
-        crate::handlers::extras::remove_extra,
-        crate::handlers::extras::install_extra,
-        crate::handlers::extras::publish_extra,
-        crate::handlers::extras::browse_marketplace,
-        crate::handlers::extras_defaults::get_extra_defaults,
-        crate::handlers::extras_defaults::set_extra_defaults,
+        crate::handlers::extensions::get_extra,
+        crate::handlers::extensions::add_extra,
+        crate::handlers::extensions::remove_extra,
+        crate::handlers::extension_install::plan_install,
+        crate::handlers::extension_install::install,
+        crate::handlers::extension_install::uninstall,
+        crate::handlers::extension_install::get_grants,
+        crate::handlers::extension_install::set_approvals,
+        crate::handlers::extension_install::revoke_grant,
+        crate::handlers::extension_install::update,
+        crate::handlers::extensions::publish_extra,
+        crate::handlers::extensions::browse_marketplace,
+        crate::handlers::extensions_defaults::get_extra_defaults,
+        crate::handlers::extensions_defaults::set_extra_defaults,
         crate::handlers::config_reload::config_reload,
         crate::handlers::telemetry_otel::get_otel_status,
         crate::handlers::telemetry_otel::post_otel_test_export,
@@ -82,6 +87,8 @@ use utoipa::OpenApi;
         crate::handlers::sessions::update_session,
         crate::handlers::sessions::delete_session,
         crate::handlers::inbox::get_inbox,
+        crate::handlers::inbox::post_inbox_cursor_next,
+        crate::handlers::inbox::post_inbox_cursor_prev,
         crate::handlers::inbox_events::stream_inbox_events,
         crate::handlers::proposals::create_proposal,
         crate::handlers::proposals::list_proposals,
@@ -90,6 +97,7 @@ use utoipa::OpenApi;
         crate::handlers::proposals::reject_proposal,
         crate::handlers::inbox::claim_inbox_item,
         crate::handlers::inbox::release_inbox_item_claim,
+        crate::handlers::inbox::stop_inbox_item_manager,
         crate::handlers::inbox::put_session_viewing,
         crate::handlers::manager_decision::deliver_manager_decision,
         crate::handlers::switch_os::switch_os_session,
@@ -221,20 +229,35 @@ use utoipa::OpenApi;
             ah_rest_api_contract::DraftRuntimeConfig,
             ah_rest_api_contract::DraftTask,
             ah_rest_api_contract::DraftUpdate,
-            ah_rest_api_contract::ExtraInfo,
-            ah_rest_api_contract::ExtraMcpServerInfo,
-            ah_rest_api_contract::ExtraCredentialInfo,
-            ah_rest_api_contract::ExtrasListResponse,
-            ah_rest_api_contract::AddExtraRequest,
-            ah_rest_api_contract::ExtrasMutationResponse,
-            ah_rest_api_contract::MarketplaceExtraSummary,
+            ah_rest_api_contract::ExtensionInfo,
+            ah_rest_api_contract::ExtensionMcpServerInfo,
+            ah_rest_api_contract::ExtensionCredentialInfo,
+            ah_rest_api_contract::ExtensionsListResponse,
+            ah_rest_api_contract::AddExtensionRequest,
+            ah_rest_api_contract::ExtensionInstallPlanRequest,
+            ah_rest_api_contract::ExtensionInstallPlanResponse,
+            ah_rest_api_contract::ExtensionPartRequests,
+            ah_rest_api_contract::ExtensionPartApproval,
+            ah_rest_api_contract::ExtensionInstallRequest,
+            ah_rest_api_contract::ExtensionPartState,
+            ah_rest_api_contract::ExtensionInstallResponse,
+            ah_rest_api_contract::ExtensionUninstallRequest,
+            ah_rest_api_contract::ExtensionUninstallResponse,
+            ah_rest_api_contract::ExtensionPartGrant,
+            ah_rest_api_contract::ExtensionGrantsResponse,
+            ah_rest_api_contract::ExtensionApprovalsRequest,
+            ah_rest_api_contract::ExtensionRevokeRequest,
+            ah_rest_api_contract::ExtensionUpdateRequest,
+            ah_rest_api_contract::ExtensionUpdateResponse,
+            ah_rest_api_contract::ExtensionsMutationResponse,
+            ah_rest_api_contract::MarketplaceExtensionSummary,
             ah_rest_api_contract::MarketplaceBrowseResponse,
-            ah_rest_api_contract::ExtrasWithEntry,
-            ah_rest_api_contract::ExtraOptionsScope,
-            ah_rest_api_contract::ExtraEnablementState,
-            ah_rest_api_contract::ExtraEnablementEntry,
-            ah_rest_api_contract::ExtraDefaultsResponse,
-            ah_rest_api_contract::SetExtraDefaultsRequest,
+            ah_rest_api_contract::ExtensionsWithEntry,
+            ah_rest_api_contract::ExtensionOptionsScope,
+            ah_rest_api_contract::ExtensionEnablementState,
+            ah_rest_api_contract::ExtensionEnablementEntry,
+            ah_rest_api_contract::ExtensionDefaultsResponse,
+            ah_rest_api_contract::SetExtensionDefaultsRequest,
             ah_rest_api_contract::ConfigReloadRequest,
             ah_rest_api_contract::ConfigReloadCatalogEntry,
             ah_rest_api_contract::ConfigReloadDiffEntry,
@@ -272,8 +295,14 @@ use utoipa::OpenApi;
             ah_rest_api_contract::InboxChangeReason,
             ah_rest_api_contract::InboxResync,
             ah_rest_api_contract::InboxResyncReason,
+            ah_rest_api_contract::InboxCursorMoveRequest,
+            ah_rest_api_contract::InboxCursorMoveResponse,
+            ah_rest_api_contract::InboxCursorPosition,
+            ah_rest_api_contract::InboxCursorAhead,
             ah_rest_api_contract::InboxClaimRequest,
             ah_rest_api_contract::InboxClaim,
+            ah_rest_api_contract::InboxManagerComposing,
+            ah_rest_api_contract::InboxManagerStopped,
             ah_rest_api_contract::ManagerDecisionActionKind,
             ah_rest_api_contract::ManagerDecisionAction,
             ah_rest_api_contract::ManagerDecisionDelivery,
@@ -623,7 +652,45 @@ pub struct ForbiddenError {
     )
 )]
 pub async fn openapi_spec() -> ServerResult<Json<utoipa::openapi::OpenApi>> {
-    Ok(Json(ApiDoc::openapi()))
+    Ok(Json(served_openapi()))
+}
+
+/// The server's own document with the published contract's routes and
+/// schemas merged in (`specs/REST-Service/API.md` § Health and Version, the
+/// proposed amendment of 2026-11-30), so the served document lists every
+/// route the published one does.
+///
+/// The document is built once, on a thread of its own with
+/// [`OPENAPI_BUILD_STACK`] bytes of stack, and then cloned: utoipa's generated
+/// builders for some 900 schemas nest deeply enough, in a debug build, to
+/// overflow the 2 MiB stack of the thread serving a request (a test's
+/// `#[tokio::test]` thread serves its own server's requests).
+pub fn served_openapi() -> utoipa::openapi::OpenApi {
+    static SERVED: std::sync::OnceLock<utoipa::openapi::OpenApi> = std::sync::OnceLock::new();
+    SERVED.get_or_init(build_served_openapi_on_a_large_stack).clone()
+}
+
+/// The stack of the thread [`served_openapi`] builds the document on.
+pub const OPENAPI_BUILD_STACK: usize = 32 * 1024 * 1024;
+
+fn build_served_openapi_on_a_large_stack() -> utoipa::openapi::OpenApi {
+    let build = || {
+        let mut document = ApiDoc::openapi();
+        document.merge(ah_rest_api_contract::openapi_schema());
+        document
+    };
+    match std::thread::Builder::new()
+        .name("openapi-build".to_string())
+        .stack_size(OPENAPI_BUILD_STACK)
+        .spawn(build)
+    {
+        Ok(builder) => match builder.join() {
+            Ok(document) => document,
+            Err(panic) => std::panic::resume_unwind(panic),
+        },
+        // No thread to build on: build on this one, as before.
+        Err(_) => build(),
+    }
 }
 
 /// Swagger UI endpoint

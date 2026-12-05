@@ -178,6 +178,9 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         timestamp: completed_at_ms / 1_000,
         first_usage_at_ms: captured.first_usage_at_ns / 1_000_000,
         context_window_tokens: captured.context_window_tokens.filter(|tokens| *tokens > 0),
+        // A capture session's number travels on the remote proxy's post item,
+        // not in the record it builds here (LRC-AREQ1, "Record numbers").
+        number: None,
     }
 }
 
@@ -232,6 +235,51 @@ pub fn claude_transcript_usage_event(
             ah_rest_api_contract::TokenUsageSource::SessionFile;
     }
     Some(event)
+}
+
+/// The plan-cost estimates of a plan-worth listing
+/// (`GET /api/v1/account-limits/plan-worth`, `specs/Credentials-Management.md`
+/// § Plan cost), as a cost ledger prices subscription requests with them
+/// ([`ah_llm_cost::session_cost::SessionCost::from_ledger_with_plans`]). The
+/// one conversion the hub's usage summary and the session viewer both use, so
+/// a request's plan cost is the same in either. Each row's registry name is an
+/// alias of its account id, since a usage record may name its account by
+/// either. A row whose state is not one of the three, or whose window has no
+/// fixed length, prices nothing.
+pub fn plan_estimates(
+    list: &ah_rest_api_contract::PlanWorthList,
+) -> ah_llm_cost::session_cost::PlanEstimates {
+    use ah_llm_cost::session_cost::{EstimateState, PlanEstimate, PlanEstimates, PlanSeries};
+    let mut estimates = PlanEstimates::default();
+    for row in &list.rows {
+        if !row.account_name.is_empty() {
+            estimates.alias(row.account_name.clone(), row.account_id.clone());
+        }
+        let Some(state) = EstimateState::parse(&row.state) else {
+            continue;
+        };
+        let Some(per_month) = ah_llm_cost::plan_priors::windows_per_month(&row.window) else {
+            continue;
+        };
+        estimates.insert(
+            PlanSeries {
+                account: row.account_id.clone(),
+                class: row.model_class.clone(),
+                mode: row.mode.clone(),
+            },
+            PlanEstimate {
+                plan: row.plan.clone(),
+                window: row.window.clone(),
+                k_usd: row.k_usd,
+                k_interval_90_usd: row.k_interval_90_usd,
+                price_per_window_usd: row.plan_price_usd_month / per_month,
+                state,
+                unrescaled: row.unrescaled,
+                assumed_tier: row.assumed_tier,
+            },
+        );
+    }
+    estimates
 }
 
 #[cfg(test)]
@@ -530,5 +578,54 @@ mod tests {
             usage_event(&unnamed, UsageSource::LocalProxy).request_id_str(),
             "ah-local-proxy:ses:m:5:9"
         );
+    }
+
+    /// A listing's rows become the estimates of their series, at the price
+    /// per window of their month; a row of an unknown state or window kind
+    /// prices nothing.
+    #[test]
+    fn a_plan_worth_listing_becomes_the_estimates_of_its_series() {
+        use ah_llm_cost::session_cost::EstimateState;
+        use ah_rest_api_contract::{PlanWorthList, PlanWorthRow};
+        let row = |class: &str, mode: &str, state: &str, window: &str| PlanWorthRow {
+            account_id: "claude:work".into(),
+            account_name: "work".into(),
+            provider: "anthropic".into(),
+            plan: "claude-max".into(),
+            assumed_tier: true,
+            mapping_source: "test".into(),
+            model_class: class.into(),
+            mode: mode.into(),
+            window: window.into(),
+            plan_price_usd_month: 100.0,
+            k_usd: 775.0,
+            k_interval_90_usd: (520.0, 1316.0),
+            state: state.into(),
+            unrescaled: state == "prior",
+            prior_derived: false,
+            observations: 0,
+            worth_month_usd: 0.0,
+            worth_per_dollar: None,
+        };
+        let list = PlanWorthList {
+            now_ms: 1,
+            rows: vec![
+                row("opus", "standard", "prior", "weekly"),
+                row("sonnet", "standard", "measured", "weekly"),
+                row("opus", "fast", "guessed", "weekly"),
+                row("opus", "fast", "prior", "fortnightly"),
+            ],
+        };
+        let plans = plan_estimates(&list);
+        assert_eq!(plans.series().count(), 2);
+        let (_, opus) = plans.get("claude:work", "opus", "standard").expect("opus");
+        assert_eq!(opus.state, EstimateState::Prior);
+        assert!(opus.unrescaled && opus.assumed_tier);
+        assert!((opus.price_per_window_usd - 100.0 / (30.45 / 7.0)).abs() < 1e-9);
+        let (_, sonnet) = plans.get("claude:work", "sonnet", "standard").expect("sonnet");
+        assert_eq!(sonnet.state, EstimateState::Measured);
+        assert!(plans.get("claude:work", "opus", "fast").is_none());
+        // The registry name finds the account's series.
+        assert!(plans.get("work", "opus", "standard").is_some());
     }
 }
