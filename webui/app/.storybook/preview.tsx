@@ -44,6 +44,8 @@ import {
 import { WINDOW_CONTROLS_GLOBAL_TYPE, withWindowControls } from './window-controls';
 import { applyTheme, isThemeId, THEMES, themeLabel } from '@agent-harbor/webui-shared/lib/themes';
 import { startMotion } from '@agent-harbor/webui-shared/lib/motion';
+import { TUI_THEMES } from '../src/stories/tui/types';
+import { TERMINAL_PALETTES } from '../src/stories/tui/terminal-palettes';
 
 // The motion setting (`ui.motion`, Design-System.md "Motion") marks the root
 // as in the app: `data-motion` and `--motion-scale`, following the OS's
@@ -231,6 +233,38 @@ export const globalTypes = {
           ? `${profile.latencyMs} ms · ${profile.bandwidthKbps >= 1000 ? `${profile.bandwidthKbps / 1000} Mbps` : `${profile.bandwidthKbps} kbps`}`
           : 'no delay',
       })),
+    },
+  },
+  // The TUI stories (WTA-AREQ15): the TUI theme a capture is drawn in, and the
+  // terminal palette the screen is shown with (it repaints only what the TUI
+  // paints with ANSI colours: the `terminal` themes). Other stories ignore both.
+  tuiTheme: {
+    name: 'TUI theme',
+    description: 'The TUI theme the TUI stories are captured in (TUI-Color-Theme.md TCT-AREQ1)',
+    defaultValue: 'catppuccin-mocha',
+    toolbar: {
+      title: 'TUI theme',
+      icon: 'contrast',
+      dynamicTitle: true,
+      items: TUI_THEMES.map(theme => ({ value: theme, title: theme })),
+    },
+  },
+  terminalPalette: {
+    name: 'Terminal palette',
+    description: 'The terminal palette the TUI stories are shown with (TCT-AREQ2)',
+    defaultValue: 'auto',
+    toolbar: {
+      title: 'Palette',
+      icon: 'grid',
+      dynamicTitle: true,
+      items: [
+        { value: 'auto', title: 'Auto', right: 'by the TUI theme' },
+        ...Object.entries(TERMINAL_PALETTES).map(([value, palette]) => ({
+          value,
+          title: palette.label,
+          right: palette.light ? 'light' : 'dark',
+        })),
+      ],
     },
   },
 };

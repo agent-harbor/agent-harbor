@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   MissingToolError,
+  RECORDING_AHR,
   RECORDING_FILES,
   ahRecordingPlugin,
   createRecordingCache,
@@ -75,6 +76,7 @@ function fakeSpawn(delayMs = 5) {
               JSON.stringify(file === 'meta.json' ? { name: args[0] } : []),
             );
           }
+          writeFileSync(join(out, RECORDING_AHR), 'AHR');
         }
         child.emit('close', 0);
       }, delayMs);

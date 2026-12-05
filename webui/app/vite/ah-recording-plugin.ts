@@ -76,8 +76,17 @@ export const RECORDING_FILES = {
   keyframes: 'keyframes.json',
 } as const;
 
+/**
+ * The recording itself, kept beside its exports: the TUI captures replay it in
+ * the real viewer (WTA-AREQ15, vite/ah-tui-capture-plugin.ts).
+ */
+export const RECORDING_AHR = 'session.ahr';
+
+/** What a finished recording's directory holds. */
+const REQUIRED_FILES = [...Object.values(RECORDING_FILES), RECORDING_AHR];
+
 /** Written last into a finished recording's directory. */
-const COMPLETE = '.complete';
+export const COMPLETE = '.complete';
 
 /** The agent CLI each recorder agent runs, and the environment variable that overrides it. */
 const AGENT_TOOL: Record<string, { tool: string; env: string }> = {
@@ -132,6 +141,12 @@ export interface RecordingCache {
   bundle(name: string): Promise<Record<keyof typeof RECORDING_FILES, unknown>>;
   /** The files whose change changes the key (the dev server watches them). */
   inputs(name: string): string[];
+  /**
+   * A tool the pipeline runs, located as the recorder locates it (`AH`, `CODEX`
+   * … override PATH), with its `--version` line; `name` is the scenario the
+   * error message names. Throws {@link MissingToolError} when it is missing.
+   */
+  tool(name: string, tool: string, override?: string): { path: string; version: string };
 }
 
 /** A tool the recorder needs is not installed. */
@@ -158,6 +173,44 @@ function alive(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Takes a cache entry's lock directory, waiting while a live worker holds it,
+ * so parallel workers do not produce the same entry twice. Returns the release,
+ * or `null` when `done()` says another worker finished the entry meanwhile. A
+ * lock whose owner died is stale and broken.
+ */
+export async function takeCacheLock(
+  lockDir: string,
+  done: () => boolean,
+  timeoutMs: number,
+): Promise<(() => void) | null> {
+  const started = Date.now();
+  for (;;) {
+    try {
+      mkdirSync(lockDir);
+      writeFileSync(join(lockDir, 'pid'), String(process.pid));
+      return () => rmSync(lockDir, { recursive: true, force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    if (done()) return null;
+    let owner = NaN;
+    try {
+      owner = Number(readFileSync(join(lockDir, 'pid'), 'utf8'));
+    } catch {
+      /* being written */
+    }
+    if (Number.isFinite(owner) && owner > 0 && !alive(owner)) {
+      rmSync(lockDir, { recursive: true, force: true });
+      continue;
+    }
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`timed out waiting for the cache lock ${lockDir}`);
+    }
+    await sleep(250);
   }
 }
 
@@ -286,35 +339,8 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     }
   };
 
-  /** Takes the lock directory, waiting while a live worker holds it. */
-  const lock = async (lockDir: string, done: () => boolean): Promise<(() => void) | null> => {
-    const started = Date.now();
-    for (;;) {
-      try {
-        mkdirSync(lockDir);
-        writeFileSync(join(lockDir, 'pid'), String(process.pid));
-        return () => rmSync(lockDir, { recursive: true, force: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-      if (done()) return null;
-      let owner = NaN;
-      try {
-        owner = Number(readFileSync(join(lockDir, 'pid'), 'utf8'));
-      } catch {
-        /* being written */
-      }
-      // A lock whose owner died is stale.
-      if (Number.isFinite(owner) && owner > 0 && !alive(owner)) {
-        rmSync(lockDir, { recursive: true, force: true });
-        continue;
-      }
-      if (Date.now() - started > lockTimeoutMs) {
-        throw new Error(`ah-recording: timed out waiting for the recording lock ${lockDir}`);
-      }
-      await sleep(250);
-    }
-  };
+  const lock = (lockDir: string, done: () => boolean) =>
+    takeCacheLock(lockDir, done, lockTimeoutMs);
 
   const record = (name: string, out: string, log: string): Promise<void> =>
     new Promise((resolveRun, reject) => {
@@ -363,7 +389,7 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
               env[FAILED_ENV] = JSON.stringify({ ...failures(env), [id]: error.message });
               throw error;
             });
-            for (const file of Object.values(RECORDING_FILES)) {
+            for (const file of REQUIRED_FILES) {
               if (!existsSync(join(tmp, file))) {
                 throw new Error(
                   `ah-recording:${name}: \`${RECIPE} ${name}\` wrote no ${file}; see ${join(cacheRoot, `${id}.log`)}`,
@@ -408,7 +434,12 @@ export function createRecordingCache(options: RecordingCacheOptions): RecordingC
     };
   };
 
-  return { scenarios, key, isRecorded, ensure, bundle, inputs };
+  const tool = (name: string, toolName: string, override?: string) => ({
+    path: requireTool(name, toolName, override),
+    version: version(name, toolName, override),
+  });
+
+  return { scenarios, key, isRecorded, ensure, bundle, inputs, tool };
 }
 
 /** The repository root, from this file (webui/app/vite/). */

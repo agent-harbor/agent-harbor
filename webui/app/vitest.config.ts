@@ -11,6 +11,7 @@ import { resolve } from 'path';
 import { existsSync } from 'node:fs';
 import { createPlatformContractAliases } from './platform-contract-aliases';
 import { ahRecordingPlugin } from './vite/ah-recording-plugin';
+import { ahTuiCapturePlugin } from './vite/ah-tui-capture-plugin';
 
 const sharedSourceRoot = resolve(__dirname, '../shared/src');
 
@@ -33,6 +34,8 @@ export default defineConfig({
     // `ah-recording:<scenario>`: the recorded sessions the stand-ins replay,
     // recorded once and cached (WTA-AREQ13), the same plugin as Storybook's.
     ahRecordingPlugin(),
+    // `ah-tui-capture:…`: the TUI's own views captured from recordings (WTA-AREQ15).
+    ahTuiCapturePlugin(),
   ],
   test: {
     environment: 'jsdom',
