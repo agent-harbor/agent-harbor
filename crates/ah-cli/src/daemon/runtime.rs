@@ -2398,6 +2398,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
             manager_event_forks: manager.event_forks,
+            // `manager.acting-lifetime` and `manager.acting-bias`, applied to
+            // the Manager's setup when the scheduler starts; none when the
+            // host sets neither.
+            manager_schedule: (!manager.schedule.is_empty()).then(|| Box::new(manager.schedule)),
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
