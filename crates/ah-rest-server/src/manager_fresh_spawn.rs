@@ -72,14 +72,16 @@ pub struct ManagerSpawnConfig {
     pub feed_state: PathBuf,
 }
 
-/// The `git init` that makes a tenant's Manager journal. It inherits none of
-/// the server's secrets (`server_secrets::scrub_std`; security, 2026-12-02):
-/// `git` reads the environment (`GIT_*`, the global configuration and its
-/// templates), and nothing of the server's is meant for it. `PATH`, `HOME`
-/// and the rest of the environment pass through: `git` needs them to run and
-/// to find the operator's identity and configuration.
+/// The `git init` that makes a tenant's Manager journal. It gets only the
+/// allow-listed environment (`server_secrets::allow_list_std`, then the
+/// scrub; security, 2026-12-02 and its follow-up): `git` reads the
+/// environment (`GIT_*`, the global configuration and its templates) and runs
+/// its templates' hooks, and nothing of the server's is meant for it. `PATH`,
+/// `HOME`, the locale and Git's identity pass: `git` needs them to run and to
+/// find the operator's identity and configuration.
 fn journal_init_command(journal: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
+    ah_core::server_secrets::allow_list_std(&mut command);
     ah_core::server_secrets::scrub_std(&mut command);
     command.arg("-C").arg(journal).args(["init", "-q", "-b", "latest"]);
     command
@@ -1023,6 +1025,67 @@ mod tests {
         let command = journal_init_command(std::path::Path::new("/srv/feed/tenant-b/journal"));
         assert!(ah_core::server_secrets::command_is_scrubbed(&command));
         assert_eq!(command.get_program(), "git");
+    }
+
+    /// The `git init` of a Manager journal gets only the allow-listed
+    /// environment (the follow-up to the 2026-12-02 security issue): a `git`
+    /// earlier on `PATH` that records its environment sees `PATH` and an
+    /// ordinary `AH_*` setting, but not a host variable outside the list nor
+    /// an `AH_*` name that only looks like a secret's. Revert check: without
+    /// the allow-list it fails.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_manager_journals_git_init_gets_only_the_allow_listed_environment() {
+        use ah_process_output::ReliableOutput as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seen = dir.path().join("environment");
+        let git = dir.path().join("git");
+        std::fs::write(&git, format!("#!/bin/sh\nenv > '{}'\n", seen.display())).expect("fake git");
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut on_path = std::ffi::OsString::from(dir.path());
+        on_path.push(":");
+        on_path.push(&path);
+        let planted: [(&str, std::ffi::OsString); 4] = [
+            ("AH_FUTURE_SECRET_TOKEN", "planted-future-token-9b1d".into()),
+            ("HUB_HOST_ONLY_SETTING", "planted-host-setting-9b1d".into()),
+            ("AH_JOURNAL_PLAIN_SETTING", "plain-9b1d".into()),
+            ("PATH", on_path),
+        ];
+        let previous: Vec<_> =
+            planted.iter().map(|(name, _)| (*name, std::env::var_os(name))).collect();
+        for (name, value) in &planted {
+            // SAFETY: `serial(env)`; restored below.
+            unsafe { std::env::set_var(name, value) };
+        }
+        let run = journal_init_command(&dir.path().join("journal")).reliable_output();
+        for (name, value) in previous {
+            // SAFETY: as above.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+        run.expect("run the fake git");
+        let environment =
+            std::fs::read_to_string(&seen).expect("the fake git recorded its environment");
+        let has =
+            |name: &str| environment.lines().any(|line| line.starts_with(&format!("{name}=")));
+        for name in ["AH_FUTURE_SECRET_TOKEN", "HUB_HOST_ONLY_SETTING"] {
+            assert!(
+                !has(name),
+                "the child gets only the allow-listed environment, not {name}: {environment}"
+            );
+        }
+        assert!(has("PATH"), "PATH reaches git: {environment}");
+        assert!(
+            environment.lines().any(|line| line == "AH_JOURNAL_PLAIN_SETTING=plain-9b1d"),
+            "an ordinary AH_* setting reaches git: {environment}"
+        );
     }
 
     use crate::manager_acp_launch::ManagerAcpAgentKind;

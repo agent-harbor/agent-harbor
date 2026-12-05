@@ -26,6 +26,9 @@ live-openstack = []
 
 [dependencies]
 ah-cloud-bootstrap = { workspace = true }
+# `server_secrets::var`: the AWS credential chain reads the server's secrets
+# through its snapshot.
+ah-proc-contain = { workspace = true }
 # The `aws-provisioner` credential is a sealed vault object (`aws_provisioner`).
 ah-vault = { workspace = true }
 ah-vm = { workspace = true }

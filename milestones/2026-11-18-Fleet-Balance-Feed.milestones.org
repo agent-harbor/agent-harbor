@@ -380,6 +380,36 @@
 *** Modules to Study & Entry Points
     - =specs/Fleet-Balance/Away-Hours.md= § The away condition and § Stopping when the operator returns; =specs/Fleet-Balance/Backlog-Remedies.md= § Plenty and low; =specs/Trigger-Bindings.md= § Fleet conditions.
 
+** FBAL-M8: Operator supply with several people
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FBAL-M6
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   =crates/ah-fleet-balance= computes one operator's supply. Balance-Model.md
+   § Operator supply makes =O= of a workspace with several answering people
+   the load the eligible people can serve: a flow from waiting items to the
+   people allowed to answer them (route and grants), each person's capacity
+   their own =A_H / a=.
+
+*** Deliverables
+    - [ ] The operator input carries one entry per answering person (own signals or priors) and, per waiting item, the people eligible to answer it.
+    - [ ] =O= is the maximum flow from items to eligible people; it equals the sum when everyone may answer everything.
+    - [ ] Items count against the person who answers them; the snapshot carries one supply for the workspace, and each person's own supply only on their own surfaces.
+    - [ ] The hub supplies each item's eligible answerers from routing and grants.
+
+*** Verification
+    - test_name: test_operator_supply_counts_only_people_eligible_for_the_waiting_items
+      file: crates/ah-fleet-balance/tests/operator_supply.rs
+      description: Two people of ten sessions each; every waiting item may go to one of them, so =O= is 10. Control: either may answer every item, =O= is 20.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =specs/Fleet-Balance/Balance-Model.md= § Operator supply.
+    - =crates/ah-fleet-balance/src/operator.rs=.
+
 * References
   - =~/ah/tray-audit.md= and =~/ah/tray-decisions.md= (Q3).
   - [[file:2026-11-18-Slint-Tray-and-Launcher.milestones.org][Slint Tray and Launcher]]: STL-M14 depends on FBAL-M3.

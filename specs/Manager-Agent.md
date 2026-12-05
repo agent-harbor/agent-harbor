@@ -1281,7 +1281,8 @@ no server behaviour of its own:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
   [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
-  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  `approval_request`, `budget_approval_required`, `areq_approval` or `security_approval`) is refused
+  by the CLI, and the server refuses
   the routes that decide those to a Manager's token: the operator decides them.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
@@ -3819,7 +3820,7 @@ was given, and so it does not schedule evaluations.
     the item, so nothing the Manager decides afterwards is delivered. The
     stop action ends the Manager's claim and evaluation the same way, and
     the item stays with the operator.
-    ☐ Proposed, approval pending (FM25, 2026-11-28):
+    _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
     - The send takes the session's items for the operator before it is
       delivered, for one `manager.claim-lifetime`; the stop takes the one
       item until its wait ends. Meanwhile a Manager's claim is refused,
