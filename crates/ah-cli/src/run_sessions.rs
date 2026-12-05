@@ -147,6 +147,30 @@ struct QueuedWrite {
     op: SessionOp,
     reviewers: Vec<String>,
     wait: Option<u64>,
+    /// When it was queued: its own deadline counts from here.
+    enqueued_at: std::time::Instant,
+}
+
+/// What [`RunSessions::routed_on_hub`] did with a request.
+enum HubAnswer {
+    /// The daemon answered.
+    Reply(SessionWriteReply),
+    /// The write was queued for the daemon.
+    Queued,
+    /// It was neither performed nor queued.
+    NotAccepted(String),
+}
+
+impl HubAnswer {
+    /// The reply a caller of [`RunSessions::routed`] reads: a queued write is
+    /// done as far as the caller can tell; one not accepted has failed.
+    fn into_reply(self) -> SessionWriteReply {
+        match self {
+            Self::Reply(reply) => reply,
+            Self::Queued => SessionWriteReply::Done,
+            Self::NotAccepted(message) => SessionWriteReply::Failed { message },
+        }
+    }
 }
 
 /// Whether `op` asks for an answer rather than recording something: a query
@@ -241,9 +265,11 @@ pub struct RunSessions {
     /// `daemon.sqlite`. It retries the daemon instead ([`OnHub`]).
     on_hub: Option<OnHub>,
     /// On a hub with no daemon answering, this handle's writes in order: one
-    /// background task performs them when the daemon answers, within one
-    /// deadline from the first ([`Self::queue_on_hub`]).
-    hub_queue: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<QueuedWrite>>>,
+    /// background task performs them when the daemon answers, each within its
+    /// own deadline, and clears this when it has emptied
+    /// ([`Self::queue_on_hub`]).
+    hub_queue:
+        std::sync::Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<QueuedWrite>>>>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -664,6 +690,23 @@ impl RunSessions {
         let op = SessionOp::TryRegisterLaunch {
             descriptor: LaunchWire::from(descriptor),
         };
+        if let (Some(on_hub), Some(route)) = (&self.on_hub, &self.route) {
+            let reviewers = self.reviewers.lock().map(|known| (*known).clone()).unwrap_or_default();
+            let wait = self
+                .launch_baseline_wait
+                .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let answer = self.routed_on_hub(on_hub, route, reviewers, wait, op).await;
+            if matches!(answer, HubAnswer::Queued) {
+                // SH-AREQ5: the caller is told, on stderr, that its name is
+                // not held yet (`specs/Session-Handles.md`).
+                crate::detach::warn_if_name_unrecorded(
+                    descriptor.name,
+                    "no daemon answers on this hub yet, so the session's row, which holds the \
+                     name, is recorded when it does",
+                );
+            }
+            return Self::settle_result(answer.into_reply());
+        }
         match self.routed(op).await {
             Some(reply) => Self::settle_result(reply),
             None => self.try_register_launch_direct(descriptor).await,
@@ -1846,7 +1889,8 @@ impl RunSessions {
             return Ok(());
         }
         match ah_local_db::Database::default_daemon_path() {
-            Ok(path) if path.exists() => {}
+            // FHA-M4: a hub keeps no file; its daemon answers the check.
+            Ok(path) if path.exists() || hub_reason(&path).is_some() => {}
             _ => return Ok(()),
         }
         let Some(sessions) = Self::open(session_id).await else {
@@ -1865,7 +1909,21 @@ impl RunSessions {
             requested: requested.clone(),
         };
         match self.routed(op).await {
-            Some(reply) => Self::settle_result(reply),
+            // SH-AREQ5: only a held name refuses the launch. A check that
+            // could not be made (a daemon that failed it, or none answering
+            // on a hub) is reported and passes, as the direct check's does:
+            // the registration and the store check again.
+            Some(reply @ SessionWriteReply::NameHeld { .. }) => Self::settle_result(reply),
+            Some(SessionWriteReply::Done) => Ok(()),
+            Some(other) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    "could not check whether the session's name {} is held: {other:?}",
+                    requested.name
+                );
+                Ok(())
+            }
             None => {
                 // The scope a launcher's row is claimed in, read from the same
                 // keys `run_runtime_config` writes (a launcher's row names no
@@ -2579,7 +2637,7 @@ impl RunSessions {
             pending_baselines: std::sync::Mutex::default(),
             launch_baseline_wait: None,
             on_hub: None,
-            hub_queue: std::sync::Mutex::new(None),
+            hub_queue: std::sync::Arc::default(),
         }
     }
 
@@ -2627,10 +2685,10 @@ impl RunSessions {
     /// [`Self::routed`] on a hub ([`OnHub`]): never the file, and never a wait
     /// on the caller's path. The daemon is asked once. When it does not
     /// perform the request, a query fails at once and a write joins this
-    /// handle's queue ([`Self::queue_on_hub`]), answered `Done` now. Once a
-    /// write is queued, every later write queues behind it without asking
-    /// the daemon first, so none overtakes another (an owner pid before the
-    /// row that holds it).
+    /// handle's queue ([`Self::queue_on_hub`]). While writes are queued, every
+    /// later write queues behind them without asking the daemon first, so
+    /// none overtakes another (an owner pid before the row that holds it).
+    /// Once the queue has emptied, the handle asks the daemon directly again.
     async fn routed_on_hub(
         &self,
         on_hub: &OnHub,
@@ -2638,30 +2696,38 @@ impl RunSessions {
         reviewers: Vec<String>,
         wait: Option<u64>,
         op: SessionOp,
-    ) -> SessionWriteReply {
+    ) -> HubAnswer {
         let queued = self.hub_queue.lock().map(|queue| queue.is_some()).unwrap_or(false);
         if !queued || is_query(&op) {
             match route.call(&self.run_id, &reviewers, wait, op.clone()).await {
                 Ok(SessionWriteReply::Unsupported { .. }) | Err(_) => {}
-                Ok(reply) => return reply,
+                Ok(reply) => return HubAnswer::Reply(reply),
             }
         }
         if is_query(&op) {
-            return SessionWriteReply::Failed {
-                message: format!("no daemon answers, and {}", on_hub.why),
-            };
+            return HubAnswer::NotAccepted(format!("no daemon answers, and {}", on_hub.why));
         }
-        self.queue_on_hub(on_hub, route, reviewers, wait, op);
-        SessionWriteReply::Done
+        match self.queue_on_hub(on_hub, route, reviewers, wait, op) {
+            Ok(()) => HubAnswer::Queued,
+            Err(message) => HubAnswer::NotAccepted(message),
+        }
     }
 
     /// Queue `op` behind this handle's earlier writes on a hub with no daemon
     /// answering (`specs/Auto-Daemonization.md` § "Work that runs once per
-    /// host"). The first write starts one background task that performs them
-    /// in order when the daemon answers, all within one deadline. When the
-    /// deadline passes the remaining writes are dropped with one warning; when
-    /// this process exits first (a `--detach` launcher), they are dropped with
-    /// it, which the warning given when the first was queued says.
+    /// host"). The first write starts one background task that performs the
+    /// writes in order when the daemon answers, each within its own deadline
+    /// from when it was queued. A write past its deadline is dropped with a
+    /// warning. When the queue has emptied, the task clears it, so the handle
+    /// asks the daemon directly again, and the next write that the daemon does
+    /// not take starts a new one. Writes still queued when this process exits
+    /// first (a `--detach` launcher) are dropped with it, which the warning
+    /// given when the first is queued says.
+    ///
+    /// # Errors
+    ///
+    /// The write was not accepted (the queue's lock is poisoned): it is
+    /// answered as failed, never as done.
     fn queue_on_hub(
         &self,
         on_hub: &OnHub,
@@ -2669,81 +2735,111 @@ impl RunSessions {
         reviewers: Vec<String>,
         wait: Option<u64>,
         op: SessionOp,
-    ) {
-        if let SessionOp::TryRegisterLaunch { descriptor } = &op {
-            if let Some(requested) = &descriptor.name {
-                warn!(
-                    component = "ah-cli",
-                    operation = "run_sessions",
-                    session_id = %self.run_id,
-                    "the session's name {} is not checked or held until the daemon records the \
-                     session",
-                    requested.name
-                );
-            }
-        }
-        let Ok(mut queue) = self.hub_queue.lock() else {
-            return;
-        };
+    ) -> Result<(), String> {
+        let mut queue = self
+            .hub_queue
+            .lock()
+            .map_err(|_| "this handle's queue of registry writes is unusable".to_string())?;
         let sender = queue.get_or_insert_with(|| {
             if !HUB_WAIT_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 warn!(
                     component = "ah-cli",
                     operation = "run_sessions",
                     "no daemon performs the session registry's writes, and {}; they are queued \
-                     in order and performed when the daemon answers, within {:?}, and dropped \
-                     if this process exits first",
+                     in order and performed when the daemon answers, each within {:?}, and \
+                     dropped if this process exits first",
                     on_hub.why,
                     on_hub.deadline
                 );
             }
-            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<QueuedWrite>();
-            let (on_hub, route, run_id) = (on_hub.clone(), route.clone(), self.run_id.clone());
-            tokio::spawn(async move {
-                let deadline_at = std::time::Instant::now() + on_hub.deadline;
-                while let Some(write) = receiver.recv().await {
-                    match on_hub
-                        .retry_until(
-                            &route,
-                            &run_id,
-                            &write.reviewers,
-                            write.wait,
-                            write.op,
-                            deadline_at,
-                        )
-                        .await
-                    {
-                        Ok(SessionWriteReply::Done) => {}
-                        Ok(reply) => warn!(
-                            component = "ah-cli",
-                            operation = "run_sessions",
-                            session_id = %run_id,
-                            "a queued session-registry write was not performed: {reply:?}"
-                        ),
-                        Err(why) => {
-                            receiver.close();
-                            let mut dropped = 1usize;
-                            while receiver.try_recv().is_ok() {
-                                dropped += 1;
-                            }
-                            warn!(
-                                component = "ah-cli",
-                                operation = "run_sessions",
-                                session_id = %run_id,
-                                "{dropped} queued session-registry write(s) dropped: {why}"
-                            );
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<QueuedWrite>();
+            tokio::spawn(Self::perform_queue(
+                receiver,
+                std::sync::Arc::clone(&self.hub_queue),
+                on_hub.clone(),
+                route.clone(),
+                self.run_id.clone(),
+            ));
+            sender
+        });
+        sender
+            .send(QueuedWrite {
+                op,
+                reviewers,
+                wait,
+                enqueued_at: std::time::Instant::now(),
+            })
+            .map_err(|_| "this handle's queue of registry writes has ended".to_string())
+    }
+
+    /// The task behind [`Self::queue_on_hub`]: perform `receiver`'s writes in
+    /// order, each until its own deadline, and clear `shared` once none is
+    /// left, under the lock a sender holds while it sends, so no write is
+    /// queued to a task that has ended.
+    async fn perform_queue(
+        mut receiver: tokio::sync::mpsc::UnboundedReceiver<QueuedWrite>,
+        shared: std::sync::Arc<
+            std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<QueuedWrite>>>,
+        >,
+        on_hub: OnHub,
+        route: SessionWriteRoute,
+        run_id: String,
+    ) {
+        loop {
+            let write = match receiver.try_recv() {
+                Ok(write) => write,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    let mut queue = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                    match receiver.try_recv() {
+                        Ok(write) => {
+                            drop(queue);
+                            write
+                        }
+                        Err(_) => {
+                            *queue = None;
                             return;
                         }
                     }
                 }
-            });
-            sender
-        });
-        let _ = sender.send(QueuedWrite {
-            op,
-            reviewers,
-            wait,
-        });
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return,
+            };
+            let deadline_at = write.enqueued_at + on_hub.deadline;
+            match on_hub
+                .retry_until(
+                    &route,
+                    &run_id,
+                    &write.reviewers,
+                    write.wait,
+                    write.op,
+                    deadline_at,
+                )
+                .await
+            {
+                Ok(SessionWriteReply::Done) => {}
+                Ok(SessionWriteReply::NameHeld {
+                    name,
+                    holder_session_id,
+                }) => warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    session_id = %run_id,
+                    "the session's name {name} is held by session {holder_session_id}, so the \
+                     queued registration was refused and the session has no row"
+                ),
+                Ok(reply) => warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    session_id = %run_id,
+                    "a queued session-registry write was not performed: {reply:?}"
+                ),
+                Err(why) => warn!(
+                    component = "ah-cli",
+                    operation = "run_sessions",
+                    session_id = %run_id,
+                    "a queued session-registry write was dropped: {why}"
+                ),
+            }
+        }
     }
 
     /// Try to have the daemon perform `op`. `Some(reply)`: the daemon did, or
@@ -2757,7 +2853,9 @@ impl RunSessions {
                 .launch_baseline_wait
                 .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
             if let Some(on_hub) = &self.on_hub {
-                return Some(self.routed_on_hub(on_hub, route, reviewers, wait, op).await);
+                return Some(
+                    self.routed_on_hub(on_hub, route, reviewers, wait, op).await.into_reply(),
+                );
             }
             let first = route.call(&self.run_id, &reviewers, wait, op.clone()).await;
             match first {
@@ -4254,6 +4352,175 @@ mod tests {
             1,
             "only the marker"
         );
+    }
+
+    /// A daemon for a registry handle on a hub, which a test brings up and
+    /// down: while down it does not answer; while up it performs every
+    /// request it is sent and records the operation's name.
+    #[derive(Clone, Default)]
+    struct StubDaemon {
+        up: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        performed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl StubDaemon {
+        fn set_up(&self, up: bool) {
+            self.up.store(up, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn performed(&self) -> Vec<String> {
+            self.performed.lock().expect("lock").clone()
+        }
+
+        /// A registry handle on a hub over `path` that this daemon answers,
+        /// whose queued writes each wait at most `deadline`.
+        fn handle(&self, path: &Path, deadline: Duration) -> RunSessions {
+            let daemon = self.clone();
+            let route = SessionWriteRoute::stubbed(
+                path,
+                crate::session_write::StubRoute(std::sync::Arc::new(move |op: &SessionOp| {
+                    if !daemon.up.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(Unavailable("the stub daemon is down".to_string()));
+                    }
+                    let name = serde_json::to_value(op).expect("encode")["op"]
+                        .as_str()
+                        .unwrap_or("?")
+                        .to_string();
+                    daemon.performed.lock().expect("lock").push(name);
+                    Ok(match op {
+                        SessionOp::RunStatus => SessionWriteReply::Status {
+                            value: Some("running".to_string()),
+                        },
+                        _ => SessionWriteReply::Done,
+                    })
+                })),
+            );
+            RunSessions::with_parts(None, path, "run-queue", Some(route))
+                .on_hub("this is a test hub".to_string())
+                .with_hub_deadline(deadline)
+        }
+    }
+
+    /// Wait up to `bound` for `condition`.
+    async fn eventually(bound: Duration, condition: impl Fn() -> bool) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < bound {
+            if condition() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        condition()
+    }
+
+    /// FHA-M4 (ra-cli-start's re-review, scenario A): once a handle's queue
+    /// has given up on a write (its deadline passed with no daemon), a
+    /// daemon that comes up later performs the handle's next write. The
+    /// handle asks it directly again rather than queueing to a task that has
+    /// ended and reporting the write done.
+    #[tokio::test]
+    async fn a_write_after_the_queue_gave_up_reaches_a_daemon_that_came_up() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let daemon = StubDaemon::default();
+        let deadline = Duration::from_secs(1);
+        let runs = daemon.handle(&path, deadline);
+        runs.record_owner_pid(1).await;
+        tokio::time::sleep(deadline + Duration::from_millis(1500)).await;
+        assert!(daemon.performed().is_empty(), "no daemon was up");
+
+        daemon.set_up(true);
+        runs.record_owner_pid(2).await;
+        assert!(
+            eventually(Duration::from_secs(3), || daemon.performed().len() == 1).await,
+            "the write after the queue gave up was not performed: {:?}",
+            daemon.performed()
+        );
+        assert_eq!(runs.run_status().await.as_deref(), Some("running"));
+    }
+
+    /// FHA-M4 (scenario B): a queue that drained hands the handle back to the
+    /// daemon, and a write that a later daemon restart sends to a new queue
+    /// gets its own deadline, long after the first queue's would have passed.
+    #[tokio::test]
+    async fn a_write_queued_long_after_the_queue_drained_gets_its_own_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let daemon = StubDaemon::default();
+        let deadline = Duration::from_secs(2);
+        let runs = daemon.handle(&path, deadline);
+        runs.record_owner_pid(1).await;
+        daemon.set_up(true);
+        assert!(
+            eventually(Duration::from_secs(3), || daemon.performed().len() == 1).await,
+            "the first write drained"
+        );
+        // Past the first write's deadline, the daemon restarts.
+        tokio::time::sleep(deadline + Duration::from_millis(500)).await;
+        daemon.set_up(false);
+        runs.record_owner_pid(2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        daemon.set_up(true);
+        assert!(
+            eventually(Duration::from_secs(3), || daemon.performed().len() == 2).await,
+            "the write queued during the restart was dropped: {:?}",
+            daemon.performed()
+        );
+    }
+
+    /// FHA-M4: each queued write has its own deadline. A write queued behind
+    /// one the queue gives up on is still performed when the daemon comes up
+    /// within its own deadline.
+    #[tokio::test]
+    async fn each_queued_write_has_its_own_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let daemon = StubDaemon::default();
+        let deadline = Duration::from_secs(2);
+        let runs = daemon.handle(&path, deadline);
+        runs.record_owner_pid(1).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        runs.record_owner_pid(2).await;
+        // The first write's deadline passes; the second's has 1.5 s left.
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        daemon.set_up(true);
+        assert!(
+            eventually(Duration::from_secs(3), || daemon.performed().len() == 1).await,
+            "the second write was dropped with the first: {:?}",
+            daemon.performed()
+        );
+    }
+
+    /// SH-AREQ5 on a hub: only a held name refuses a launch. A check that
+    /// could not be made (here, no daemon answering) passes, as the direct
+    /// check's does; a held one refuses.
+    #[tokio::test]
+    async fn a_name_check_that_could_not_be_made_does_not_refuse_the_launch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let daemon = StubDaemon::default();
+        let runs = daemon.handle(&path, Duration::from_secs(1));
+        let requested = requested_name("hub-name", false);
+        runs.refuse_a_held_name_for_launch(&requested)
+            .await
+            .expect("a check that could not be made passes");
+
+        let held = RunSessions::with_parts(
+            None,
+            &path,
+            "run-held",
+            Some(SessionWriteRoute::stubbed(
+                &path,
+                crate::session_write::StubRoute(std::sync::Arc::new(|_: &SessionOp| {
+                    Ok(SessionWriteReply::NameHeld {
+                        name: "hub-name".to_string(),
+                        holder_session_id: "ses-holder".to_string(),
+                    })
+                })),
+            )),
+        )
+        .on_hub("this is a test hub".to_string());
+        assert!(held.refuse_a_held_name_for_launch(&requested).await.is_err());
     }
 
     /// FHA-M4: a launch on a hub with no daemon answering does not wait for

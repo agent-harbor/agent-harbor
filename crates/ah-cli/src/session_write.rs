@@ -310,6 +310,26 @@ pub(crate) enum Exchange {
 pub struct SessionWriteRoute {
     database: PathBuf,
     pid_file: PathBuf,
+    /// Tests only: answers [`Self::call`] in place of a daemon.
+    #[cfg(test)]
+    stub: Option<StubRoute>,
+}
+
+/// Tests only: how a [`StubRoute`] answers one request.
+#[cfg(test)]
+pub(crate) type StubAnswer =
+    dyn Fn(&SessionOp) -> Result<SessionWriteReply, Unavailable> + Send + Sync;
+
+/// Tests only: a daemon that answers each request it is sent, or is absent.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct StubRoute(pub(crate) std::sync::Arc<StubAnswer>);
+
+#[cfg(test)]
+impl std::fmt::Debug for StubRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StubRoute")
+    }
 }
 
 impl SessionWriteRoute {
@@ -327,6 +347,17 @@ impl SessionWriteRoute {
         Self {
             database: std::path::absolute(database).unwrap_or_else(|_| database.to_path_buf()),
             pid_file,
+            #[cfg(test)]
+            stub: None,
+        }
+    }
+
+    /// Tests only: a route for `database` that `stub` answers.
+    #[cfg(test)]
+    pub(crate) fn stubbed(database: &Path, stub: StubRoute) -> Self {
+        Self {
+            stub: Some(stub),
+            ..Self::new(database, PathBuf::from("/nonexistent/stubbed.pid"))
         }
     }
 
@@ -397,6 +428,10 @@ impl SessionWriteRoute {
         launch_baseline_wait_ms: Option<u64>,
         op: SessionOp,
     ) -> Result<SessionWriteReply, Unavailable> {
+        #[cfg(test)]
+        if let Some(stub) = &self.stub {
+            return (stub.0)(&op);
+        }
         let deadline = op.deadline();
         let payload = serde_json::to_vec(&SessionWriteRequest {
             version: SESSION_WRITE_PROTOCOL_VERSION,

@@ -45,3 +45,24 @@
   - The proxy reads the hub database's account-limit store directly on a
     hub. It would need the hub's database URL, which the proxy does not
     otherwise hold.
+
+* Related G6 gaps recorded here (hub-ha, 2026-12-05)
+
+** A hand-over to the previous build does not refuse a malformed hub selector
+
+  During an in-place hand-over (Live-Upgrades), a failed start can exec the
+  previous build. A build from before FHA-M4 does not stop on an
+  =AH_HUB_POSTGRES_URL= it cannot use: without its REST server it would take
+  SQLite mode, open =daemon.sqlite= and remove the hub's marker. FHA-M4's
+  daemons refuse such a start (=selected_postgres_hub=,
+  =f966212cbb48=); the window closes once no build older than that can be
+  handed back to.
+
+** The terminal recording of a session run on the hub's own host stays on that host
+
+  =recording.ahr= of a session that ran on the hub's host is written by that
+  host's recorder and read by follower viewers from there (Session-Sharing
+  M13); FHA-M4 leaves it host-local (=specs/Fleet-Session-Archive.md= § 3.9).
+  When that replica's host dies, the terminal recordings of the sessions that
+  ran there are lost: their scrollback and follower replay, not their events,
+  which devices upload into the database.
