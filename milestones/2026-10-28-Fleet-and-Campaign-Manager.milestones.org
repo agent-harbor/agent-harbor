@@ -1452,8 +1452,10 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       - The fork inherits `@<plan-slug>`'s warm prompt cache (Workspace Index + Behavior Files + Manager Journal; the acceptance threshold is FM12 probe 2's) and performs all ground-truth reading (`specs/`, diffs, test logs) inside the disposable fork so the canonical Manager's context stays clean.
     - [ ] Enforce the **Gate-Then-Nudge** Manager Fork Exit Contract in `crates/ah-manager-agent/src/fork_runner.rs` (new):
       - When a state-changing Manager fork ends its turn without writing a lint-valid `.ah/manager-journal/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` entry, the orchestrator sends a follow-up nudge into the fork session instructing it to write the journal entry (up to the retry budget) before falling back to a substrate-synthesized entry (`:CONFIDENCE: substrate-synthesized`).
+      - The gate admits only an entry that names this fork: its `:SESSION_ID:` and the id of the event it processed, in `:REFS:`. An entry another fork wrote, even in the same second under the same slug, does not satisfy it; two forks never share a journal path, because the path carries the fork's event id when the timestamp and slug collide. A nudge or a retry that finds this fork's entry already written does not write a second one.
     - [ ] Implement Pre-Teardown Experience Preservation (`FM-AREQ13`) in `crates/ah-rest-server/src/handlers/sessions.rs` and `crates/ah-core/src/session_teardown.rs` (new):
       - Before any worker or sub-agent session is torn down, archived, or its worktree cleaned up, run a teardown distillation hook that checks whether the session produced unrecorded decisions, non-obvious root causes, or environment discoveries, and writes a concise `.ah/manager-journal/<YYYY>/<MM>/<DATETIME>-teardown-<slug>.org` entry (plus `.ah/host-memory/<hostname>.md` only if a host-specific hardware/OS quirk was discovered).
+      - The worktree is removed only after that entry is durably written (fsynced and, where the journal is versioned, committed). When the entry cannot be written, teardown keeps the worktree and its session record, marks the session `teardown-blocked` with the write error, and retries; nothing is deleted while the only record of the findings is the worktree.
 
 *** Verification
     - test_name: test_manager_fork_gate_then_nudge_exit_contract
@@ -1467,6 +1469,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Unit test verifying that tearing down a worker session with an unrecorded root-cause discovery writes a lint-valid `.ah/manager-journal/` teardown entry before the worktree is removed (`FM-AREQ13`).
       status: pending
       vacuity_guard: Asserts the teardown `.org` file exists on disk and cites the torn-down `:SESSION_ID:` in `:REFS:` after session deletion completes
+    - test_name: test_gate_then_nudge_admits_only_the_forks_own_entry
+      file: crates/ah-manager-agent/src/fork_runner.rs
+      description: Two forks for one milestone end in the same second with the same slug; only the fork that wrote an entry naming its own `:SESSION_ID:` and event id passes the gate, the other is nudged.
+      status: pending
+      falsifying_mutation: Admitting any lint-valid entry under the timestamp and slug lets the second fork pass on the first fork's entry
+      negative_control: A single fork writing its own entry passes on Turn 1
+    - test_name: test_teardown_keeps_the_worktree_when_the_journal_entry_cannot_be_written
+      file: crates/ah-core/src/session_teardown.rs
+      description: With the journal directory made unwritable, tearing down a worker that has an unrecorded finding leaves its worktree and session record in place, marked `teardown-blocked`; once the directory is writable again, the retry writes the entry and then removes the worktree.
+      status: pending
+      falsifying_mutation: Removing the worktree before checking the write result deletes the only copy of the finding
+      negative_control: With a writable journal, teardown writes the entry and removes the worktree
     - test_name: e2e_smart_loop_forks_from_campaign_manager_with_zero_main_context_bloat
       file: tests/e2e-tests/acp-client-runs-scenario/tests/smart_loop_manager_fork.rs
       description: Higher-layer E2E test in `tests/e2e-tests/acp-client-runs-scenario/` running a 2-milestone campaign under `--loop smart`, verifying each milestone transition forks from `@<plan-slug>`, reads ground-truth files in the fork, writes a `.ah/manager-journal/` entry, and leaves the canonical `@<plan-slug>` transcript free of fork tool-call bloat.
@@ -3030,10 +3044,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       decide; a daemon's scheduler claiming the item on the hub holds it at
       the origin, whose check of the relayed decision then finds the claim
       held.
-    - [ ] S4 The process e2e, a real hub and two daemons: B runs a
+    - [X] S4 The process e2e, a real hub and two daemons: B runs a
       deterministic agent that asks a question in its TUI with consent; the
       Manager's scheduler on A answers; B's PTY receives the answer. A session
-      without consent is left to the operator. Needs FM24 on agents.
+      without consent is left to the operator. The Manager's acting point is
+      configurable (=manager.acting-lifetime=, =manager.acting-bias=,
+      =specs/Configuration.md=, approval pending). The e2e found that a
+      daemon's scheduler started before its hub connection never polled the
+      hub's inbox; the poll now arms when a server joins.
     - [ ] S5 The hub variant: the Manager on the hub answers B's directly
       started, streamed-up session, as a process e2e (the claim relay it
       needs is S3b).
@@ -3224,14 +3242,35 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: S7 review. The origin's side of a relayed prompt (prompt_session_here) ends the Manager's claim on the session's item there and cancels the session's evaluations.
       status: passing
       negative_control: review mutation, prompt_session_here not calling the_user_answers
-    - test_name: a_manager_on_one_daemon_answers_a_native_question_on_another_through_the_hub
-      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
-      description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager answers; B's agent receives the answer keystrokes.
-      status: pending
+    - test_name: a_daemons_manager_answers_a_consenting_direct_session_on_another_daemon
+      file: crates/ah-cli/tests/fm25_fleet_manager_e2e.rs
+      description: S4. Real ah server hub, daemons A and B; B's consenting direct session asks a question in its TUI; A's Manager, asked once about the question, answers; B's agent receives option 2 once, the hub's terminal shows it, and the item leaves the hub's inbox.
+      status: passing
+      falsifying_mutation: start_evaluation_scheduler ignoring the configured schedule (=Some(_) => setup=): B never receives an answer
       allowed_mocks: fake agent scripts for B's agent and A's Manager agent (deterministic answers)
-      negative_control: a_manager_on_one_daemon_leaves_a_session_without_consent_to_the_operator
+      negative_control: a_session_without_consent_is_left_to_the_operator
+    - test_name: a_session_without_consent_is_left_to_the_operator
+      file: crates/ah-cli/tests/fm25_fleet_manager_e2e.rs
+      description: S4. Beside a consenting control session that A's Manager answers, B's sessions whose auto-answer set does not cover questions stay in the hub's inbox, unclaimed and unanswered, and the Manager is asked only about the control.
+      status: passing
+      allowed_mocks: fake agent scripts for B's agents and A's Manager agent
+    - test_name: e2e_a_daemons_scheduler_polls_a_hub_that_joined_after_it_started
+      file: crates/ah-rest-server/tests/fleet_manager_substrate_rest.rs
+      description: S4, found by the process e2e. A daemon's scheduler whose first read found no server connected polls the hub once it joins, with nothing of the daemon's own waking it, and the Manager answers the hub's question.
+      status: passing
+      falsifying_mutation: the fleet-poll arm waiting forever while no server is connected (the arm before the fix)
+      allowed_mocks: ScriptedManagerLlm behind a gate; TestTaskController; ManualWarmthClock
+    - test_name: e2e_the_configured_acting_lifetime_moves_the_acting_point
+      file: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs
+      description: S4. A configured =manager.acting-lifetime= moves the acting point of an item from the setup's default.
+      status: passing
+      allowed_mocks: ScriptedManagerLlm; TestTaskController; ManualWarmthClock
+    - test_name: test_the_configured_schedule_replaces_the_setups_defaults
+      file: crates/ah-rest-server/src/evaluation_scheduler_tests.rs
+      description: S4. ManagerScheduleSettings::apply replaces the setup's acting lifetime and bias, and only the fields given.
+      status: passing
     - test_name: a_manager_on_the_hub_answers_a_native_question_on_a_daemon
-      file: crates/ah-cli/tests/fleet_manager_substrate_fm25.rs
+      file: crates/ah-cli/tests/fm25_fleet_manager_e2e.rs
       description: S5. The hub's Manager answers B's directly started session's question; the claim is taken at B.
       status: pending
       allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent

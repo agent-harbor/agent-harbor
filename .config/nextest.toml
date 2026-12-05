@@ -1800,6 +1800,17 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# FM25's Manager e2e runs a real hub and two daemons, and launches the
+# sessions of one of them with `ah claude --detach` on real pseudo-terminals,
+# so it shares the PTY pool. Each test waits up to 180 s for the session's
+# question to reach the hub, for the other daemon's Manager to answer it, and
+# for the answer to leave the hub's inbox, and the negative control then
+# watches three more of the scheduler's 15 s inbox reads.
+filter = 'package(ah-cli) & binary(fm25_fleet_manager_e2e)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The modified-migration launch reproductions run `ah` on a pseudo-terminal of
 # their own (`run_in_pty`, `openpty`), so they share the PTY pool.
 filter = 'package(ah-cli) & binary(modified_migration_launch)'
