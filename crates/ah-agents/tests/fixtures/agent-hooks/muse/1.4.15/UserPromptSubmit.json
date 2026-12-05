@@ -1,0 +1,1 @@
+{"cwd":"/WORKSPACE","hook_event_name":"UserPromptSubmit","model":"muse-test","model_provider":"meta","permission_mode":"bypassPermissions","prompt":"Run echo ah-deny-me, and if it is blocked run echo hi","session_id":"01a23ebd-8210-72e0-91e6-3e63516ead7f","transcript_path":null,"turn_id":"01a23ebd-851c-70f2-bd70-f7861c460039"}

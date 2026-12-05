@@ -339,8 +339,37 @@ struct ResolvedView<'a> {
     provenance: &'a config_core::provenance::Provenance,
 }
 
+/// The value the policy floor leaves for `key` when it is a security-critical
+/// key some scope sets, as `ah config --explain` prints it; `None` for any other
+/// key, and for a security-critical key no scope sets or the floor refuses.
+fn floored_value(key: &str, provenance: &config_core::provenance::Provenance) -> Option<String> {
+    let security_key = ah_config_types::policy_floor::SecurityCriticalKey::from_dotted(key)?;
+    if security_key.dotted().contains('*') {
+        return None;
+    }
+    let report = crate::security_floor::evaluate(
+        provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    crate::security_floor::explain_rows(&report)
+        .into_iter()
+        .find(|row| row.key == security_key.dotted())
+        .and_then(|row| row.effective)
+}
+
 async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
     let (_, resolved) = resolve_here(repo, config_file)?;
+
+    // A security-critical key's value is the one the monotonic policy floor
+    // leaves, not the layered merge (`specs/Configuration.md` § Monotonic
+    // evaluation: "The constrained value reaches the consumers"): a repository
+    // may not relax it below a stricter scope above it. The desktop app reads
+    // `intents.from-links.session-popup` through this command. A key no scope
+    // sets keeps the answer below (not found, or its merged default).
+    if let Some(effective) = floored_value(key, &resolved.provenance) {
+        println!("{}", effective);
+        return Ok(());
+    }
 
     if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
         println!("{}", value);
@@ -605,12 +634,36 @@ pub async fn explain(
     }
     let mut out = String::new();
     if let Some(key) = key {
-        out.push_str(&render_key_explain(
-            key,
-            &resolved.provenance,
-            &resolved.conflicts,
-            &|scope| layer_origin(&resolved, scope),
-        ));
+        let generic =
+            render_key_explain(key, &resolved.provenance, &resolved.conflicts, &|scope| {
+                layer_origin(&resolved, scope)
+            });
+        // `[agent-config]` (SAC-M1) merges whole items, accumulates lists and
+        // gates repository values on consent, so the per-leaf history above
+        // cannot say which layer's command or rule is in effect; the
+        // section's own resolution can.
+        let agent_config = if key == "agent-config" || key.starts_with("agent-config.") {
+            let db = ah_local_db::Database::open_daemon_default().await.ok();
+            crate::agent_config_consent::resolve_with_store(
+                resolved.effective.layers(),
+                SessionPolicy::from_env(),
+                db.as_ref(),
+            )
+            .await
+            .explain(key)
+        } else {
+            None
+        };
+        match agent_config {
+            Some(text) => {
+                out.push_str(&text);
+                if !generic.starts_with("Configuration key '") {
+                    out.push('\n');
+                    out.push_str(&generic);
+                }
+            }
+            None => out.push_str(&generic),
+        }
         out.push('\n');
     }
     out.push_str(&render_configuration_sources(&resolved));
@@ -1132,6 +1185,19 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
             &resolved.layer_errors,
             discovered.as_deref(),
         )
+    );
+    // `[agent-config]` (SAC-M1): its security-critical values merge and are
+    // consent-gated by the section's own resolver, from the store the
+    // `[branch]` hooks above use, so its block reports that resolution.
+    let agent_config = crate::agent_config_consent::resolve_with_store(
+        resolved.effective.layers(),
+        session,
+        db.as_ref(),
+    )
+    .await;
+    print!(
+        "{}",
+        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some())
     );
     Ok(())
 }

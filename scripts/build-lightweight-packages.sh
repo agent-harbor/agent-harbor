@@ -46,6 +46,8 @@
 #
 #   $0 --print-payload-attributes prints each payload and the flake attribute
 #   it is built from, tab-separated, and builds nothing.
+#   $0 --print-version prints the package version the other modes would use
+#   (VERSION, else `git describe`, normalised), and builds nothing.
 
 set -euo pipefail
 
@@ -133,9 +135,17 @@ get_version() {
     fi
   fi
 
-  # Ensure version starts with a digit (required by deb/rpm).
-  # If it starts with a letter (e.g., commit hash), prefix with "0.0.0+".
-  if [[ ! "${version}" =~ ^[0-9] ]]; then
+  # Ensure the version starts with a dotted numeric release, MAJOR.MINOR.PATCH
+  # (deb and rpm need a leading digit, and nFPM needs more than that).
+  # Anything else is a commit hash from `git describe --always`, and gets the
+  # prefix "0.0.0+". A hash that starts with a digit is still a hash: nFPM
+  # reads a version that is only digits (`8250371856`) as a semantic version
+  # and writes it as `8250371856.0.0`, but copies the relation texts of
+  # `depends:` as given (`agent-harbor-fs (= 8250371856-1)`), so the .deb
+  # could never be installed (release dry run 46298029534, commit 82503718566,
+  # "Verify Linux packages in containers": "held broken packages"). A hash
+  # such as `9edbf3e434` is not reread that way, only because it has a letter.
+  if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
     version="0.0.0+${version}"
   fi
 
@@ -430,6 +440,11 @@ main() {
 
   # Resolve the channel before anything is built: an unknown value exits 2.
   CHANNEL_SUFFIX="$(ah_build_channel_suffix)" || exit 2
+
+  if [[ "${format}" == "--print-version" ]]; then
+    get_version
+    return 0
+  fi
 
   if [[ "${format}" == "--print-payload-attributes" ]]; then
     local payload

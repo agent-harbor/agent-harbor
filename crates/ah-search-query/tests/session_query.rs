@@ -128,6 +128,9 @@ fn every_filter_key_parses() {
         ("account:Me@Example.com", "account", &["Me@Example.com"]),
         (r#"profile:"Profile 3""#, "profile", &["Profile 3"]),
         ("origin:ask", "origin", &["ask"]),
+        // `sort:` orders rather than filters, but the parser reads it as a
+        // filter term of its enumeration (the spec's key table).
+        ("sort:Recent", "sort", &["recent"]),
     ];
     for (input, key, values) in cases {
         assert_eq!(
@@ -338,7 +341,9 @@ fn unknown_keys_and_empty_values() {
         errors("x foo:bar"),
         [err(ErrorCode::UnknownKey, "foo:", 2, 2, 9)]
     );
-    assert_eq!(errors("https://example.com")[0].1, "https:");
+    // A URL is text, but a scheme without `//` and something after it is a
+    // key (`url_shaped_terms_are_literal_text`).
+    assert_eq!(errors("https:")[0].1, "https:");
     assert_eq!(query("12:30").text, [word("12:30")]);
     assert_eq!(
         errors("agent:"),
@@ -415,4 +420,43 @@ fn errors_serialize_in_the_wire_shape() {
             "message": "Regular expressions are not supported (.*); quote the term to search for it as text",
         }])
     );
+}
+
+/// A URL-shaped term (`scheme://…`) is literal free text: not a key, not
+/// split on `:`, not checked for regular expressions, canonical as typed.
+/// `url:` keeps its meaning, and the near misses stay keys.
+#[test]
+fn url_shaped_terms_are_literal_text() {
+    let url = |text: &str| TextTerm {
+        kind: TextKind::Url,
+        text: text.into(),
+    };
+    let pr = "https://github.com/example-org/ledger/pull/4242";
+    assert_eq!(query(pr).text, [url(pr)]);
+    let odd = "https://example.com/a.*b?x=[1-2]|y#$frag";
+    assert_eq!(query(odd).text, [url(odd)]);
+    let both = query(&format!("@codex retry {pr}"));
+    assert_eq!(both.text, [word("retry"), url(pr)]);
+    assert_eq!(both.filters, [filter("agent", false, &["codex"])]);
+    assert_eq!(
+        query(&format!("url:{pr}")).filters,
+        [filter("url", false, &[pr])]
+    );
+    assert_eq!(
+        query(&format!("content:{pr}")).scoped_text,
+        [ScopedText {
+            scope: "content".into(),
+            text: url(pr),
+        }]
+    );
+    assert_eq!(
+        errors("https:/x"),
+        [err(ErrorCode::UnknownKey, "https:", 0, 0, 8)]
+    );
+    assert_eq!(
+        errors("https://"),
+        [err(ErrorCode::UnknownKey, "https:", 0, 0, 8)]
+    );
+    let parsed = parse(pr);
+    assert!(matches!(&parsed.terms[0].kind, TermKind::Text(text) if text.kind == TextKind::Url));
 }

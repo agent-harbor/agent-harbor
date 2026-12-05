@@ -1,11 +1,24 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **`third_party_native_minimal_v1`, the Linux realization.**
+//! **`third_party_native_minimal_v1` and `third_party_native_minimal_v2`, the Linux
+//! realization.**
 //!
 //! TPWI M19. [`specs/Sandbox-Profiles.md`](../../../specs/Sandbox-Profiles.md): *"Linux =
 //! user namespaces + `seccomp` allowlist + **Landlock** filesystem rules + a network
 //! namespace with brokered-egress-only routing (or a microVM/gVisor)."*
+//!
+//! # Two profiles, one realization
+//!
+//! `_v2` (Department SaaS Connectors M8; Sandbox-Profiles.md § "Named, versioned
+//! confinement profiles", the M8 note) is every requirement of `_v1` plus **exactly one
+//! more** outbound TCP connect port, the connector broker service's listener, for the
+//! confinement of an approved connector call only. Here that is one more grant in the
+//! same Landlock network rule: [`ProfileRequest::with_connector_listener_tcp_port`]
+//! makes a request a `_v2` request, and nothing else differs. A `_v1` request is exactly
+//! what it was before `_v2` existed. Which profile a confinement gets is the grant
+//! router's decision (`ah_sandbox::grant_router::select_third_party_confinement`), not
+//! this crate's.
 //!
 //! # The threat this exists for, and why it cannot be an application-layer check
 //!
@@ -25,7 +38,7 @@
 //! | mechanism | closes |
 //! |---|---|
 //! | **Landlock** (ABI 1+) | host home, `~/.ssh`, `~/.aws`, keyrings, every path not explicitly allowed |
-//! | **Landlock net** (ABI 4+) | every TCP `connect` except the broker's port — at `connect(2)`, not at the resolver |
+//! | **Landlock net** (ABI 4+) | every TCP `connect` except the broker's port (and, under `_v2`, the connector listener's) — at `connect(2)`, not at the resolver |
 //! | **Landlock scope** (ABI 6+) | abstract unix sockets (session D-Bus, notification bus) and signals out of the domain |
 //! | **network namespace** | loopback and link-local reachability, because a fresh netns has no routes and `lo` is down |
 //! | **user namespace** | the uid the confined process presents to the rest of the host |
@@ -638,6 +651,47 @@ pub fn default_hidden_paths() -> Vec<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
+// The profiles
+// ---------------------------------------------------------------------------
+
+/// `third_party_native_minimal_v1`'s name. Byte-identical to
+/// `ah_sandbox::THIRD_PARTY_PROFILE_NAME`; restated rather than imported so the probe's
+/// trusted base does not grow by the conformance crate, and held equal by the
+/// conformance test.
+pub const PROFILE_V1_NAME: &str = "third_party_native_minimal_v1";
+
+/// `third_party_native_minimal_v2`'s name. Byte-identical to
+/// `ah_sandbox::THIRD_PARTY_PROFILE_V2_NAME`, held equal the same way.
+pub const PROFILE_V2_NAME: &str = "third_party_native_minimal_v2";
+
+/// Which named profile a [`ProfileRequest`] asks for, and a [`ThirdPartyConfinement`]
+/// reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RealizedProfile {
+    /// `third_party_native_minimal_v1`: the broker's port, if any, and no other.
+    MinimalV1,
+    /// `third_party_native_minimal_v2`: `_v1` plus the connector broker service's
+    /// listener port.
+    MinimalV2,
+}
+
+impl RealizedProfile {
+    /// The profile's name, as its conformance artifact's `profile_name` spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MinimalV1 => PROFILE_V1_NAME,
+            Self::MinimalV2 => PROFILE_V2_NAME,
+        }
+    }
+}
+
+impl fmt::Display for RealizedProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The request and the refusal
 // ---------------------------------------------------------------------------
 
@@ -676,6 +730,16 @@ pub struct ProfileRequest {
     /// profile established before the broker is up must not fall back to unrestricted
     /// egress.
     pub broker_tcp_port: Option<u16>,
+    /// The connector broker service's listener port: the one more port
+    /// `third_party_native_minimal_v2` grants.
+    ///
+    /// `Some` makes this a `_v2` request and `None` a `_v1` one ([`Self::profile`]), so
+    /// a `_v1` request grants exactly what it did before `_v2` existed. It must differ
+    /// from [`Self::broker_tcp_port`]: `_v2` is defined as a *second* port, and a request
+    /// naming the broker's port twice is refused
+    /// ([`ProfileRefusal::ConnectorPortIsTheBrokerPort`]) rather than reported as a
+    /// `_v2` confinement that grants only one.
+    pub connector_listener_tcp_port: Option<u16>,
 }
 
 impl ProfileRequest {
@@ -695,6 +759,7 @@ impl ProfileRequest {
             // stronger.
             hidden_paths: default_hidden_paths(),
             broker_tcp_port: None,
+            connector_listener_tcp_port: None,
         }
     }
 
@@ -714,6 +779,26 @@ impl ProfileRequest {
     pub fn with_broker_tcp_port(mut self, port: u16) -> Self {
         self.broker_tcp_port = Some(port);
         self
+    }
+
+    /// Grant the connector broker service's listener port, which makes this a
+    /// `third_party_native_minimal_v2` request.
+    ///
+    /// For the confinement of an approved connector call only; the grant router decides
+    /// when that applies, and a session's confinement is never built with this.
+    pub fn with_connector_listener_tcp_port(mut self, port: u16) -> Self {
+        self.connector_listener_tcp_port = Some(port);
+        self
+    }
+
+    /// The named profile this request asks for: `_v2` exactly when it grants the
+    /// connector listener's port.
+    pub const fn profile(&self) -> RealizedProfile {
+        if self.connector_listener_tcp_port.is_some() {
+            RealizedProfile::MinimalV2
+        } else {
+            RealizedProfile::MinimalV1
+        }
     }
 }
 
@@ -754,6 +839,16 @@ pub enum ProfileRefusal {
         /// The path.
         path: String,
     },
+    /// A `_v2` request named the broker's own port as the connector listener's.
+    ///
+    /// Refused before anything irreversible, like [`Self::ScratchUnusable`]: `_v2` is
+    /// `_v1` plus a *second* port, and its conformance artifact proves the denials with
+    /// both ports granted, so a confinement granting one port must not be reported as
+    /// `_v2`.
+    ConnectorPortIsTheBrokerPort {
+        /// The port named twice.
+        port: u16,
+    },
 }
 
 impl ProfileRefusal {
@@ -768,6 +863,9 @@ impl ProfileRefusal {
             Self::NoNewPrivs(_) => "third_party_profile_no_new_privs_failed",
             Self::Seccomp(_) => "third_party_profile_seccomp_failed",
             Self::ScratchUnusable { .. } => "third_party_profile_scratch_unusable",
+            Self::ConnectorPortIsTheBrokerPort { .. } => {
+                "third_party_profile_connector_port_is_the_broker_port"
+            }
         }
     }
 
@@ -781,6 +879,7 @@ impl ProfileRefusal {
         "third_party_profile_no_new_privs_failed",
         "third_party_profile_seccomp_failed",
         "third_party_profile_scratch_unusable",
+        "third_party_profile_connector_port_is_the_broker_port",
     ];
 }
 
@@ -802,13 +901,19 @@ impl fmt::Display for ProfileRefusal {
             Self::ScratchUnusable { path } => {
                 write!(f, "{id}: {path} is not a usable scratch directory")
             }
+            Self::ConnectorPortIsTheBrokerPort { port } => write!(
+                f,
+                "{id}: port {port} was named as both the provider broker's and the connector \
+                 listener's; third_party_native_minimal_v2 grants two distinct ports"
+            ),
         }
     }
 }
 
 impl std::error::Error for ProfileRefusal {}
 
-/// Proof that `third_party_native_minimal_v1` is **in force** on this thread.
+/// Proof that `third_party_native_minimal_v1` (or `_v2`, as [`Self::profile`] reports)
+/// is **in force** on this thread.
 ///
 /// Private fields, no public constructor, no `Default`. The only producer is
 /// [`establish`]. Every accessor reports something that was *observed* after the
@@ -817,6 +922,7 @@ impl std::error::Error for ProfileRefusal {}
 /// satisfying the requirement.
 #[derive(Debug)]
 pub struct ThirdPartyConfinement {
+    profile: RealizedProfile,
     landlock: EnforcedLandlock,
     namespaces: NamespaceFacts,
     hidden_paths: Vec<String>,
@@ -825,6 +931,15 @@ pub struct ThirdPartyConfinement {
 }
 
 impl ThirdPartyConfinement {
+    /// The named profile in force.
+    ///
+    /// `_v2` exactly when the connector listener's port was granted in the Landlock
+    /// ruleset that is now enforced; read with [`EnforcedLandlock::allowed_ports`] it is
+    /// checkable against what the kernel was given.
+    pub const fn profile(&self) -> RealizedProfile {
+        self.profile
+    }
+
     /// The Landlock enforcement in force.
     pub const fn landlock(&self) -> &EnforcedLandlock {
         &self.landlock
@@ -874,6 +989,13 @@ pub fn establish(request: &ProfileRequest) -> Result<ThirdPartyConfinement, Prof
         return Err(ProfileRefusal::ScratchUnusable {
             path: request.scratch_dir.display().to_string(),
         });
+    }
+    if let (Some(broker), Some(connector)) =
+        (request.broker_tcp_port, request.connector_listener_tcp_port)
+    {
+        if broker == connector {
+            return Err(ProfileRefusal::ConnectorPortIsTheBrokerPort { port: connector });
+        }
     }
 
     // ---- 2. the ABI, and the egress decision, both before any side effect ----
@@ -925,9 +1047,17 @@ pub fn establish(request: &ProfileRequest) -> Result<ThirdPartyConfinement, Prof
             .allow_tcp_port(port, access_net::CONNECT_TCP)
             .map_err(ProfileRefusal::Landlock)?;
     }
+    // `_v2`: exactly one more port, the connector listener's, under the same rule and
+    // the same right. Nothing else about the ruleset differs from `_v1`.
+    if let Some(port) = request.connector_listener_tcp_port {
+        ruleset
+            .allow_tcp_port(port, access_net::CONNECT_TCP)
+            .map_err(ProfileRefusal::Landlock)?;
+    }
     let landlock = ruleset.restrict_self().map_err(ProfileRefusal::Landlock)?;
 
     Ok(ThirdPartyConfinement {
+        profile: request.profile(),
         landlock,
         namespaces,
         hidden_paths,
@@ -1607,6 +1737,65 @@ mod tests {
         assert_eq!(with_port.project_mount, None);
     }
 
+    /// M8: a request is `_v2` exactly when it grants the connector listener's port, and
+    /// the minimal and broker-only requests stay `_v1` (unchanged by `_v2`'s arrival).
+    #[test]
+    fn only_a_connector_listener_grant_makes_a_request_v2() {
+        let minimal = ProfileRequest::scratch_only("/tmp");
+        assert_eq!(minimal.connector_listener_tcp_port, None);
+        assert_eq!(minimal.profile(), RealizedProfile::MinimalV1);
+        let v1 = ProfileRequest::scratch_only("/tmp").with_broker_tcp_port(8443);
+        assert_eq!(v1.profile(), RealizedProfile::MinimalV1);
+        assert_eq!(v1.connector_listener_tcp_port, None);
+        let v2 = ProfileRequest::scratch_only("/tmp")
+            .with_broker_tcp_port(8443)
+            .with_connector_listener_tcp_port(9443);
+        assert_eq!(v2.profile(), RealizedProfile::MinimalV2);
+        assert_eq!(v2.broker_tcp_port, Some(8443));
+        assert_eq!(v2.connector_listener_tcp_port, Some(9443));
+        assert_eq!(
+            RealizedProfile::MinimalV1.name(),
+            "third_party_native_minimal_v1"
+        );
+        assert_eq!(
+            RealizedProfile::MinimalV2.name(),
+            "third_party_native_minimal_v2"
+        );
+        assert_eq!(RealizedProfile::MinimalV2.to_string(), PROFILE_V2_NAME);
+    }
+
+    /// A `_v2` request naming the broker's port as the connector's is refused, and
+    /// refused BEFORE any irreversible step: the process is still in its original
+    /// namespaces afterwards. The control is a `_v1` request with the same broker port,
+    /// whose only refusal here is the missing scratch directory, so the port check is
+    /// what fired above and not some other one.
+    #[test]
+    fn a_v2_request_naming_the_broker_port_twice_is_refused_before_confinement() {
+        let before = NamespaceFacts::read();
+        let scratch = std::env::temp_dir();
+        let request = ProfileRequest::scratch_only(&scratch)
+            .with_broker_tcp_port(8443)
+            .with_connector_listener_tcp_port(8443);
+        let refusal = establish(&request).expect_err("one port named twice must refuse");
+        assert_eq!(
+            refusal.id(),
+            "third_party_profile_connector_port_is_the_broker_port"
+        );
+        assert!(refusal.to_string().contains("8443"), "{refusal}");
+        assert_eq!(
+            NamespaceFacts::read(),
+            before,
+            "the refusal must come before unshare"
+        );
+        let control = ProfileRequest::scratch_only("/nonexistent-ah-m8-scratch")
+            .with_broker_tcp_port(8443)
+            .with_connector_listener_tcp_port(9443);
+        assert_eq!(
+            establish(&control).expect_err("missing scratch").id(),
+            "third_party_profile_scratch_unusable"
+        );
+    }
+
     /// Establishing with a nonexistent scratch directory is refused **before** anything
     /// irreversible. Asserted by the process still being unconfined afterwards: it can
     /// still read its own home, which a confined process cannot.
@@ -1634,7 +1823,7 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), before);
-        assert_eq!(before, 8);
+        assert_eq!(before, 9);
         for id in &ids {
             assert!(
                 id.starts_with("third_party_profile_")
@@ -1659,6 +1848,7 @@ mod tests {
                 path: String::new(),
             }
             .id(),
+            ProfileRefusal::ConnectorPortIsTheBrokerPort { port: 1 }.id(),
         ];
         assert_eq!(reached.to_vec(), ProfileRefusal::ALL_IDS.to_vec());
     }

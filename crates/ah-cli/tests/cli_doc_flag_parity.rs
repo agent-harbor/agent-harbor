@@ -537,6 +537,11 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
 const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Follower admission control, documented with `ah agent followers`.
     "ah agent followers accept-connections",
+    // Shared Agent Configuration preview, specified in specs/CLI/agent-config.md
+    // by SAC-M1 and implemented by SAC-M2 of
+    // milestones/2026-12-04-Shared-Agent-Configuration.milestones.org; SAC-M2
+    // removes this entry when it adds the command.
+    "ah agent-config preview",
     // Workspace preparation, documented with the agent workspace surface.
     "ah agent workspace prepare",
     // The conversational front end.
@@ -545,8 +550,6 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     "ah cloud-agent",
     // Session audit log retrieval.
     "ah session audit",
-    // Running a process inside an existing session.
-    "ah session run",
     // Vault credential write path, specified in specs/CLI/credentials.md
     // but not implemented.
     "ah credentials set",

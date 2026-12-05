@@ -1571,6 +1571,7 @@ dependencies = [
  "ah-ipc",
  "ah-key-custody",
  "ah-lib-loader",
+ "ah-link-surface",
  "ah-llm-cost",
  "ah-llm-traffic",
  "ah-llm-usage",
@@ -1621,6 +1622,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
  "ah-screen-archive",
+ "ah-search-query",
  "ah-secret-prompt",
  "ah-semantic-index",
  "ah-server",
@@ -1840,6 +1842,7 @@ name = "ah-cloud-vm"
 version = "0.6.18"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault",
  "ah-vm",
@@ -3532,6 +3535,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-msi-guard"
+version = "0.6.18"
+dependencies = [
+ "ah-windows-updater",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-mutagen-sync"
 version = "0.6.18"
 dependencies = [
@@ -3721,6 +3732,18 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "ah-os-attention"
+version = "0.6.18"
+dependencies = [
+ "async-trait",
+ "futures",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zbus 5.16.0",
 ]
 
 [[package]]
@@ -5372,6 +5395,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-url-handler"
+version = "0.6.18"
+dependencies = [
+ "ah-process-output",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-user-presence"
 version = "0.6.18"
 dependencies = [
@@ -5652,6 +5690,17 @@ dependencies = [
 name = "ah-win-short-names"
 version = "0.6.18"
 dependencies = [
+ "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "ah-windows-updater"
+version = "0.6.18"
+dependencies = [
+ "ah-process-output",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "windows-sys 0.60.2",
 ]
 

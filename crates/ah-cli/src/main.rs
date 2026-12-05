@@ -410,6 +410,18 @@ fn main() -> Result<()> {
             }
             std::process::exit(failed.exit_status());
         }
+        // `ah search --sessions` and `ah session show --around` end with the
+        // statuses of specs/CLI/search.md § "Exit status": 3 for no hits, 2
+        // for a refused query, 1 for a failed request they already reported
+        // as JSON. They printed their output; only a message is left.
+        if let Some(exit) = error.downcast_ref::<ah_cli::session_search_cmd::SessionSearchExit>() {
+            use std::io::Write as _;
+            if let Some(message) = &exit.message {
+                let _ = writeln!(std::io::stderr(), "Error: {message}");
+            }
+            let _ = std::io::stdout().flush();
+            std::process::exit(exit.status);
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -1314,7 +1326,9 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Health(args)) => args.run(cli.fs_snapshots).await,
         Some(Commands::Onboard(args)) => args.run(&config_result).await,
-        Some(Commands::Open(args)) => args.run(&config_result.config).await,
+        Some(Commands::Open(args)) => {
+            args.run(&config_result.config, &config_result.resolved_json).await
+        }
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
         Some(Commands::Credentials(args)) => match args.run(&config_result).await {

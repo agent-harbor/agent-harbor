@@ -114,7 +114,7 @@ export interface SessionSearchError extends FilterQuerySpan {
 }
 
 /** How a text term matches. */
-export type SessionSearchTextKind = 'word' | 'phrase' | 'prefix';
+export type SessionSearchTextKind = 'word' | 'phrase' | 'prefix' | 'url';
 
 export interface SessionSearchText {
   kind: SessionSearchTextKind;
@@ -159,8 +159,23 @@ type TextResult =
 
 const QUOTE_HINT = 'quote the term to search for it as text';
 
-/** Reads one text term: a phrase, a word or a prefix; refuses regular expressions. */
+/**
+ * A URL-shaped term: a scheme (an ASCII letter, then ASCII letters, digits,
+ * `+`, `.` or `-`; RFC 3986 §3.1, https://www.rfc-editor.org/rfc/rfc3986#section-3.1),
+ * `://`, and at least one character, none a double quote. It is literal free
+ * text, never a key, and not checked for regular expressions (Rust:
+ * `ah_search_query::is_url_shaped`; the conformance fixtures keep the two equal).
+ */
+const URL_SHAPED = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^"]+$/;
+
+/** Whether `term` is URL-shaped (see {@link URL_SHAPED}). */
+export function isUrlShaped(term: string): boolean {
+  return URL_SHAPED.test(term);
+}
+
+/** Reads one text term: a URL, a phrase, a word or a prefix; refuses regular expressions. */
 export function classifySessionSearchText(term: string): TextResult {
+  if (isUrlShaped(term)) return { ok: true, term: { kind: 'url', text: term } };
   if (term.startsWith('"')) return phrase(term);
   const regex = detectRegex(term);
   if (regex) {
@@ -465,6 +480,11 @@ export function parseSessionSearchQuery(input: string): ParsedSessionSearchQuery
       errors.push(error);
       terms.push({ type: 'invalid', ...raw, error });
     };
+    // A URL is literal text before anything else reads it: its scheme is not a key.
+    if (isUrlShaped(raw.text)) {
+      terms.push({ type: 'text', ...raw, term: { kind: 'url', text: raw.text } });
+      continue;
+    }
     const sugar = desugarFilterTerm(raw.text, SESSION_SEARCH_SIGILS);
     if (sugar.kind === 'pending') {
       terms.push({ type: 'pending', ...raw });

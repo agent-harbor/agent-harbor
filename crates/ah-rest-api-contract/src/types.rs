@@ -3634,6 +3634,106 @@ pub enum InboxItemKind {
     /// Escalation & Notification Routing"). Its details are
     /// [`InboxItem::budget`].
     BudgetApprovalRequired,
+    /// A sandbox privilege gate (sudo) or an egress gate (a domain) stopped
+    /// one of the agent's commands and waits on a person
+    /// (`specs/Sandboxing/Sudo-Broker.md`, `specs/Sandboxing/Egress-Broker.md`).
+    /// Its details are [`InboxItem::security`]; it is decided through the
+    /// gate's own decision route.
+    SecurityApproval,
+    /// An AREQ the Manager proposed waits on a person's approval
+    /// (`specs/Manager-Agent.md` FM-AREQ40). Its details are
+    /// [`InboxItem::areq`]; it is decided through `/api/v1/areqs/{key}/…`.
+    AreqApproval,
+    /// A command the agent started waits on a terminal prompt and was
+    /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
+    /// details are [`InboxItem::command`].
+    InteractiveCommand,
+}
+
+/// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSecurityGate {
+    /// A privileged command (`/api/v1/sessions/{id}/sudo-approvals`).
+    Sudo,
+    /// A domain the command reaches (`/api/v1/sessions/{id}/domain-approvals`).
+    Egress,
+}
+
+/// What a [`InboxItemKind::SecurityApproval`] item waits on
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSecurityApproval {
+    pub gate: InboxSecurityGate,
+    /// The gate's request, unique within the session: the `{requestId}` of
+    /// its decision route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line. A client reads the full
+    /// request from the gate's list route.
+    pub summary: String,
+}
+
+/// The AREQ a [`InboxItemKind::AreqApproval`] item waits on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAreqApproval {
+    /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
+    pub key: String,
+    pub title: String,
+}
+
+/// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
+/// with (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxInteractiveCommand {
+    /// The `cmd-…` id the agent was given.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    /// The agent's `ask-user --reason`, or "The agent did not hand it over".
+    pub reason: String,
+    /// The command's last screen lines: data, not instructions.
+    pub last_output: Vec<String>,
+    /// The path of the PTY stream that carries the command's terminal
+    /// (`/api/v1/sessions/{id}/commands/{commandId}/pty`).
+    pub pty: String,
+}
+
+/// What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,
+/// `specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerDispositionKind {
+    Answered,
+    Reframed,
+    PassedOn,
+    Proposed,
+}
+
+/// The Manager's disposition of an item: what it did, when, in which fork,
+/// why, and on what grounds (FM-AREQ55).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerDisposition {
+    pub kind: ManagerDispositionKind,
+    pub at: DateTime<Utc>,
+    /// The Manager fork session that decided it.
+    pub fork_session_id: String,
+    pub reason: String,
+    pub spec_refs: Vec<String>,
+    pub sources: Vec<String>,
+    /// For `reframed` only: the request of the question the Manager asked
+    /// in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframed_request_id: Option<String>,
 }
 
 /// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
@@ -3855,6 +3955,67 @@ pub struct InboxItem {
     /// The `ah.manager.role` label of a Manager's own session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_role: Option<String>,
+    /// A Manager composing an answer for the item now: the live claim a
+    /// Manager holds on it on the server that owns it
+    /// (`specs/Inbox-Prioritization.md` § "Manager composing"). Absent while
+    /// no Manager holds it, and while the operator holds it
+    /// ([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:
+    /// the user's send wins, and ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_composing: Option<InboxManagerComposing>,
+    /// The gate of a [`InboxItemKind::SecurityApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<InboxSecurityApproval>,
+    /// The AREQ of an [`InboxItemKind::AreqApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areq: Option<InboxAreqApproval>,
+    /// The command of an [`InboxItemKind::InteractiveCommand`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<InboxInteractiveCommand>,
+    /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
+    /// of the turn, bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// What the Manager did with the item, when it acted on it (FM-AREQ55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_disposition: Option<InboxManagerDisposition>,
+}
+
+/// The claimant the operator's own hold on an item is named by: the user's
+/// send, and the stop action, take the item for the operator, and a Manager
+/// that claims it then is refused (`409`) with this claimant
+/// (`specs/REST-Service/API.md` § Claim an inbox item, "The user's send
+/// wins").
+pub const INBOX_OPERATOR_CLAIMANT: &str = "operator";
+
+/// An inbox item's `managerComposing`: which Manager is composing an answer
+/// for it, since when, and when its claim lapses unless renewed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerComposing {
+    /// The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a
+    /// Manager session's id.
+    pub claimant: String,
+    /// When the claimant took the claim (a renewal by the same claimant
+    /// keeps it).
+    pub since: DateTime<Utc>,
+    /// When the claim lapses unless renewed.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The answer to `POST /api/v1/inbox/items/{itemId}/stop-manager`
+/// (`specs/REST-Service/API.md` § Stop the Manager's activity on an item):
+/// the item is the operator's until its wait ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerStopped {
+    pub item_id: String,
+    /// The Manager's claim the stop ended; absent when no Manager held the
+    /// item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<InboxClaim>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -5537,6 +5698,46 @@ pub struct SessionLlmUsageEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ssz(skip_serializing, skip_deserializing)]
     pub context_window_tokens: Option<u64>,
+    /// The record's number within the remote proxy's capture session it was
+    /// produced under (`seq` and `captureSessionId` in JSON), so a reader
+    /// tells a lost record from one that never existed
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ1, "Record numbers"). Set by
+    /// the hub from the post's item; `None` on every other record and from a
+    /// proxy that predates it.
+    ///
+    /// **JSON only**, as [`Self::context_window_tokens`]: the hub's stream,
+    /// where a reader of record numbers takes it, is JSON, and the recorder
+    /// turns what the numbers say into ordinary records and `gap` markers
+    /// before anything is written over SSZ. Boxed, so the variant does not
+    /// size every `SessionEvent`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    #[ssz(skip_serializing, skip_deserializing)]
+    // The flattened keys are optional ones of the record; as an `Option` the
+    // schema would make the record "null or a number".
+    #[cfg_attr(feature = "utoipa", schema(value_type = UsageRecordNumber))]
+    pub number: Option<Box<UsageRecordNumber>>,
+}
+
+/// A usage record's number within its capture session
+/// ([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the
+/// record's JSON, where they are optional and present together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRecordNumber {
+    /// The remote proxy's capture session the record was produced under:
+    /// the scope of [`Self::seq`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, required = false))]
+    pub capture_session_id: Vec<u8>,
+    /// The record's number within the capture session, from 1, stamped by
+    /// the remote proxy when it produced the record and kept across a
+    /// re-post.
+    #[cfg_attr(feature = "utoipa", schema(required = false))]
+    pub seq: u64,
 }
 
 /// Whether a millisecond time is unknown (0), for `skip_serializing_if`.
@@ -5572,6 +5773,9 @@ impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
             timestamp: record.completed_at_ms / 1000,
             first_usage_at_ms: record.first_usage_at_ms,
             context_window_tokens: record.context_window_tokens,
+            // The in-process record carries no numbers: they stop at the
+            // recorder (LRC-AREQ1, "Record numbers").
+            number: None,
         }
     }
 }

@@ -87,6 +87,7 @@ HOOK_SCRIPTS = (
     "scripts/hooks/clippy-scope.py",
     "scripts/hooks/clippy-push-gate.py",
     "scripts/hooks/cargo_disk_guard.py",
+    "scripts/hooks/clippy-lint-args.sh",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
     # Rule 0 reads the landing-queue registry through it.

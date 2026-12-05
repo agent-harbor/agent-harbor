@@ -1058,8 +1058,9 @@ OPTIONS
                                write nothing (not the re-arm prompt file
                                either)
   --verify                     Before installing, check that the installed
-                               claude resumes the session with its whole
-                               history (non-interactive, nothing persisted,
+                               claude resumes the session: a request it
+                               sends carries the session's first and last
+                               message (non-interactive, nothing persisted,
                                model requests answered by ah on a loopback
                                port, other destinations refused; may cost
                                model tokens only when managed settings ah
@@ -1522,7 +1523,13 @@ The count writes nothing: the route is read-only, the import state is read
 without its lock, and the native stores are read as the dry run reads them.
 A server that cannot be reached, or that refuses a lookup, makes the command
 exit non-zero with the reason on stderr and nothing on stdout, so a partial
-count never reads as a complete one. The exit status is zero whatever the
+count never reads as a complete one. The server admits 12 lookups a minute
+per host, which the count names by this host's device id in the
+`X-AH-Device-Id` header (the `device_id` the body carries); a lookup answered
+`429` is waited out (its `Retry-After`, at
+least 1 s and at most 60 s a wait) and sent again, up to 20 times, each wait logged, before it
+counts as refused (Fleet-Session-Archive.md §3, "Request limits of the import
+routes"). `--upload` paces its registrations the same way. The exit status is zero whatever the
 counts are.
 
 ```text

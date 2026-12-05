@@ -16712,6 +16712,23 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "InboxAreqApproval": {
+        "type": "object",
+        "description": "The AREQ a [`InboxItemKind::AreqApproval`] item waits on.",
+        "required": [
+          "key",
+          "title"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`)."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "InboxBackfill": {
         "type": "object",
         "description": "`GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is\ncomplete (`done`) of all the server knows (`total`).",
@@ -17005,6 +17022,45 @@
           }
         }
       },
+      "InboxInteractiveCommand": {
+        "type": "object",
+        "description": "The command a [`InboxItemKind::InteractiveCommand`] item was handed over\nwith (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).",
+        "required": [
+          "id",
+          "commandLine",
+          "classification",
+          "reason",
+          "lastOutput",
+          "pty"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string"
+          },
+          "commandLine": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The `cmd-…` id the agent was given."
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The command's last screen lines: data, not instructions."
+          },
+          "pty": {
+            "type": "string",
+            "description": "The path of the PTY stream that carries the command's terminal\n(`/api/v1/sessions/{id}/commands/{commandId}/pty`)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The agent's `ask-user --reason`, or \"The agent did not hand it over\"."
+          }
+        }
+      },
       "InboxItem": {
         "type": "object",
         "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
@@ -17019,6 +17075,17 @@
           "enteredAt"
         ],
         "properties": {
+          "areq": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxAreqApproval",
+                "description": "The AREQ of an [`InboxItemKind::AreqApproval`] item."
+              }
+            ]
+          },
           "boost": {
             "oneOf": [
               {
@@ -17052,6 +17119,17 @@
               }
             ]
           },
+          "command": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxInteractiveCommand",
+                "description": "The command of an [`InboxItemKind::InteractiveCommand`] item."
+              }
+            ]
+          },
           "effectivePriority": {
             "$ref": "#/components/schemas/SessionPriority",
             "description": "The level the item is ordered at: its priority, raised one step while\nboosted, never to `urgent`."
@@ -17072,6 +17150,13 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "lastMessage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an [`InboxItemKind::EndedTurn`] item, the agent's last message\nof the turn, bounded."
+          },
           "manager": {
             "oneOf": [
               {
@@ -17080,6 +17165,28 @@
               {
                 "$ref": "#/components/schemas/ManagerRequest",
                 "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerComposing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxManagerComposing",
+                "description": "A Manager composing an answer for the item now: the live claim a\nManager holds on it on the server that owns it\n(`specs/Inbox-Prioritization.md` § \"Manager composing\"). Absent while\nno Manager holds it, and while the operator holds it\n([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:\nthe user's send wins, and ends it."
+              }
+            ]
+          },
+          "managerDisposition": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxManagerDisposition",
+                "description": "What the Manager did with the item, when it acted on it (FM-AREQ55)."
               }
             ]
           },
@@ -17114,6 +17221,17 @@
             ],
             "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
+          "security": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxSecurityApproval",
+                "description": "The gate of a [`InboxItemKind::SecurityApproval`] item."
+              }
+            ]
+          },
           "server": {
             "type": [
               "string",
@@ -17136,8 +17254,83 @@
           "login_request",
           "approval_request",
           "async_feedback",
-          "budget_approval_required"
+          "budget_approval_required",
+          "security_approval",
+          "areq_approval",
+          "interactive_command"
         ]
+      },
+      "InboxManagerComposing": {
+        "type": "object",
+        "description": "An inbox item's `managerComposing`: which Manager is composing an answer\nfor it, since when, and when its claim lapses unless renewed.",
+        "required": [
+          "claimant",
+          "since",
+          "expiresAt"
+        ],
+        "properties": {
+          "claimant": {
+            "type": "string",
+            "description": "The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a\nManager session's id."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claim lapses unless renewed."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claimant took the claim (a renewal by the same claimant\nkeeps it)."
+          }
+        }
+      },
+      "InboxManagerDisposition": {
+        "type": "object",
+        "description": "The Manager's disposition of an item: what it did, when, in which fork,\nwhy, and on what grounds (FM-AREQ55).",
+        "required": [
+          "kind",
+          "at",
+          "forkSessionId",
+          "reason",
+          "specRefs",
+          "sources"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "forkSessionId": {
+            "type": "string",
+            "description": "The Manager fork session that decided it."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ManagerDispositionKind"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reframedRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `reframed` only: the request of the question the Manager asked\nin its place."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "specRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "InboxResponse": {
         "type": "object",
@@ -17202,6 +17395,38 @@
             "minimum": 0
           }
         }
+      },
+      "InboxSecurityApproval": {
+        "type": "object",
+        "description": "What a [`InboxItemKind::SecurityApproval`] item waits on\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "gate",
+          "requestId",
+          "summary"
+        ],
+        "properties": {
+          "gate": {
+            "$ref": "#/components/schemas/InboxSecurityGate"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The gate's request, unique within the session: the `{requestId}` of\nits decision route.",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string",
+            "description": "The command, or the domain and port, in one line. A client reads the full\nrequest from the gate's list route."
+          }
+        }
+      },
+      "InboxSecurityGate": {
+        "type": "string",
+        "description": "The gate a [`InboxItemKind::SecurityApproval`] item waits on.",
+        "enum": [
+          "sudo",
+          "egress"
+        ]
       },
       "InboxSessionSummary": {
         "type": "object",
@@ -19197,6 +19422,16 @@
           "RESEARCH",
           "CUSTOM",
           "SPEC_WRITING"
+        ]
+      },
+      "ManagerDispositionKind": {
+        "type": "string",
+        "description": "What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,\n`specs/REST-Service/API.md` § Inbox).",
+        "enum": [
+          "answered",
+          "reframed",
+          "passed_on",
+          "proposed"
         ]
       },
       "ManagerRequest": {
@@ -29235,147 +29470,155 @@
         }
       },
       "SessionLlmUsageEvent": {
-        "type": "object",
-        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader.",
-        "required": [
-          "requestId",
-          "role",
-          "model",
-          "estimated",
-          "source",
-          "startedAtMs",
-          "completedAtMs",
-          "timestamp"
-        ],
-        "properties": {
-          "account": {
-            "type": [
-              "array",
-              "null"
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/UsageRecordNumber",
+            "description": "The record's number within the remote proxy's capture session it was\nproduced under (`seq` and `captureSessionId` in JSON), so a reader\ntells a lost record from one that never existed\n(`specs/LLM-Request-Capture.md` LRC-AREQ1, \"Record numbers\"). Set by\nthe hub from the post's item; `None` on every other record and from a\nproxy that predates it.\n\n**JSON only**, as [`Self::context_window_tokens`]: the hub's stream,\nwhere a reader of record numbers takes it, is JSON, and the recorder\nturns what the numbers say into ordinary records and `gap` markers\nbefore anything is written over SSZ. Boxed, so the variant does not\nsize every `SessionEvent`."
+          },
+          {
+            "type": "object",
+            "required": [
+              "requestId",
+              "role",
+              "model",
+              "estimated",
+              "source",
+              "startedAtMs",
+              "completedAtMs",
+              "timestamp"
             ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The credentials account that served the request, when known. UTF-8."
-          },
-          "completedAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When its response completed (or was cut), Unix milliseconds.",
-            "minimum": 0
-          },
-          "contextWindowTokens": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "format": "int64",
-            "description": "The context window the request ran with, in tokens, as the component\nthat held the request decided (`specs/LLM-Request-Capture.md`\nLRC-AREQ1, \"The effective context window\"); `None` when it did not say.\n\n**JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`\n§ Wire compatibility of the SSZ union, rule 2), so the field is left\nout of the SSZ encoding and decodes as `None` there. Its JSON form is an\noptional key, which a reader of an older build ignores.",
-            "minimum": 0
-          },
-          "estimated": {
-            "type": "boolean",
-            "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
-          },
-          "firstUsageAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When the response's first usage event arrived (Anthropic\n`message_start`; the first streamed piece of usage), Unix\nmilliseconds; 0 when unknown (a transcript record, a response the\nproxy did not see streaming, a producer that predates the field).\nThe spending rate spreads the request's cost from here to\n[`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2\n\"Spending rate\").\n\n**JSON only.** This variant shipped (fleet pin 48a07b0ca carries its\n13-field layout, the `LlmUsage` line of\n`tests/fixtures/session_event_ssz_golden.txt`), and a shipped\nvariant's SSZ layout is frozen (`specs/Session-Events.md` § Wire\ncompatibility of the SSZ union, rule 2), so the field is left out of\nthe SSZ encoding and decodes as 0 there. Its JSON form is an optional\nkey, which a reader of an older build ignores (this struct does not\ndeny unknown keys): it reaches the viewer on every path that carries\nthe record as JSON — the remote proxy's post and the hub's stream, a\nrecording's `AgentEvent` payloads — and in process. On a runner's\ntask-manager connection (SSZ) it travels in a\n[`SessionEvent::LlmUsageTiming`] carrier just before the record, which\nthe daemon's or the REST executor's reader folds back in\n([`UsageTimingFold`]).",
-            "minimum": 0
-          },
-          "model": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The model the request named (the response's when the request named\nnone). UTF-8."
-          },
-          "providerHost": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
-          },
-          "requestId": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
-          },
-          "role": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
-          },
-          "sessionId": {
-            "type": [
-              "array",
-              "null"
-            ],
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "The Agent Harbor session that made the request. UTF-8."
-          },
-          "source": {
-            "type": "array",
-            "items": {
-              "type": "integer",
-              "format": "int32",
-              "minimum": 0
-            },
-            "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
-          },
-          "startedAtMs": {
-            "type": "integer",
-            "format": "int64",
-            "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
-            "minimum": 0
-          },
-          "timestamp": {
-            "type": "integer",
-            "format": "int64",
-            "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
-            "minimum": 0
-          },
-          "usage": {
-            "oneOf": [
-              {
-                "type": "null"
+            "properties": {
+              "account": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The credentials account that served the request, when known. UTF-8."
               },
-              {
-                "$ref": "#/components/schemas/TokenUsage",
-                "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+              "completedAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When its response completed (or was cut), Unix milliseconds.",
+                "minimum": 0
+              },
+              "contextWindowTokens": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The context window the request ran with, in tokens, as the component\nthat held the request decided (`specs/LLM-Request-Capture.md`\nLRC-AREQ1, \"The effective context window\"); `None` when it did not say.\n\n**JSON only.** This variant's SSZ layout is frozen (`specs/Session-Events.md`\n§ Wire compatibility of the SSZ union, rule 2), so the field is left\nout of the SSZ encoding and decodes as `None` there. Its JSON form is an\noptional key, which a reader of an older build ignores.",
+                "minimum": 0
+              },
+              "estimated": {
+                "type": "boolean",
+                "description": "Whether [`Self::usage`] is partly estimated: a stream cut before its\nfinal usage event, counted from its first one (Anthropic\n`message_start`) plus output estimated from the streamed text."
+              },
+              "firstUsageAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When the response's first usage event arrived (Anthropic\n`message_start`; the first streamed piece of usage), Unix\nmilliseconds; 0 when unknown (a transcript record, a response the\nproxy did not see streaming, a producer that predates the field).\nThe spending rate spreads the request's cost from here to\n[`Self::completed_at_ms`] (`specs/LLM-Request-Capture.md` LRC-AREQ2\n\"Spending rate\").\n\n**JSON only.** This variant shipped (fleet pin 48a07b0ca carries its\n13-field layout, the `LlmUsage` line of\n`tests/fixtures/session_event_ssz_golden.txt`), and a shipped\nvariant's SSZ layout is frozen (`specs/Session-Events.md` § Wire\ncompatibility of the SSZ union, rule 2), so the field is left out of\nthe SSZ encoding and decodes as 0 there. Its JSON form is an optional\nkey, which a reader of an older build ignores (this struct does not\ndeny unknown keys): it reaches the viewer on every path that carries\nthe record as JSON — the remote proxy's post and the hub's stream, a\nrecording's `AgentEvent` payloads — and in process. On a runner's\ntask-manager connection (SSZ) it travels in a\n[`SessionEvent::LlmUsageTiming`] carrier just before the record, which\nthe daemon's or the REST executor's reader folds back in\n([`UsageTimingFold`]).",
+                "minimum": 0
+              },
+              "model": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The model the request named (the response's when the request named\nnone). UTF-8."
+              },
+              "providerHost": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The provider host that served it (`api.anthropic.com`). UTF-8."
+              },
+              "requestId": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The provider's id of the request (Anthropic's `request-id` response\nheader, which Claude Code's transcript records as `requestId`;\nOpenAI's `x-request-id`), else the response's message id. The\nde-duplication key: a held, replayed or retried request, and a\nrequest seen by two feeds, is counted once. Empty when neither is\nknown; such a record is never de-duplicated. UTF-8."
+              },
+              "role": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Who made the request: [`LLM_USAGE_ROLE_MAIN`],\n[`LLM_USAGE_ROLE_SUBAGENT`], [`LLM_USAGE_ROLE_COMPACTION`] or\n[`LLM_USAGE_ROLE_AUXILIARY`]. UTF-8; a reader treats any other value\nas auxiliary."
+              },
+              "sessionId": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "The Agent Harbor session that made the request. UTF-8."
+              },
+              "source": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Where the record came from: [`LLM_USAGE_SOURCE_LOCAL_PROXY`],\n[`LLM_USAGE_SOURCE_REMOTE_PROXY`] or [`LLM_USAGE_SOURCE_TRANSCRIPT`].\nUTF-8."
+              },
+              "startedAtMs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "When the request was sent, Unix milliseconds; 0 when unknown.",
+                "minimum": 0
+              },
+              "timestamp": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Unix timestamp (seconds) of [`Self::completed_at_ms`].",
+                "minimum": 0
+              },
+              "usage": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TokenUsage",
+                    "description": "The provider's usage, every category typed (EP14's normaliser);\n`None` when the response reported none and nothing could be\nestimated. Behind an `Arc`, like [`SessionLlmRequestEvent::usage`],\nso this variant does not size every `SessionEvent`."
+                  }
+                ]
+              },
+              "windowHeaders": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
               }
-            ]
-          },
-          "windowHeaders": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "The provider's usage-window headers of the response\n(`anthropic-ratelimit-unified-*`, `x-codex-*`), as a JSON object of\nlower-case name to value; `None` when the response had none."
+            }
           }
-        }
+        ],
+        "description": "One usage record: the provider's usage of exactly one LLM request a\nsession made (`specs/LLM-Request-Capture.md` LRC-AREQ1, § \"Live Usage,\nSession Cost and Context Occupancy\").\n\nIt carries no request or response body, so the remote proxy can emit it\nto the hub for a session whose plaintext it alone holds. Consumers (the\nsession viewer's cost and context figures, the account-limits\ncalibration) read it through `ah_llm_cost::live_usage`, which\nde-duplicates records by [`Self::request_id`].\n\nAppended to [`SessionEvent`] as its own variant rather than as fields of\n[`SessionLlmRequestEvent`]: a field added to a shipped variant would\nbreak the SSZ wire compatibility with the previous fleet pin\n(`specs/Live-Upgrades.md` LU-AREQ7), while a new last variant is dropped\nby an older reader."
       },
       "SessionLlmUsageTimingEvent": {
         "type": "object",
@@ -35108,6 +35351,22 @@
               "null"
             ],
             "description": "What was asked (at most [`MAX_THREAD_ASKED_CHARS`] characters)."
+          }
+        }
+      },
+      "UsageRecordNumber": {
+        "type": "object",
+        "description": "A usage record's number within its capture session\n([`SessionLlmUsageEvent::number`]). Its two keys are flattened into the\nrecord's JSON, where they are optional and present together.",
+        "properties": {
+          "captureSessionId": {
+            "type": "string",
+            "description": "The remote proxy's capture session the record was produced under:\nthe scope of [`Self::seq`]. UTF-8."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The record's number within the capture session, from 1, stamped by\nthe remote proxy when it produced the record and kept across a\nre-post.",
+            "minimum": 0
           }
         }
       },

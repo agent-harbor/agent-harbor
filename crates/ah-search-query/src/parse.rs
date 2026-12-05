@@ -7,7 +7,7 @@
 
 use crate::catalogue::{Bound, Catalogue, KeySpec, ValueKind, catalogue};
 use crate::lex::{Desugared, RawTerm, desugar, filter_prefix, split_terms};
-use crate::text::classify;
+use crate::text::{classify, is_url_shaped};
 use crate::values::{DateValue, ValueError, is_pull_request, parse_values};
 use crate::{ErrorCode, QueryError, Span, TextTerm};
 
@@ -105,6 +105,19 @@ fn parse_term(catalogue: &Catalogue, raw: RawTerm<'_>, bounds: &mut BoundsSeen) 
             message,
         })
     };
+    // A URL-shaped term is literal text before anything else reads it: its
+    // scheme is not a key (`https://…` is not the key `https`).
+    if is_url_shaped(raw.text) {
+        return match classify(raw.text) {
+            Ok(term) => TermKind::Text(term),
+            Err(error) => invalid(
+                error.code,
+                &error.operator,
+                raw.span.start + error.offset,
+                error.message,
+            ),
+        };
+    }
     let (text, typed_prefix_len, prefix) = match desugar(raw.text, |sigil| {
         catalogue.sigil(sigil).map(|spec| spec.key.clone())
     }) {

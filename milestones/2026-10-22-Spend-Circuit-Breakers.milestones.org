@@ -470,6 +470,7 @@
     - [X] Retire the idle agent process of a =PausedByBudget= session after =[spend] paused_process_retire_after_secs= (default 5400) with no approval, keeping the pause, and resume it on a fresh process when approved (the operator's answer M5-4 of 2026-11-24; round G1).
     - [X] Apply an absolute =--top-up <level>=$X= to each re-tripping window of the level (M5-1 (b)), and check every resumed sibling's own ceilings in an approval (M5-2 (a)) (round G1).
     - [ ] Show money on the Smart Inbox budget card (the operator's answer M5-5 of 2026-11-24, governed since by the operator's 2026-11-25 decision "Subscription-equiv. $"). WUI-AREQ1 is amended (a0a474592ba) and the WebUI card shows the API-equivalent cost (09609f66ee9, UX campaigns). *Blocked on other work*: the subscription-equivalent spend, top-up and saving wait for the server to price the budget window at plan cost, owned by the Rust/gaps agent (spec § "Smart Inbox Escalation & Notification Routing" item 1).
+    - [ ] Release a =paused_by_budget= session once no cap blocks it ([[file:../specs/Spend-Circuit-Breakers.md][Spend-Circuit-Breakers.md]] § "Release when no cap blocks"): add =SessionEvent::BudgetConstraintExpired= (scope, window, unit of the trip) to =crates/ah-rest-api-contract=; re-evaluate every current cap of each paused session, in the window instances of now, when a window it was paused by rolls over and when its effective policy changes (the budget-pause worker's pass is a natural home); clear the hold with that event and =SessionResumed= (deliverer =system=), no =spend_budget_overrides= row, release the inbox item, retract the page and wake the session as an approval's step 5 does. A plain resume, message or Manager decision while a cap blocks keeps =409 session_paused_by_budget=, its reply naming the blocking cap. The approval's fallback to the trip's recorded ceiling when the policy no longer caps the window goes. Today =budget_approval.rs= keys the ceiling by =pause.tripped_at_ms= and =paused_by_budget_refusal= is unconditional, so a session tripped at 23:59 UTC stays paused at 00:01 with a full new window.
 
 *** Verification
     - test_name: test_paused_by_budget_creates_smart_inbox_item_and_routes_escalation
@@ -676,6 +677,14 @@
       review: Round G1 reviewer (2026-11-27/28, high-mem-server, a 32G-capped unit, default 2 MiB test stack): added the race scenario (a due third session that an approval resumes after the pass listed it is not retired; the =ProcessLedger= controller resumes it when the pass reads its ownership) and fixed the race in =budget_pause= (=process_retirement_lock=, the status re-read under it). =just test-rust-package-focused ah-rest-server --test sdk_budget --test-threads 8 --no-fail-fast=: =43 tests run: 43 passed=. Mutation: dropping the status re-read (=if false && !still_paused=) fails this test at "an approved session's process is not retired" (=left: ["e07f7a08-..."]=, =right: []=); restored, =cmp= identical, diff hash matches (log =~/ah/fixes/spend-otel-hm/scratch/g1-review/rv1-mut.log=).
       falsifying_mutation: Ignoring the grace (=grace_ms * 0= in =budget_pause::retire_if_due=) fails it at =processes.retired().is_empty()= (retired at 5399 s) (/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/9a0d848a-a304-4d72-9b07-e94ff271405d/scratchpad/g1/logs/mut.log); restored and =cmp=-identical.
       allowed_mocks: ProcessLedger, a TaskController that records retirements and launches instead of running agent processes (justified in the test section's header: the executor's own retirement is tested against a real executor by executor::tests::test_a_budget_retirement_keeps_the_pause).
+    - test_name: test_a_budget_pause_is_released_when_its_window_rolls_over
+      description: A session's =daily= USD cap trips at 23:59 UTC and the session is =paused_by_budget=. At 00:01 UTC the server's re-evaluation finds no current cap blocking it: the session leaves =paused_by_budget= by itself, its timeline holds =BudgetConstraintExpired= (the daily window that tripped) and =SessionResumed= (deliverer =system=), its Smart Inbox item is released, and no =spend_budget_overrides= row exists. A second session paused on a =per_campaign= cap at the same time stays paused, and its plain =POST /sessions/{id}/resume= is refused with =409 session_paused_by_budget= naming that cap. A third session's cap is removed from the policy while it is paused, and it is released the same way.
+      status: pending
+      file: crates/ah-rest-server/tests/sdk_budget.rs
+      vacuity_guard: Each released session was =paused_by_budget= before the re-evaluation, and the override table is read and is empty for its window.
+      negative_control: The =per_campaign= session, whose cap does not roll over, stays paused through the same pass and is refused a plain resume.
+      falsifying_mutation: Skipping the re-evaluation, or releasing without checking the current caps, fails it: the first session stays paused, or the =per_campaign= session is released.
+      allowed_mocks: A controllable clock for the window rollover.
 
 *** Implementation Details
     Round A (Deliverables 1, 2 and 3 and the first Verification test). Round B: approve-budget REST and CLI. Round C: the WebUI.
@@ -1356,3 +1365,27 @@
     - test_name: test_two_server_processes_admit_one_session_against_a_ceiling_with_room_for_one
       description: Two ah-rest-server instances over one PostgreSQL database receive a spawnSession for the same task at once (released by a barrier) against a ceiling with room for exactly one reservation; one admits and the other answers 429 with reserved and available; the same with two tasks of one organization under an organization cap. Control: a ceiling with room for two admits both.
       status: pending
+** M10: The task's own ceiling is a turn-gate scope
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4
+   :END:
+
+   =specs/Task-Orchestration-SDK.md= § Spend budget ("Admitted work stays under
+   the ceiling") and =specs/Spend-Circuit-Breakers.md= § Boundary 1, item 1: the
+   proxies' turn gate counts the task's =budget.total= as one of a request's
+   scopes. Today the task ceiling (=TaskBudget=, =crates/ah-rest-server/src/budget.rs=)
+   is checked only at =spawnSession= and =ask= admission against per-role
+   estimates; =SpendScopeKind= (=crates/ah-domain-types/src/spend.rs=) has no
+   task-ceiling scope and the turn gate reads configured caps only, so an
+   admitted session can spend past the ceiling.
+
+*** Deliverables
+    - [ ] =check_turn_admission= includes the task's =budget= (tokens or USD) among the request's scopes, against the task's committed spend, and refuses the request with =budget_exhausted= naming that scope once the committed spend reaches =total=.
+    - [ ] The refused session parks in =PausedByBudget= after its current turn, and resumes when the task's ceiling is raised.
+
+*** Verification
+    - test_name: test_admitted_session_parks_when_the_task_ceiling_is_spent
+      description: A task with a token ceiling admits one sub-session whose role estimate is far below the ceiling; a scripted upstream answers each turn with usage that reaches the ceiling on the third turn. The fourth request is not forwarded upstream, the proxy answers 429 budget_exhausted with the task scope, and the session is PausedByBudget. Control: the same session under a ceiling above the scripted total completes all its turns.
+      status: pending
+

@@ -45,6 +45,15 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
 
 ## Architecture
 
+**No Prometheus requirement (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Agent Harbor must not require Prometheus. Every product behaviour in this spec, from
+selection, admission and the limits it reads to the plan-worth weights, works from what the hub
+and the proxy record themselves (the hub's database and the proxy host's own files). An external
+store such as Prometheus may be used to make something faster or cheaper, never as the only
+source of a behaviour. The analyses this spec runs on the fleet's Prometheus (the probes, the
+experiments and the baselines below) are research done by the team on one deployment, not
+something a deployment needs.
+
 ### Storage Structure
 
 Credentials are stored in Agent Harbor's standard configuration directory under a dedicated `credentials/` subdirectory (see [Configuration.md](Configuration.md) for exact paths):
@@ -3454,8 +3463,10 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     standard errors (one-sided 99%). Otherwise the verdict is _cannot distinguish_, naming the
     hypotheses not rejected and those not compared, and why. A hypothesis with no converged,
     separable fit is not compared and is not ruled out, so it prevents a verdict of supported.
-  - _Mix rescale, where the fit runs._ Offline, on the fleet's Prometheus as the probes read it (§
-    Probes for the manager): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
+  - _Mix rescale, where the fit runs._ Offline. Today it reads the fleet's Prometheus as the probes
+    do (§ Probes for the manager), an optional store under § Architecture's no-Prometheus rule; the
+    same fixture is to be built from hub or proxy records once they hold the mix (the issue named
+    under "until the first fit"): `scripts/ews-proxy-series-fixture.py export` and `sanitize` turn the
     series into an anonymized recorded-series fixture (keeping `plan`, a closed set of plan ids), and
     `cargo run -p ah-credentials --features test-support --example meter_weights -- <fixture>`
     fits every hypothesis to each pool and prints each fit (its weights with their spread, its
@@ -3489,11 +3500,13 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     whose prior was not rescaled is labelled `unrescaled` in the listing, the CLI and the cost
     popup; a rescaled one is not (`ah_llm_cost::mix_rescale`,
     `ah_rest_server::account_limits::plan_worth`).
-  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need the
-    counter with its `plan` label exported by the fleet's proxies (a deploy of the proxy host's
-    `llm-api-proxy`), several days of its increments in Prometheus, within its 15-day retention, on
-    accounts whose mixes vary, and a report whose verdict supports one hypothesis under which the
-    provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
+  - _Mix rescale, until the first fit._ The priors file records no weights. Real weights need
+    several days of the per-request mix with its `plan`, on accounts whose mixes vary. Under the
+    no-Prometheus rule (§ Architecture) that history must come from what the hub and the proxy
+    record; today only the fleet's Prometheus holds it (the counter with its `plan` label, 15-day
+    retention), a gap recorded in
+    `issues/2026-12-05-the-plan-worth-mix-fit-has-no-source-but-prometheus.org`. They also need a report whose verdict supports one
+    hypothesis under which the provider's accounts share the weights. That report's entry, recorded by a reviewed change, is
     the first. Until then every prior is used unrescaled, and every `prior`-state row is
     `unrescaled`. Should the evidence support H3 or H3c, recording weights first needs a spec change
     that specifies a rescale by account or by plan.
@@ -6652,6 +6665,20 @@ For any session $S$, let:
 Define the session's governed repository set as:
 $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$$
 
+**History exposure, in general.** ☐ (FM2 Spec Changes record 20, approved 2026-12-04 by ZK.) A
+session's history exposure is the set of additional permissions it obtained dynamically
+while it ran: access to sensitive data resources that are gated on accounts. A
+repository is one such resource and a governing data source is another;
+$\text{HistoryExposedRepos}(S)$ is the repository part of it, and the rules here apply
+to every gated resource the same way. The workspace metadata seeds the session's
+exposure record at session start (the repositories the workspace includes, whether the
+session's view is a subset of it, and the data sources that govern them); the record
+grows during the session through dynamic requests, such as a granted access to a
+sensitive resource, and never shrinks. It travels with the session in its `.ahr`
+recording (§ Durable Persistence and Lifecycle Preservation), and it decides which
+accounts may take the session over when its account pin breaks (§ Session-to-Account
+Affinity and Persistence).
+
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
    `[repo.llm-policy]` (`SecurityCriticalKey` monotonic narrowing). An omitted `allowed-providers`
@@ -6772,6 +6799,17 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
+**What the pin is, and when it may break.** ☐ (FM2 Spec Changes record 20, approved
+2026-12-04 by ZK.) The session-to-account pin is a performance optimisation, kept for the warm
+prompt cache; it is not a permission. It survives every move of the session between
+machines (a leadership migration, a resume on another host), and it may be broken when
+the pinned account reaches a limit (§ Runtime Credential Switching). When it breaks, in
+a rotation of a seeded, a migrated or a local session alike, the session's exposure set
+decides which accounts may take it over: an account is eligible only when every resource
+in the set permits it. The workspace metadata does not decide this directly; it seeds the
+exposure record at session start, and the record grows from there (§ Repository-Scoped
+Provider and Account Routing & Restrictions, "History exposure, in general").
+
 ### Durable Persistence and Lifecycle Preservation ✓
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
@@ -6859,11 +6897,14 @@ A session's account association is persisted in:
   `crates/ah-local-db/src/models.rs`, backed by SQLite and PostgreSQL migrations);
 - The canonical `.ahr` recording stream (recorded in `SessionStarted` metadata and updated via
   `SessionAccountSwitched` events with secret-redacted account labels/fingerprints so replaying an
-  `.ahr` archive reconstructs the full account lineage). A seed from a parent on another server
-  takes the parent's history exposure from the server's account handoff (the one a leadership
-  migration carries), not from the `.ahr` (☐ not built yet; FM2 Spec Changes record 17,
-  [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session); _Approved 2026-12-01 by ZK
-  (record 17)._);
+  `.ahr` archive reconstructs the full account lineage). ☐ The recording also carries the
+  session's account handoff (the associated account and provider, the effective allowed
+  providers and accounts, and the exposure record), written at session start and whenever it
+  changes, so the exposure travels with the session: a leadership migration binds the handoff
+  of the flushed recording, and a seed takes it from the recording it imports, with no other
+  read of the parent's server (FM2 Spec Changes record 20, approved 2026-12-04 by ZK; it replaces the
+  REST read of record 17, approved 2026-12-01;
+  [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session));
 - The live daemon session registry, which queries active (`Live` / `Resuming`) sessions per account
   to populate `ah_credentials::selection::AccountCandidate.concurrent_sessions` with real live
   counts.
@@ -6911,6 +6952,8 @@ The `associated_account` MUST be preserved across all three session-continuity o
      ([`Session-Leadership-Migration.md`](Session-Leadership-Migration.md)), the handoff metadata
      and flushed `.ahr` stream carry `associated_account`, `associated_provider`,
      `governed_repositories`, and `effective_allowed_accounts`.
+     ☐ The handoff the target binds is the one the flushed `.ahr` carries, exposure record
+     included (FM2 Spec Changes record 20, approved 2026-12-04 by ZK).
    - On the target executor, the continuation step materializes that same `associated_account` (via
      a `Migratable` `SessionBundle`, `LongLivedIssuedToken`, or the target executor's enrolled
      lineage per [Credential-Automation.md](Credential-Automation.md) and

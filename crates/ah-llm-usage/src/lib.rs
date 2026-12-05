@@ -178,6 +178,9 @@ pub fn usage_event(captured: &CapturedUsage<'_>, source: UsageSource) -> Session
         timestamp: completed_at_ms / 1_000,
         first_usage_at_ms: captured.first_usage_at_ns / 1_000_000,
         context_window_tokens: captured.context_window_tokens.filter(|tokens| *tokens > 0),
+        // A capture session's number travels on the remote proxy's post item,
+        // not in the record it builds here (LRC-AREQ1, "Record numbers").
+        number: None,
     }
 }
 
