@@ -4245,40 +4245,26 @@ Approved 2026-11-28 by operator (relayed by fm-mgr). This answers open
 question 13 (operator, 2026-11-27
 (relayed by fm-mgr)). The operator's answer, verbatim: "Isn't this a bug? The
 connector should always be aware of which session is requesting something".
-A gateway without a session is a defect to fix, not a mode that needs a
-policy. It is recorded in
-`issues/2026-11-27-a-connector-gateway-can-run-without-a-session-and-forwards-its-reads-unchecked.org`.
+A connector never runs without a session.
 
 **Why.** APR-AREQ7 decides an agent's call in the `session` context, from the
 policy of the session's workspace (APR-AREQ11). The only other context is
 `trigger`, for an operation the server performs with no agent. A connector
 call an agent makes with no session is in neither context, so no policy can
-decide it. Decision B already refuses a launch without a session for a
-connector with write-gated tools, but it says nothing of the other
-connectors, which is how running without a session survived.
+decide it.
 
-**The fix.**
+**The rule.**
 
 1. Every launch path starts **any** connector, meaning any Extension with a
    `[connector_policy]`, only with a non-blank session id. A launch that has
    none obtains one from the daemon (below), or else refuses. It refuses
    before anything is translated, written or injected, naming the
-   connector, as decision B already does for a connector with write-gated
-   tools. `require_session_for_write_gated` becomes a check for every
-   connector.
+   connector, as decision B does for a connector with write-gated tools.
 2. The gateway refuses to start without a non-blank `--session`. It exits
    with an error naming the connector before it starts the connector's
-   server, so it cannot forward anything. The flag becomes required.
-3. The gateway's read path for a missing session, and the call-log record
-   with no session, are removed.
-
-**Not built.** The code still starts a gateway without a session in three
-ways, as the issue records: `ah agent start` with neither `--session-id` nor
-`AH_SESSION_ID`, the launch refusal that covers only connectors with
-write-gated tools, and a gateway run without `--session`. Such a gateway
-forwards every read-tier call without consulting the policy, and logs it with
-no session and no revision. The tests that pin that behaviour change with the
-fix. No launch asks the daemon for a session yet.
+   server, so it cannot forward anything.
+3. The gateway has no read path and no call-log record for a missing
+   session.
 
 **A launch with no session id** (operator, 2026-11-28 (relayed by fm-mgr),
 open question 17, option (a); the session it registers, operator,
@@ -4288,12 +4274,10 @@ id unless it is given `--session-id` or `AH_SESSION_ID`, or a sub-session
 report supplies one. Such a launch asks the daemon for a session. The
 daemon registers a full server session in the launch's workspace: a session
 row the server holds, with its workspace, whose effective policy the
-gateway fetches (APR-AREQ11). That is more than a direct `ah <agent>`
-launch registers today, since
-[Account Limits Dashboard](Account-Limits-Dashboard.md) describes a direct
-launch that "registers only its recording". The connector launch path
-registers the full session. The launch asks before anything is translated
-or written, and
+gateway fetches (APR-AREQ11). A direct launch without a connector
+registers only its recording ([Account Limits
+Dashboard](Account-Limits-Dashboard.md)); one with a connector registers the
+full session. The launch asks before anything is translated or written, and
 passes the session's id to each gateway as `--session`. It is refused,
 naming the connector, in two cases, and runs no connector in either:
 
@@ -4304,10 +4288,12 @@ naming the connector, in two cases, and runs no connector in either:
 A launch never runs a connector without a session.
 
 **How the launch asks, and how long the session lives** (agent-proposed,
-`approval: pending`, found while building slice 8). The launch reuses the
-request the daemon already serves for a foreground launch's session row
-(the launch registration over its control socket, [Account Limits
-Dashboard](Account-Limits-Dashboard.md)) and adds no new one. Since the
+`approval: pending`). The launch uses the request the daemon serves for a
+foreground launch's session row (the launch registration over its control
+socket, [Account Limits Dashboard](Account-Limits-Dashboard.md)), carrying
+the launch's directory so the daemon can match its workspace (below). A
+daemon that does not serve that matching answers the request as
+unsupported, and the launch is refused as when no daemon answers. Since the
 daemon writes that row on a best-effort basis, the launch then asks the
 daemon for the row's state, and counts the session as registered only when
 the daemon holds it `running`. The launch does not write the row itself
@@ -4316,8 +4302,12 @@ is not one the daemon's server holds. The session lasts as long as the
 launch, and since the agent runs in it (below), it ends as the agent's run
 ends: the launch settles the row through the same daemon with the agent's
 outcome, and as failed when the launch was refused or the agent never
-started. A daemon that is gone by then settles the row at its next start,
-like any `running` row whose launcher is gone.
+started. A launch stopped by a signal before its agent starts settles the
+row the same way. A daemon that is gone by then settles the row at its next
+start, like any `running` row whose launcher is gone. A launch that delivers
+its connectors to a remote executor (a VM or a devcontainer) does not ask:
+its connectors run without the gateway there, so it is refused, naming the
+connector, unless its launcher gave it a session.
 
 **The workspace whose policy the registered session reads** (operator,
 open question "which workspace's policy the registered session reads",
@@ -4333,8 +4323,12 @@ _(How a directory matches, agent-proposed 2026-12-05, `approval: pending`:
 enrolling a checkout writes the catalog workspace's id into its
 `.ah-workspace` marker, so the daemon reads every marker at or above the
 launch's directory and takes the catalog workspaces whose enrollment is in
-force (`enrolled` or `provisional`). A marker whose id has no enrollment in
-force enrolled nothing. A launch whose session id came from its launcher,
+force (`enrolled` or `provisional`). A marker counts only in the directory
+the enrollment recorded as its source: a marker whose id has no enrollment
+in force, or one found in any other directory (a copy of the checkout, or a
+marker written by hand), enrolled nothing. The daemon records a session's
+catalog workspace once, when it registers the session; a later request does
+not move a session to another workspace. A launch whose session id came from its launcher,
 such as a recorded `ah <agent>` launch, has its existing session matched the
 same way, and is refused like any other when the match is ambiguous or no
 daemon answers.)_ A
