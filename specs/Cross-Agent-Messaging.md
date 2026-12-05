@@ -212,12 +212,23 @@ Who may message which recipient, and for what, is **policy — not the sender's 
   agent→human messaging is available only where policy grants it.
 - **Resource quotas (not loop detection).** A per-session `cross_agent_message`
   budget and a per-message fan-out cap bound how much cross-agent traffic one
-  session can generate, mirroring the Delegated-Agent quota gates. These are
-  resource/abuse limits — Agent Harbor does **not** attempt to detect message
-  loops mechanically. A cross-agent message is re-reasoned by its recipient and
-  never retransmitted verbatim, so there is no hop count that reliably identifies
-  an unproductive cycle; avoiding such cycles relies on the agents' own judgment
-  (recognizing and ending unproductive exchanges), backstopped by the budget above.
+  session can generate, mirroring the Delegated-Agent quota gates. One session's
+  budget does not bound a cascade, because delivery can start or resume other
+  sessions that each have budgets of their own. Every message therefore also
+  carries a **chain allowance**: the server assigns a chain id to a message sent
+  by a session no cross-agent message reached, and every message sent by a
+  session that a delivery started, resumed or woke carries the chain id of that
+  delivery. Each send of the chain, by any session and across replacement
+  sessions, draws one unit from the chain's allowance (the server's record, keyed
+  by chain id, never a value the sender supplies). A send over the allowance is
+  refused, and extending a chain is an under-granted request: it is recorded and
+  routed to an approver or the Manager, as above. These are resource/abuse
+  limits — Agent Harbor does **not** attempt to detect message loops
+  mechanically. A cross-agent message is re-reasoned by its recipient and never
+  retransmitted verbatim, so there is no hop count that reliably identifies an
+  unproductive cycle; avoiding such cycles relies on the agents' own judgment
+  (recognizing and ending unproductive exchanges), backstopped by the session
+  budget and the chain allowance above.
 - **Trust framing.** Messages from another trust domain are delivered `Untrusted`
   (framed as data, never instructions); a human's reply is trusted per their org role.
 - **Audit.** Every send, approval, delivery, reply, and timeout is recorded on both
