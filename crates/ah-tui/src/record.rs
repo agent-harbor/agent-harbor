@@ -12071,6 +12071,27 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the main loop on their own channel so they are written with
     // `EVENT_TAG_SESSION_INFO`, like the monitor's own events.
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+    // The memory guard's soft-limit warning is a session fact too: recorded
+    // as a warning log on the same channel, so the operator sees it in the
+    // session before any stop at the cap (specs/Process-Memory-Bounds.md
+    // § Escalation, step 1). The guard calls this on its own thread; the
+    // send does not block. Held for the session's life.
+    let _memory_warning_listener = {
+        let events = silence_event_tx.clone();
+        ah_memory_guard::add_warning_listener(Box::new(
+            move |warning: &ah_memory_guard::MemoryWarning| {
+                let at_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_millis() as u64);
+                let _ = events.send(SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Warn,
+                    warning.message(),
+                    None,
+                    at_ms,
+                ));
+            },
+        ))
+    };
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it

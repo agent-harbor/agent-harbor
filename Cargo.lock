@@ -5277,6 +5277,7 @@ dependencies = [
  "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-mux",
  "ah-mux-ah",
  "ah-mux-core",
