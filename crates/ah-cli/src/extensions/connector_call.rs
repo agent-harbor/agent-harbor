@@ -347,6 +347,7 @@ mod tests {
             }],
             allowed_egress_hosts: vec!["api.ledger.test".into()],
             sandbox: ApprovedCallSandbox::default(),
+            upstream_tools: Default::default(),
         }
     }
 

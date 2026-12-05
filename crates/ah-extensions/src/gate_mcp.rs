@@ -121,6 +121,25 @@ impl ToolMap {
         self.by_upstream.get(upstream).map(|tool| tool.operation.as_str())
     }
 
+    /// The vendor's tool name for `operation`, as an approved call replays it.
+    ///
+    /// `Ok(None)` when no entry maps the operation (the caller refuses the
+    /// replay); an error when two upstream tools map the same operation, because
+    /// the vendor's tool the approval meant cannot then be told.
+    pub fn upstream_for(&self, operation: &str) -> Result<Option<&str>, String> {
+        let mut found = self
+            .by_upstream
+            .iter()
+            .filter(|(_, tool)| tool.operation == operation)
+            .map(|(upstream, _)| upstream.as_str());
+        match (found.next(), found.next()) {
+            (Some(first), Some(second)) => Err(format!(
+                "operation '{operation}' is mapped by two upstream tools ('{first}' and '{second}')"
+            )),
+            (found, _) => Ok(found),
+        }
+    }
+
     /// How many upstream tools the map names.
     pub fn len(&self) -> usize {
         self.by_upstream.len()
