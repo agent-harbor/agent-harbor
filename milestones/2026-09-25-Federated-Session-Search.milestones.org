@@ -62,7 +62,7 @@
 *** Deliverables
     - [ ] Define `SearchNativeSessionsRequest` and `SearchNativeSessionsResponse` in `ah-core::control_plane_wire` and protobuf schemas.
     - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across all actively enrolled executor connections.
-    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation.
+    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation: `done` counts completed, timed-out and failed nodes, and a closed client stream cancels the query's outstanding executor requests (spec §3.1, §3.3).
 
 *** Verification
     - test_name: test_server_to_executor_search_broadcast_aggregates_responses
@@ -174,10 +174,10 @@
    :END:
 
 *** Deliverables
-    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads a target native session file on demand.
+    - [ ] Implement executor streaming RPC `StreamNativeSessionEvents` that reads the native session file a `native_ref` names on demand, only inside the executor's approved native-store roots (symbolic links resolved), and answers `409 native-session-changed` when the file's size or modification time differ from the reference (spec §6 "Addressing a remote native session").
     - [ ] Dynamic conversion bridge: reuse existing `create_watcher_for_path` (`crates/ah-agents/src/session_watchers/`) and `events_to_timeline` (`crates/ah-cli/src/session_file_cmd.rs`) to produce standard `ObservedEvent` records without database persistence.
     - [ ] Serialize converted events into standard `SessionEvent` stream over QUIC stream to server.
-    - [ ] Wire `GET /api/v1/sessions/{id}/events` on `ah-server` to route to the executor when `{id}` corresponds to an `agent_native` session hit.
+    - [ ] Issue a `native_ref` for every forwarded remote `agent_native` hit and serve `GET /api/v1/native-sessions/{native_ref}/events` on `ah-server`, re-authorizing the caller against the search's scope on every request and routing to the reference's executor (spec §6 "Addressing a remote native session").
 
 *** Verification
     - test_name: test_on_the_fly_conversion_streams_session_events_for_native_claude_session
@@ -208,7 +208,8 @@
 *** Deliverables
     - [ ] Implement `ah session resume <id>` for native sessions: route to executor, locate native session file, and spawn native CLI or supervised runner.
     - [ ] Implement `ah session fork <id>` for native sessions: convert history up to fork point, initialize new Agent Harbor session with imported events.
-    - [ ] Implement mandatory disclaimer enforcement:
+    - [ ] Fork an `agent_harbor` session whose =has_filesystem_snapshots= is false (an imported session) the same way, from the current workspace files with the disclaimer, instead of refusing it as =branch_session_from_moment= does today ("no filesystem snapshots exist for session"); spec §7.2.
+    - [ ] Implement mandatory disclaimer enforcement, keyed on the session having no filesystem snapshots, not on its kind:
       - Prompt developer with clear warning banner regarding lack of historical filesystem snapshots.
       - Require explicit confirmation in interactive mode.
       - Support non-interactive bypass via `--yes` / `-y` or `--no-snapshot-warning`.

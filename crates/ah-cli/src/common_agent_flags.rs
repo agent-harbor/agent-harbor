@@ -588,6 +588,12 @@ pub struct CommonAgentFlags {
     #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
     pub home_isolation: HomeIsolationMode,
 
+    /// Print the launch report of the `[agent-config]` section (Shared Agent
+    /// Configuration) before the agent starts, then launch as usual. See
+    /// `specs/CLI/agent-config.md`.
+    #[arg(long = "show-agent-config")]
+    pub show_agent_config: bool,
+
     /// Restore workspace from filesystem snapshot
     #[arg(long, conflicts_with = "starting_point")]
     pub from_snapshot: Option<String>,
@@ -1098,6 +1104,7 @@ impl CommonAgentFlags {
 
         Ok(AgentStartArgs {
             print_launch_secret_needs: false,
+            show_agent_config: self.show_agent_config,
             sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
@@ -2689,6 +2696,7 @@ mod tests {
             working_copy: ah_fs_snapshots::WorkingCopyMode::InPlace,
             fs_snapshots: FsSnapshotsType::Auto,
             home_isolation: HomeIsolationMode::Isolated,
+            show_agent_config: false,
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,

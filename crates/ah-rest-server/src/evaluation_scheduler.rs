@@ -239,6 +239,46 @@ impl ManagerEvaluationSetup {
     }
 }
 
+/// The schedule's settings the host configures (`manager.acting-lifetime`
+/// and `manager.acting-bias`, `specs/Configuration.md` → `[manager]`
+/// Section), applied to whatever [`ManagerEvaluationSetup`] the server is
+/// given when its scheduler starts ([`start_evaluation_scheduler`]). A key
+/// left unset keeps the setup's own value, the default for a setup made by
+/// [`ManagerEvaluationSetup::new`].
+///
+/// They are applied there, not where a setup is made, because the setup is
+/// made by whichever Manager mechanism the server installs
+/// (`crate::manager_fresh_spawn`), and the schedule is the scheduler's, not
+/// the mechanism's.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ManagerScheduleSettings {
+    /// `manager.acting-lifetime`: the cache lifetime the acting point uses
+    /// when the server has no estimate for the session, and the cap on an
+    /// estimate's lifetime.
+    pub acting_lifetime: Option<Duration>,
+    /// `manager.acting-bias`: the bias at which the Manager decides again
+    /// after a deferral, within `0.0..=1.0`.
+    pub acting_bias: Option<f64>,
+}
+
+impl ManagerScheduleSettings {
+    /// Whether no key is set, so applying them changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.acting_lifetime.is_none() && self.acting_bias.is_none()
+    }
+
+    /// `setup` with the keys that are set.
+    pub fn apply(&self, mut setup: ManagerEvaluationSetup) -> ManagerEvaluationSetup {
+        if let Some(lifetime) = self.acting_lifetime {
+            setup.acting_lifetime = lifetime;
+        }
+        if let Some(bias) = self.acting_bias {
+            setup.acting_bias = bias;
+        }
+        setup
+    }
+}
+
 impl std::fmt::Debug for ManagerEvaluationSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManagerEvaluationSetup")
@@ -2144,6 +2184,17 @@ pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinH
         }
         return None;
     };
+    // The host's `manager.acting-lifetime` and `manager.acting-bias` over
+    // the installed setup's defaults.
+    let setup = match state.config.manager_schedule.as_deref() {
+        Some(configured) => configured.apply(setup),
+        None => setup,
+    };
+    tracing::info!(
+        acting_lifetime = ?setup.acting_lifetime,
+        acting_bias = setup.acting_bias,
+        "the evaluation scheduler starts"
+    );
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));
     Some(tokio::spawn(run(state.clone(), setup, evaluator)))
 }
@@ -2414,13 +2465,32 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 }
                 tokio::time::sleep(INBOX_READ_RETRY).await;
             } => {}
-            // A connected server's items change without waking this server.
+            // A connected server's items change without waking this server,
+            // so while one is connected the inbox is read again every poll.
+            // A server can join after this wait began (a daemon's scheduler
+            // starts before its hub connection is up, and an upstream is
+            // installed after the server starts). Its membership is checked
+            // on the same period, without waking the loop, so the first poll
+            // follows a join by at most one period instead of waiting for
+            // something of this server's own to change. A server that never
+            // joins a fleet pays one timer per period and is never woken.
             () = async {
-                match state.config.fleet_upstream.get() {
-                    Some(upstream) if !upstream.servers().is_empty() => {
-                        tokio::time::sleep(FLEET_INBOX_POLL).await;
+                let connected = || {
+                    state
+                        .config
+                        .fleet_upstream
+                        .get()
+                        .is_some_and(|upstream| !upstream.servers().is_empty())
+                };
+                if connected() {
+                    tokio::time::sleep(FLEET_INBOX_POLL).await;
+                    return;
+                }
+                loop {
+                    tokio::time::sleep(FLEET_INBOX_POLL).await;
+                    if connected() {
+                        return;
                     }
-                    _ => std::future::pending::<()>().await,
                 }
             } => {}
             _ = estimates.recv() => {}

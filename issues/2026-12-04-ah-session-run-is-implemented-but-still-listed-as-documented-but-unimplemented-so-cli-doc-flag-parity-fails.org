@@ -1,0 +1,43 @@
+#+TITLE: =ah session run= is implemented but still listed in =DOCUMENTED_BUT_UNIMPLEMENTED=, so =cli_doc_flag_parity= fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ 1eabac3d0b1 (spend-otel; agents 880c2eb1ec8)
+  :area: crates/ah-cli/tests/cli_doc_flag_parity.rs, crates/ah-cli/src/session_run.rs
+  :found_by: Spend-Circuit-Breakers M7 part 2 (round I)
+  :END:
+
+* Observed
+
+  =every_command_the_specs_document_is_a_command_the_binary_accepts= in
+  =crates/ah-cli/tests/cli_doc_flag_parity.rs= fails on gpu-server-002:
+
+  #+begin_example
+  these are listed as unimplemented but `ah` accepts them now: ["ah session run"]. Remove them from DOCUMENTED_BUT_UNIMPLEMENTED.
+  #+end_example
+
+  =ah session run= was implemented by =870cf062936= (=feat(cli): [workspace-tools]
+  config and ah session run for local sessions=) and =450d718cbb7=, but the
+  test's =DOCUMENTED_BUT_UNIMPLEMENTED= list still carries ="ah session run"=
+  ("Running a process inside an existing session"). It is still there on
+  =origin/agents= as of 2026-12-04, and the test fails on the clean
+  =1eabac3d0b1= tree too (Spend-Circuit-Breakers round I review, gpu-server-002,
+  =~/ah/fixes/spend-otel-g2/scratch/i1-review/clean-parity.log=), so it
+  predates that round. No other open issue records it (searched =issues/= and
+  =git log -S'session run' -- issues/=).
+
+* Expected
+
+  =specs/CLI/session.md= § "ah session run" documents the command, and the
+  binary accepts it, so =cli_doc_flag_parity= must hold it to its block like
+  any implemented command. The list's own rule: "Removing a row is how a command graduates: implement it
+  and the test that reads this list starts requiring it." The row is removed
+  by the change that implements the command.
+
+* Not fixed here
+
+  Spend-Circuit-Breakers round I touched only the =ah workspace approve-breaker=
+  row of this test; the owner of =ah session run= (workspace-tools) removes the
+  row.

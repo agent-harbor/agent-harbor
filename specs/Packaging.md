@@ -4929,6 +4929,46 @@ change is pending.
 Verified by `tests/windows-msi-update-e2e/`, `windows_update_verdict_parity`,
 `tests/windows_update_publish_test` and `tests/windows_update_contract_test.py`.
 
+<!-- Approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-5.md),
+as written. He asked for the automation (bpp-answers-2026-11-29-uac.md) and
+approved its design and limits (bpp-answers-2026-11-29-uac-3.md) and the
+interim key input (bpp-answers-2026-11-29-uac-4.md) the same day. -->
+
+**The UAC prompt of a per-machine update** (✓ approved by Zahary Karadjov,
+2026-11-29). `windows_uac_update` (`tests/windows-uac-update/`) checks it once
+per release candidate, on a disposable Windows 11 VM restored from a warm
+snapshot through gosti's libvirt backend, with UAC as Windows ships it
+(`EnableLUA` 1, `ConsentPromptBehaviorAdmin` 5, `ConsentPromptBehaviorUser`
+3, `PromptOnSecureDesktop` 1). It runs once per account: an administrator in
+Admin Approval Mode (`uac-admin`, asked Yes or No) and a standard user
+(`uac-user`, asked for an administrator's credentials, which the host types
+for the administrator the prompt preselects). The logged-on account installs
+N per machine, starts the app and runs the update through the helper as the
+app does; the host reads the prompt from the VM's screen by OCR and answers
+it with the VM's keyboard. It requires, for both accounts:
+
+- the prompt is on the secure desktop and shows "Verified publisher:" with
+  the simple name `Get-AuthenticodeSignature` gives for the MSI's signer;
+  the program it names is a Windows Installer package (Windows names the
+  package by its installer-cache copy, `<hex>.msi`, not by the product);
+- declining leaves N installed per machine in the same directory and running
+  again, and `last-result.json` records msiexec's exit code **1602**
+  (the user cancelled), measured for both accounts on Windows 11 23H2
+  on 2026-11-29; 1625 never occurred, and the helper still treats it the
+  same;
+- accepting installs N+1 into the same directory, which then runs.
+
+It does not prove: what a person sees and does (the prompt is read by OCR
+and answered by virtual hardware input); other UAC policies; or the
+production publisher name, unless the run uses a signed release candidate
+(the test certificate shows `Agent Harbor E2E Test`). Two things Windows does
+that the test meets: a prompt requested by a process that is not in the
+foreground is held back as a flashing UAC button on the taskbar until it is
+activated (the test activates it from the keyboard), and an unanswered
+prompt is cancelled after about two minutes, with msiexec exiting 1602. The
+manual steps of BPP-M2u row (k) remain the fallback when the VM pool is
+unavailable.
+
 ### Key Source Files
 
 | File                                                                                 | Purpose                                                                                                                                                                                                                                                                                                                                      |

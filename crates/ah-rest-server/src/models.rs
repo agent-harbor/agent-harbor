@@ -4707,6 +4707,17 @@ impl DatabaseSessionStore {
 
         let append_lock = self.event_append_lock(session_id).await;
         let _append_guard = append_lock.lock().await;
+        // A deleted session takes no more events: an agent still flushing
+        // after `DELETE` would otherwise store a new history under the id,
+        // and a server with no recordings directory would find the session
+        // again by it.
+        if self.deleted_sessions.read().await.contains(session_id) {
+            tracing::debug!(
+                session_id = %session_id,
+                "DatabaseSessionStore: dropping an event for a deleted session"
+            );
+            return Ok(false);
+        }
         self.seed_event_cache_for_append(session_id).await?;
 
         // Under the append lock, so two writers of the same terminal status
@@ -6530,6 +6541,11 @@ impl SessionStore for DatabaseSessionStore {
                 None
             })
         };
+        // An event appended after this point is dropped (see
+        // `append_and_broadcast_event`); one in flight finishes first, under
+        // the same lock, so it is deleted with the rest.
+        let append_lock = self.event_append_lock(session_id).await;
+        let _append_guard = append_lock.lock().await;
         let removed_session = {
             let mut sessions = self.sessions.write().await;
             self.deleted_sessions.write().await.insert(session_id.to_string());
@@ -6547,11 +6563,24 @@ impl SessionStore for DatabaseSessionStore {
             child_id != session_id && !parent_ids.is_empty()
         });
 
-        let tenant = self
-            .tenant_context_for_session_record(session_id, removed_session.as_ref())
-            .await?;
-        let session_store = self.db_session_store(&tenant);
-        session_store.delete(session_id).await?;
+        let deleted = async {
+            let tenant = self
+                .tenant_context_for_session_record(session_id, removed_session.as_ref())
+                .await?;
+            // Deletes its row and its stored events in one transaction.
+            self.db_session_store(&tenant).delete(session_id).await?;
+            anyhow::Ok(tenant)
+        }
+        .await;
+        let tenant = match deleted {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                // The session is still there: it takes events again, or its
+                // stream would silently stop while it lives on.
+                self.deleted_sessions.write().await.remove(session_id);
+                return Err(error);
+            }
+        };
         if self.wait_state_hook.is_some() {
             if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
                 warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");
