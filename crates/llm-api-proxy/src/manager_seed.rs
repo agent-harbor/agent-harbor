@@ -232,7 +232,12 @@ fn play(script: &SeedScript, tools: &[String], step: usize) -> SeedDecision {
             Some(index),
             Some(call.name.clone()),
             SeedFailureReason::ToolNotOffered,
-            None,
+            // What the request did offer, so a failure explains itself.
+            Some(if tools.is_empty() {
+                "The request offered no tools.".to_string()
+            } else {
+                format!("The request offered: {}.", tools.join(", "))
+            }),
         ),
         None => SeedDecision::Step(step),
     }
@@ -321,14 +326,48 @@ fn handed_off_in(script: &SeedScript, messages: &[Value]) -> bool {
 
 /// The tool names the request offers, or `None` when it offers none (a side
 /// request).
+/// The tools a request offers: its `tools`, then, in order, the
+/// mid-conversation changes Claude Code sends as system-role messages under
+/// its `mid-conversation-tool-changes` and `inline-tools` betas (blocks
+/// `tool_addition` and `tool_removal`, naming a tool by `tool_definition` or
+/// `tool_reference`). Those messages may trail the conversation, so the whole
+/// `messages` array is read, not [`conversation_messages`].
 fn offered_tools(payload: &Value) -> Option<Vec<String>> {
-    let tools = payload.get("tools").and_then(Value::as_array)?;
-    let names: Vec<String> = tools
-        .iter()
+    let mut names: Vec<String> = payload
+        .get("tools")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .map(str::to_string)
         .collect();
+    let messages = payload.get("messages").and_then(Value::as_array);
+    for block in messages
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.get("content").and_then(Value::as_array))
+        .flatten()
+    {
+        let Some(name) = block.get("tool").and_then(changed_tool_name) else {
+            continue;
+        };
+        match block.get("type").and_then(Value::as_str) {
+            Some("tool_addition") if !names.contains(&name) => names.push(name),
+            Some("tool_removal") => names.retain(|offered| *offered != name),
+            _ => {}
+        }
+    }
     (!names.is_empty()).then_some(names)
+}
+
+/// The tool a mid-conversation `tool_addition` or `tool_removal` names.
+fn changed_tool_name(tool: &Value) -> Option<String> {
+    let name = match tool.get("type").and_then(Value::as_str)? {
+        "tool_definition" => tool.pointer("/definition/name"),
+        "tool_reference" => tool.get("name").or_else(|| tool.get("tool_name")),
+        _ => None,
+    };
+    name.and_then(Value::as_str).map(str::to_string)
 }
 
 /// A bounded excerpt of a tool result's content (a string, or text blocks).

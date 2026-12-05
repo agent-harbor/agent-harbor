@@ -95,7 +95,10 @@ Client→server (`client_*` and `executor_*`), examples:
 
 Server→client events (union `Nl`), examples we care about:
 
-- `tool_approval_queue { type, approvals:[ approval ] }` ← triggers the native TUI
+- `tool_lease { type, toolCallId, toolName, args, messageId }` ← makes amp's local executor run a
+  tool; its permission gate opens the native approval dialog
+- `tool_approval_queue { type, approvals:[ approval ] }` ← feeds the observer's read-only view of
+  a remote executor's approvals; it does not open the native dialog
 - `executor_tool_lease { ... }` / `executor_tool_lease_revoked { type, toolCallId, reason }`
 - `executor_tool_approval_response { type, toolCallId, accepted, input? }`
 - `delta { type, messageId, role:"assistant", blocks?, state, ... }`
@@ -106,21 +109,6 @@ Server→client events (union `Nl`), examples we care about:
 
 The client's approval-answer path once the local TUI resolves is
 `client_tool_approval_response { toolCallId, accepted, input:{askAnswers?, denyFeedback?} }`.
-
-## POC round-trip plan (to make the native "Approval Required" TUI render)
-
-The local approval dialog (`ui.select` → title "Approval Required") fires when the
-client observes `pendingApprovals`/`toolApprovalQueue$`, populated by a server→client
-`tool_approval_queue` event carrying an approval whose permission resolves to "ask".
-So the POC server must, after the client sends its user message and the mock-LLM turn
-yields a tool_use, push `tool_approval_queue`. When the client answers with
-`client_tool_approval_response {accepted:true}`, the server continues the turn (runs
-the tool / marks the marker) and emits the resulting message/delta so amp shows it.
-
-Exact shape of the `approval` object (YlH) and the executor tool-lease dance still need
-to be pinned during live iteration by logging amp's first frames; the schemas above give
-the field names. Iteration is driven against a real PTY amp with `--log-level debug` and
-`AMP_LOG_FILE` so amp's own `[thread…]`/rivetkit debug lines reveal any shape mismatch.
 
 ## UPDATE — findings from live iteration against real amp (build g64087b)
 
@@ -176,36 +164,32 @@ args:record, reason?:str, context: "thread"|"subagent", timestamp:number }`.
    silently drops the whole frame (Zod). We got this accepted with zero decode
    failures.
 
-### RESOLVED — how the native dialog is actually rendered (verified first-hand)
+## Approval round-trip (verified live)
 
-The earlier "observer-readiness" theory was a RED HERRING. The single shared
-thread-client resolves `role="executor"` and `oc$` (`transport.state==="connected"
-&& role===requiredRole`) → `ready=true`; the `[observer]` logger is just the UI's
-`Kg` callbacks subscribed to that ONE session — there is no second observer WS, and
-`connectionReady` does become true. The dialog never rendered for THREE separate
-reasons, each fixed:
+The native approval dialog (`ui.select` titled "Approval Required") renders when all three of
+these hold:
 
-1. **Wrong surface.** `tool_approval_queue`→`toolApprovalQueue$`/`pendingApprovals`
-   feeds the OBSERVER's read-only view of a _remote_ executor's approvals; it does
-   NOT drive the native modal. The native `ui.select({title:"Approval Required",
+1. **The server leases a tool.** `tool_approval_queue`→`toolApprovalQueue$`/`pendingApprovals`
+   feeds the observer's read-only view of a _remote_ executor's approvals; it does
+   not drive the native modal. The native `ui.select({title:"Approval Required",
 options:["Allow Once",…]})` (`T$L`) is fired by amp's LOCAL executor permission
    gate `B$L`, registered as `H.on("tool.call", …)`. So the server must make amp's
    executor RUN a tool. The correct server→client event is **`tool_lease`** (schema
    `U1$`: `type`, `toolCallId`=`TU-`+22 alnum, `toolName`, `args`, `messageId`=`M-`+
    22 alnum). amp then `handleToolLease`→`invokeTool`→`tool.call`→permission gate.
 
-2. **Events were dropped by the inbound parser.** amp's `onRawMessage` runs `cc$`
+2. **Events are JSON-RPC notifications.** amp's `onRawMessage` runs `cc$`
    FIRST: any frame WITHOUT a `method` field is treated as a JSON-RPC _response_ and
    dropped (no matching pending id). Raw `{type:…}` events therefore never reach
    `handleServerMessage`. Server→client events MUST be JSON-RPC **notifications**
    `{jsonrpc:"2.0", method:"<type>", params:{…}}` so `Sc$` routes them through
    `Nl.safeParse({type:method, …params})`.
 
-3. **amp auto-runs tools by default.** "Amp runs tools and commands without asking."
+3. **The tool's permission is `ask`.** amp auto-runs tools by default: "Amp runs tools and commands without asking."
    The permission must resolve to `ask`, so the driver's amp settings add
    `amp.permissions:[{tool:"Bash", action:"ask"}]`.
 
-With all three fixed, real amp (build g64087b) renders the native
+With all three, real amp (build g64087b) renders the native
 `╭─ Approval Required ─╮` box (`Bash: touch <marker>`, options `‣ Allow Once` /
 `Reject with feedback` / `Allow All …`); answering "Allow Once" makes amp RUN the
 gated Bash tool itself (the marker lands) and send `executor_tool_result

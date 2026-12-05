@@ -963,7 +963,12 @@ platform-provisioned host, and only the platform makes an executor one:
      can promote itself into hosted placement.
    - **D5. A session instance ends.** A `session_instance` lease gets a hard
      deadline: its start plus the maximum session lifetime, **24 hours** by
-     default and overridable by the operator. A session-scoped SVID's
+     default and overridable by the operator, or, when the launch's substrate
+     admits less, its start plus that (an AWS instance on a contract session:
+     `limits.max_deadline`, 4 hours by default;
+     [Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline),
+     added 2026-12-04). The launch decides it once, before the lease and the
+     token, and reports it in its response (`session_deadline_unix`). A session-scoped SVID's
      `not_after` is that deadline, or the configured SVID lifetime when that
      is earlier (an SVID has no lifetime of its own by default since
      2026-11-10; [Identity-Lifetimes.md](Identity-Lifetimes.md)), and no
@@ -1038,9 +1043,10 @@ platform-provisioned host, and only the platform makes an executor one:
      deadline (D5): the maximum session lifetime is the server's
      `max_session_lifetime_secs` (`AH_MAX_SESSION_LIFETIME_SECS`; the NixOS
      fleet-hub module's `maxSessionLifetime`), 24 hours by default and at most
-     366 days (a larger setting is capped); the cloud
+     366 days (a larger setting is capped), clamped to what the launch's
+     substrate admits (D5); the cloud
      launcher records it on the `session_instance` lease (`expires_at`), the
-     token and the issuance carry it, and the reaper ends the lease and
+     token and the issuance carry it, the launch response reports it, and the reaper ends the lease and
      revokes the session's SVIDs past it
      ([Durable-Execution-State-and-HA.md §3](Durable-Execution-State-and-HA.md#3-the-reconciler--reaper)).
      The lease's `session_id` now names the session the VM runs (it held the
@@ -3187,6 +3193,26 @@ materialization, a snapshot deletion and a fork discard are not idempotent
 non-idempotent commands and the executor runs them behind its command journal
 (§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
 a redelivered append does not append twice.
+
+**An interrupted command.** A verb behind the journal found `started` after a
+crash is never run again; the executor resolves it before it answers any
+delivery of the command, from what it wrote into the journal entry when it
+marked the entry `started`, under the same lock as the effect:
+
+| Op                                | Recorded in the journal at `started`                                                | Resolution                                                                                                                                                                                                |
+| --------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `write`, `remove`                 | the file's BLAKE3 and length, or `absent`                                           | the file still has the recorded pre-state: not applied. It has what the command produces (the bytes; for an append, the recorded length plus the bytes, ending in them; for a removal, `absent`): applied |
+| `append_milestone_entry`          | the milestone file's BLAKE3 and length                                              | as an append                                                                                                                                                                                              |
+| `snapshot_create`                 | nothing: the snapshot's metadata carries the command id                             | a snapshot of the session that carries the command id: applied, with its metadata. None: not applied                                                                                                      |
+| `snapshot_materialize`            | nothing: the view or fork is built under a staging name and renamed into place last | the view or fork at its final path: applied. Otherwise the staging directory, and a branch registered for it, are removed: not applied                                                                    |
+| `snapshot_delete`, `fork_discard` | nothing                                                                             | run again: what is already gone is success                                                                                                                                                                |
+
+Applied is `succeeded` with the verb's result. Not applied is `failed` with
+the retryable class `not_applied`, which the server retries like a command that
+never started (§6.5). Anything else, such as a file that matches neither
+state, is `outcome_unknown`, and the REST route answers
+`409 {"code": "outcome_unknown", "commandId": …}`, never `executor_unavailable`:
+the caller reads the state before it sends a new request.
 
 `list_hashed`, `remove` and the reads and writes are what the server moves a
 hosted task's state between two executors with

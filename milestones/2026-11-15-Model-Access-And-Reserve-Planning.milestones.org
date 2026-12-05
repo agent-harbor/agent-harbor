@@ -469,6 +469,12 @@
       experiment, not a decision about which model reads the words.
     - [ ] Hand the estimator's burn to EWS8's gate through the one entry point; any
       rung EWS8 used a stand-in for is replaced and named in this entry's notes.
+    - [ ] Each gate receives burns and totals in the unit of the window it tests
+      (Credentials-Management.md § Session burn and total estimator, "Units"): a
+      rung-1 to rung-3 value, an observed live rate or a =burn_hint= is converted
+      by that window's calibration per =(account, model class, mode)=; a window
+      with no calibration (a percent-only window read in points, either gate)
+      takes the rung-4 default over that window, never an unconverted value.
     - [ ] The opening's optional =burn_hint= (=burn_p90=, =total_p90=,
       =model_version=) at the proxy host: each number clamped from below at one
       fifth of the host's own 0.9 figure for the stratum, an unknown
@@ -489,6 +495,12 @@
       status: pending
       allowed_mocks: a fake feature source standing in for an embedding model
       falsifying_mutation: MUT-15 (the progress-total rule), a source that returns an unbounded value leaving the step unbounded.
+    - test_name: test_gate_burns_are_in_the_gated_windows_unit
+      file: crates/ah-credentials/tests/admission_units.rs
+      description: The same learned burn decides the same at the same load on a count-based window and on its calibrated percent-only equivalent, at the 5-hour and the weekly gate, with two model classes sharing one account-wide window; an uncalibrated percent-only window takes the rung-4 default over that window.
+      status: pending
+      allowed_mocks: none (pure functions of explicit inputs)
+      falsifying_mutation: passing a capacity-unit burn to a percent-only window unconverted turns it red.
 
 ** MRP7: Per-model demand recording and the seasonal forecast (E2, OD-3)
    :PROPERTIES:
@@ -548,6 +560,12 @@
       =(owner, term, epoch)= lineage (MAS-INV14), applied in order, a delayed plan
       of a previous term ignored; an operator-named =planner-owner= only for a
       deployment with no hub, never elected. A single active hub until MRP9 lands.
+    - [ ] The policy classes are planned jointly over shared accounts
+      (Credentials-Management.md § Placement, Policy classes): one computation
+      places every class's holds, =reserve_plan= rows carry =class_id=, rule 2's
+      $h_a$ sums every class's holds, and a hold on $M$ is drawn only by an
+      $M$-pinned slot of its own class; a class first seen since the last plan
+      honours every hold, draws none and triggers a recomputation.
     - [ ] Both selection sites read the plan through the library (MAS-CON1,
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
@@ -577,6 +595,12 @@
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-20 (stages permuted) and MUT-46 (the multi-site margin dropped) turn it red.
+    - test_name: test_reserve_policy_classes_share_holds
+      file: crates/ah-capacity-planner/tests/reserve.rs
+      description: Two policy classes share account a1; class A's floor for model M is held on a1. A non-pinned slot of class B and an M-pinned slot of class B both see a1 as a holder and are placed elsewhere; an M-pinned slot of class A draws the hold; a class first seen since the plan draws no hold. Control: with class A's hold absent, class B's slots take a1 on score.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: rule 2's h_a restricted to the slot's own class (the independent plans) turns it red.
 
 ** MRP9: The hub holds no state outside its database (MAS-INV29): design and simulation
    :PROPERTIES:

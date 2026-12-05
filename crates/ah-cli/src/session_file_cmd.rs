@@ -1882,6 +1882,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
         | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // The derived prevented-halts level (PHM-AREQ1), not a timeline item.

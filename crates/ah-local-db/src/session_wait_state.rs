@@ -103,6 +103,15 @@ pub struct SessionWaitStateRecord {
     /// its latest park that names one. `None` for a row written before the
     /// column existed, whose readers fall back to [`Self::request_id`].
     pub wait_source: Option<String>,
+    /// The agent's last message of the turn an ended-turn wait ended,
+    /// bounded; `None` for any other wait and for a row written before the
+    /// column existed.
+    pub last_message: Option<String>,
+    /// JSON array of the sudo and egress requests the session's broker
+    /// parked and has not answered (the inbox's `security_approval` items);
+    /// `None` when there are none, and for a row written before the column
+    /// existed.
+    pub gates: Option<String>,
     /// JSON `BudgetPauseState` of a budget pause.
     pub budget: Option<String>,
     /// JSON of the last published state's counts.
@@ -160,6 +169,8 @@ impl SessionWaitStateRecord {
             question,
             request_id,
             wait_source,
+            last_message,
+            gates,
             budget,
             counts,
             unobservable,
@@ -189,6 +200,8 @@ impl SessionWaitStateRecord {
             && *question == other.question
             && *request_id == other.request_id
             && *wait_source == other.wait_source
+            && *last_message == other.last_message
+            && *gates == other.gates
             && *budget == other.budget
             && *counts == other.counts
             && *unobservable == other.unobservable
@@ -210,7 +223,19 @@ impl SessionWaitStateRecord {
 const COLUMNS: &str = "session_id, org_id, team_id, state, state_source, state_since, \
     needs_input, kind, entered_at, question, request_id, budget, counts, unobservable, \
     sources, status, fold, fold_version, origin, store_seq, recording_seq, route, alive, \
-    runner_lease_until, manager_due_at, wait_source, version, updated_at";
+    runner_lease_until, manager_due_at, wait_source, last_message, gates, version, updated_at";
+
+/// A first lookup's facts about one session id
+/// ([`SessionWaitStateStore::session_presence`]).
+#[derive(Debug, Clone, Default)]
+pub struct SessionPresence {
+    /// The session's card row, `None` when it has no row.
+    pub card: Option<SessionCardRow>,
+    /// With no row: whether the database stores events for the id.
+    pub has_stored_events: bool,
+    /// With no row: the recordings index's `events_ahr_path` for the id.
+    pub recording_events_path: Option<String>,
+}
 
 /// A session's row as a watch card and the by-id route's checks read it
 /// ([`SessionWaitStateStore::card_rows`]).
@@ -257,6 +282,8 @@ impl SessionWaitStateStore {
             question: row.try_get("question")?,
             request_id: row.try_get("request_id")?,
             wait_source: row.try_get("wait_source")?,
+            last_message: row.try_get("last_message")?,
+            gates: row.try_get("gates")?,
             budget: row.try_get("budget")?,
             counts: row.try_get("counts")?,
             unobservable: row.try_get("unobservable")?,
@@ -316,17 +343,27 @@ impl SessionWaitStateStore {
         org_id: &str,
         session_ids: &[String],
     ) -> crate::Result<Vec<SessionCardRow>> {
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let rows = Self::card_rows_on(tx.as_mut(), session_ids).await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// [`Self::card_rows`] on `conn`, inside the caller's transaction.
+    async fn card_rows_on(
+        conn: &mut AnyConnection,
+        session_ids: &[String],
+    ) -> crate::Result<Vec<SessionCardRow>> {
         let wait_columns = COLUMNS
             .split(',')
             .map(|column| format!("w.{}", column.trim()))
             .collect::<Vec<_>>()
             .join(", ");
-        let mut tx = db.begin_tenant_read_tx(org_id).await?;
         let mut rows = Vec::with_capacity(session_ids.len());
         for chunk in session_ids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = portable_conn(
-                tx.as_mut(),
+                &mut *conn,
                 &format!(
                     "SELECT s.id AS card_session_id, s.status AS card_status, \
                      CAST(s.org_id AS TEXT) AS card_org_id, CAST(s.team_id AS TEXT) AS card_team_id, \
@@ -343,7 +380,7 @@ impl SessionWaitStateStore {
             for id in chunk {
                 query = query.bind(id);
             }
-            for row in query.fetch_all(tx.as_mut()).await? {
+            for row in query.fetch_all(&mut *conn).await? {
                 let wait_id: Option<String> = row.try_get("card_wait_id")?;
                 rows.push(SessionCardRow {
                     session_id: row.try_get("card_session_id")?,
@@ -360,8 +397,51 @@ impl SessionWaitStateStore {
                 });
             }
         }
-        tx.commit().await?;
         Ok(rows)
+    }
+
+    /// What a first lookup of `session_id` in `org_id` needs, read on ONE
+    /// pooled connection (the organization's read transaction): its card row
+    /// and, when `legacy` is set and it has none, the traces a session with no
+    /// row may have left in the database (stored events, a recordings-index
+    /// row). A refused event stream of an unknown session then costs one
+    /// connection, not the four it took (M2f of the Status Row plan; the fleet
+    /// hub's 2026-12-02 evidence: 2-4 s waiting for the pool per `404`).
+    pub async fn session_presence(
+        db: &crate::Database,
+        org_id: &str,
+        session_id: &str,
+        legacy: bool,
+    ) -> crate::Result<SessionPresence> {
+        let mut tx = db.begin_tenant_read_tx(org_id).await?;
+        let card = Self::card_rows_on(tx.as_mut(), std::slice::from_ref(&session_id.to_string()))
+            .await?
+            .into_iter()
+            .next();
+        let mut presence = SessionPresence {
+            card,
+            has_stored_events: false,
+            recording_events_path: None,
+        };
+        if presence.card.is_none() && legacy {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT 1 AS present FROM session_events WHERE session_id = ? LIMIT 1",
+            );
+            presence.has_stored_events =
+                sqlx::query(&sql).bind(session_id).fetch_optional(tx.as_mut()).await?.is_some();
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT events_ahr_path FROM recordings_index WHERE session_id = ?",
+            );
+            presence.recording_events_path =
+                match sqlx::query(&sql).bind(session_id).fetch_optional(tx.as_mut()).await? {
+                    Some(row) => Some(row.try_get("events_ahr_path")?),
+                    None => None,
+                };
+        }
+        tx.commit().await?;
+        Ok(presence)
     }
 
     /// The card rows of `session_ids` as the ended-card cache compares them
@@ -505,6 +585,8 @@ impl SessionWaitStateStore {
             .bind(&record.runner_lease_until)
             .bind(&record.manager_due_at)
             .bind(&record.wait_source)
+            .bind(&record.last_message)
+            .bind(&record.gates)
             .bind(now_micros)
             .bind(&now)
             .execute(&mut *conn)
@@ -719,6 +801,37 @@ impl SessionWaitStateStore {
             records.sort_by(|a, b| a.entered_at.cmp(&b.entered_at));
         }
         Ok(records)
+    }
+
+    /// The rows that hold parked gates (`gates` set), as (session id, the
+    /// gates' JSON), of `org_id` and, with `with_unscoped`, of no
+    /// organization: the inbox's `security_approval` items on a server that
+    /// reads the rows.
+    pub async fn gated(
+        pool: &AnyPool,
+        org_id: &str,
+        with_unscoped: bool,
+    ) -> crate::Result<Vec<(String, String)>> {
+        let mut found = Vec::new();
+        let sql = portable(
+            pool,
+            "SELECT session_id, gates FROM session_wait_state WHERE gates IS NOT NULL AND org_id = ?",
+        )
+        .await?;
+        for row in sqlx::query(&sql).bind(org_id).fetch_all(pool).await? {
+            found.push((row.try_get("session_id")?, row.try_get("gates")?));
+        }
+        if with_unscoped {
+            let sql = portable(
+                pool,
+                "SELECT session_id, gates FROM session_wait_state WHERE gates IS NOT NULL AND org_id IS NULL",
+            )
+            .await?;
+            for row in sqlx::query(&sql).fetch_all(pool).await? {
+                found.push((row.try_get("session_id")?, row.try_get("gates")?));
+            }
+        }
+        Ok(found)
     }
 
     /// The backfill's next batch: up to `limit` ids of sessions of the
@@ -987,6 +1100,8 @@ mod tests {
                 question: None,
                 request_id: None,
                 wait_source: None,
+                last_message: None,
+                gates: None,
                 budget: None,
                 counts: None,
                 unobservable: None,

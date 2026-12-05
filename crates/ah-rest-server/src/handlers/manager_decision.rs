@@ -23,7 +23,7 @@
 use ah_local_db::{TeamContext, TenantContext};
 use ah_manager_agent::decision::{
     AssembledPrompt, ConsentDecision, DeadlineStep, DecisionOutcome, DecisionPoint, ManagerAction,
-    ManagerActionKind, QuestionGate, consent_boundary_from_categories, deadline_step,
+    ManagerActionKind, QuestionGate, deadline_step,
 };
 use ah_rest_api_contract::{
     FilterQuery, InboxItemKind, MANAGER_DECISION_CLAIM_NOT_HELD, MANAGER_DECISION_HELD_ON_QUESTION,
@@ -399,11 +399,6 @@ async fn checked_delivery(
         .await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
-    let categories = stored
-        .manager_request
-        .as_ref()
-        .map(ah_rest_api_contract::ManagerRequest::effective_auto_answer)
-        .unwrap_or_default();
     let held = matches!(
         listed.kind,
         InboxItemKind::BlockedQuestion | InboxItemKind::PermissionGate
@@ -432,14 +427,21 @@ async fn checked_delivery(
         InboxItemKind::LoginRequest
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback => {
+        | InboxItemKind::AsyncFeedback
+        // A sudo or egress gate, an AREQ's approval and a terminal handed
+        // to a person are a person's decisions, as an approval is.
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand => {
             return Err(ServerError::BadRequest(
                 "the item is not a decision for the Manager".into(),
             ));
         }
     };
     let action = manager_action(&request.action);
-    let consent = consent_boundary_from_categories(&categories)
+    // The race guard of the scheduler's own consent check (B34): a session
+    // with no `--auto-answer` set consents to nothing, not even `continue`.
+    let consent = crate::evaluation_scheduler::session_boundary(stored.manager_request.as_ref())
         .for_gate(decision_point.gate())
         .evaluate(action.clone());
     let action = match deadline_step(&consent, held) {

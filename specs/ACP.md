@@ -350,6 +350,22 @@ reaped. An orderly retirement goes through the watchdog too (the access point
 closes the pipe and waits); if the watchdog does not finish within the
 bound, the access point signals the group itself.
 
+**The ACP stdio bridge.** `ah tui acp-client --stdio-bridge` (which
+`ah agent start --acp-stdio` runs, [CLI/server.md](CLI/server.md), "ACP
+stdio") owns its one agent as an access point owns an adapter, for parts 1
+and 2: the agent leads its own process group, the bridge starts the group's
+watchdog right after it and waits for the watchdog to be armed before it
+waits for the agent, and once the agent exits the bridge retires the group.
+The bridge's caller (the Manager's long-lived host) may end it with `SIGKILL`
+to the launch's process group, which does not reach the agent's group; the
+watchdog then ends the agent and every helper still in its group within the
+same **4 s**. An agent whose watchdog cannot be started or armed is retired
+at once and the bridge fails. In the local sandbox the bridge is PID 1 of
+the sandbox's PID namespace; it starts no watchdog there, since the kernel
+kills every process of a PID namespace when its init exits
+([pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)),
+which ends the agent's group with the bridge.
+
 Rejected mechanisms, for the record: Linux's `PR_SET_PDEATHSIG` fires on the
 death of the _thread_ that started the child and reaches one process, not the
 group, and macOS has no equivalent; a supervisor (systemd

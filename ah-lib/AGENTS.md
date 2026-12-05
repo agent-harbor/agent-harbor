@@ -46,6 +46,7 @@ These assets are consumed directly by AI agents working on software implementati
 
 - **Skills (`skills/`)**:
   - Operational instructions and tool-use guidelines for specific capabilities (e.g. `Desktop-Automation.md`, `Figma-Wireframing.md`).
+  - `Session-Search.md`: finding earlier sessions on the hub with `ah search --sessions` (the query language, what the hub serves today, the JSON forms and exit statuses), reading the matched passage and continuing a found session.
   - Injected into agent configurations via `ah start --use-<skill>`.
   - A skill whose subject needs more than one page keeps a single entry file (`skills/<Name>.md`, with the `name`/`description` front matter) that routes to topic pages in a sibling directory. Links stay inside `ah-lib/` so the skill works wherever ah-lib is shipped:
     - `Agentic-Development-With-Agent-Harbor.md`: The only entry point for driving `ah` from an agent — the core loop, the rules that are expensive to break, and a topic map. Each topic (phase workflows, sessions, forking and fan-out, notifications, confirmed issues, observing runs, liveness and failure modes, remote executors, cleanup) has exactly one page under `skills/agentic-development/`.

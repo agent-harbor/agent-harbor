@@ -1716,24 +1716,34 @@ The recorder provides an IPC interface for receiving snapshot notifications from
 When `ah agent fs snapshot` creates a filesystem snapshot during a recorded session, it:
 
 1. Detects the active recording session (via environment variable or session metadata)
-2. **Notifies the recorder via IPC and waits for confirmation** that the `REC_SNAPSHOT` record has been written to the AHR file
-3. **Only after receiving confirmation**, creates the actual filesystem snapshot through the selected provider
+2. Creates the filesystem snapshot through the selected provider
+3. Notifies the recorder via IPC with `SnapshotTaken`, naming the provider's snapshot id; a
+   recorder that cannot decode `SnapshotTaken` is sent the older `Snapshot`
 4. Returns the snapshot information
 
-The recorder's confirmation process:
+The recorder, on the notification:
 
-1. Records the current PTY byte offset at the time of the notification
-2. Writes a `REC_SNAPSHOT` record to the `.ahr` file (snapshot_id may be 0 as placeholder)
+1. Records the current PTY byte offset
+2. Writes a `REC_SNAPSHOT` record with the snapshot's label to the `.ahr` file
 3. **Ensures the write is durable** (fsync if necessary)
-4. Returns confirmation to unblock the snapshot creation
+4. Answers with the offset and the time
 
-**Synchronization guarantee:** The `REC_SNAPSHOT` record exists in the AHR file before the filesystem snapshot is taken, ensuring perfect temporal alignment between recording and filesystem state.
+**Synchronization guarantee:** a `REC_SNAPSHOT` record is written only for a snapshot that
+already exists, and its anchor is taken after the capture, so the filesystem state it names is never later than
+its anchor. The notification is best-effort: when it fails, the command warns and the snapshot
+exists with no `REC_SNAPSHOT` record, so no moment of the recording resolves to it.
 
 **Request**
 
 - `Snapshot`
   - `snapshot_id`: uint64 - ID of the filesystem snapshot that was created
   - `label`: string (optional) - human-readable label for this snapshot
+- `SnapshotTaken` (appended after every earlier request) - a snapshot the snapshot service took
+  - `snapshot_id`: uint64 - the recorder's snapshot id, `0` when the recorder numbers it
+  - `label`: string - the snapshot label
+  - `provider_snapshot_id`: string - the provider's snapshot id (`SnapshotRef::id`)
+  - `reclaimable_bytes`: uint64 (optional) - the bytes held only by this snapshot
+    ([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md))
 - `DeepResearchCompleted` (appended after every earlier request, so their union
   selectors are unchanged) - a deep-research run inside the recorded session
   (`ah ask --deep-research`) produced a brief

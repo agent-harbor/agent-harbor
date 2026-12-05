@@ -874,7 +874,10 @@ relay endpoints consumed by `ah-vault-sync-client`:
 
 - `PUT /api/v1/vault/objects/{id}` — stores or replaces an owner-scoped opaque ciphertext object,
   enforcing a monotonically increasing `version` (starting at `1`) and optional `baseVersion`
-  compare-and-set.
+  compare-and-set. Concurrent PUTs of one object are serialized: the version check and the
+  replacement are one step, so of several PUTs establishing the same version exactly one succeeds
+  and the others get `409 Conflict`. A concurrent PUT is never answered `500`, and a concurrent
+  GET sees the previous object or the new one, never a partial or missing one.
 - `GET /api/v1/vault/objects/{id}` — returns `{objectId, version, ciphertext}` for the
   authenticated owner.
 - `GET /api/v1/vault/objects` — lists `{objectId, version}` summaries for the authenticated owner.

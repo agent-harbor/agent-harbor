@@ -17,7 +17,8 @@ use tracing::{error, info, warn};
 
 mod process;
 pub use process::{
-    AgentProcessHandle, ContainedCommand, ContainedOutcome, SpawnObserver, SpawnedRoot,
+    AgentProcessHandle, ContainedCommand, ContainedOutcome, RunnerPlacement, SpawnObserver,
+    SpawnedRoot, UserUnitRunner,
 };
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
@@ -236,6 +237,62 @@ fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(Stri
     insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
 }
 
+/// The hidden flag a parent hands its resolved sandbox spec to the agent
+/// process with (`specs/CLI/sandbox.md`, `--resolved-sandbox-spec`).
+pub const RESOLVED_SANDBOX_SPEC_FLAG: &str = "--resolved-sandbox-spec";
+
+/// The built-in profile a caller that needs the host names
+/// (`TaskLaunchParams::sandbox_profile`); its agent gets `--no-sandbox`.
+pub const DISABLED_SANDBOX_PROFILE: &str = "disabled";
+
+/// The file a session's resolved sandbox spec is written to: inside the
+/// session directory (`{base}/recordings/{session_id}/`, `specs/Local-Mode.md`
+/// §3.4), so it lives and is cleaned up with the session.
+pub fn resolved_sandbox_spec_path(session_id: &str) -> Result<PathBuf, String> {
+    if session_id.is_empty()
+        || session_id.contains(['/', '\\'])
+        || session_id == "."
+        || session_id == ".."
+    {
+        return Err(format!(
+            "{session_id:?} is not a session id a directory can be named after"
+        ));
+    }
+    let base = AgentExecutor::get_recordings_dir().map_err(|error| error.to_string())?;
+    Ok(base.join(session_id).join("sandbox-spec.json"))
+}
+
+/// Write `spec` (its RFC 8785 canonical JSON form) where
+/// [`resolved_sandbox_spec_path`] names it, readable by its owner only, and
+/// return the path.
+fn write_resolved_sandbox_spec(
+    spec: &ah_domain_types::sandbox::SandboxSpec,
+    session_id: &str,
+) -> Result<PathBuf, String> {
+    let path = resolved_sandbox_spec_path(session_id)?;
+    let fail = |error: std::io::Error| {
+        format!(
+            "cannot write the resolved sandbox spec to {}: {error}",
+            path.display()
+        )
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(fail)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    use std::io::Write as _;
+    let mut file = options.open(&path).map_err(fail)?;
+    file.write_all(spec.canonical_json().as_bytes()).map_err(fail)?;
+    file.sync_all().map_err(fail)?;
+    Ok(path)
+}
+
 /// The one place an agent launcher's final command line is assembled:
 /// [`AgentExecutor::get_agent_command`], the sandbox/extra arguments, and the
 /// recorder output-path and native-home rewrites. Both the real spawn and the
@@ -282,17 +339,38 @@ fn assemble_launch_command(
 
     // Append extra CLI arguments (e.g., sandbox configuration args).
     //
-    // The special `__enable_sandbox` sentinel signals that sandbox should be
-    // enabled for a launcher/ACP command (which has sandbox on by default).
-    // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
-    // added, rather than passing `--sandbox` (which launchers don't accept).
+    // `get_agent_command` selects no sandbox profile, so the launcher's own
+    // resolver picks one: the caller's `--no-sandbox` (a session that needs
+    // the host), `--sandbox-profile`, or nothing (the default, `local`;
+    // `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags).
+    // `__enable_sandbox` is a REST/launch-envelope marker for "a sandbox was
+    // asked for"; with no `--no-sandbox` baseline left to remove it says
+    // nothing the launcher's default does not, and is dropped.
+    //
+    // Two sources can speak here: the session's own request and its task's
+    // launch envelope. A session that asks for a sandbox keeps it over an
+    // envelope whose sandbox is off, as it did when the envelope's off was
+    // the baseline's `--no-sandbox`; `--no-sandbox` from both is said once
+    // (the selection flags refuse a repeat).
     if !extra_cli_args.is_empty() {
-        let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
-        if has_enable_sandbox {
-            command_args.retain(|a| a != "--no-sandbox");
-        }
-        let filtered: Vec<String> =
-            extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
+        let requests_a_sandbox = extra_cli_args.iter().any(|a| {
+            a == "__enable_sandbox"
+                || a == "--sandbox"
+                || a.starts_with("--sandbox=")
+                || a == "--sandbox-profile"
+                || a == RESOLVED_SANDBOX_SPEC_FLAG
+        });
+        let mut no_sandbox_said = requests_a_sandbox;
+        let filtered: Vec<String> = extra_cli_args
+            .into_iter()
+            .filter(|a| a != "__enable_sandbox")
+            .filter(|a| {
+                if a != "--no-sandbox" {
+                    return true;
+                }
+                !std::mem::replace(&mut no_sandbox_said, true)
+            })
+            .collect();
         if !filtered.is_empty() {
             let redacted = redact_cli_args_for_diagnostics(&filtered);
             info!(
@@ -669,20 +747,18 @@ impl AgentExecutor {
 
         let is_acp_type = agent_type.eq_ignore_ascii_case("acp");
 
+        // No sandbox selection here: every one of these commands reduces its
+        // flags, `AH_SANDBOX_*` and the configuration through the profile
+        // resolver, whose default is the built-in `local` profile. A launch
+        // with no sandbox request therefore runs under `local`; a caller that
+        // needs the host passes `disabled` explicitly, which becomes
+        // `--no-sandbox` (`specs/CLI/sandbox.md` § Sandbox Profile Selection
+        // and Shared Flags, decided 2026-12-01).
         let mut agent_args = if has_launcher {
-            vec![
-                exe_path.clone(),
-                agent_type.to_string(),
-                "--no-sandbox".to_string(),
-            ]
+            vec![exe_path.clone(), agent_type.to_string()]
         } else if is_acp_type {
             // ACP agents use `ah acp client` instead of `ah agent start --agent acp`
-            vec![
-                exe_path.clone(),
-                "acp".to_string(),
-                "client".to_string(),
-                "--no-sandbox".to_string(),
-            ]
+            vec![exe_path.clone(), "acp".to_string(), "client".to_string()]
         } else {
             vec![
                 exe_path.clone(),
@@ -1092,34 +1168,28 @@ impl AgentExecutor {
 
         // Sandbox settings.
         //
-        // `get_agent_command` always adds `--no-sandbox` for launcher/ACP commands
-        // (since sandbox is on by default for those). When sandbox IS requested via
-        // a sandbox_profile, we need to remove the `--no-sandbox` flag that was
-        // added earlier, and for `ah agent start` we add `--sandbox`.
-        let is_acp = agent_cli_arg.eq_ignore_ascii_case("acp");
-        let is_launcher = agent_type_has_direct_launcher(agent_cli_arg);
-        let uses_launcher_sandbox_semantics = is_launcher || is_acp;
-
-        if let Some(sandbox_profile) = params.sandbox_profile() {
-            if sandbox_profile == "disabled" {
-                // No sandbox requested.
-                // For launchers: --no-sandbox was already added by get_agent_command.
-                // For `ah agent start`: sandbox is off by default, no flag needed.
-            } else {
-                // Sandbox IS requested — enable it.
-                if uses_launcher_sandbox_semantics {
-                    // Remove the --no-sandbox that get_agent_command added.
-                    agent_args.retain(|a| a != "--no-sandbox");
-                } else {
-                    // `ah agent start` needs explicit --sandbox
-                    agent_args.push("--sandbox".to_string());
-                }
-
-                // Add sandbox type if non-default
-                if !sandbox_profile.is_empty() && sandbox_profile != "local" {
-                    agent_args.push("--sandbox-type".to_string());
-                    agent_args.push(sandbox_profile.to_string());
-                }
+        // `get_agent_command` selects no profile, so a launch with no sandbox
+        // request runs under the agent command's own default, the built-in
+        // `local` profile, resolved by its resolver against the launch's
+        // configuration (decided 2026-12-01: `specs/CLI/sandbox.md` § Sandbox
+        // Profile Selection and Shared Flags). A resolved spec (the launching
+        // command reduced its flags and configuration to it,
+        // `specs/Sandboxing/Sandbox-Spec.md` § Crossing process boundaries) is
+        // handed to the agent process as a file in the session directory, and
+        // the child does not resolve again. A profile name (the TUI) is a
+        // selection: `disabled`, the explicit request of a caller that needs
+        // the host, is `--no-sandbox`; another name is `--sandbox-profile`
+        // (`local` and an empty name are the default and select nothing).
+        if let Some(spec) = params.sandbox_spec() {
+            let path = write_resolved_sandbox_spec(spec, session_id)?;
+            agent_args.push(RESOLVED_SANDBOX_SPEC_FLAG.to_string());
+            agent_args.push(path.to_string_lossy().into_owned());
+        } else if let Some(sandbox_profile) = params.sandbox_profile() {
+            if sandbox_profile == DISABLED_SANDBOX_PROFILE {
+                agent_args.push("--no-sandbox".to_string());
+            } else if !sandbox_profile.is_empty() && sandbox_profile != "local" {
+                agent_args.push("--sandbox-profile".to_string());
+                agent_args.push(sandbox_profile.to_string());
             }
         }
 
@@ -1444,6 +1514,7 @@ impl AgentExecutor {
             on_spawned,
             secrets,
             Vec::new(),
+            RunnerPlacement::Child,
         )
         .await
     }
@@ -1460,6 +1531,11 @@ impl AgentExecutor {
     /// capsule: the capsule is attested before the fence that carries the
     /// epoch is consumed (§3.1 rule 4), and a relaunch under a later epoch
     /// reuses the same capsule.
+    ///
+    /// `placement` is where the runner runs: this process's child, or a
+    /// transient systemd user service of its own
+    /// ([`RunnerPlacement::UserUnit`], `specs/Live-Upgrades.md` § Who starts
+    /// the runner), whose main process is then the root `on_spawned` is told.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_agent_process_observed_with_runner_args(
         &self,
@@ -1479,6 +1555,7 @@ impl AgentExecutor {
         on_spawned: Option<SpawnObserver>,
         secrets: ah_proc_contain::launch_secrets::LaunchSecrets,
         runner_args: Vec<String>,
+        placement: RunnerPlacement,
     ) -> Result<AgentProcessHandle> {
         let env_remove = with_server_only_env_vars(env_remove);
         let session_id = session_id.to_string();
@@ -1544,6 +1621,7 @@ impl AgentExecutor {
                 env_remove,
                 on_spawned,
                 secrets,
+                placement,
                 cancel,
                 #[cfg(test)]
                 worker_phase,
@@ -2112,7 +2190,8 @@ else:
                 && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
                 && inner[1] == "acp"
                 && inner[2] == "client"
-                && inner[3] == "--no-sandbox",
+                // No sandbox request: no selection, the launcher's default.
+                && !inner.iter().any(|arg| arg == "--no-sandbox"),
             "expected recorded ACP bridge command, got args={args:?}"
         );
 
@@ -2287,26 +2366,25 @@ else:
                 && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
                 && inner[1] == "codex"
                 && inner[2] == "--no-record"
-                && inner[3] == "--no-sandbox",
+                // No sandbox request: no selection, the launcher's default.
+                && !inner.iter().any(|arg| arg == "--no-sandbox"),
             "expected recorded codex launcher to disable inner recording, got args={args:?}"
         );
     }
 
-    /// Regression guard for the `ah implement --no-sandbox` guarantee.
+    /// The sandbox request of a launch the execution core builds, as the
+    /// launcher's selection (Sandbox Profiles SBP-M3, decision B, 2026-12-01:
+    /// `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags).
     ///
-    /// The REST `CreateTaskRequest` contract cannot *explicitly* say "disabled"
-    /// (there is no `profile` field on `SandboxConfig` and no `disabled` variant
-    /// on `SandboxMode`). The contract-accepted representation of "no sandbox"
-    /// is therefore an omitted `sandbox` field, which flows down to
-    /// `TaskLaunchParams::sandbox_profile()` returning `None`.
-    ///
-    /// This test locks the invariant that a launcher agent (codex) launched with
-    /// `sandbox_profile: None` keeps the `--no-sandbox` flag that
-    /// `get_agent_command` adds by default (i.e. the sandbox is *not* enabled),
-    /// so `ah implement --no-sandbox` is honored end-to-end.
+    /// No request (no spec, no profile: a REST task with no `sandbox`, the
+    /// TUI's instruction launch) selects nothing, so the launcher's resolver
+    /// picks its default, `local`; before the decision it was `--no-sandbox`.
+    /// A caller that needs the host names `disabled` and its agent gets
+    /// `--no-sandbox` (`ah implement --no-sandbox` reaches here as REST's
+    /// `sandbox.profile = "disabled"`); another name is `--sandbox-profile`.
     #[test]
     #[serial_test::serial(env)]
-    fn launcher_agent_without_sandbox_profile_keeps_no_sandbox_flag() {
+    fn a_launch_without_a_sandbox_request_selects_nothing_and_disabled_is_explicit() {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 
@@ -2321,60 +2399,91 @@ else:
             recording_disabled: false,
         });
 
-        let params = TaskLaunchParams::builder()
-            .repository("https://github.com/test/repo".to_string())
-            .branch("main".to_string())
-            .working_copy_mode(WorkingCopyMode::InPlace)
-            .description("no-sandbox regression".to_string())
-            .agents(vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: None,
-                acp_stdio_launch_command: None,
-                tier: None,
-            }])
-            .agent_type(AgentSoftware::Codex)
-            .task_id("test-task-id".to_string())
-            .record(false)
-            // NOTE: sandbox_profile intentionally NOT set -> None.
-            .build()
-            .expect("params build");
+        let command = |software: AgentSoftware, profile: Option<&str>| {
+            let mut builder = TaskLaunchParams::builder()
+                .repository("https://github.com/test/repo".to_string())
+                .branch("main".to_string())
+                .working_copy_mode(WorkingCopyMode::InPlace)
+                .description("sandbox request".to_string())
+                .agents(vec![AgentChoice {
+                    agent: AgentSoftwareBuild {
+                        software,
+                        version: "latest".to_string(),
+                    },
+                    model: "some-model".to_string(),
+                    count: 1,
+                    settings: std::collections::HashMap::new(),
+                    display_name: None,
+                    acp_stdio_launch_command: None,
+                    tier: None,
+                }])
+                .agent_type(software)
+                .task_id("test-task-id".to_string())
+                .record(false);
+            if let Some(profile) = profile {
+                builder = builder.sandbox_profile(profile.to_string());
+            }
+            let params = builder.build().expect("params build");
+            let model = params.models()[0].clone();
+            executor
+                .get_agent_command_with_options(
+                    &params,
+                    &model,
+                    AgentCommandContext {
+                        session_id: "sess",
+                        cwd: Some(temp.path()),
+                        snapshot_id: None,
+                        task_manager_socket_path: None,
+                        session_socket_path: None,
+                    },
+                )
+                .expect("command args")
+        };
+        let count = |args: &[String], flag: &str| args.iter().filter(|a| *a == flag).count();
+        let selection = [
+            "--no-sandbox",
+            "--sandbox",
+            "--sandbox-profile",
+            "--sandbox-type",
+        ];
 
-        // Sanity: the "no sandbox" state is represented by an absent profile.
-        assert_eq!(
-            params.sandbox_profile(),
-            None,
-            "no-sandbox is represented by an omitted sandbox profile"
-        );
+        // A direct launcher (codex), `ah acp client` and `ah agent start`
+        // (a cloud agent, which has no launcher) alike.
+        for software in [
+            AgentSoftware::Codex,
+            AgentSoftware::Acp,
+            AgentSoftware::CloudCodex,
+        ] {
+            let unrequested = command(software, None);
+            for flag in selection {
+                assert_eq!(
+                    count(&unrequested, flag),
+                    0,
+                    "{software:?}: no request selects nothing ({flag}), got args={unrequested:?}"
+                );
+            }
+            // `local` is the default: it selects nothing either.
+            assert_eq!(
+                command(software, Some("local")),
+                unrequested,
+                "{software:?}"
+            );
 
-        let model = params.models()[0].clone();
-        let args = executor
-            .get_agent_command_with_options(
-                &params,
-                &model,
-                AgentCommandContext {
-                    session_id: "sess",
-                    cwd: Some(temp.path()),
-                    snapshot_id: None,
-                    task_manager_socket_path: None,
-                    session_socket_path: None,
-                },
-            )
-            .expect("command args");
+            let host = command(software, Some("disabled"));
+            assert_eq!(
+                count(&host, "--no-sandbox"),
+                1,
+                "{software:?}: disabled is one --no-sandbox, got args={host:?}"
+            );
+            assert_eq!(count(&host, "--sandbox-profile"), 0, "{host:?}");
 
-        assert!(
-            args.iter().any(|a| a == "--no-sandbox"),
-            "launcher agent with no sandbox profile must keep --no-sandbox, got args={args:?}"
-        );
-        assert!(
-            !args.iter().any(|a| a == "--sandbox"),
-            "no --sandbox flag should be present when sandbox is not requested, got args={args:?}"
-        );
+            let tight = command(software, Some("default-tight"));
+            assert!(
+                tight.windows(2).any(|w| w == ["--sandbox-profile", "default-tight"]),
+                "{software:?}: a named profile is selected, got args={tight:?}"
+            );
+            assert_eq!(count(&tight, "--no-sandbox"), 0, "{tight:?}");
+        }
     }
 
     /// `ah task create --with <connector>` reaches the launched agent command:
@@ -2807,7 +2916,8 @@ else:
                 && Path::new(&inner[0]).file_stem().and_then(|s| s.to_str()) == Some("ah")
                 && inner[1] == "grok"
                 && inner[2] == "--no-record"
-                && inner[3] == "--no-sandbox",
+                // No sandbox request: no selection, the launcher's default.
+                && !inner.iter().any(|arg| arg == "--no-sandbox"),
             "expected recorded grok launcher to disable the inner recorder and explicit sandbox baseline, got args={args:?}"
         );
         assert!(

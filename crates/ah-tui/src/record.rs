@@ -1998,6 +1998,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             ah_version: None,
             passthrough: false,
             cmd: None,
@@ -2020,6 +2021,25 @@ mod session_metadata_tests {
             unattended_launch: false,
             one_shot_agent: None,
         }
+    }
+
+    /// M16 (SVSB-AREQ16, ACM-AREQ2): the live recorder asks the capability
+    /// model what its agent's screen shows at the version the launcher
+    /// probed: agy 1.3.5 shows its model; Claude Code shows none; an agy
+    /// launch whose version is unknown has no record, so nothing is hidden.
+    #[test]
+    fn m16_the_recorded_agent_and_version_name_its_screen_facts() {
+        use ah_scenario_format::agent_question::ScreenFact;
+        let facts = |software: &str, version: Option<&str>| {
+            let mut args = minimal_record_args();
+            args.agent_software = Some(software.to_string());
+            args.agent_version = version.map(str::to_string);
+            super::recorded_status_row_facts(&args).agent_screen_facts
+        };
+        assert_eq!(facts("agy", Some("1.3.5")), &[ScreenFact::Model]);
+        assert_eq!(facts("agy", Some("1.6.0")), &[ScreenFact::Model]);
+        assert!(facts("agy", None).is_empty());
+        assert!(facts("claude", Some("2.1.312")).is_empty());
     }
 
     #[test]
@@ -4126,168 +4146,10 @@ fn usage_event_from_llm_api_call(
 /// a usage record", LRC-AREQ1).
 pub const LIVE_USAGE_LOG_TARGET: &str = "ah::live_usage";
 
-/// How long the recorder keeps reading the hub's usage feed once the agent
-/// exited, after the last record (LRC-AREQ1): the remote proxy posts a record
-/// when its response completes, and the hub forwards it within a round trip.
-const REMOTE_USAGE_DRAIN_IDLE: Duration = Duration::from_millis(1500);
-/// The longest that read lasts in all.
-const REMOTE_USAGE_DRAIN_MAX: Duration = Duration::from_secs(10);
-
-/// Read the hub's feed of the remote proxy's usage records for `session_id`
-/// into a channel the recorder's loop takes them from (LRC-AREQ1); `None`
-/// when the launcher gave no feed or the session has no id.
-fn spawn_remote_usage_feed(
-    feed: Option<&crate::live_usage_feed::RemoteUsageFeed>,
-    session_id: Option<&str>,
-) -> Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>> {
-    let (feed, session_id) = (feed?, session_id?);
-    let mut records = feed.0.records(session_id.to_string());
-    let (tx, rx) = mpsc::channel(1024);
-    tokio::spawn(async move {
-        use futures::StreamExt as _;
-        while let Some(record) = records.next().await {
-            if tx.send(record).await.is_err() {
-                break;
-            }
-        }
-    });
-    Some(rx)
-}
-
-/// A usage record on its way to the passthrough recorder's live usage feed
-/// ([`run_passthrough_usage_feed`], LRC-AREQ1).
-#[derive(Debug)]
-enum PassthroughUsageInput {
-    /// The device's own capture read the call (local MITM).
-    Proxy(ah_rest_api_contract::SessionLlmUsageEvent),
-    /// The agent's transcript recorded it (the fallback).
-    Transcript(ah_rest_api_contract::SessionLlmUsageEvent),
-}
-
-/// The headless passthrough recorder's live usage feed (LRC-AREQ1): the same
-/// [`crate::live_usage_feed::LiveUsageFeed`] the foreground recorder runs in
-/// its loop, here in a task of its own, since the passthrough recorder's
-/// producers are tasks. It takes the device's capture's records and the
-/// transcript's from `inputs` and the remote proxy's from `remote` (the hub's
-/// feed, [`spawn_remote_usage_feed`]), and writes what it passes on to the
-/// recording (`feed`) and the session's event sink (`sink`: the daemon or
-/// the REST task manager), each provider request once.
-///
-/// Once the recorder signals `stop` (the agent exited), it takes what the
-/// producers still send until they close and, at the same time, the remote
-/// proxy's last records until the hub's feed is quiet for
-/// [`REMOTE_USAGE_DRAIN_IDLE`], within [`REMOTE_USAGE_DRAIN_MAX`] of the stop
-/// in all, then passes on the
-/// transcript records no proxy reported. The recorder waits for `feed` to
-/// close for longer than that (its coordinated drain), so the last records
-/// reach the recording before it is finalized.
-async fn run_passthrough_usage_feed(
-    mut inputs: mpsc::UnboundedReceiver<PassthroughUsageInput>,
-    mut remote: Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>>,
-    feed: PassthroughFeed,
-    sink: Option<mpsc::Sender<SessionEvent>>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut usage = crate::live_usage_feed::LiveUsageFeed::new();
-    let pass_on = |event: SessionEvent| {
-        let feed = feed.clone();
-        let sink = sink.clone();
-        async move {
-            let tag = ah_recorder::format::session_event_kind_tag(&event);
-            if let Err(error) =
-                forward_passthrough_session_event(&feed, sink.as_ref(), event, tag).await
-            {
-                warn!(%error, "Failed to record a usage record");
-            }
-        }
-    };
-    let mut inputs_open = true;
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // While the session runs.
-    while !stop.load(Ordering::SeqCst) && (inputs_open || remote.is_some()) {
-        tokio::select! {
-            input = inputs.recv(), if inputs_open => match input {
-                Some(PassthroughUsageInput::Proxy(record)) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                Some(PassthroughUsageInput::Transcript(record)) => {
-                    usage.offer_transcript(record, std::time::Instant::now());
-                }
-                None => inputs_open = false,
-            },
-            record = async {
-                match remote.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => future::pending().await,
-                }
-            } => match record {
-                Some(record) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                None => remote = None,
-            },
-            _ = tick.tick() => {
-                for event in usage.due(std::time::Instant::now()) {
-                    pass_on(event).await;
-                }
-            }
-        }
-    }
-    // The agent exited: the producers' last records and the hub's, read
-    // together, until the producers closed and the hub's feed has been quiet
-    // for `REMOTE_USAGE_DRAIN_IDLE`, within `REMOTE_USAGE_DRAIN_MAX`.
-    let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
-    let mut remote_quiet_since = tokio::time::Instant::now();
-    loop {
-        let now = tokio::time::Instant::now();
-        let remote_quiet_until = remote_quiet_since + REMOTE_USAGE_DRAIN_IDLE;
-        if now >= deadline || (!inputs_open && (remote.is_none() || now >= remote_quiet_until)) {
-            break;
-        }
-        // While the producers are open the wait is theirs; then the hub's.
-        let wake = if inputs_open {
-            deadline
-        } else {
-            remote_quiet_until.min(deadline)
-        };
-        tokio::select! {
-            input = inputs.recv(), if inputs_open => match input {
-                Some(PassthroughUsageInput::Proxy(record)) => {
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                Some(PassthroughUsageInput::Transcript(record)) => {
-                    usage.offer_transcript(record, std::time::Instant::now());
-                }
-                None => inputs_open = false,
-            },
-            record = async {
-                match remote.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => future::pending().await,
-                }
-            } => match record {
-                Some(record) => {
-                    remote_quiet_since = tokio::time::Instant::now();
-                    if let Some(event) = usage.offer_proxy(record) {
-                        pass_on(event).await;
-                    }
-                }
-                None => remote = None,
-            },
-            () = tokio::time::sleep_until(wake) => {}
-        }
-    }
-    for event in usage.flush() {
-        pass_on(event).await;
-    }
-}
+// The hub's usage feed and the passthrough recorder's live usage feed
+// (LRC-AREQ1) live in `record/remote_usage_feed.rs`.
+mod remote_usage_feed;
+use self::remote_usage_feed::*;
 
 /// Write one usage record the live usage feed passed on to the recording,
 /// and send it to the live view and the daemon (LRC-AREQ1).
@@ -4316,6 +4178,9 @@ fn transcript_usage_record(
 
 #[cfg(test)]
 mod request_capture_record_tests;
+
+#[cfg(test)]
+mod state_feed_withdraw_tests;
 
 #[cfg(unix)]
 fn signal_recorded_child_process(agent_pid: Option<u32>, signal: u32) -> Result<()> {
@@ -4693,6 +4558,11 @@ fn build_live_switchable_session(
     // Name the leader the way this terminal lets the operator type it
     // (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ2).
     session.set_leader_form(crate::live_keys::LeaderForm::detect());
+    // New conversation opens its session in Agent Harbor's own tmux, so it is
+    // offered only when this session runs inside that server, not in the
+    // operator's own multiplexer (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ18, the operator's decision of 2026-12-02).
+    session.set_multiplexer_is_agent_harbors(ah_mux::tmux::is_in_ah_tmux());
     // Next in inbox brings an item's own pane to the front before following
     // it here: a marked pane of the enclosing multiplexer, else the user's
     // focus command (`specs/Terminal-Multiplexers/TUI-Multiplexers-Overview.md`
@@ -4838,10 +4708,17 @@ fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
 fn recorded_status_row_facts(
     args: &RecordArgs,
 ) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    let agent_software = recorded_agent_software(args);
     crate::session_viewer_deps::SessionStatusRowFacts {
-        agent_software: recorded_agent_software(args),
+        agent_software,
         fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
             args.fs_snapshots.as_deref(),
+        ),
+        // What the agent's own screen shows at the version the launcher
+        // probed (ACM-AREQ2), hidden from the native row (SVSB-AREQ16).
+        agent_screen_facts: crate::view::status_bar::agent_screen_facts(
+            agent_software,
+            args.agent_version.as_deref(),
         ),
     }
 }
@@ -5139,6 +5016,14 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The launch's stop-signal handling, to take over once this recorder's
+    /// own is installed ([`StopSignalHandover`]); set in process, never a
+    /// flag. A recorded foreground launch handles stop signals from before it
+    /// registers its row, so a signal before the recorder handles them
+    /// settles the row instead of leaving it `running` (G5).
+    #[arg(skip)]
+    pub stop_signal_handover: StopSignalHandover,
 
     /// The version line of the `ah` binary that runs this recorder, as
     /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
@@ -6231,6 +6116,10 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod stop_signal_handover;
+pub use self::stop_signal_handover::StopSignalHandover;
+mod memory_warning;
+use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
@@ -9196,6 +9085,11 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // This backend runs only on Windows (`recording_backend` in ah-cli),
+    // where a launch has no stop-signal handling to hand over; release it
+    // anyway, so a launch's handling never outlives the start of its
+    // recorder on any backend.
+    args.stop_signal_handover.release().await;
     let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -9839,19 +9733,28 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // proxy's as the hub forwards them, and the agent's transcript's (the
     // fallback).
     let (usage_input_tx, usage_input_rx) = mpsc::unbounded_channel::<PassthroughUsageInput>();
+    // The transcript fallback reads Claude Code's `message.usage`.
+    let transcript_usage = matches!(
+        recorder_watcher_agent_type,
+        Some(ah_core::AgentType::ClaudeCode)
+    );
+    // Each usage record the recorder sees itself tells the hub's feed of a
+    // request; only an agent whose transcript is read has such records in a
+    // remote launch, so only it waits on them.
+    let local_requests = transcript_usage.then(crate::live_usage_feed::LocalRequests::new);
     let usage_feed_task = tokio::spawn(run_passthrough_usage_feed(
         usage_input_rx,
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref()),
+        spawn_remote_usage_feed(
+            args.remote_usage.as_ref(),
+            args.session_id.as_deref(),
+            local_requests.clone(),
+        ),
         feed_tx.clone(),
         event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
         session_watcher_stop.clone(),
+        local_requests,
     ));
-    // The transcript fallback reads Claude Code's `message.usage`.
-    let transcript_usage_tx = matches!(
-        recorder_watcher_agent_type,
-        Some(ah_core::AgentType::ClaudeCode)
-    )
-    .then(|| usage_input_tx.clone());
+    let transcript_usage_tx = transcript_usage.then(|| usage_input_tx.clone());
     let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
         tokio::spawn(forward_captured_llm_requests(
             socket,
@@ -10291,6 +10194,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             break;
                         }
                     }
+                    // T0, once more after the watcher's channel closed: a
+                    // watcher that failed closed clears its follow flag only
+                    // a moment before it closes the channel, which a tick
+                    // rarely lands in. Every event it sent has been applied.
+                    let state_events = apply_to_state_feed(
+                        watcher_state_feed.as_deref(),
+                        &codex_activity,
+                        |feed, _| feed.observe_followed(true),
+                    );
+                    forward_state_feed_events(&feed_tx, structured_event_tx.as_ref(), state_events)
+                        .await;
                     // Rule 3's decisions taken in the watcher's last passes,
                     // after the agent exited and the hook task stopped
                     // draining them; they go with the transcript's last events.
@@ -10603,10 +10517,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
         vec![ah_agent_activity::Signal::AgentExited]
     });
-    let terminal_status = settle_terminal_status(
+    // A supervised session's exit 0 is published as a wait for the manager
+    // (Agent Session Supervision SS-15): the wait's events precede the status.
+    let terminal_end = settle_terminal_status(
         result.exit_status.code,
         result.exit_status.signaled,
         passthrough_stopped_because.get().copied(),
+        args.supervision.serves_supervised_launch(),
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
@@ -10615,11 +10532,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
-        let event = SessionEvent::status(
-            terminal_status,
-            chrono::Utc::now().timestamp_millis() as u64,
-        );
-        forwarder.send(event, "terminal status event").await;
+        for event in terminal_end.events(chrono::Utc::now().timestamp_millis() as u64) {
+            forwarder.send(event, "terminal status event").await;
+        }
     }
     if let Some(forwarder) = event_forwarder {
         forwarder.finish().await;
@@ -11832,6 +11747,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Inbound answers for a parked native-TUI question: a human's (M14) or the
     // Manager's, each tagged with who gave it.
     let (tm_answer_tx, mut tm_answer_rx) = mpsc::unbounded_channel::<QuestionAnswer>();
+    // `InterruptTurn` from the task manager: type the agent's interrupt keys
+    // (`specs/REST-Service/API.md` § Interrupt the Current Turn).
+    let (tm_interrupt_tx, mut tm_interrupt_rx) = mpsc::unbounded_channel::<()>();
+    let interrupt_keys = args
+        .agent_software
+        .as_deref()
+        .and_then(|value| value.parse::<AgentSoftware>().ok())
+        .and_then(|software| software.interrupt_keys());
 
     // Optional session socket for follower terminals (passthrough mode)
     let mut session_socket_broadcast: Option<SessionSocket> = None;
@@ -11973,6 +11896,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         resize: session_resize_tx.clone(),
                         prepare: tm_prepare_tx.clone(),
                         answer: tm_answer_tx.clone(),
+                        interrupt: tm_interrupt_tx.clone(),
                     },
                     spool,
                 ))
@@ -12027,6 +11951,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the main loop on their own channel so they are written with
     // `EVENT_TAG_SESSION_INFO`, like the monitor's own events.
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+    // The guard's soft-limit warning is a session fact too (memory_warning.rs).
+    let _memory_warning_listener = record_memory_warnings(silence_event_tx.clone());
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it
@@ -13467,6 +13393,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
+        // A built-in indicator the agent already shows on its own screen is
+        // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+        switchable.set_agent_screen_facts(facts.agent_screen_facts);
         // A contributed status row widget's plugin is told the recorded
         // session (`specs/Plugin-Framework.md` § Per-viewer slot content).
         switchable.set_viewed_session(args.session_id.clone());
@@ -13603,6 +13532,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // This recorder handles the stop signals from here on: take them over
+    // from the launch, which handled them from before it registered the
+    // session row (G5). Released only now, so no stop signal in between has
+    // its default action and leaves the row `running`.
+    args.stop_signal_handover.release().await;
     // The old runner's request to stand down (`SIGUSR1`): only a runner that
     // adopted a session reads it, so a plain runner keeps the default
     // disposition.
@@ -13801,8 +13735,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // agent's transcript is the fallback.
     let mut usage_feed = crate::live_usage_feed::LiveUsageFeed::new();
     let usage_session_id = args.session_id.clone();
-    let mut remote_usage_rx =
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref());
+    // Each transcript record tells the hub's feed of a request (see
+    // `spawn_remote_usage_feed`).
+    let local_requests = transcript_usage_agent.then(crate::live_usage_feed::LocalRequests::new);
+    let mut remote_usage_rx = spawn_remote_usage_feed(
+        args.remote_usage.as_ref(),
+        args.session_id.as_deref(),
+        local_requests.clone(),
+    );
+    // Whether the hub's feed delivered a record (the drain's idle wait).
+    let mut remote_usage_delivered = false;
     let mut usage_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut llm_request_events_written: usize = 0;
@@ -13815,6 +13757,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // `recv_until_closed`.
     let mut tm_inject_open = true;
     let mut tm_answer_open = true;
+    let mut tm_interrupt_open = true;
     let mut tm_signal_open = true;
     let mut session_resize_open = true;
     let mut silence_event_open = true;
@@ -14620,6 +14563,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    // An interrupt of the agent's turn: its interrupt keys, typed as a
+                    // person's ("Esc to interrupt"). An agent with none is not sent a
+                    // guess; the task manager does not send one for it.
+                    interrupt = recv_until_closed(&mut tm_interrupt_rx, &mut tm_interrupt_open, "task manager interrupt") => {
+                        if interrupt.is_some() {
+                            match interrupt_keys {
+                                Some(keys) => {
+                                    debug!("interrupting the agent's turn with its interrupt keys");
+                                    write_operator_input(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        OperatorInputSource::Human,
+                                        keys,
+                                    );
+                                }
+                                None => {
+                                    warn!("an interrupt of the turn arrived for an agent with no known interrupt keys; nothing was typed");
+                                }
+                            }
+                        }
+                    }
                     // Stop/terminate signals coming from task manager (dashboard Stop button).
                     sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
                         if let Some(sig) = sig {
@@ -14858,7 +14823,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
-                                if let Some(event) = usage_feed.offer_proxy(record) {
+                                remote_usage_delivered = true;
+                                // LRC-AREQ1, "Record numbers": a hole in the
+                                // remote proxy's numbers is written as a gap
+                                // marker first.
+                                for event in usage_feed.offer_remote(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
                             }
@@ -14909,6 +14878,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 if let Some(record) =
                                     transcript_usage_record(&ev, usage_session_id.as_deref())
                                 {
+                                    if let Some(requests) = &local_requests {
+                                        requests.seen();
+                                    }
                                     usage_feed.offer_transcript(record, std::time::Instant::now());
                                 }
                             }
@@ -15339,15 +15311,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                                 }
 
-                                let terminal_status = settle_terminal_status(code, signaled, recorder_stop, terminal_status_sink.as_ref());
+                                // A supervised session's exit 0 is published as a wait for
+                                // the manager (Agent Session Supervision SS-15): the wait's
+                                // events precede the status.
+                                let terminal_end = settle_terminal_status(code, signaled, recorder_stop, args.supervision.serves_supervised_launch(), terminal_status_sink.as_ref());
                                 // Send exit status event if SSE streaming is enabled
                                 if daemon_client.daemon.is_some() {
-                                    let status_event = SessionEvent::status(
-                                        terminal_status,
-                                        recorder_event_timestamp(),
-                                    );
-                                    if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
-                                        warn!("Failed to send exit status event: {}", e);
+                                    for status_event in terminal_end.events(recorder_event_timestamp()) {
+                                        if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
+                                            warn!("Failed to send exit status event: {}", e);
+                                        }
                                     }
                                 }
 
@@ -16272,17 +16245,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     .await;
     // LRC-AREQ1: the remote proxy's last records may still be on their way
     // through the hub; take them until the feed is quiet, then count the
-    // transcript records no proxy reported.
+    // transcript records no proxy reported. A feed that waits on the
+    // recorder's requests asks the hub now, and is given longer before its
+    // first record (`REMOTE_USAGE_FIRST_DRAIN_IDLE`).
     if let Some(mut rx) = remote_usage_rx.take() {
+        if let Some(requests) = &local_requests {
+            requests.ending();
+        }
         let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
         while let Ok(Some(record)) = tokio::time::timeout(
-            REMOTE_USAGE_DRAIN_IDLE
+            remote_usage_drain_idle(local_requests.is_some(), remote_usage_delivered)
                 .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
             rx.recv(),
         )
         .await
         {
-            if let Some(event) = usage_feed.offer_proxy(record) {
+            remote_usage_delivered = true;
+            for event in usage_feed.offer_remote(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
         }
@@ -18313,6 +18292,7 @@ mod esc_action_tests {
             inbox: false,
             recorded_changes: true,
             account_popup: false,
+            new_conversation: true,
         };
         let close = palette_entries(&keymap, available, crate::live_keys::LeaderForm::Plain)
             .into_iter()
@@ -21291,6 +21271,12 @@ struct SessionStateFeed {
     /// Whether the ledger's classes have been made known: once the watcher
     /// follows the agent's main transcript (Session-Activity-States.md T0).
     classes_observed: bool,
+    /// Whether the watcher's flag has been seen set: a flag that clears
+    /// after it means the watcher stopped following (it failed closed).
+    seen_followed: bool,
+    /// Whether the ledger's classes have been withdrawn because the watcher
+    /// stopped following the main transcript (T0): for good.
+    classes_withdrawn: bool,
     /// What to write to the recording only, before the next events the feed
     /// emits: each applied line's ledger projection, and the rebuild's
     /// report (Session-Activity-States.md T10).
@@ -21458,6 +21444,8 @@ impl SessionStateFeed {
             last_tick_ms: 0,
             followed,
             classes_observed: false,
+            seen_followed: false,
+            classes_withdrawn: false,
             to_record: Vec::new(),
             incomplete_rebuild: None,
         };
@@ -21541,11 +21529,29 @@ impl SessionStateFeed {
     /// A runner whose rebuild is incomplete (T10) makes them known only at a
     /// quiescent turn end, which the step this runs in checks against the
     /// session's record ([`Self::step`]); here it only arms that check.
+    ///
+    /// A watcher that stops following after it followed (it failed closed and
+    /// cleared its flag) has the classes withdrawn, once and for good: they
+    /// return to unobservable rather than keep the ledger's last counts, and
+    /// nothing here makes them known again.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
-        if self.classes_observed
-            || !drained
-            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.classes_withdrawn {
+            return Vec::new();
+        }
+        let following = self.followed.load(std::sync::atomic::Ordering::Relaxed);
+        if self.seen_followed && !following {
+            self.classes_withdrawn = true;
+            self.incomplete_rebuild = None;
+            warn!(
+                "the session watcher no longer follows the agent's main transcript; the task \
+                 ledger's classes are unobservable from here"
+            );
+            return vec![ah_agent_activity::Signal::ClassesWithdrawn(
+                ah_agent_activity::ClaudeTaskLedger::observability(),
+            )];
+        }
+        self.seen_followed |= following;
+        if self.classes_observed || !drained || !following {
             return Vec::new();
         }
         if let Some(incomplete) = self.incomplete_rebuild.as_mut() {

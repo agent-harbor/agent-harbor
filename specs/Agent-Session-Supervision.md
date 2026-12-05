@@ -580,10 +580,12 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   review, 2026-11-26):_ the request must name exactly one agent launched
   once, because the reply names one session; a fan-out is refused
   (`invalid-request`) before the task is created, where it was answered
-  for its first session after all of them had started. The runner is the
-  daemon's child, in the daemon's unit (the shape §5 "Implementation"
-  describes for a daemon-forked runner); starting it as a transient unit of
-  its own, as rule 3 asks where there is a user manager, is not built yet.
+  for its first session after all of them had started. Where there is a
+  user manager the runner is a transient unit of its own, as rule 3 asks
+  (built in M4, 2026-12-03, as
+  [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+  describes); without one it is the daemon's child, in the daemon's unit (the
+  shape §5 "Implementation" describes for a daemon-forked runner).
 - **Idempotency.** While the daemon runs, a request under a known
   `control_command_id` with the same hash gets the first request's answer (a
   retry during the launch waits for it), and one with another hash is
@@ -648,7 +650,46 @@ How these are built (_amendment, M4 P3b, 2026-11-26_):
   serve, and any other failure of the retry is reported as an unknown
   outcome, not as nothing started. A refusal code the CLI does not know is
   treated as `ambiguous`: only the codes listed above as starting nothing
-  may be reported so.
+  may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
+  resolves from its environment and configuration as well as from a flag is
+  not dropped silently either, since the daemon's task sees neither. A grant
+  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
+  before anything starts, as `--auto-answer` does (the review found it was
+  dropped, so the session ran without the question automation the launch
+  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  reported by the warning every launch that cannot store its priority prints
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
+  and the session is created at the default level (pending the operator's
+  review). _Clarification (Sandbox Profiles SBP-M3, 2026-12-05):_ the
+  launch's sandbox is the one it resolves from its flags, `AH_SANDBOX_PROFILE`
+  and the `AH_SANDBOX_*` overrides, and its configuration's `sandbox.profile`
+  and `[sandbox]` keys, since a profile selected by the configuration or the
+  environment applies ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
+  The daemon's task sees neither, and its REST `sandbox` honours only
+  nothing (the agent's command resolves `local`) and
+  `profile = "disabled"` ([REST-Service/API.md](REST-Service/API.md),
+  `sandbox`), so the CLI carries what the task can express and refuses the
+  rest: a launch that resolved `disabled` (from `--no-sandbox`, a native
+  bypass flag, `AH_SANDBOX_PROFILE` or `sandbox.profile`) asks for
+  `sandbox.profile = "disabled"`; one whose spec is exactly the built-in
+  `local` with nothing changing it asks for a sandbox with no settings; any
+  other spec (another profile, or `local` changed by a `[sandbox]` key or an
+  `AH_SANDBOX_*` variable) is refused before anything starts, naming the
+  profile and whether it came from the environment or the configuration.
+  The agent is never run under another sandbox than the launch resolved.
+  Before this a supervised launch sent no `sandbox` for `--no-sandbox`
+  (which the daemon then ran under `local`) and a plain sandbox for every
+  other resolution, dropping a configured or environment profile. Closing
+  the viewer's terminal ends only the viewer: the runner,
+  its agent and the `live` obligation keep running, and `ah session attach`
+  reattaches to the same execution
+  ([Live-Upgrades.md](Live-Upgrades.md) OD-1). As built, the daemon runs the
+  request's task single-turn and without a terminal: a session created from
+  a task keeps no output configuration, so its agent is launched
+  non-interactive (Claude with `--print`) and no keystroke a viewer sends
+  reaches it. Whether a supervised direct launch is to be an interactive
+  terminal session, and how the request then carries that, is an open
+  question for the operator (milestone M4, deliverable 2).
 
 _Manager decision 2026-11-26, not yet seen by the operator._ **Where no
 identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
@@ -865,19 +906,21 @@ STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Manage
 
 The supervisor selects one action from durable and substrate evidence.
 
-| Evidence                                                           | Required action                                                                                        | Recovery input                                            |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Completion proof or authorized terminal action                     | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
-| Awaiting input or suspended                                        | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
-| Same current-epoch execution reconnects during salvage             | Validate and adopt it.                                                                                 | None                                                      |
-| Planned daemon upgrade with a surviving execution                  | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
-| Provider proves the same remote job or thread is active            | Reconnect or poll that identity.                                                                       | None                                                      |
-| Host boot identity changed and a local execution could not survive | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
-| Kernel, cgroup, Job Object, or provider evidence proves OOM        | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
-| Crash signal, panic evidence, or explicit abnormal process result  | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
-| Process vanished without stronger evidence                         | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
-| Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
-| Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| Evidence                                                                                       | Required action                                                                                        | Recovery input                                            |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Completion proof or authorized terminal action                                                 | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
+| Awaiting input or suspended                                                                    | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
+| Same current-epoch execution reconnects during salvage                                         | Validate and adopt it.                                                                                 | None                                                      |
+| Planned daemon upgrade with a surviving execution                                              | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
+| Provider proves the same remote job or thread is active                                        | Reconnect or poll that identity.                                                                       | None                                                      |
+| Host boot identity changed and a local execution could not survive                             | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
+| Kernel, cgroup, Job Object, or provider evidence proves OOM                                    | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
+| Crash signal, panic evidence, or explicit abnormal process result                              | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
+| Process vanished without stronger evidence                                                     | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
+| Planned maintenance checkpoint stopped the execution                                           | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
+| Liveness or request outcome is ambiguous                                                       | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| An admitted in-place continuation operation fenced the source generation (§7.8)                | Recover nothing for the fenced generation; the operation launches its target or rolls back durably.    | None; the target consumes the operation's launch spec     |
+| A completion proof names a generation a transition superseded, or a fork child's parent (§7.8) | Refuse the proof and record it; it closes nothing.                                                     | None                                                      |
 
 Every "restore and resume" row above (crash, OOM, vanished process, host
 reboot, maintenance) resumes with the binaries
@@ -915,6 +958,39 @@ to the execution counts:
   a daemon restart observe nothing of the process itself.
 
 A deliberate stop is decided by its stop record (SS-6), before any of these.
+
+**Transition and fork evidence.** Two evidence classes record the races of
+§7.8, so the supervisor and the terminal write judge them from the same typed
+record as every other row:
+
+- **Continuation source fenced** (`ContinuationSourceFenced`). An admitted
+  in-place continuation operation (§7.5) fenced the session's source
+  generation. Its execution ending, vanishing or being lost is not a
+  recovery incident: the operation owns the session until it commits its
+  target or rolls back durably (a cancellation after fencing, §7.8), and
+  the record names the operation and the fenced generation. It proves no
+  `RecoveryCause` and selects no instruction.
+- **Stale continuation proof** (`StaleContinuationProof`). A completion
+  proof, or a terminal end observed of an execution, names a generation that
+  an admitted transition superseded, or names the parent's identities for a
+  fork child (§7.6). It is refused and recorded with the generation or child
+  it was presented for; it never closes the transitioned generation or the
+  child, and it proves no `RecoveryCause`.
+
+A terminal proof committed before an operation's admission is not one of
+these classes: it is an ordinary completion proof, and the operation's
+admission is what it rejects (§7.8).
+
+**Persistence.** Every `RecoveryEvidence` the supervisor acts on is stored as
+its own durable, append-only record of the session (its class, epoch or
+generation, the identities it names and its source), before the action it
+selects is taken, whether or not that action has an instruction; a
+`RecoveryInstruction` refers to the record instead of carrying the only copy.
+A supervisor that lost its memory then reads the evidence behind a dormant,
+blocked, refused or fenced outcome as well as behind a resume.
+
+_Amendment (M3 closure, 2026-12-03), approved by the operator on 2026-12-05:
+the two classes above, their rows in the table, and the persistence rule._
 
 **Implementation.** The evidence classes and the classification are
 `RecoveryEvidence` and `classify_termination` in
@@ -1159,12 +1235,25 @@ in the recovery decision, which starts nothing.
 and `waits_for_operator`; `decide_recovery` keeps it dormant awaiting input.
 The request and the reason are `ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST` and
 `ZERO_EXIT_WITHOUT_PROOF_REASON` in
-`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. Every
-path that settles an execution's end publishes the wait and `interrupted` for a
-supervised session: the REST server's ACP bridge (`classify_acp_execution_end`,
-`waits_for_manager`), the recorder's terminal status, the REST executor's
-settlement of a recorder's status and of the launcher's exit, and a launch's
-own settlement.
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`, and
+`SessionEvent::zero_exit_without_proof_wait` builds the wait's events (the
+reason as the error, then the awaiting-input pair), which precede the
+`interrupted` status. Every path that settles an execution's end publishes the
+wait and `interrupted` for a supervised session: the REST server's ACP bridge
+(`classify_acp_execution_end`, `waits_for_manager`); the recorder's terminal
+status (`settle_terminal_status`, `crates/ah-tui/src/record/terminal_status.rs`),
+when its launch handed it an execution epoch (§3.3), which only a supervised
+launch does; and the REST executor's settlement of the launcher's exit
+(`cleanup_completed_tasks`), which reads the obligation
+(`SessionObligationStore::supervises`). The REST executor's publication of a
+recorder's status and a launch's own settlement (`LaunchSettlement`) publish
+the status that recorder sent, so the session row and the event stream agree.
+A runner given no epoch cannot tell that its session is supervised: on macOS
+and Windows a managed launch withholds the epoch until milestones M4m and M4w,
+and there a supervised session's exit 0 is still published `completed`
+(Outstanding Tasks of milestone M3). _Amendment (M3 P5, 2026-12-02): the
+paragraph named the recorder and the executor's publication of its status
+without saying how they know the session is supervised._
 
 ### SS-12: A recovery instruction is persisted before delivery and consumed at most once per generation
 
@@ -1920,7 +2009,9 @@ A transition/fork racing completion uses the committed session generation and
 AHR cut: a terminal proof committed before operation admission rejects the
 transition; an admitted current-head operation fences the source generation
 before its target can publish; and a stale completion proof cannot close either
-the transitioned session generation or a child fork. Cancellation before
+the transitioned session generation or a child fork. The fenced source and the stale proof are
+recorded as the `ContinuationSourceFenced` and `StaleContinuationProof`
+evidence classes (§5). Cancellation before
 source fencing leaves an in-place source unchanged. Cancellation after fencing
 is itself a durable rollback/terminal-control operation and may not discard the
 open session or executor cleanup obligations.

@@ -1899,6 +1899,17 @@ pub struct CapabilitySummary {
     /// Its effects under the named workspace's policy, one per operation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<OperationEffect>,
+    /// With `?workspace=`, for a capability set whose workspace entry
+    /// excludes members: those members (`specs/Department-SaaS-Connectors.md`
+    /// § "Connector records and surfaces": "a set's entry gives its
+    /// `exclude`").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// With `?workspace=`, for a capability set with a workspace entry: the
+    /// operations' capabilities of the set the entry neither admits nor
+    /// excludes ([`not_admitted`]), which its effect can only make stricter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_admitted: Vec<String>,
 }
 
 /// Query of `GET /api/v1/capabilities`.

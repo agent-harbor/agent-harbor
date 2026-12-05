@@ -54,3 +54,19 @@
   callers; rule 5 needs a manifest field and its readers. Neither is part of
   the LU-M6 unit-hosted fix, which only removed the =unit-hosted-runner=
   refusal; the step-4 amendment states the divergence.
+
+* Progress
+
+  - 2026-12-03 (Agent Session Supervision M4): a third launcher, the per-user
+    daemon's task executor, now starts its runners as units
+    (=crates/ah-core/src/agent_executor/process/user_unit.rs=) and follows
+    rules 1 and 2: the unit is =ah-runner-<session-id>-1=, and the
+    environment is the NUL-separated =0600= =O_EXCL= file, which the runner
+    itself reads and deletes through the private mode
+    =ah __ah-runner-environment <file> <command>=
+    (=ah_proc_contain::runner_env=) before anything else in =main=. The
+    containment record of its manifest names the unit (rule 5, for a runner
+    whose containment is established). The two callers above are unchanged
+    and can move to the same mode: =runner_env::write_file= and
+    =runner_env::wrap= replace =write_systemd_environment_file= and the
+    =EnvironmentFile= property. The issue stays open for them.

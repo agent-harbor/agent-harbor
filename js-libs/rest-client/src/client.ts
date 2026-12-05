@@ -113,6 +113,8 @@ import type {
   ExecutorSummaryResponse,
   FleetExecutorsResponse,
   FleetServersResponse,
+  SessionSearchParams,
+  SessionSearchResponse,
   ExecutorUsageData,
   ExtensionInfo,
   ExtensionsListResponse,
@@ -405,10 +407,13 @@ import {
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
+  readVoiceCallVerdict,
   readVoiceRingLost,
   readVoiceRingWon,
   readVoiceRings,
   voiceRingResponseRequest,
+  type VoiceCallVerdict,
+  type VoiceCallVerdictAction,
   type VoiceRing,
   type VoiceRingRespondResult,
   type VoiceRingResponse,
@@ -3577,6 +3582,36 @@ export class ApiClient {
   }
 
   /**
+   * Lists the executors registered with this server (`GET /api/v1/executors`,
+   * the host registry's view; `crates/ah-rest-server/src/handlers/capabilities.rs`,
+   * `list_executors`). The session search box completes `host:` from their ids.
+   * A caller the server does not entitle to enumerate the fleet gets an error
+   * (403), not an empty list.
+   */
+  async listRegisteredExecutors(): Promise<FleetExecutorsResponse> {
+    return this.request('/executors');
+  }
+
+  /**
+   * Searches the sessions the server holds (`GET /api/v1/search/sessions`,
+   * `specs/Federated-Session-Search.md` §3.3 and §5; milestone FSA5). `q` is
+   * the query text as typed in the session-search language
+   * (`specs/Hub-Synced-Session-Search.md`, HSS2); the server parses it.
+   *
+   * @param params - The query and the hit limit
+   * @param signal - Aborts the request (a newer query supersedes it)
+   */
+  async searchSessions(
+    params: SessionSearchParams,
+    signal?: AbortSignal,
+  ): Promise<SessionSearchResponse> {
+    const searchParams = new URLSearchParams({ q: params.q });
+    if (params.limit !== undefined) searchParams.set('limit', String(params.limit));
+    if (params.agent) searchParams.set('agent', params.agent);
+    return this.request(`/search/sessions?${searchParams.toString()}`, signal ? { signal } : {});
+  }
+
+  /**
    * Gets current executor fleet availability.
    *
    * Returns executor availability grouped by operating system.
@@ -5088,6 +5123,35 @@ export class ApiClient {
     await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
       method: 'POST',
     });
+  }
+
+  /**
+   * Confirms (with the verdict's text, or `text` edited) or discards verdict
+   * `n` of an answered call (`POST /api/v1/voice/calls/{callId}/verdicts/{n}`;
+   * specs/WebUI-PRD.md WCALL-AREQ5). Resolves to the verdict as the hub now
+   * keeps it; the same answer again is a no-op there. A verdict already
+   * decided the other way (`409`) or unknown (`404`) rejects.
+   */
+  async answerVoiceCallVerdict(
+    callId: string,
+    n: number,
+    action: VoiceCallVerdictAction,
+    text?: string,
+  ): Promise<VoiceCallVerdict> {
+    const body = await this.request<unknown>(
+      `/voice/calls/${encodeURIComponent(callId)}/verdicts/${n}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text === undefined ? { action } : { action, text }),
+      },
+    );
+    const verdict = readVoiceCallVerdict(
+      typeof body === 'object' && body !== null
+        ? (body as Record<string, unknown>)['verdict']
+        : undefined,
+    );
+    if (!verdict) throw new Error('The hub answered without the verdict.');
+    return verdict;
   }
 
   /**

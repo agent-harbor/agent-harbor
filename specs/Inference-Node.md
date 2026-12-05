@@ -1,6 +1,6 @@
 # Agent Harbor Inference Node
 
-<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ -->
+<!-- cspell:words Speaches Kokoro MiniCPM llama GGUF CUDA cuBLAS cudnn nvtrust Piper faster-whisper ctranslate2 onnxruntime ubatch unquantized Qwen SGLang vLLM CustomVoice GPTQ HeartMuLa TangoFlux MMAudio -->
 
 **Status:** _Approved 2026-11-27 by ZK (inference-node q2, §5.1; amended the same day for the image design agreed with BPP, in that question's addendum; generalised 2026-11-30, approved by ZK (inference-node q18, q19))._
 **Plan:** [2026-11-27-Inference-Node.milestones.org](../milestones/2026-11-27-Inference-Node.milestones.org).
@@ -13,6 +13,7 @@ The inference node serves models on a GPU host for Agent Harbor:
 - embeddings;
 - speech-to-text;
 - text-to-speech;
+- generative music and sound effects (`music`, `sfx`) for video production studios;
 - the speech-to-speech talker.
 
 It composes upstream engines behind one control and health API, and it manages the model files those engines load:
@@ -20,6 +21,7 @@ It composes upstream engines behind one control and health API, and it manages t
 - llama.cpp, vLLM, and SGLang;
 - faster-whisper through Speaches;
 - Kokoro, vLLM-Omni (Qwen3-TTS), and SGLang-Omni (Fish Audio Drama 3);
+- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License) for commercial-safe music and SFX;
 - MiniCPM-o, in Agent Harbor's talker server.
 
 It does **not** implement an inference engine. The engines stay replaceable.
@@ -87,6 +89,7 @@ Namespace `IN`. IN-AREQ1 to IN-AREQ11 record the operator's direction of 2026-11
 - llama.cpp, vLLM, and SGLang for the LLM and embeddings;
 - Speaches (faster-whisper) for speech-to-text;
 - Kokoro, vLLM-Omni (Qwen3-TTS 1.7B CustomVoice), and SGLang-Omni (Fish Audio Drama 3, defaulting to `tp-size = 1` because TP > 1 corrupts GPTQ weights on Gated DeltaNet layers in sglang 0.5.23) for text-to-speech, all behind the same `openai-audio-speech` protocol (`/v1/audio/speech`), plus optional Piper in its own process;
+- ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), and Stable Audio Open (Stability AI Community License, gated under IN-AREQ13) for generative music (`POST /v1/audio/music`) and sound effects (`POST /v1/audio/sfx`), returning lossless `48 kHz` audio (`.flac` or `.wav`);
 - the talker server for speech-to-speech.
 
 Replacing an engine changes the node's configuration and catalog, not its API.
@@ -128,8 +131,8 @@ It does this through `ah inference-node models list|pull|verify|prune` and the s
 
 **Outcome.** The manifest lists:
 
-- each enabled capability (`llm`, `embeddings`, `stt`, `tts`, `dialogue`);
-- its protocol (`openai-chat`, `openai-embeddings`, `openai-audio-transcriptions`, `openai-audio-speech`, `realtime-ws`) and its URL;
+- each enabled capability (`llm`, `embeddings`, `stt`, `tts`, `music`, `sfx`, `dialogue`);
+- its protocol (`openai-chat`, `openai-embeddings`, `openai-audio-transcriptions`, `openai-audio-speech`, `ah-audio-music`, `ah-audio-sfx`, `realtime-ws`) and its URL;
 - its models, with id, digest and engine revision;
 - its limits: context per slot, slots, languages, voices, sample rates and the talker's context;
 - the node's version and the revision of its configuration.
@@ -277,6 +280,7 @@ _Approved 2026-11-29 by ZK (inference-node q10, Q25)._
 - Node configuration declares `exposure = "internal" | "public"` (default `"internal"`).
 - When `exposure = "public"` (production multi-tenant hosting), any enabled model whose catalog entry sets `public_hosting_requires_license = true` **must** have a matching, non-expired commercial license attestation configured (`[[inference-node.commercial_licenses]]` with `model_id`, `agreement_ref`, `licensee`, `expires_at` RFC-3339 date or timestamp, and `license_file` pointing to a readable, non-empty vaulted license artifact). Otherwise the node **refuses to start that engine**, reporting capability state `license-required` in `GET /v1/node` and `GET /health` (and failing strict license validation).
 - `GET /v1/node` exposes `public_hosting_allowed: bool`, `license: String`, and `attribution: Option<String>` on every advertised model so Hub and platform routers refuse to route public customer traffic to any model with `public_hosting_allowed == false`, and downstream consumers (such as video production studios) automatically inject required attribution.
+- **Commercial audio-generation gate (`music` and `sfx`):** For generative `music` (`POST /v1/audio/music`) and `sfx` (`POST /v1/audio/sfx`) capabilities, the catalog admits commercially safe open-weight backends — **ACE-Step v1.5/XL** (`MIT`, `public_hosting_requires_license = false`), **HeartMuLa** (`Apache-2.0`, `public_hosting_requires_license = false`), and **Stable Audio Open** (`Stability-AI-Community`, `public_hosting_requires_license = true` so public/SaaS multi-tenant hosting requires a valid commercial license attestation). Non-commercial `CC-BY-NC*` checkpoints (such as TangoFlux or MMAudio) carry `commercial_allowed = false` / `public_hosting_requires_license = true` without commercial attestation eligibility and are **explicitly forbidden** in commercial and `exposure = "public"` profiles (refused fail-closed with `state = "license-required"`).
 
 **Why.** Community-licensed weights (such as Fish Audio Drama 3 under Fish Audio Community License v1.0) may be permitted for internal use while requiring a separate commercial license before being exposed as a multi-tenant hosted service to third parties. Enforcing the gate fail-closed in the node and advertising `public_hosting_allowed` in `/v1/node` ensures misconfiguration can never expose an unlicensed model to public traffic, while permissive models (such as Qwen3-TTS 1.7B CustomVoice and Kokoro-82M under Apache-2.0) serve public multi-tenant deployments without friction.
 
@@ -309,6 +313,8 @@ A stack-wide trait was considered and rejected (operator, 2026-11-27, Q1). It wo
 | LLM, embeddings | llama.cpp `llama-server`                                                                                                     | OpenAI `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models` | 8080         |
 | Speech-to-text  | Speaches (faster-whisper)                                                                                                    | OpenAI `/v1/audio/transcriptions`                                                | 8771         |
 | Text-to-speech  | Kokoro-FastAPI, vLLM-Omni (Qwen3-TTS), SGLang-Omni (Fish Audio Drama 3); Piper as a separate process (its engine is GPL-3.0) | OpenAI `/v1/audio/speech`                                                        | 8772         |
+| Music           | ACE-Step v1.5/XL (MIT), HeartMuLa (Apache-2.0), Stable Audio Open (Community License, IN-AREQ13)                             | `POST /v1/audio/music` (`prompt`, `seed`, `duration_s`, `format`)                | 8777         |
+| Sound effects   | Stable Audio Open (Community License, IN-AREQ13) and commercial-safe open-weight SFX backends                                | `POST /v1/audio/sfx` (`prompt`, `seed`, `duration_s`, `format`)                  | 8778         |
 | Talker          | Agent Harbor's talker server (MiniCPM-o 4.5)                                                                                 | `/v1/realtime` WebSocket                                                         | 8770         |
 | Control         | `ah inference-node`                                                                                                          | `/v1/node`, `/v1/node/models`, `/v1/node/load`, `/health`                        | 8769         |
 

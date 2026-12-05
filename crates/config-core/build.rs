@@ -42,6 +42,12 @@ mod status_bar_gutter;
 #[path = "../ah-config-types/src/workspace_tools.rs"]
 mod workspace_tools;
 
+// `[agent-config]` (Shared Agent Configuration, SAC-M1) is included from its
+// one declaration too: the per-layer types the runtime loader validates with.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/agent_config/schema.rs"]
+mod agent_config_schema;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -904,6 +910,14 @@ mod schema {
         /// Allow requesting a device or service proxy token from a server whose
         /// URL is plain http:// to a non-loopback host (default false).
         pub allow_plain_http: Option<bool>,
+        /// For a hub `ah server start` runs: commit each usage record the
+        /// remote proxy posts as a database row before answering (default
+        /// false). Taken only from the layers the server's operator controls.
+        pub persist_usage: Option<bool>,
+        /// With persist-usage on, the days a stored usage record is kept after
+        /// it was written (at least 1; default 30).
+        #[schemars(range(min = 1))]
+        pub usage_retention_days: Option<u32>,
         /// Agents (names as --agent takes them) that launch directly with the
         /// device's own login even when remote mode is on (default none).
         pub direct_agents: Option<Vec<String>>,
@@ -1311,6 +1325,10 @@ mod schema {
         #[serde(rename = "vcs-activity-metrics")]
         pub vcs_activity_metrics: Option<VcsActivityMetrics>,
         pub intents: Option<Intents>,
+        // Mirrors `SchemaRoot::agent_config` (attributes included).
+        #[serde(default, rename = "agent-config")]
+        #[schemars(with = "super::agent_config_schema::AgentConfigSection")]
+        pub agent_config: Option<super::agent_config_schema::AgentConfigSection>,
         // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
         // `ah-plugin-host`'s `tests/layered_config.rs`
         // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
@@ -1384,6 +1402,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/multiplexer_navigation.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/workspace_tools.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/agent_config/schema.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

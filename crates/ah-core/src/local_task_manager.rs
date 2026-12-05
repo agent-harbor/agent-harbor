@@ -76,6 +76,9 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RegisterNativeWatchSubscriber(_) => "RegisterNativeWatchSubscriber",
         TaskManagerMessage::NativeWatchVerdict(_) => "NativeWatchVerdict",
         TaskManagerMessage::NativeFilesChanged(_) => "NativeFilesChanged",
+        TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
+        TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
+        TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
     }
 }
 
@@ -2727,6 +2730,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
                             "RunnerReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
+                            "SessionAccountHandoff".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3058,7 +3064,10 @@ impl GenericLocalTaskManager {
                     | TaskManagerMessage::SessionControlAck(_)
                     | TaskManagerMessage::RegisterNativeWatchSubscriber(_)
                     | TaskManagerMessage::NativeWatchVerdict(_)
-                    | TaskManagerMessage::NativeFilesChanged(_),
+                    | TaskManagerMessage::NativeFilesChanged(_)
+                    | TaskManagerMessage::EventsAcknowledged(_)
+                    | TaskManagerMessage::InterruptTurn(_)
+                    | TaskManagerMessage::RegisterTurnControl(_),
                 ) => {
                     // Acknowledgements of session-socket commands travel
                     // between a recorder and its followers only.
@@ -4356,6 +4365,9 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
         | ApiSessionEvent::SessionAccountSwitched(_)
+        // The account handoff is what a migration or a seed reads from the
+        // recording, not a timeline item.
+        | ApiSessionEvent::SessionAccountHandoff(_)
         // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
         | ApiSessionEvent::LlmTraffic(_)
         | ApiSessionEvent::LlmTrafficCapReached(_)

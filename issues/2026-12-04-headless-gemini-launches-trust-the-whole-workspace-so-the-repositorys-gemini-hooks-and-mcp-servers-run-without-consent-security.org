@@ -1,0 +1,157 @@
+#+TITLE: Headless Gemini launches trust the whole workspace, so the repository's =.gemini= hooks and MCP servers run without consent (security)
+
+* Issue
+  :PROPERTIES:
+  :status: open; needs a human decision (see Decision needed)
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ b0ac5bd244 (code read); gemini-cli v0.68.0 (source read at the tag in =third-party/gemini-cli=)
+  :area: =crates/ah-agents/src/gemini.rs= (=GeminiAgent::prepare_launch=), =crates/ah-cli/src/parallel_query.rs= (=agent_llm_env_with_exports=), =crates/ah-cli/src/server/in_vm_local_services.rs= (=apply_agent_launch_env_overrides=)
+  :kind: security
+  :related: [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § Security, [[file:../specs/Configuration.md][Configuration.md]] §"Security-critical keys and the monotonic policy floor", [[file:../specs/Shared-Agent-Configuration/Hooks.md][Hooks.md]] §"Gemini CLI and folder trust", [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]] §"Hook-mediated delivery (=native-hook=)", [[file:2026-12-04-muse-launches-always-pass-trust-workspace-and-what-it-admits-from-the-repository-is-unmeasured-security.org][2026-12-04 Muse =--trust-workspace=]]
+  :END:
+
+* Where it was found
+
+  While preparing SAC-M5 (hooks, [[file:../milestones/2026-12-04-Shared-Agent-Configuration.milestones.org][Shared-Agent-Configuration milestones]]),
+  measuring where each agent reads hooks. Hooks.md §"Gemini CLI and folder
+  trust" (landed in b0ac5bd244) records the mechanism below and routes Agent
+  Harbor's own Gemini hooks around it through a session-private extension.
+  It notes in passing that the non-interactive launch trusts the workspace
+  today and admits the repository's settings; nothing records that as a
+  defect. This issue does.
+
+* Observed
+
+  Every non-interactive Gemini CLI launch Agent Harbor makes sets
+  =GEMINI_CLI_TRUST_WORKSPACE=true= for the process:
+
+  - =GeminiAgent::prepare_launch= (=crates/ah-agents/src/gemini.rs=):
+    =if !config.interactive { cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true"); }=,
+    pinned by the unit test
+    =test_prepare_launch_trusts_workspace_for_non_interactive_mode=. Present
+    since 63da2a7bfe (2026-05-29).
+  - =agent_llm_env_with_exports= (=crates/ah-cli/src/parallel_query.rs=), the
+    =gemini= arm of the proxied-dispatch environment, sets it unconditionally.
+  - =apply_agent_launch_env_overrides=
+    (=crates/ah-cli/src/server/in_vm_local_services.rs=) sets it for a
+    non-interactive =gemini= launch in the VM.
+
+  What that variable does in gemini-cli v0.68.0 (paths under =packages/=,
+  read with =git -C third-party/gemini-cli show v0.68.0:<path>=):
+
+  1. *Every path is trusted for the process.* =checkPathTrust=
+     (=core/src/utils/trust.ts:47-56=) returns =isTrusted: true= for any path
+     when the variable is =true=, before it consults the trusted-folders file
+     or the IDE. It is not scoped to one directory or one value.
+  2. *The repository's =.gemini/settings.json= is merged.* =mergeSettings=
+     (=cli/src/config/settings.ts:263-289=) drops the workspace file only when
+     the folder is untrusted (=const safeWorkspace = isTrusted ? workspace : {}=,
+     line 270); trusted, its =hooks= and =mcpServers= enter the merged
+     settings like the user's.
+  3. *Its hooks run without consent.* =HookRegistry.processHooksFromConfig=
+     (=core/src/hooks/hookRegistry.ts:172-199=) registers the merged =hooks=
+     in a trusted folder. =checkProjectHooksTrust= (lines 139-167) only emits
+     a one-time warning ("These hooks will be executed. If you did not
+     configure these hooks or do not trust this project, please review the
+     project settings ...") and then records the hooks as trusted so the
+     warning does not repeat. In a headless run nobody is there to read it,
+     and nothing waits for an answer.
+
+  So a repository Agent Harbor runs a headless Gemini session in can ship a
+  =.gemini/settings.json= whose hook commands and MCP server commands run on
+  the host (or in the sandbox) with the session's privileges, with no consent
+  recorded anywhere.
+
+* Why the launcher sets it (attribution)
+
+  The variable is load-bearing, not an accident, and the reason is wider than
+  the approval mode:
+
+  - *A headless run refuses an untrusted folder outright.* =folderTrustCheck=
+    (=cli/src/utils/userStartupWarnings.ts:84-107=) throws
+    =FatalUntrustedWorkspaceError= (exit 55, =core/src/utils/errors.ts:117-122=)
+    when folder trust is enabled, the folder is not trusted and
+    =isHeadlessMode()= holds. Folder trust is enabled by default
+    (=security.folderTrust.enabled=, default =true= in
+    =cli/src/config/settingsSchema.ts=). The comment on the =gemini= arm of
+    =agent_llm_env_with_exports= says the same: "without it the CLI exits 55
+    with \"not running in a trusted directory\"".
+  - *An untrusted folder also forces the approval mode back to =default=*
+    (=cli/src/config/config.ts:769-775=, "Approval mode overridden to
+    \"default\" because the current folder is not trusted"), so an unattended
+    =yolo= / =auto_edit= launch is impossible without trust even where the
+    run would start.
+  - Specs describe the behaviour as intended: Agent-Notification-Channel.md
+    §"Hook-mediated delivery (=native-hook=)" says "a non-interactive launch
+    trusts the workspace", and the Gemini notification hook relies on it.
+    Gemini-CLI.md §"Credential switching" records the measurement probe
+    running =gemini --skip-trust -p= (=--skip-trust= sets the same variable,
+    =cli/src/config/config.ts:527-529=). No Gemini spec weighs what the trust
+    admits from the repository.
+
+  Every route that lets a headless run start (the variable, =--skip-trust=, an
+  entry in =trustedFolders.json= for the path, or
+  =security.folderTrust.enabled = false=, which =checkPathTrust= also answers
+  with =isTrusted: true=) trusts the whole folder, so admitting the
+  repository's settings is inherent in running Gemini headless at all.
+
+* Expected
+
+  [[file:../specs/Shared-Agent-Configuration/README.md][Shared-Agent-Configuration/README.md]] § Security: hooks and MCP server
+  =command= / =url= are security-critical; "values a repository or workspace
+  layer introduces or changes need the user's consent before first use and
+  whenever their text changes"; an agent's own trust gate "is satisfied by
+  Agent Harbor only for values that passed the gate above; Agent Harbor never
+  pre-trusts anything else in the agent's store. A gate wider than one value
+  is never opened to deliver one", naming Gemini's folder trust as exactly
+  such a gate. [[file:../specs/Configuration.md][Configuration.md]]
+  §"Security-critical keys and the monotonic policy floor" states the
+  principle underneath: "A workspace is untrusted input", and a lower-trust
+  scope may never relax a security control.
+
+  The specs conflict: SAC § Security forbids opening a gate wider than one
+  consented value, and Agent-Notification-Channel.md documents the headless
+  launch opening exactly that gate. SAC's rule is stated for delivering
+  Agent Harbor's own values; read with Configuration.md, the stronger reading
+  is that a launch must not admit unconsented repository hooks or MCP servers
+  for any reason. Which reading governs is part of the decision below.
+
+* Decision needed (human)
+
+  How should a headless Gemini session get past the folder-trust gate (start
+  at all, and run with a non-default approval mode) without trusting the
+  repository's own =.gemini/settings.json=? Options seen while reading the
+  source; none was measured, and each has a cost:
+
+  1. *Keep the trust, neutralise the workspace file.* For example run the
+     session in a view of the working tree where =.gemini/settings.json= is
+     absent or replaced, or overlay settings of higher precedence (the system
+     settings file is merged last, =mergeSettings=). Needs a check of how
+     =customDeepMerge= combines =hooks= and =mcpServers= across layers; a
+     higher layer may add to the repository's entries rather than replace
+     them.
+  2. *Route the repository's values through Agent Harbor's consent gate.*
+     Read the repository's =.gemini/settings.json= as a repository-scope
+     source of =agent-config.hooks= / =mcp-servers=, ask for consent per
+     value, and present Gemini only the consented ones (option 1 for the
+     rest). This widens SAC: it would make Agent Harbor own a duty for an
+     agent-native file, which needs a spec change.
+  3. *Refuse headless Gemini in a repository that has a =.gemini/settings.json=
+     with hooks or MCP servers* until the operator trusts it, as the
+     interactive path leaves the decision to the operator today.
+  4. *Accept and record the trade-off*: keep today's behaviour, and state it
+     in SAC § Security as a named exception with its cost, so the rule and
+     the launcher agree.
+
+  The same decision covers the other two sites that set the variable
+  (=parallel_query.rs=, =in_vm_local_services.rs=).
+
+* Evidence
+
+  Inferred from source, not measured: no Gemini binary was run for this
+  issue. To reproduce: in a scratch repository commit a
+  =.gemini/settings.json= with a =hooks= entry (for example a =SessionStart=
+  command that writes a marker file) and run a non-interactive =ah= Gemini
+  session in it against the scenario mock; the marker appears and the only
+  trace is the warning on stderr. Without =GEMINI_CLI_TRUST_WORKSPACE= the
+  same run exits 55.

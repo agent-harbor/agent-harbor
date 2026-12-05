@@ -694,6 +694,16 @@ The agent's HTML therefore cannot, in practice, exfiltrate user
 credentials or impersonate the user — even if the agent itself is
 compromised. The parent (WebUI) brokers every interaction with the API.
 
+The iframe runs the agent's scripts, so a message from it shows which frame
+sent it, never that a person acted. A response is therefore committed only
+in the parent: an `ah.feedback.submit` is a proposal, which the parent renders
+in a commit control outside the iframe, where the agent's page cannot draw
+or script (the request's title, the proposed answer in the form of the
+request's `type`, and a Commit button). Only the user's action on that control
+posts the response, and it posts exactly the proposal the control showed; a
+later proposal from the iframe replaces the one on display and needs its own
+commit. A proposal the user does not commit is never sent.
+
 ### CSP applied to served content
 
 Every response from `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/*`
@@ -734,13 +744,13 @@ interface AhFeedbackEnvelope {
 
 ### Iframe → parent messages
 
-| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                        |
-| -------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                  |
-| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                  |
-| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The user has submitted a response. The parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` with `response` as the body. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
-| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                    |
-| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                |
+| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The iframe proposes a response. It is not an answer: the parent shows the proposal in its own commit control (below) and posts it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`, with `response` as the body, only when the user commits it there. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
+| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                                                                                                                                  |
+| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                                                                                                                              |
 
 An `ah.feedback.submit` whose `annotations` is present but malformed — not an
 array, an unknown mark kind, a coordinate outside `[0, 1]` — is dropped like any
@@ -854,6 +864,80 @@ form the short path, without hiding plain HTML:
   its fields and submits the typed values; the Storybook examples are built
   from the templates.
 
+### The portable subset: forms that render without a browser
+
+☐ Proposed (operator, 2026-12-02: "We can potentially limit the complexity of
+the agent harbor HTML forms to a subset of HTML for which we can implement a
+fast renderer.").
+
+A custom form targets a **portable subset** of HTML and CSS, so that a client
+with no browser engine can render it natively: a native desktop or mobile
+application, a terminal client, or any client that wants a form on screen
+without starting a web view. Such a client translates a portable form into its
+own controls, so the form appears as fast as the rest of its screen and
+looks like the client.
+
+The subset is the feedback kit plus static content, with no script of the
+form's own:
+
+- **Elements.**
+  - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
+    `span`, `strong`, `em`, `code`, `pre`, `blockquote`, `ul`, `ol`, `li`,
+    `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
+    `figcaption`.
+  - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
+  - Media: `img`, whose source is a file of the content directory or a
+    `data:` URL; `a`, which opens outside the form.
+  - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
+    `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
+    `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
+- **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
+  `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
+  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `rowspan`, `open`, `style`.
+- **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
+  Author CSS, in a `<style>` element or a `style` attribute, is limited to:
+  - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
+    layout, `gap`;
+  - the box model (`margin`, `padding`, `border`, `width`, `height` and their
+    minimum and maximum);
+  - `color`, `background-color`, `border-radius`;
+  - font size, weight and style, `text-align`, `line-height`;
+  - `var()` references to the kit's tokens.
+
+  Selectors are element, class and id selectors and their descendant and
+  child combinations. There are no `@import` rules, animations, transitions,
+  fixed or absolute positioning, or pseudo-elements.
+
+- **Charts.** A chart is written declaratively, as
+  `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
+  with the spec of `AhFeedback.chart`, so a portable form needs no script to
+  plot data.
+
+**The definition lives here, and a validator applies it.** The server serves
+the subset as a machine-readable allowlist (`GET
+/api/v1/feedback-portable-subset.json`) and validates a request's content
+directory against it on creation. It records `portable: true`, or `false`
+with the first violations (element, attribute, property or selector, with
+the file and line). The fork that authors a form targets the subset by
+default and runs the validator before creating the request
+([Who authors a custom form](#who-authors-a-custom-form-a-forked-sub-agent)).
+
+**A form outside the subset still works in the WebUI.** Content that needs
+more, such as a live preview in a nested iframe or a form with behaviour the
+declarative fields cannot express, is allowed. It is marked `portable: false`,
+and a client without a browser engine shows its title and prompt with an
+action that opens it in the WebUI. The request's create call returns the
+violations, so an author who meant to stay portable sees why it did not.
+
+The WebUI keeps rendering every form in its sandboxed iframe, portable or
+not; nothing in this subsection changes how the WebUI renders a form.
+
+_Observed by:_ every kit template validates as portable; a test form using
+each element, attribute and CSS property of the allowlist validates as
+portable, and adding a script element, a disallowed property or a disallowed
+selector makes it non-portable, with that violation reported.
+
 ### Who authors a custom form: a forked sub-agent
 
 ☐ Proposed (operator, 2026-11-19: "the guidance should be that custom form
@@ -868,7 +952,9 @@ request), it does not author the content itself:
 2. The fork receives the kit's reference (`feedback-kit.md`) and the
    templates.
 3. The fork writes the content directory, checks it, and creates the request.
-   To check it, the fork renders the content in a headless browser and reviews
+   It targets the portable subset
+   ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
+   and runs its validator unless the form needs more. To check the rendering, the fork renders the content in a headless browser and reviews
    the screenshots, the loop of
    [ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md).
 4. The fork returns the request id to the parent. The parent waits for the
@@ -899,7 +985,8 @@ text) needs no fork.
         │                           │  For structured types: native controls.      │
         │                           │  For custom_form (or any with contentDir):   │
         │                           │  iframe = /content/index.html                │
-        │                           │  postMessage(submit) → POST /respond         │
+        │                           │  postMessage(submit) → proposal → Commit     │
+        │                           │  (parent control) → POST /respond            │
         │                           └─────────────────────┬────────────────────────┘
         │                                                 │
         │  (SSE feedback_responded event fires; agent's    │
@@ -914,7 +1001,8 @@ text) needs no fork.
 **Delivery on the originating channel.** Creation records the request's
 origin: the channel its task arrived on, copied from the task (or given
 explicitly as `origin`). A request with neither is refused, never defaulted.
-The server then delivers the request on that channel — in full when the
+When the request is published (at creation, or after its staged content is
+uploaded; §2 below) the server delivers it on that channel — in full when the
 channel has every capability the request needs, otherwise as an announcement
 that names what is missing and links to a surface that serves the request
 (the WebUI / Agent Harbor app task page) — and records the delivery on the
@@ -992,9 +1080,11 @@ FeedbackExploration
 → 200 FeedbackResponse   (the request, carrying the stored exploration)
 ```
 
-Only an `options` request can be explored: its options are the candidate
-answers, which is what makes "the answer excludes this direction" decidable.
-Every write is checked before it is stored:
+Only an `options` request with top-level `options` can be explored: its
+options are the candidate answers, which is what makes "the answer excludes
+this direction" decidable. A request that asks `questions` cannot be explored,
+because it has no top-level options to explore; every write of an exploration
+for it is refused (`400`). Every write is checked before it is stored:
 
 - **Against the request** (`400`). Every explored answer is one of the request's
   options, answer and session ids are distinct, an `exploring` or `kept` answer
@@ -1079,9 +1169,15 @@ Content-Type: application/json
   "createdAt": "2026-05-12T10:00:00Z",
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
-  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... }
+  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
 }
 ```
+
+☐ `portable` (proposed, not built) is present when the request has a content
+directory. It reports whether the content conforms to the portable subset
+([The portable subset](#the-portable-subset-forms-that-render-without-a-browser)),
+and the first violations when it does not.
 
 `origin` and `delivery` are described in
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
@@ -1107,6 +1203,18 @@ Content-Type: <mime>
 `{path}` is path-traversal-safe (no `..`, no absolute prefixes). The
 server creates parent directories as needed. `PUT` is idempotent and
 fully replaces the file.
+
+**Content is sealed when the request is published.** A request created with
+`"staged": true` is neither delivered nor answerable until
+`POST /api/v1/tasks/{tid}/feedback/{fid}/publish`; its content can be uploaded
+and deleted only while it is staged. A request created without it is published
+at creation. Publishing records a manifest of the content (each path with its
+SHA-256, and a digest over the manifest), then delivers the request. From then
+on `PUT` and `DELETE` of its content are refused with `409`
+`feedback_content_sealed`, and the server serves only files that match the
+manifest, so content changed on disk in filesystem-direct mode is refused, not
+shown. A response records the manifest digest it answered. To change what the
+person sees, the agent withdraws the request and creates a new one.
 
 ```
 GET    /api/v1/tasks/{tid}/feedback/{fid}/content/             # 200, lists files (JSON) when Accept: application/json; otherwise serves index.html
@@ -1139,8 +1247,12 @@ so a live session with no registered structured-prompt consumer still receives
 the answer over the PTY that wraps its TUI, and the row reaches `answered` in
 the same transaction. The answer therefore arrives twice by design when the
 agent is both blocked on the row _and_ reachable on a transport: once as the
-row it is polling, and once as input in its session. Nothing requires the agent
-to consume the transport copy.
+row it is polling, and once as input in its session. The row is the answer
+the agent acts on. The session copy is a notice of that same answer, not a
+new instruction: it is framed as the answer to the request, naming the
+request's `feedbackId` and its question, so an agent that has already acted
+on the row recognises it and does nothing more. Nothing requires the agent to
+consume the session copy.
 
 ### 4. Read the response
 
@@ -1252,11 +1364,13 @@ if 'sidebar' in result['selectedOptions']:
 
 ### Both SDKs share these behaviors
 
-1. They create the request via `POST .../feedback`, capturing the id.
+1. They create the request via `POST .../feedback`, capturing the id. If
+   `contentDir` is set, they create it staged (`"staged": true`).
 2. If `contentDir` is set, they walk the directory and upload each file
    via `PUT .../content/{rel_path}` in parallel (4-way concurrency by
-   default). Filesystem-direct mode is detected via a server capability
-   probe and skips the upload.
+   default), then publish the request (`POST .../feedback/{fid}/publish`).
+   Filesystem-direct mode is detected via a server capability probe and
+   skips the upload, not the publish.
 3. They wait for the response — SSE if the SDK has an event bus
    subscription, otherwise polling at 2 s intervals.
 4. They convert the JSON response to the language-native shape (e.g.
@@ -1305,7 +1419,7 @@ durable audit trail; the database row is the index.
 ** 2026-05-12T10:00:00Z  Request fb-01HVZ6...
    Type: options
    Question: Which dashboard layout should we implement?
-   Content: .ah/feedback/{tid}/fb-01HVZ6.../
+   Content: .ah/feedback/{tid}/fb-01HVZ6.../ (manifest sha256:4c1e…)
 ** 2026-05-12T10:05:00Z  Response by user@acme.dev
    selectedOptions: [sidebar]
    Comment: Looks good, ship it.

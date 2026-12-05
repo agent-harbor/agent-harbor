@@ -249,7 +249,7 @@ impl AgentStatusArgs {
         println!();
 
         let mut event_stream = client
-            .stream_session_events(&self.session)
+            .follow_session_events(&self.session, None)
             .await
             .context("Failed to connect to event stream")?;
 
@@ -758,6 +758,9 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            // The account handoff a migration or a seed reads from the
+            // recording, not a timeline entry this listing prints.
+            SessionEvent::SessionAccountHandoff(_) => {}
             SessionEvent::AgentSessionReport(e) => {
                 let timestamp = format_timestamp(e.timestamp / 1000);
                 println!(

@@ -502,15 +502,37 @@ operator decision 2026-11-25). The front-end starts no runner itself, and the
 launcher of rules 2 and 3 below is then the daemon. The runner's lifetime is
 still independent of the daemon's: a unit of the user manager, or a double
 fork, is not the daemon's child for long. _Amendment (Agent Session
-Supervision M4 P3, 2026-11-25)._ As built (M4 P3b, 2026-11-26), the daemon's
-task executor starts the runner as its own child in the daemon's unit, the
-shape [Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
-"Implementation" describes for a daemon-forked runner; the transient unit of
-rule 1 for a daemon-started runner is not built yet, and a daemon restart
-under `KillMode=control-group` would still reach such a runner. The daemon
-passes the runner its execution epoch (`--execution-epoch`) and its
-`[supervision]` settings as arguments. _Amendment (Agent Session Supervision
-M4 P3b, 2026-11-26)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
+Supervision M4 P3, 2026-11-25)._ The daemon passes the runner its execution epoch (`--execution-epoch`) and
+its `[supervision]` settings as arguments. _Amendment (Agent Session
+Supervision M4 P3b, 2026-11-26)._ As built (M4, 2026-12-03), on Linux with a
+reachable user manager the per-user daemon's task executor starts every
+runner it launches as the transient unit of rule 1, generation 1
+(`ah-runner-<session-id>-1`: a launch adopts no predecessor), `Type=exec`
+with `Delegate=yes` and `--collect`, its output appended to the session's
+runner log in the runners directory. The environment goes through the file
+of rule 2 (`<unit>.env` in the runners directory): the unit's command is
+`ah __ah-runner-environment <file> <runner command>`, a private mode of `ah`
+that, before anything else in `main`, refuses a file that is not a regular
+file of this user readable only by it, reads it, deletes it and executes the
+runner in place under exactly its entries plus the variables the user manager
+set for the unit, so the unit's main process is the runner; a file it cannot
+take starts nothing. The launch's secrets, which a child of the daemon gets on
+an inherited descriptor, are served once on the launch-secrets socket instead,
+whose address is in the file (approved by the operator on 2026-12-03: a new decision,
+see [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)). The daemon keeps `systemd-run --wait` as its
+child to learn the runner's exit status; that watch ending by a signal (the
+daemon's own unit stopping) leaves the runner running. A stop or cancel of the
+session stops the unit through the user manager and waits until it is no
+longer active. A unit of that name that already exists is never adopted or
+stopped: the launch fails (approved by the operator on 2026-12-03: until a daemon adopts
+a runner that outlived it, deliverable 7 of the M4 plan, a relaunch of a
+session whose runner still runs is refused rather than replacing it). Without a user manager, or for a session id that
+cannot be part of a unit's name, the runner stays the daemon's child in the
+daemon's unit (the shape
+[Agent-Session-Supervision.md §5](Agent-Session-Supervision.md#5-recovery-classification-and-continuation-input)
+"Implementation" describes for a daemon-forked runner, not yet the double fork
+of rule 3), and the daemon logs why. _Amendment (Agent Session Supervision M4,
+2026-12-03)._ An `ah <agent>` started by an agent (a sub-session) and a daemon
 spawned from inside an agent's tree (issue
 `2026-11-03-a-daemon-auto-spawned-inside-an-agent-session-dies-when-that-session-ends`)
 go through the same path, so no session's command-tree supervisor adopts
@@ -1321,6 +1343,12 @@ Re-start or re-arm what you still need; do not repeat work already done.
     manager sends, so an upgrade at an idle prompt never starts a turn by
     itself. If the input line holds a restored draft (§ Safe checkpoint),
     it is sent when the person submits that line, before it.
+  - When the summary of a checkpoint upgrade still names a schedule or a
+    watcher after the items the agent re-arms by itself are omitted, it is
+    sent as soon as the first rule allows, as a recovery's is: the agent may
+    have work due before anyone prompts it. This is the one case in which an
+    upgrade at an idle prompt starts a turn. ☐ Not implemented: LU-M6 of
+    [the Live Upgrades plan](../milestones/Live-Upgrades.milestones.org).
   - For an upgrade with `--now`, which stops the agent mid-turn, it is
     delivered as a recovery's is.
   - A field the declaration has not measured for this version is read
@@ -3600,6 +3628,7 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `capture_lists_background_watchers_schedules_menus_queue_<agent>`                                  | per agent and tested version: each item class the declaration says is observable is in `session.restart.capture`; the others are `"unobservable"`                                                                                                                                                                                                                                                                               | LU-M5     |
 | `capture_is_redacted`                                                                              | a background command with a token-shaped argument and a queued prompt with a secret are `[redacted]` in the capture and the summary                                                                                                                                                                                                                                                                                             | LU-M5     |
 | `resume_summary_in_first_prompt`                                                                   | after an upgrade and after a crash recovery, the mock LLM receives the summary in the first request after the resume, under the 2 KiB / 20-item cap, with the overflow line when past it, delivered by the rules of § The resume summary (OD-17)                                                                                                                                                                                | LU-M6     |
+| `checkpoint_upgrade_sends_summary_at_once_for_a_schedule_the_agent_does_not_rearm`                 | after an `eager` upgrade at an idle prompt, a captured scheduled wakeup the declaration does not mark `rearm` makes the summary go out at once (one turn, no prompt from a person); with every captured item marked `rearm`, nothing is sent until the next prompt (OD-17)                                                                                                                                                      | LU-M6     |
 | `unplanned_restart_uses_the_last_activity_record`                                                  | after `kill -9` of the runner, the recovery's summary is built from the manifest's last activity record, marked stale                                                                                                                                                                                                                                                                                                           | LU-M6     |
 | `discrepancy_is_logged`                                                                            | a background task the agent reports ended while its keeper still runs produces `session.activity.discrepancy` and is treated as running                                                                                                                                                                                                                                                                                         | LU-M5     |
 | `declaration_version_probe_<agent>`                                                                | the shipped probe passes for every version in `tested_versions`, and fails, naming the check, for a build of the agent that breaks a declared signal (its turn-end hook disabled); a passing untested version is recorded `probed` (OD-20)                                                                                                                                                                                      | LU-M5     |
@@ -3881,7 +3910,7 @@ closes when its process exits), no `setsid`, and ConPTY instead of a PTY.
   one model turn per restart).
 - (c) (a), but sent at once when the capture names watchers or schedules.
 
-**Decided (2026-11-03):** neither option as written. What an agent does by itself after a resume must be measured per agent and version and taken into the algorithm: a release may re-arm its own watchers, and an agent stopped before the end of a turn may continue it without a prompt. § The resume summary gives the delivery rules, built on the declaration fields `resume_behavior` and `rearm` and the `resume_behavior_<agent>` measurements.
+**Decided (2026-11-03):** neither option as written. What an agent does by itself after a resume must be measured per agent and version and taken into the algorithm: a release may re-arm its own watchers, and an agent stopped before the end of a turn may continue it without a prompt. § The resume summary gives the delivery rules, built on the declaration fields `resume_behavior` and `rearm` and the `resume_behavior_<agent>` measurements. Under those rules an upgrade at an idle prompt never starts a turn by itself, except that a checkpoint upgrade whose resume summary still names a schedule or a watcher the agent does not re-arm itself sends it at once (decided 2026-12-02).
 
 ### OD-18: The PATH part of the daemon identity
 

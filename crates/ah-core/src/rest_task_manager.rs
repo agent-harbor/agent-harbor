@@ -930,6 +930,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a view only notes it.
+        ah_rest_api_contract::SessionEvent::SessionAccountHandoff(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the session's account handoff".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -1006,8 +1014,20 @@ pub fn create_task_request_for_launch(
     };
 
     // Build sandbox configuration from task launch parameters.
-    // Only include sandbox config if any sandbox-related options are specified.
-    let sandbox = if params.allow_egress().is_some()
+    //
+    // A launch that names `disabled` (the TUI's choice, or a caller that
+    // needs the host) says so as `sandbox.profile`: a task with no `sandbox`
+    // runs under the executor launcher's default profile, `local`
+    // (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags,
+    // decided 2026-12-01), so leaving it out no longer means "unsandboxed".
+    // Otherwise a sandbox config is sent only when a sandbox option is set.
+    let disabled = crate::agent_executor::DISABLED_SANDBOX_PROFILE;
+    let sandbox = if params.sandbox_profile() == Some(disabled) {
+        Some(ah_rest_api_contract::SandboxConfig {
+            profile: Some(disabled.to_string()),
+            ..ah_rest_api_contract::SandboxConfig::default()
+        })
+    } else if params.allow_egress().is_some()
         || params.allow_containers().is_some()
         || params.allow_vms().is_some()
     {
@@ -1276,8 +1296,10 @@ impl RestApiClient for ah_rest_client::RestClient {
         >,
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        // The TUI follows the session live: resume when the hub ends the
+        // stream, rather than lose the rest of its events.
         let stream = self
-            .stream_session_events(session_id)
+            .follow_session_events(session_id, None)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
         let mapped_stream = stream
@@ -1554,6 +1576,39 @@ mod tests {
             b"auto_selector=auto:https://github.com/example/repo.git\nauto_repo=https://github.com/example/repo.git\nlocal_auto=auto:/workspaces/local-repo\nspecific=sp-artifact-sha256-specific\n",
         )
         .expect("write rest task manager test result log");
+    }
+
+    /// Sandbox Profiles SBP-M3, decision B (2026-12-01): a REST task with no
+    /// `sandbox` runs under the launcher's default, `local`, so a launch that
+    /// names `disabled` must say so in the request (`sandbox.profile`), and one
+    /// that names nothing still sends no `sandbox`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_disabled_launch_names_its_profile_in_the_rest_request() {
+        let params = |profile: Option<&str>| {
+            let mut builder = TaskLaunchParams::builder()
+                .starting_point(StartingPoint::FilesystemSnapshot {
+                    snapshot_id: "auto:/workspaces/local-repo".to_string(),
+                })
+                .working_copy_mode(crate::WorkingCopyMode::InPlace)
+                .description("sandbox request".to_string())
+                .agents(vec![rest_task_manager_test_agent()])
+                .agent_type(AgentSoftware::Claude)
+                .task_id("task-sbp-m3-disabled".to_string());
+            if let Some(profile) = profile {
+                builder = builder.sandbox_profile(profile.to_string());
+            }
+            builder.build().expect("valid task launch params")
+        };
+        let disabled = create_task_request_for_launch(&params(Some("disabled")));
+        assert_eq!(
+            disabled.sandbox.as_ref().and_then(|sandbox| sandbox.profile.as_deref()),
+            Some("disabled"),
+            "{:?}",
+            disabled.sandbox
+        );
+        // Negative control: no request sends no `sandbox` (the default).
+        assert_eq!(create_task_request_for_launch(&params(None)).sandbox, None);
     }
 
     #[tokio::test]

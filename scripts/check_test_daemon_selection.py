@@ -150,9 +150,33 @@ NEXTEST_CONFIGS = {
 }
 
 
-def _env_without_selection() -> dict[str, str]:
+def _installed_ah_vars(root: Path) -> list[str]:
+    """An installed Agent Harbor's variables, which `scripts/run-test-suite.sh` unsets.
+
+    Read from `scripts/lib/ambient-ah-vars.sh` through bash, so the list has
+    one source. The guard and the cargo shim refuse a run that kept any of
+    them, so the probes below must not inherit them from the shell that runs
+    this checker (a developer's has the installed `ah`'s `AH_BIN`).
+    """
+
+    lib = root / "scripts" / "lib" / "ambient-ah-vars.sh"
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1" && printf "%s\\n" "${AH_INSTALLED_AH_VARS[@]}"', "_", str(lib)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.split()
+
+
+def _env_without_selection(root: Path) -> dict[str, str]:
+    """This process's environment as `scripts/run-test-suite.sh` leaves it:
+    without the selection, and without an installed Agent Harbor's variables."""
+
     env = dict(os.environ)
     env.pop(VAR, None)
+    for name in _installed_ah_vars(root):
+        env.pop(name, None)
     return env
 
 
@@ -235,7 +259,7 @@ def check_nextest(root: Path) -> list[str]:
     with tempfile.TemporaryDirectory() as scratch:
         nextest_env = Path(scratch) / "nextest-env"
         nextest_env.write_text("", encoding="utf-8")
-        env = _env_without_selection() | {"AH_TEST_RESOURCE_GUARD": "1", "NEXTEST_ENV": str(nextest_env)}
+        env = _env_without_selection(root) | {"AH_TEST_RESOURCE_GUARD": "1", "NEXTEST_ENV": str(nextest_env)}
         result = subprocess.run(["bash", str(guard)], env=env, capture_output=True, text=True, check=False)
         written = nextest_env.read_text(encoding="utf-8").splitlines()
     if result.returncode != 0 or f"{VAR}=1" not in written:
@@ -272,7 +296,7 @@ def _run_cargo_shim(root: Path, *arguments: str, guard: bool = True) -> str:
         fake = Path(scratch) / "cargo"
         fake.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "${AH_DEV_MODE-<unset>}"\n', encoding="utf-8")
         fake.chmod(0o755)
-        env = _env_without_selection() | {
+        env = _env_without_selection(root) | {
             "PATH": f"{scratch}{os.pathsep}{os.environ.get('PATH', '')}",
             "CARGO_HOME": scratch,
         }

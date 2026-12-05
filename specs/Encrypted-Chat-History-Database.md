@@ -121,6 +121,34 @@ that is not committed and published in its repository.
 _Approved 2026-12-01 by ZK (workstation key escrow as agenix secrets in
 infra)._
 
+### SDS-AREQ16: Chat-history and coding-session search rank by one rule, read from the index
+
+A chat-history search (`ah chat-history search`, `ChatSessionStore::search`
+and the structured search) and a coding-session search (the session index
+behind `GET /api/v1/search/sessions` and `ah search --sessions`) rank their
+hits by one rule, read from the search index rather than from decompressed
+transcripts. The filters on plaintext columns apply first, so a record they
+exclude is never decompressed. Every query word must be found by the index,
+as a word of the stemmed word table or as a quoted substring of the trigram
+table; a record missing one is not a hit. A record's score is the sum over
+the query words of its best FTS5 `bm25()`, with the title weighted 3 and a
+substring-only match at half weight; ties go to the most recently updated
+record, then the id; the score is the hit's `bm25_score`. Only the hits
+returned are decompressed, for their snippet and matched turn. The losses
+stated in [One ranking for chat-history and coding-session
+search](#one-ranking-for-chat-history-and-coding-session-search) are
+accepted. This replaces the session index's tiered rank
+(`index_rank`, `(2 × tier + phrase + ½ × event) / 8`). Rationale: verifying
+and ranking every candidate against its decompressed transcript grows with
+the candidates (seconds on 173 sessions, Fleet-Session-Archive.md §4), and
+two rankings for one index would make the same query order differently in
+`ah chat-history search` and session search. Observed: a search whose filters
+exclude a record, or whose limit leaves it out, succeeds although that
+record's payload cannot be decompressed; a record missing a query word is not
+returned; a title match ranks above the same word in a body, and a word match
+above a substring-only one; equal scores order by recency, then id.
+_Approved 2026-12-03 by ZK (one ranking for chat and coding-session search)._
+
 ---
 
 ## 1. Executive Summary & Goals
@@ -160,7 +188,7 @@ At the same time, Agent Harbor strictly separates **coding sessions**, **human-t
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Offline disk / backup compromise** (stolen laptop disk, Time Machine backup, cloud backup of `~/.local/share/agent-harbor/*.db` or `recordings/*.ahr`, leftover SQLite `-wal` / `-shm` pages) | **Yes**       | Every conversation title, snippet, turn payload, and FTS segment snapshot is `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` or `XChaCha20-Poly1305`), and `.ahr` Brotli archives are sealed in an `AHRE` v1 AEAD envelope using keys derived from a 256-bit Master Key.                                                                                                                                                                                |
 | **Plaintext leakage via SQLite FTS5 tables** (standard SQLite `USING fts5(...)` writes unencrypted inverted token lists to disk)                                                                | **Yes**       | Unencrypted SQLite `fts5` tables are **prohibited** for chat and coding payloads. On-disk token filtering uses an **HMAC-SHA-256 blind index** keyed with an HKDF subkey (`K_idx`), and full BM25/phrase ranking uses encrypted segment snapshots decrypted only in daemon RAM.                                                                                                                                                                                              |
-| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                                           |
+| **Cross-row ciphertext swapping / tampering** (attacker swaps encrypted blobs between session rows or modifies `origin` / `session_kind` metadata in SQLite)                                    | **Yes**       | Every AEAD seal binds canonical metadata (`session_id`, `origin`, `session_kind`, `provider`, `schema_version`) into the AEAD Additional Authenticated Data (AAD, §3.1) and derives a per-session DEK via HKDF salted with `session_id`.                                                                                                                                                                                                                                     |
 | **Multi-key / invisible salamander attacks**                                                                                                                                                    | **Yes**       | Reuses `ah_vault_crypto::aead::{seal, open}`, which prepends a 32-byte HKDF key-commitment tag (`INFO_COMMIT = "AH/vault/commit/v1"`) verified in constant time before AEAD decryption.                                                                                                                                                                                                                                                                                      |
 | **Compromised post-unlock process memory scraping**                                                                                                                                             | **Mitigated** | Master keys, subkeys, and per-session DEKs are wrapped in `ah_vault_crypto::SymmetricKey` (`Zeroize` + `ZeroizeOnDrop`), wiping key bytes immediately on drop or daemon lock.                                                                                                                                                                                                                                                                                                |
 | **Frequency / co-occurrence analysis on the blind index** (attacker with full read access to the SQLite file observes how many conversations share an opaque 128-bit blind token)               | **Bounded**   | Tokens are keyed HMAC-SHA-256 (never unkeyed SHA-256), stop-words are stripped, per-session token sets are deduplicated (hiding within-document term frequency), and secrets are excluded from blind-index tokenization: `sk-…`, `sk-ant-…`, `xai-…` keys, JWTs and PEM blocks are blanked from the text before it is split (`ah_domain_types::secret_patterns`, shared with response masking), and remaining hex/base64 blobs and prefixed tokens are dropped word by word. |
@@ -540,10 +568,17 @@ Plaintext JSON (ChatConversationPayload)
   │
   ▼  3. Seal with ah_vault_crypto::aead::seal(alg, &K_conv, inner_frame, aad)
   │     - alg: AeadAlg::Aes256Gcm (0x02) or AeadAlg::XChaCha20Poly1305 (0x01)
-  │     - aad: "AH/chat-history/blob/v1|{session_id}|{origin_kind}|{provider}|{schema_version}"
+  │     - aad: "AH/chat-history/blob/v2|{session_id}|{origin_kind}|{session_kind}|{provider}|{schema_version}"
   │
   ▼  4. Resulting on-disk blob (`AV\x01` + alg + nonce + 32B key-commit + ciphertext + 16B Poly1305/GCM tag)
 ```
+
+The AAD binds `session_kind`, so a row whose `session_kind` column was changed
+without the key fails authentication when its summary or payload is opened. The
+summary (`encrypted_summary_blob`) is sealed with the same AAD under its own
+role in place of `blob`. A row sealed under `v1` is opened with the `v1` AAD
+and re-sealed under `v2` on its next write.
+☐ Not implemented: [the AAD does not bind `session_kind`](../issues/2026-11-30-the-chat-history-threat-model-says-the-aad-defends-session-kind-tampering-but-the-aad-does-not-bind-session-kind.org).
 
 **Decompression Bomb Defense:**
 On `decrypt_and_decompress_payload`:
@@ -1487,7 +1522,7 @@ ends with the `error` (the first line of it), not with the retry time
 
 - **`GET /api/v1/chat-history/facets`:**
   - Returns `{ providers: [{value, count}], accounts: [{value, provider, count}], profiles: [{value, provider, count}], models: [{value, count}] }`, every list ordered by descending count and then by value. It carries no titles, snippets or turn content.
-  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
+  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind`, `session_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
   - Like every other endpoint, it opens the store with the master key from `AppState::chat_history_keys` and answers `503` `history-unavailable` when that key cannot be loaded; neither the routing-column counts nor the cached models are served without it.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
@@ -1623,6 +1658,82 @@ PostgreSQL blind index needs that store's search design, which this section
 does not invent. Decided 2026-12-01 (fsa-mgr, relaying the operator): it is
 out of SDS30's scope and waits for FSA12's per-tenant PostgreSQL search over
 `pg_trgm`; SDS30 removes the SQLite side.
+
+#### One ranking for chat-history and coding-session search
+
+Serves: SDS-AREQ16 (_Approved 2026-12-03 by ZK (one ranking for chat and
+coding-session search)._). Cited by the session index's ranking (§ "Search
+ranks from the index" below, and Fleet-Session-Archive.md §4 "Ranking"), which
+it replaces. Before it, the FTS5 store found a chat-history search's
+candidates from the index and then decompressed every candidate to verify and
+rank it with BM25 over its words (`rank_decrypted_candidates`), the ranker the
+blind index needed; the session index ranked by tiers of text classes.
+
+- **Filters first.** The kind, origin, provider and profile filters of
+  `ChatSessionStore::search`, and the column filters of the structured search
+  (kind, provider, account, profile, origin, the update window), apply to the
+  plaintext columns of `chat_sessions` in `history.sqlite`, so a record they
+  exclude is never decompressed. The structured search's content filters
+  (`model`, `has`) need the record: the records are read in rank order and
+  only until `limit` pass them.
+- **Verification by the index.** Each query word (`tokenize_words`: two or
+  more characters, stop words and high-entropy strings dropped) must be found
+  in the record: as a word of the stemmed word table (`history_words`, a
+  quoted term, so `porter` stems it), else (with `full-trigrams`, three or
+  more characters) as an exact substring, a quoted term of the `trigram` table
+  (`history_subs`), which FTS5 matches as a contiguous run
+  (<https://www.sqlite.org/fts5.html#the_trigram_tokenizer>). A record missing
+  a word is not a hit. A query with no such word (stop words or one-letter
+  words only) must be a substring of the record as a whole. Without
+  `full-trigrams` a substring-only word finds nothing.
+- **Score.** For each word, the record's best FTS5 `bm25()` over its
+  segments (<https://www.sqlite.org/fts5.html#the_bm25_function>), negated so
+  that higher is better, with the title column weighted 3 (the weight the
+  decrypted ranker gave a title): the word table's, else the trigram table's
+  at half weight (`fts_segments::best_scores`, `TITLE_BM25_WEIGHT`,
+  `SUBSTRING_SCORE_WEIGHT`). The record's score is the sum over the words
+  (`Fts5HistoryStore::index_scores`). Ties go to the most recently updated
+  record, then the id (`chat_history::order_index_ranked`).
+  `ChatSearchHit::bm25_score` carries the score: still BM25, now FTS5's over
+  the index's statistics rather than over the candidate set, so its values
+  change.
+- **Details for the hits returned only.** The `limit` hits returned are
+  decompressed for their snippet and matched turn
+  (`chat_history::index_search_hit`): the first turn holding the whole query,
+  else the first holding every word, else the first holding any word; with
+  none (the words are in the title only, or only a stemmed form matched) the
+  session's preview. Unlike the decrypted ranker, a word in the title does
+  not make a turn without it the match.
+- **What changes, accepted.** Occurrence counts within a record and the
+  candidate set's document frequencies no longer rank (FTS5's `bm25()` uses
+  the segments' statistics); a word that a turn holds only across a segment
+  boundary is not verified; the phrase-in-title bonus of the decrypted ranker
+  is gone; a stemmed match is a hit (`pelicans` finds `pelican`).
+- **Unchanged.** The SDS8 store (in-memory databases, `daemon.sqlite`) keeps
+  the decrypted ranking, so `tests/sds3_chat_session_seam.rs` compares the two
+  stores' hit sets, not their scores or order.
+- **Coding sessions** (the session index, `SessionIndexStore`): moving them to
+  this rule is the next step of SDS30. Two points went back to the operator on
+  2026-12-03 before it is built: how the created-first preference of
+  Fleet-Session-Archive.md §4 and the tier of a federated hit
+  (Federated-Session-Search.md, "Ordering across sources") are kept, and how
+  the PostgreSQL session index, which has no `bm25()`, scores.
+- **The PostgreSQL chat-history store** (`PgContentStore`, FSA12) has no
+  index of its own: it applies the same rule over the records the reader may
+  see, in an in-memory FTS5 index of them, one row per session, with the
+  segment tables' tokenizers and weights
+  (`chat_history::rank_by_index_rule_in_memory`). It still reads those
+  records to build that index; only the statistics `bm25()` reads differ
+  from the SQLite store's. FHA-M3's `tests/history_store_conformance.rs`
+  requires the two backends to return the same chat hits in the same order,
+  which this keeps.
+- **Tests.** `tests/sds30_ranking_from_index.rs`: the filters apply before a
+  record is decompressed; only the hits returned are decompressed; a record
+  missing a word is not a hit; a title match ranks above a body match, a word
+  match above a substring-only one; without `full-trigrams` a substring-only
+  word finds nothing; ties order by recency, then id. "Not decompressed" is
+  observed by overwriting a record's payload frame with bytes that do not
+  decompress.
 
 ### ☐ Page-level encryption of the history database (SDS2, SDS3)
 

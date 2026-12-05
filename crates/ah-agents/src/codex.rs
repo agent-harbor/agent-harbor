@@ -2395,6 +2395,11 @@ impl AgentExecutor for CodexAgent {
     }
 
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        // Department SaaS Connectors M7f, as in the trait's default `exec`.
+        crate::request_capture::refuse_unwrapped_exec_with_department_shield_patterns(
+            crate::request_capture::process_env,
+        )
+        .map_err(AgentError::ConfigurationError)?;
         let supervise_completion = should_supervise_codex_exec_completion(&config);
         let fallback_home = config.home_dir.clone();
         let mut cmd = self.prepare_launch(config).await?;
@@ -3589,6 +3594,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3656,6 +3662,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5493,6 +5500,7 @@ exit 17
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
