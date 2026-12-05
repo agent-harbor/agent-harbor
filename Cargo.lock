@@ -13723,6 +13723,7 @@ dependencies = [
  "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-usage",
