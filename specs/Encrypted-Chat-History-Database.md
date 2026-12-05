@@ -3751,20 +3751,17 @@ Closing it (an AppContainer or restricted-token launch; see the issue below)
 is separate, still-open work.
 
 **Observation.** This decision does not close the gap above; the issue it is
-recorded in stays open. It also does not, by itself, change the conversion
-path a release daemon runs once keying is on
-(`Database::open_daemon_database`, decision 3b): an unused plaintext
-`daemon.sqlite` is converted to encrypted at the daemon's next start, with no
-escrow or backup step of its own, the same path Linux has run since
-2026-11-30. SDS30 is building the gate that path needs before it runs against
-real, already-deployed installs (an escrow check outside the directory,
-backup verification, a progress log) — the one-way door a prior incident
-went through on the hub (53 minutes down, no rollback) was exactly this
-conversion, unguarded. Until SDS30's gated conversion has landed, a new
-`daemon.sqlite` may start keyed, but an existing plaintext one must stay as
-it is; this Windows switch is built and tested (`sds3-win-keying`, eli-pc,
-2026-12-01) but is not promoted past `agents` before SDS30's gate lands, or
-together with it, never before.
+recorded in stays open. It also converts nothing at start. Since SDS30
+(`89fd6433c2`), a release daemon's start opens an existing plaintext
+`daemon.sqlite` as it is and logs why (`Database::open_daemon_database`,
+`DaemonDatabaseKeying::LeftPlaintext`; SDS-AREQ14), on Windows as on Linux;
+only a new `daemon.sqlite` is created keyed. An existing plaintext file is
+converted only by the gated, operator-run `ah server encrypt-database` (an
+escrow check outside the directory, backup verification, a progress log):
+the gate a prior incident showed was needed, when the hub's unguarded
+conversion at start took it down for 53 minutes with no rollback. This
+Windows switch was built and tested on eli-pc (`sds3-win-keying`,
+2026-12-01) and landed on `agents` after SDS30's gate, on 2026-12-06.
 
 _Approved 2026-12-01 by ZK (switch Windows release keying on now; the
 Credential Manager reach stays open)._
