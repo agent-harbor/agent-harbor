@@ -1845,6 +1845,14 @@ filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# The T0 withdrawal reproductions follow a transcript, then wait out the
+# watcher's 5 s successor-proof grace before it fails closed: about 20 s of
+# deliberate waiting on top of the recorder's start, which the default 60 s
+# leaves too little room for on a loaded host.
+filter = 'package(ah-cli) & binary(runner_prepare_upgrade_lu_m6) & test(/ni_t0_/)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # LU-M6's prepare-upgrade reproductions launch `--passthrough` and open their
 # own `nix::pty::openpty` pair.
 filter = 'package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)'
