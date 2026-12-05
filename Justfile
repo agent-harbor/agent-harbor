@@ -1299,6 +1299,24 @@ test-nsp10-plain-ami-fallback *args:
       bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cli -j 1 --test nsp10_plain_ami_fallback "${@:1}"' \
       "$env_file" "$@"
 
+# AWP2 (AWC-AREQ5 L2): the guest's own dead-man
+# (crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs). A contract launch of the
+# plain base image against the recording EC2 endpoint; its user data, booted
+# unchanged on two local QEMU/KVM VMs of the pinned plain base image, powers
+# each off at its own deadline with no client present. About eight minutes.
+# Needs /dev/kvm, QEMU, cloud-localds and the cloud image, as
+# test-nsp10-plain-ami-fallback.
+[positional-arguments]
+test-awp2-dead-man *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    env_file="$(mktemp)"
+    trap 'rm -f "$env_file"' EXIT
+    export -p | grep -v -e ' LD_PRELOAD=' >"$env_file"
+    systemd-run --user --pipe --wait --quiet --collect --working-directory="{{root-dir}}" \
+      bash -c '. "$0"; unset LD_PRELOAD; export AH_NSP7_VM_GATE=1; exec just test-rust-package-focused ah-cloud-vm --test aws_awp2_dead_man "${@:1}"' \
+      "$env_file" "$@"
+
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
 # Runs the whole story on real components — a real server, two real per-user

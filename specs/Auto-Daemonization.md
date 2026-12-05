@@ -1726,6 +1726,36 @@ reconnect, so it decides in this order:
    `running` here, as it does when its origin goes away while this
    server runs.
 
+   Step 1 judges only what a previous run left (G7, 2026-12-04):
+   - A row that started after this start's reconciliation began is left
+     `running`. It is a session launched while the daemon was starting,
+     not one a previous daemon left.
+   - A row whose agent process lives (`pid_agent` names a live process
+     that started no earlier than 120 s before the row) is left
+     `running`, as one whose runner lives is.
+   - No end it writes precedes the row's start. The store writes the
+     row's start in place of any earlier end, whoever publishes it.
+   - Before judging, it undoes what an earlier start got wrong. An
+     `interrupted` row whose end precedes its start becomes `running` with
+     no end, and is judged again. An `interrupted` row whose runner or
+     agent lives becomes `running` with no end.
+   - The sessions it interrupts are marked in their recordings as the
+     start's own interruption, before the daemon accepts a recorder: the
+     `daemon_restart_stopped` orchestration event, then `interrupted`. A
+     session with no recording yet gets one holding these two events.
+     A session whose recording records its agent's exit or a terminal
+     status is left unmarked. So a recorder that registers later for any
+     session step 1 interrupted adopts it by step 3.
+
+   _Amended 2026-12-04 (G7, issue
+   `2026-12-04-the-start-up-reconciliation-interrupts-a-session-started-after-it-began`):
+   on high-mem-server the reconciliation began at 09:19:19Z and
+   interrupted a session started at 09:19:57Z, writing an end before its
+   start. The session had no runner reference, recording or agent pid
+   yet, so nothing spared it. Step 1 wrote no mark, so its returning
+   recorder could not revive it, and it read `interrupted` while its
+   agent ran on._
+
    _Amended 2026-11-27 (operator decision of 2026-11-26, relayed by
    agent-upgrades: "KEEP live direct sessions running across a hub
    restart ('Keep them running'). A hub restart no longer stops them;

@@ -7,8 +7,9 @@
  * never a microphone): a call in progress with the assistant's finding and a
  * decision, connecting, each of Voice-Channel.md's other states (you're
  * speaking, thinking, speaking, interrupted, reconnecting, error), the timings
- * shown, a muted microphone, ended by a hang-up, a hang-up that failed, and
- * the call bar.
+ * shown, a muted microphone, ended by a hang-up, a hang-up that failed, the
+ * verdict after the call (being written, to confirm, low confidence, recorded
+ * as decided; WCALL-AREQ5), and the call bar.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -117,6 +118,62 @@ export const WithTimings: Story = {
 /** The microphone muted: its state is always shown. */
 export const MicrophoneMuted: Story = {
   render: () => panel({}, { microphone: 'muted' }),
+};
+
+const ENDED = { event: 'ended', reason: 'user_requested' } as const;
+const VERDICT_TEXT =
+  'The question: retry the fes-m13 landing, or hold the branch?\n\nThe decision: hold the branch until the upload test is fixed.\nThe reason: it failed the same way twice.\nFollow-up: the session files the test fix.';
+
+/** After the call (WCALL-AREQ5): the verdict being written. */
+export const VerdictWriting: Story = {
+  render: () => panel({ events: [...STORY_CALL_EVENTS, ENDED] }),
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByTestId('call-verdict-writing')).toHaveTextContent(
+      'Writing the verdict…',
+    );
+  },
+};
+
+/** The verdict to review: Confirm hands it to the Manager, Edit confirms an edited text, Discard relays nothing. */
+export const VerdictToConfirm: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'to_confirm', text: VERDICT_TEXT, confidence: 'medium' },
+      ],
+    }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByTestId('call-verdict-text')).toHaveTextContent('hold the branch');
+    await userEvent.click(canvas.getByTestId('call-verdict-confirm'));
+    await expect(await canvas.findByTestId('call-verdict-state')).toHaveTextContent('Confirmed');
+  },
+};
+
+/** A low confidence is shown first, and marked. */
+export const VerdictLowConfidence: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'to_confirm', text: VERDICT_TEXT, confidence: 'low' },
+      ],
+    }),
+};
+
+/** A decision the user delegated: recorded as decided, without Confirm. */
+export const VerdictRecordedAsDecided: Story = {
+  render: () =>
+    panel({
+      events: [
+        ...STORY_CALL_EVENTS,
+        ENDED,
+        { event: 'verdict', n: 1, state: 'delegated', text: VERDICT_TEXT },
+      ],
+    }),
 };
 
 /** Hang up: the call ends, and the panel says why. */

@@ -80,7 +80,7 @@
 * Durable record (2026-12-05)
 
   A single-user server now records each deletion in =session_deletions=
-  (migration =20261205000200=, an unserved tenant table: no hosted login
+  (migration =20261205000300=, an unserved tenant table: no hosted login
   holds authority on it), in the transaction that deletes the session's row
   and its stored events, and reads the table back when it starts. The
   server consults it where it consulted the recordings marker
