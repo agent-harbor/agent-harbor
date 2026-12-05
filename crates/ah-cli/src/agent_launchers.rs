@@ -3687,8 +3687,31 @@ impl AgentLaunch {
         // `ah claude ... -- --dangerously-skip-permissions`), disable Agent
         // Harbor's own sandbox as well while still forwarding the flag to the
         // third-party agent.
-        if self.common.disables_native_sandbox(agent, &self.extra_args) {
-            self.common.no_sandbox = true;
+        //
+        // The sandbox is resolved HERE, first, so `--print-sandbox-spec`
+        // answers before anything else and a refused selection costs
+        // nothing; the launch below runs under this spec
+        // (`crate::sandbox_selection`). An explicit selection of another
+        // profile beside a bypass flag is refused, not silently overridden.
+        {
+            let implied = self.common.implied_sandbox_selections(agent, &self.extra_args);
+            let config =
+                crate::sandbox_selection::load_effective_config(self.common.cwd.as_deref())?;
+            let resolved = crate::sandbox_selection::resolve_invocation(
+                crate::sandbox_selection::SandboxInvocation {
+                    selection: &self.common.sandbox_selection,
+                    overrides: &self.common.sandbox_overrides,
+                    extra: &implied,
+                    extra_overrides: &[],
+                    default_profile: crate::sandbox_selection::DEFAULT_PROFILE,
+                },
+                &config,
+                &crate::sandbox_selection::process_env,
+            )?;
+            if self.common.sandbox_selection.print_sandbox_spec {
+                return crate::sandbox_selection::print_spec(&resolved.spec);
+            }
+            self.common.resolved_sandbox = Some(resolved);
         }
         // `ah session new --seed-from`: refused, and preflighted, before the
         // empty-start and server decisions below and before anything is
@@ -3739,16 +3762,13 @@ impl AgentLaunch {
             return crate::supervised_cli_launch::run(self).await;
         }
         let server_target = self.common.server_target();
-        // A launcher turns this machine's own sandbox on by default (it is
-        // not opt-in as for `ah agent start`). That default protects a local
-        // agent run and is not a request about another machine: the session
-        // runs under the executor's own isolation, as one `ah agent start
-        // --server` creates. Isolation the caller asked for explicitly
-        // (`--allow-network`, `--sandbox-type vm`, …) is still sent, and
-        // refused by the Direct API dispatch while it cannot be forwarded.
-        if server_target.is_some() {
-            self.common.no_sandbox = true;
-        }
+        // Every launch resolves this machine's `local` profile by default.
+        // That default protects a local agent run and is not a request about
+        // another machine: the session runs under the executor's own
+        // isolation, as one `ah agent start --server` creates. Isolation the
+        // caller asked for explicitly (`--allow-network`, `--sandbox-profile
+        // vm`, …) is still sent, and refused by the Direct API dispatch while
+        // it cannot be forwarded (`AgentStartArgs::sandbox_explicitly_requested`).
         if json && server_target.is_some() {
             self.common.output_format = ah_domain_types::OutputFormat::Json;
         }
@@ -3789,10 +3809,16 @@ impl AgentLaunch {
                 &ah_executor_features::manifest::RequestedCapabilities {
                     working_copy: Some(self.common.working_copy),
                     operating_system: None,
-                    // `--sandbox-type` is only a request when the sandbox is
-                    // on; `--no-sandbox` asks the executor for nothing.
-                    sandbox_profile: (!self.common.no_sandbox)
-                        .then(|| self.common.sandbox_type.clone()),
+                    // The resolved spec's kind (the capability vocabulary
+                    // names kinds); `--no-sandbox` asks the executor for
+                    // nothing, and neither does a launch with a server target,
+                    // whose isolation is the executor's own.
+                    sandbox_profile: self
+                        .common
+                        .resolved_sandbox
+                        .as_ref()
+                        .filter(|resolved| resolved.sandboxed() && server_target.is_none())
+                        .map(|resolved| resolved.kind().as_str().to_string()),
                 },
             )
             .await?;
@@ -4435,8 +4461,12 @@ impl AgentLaunch {
             agent,
             crate::agent::start::guest_network_for(
                 crate::agent::start::ExecutionTarget::resolve(
-                    !self.common.no_sandbox,
-                    &self.common.sandbox_type,
+                    self.common
+                        .resolved_sandbox
+                        .as_ref()
+                        .map_or(ah_domain_types::sandbox::SandboxKind::Disabled, |r| {
+                            r.kind()
+                        }),
                 ),
                 &self.common.vm_orchestrator,
             )

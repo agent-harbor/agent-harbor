@@ -230,11 +230,11 @@
       description: Vitest: urgent and call-request content and buttons; no capture before Answer; focus not taken from a text field; the shortcuts from a focused input; the alertdialog role and its live announcement; the timeout (=ring-toast.test.tsx=, =rings.test.ts=, =api-services.test.ts=, =voice-rings.test.ts=, =app-shell-rings.test.tsx=)
       status: passing
     - test_name: vcp_1c_two_tabs_one_answer
-      description: Playwright, two pages of one browser context and one of another, against the hub with a staged ring: all three ring, one tone plays, Answer in one removes the others within 1 s, a second Answer reads "Answered on …", getUserMedia called once in total
-      status: pending
+      description: Playwright, two pages of one browser context and one of another, against the hub and the call engine with an urgent call (=webui/e2e-tests/voice-calls/test_ring_across_tabs.spec.ts=): all three ring; of the first browser's two tabs exactly one plays the tone; Answer in one ends the ring on the other two within 1 s ("Answered on …"); getUserMedia called once in total, by the tab that answered
+      status: passing
     - test_name: vcp_1c_denied_microphone
-      description: Playwright, microphone permission denied: Answer offers Text me instead and the help link; the call is not answered
-      status: pending
+      description: Playwright, microphone permission denied (=test_ring_across_tabs.spec.ts=): Answer leaves the ring ringing with "The microphone is blocked", the help link and Text me instead; the hub still lists the ring, unanswered
+      status: passing
 
 ** VCP-M1d: The in-call panel and the call bar
    :PROPERTIES:

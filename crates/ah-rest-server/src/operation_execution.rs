@@ -793,7 +793,7 @@ pub fn build_command(
         Some(wrap) => {
             let mut wrapped = vec![
                 "sandbox".to_string(),
-                "--type".to_string(),
+                "--sandbox-profile".to_string(),
                 wrap.sandbox_type.clone(),
             ];
             wrapped.extend(wrap.flags.iter().cloned());
@@ -1384,7 +1384,11 @@ mod tests {
         let separator = command.args.iter().position(|arg| arg == "--").unwrap();
         assert_eq!(
             &command.args[..3],
-            &["sandbox".to_string(), "--type".into(), "local".into()]
+            &[
+                "sandbox".to_string(),
+                "--sandbox-profile".into(),
+                "local".into()
+            ]
         );
         assert!(command.args[..separator].contains(&"--allow-network".to_string()));
         assert!(command.args[..separator].contains(&"--command-status-file".to_string()));

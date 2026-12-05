@@ -129,6 +129,13 @@ impl AhAgentStartStarter {
             &self.acp_command_for(session),
             "--acp-stdio",
             "--non-interactive",
+            // The host runs unsandboxed (notes/manager-acp-host-launch.md: "no
+            // sandbox"); `ah agent start` defaults to the `local` sandbox
+            // profile since Sandbox Profiles SBP-M3, and a launch that needs
+            // the host names `disabled` explicitly (decided 2026-12-01,
+            // `specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared
+            // Flags), so it is said here.
+            "--no-sandbox",
             "--working-copy",
             "in-place",
             "--cwd",
@@ -803,6 +810,7 @@ mod tests {
                 "claude-code-acp",
                 "--acp-stdio",
                 "--non-interactive",
+                "--no-sandbox",
                 "--working-copy",
                 "in-place",
                 "--cwd",

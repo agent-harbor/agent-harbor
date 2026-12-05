@@ -1231,6 +1231,11 @@ Notes:
   **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
 
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - Omitted, the task's agents run under the launcher's default sandbox profile, `local`, resolved on the executor as `ah agent start` and the direct launchers resolve it ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](../CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)). Before 2026-12-01 an omitted `sandbox` ran them unsandboxed.
+  - `profile`: `"disabled"` runs the task's agents without a sandbox (the launcher gets `--no-sandbox` and none of the sandbox flags the other keys become); a task whose agents need the host says so here. Another profile name is not forwarded to the launch yet. A `sandbox` that names `"disabled"` together with any other key (`mode`, `allow-network`, `rw-paths`, `limits`, `sudo`, …), or beside a top-level `sudo` (which the server would fold into `sandbox.sudo`), is refused with `400` naming each conflicting key, since none of them can apply to an unsandboxed launch; `POST /api/v1/sessions` refuses it the same way. The check reads the request as the caller sent it, before the server folds a top-level `sudo` or its host defaults into the sandbox. Until 2026-12-02 such keys were accepted and dropped.
+
+    _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
+
   - `mode`: Sandbox operating mode
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
     - `"static"`: Read-only with blacklists, no interactive gating
@@ -3024,16 +3029,23 @@ and `project_id` query filters.
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
   in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
-  `.command`). A server lists `security_approval` items: one for each
-  sudo or egress request its sudo and domain approval bridges hold parked
-  for a person (the same requests `GET /sessions/{id}/sudo-approvals` and
-  `…/domain-approvals` list), on a session the caller's inbox scopes in,
-  since the request was parked; a request leaves when it is decided or
-  times out. A park and a decision wake the inbox stream. Only a request a
-  broker parks on the bridge's registry is listed, as for those list
-  routes: the launch path registers a sudo registry for a session that
-  arms the broker, but no broker parks on it yet, and no domain registry is
-  registered, so in practice nothing is listed until that wiring is built.
+  `.command`). A server lists a `security_approval` item for each sudo or
+  egress request parked for a person on a session the caller's inbox scopes
+  in, since the request was parked, beside the session's own wait:
+  - a request a launcher's broker parked, which reaches every server that
+    holds the session's timeline as an `approval_required` event of
+    `category` `sudo` or `egress` (`request` `sudo:<id>` or `egress:<id>`,
+    `summary` the command, or the domain and port) and leaves at its
+    `session_activity_observation` named `ah.gate.decided`, or when the
+    launcher's execution ends (the session stops, is interrupted or ends, or
+    a later execution starts)
+    ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport));
+  - a request a broker in the server's own process parked on its sudo or
+    domain approval bridge (the requests `GET /sessions/{id}/sudo-approvals`
+    and `…/domain-approvals` list), which leaves when it is decided or times
+    out.
+
+  A park and a decision wake the inbox stream.
   A server lists `areq_approval` items too: one for each AREQ in its
   ledger's `proposed` stage, on the Manager session behind it (the session
   that answered the proposal's conversation last, its `currentSessionId`,
@@ -3065,6 +3077,7 @@ and `project_id` query filters.
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -10010,6 +10023,39 @@ Neither response carries a header, a credential value or the self-test's canary.
   `timeoutSecs`; `409` when no table is configured or a self-test is already
   running; `422` when the table cannot export (validation error or missing
   credential variable).
+
+#### Session Telemetry Ingest
+
+Where a process inside a session's local sandbox (the request-capture wrapper)
+sends the telemetry it cannot export to the collector itself
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "Exporter Lifecycle", "Telemetry from inside a sandbox"). The session reaches it
+on the daemon's session listener, as `AH_TELEMETRY_RELAY`. The routes are
+OTLP/HTTP itself ([OTLP/HTTP](https://opentelemetry.io/docs/specs/otlp/#otlphttp)),
+so an OTLP exporter only points its endpoint here:
+
+- `POST /api/v1/telemetry/otel/ingest/v1/traces` (`ExportTraceServiceRequest`)
+- `POST /api/v1/telemetry/otel/ingest/v1/metrics` (`ExportMetricsServiceRequest`)
+
+The body is binary protobuf (`Content-Type: application/x-protobuf`), at most 16
+MiB. The only credential is the session's capability token
+(`Authorization: AhSessionToken <token>`), of a session that exists, ended or
+not. Any other credential, and none, is `401`, on the session listener and on the
+main port. A single-user daemon only. The daemon exports what it receives to the
+token's session's own collector, and to nothing else. It re-applies that
+session's content policy and shield, sets every span's `ah.session_id` to the
+token's session, and keeps the trace context. Answers:
+
+- `200` with the OTLP response message: queued for export;
+- `200` with a partial success rejecting every item: the session's configuration
+  exports no telemetry;
+- `400`: the body is not the signal's OTLP message;
+- `413`: the body is too large;
+- `415`: another media type (OTLP/JSON is not accepted);
+- `503`: the session's configuration cannot be resolved, or its exporter cannot
+  start.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 #### Inbound Email
 

@@ -237,20 +237,17 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub acp: bool,
 
-    /// Disable the sandbox (sandbox is enabled by default).
-    ///
-    /// Without sandbox, the agent runs directly on the host with full access
-    /// to the filesystem and network. Use with caution.
-    #[arg(long)]
-    pub no_sandbox: bool,
+    /// The sandbox selection flags every launching command shares
+    /// (`crate::sandbox_selection`): with no selection the launch runs under
+    /// the built-in `local` profile; `--no-sandbox` runs the agent directly on
+    /// the host with full access to the filesystem and network.
+    #[command(flatten)]
+    pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
 
-    /// Sandbox type when sandbox is enabled
-    #[arg(long, default_value = "local")]
-    pub sandbox_type: String,
-
-    /// Allow network access in sandbox
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_network: Option<bool>,
+    /// The sandbox override flags every launching command shares (`--mode`,
+    /// `--allow-network`, `--mount-rw`, `--blacklist`, `--pids-max`, …).
+    #[command(flatten)]
+    pub sandbox_overrides: crate::sandbox_selection::SandboxOverrideArgs,
 
     /// SDS7: grant this session a sensitive data source (repeatable), as
     /// `ah agent start --data-source` does: `browser-profile:<name>`,
@@ -261,18 +258,6 @@ pub struct CommonAgentFlags {
     /// § "From inside a sandbox").
     #[arg(long = "data-source", value_name = "SOURCE")]
     pub data_sources: Vec<String>,
-
-    /// Allow container access in sandbox
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_containers: Option<bool>,
-
-    /// Allow VM workloads in sandbox
-    #[arg(long = "allow-vms", value_parser = crate::agent::start::parse_bool)]
-    pub allow_vms: Option<bool>,
-
-    /// Allow KVM access in sandbox
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_kvm: Option<bool>,
 
     /// Path to MCP configuration file (JSON format)
     #[arg(long = "mcp-config", value_name = "PATH")]
@@ -467,28 +452,11 @@ pub struct CommonAgentFlags {
     )]
     pub allowed_tools: Option<crate::agent::start::AllowedToolsArg>,
 
-    /// The sandbox posture (`ah agent start --sandbox-mode`). Hidden: the
-    /// REST server's launch surface for a task's `sandbox.mode`, which a
-    /// launcher otherwise always ran in the dynamic posture.
-    #[arg(long = "sandbox-mode", value_enum, hide = true)]
-    pub sandbox_mode: Option<crate::sandbox::SandboxModeArg>,
-
-    /// Additional writable paths bound into the sandbox (`ah agent start
-    /// --mount-rw`). Hidden: the REST server's launch surface for a task's
-    /// `sandbox.rw-paths`.
-    #[arg(long = "mount-rw", value_name = "PATH", hide = true)]
-    pub mount_rw: Vec<std::path::PathBuf>,
-
     /// Mount the workspace read-only in the sandbox (`ah agent start
     /// --read-only-workspace`). Hidden: the REST server's launch surface for
     /// a task's `sandbox.read-only-workspace`.
     #[arg(long = "read-only-workspace", hide = true)]
     pub read_only_workspace: bool,
-
-    /// Paths hidden in the sandbox (`ah agent start --blacklist`). Hidden: the
-    /// REST server's launch surface for a task's `sandbox.blacklist-paths`.
-    #[arg(long = "blacklist", value_name = "PATH", hide = true)]
-    pub blacklist: Vec<std::path::PathBuf>,
 
     /// Paths bound read-only in the sandbox (`ah agent start --mount-ro`).
     /// Hidden: the REST server's launch surface for a task's
@@ -790,6 +758,12 @@ pub struct CommonAgentFlags {
     // automatically disables Agent Harbor's sandbox (`--no-sandbox`).
     #[command(flatten)]
     pub native_bypass: NativeSandboxBypassFlags,
+
+    /// The spec the launcher resolved for this invocation before anything else
+    /// (`AgentLaunch::run`); [`Self::into_agent_start_args`] hands it to the
+    /// launch, which then does not resolve again.
+    #[arg(skip)]
+    pub resolved_sandbox: Option<crate::sandbox_selection::ResolvedSandbox>,
 }
 
 // Note: Intentionally uses `//` rather than `///` on the struct so Clap does
@@ -1007,17 +981,11 @@ impl CommonAgentFlags {
     /// The server this launch creates its session on, if any: the Direct API
     /// base URL (`--api-base-url` / `AH_API_BASE_URL`, which wins, as for
     /// `ah agent start`), else `--server` (Self-Hosted-Fleet M14). `None`:
-    /// the session runs on this machine.
+    /// the session runs on this machine. The recorded launch of a session
+    /// does not read the ambient base URL ([`launch_server_target`]).
     #[must_use]
     pub fn server_target(&self) -> Option<String> {
-        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
-            .or_else(|| {
-                self.server
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|server| !server.is_empty())
-                    .map(str::to_string)
-            })
+        launch_server_target(self.no_record, self.server.as_deref())
     }
 
     /// The REST target of this launch's server-side reads (the executor
@@ -1046,7 +1014,57 @@ impl CommonAgentFlags {
     /// `AgentLaunch::run` and [`Self::into_agent_start_args`] decide it.
     #[must_use]
     pub fn launches_sandboxed(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
-        !self.no_sandbox && !self.disables_native_sandbox(agent, extra_args)
+        self.requested_sandbox_profile(agent, extra_args).is_some()
+    }
+
+    /// The profile this invocation's flags select, as the command line spells
+    /// it: `None` for `--no-sandbox` (or `disabled`) and when a native
+    /// sandbox-bypass flag turns Agent Harbor's sandbox off, the named profile
+    /// otherwise, and `local` (the default profile) when nothing is named. The
+    /// configuration's `sandbox.profile` is not consulted: this is what the
+    /// command line asked for, not the resolved spec.
+    #[must_use]
+    pub fn requested_sandbox_profile(
+        &self,
+        agent: AgentSoftware,
+        extra_args: &[String],
+    ) -> Option<String> {
+        let selection = &self.sandbox_selection;
+        let named = selection
+            .sandbox_profile
+            .clone()
+            .or_else(|| selection.sandbox.clone().filter(|name| !name.is_empty()))
+            .or_else(|| selection.sandbox_type.clone());
+        if selection.no_sandbox
+            || named.as_deref().is_some_and(|name| {
+                matches!(name, crate::sandbox_selection::DISABLED_PROFILE | "none")
+            })
+            || self.disables_native_sandbox(agent, extra_args)
+        {
+            return None;
+        }
+        Some(
+            named.unwrap_or_else(|| ah_config_types::sandbox_profiles::DEFAULT_PROFILE.to_string()),
+        )
+    }
+
+    /// The selection a native sandbox-bypass flag implies (`--no-sandbox`),
+    /// as an extra selection for the resolver: an explicit selection of
+    /// another profile beside it is refused rather than silently overridden.
+    #[must_use]
+    pub fn implied_sandbox_selections(
+        &self,
+        agent: AgentSoftware,
+        extra_args: &[String],
+    ) -> Vec<crate::sandbox_selection::ExtraSelection> {
+        if !self.disables_native_sandbox(agent, extra_args) {
+            return Vec::new();
+        }
+        vec![crate::sandbox_selection::ExtraSelection {
+            profile: crate::sandbox_selection::DISABLED_PROFILE.to_string(),
+            flag: "a native sandbox-bypass flag".to_string(),
+            replacement: None,
+        }]
     }
 
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
@@ -1086,10 +1104,18 @@ impl CommonAgentFlags {
         // Collect MCP servers from convenience flags
         let mcp_servers = self.mcp.to_mcp_servers();
 
-        // Sandbox is ON by default for launcher commands, unless --no-sandbox
-        // or a native sandbox-bypass flag (e.g. --dangerously-skip-permissions)
-        // was passed on the command line.
-        let sandbox_enabled = !self.no_sandbox && !self.native_bypass.any();
+        // The sandbox: the spec the launcher resolved, or, for a caller that
+        // built these flags itself, the selection the launch resolves. A
+        // native sandbox-bypass flag (e.g. --dangerously-skip-permissions)
+        // implies --no-sandbox.
+        let resolved_sandbox = self.resolved_sandbox;
+        let mut sandbox_selection = self.sandbox_selection;
+        if resolved_sandbox.is_none()
+            && self.native_bypass.any()
+            && !sandbox_selection.has_selection()
+        {
+            sandbox_selection.no_sandbox = true;
+        }
 
         // Direct launchers default to in-place working copy for minimal impact,
         // except when restoring from a snapshot / starting point (which requires
@@ -1102,10 +1128,9 @@ impl CommonAgentFlags {
             self.working_copy
         };
 
-        Ok(AgentStartArgs {
+        let mut args = AgentStartArgs {
             print_launch_secret_needs: false,
             show_agent_config: self.show_agent_config,
-            sandbox_mode: self.sandbox_mode.unwrap_or(crate::sandbox::SandboxModeArg::Dynamic),
             session_state_dir: None,
             agent: effective_agent,
             account: self.account,
@@ -1141,16 +1166,15 @@ impl CommonAgentFlags {
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
-            sandbox: sandbox_enabled,
-            sandbox_type: self.sandbox_type,
+            sandbox_selection,
+            sandbox_overrides: self.sandbox_overrides,
+            resolved_sandbox: None,
+            sandbox_settings: Default::default(),
+            sandbox_config: None,
             vm_orchestrator: self.vm_orchestrator,
             vm_guest_os: self.vm_guest_os,
             aws_doctor: Default::default(),
             vm_name: self.vm_name,
-            allow_network: self.allow_network,
-            allow_containers: self.allow_containers,
-            allow_vms: self.allow_vms,
-            allow_kvm: self.allow_kvm,
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: self.web,
@@ -1164,8 +1188,6 @@ impl CommonAgentFlags {
             muse_model: self.muse_model,
             zcode_model: self.zcode_model,
             minimax_code_model: self.minimax_code_model,
-            mount_rw: self.mount_rw,
-            overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
             mcp_config: self.mcp_config,
@@ -1222,9 +1244,12 @@ impl CommonAgentFlags {
             no_sudo_daemon: self.no_sudo_daemon,
             allow_dynamic_domains: self.allow_dynamic_domains,
             read_only_workspace: self.read_only_workspace,
-            blacklist: self.blacklist,
             mount_ro: self.mount_ro,
-        })
+        };
+        if let Some(resolved) = resolved_sandbox {
+            args.adopt_sandbox(resolved)?;
+        }
+        Ok(args)
     }
 }
 
@@ -1448,6 +1473,76 @@ pub struct EmptyStart {
 #[must_use]
 pub fn rest_base_url_is_configured() -> bool {
     crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default()).is_some()
+}
+
+/// The server a launch (`ah <agent>`, `ah session new`, and the `ah agent
+/// start` a launcher runs in-process) creates its session on, or `None` when
+/// it runs on this machine: the Direct API base URL (`--api-base-url` /
+/// `AH_API_BASE_URL`, `specs/Remote-Mode.md` §4), which wins, else `--server`
+/// (`specs/Self-Hosted-Fleet.md` §3.5).
+///
+/// **Except for the recorded launch of a session**
+/// ([`recorded_session_launch_in`]): that launch is the session, which its
+/// recorder (and the server's executor that started the recorder) already
+/// placed on this machine, so the ambient `AH_API_BASE_URL` is not a target
+/// for it. A Manager session is why this matters: the executor puts
+/// `AH_API_BASE_URL` (with `AH_JWT`) in its environment for its agent's `ah`
+/// commands (`specs/Manager-Agent.md` § "How the credential reaches the
+/// session"), and the launcher it records would otherwise create a second
+/// session on that server and exit instead of running the agent (issue
+/// `2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server`).
+/// Only that one launch is pinned: the agent's own launches (the Manager's
+/// `ah claude --label ah.conversation=<id>`, FM-AREQ52) carry no
+/// `--no-record` and still read the ambient server.
+///
+/// `--server` stays a target even for a recorded launch. Neither a recorder
+/// nor the executor puts one on the launch it records, so only a caller that
+/// asked for it does. The global `--api-base-url` flag cannot be told apart
+/// from the variable here (`main` re-exports the flag as `AH_API_BASE_URL`),
+/// and neither puts it on a recorded launch either: a launcher given it is a
+/// server launch, which records nothing and so never re-executes itself.
+#[must_use]
+pub(crate) fn launch_server_target(no_record: bool, server: Option<&str>) -> Option<String> {
+    launch_server_target_in(no_record, server, &|key| std::env::var(key).ok())
+}
+
+/// [`launch_server_target`], reading the environment through `env`.
+pub(crate) fn launch_server_target_in(
+    no_record: bool,
+    server: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let ambient = if recorded_session_launch_in(no_record, env) {
+        None
+    } else {
+        env("AH_API_BASE_URL").filter(|url| !url.is_empty())
+    };
+    ambient
+        .or_else(|| server.map(str::trim).filter(|server| !server.is_empty()).map(str::to_string))
+}
+
+/// Whether this process is the launch a recorder started for its own
+/// session: `--no-record` on its command line, and the task-manager socket
+/// and session id a recorder that reports a session exports to the command it
+/// records (`AH_TASK_MANAGER_SOCKET`, `AH_SESSION_ID`; `ah agent record
+/// --task-manager-socket … --session-id …`, which is how a server's executor
+/// launches and relaunches every launcher session, and how a launcher re-runs
+/// itself under its own recorder).
+///
+/// `--no-record` alone is not enough: a caller may type it
+/// (`ah session new --no-record --executor …` stays a server launch). The
+/// variables alone are not enough either. A launch removes both from its
+/// own environment (`agent::start::INTERNAL_ENV_VARS`), but its sandbox arms
+/// hand them to a sandboxed agent again, for the agent's events. So an
+/// agent's own launch is told apart by having no `--no-record` (the
+/// Manager's `ah claude --label …` must stay a server launch), not by
+/// lacking the variables.
+pub(crate) fn recorded_session_launch_in(
+    no_record: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> bool {
+    let set = |key: &str| env(key).is_some_and(|value| !value.trim().is_empty());
+    no_record && set("AH_TASK_MANAGER_SOCKET") && set("AH_SESSION_ID")
 }
 
 /// Why this empty start cannot wait for a prompt, or `None` if it can.
@@ -2647,6 +2742,14 @@ mod tests {
     }
 
     /// Helper: create default `CommonAgentFlags` for testing.
+    /// `args` after `AgentStartArgs::run`'s first step: its sandbox resolved
+    /// (against no configuration layers).
+    fn launched(mut args: AgentStartArgs) -> AgentStartArgs {
+        args.sandbox_config = Some(std::sync::Arc::new(Default::default()));
+        args.resolve_sandbox(&[]).expect("the sandbox resolves");
+        args
+    }
+
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
@@ -2661,12 +2764,8 @@ mod tests {
             server: None,
             cloud: false,
             acp: false,
-            no_sandbox: false,
-            sandbox_type: "local".to_string(),
-            allow_network: None,
-            allow_containers: None,
-            allow_vms: None,
-            allow_kvm: None,
+            sandbox_selection: Default::default(),
+            sandbox_overrides: Default::default(),
             mcp_config: None,
             account: None,
             account_hint: None,
@@ -2725,11 +2824,9 @@ mod tests {
             name: None,
             replace: false,
             native_bypass: NativeSandboxBypassFlags::default(),
+            resolved_sandbox: None,
             allowed_tools: None,
-            sandbox_mode: None,
-            mount_rw: Vec::new(),
             read_only_workspace: false,
-            blacklist: Vec::new(),
             mount_ro: Vec::new(),
             data_sources: Vec::new(),
         }
@@ -3011,7 +3108,10 @@ mod tests {
             Some("minimax/MiniMax-M3.1")
         );
         assert_eq!(args.model.as_deref(), Some("generic-model"));
-        assert!(args.sandbox, "ah minimax-code: sandbox on by default");
+        assert!(
+            launched(args.clone()).sandboxed(),
+            "ah minimax-code: sandbox on by default"
+        );
     }
 
     /// MiniMax Code serves ACP (`mcode acp`), so `ah minimax-code --acp`
@@ -3034,10 +3134,10 @@ mod tests {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
         assert!(
-            args.sandbox,
+            launched(args.clone()).sandboxed(),
             "ah muse inherits launcher semantics: sandbox on by default"
         );
-        assert_eq!(args.sandbox_type, "local");
+        assert_eq!(launched(args.clone()).sandbox_kind().as_str(), "local");
     }
 
     /// ZCode campaign M6: `--zcode-model` beats `--model` for `ah zcode`.
@@ -3077,10 +3177,10 @@ mod tests {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Zcode).unwrap();
         assert!(
-            args.sandbox,
+            launched(args.clone()).sandboxed(),
             "ah zcode inherits launcher semantics: sandbox on by default"
         );
-        assert_eq!(args.sandbox_type, "local");
+        assert_eq!(launched(args.clone()).sandbox_kind().as_str(), "local");
     }
 
     #[test]
@@ -3176,7 +3276,10 @@ mod tests {
     fn sandbox_enabled_by_default() {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
-        assert!(args.sandbox, "Sandbox should be enabled by default");
+        assert!(
+            launched(args.clone()).sandboxed(),
+            "Sandbox should be enabled by default"
+        );
     }
 
     #[test]
@@ -3186,11 +3289,12 @@ mod tests {
         let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
 
         assert!(
-            args.sandbox,
+            launched(args.clone()).sandboxed(),
             "ah grok should inherit launcher semantics with sandbox enabled by default"
         );
         assert_eq!(
-            args.sandbox_type, "local",
+            launched(args.clone()).sandbox_kind().as_str(),
+            "local",
             "ah grok should default to the local sandbox profile"
         );
     }
@@ -3199,10 +3303,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn sandbox_disabled_with_no_sandbox_flag() {
         let mut flags = default_flags();
-        flags.no_sandbox = true;
+        flags.sandbox_selection.no_sandbox = true;
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert!(
-            !args.sandbox,
+            !launched(args.clone()).sandboxed(),
             "Sandbox should be disabled when --no-sandbox is set"
         );
     }
@@ -3225,7 +3329,7 @@ mod tests {
         assert!(parsed.common.disables_native_sandbox(AgentSoftware::Claude, &parsed.extra_args));
         let args = parsed.common.into_agent_start_args(AgentSoftware::Claude).unwrap();
         assert!(
-            !args.sandbox,
+            !launched(args.clone()).sandboxed(),
             "Agent Harbor sandbox must be disabled when --dangerously-skip-permissions is passed"
         );
 
@@ -3292,10 +3396,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn allow_network_flag_propagated() {
         let mut flags = default_flags();
-        flags.allow_network = Some(true);
+        flags.sandbox_overrides.allow_network = Some(true);
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert_eq!(
-            args.allow_network,
+            args.sandbox_overrides.allow_network,
             Some(true),
             "allow_network should be propagated to AgentStartArgs"
         );
@@ -3305,10 +3409,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn allow_containers_flag_propagated() {
         let mut flags = default_flags();
-        flags.allow_containers = Some(true);
+        flags.sandbox_overrides.allow_containers = Some(true);
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert_eq!(
-            args.allow_containers,
+            args.sandbox_overrides.allow_containers,
             Some(true),
             "allow_containers should be propagated to AgentStartArgs"
         );
@@ -3318,10 +3422,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn allow_vms_flag_propagated() {
         let mut flags = default_flags();
-        flags.allow_vms = Some(false);
+        flags.sandbox_overrides.allow_vms = Some(false);
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert_eq!(
-            args.allow_vms,
+            args.sandbox_overrides.allow_vms,
             Some(false),
             "allow_vms should be propagated to AgentStartArgs"
         );
@@ -3331,10 +3435,10 @@ mod tests {
     #[serial_test::parallel(env)]
     fn allow_kvm_flag_propagated() {
         let mut flags = default_flags();
-        flags.allow_kvm = Some(true);
+        flags.sandbox_overrides.allow_kvm = Some(true);
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert_eq!(
-            args.allow_kvm,
+            args.sandbox_overrides.allow_kvm,
             Some(true),
             "allow_kvm should be propagated to AgentStartArgs"
         );
@@ -3344,10 +3448,11 @@ mod tests {
     #[serial_test::parallel(env)]
     fn sandbox_type_propagated() {
         let mut flags = default_flags();
-        flags.sandbox_type = "vm".to_string();
+        flags.sandbox_selection.sandbox_type = Some("vm".to_string());
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert_eq!(
-            args.sandbox_type, "vm",
+            args.sandbox_selection.sandbox_type.as_deref(),
+            Some("vm"),
             "sandbox_type should be propagated to AgentStartArgs"
         );
     }
@@ -3999,6 +4104,141 @@ mod tests {
                 .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
                 .is_some(),
             "{error:#}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // The recorded launch of a session runs on this machine (FM25 S5)
+    // -----------------------------------------------------------------------
+
+    /// The environment of the launch a task-manager recorder started for its
+    /// session (`ah agent record --task-manager-socket … --session-id … --
+    /// ah claude --no-record …`), inside a Manager session that FM23 gave
+    /// `AH_API_BASE_URL`.
+    fn recorded_launch_env(
+        api_base_url: Option<&'static str>,
+        task_manager_socket: Option<&'static str>,
+        session_id: Option<&'static str>,
+    ) -> impl Fn(&str) -> Option<String> {
+        move |key| {
+            match key {
+                "AH_API_BASE_URL" => api_base_url,
+                "AH_TASK_MANAGER_SOCKET" => task_manager_socket,
+                "AH_SESSION_ID" => session_id,
+                _ => None,
+            }
+            .map(str::to_string)
+        }
+    }
+
+    /// The recorded launch of a session (`--no-record`, under a recorder that
+    /// reports the session to a task manager) runs here: the ambient
+    /// `AH_API_BASE_URL` is the session's credential for its agent's `ah`
+    /// commands, not a target for the launch. Revert check: without the pin
+    /// the launch selects the server and creates a second session there
+    /// (issue 2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-
+    /// as-a-new-session-on-that-server).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_recorded_launch_of_a_session_ignores_the_ambient_server() {
+        let env = recorded_launch_env(
+            Some("http://hub.example:8080"),
+            Some("/run/ah/tm.sock"),
+            Some("session-1"),
+        );
+        assert!(recorded_session_launch_in(true, &env));
+        assert_eq!(launch_server_target_in(true, None, &env), None);
+        // `--server` on the command line is still a target: neither a recorder
+        // nor the executor passes one, so only a caller who asked for it does.
+        assert_eq!(
+            launch_server_target_in(true, Some("hub"), &env).as_deref(),
+            Some("hub")
+        );
+    }
+
+    /// FM-AREQ52 guard: the Manager's agent starts a worker with `ah claude
+    /// --label ah.conversation=<id>` (no `--no-record`), which must stay a
+    /// server launch through the ambient `AH_API_BASE_URL`, whatever recorder
+    /// variables reach it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_without_no_record_keeps_the_ambient_server() {
+        let env = recorded_launch_env(
+            Some("http://hub.example:8080"),
+            Some("/run/ah/tm.sock"),
+            Some("session-1"),
+        );
+        assert!(!recorded_session_launch_in(false, &env));
+        assert_eq!(
+            launch_server_target_in(false, None, &env).as_deref(),
+            Some("http://hub.example:8080")
+        );
+        // `--api-base-url` / `AH_API_BASE_URL` still wins over `--server`.
+        assert_eq!(
+            launch_server_target_in(false, Some("other"), &env).as_deref(),
+            Some("http://hub.example:8080")
+        );
+    }
+
+    /// A `--no-record` the caller typed (`ah session new --no-record
+    /// --executor …`, as `executor_discovery` launches) is not a recorded
+    /// launch: without a recorder's task-manager socket and session id it
+    /// keeps the ambient server, and so does one with only half of them.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_typed_no_record_keeps_the_ambient_server() {
+        for env in [
+            recorded_launch_env(Some("http://hub.example:8080"), None, None),
+            recorded_launch_env(
+                Some("http://hub.example:8080"),
+                Some("/run/ah/tm.sock"),
+                None,
+            ),
+            recorded_launch_env(Some("http://hub.example:8080"), None, Some("session-1")),
+            recorded_launch_env(Some("http://hub.example:8080"), Some(""), Some("session-1")),
+            recorded_launch_env(
+                Some("http://hub.example:8080"),
+                Some("/run/ah/tm.sock"),
+                Some(" "),
+            ),
+        ] {
+            assert!(!recorded_session_launch_in(true, &env));
+            assert_eq!(
+                launch_server_target_in(true, None, &env).as_deref(),
+                Some("http://hub.example:8080")
+            );
+        }
+    }
+
+    /// The launcher and the in-process `ah agent start` it runs decide alike
+    /// from the real process environment: a recorded launch is local in both
+    /// ([`CommonAgentFlags::server_target`],
+    /// [`AgentStartArgs::direct_remote_base_url`]), and the same launch
+    /// without `--no-record` is a server launch in both.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_launcher_and_its_agent_start_agree_on_a_recorded_launch() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_var("AH_API_BASE_URL", "http://hub.example:8080");
+        std::env::set_var("AH_TASK_MANAGER_SOCKET", "/run/ah/tm.sock");
+        std::env::set_var("AH_SESSION_ID", "session-1");
+
+        let mut recorded = default_flags();
+        recorded.no_record = true;
+        assert_eq!(recorded.server_target(), None);
+        assert!(!recorded.passthrough_route().remote);
+        let args = recorded.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(args.direct_remote_base_url(), None);
+
+        let plain = default_flags();
+        assert_eq!(
+            plain.server_target().as_deref(),
+            Some("http://hub.example:8080")
+        );
+        let args = plain.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(
+            args.direct_remote_base_url().as_deref(),
+            Some("http://hub.example:8080")
         );
     }
 }

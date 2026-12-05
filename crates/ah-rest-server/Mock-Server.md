@@ -25,9 +25,13 @@ the first of these that applies:
 
 **Scenario selection** uses Levenshtein distance matching
 (`ScenarioMatcher::best_match`) between the `prompt` field of the incoming
-`CreateTaskRequest` and each scenario's `initialPrompt` metadata. The scenario
-with the smallest edit distance is selected. If no scenario has an effective
-initial prompt, the first loaded scenario is used as a fallback.
+`CreateTaskRequest` and each scenario's `initialPrompt` metadata, compared as
+given, with no case, whitespace or Unicode normalization. The scenario with the
+smallest edit distance is selected. Scenarios are considered in load order:
+`--scenario` paths in the order given, and the files of a directory in byte
+order of their names. A tie goes to the scenario loaded first, so the choice
+does not depend on how the filesystem lists a directory. If no scenario has an
+effective initial prompt, the first loaded scenario is used as a fallback.
 
 This matching strategy is shared with `llm-api-proxy` and is implemented in the
 `ah-scenario-format` crate (`src/matching.rs`).

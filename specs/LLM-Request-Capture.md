@@ -930,6 +930,43 @@ the recorder attached, which is the evidence the
 headless passthrough recorder, whose start profile cannot claim a capture
 nobody has seen yet, records the captured profile when the capture attaches.
 
+### LLM spans from inside the sandbox
+
+The capture wrapper exports the session's LLM spans (and their wait child
+spans and its metrics) itself
+([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Delivery to the Proxy Processes"). Under the Linux local sandbox it runs
+inside the sandbox, where the configured OTLP collector is not reachable. The
+collector is not one of the session's necessary services and is never opened to
+the sandbox ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§7, "Necessary services"). Its spans leave through the daemon's session listener
+instead:
+
+- The launch gives the wrapper its session's `[telemetry.otel]` table and trace
+  context, as outside a sandbox, and `AH_TELEMETRY_RELAY`, the session listener's
+  telemetry ingest as the sandbox reaches it.
+- With a relay, the wrapper's exporter sends OTLP/HTTP (binary protobuf) to the
+  relay, authenticated with the session's capability token
+  (`authorization: AhSessionToken <AH_SESSION_TOKEN>`). It does not send to the
+  table's endpoint.
+  Nothing else about the spans changes: the parentage of § "W3C Trace Context
+  Propagation" (the request's `ah-traceparent`, the recorder's turn delivered
+  through the notification sink, the session context) and the session's secret
+  shield as the telemetry scanner.
+- The daemon exports what it receives to the session's own collector. It keeps
+  the spans' trace context, sets `ah.session_id` to the session the token names,
+  and re-applies the session's content policy and its own shield
+  ([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+  § "Exporter Lifecycle", "Telemetry from inside a sandbox").
+- A wrapper whose relay is unreachable loses those spans and counts them as its
+  exporter counts an unreachable collector's. The agent's traffic is never held
+  for telemetry.
+
+A wrapper outside a sandbox, or under another platform's sandbox, exports
+directly to the table's endpoint, as before.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 <a id="lrc-areq6"></a>
 
 #### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`
@@ -2676,13 +2713,19 @@ compaction delivers each record once, live.
     `refused`. On every answer other than `2xx` the proxy logs the status and
     the body's `code` (else its problem `type`), title and detail, at most 512
     bytes, and never a record.
-  - **A hub that does not take `seq` yet.** A `400` without a `code` member is
-    what a hub built before `seq` answers to a batch carrying it. The proxy
-    posts that batch once more with no `seq` on any item. If the hub takes it,
-    the proxy logs a warning once and sends no `seq` for the rest of its
-    process lifetime (its readers then see no numbers, as before `seq`); if it
-    is still refused, the batch is dropped and its items counted `refused`.
-    (Manager decision, 2026-12-02: no record is lost on a mixed rollout.)
+  - **A hub that does not take `seq` yet.** A `400` or `422` without a `code`
+    member is what a hub built before `seq` answers to a batch carrying it:
+    the production hub hff13 answers `422` with a plain-text body naming the
+    unknown field (its JSON extractor's refusal; observed on staging on
+    2026-12-05), and a body that is not a JSON object has no `code`. The
+    proxy posts that batch once more with no `seq` on any item. If the hub
+    takes it, the proxy logs a warning once and sends no `seq` for the rest of
+    its process lifetime (its readers then see no numbers, as before `seq`),
+    so each later batch is posted once; if it is still refused, the batch is
+    dropped and its items counted `refused`. A refusal that carries a `code`
+    is never answered this way: it is handled as a refused post (previous
+    item). (Manager decisions, 2026-12-02: no record is lost on a mixed
+    rollout; 2026-12-05: `422` too, after the staging pin check.)
   - **Rollout: the hub first.** A hub that takes `seq` (it accepts the field
     and answers an item error with its code and index) is deployed before the
     proxies that send it; both go in one pin. The previous rule keeps a proxy
