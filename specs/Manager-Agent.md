@@ -1281,7 +1281,8 @@ no server behaviour of its own:
   `POST /api/v1/sessions/{sessionId}/feedback/{requestId}/respond` with `{"response": {"confirm": true}}`
   (the gate is a held question; `/permissions/{reqId}` only logs and releases nothing, see
   [CLI/inbox.md](CLI/inbox.md)). An item that is an approval request (an AREQ,
-  `approval_request`, or `budget_approval_required`) is refused by the CLI, and the server refuses
+  `approval_request`, `budget_approval_required`, `areq_approval` or `security_approval`) is refused
+  by the CLI, and the server refuses
   the routes that decide those to a Manager's token: the operator decides them.
 
 **`ah inbox route` is dropped** (decided 2026-11-26 by operator, relayed by fm-mgr: B33). To hand an
