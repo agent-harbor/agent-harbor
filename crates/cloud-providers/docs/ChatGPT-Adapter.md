@@ -191,7 +191,7 @@ const FILE_INPUT: &str = "input[type=\"file\"]";
 3. Check for logged-in indicators (profile button, settings content)
 4. If logged-out indicators found, return `NotAuthenticated` error
 
-**Test**: `test_chatgpt_login_verification`
+**Tests**: `test_chatgpt_login_verification`, `test_chatgpt_login_verification_signed_out`
 
 ```rust
 #[tokio::test]
@@ -200,23 +200,28 @@ async fn test_chatgpt_login_verification() {
     let adapter = ChatGptAdapter::new();
 
     let page = launch_with_profile(&profile_path).await?;
+
+    // `chatgpt-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_chatgpt_login_verification_signed_out() {
+    let empty_profile = tempfile::tempdir()?;
+    let adapter = ChatGptAdapter::new();
+
+    let page = launch_with_profile(empty_profile.path()).await?;
     let result = adapter.verify_login(&page).await;
 
-    // Test passes if:
-    // - Returns Ok(LoginStatus::Authenticated { username }) when logged in
-    // - Returns Err(ChatError::NotAuthenticated) when logged out
-    // This test may be skipped in CI if no profile is available
-
-    match result {
-        Ok(status) => {
-            assert!(matches!(status, LoginStatus::Authenticated { .. }));
-            println!("Logged in as: {:?}", status);
-        }
-        Err(ChatError::NotAuthenticated) => {
-            println!("Not authenticated - manual login required");
-        }
-        Err(e) => panic!("Unexpected error: {}", e),
-    }
+    assert!(
+        matches!(result, Err(ChatError::NotAuthenticated)),
+        "a profile with no session must verify as not authenticated, got {result:?}"
+    );
 }
 ```
 

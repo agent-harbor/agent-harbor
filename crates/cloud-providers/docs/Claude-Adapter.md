@@ -257,7 +257,7 @@ const PROJECT_LIST: &str = "[data-testid=\"project-list\"]";
 3. If redirected to `/login`, return `NotAuthenticated`
 4. Check for logged-in indicators (user menu)
 
-**Test**: `test_claude_login_verification`
+**Tests**: `test_claude_login_verification`, `test_claude_login_verification_signed_out`
 
 ```rust
 #[tokio::test]
@@ -266,18 +266,28 @@ async fn test_claude_login_verification() {
     let adapter = ClaudeAdapter::new();
 
     let page = launch_with_profile(&profile_path).await?;
+
+    // `claude-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claude_login_verification_signed_out() {
+    let empty_profile = tempfile::tempdir()?;
+    let adapter = ClaudeAdapter::new();
+
+    let page = launch_with_profile(empty_profile.path()).await?;
     let result = adapter.verify_login(&page).await;
 
-    match result {
-        Ok(status) => {
-            assert!(matches!(status, LoginStatus::Authenticated { .. }));
-            println!("Logged in: {:?}", status);
-        }
-        Err(ChatError::NotAuthenticated) => {
-            println!("Not authenticated - manual login required");
-        }
-        Err(e) => panic!("Unexpected error: {}", e),
-    }
+    assert!(
+        matches!(result, Err(ChatError::NotAuthenticated)),
+        "a profile with no session must verify as not authenticated, got {result:?}"
+    );
 }
 ```
 
