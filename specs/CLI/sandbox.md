@@ -166,6 +166,17 @@ OVERRIDES (every launching command; applied over the profile under its
   ([REST-Service/API.md](../REST-Service/API.md), `sandbox`), which is how
   `ah implement --no-sandbox` reaches its sessions.
   _Approved 2026-12-01 by ZK (which profile a REST or ah-core launch that names no sandbox selects by default: stay unsandboxed until SBP-M8/SBP-M9, or resolve local like the commands?)._
+- A supervised direct launch (`ah <agent> --supervised`, or
+  `supervision.launch`) resolves its spec like any direct launch, the
+  configuration's `sandbox.profile` and `AH_SANDBOX_PROFILE` included, and
+  hands the daemon a REST task, which can express only `local` (no settings)
+  and `disabled`. It carries a resolved `disabled` as
+  `sandbox.profile = "disabled"` and the unchanged built-in `local` as a
+  sandbox with no settings, and refuses any other spec before anything
+  starts, naming the profile and its source, rather than
+  letting the daemon's task run the agent under another sandbox
+  ([Agent-Session-Supervision.md § 3.2](../Agent-Session-Supervision.md),
+  "The CLI").
 - `--print-sandbox-spec` prints the resolved `SandboxSpec` as its RFC 8785
   canonical JSON form on one line of stdout (so the SHA-256 of the line is the
   spec's digest) and exits `0` without launching or creating anything, or exits

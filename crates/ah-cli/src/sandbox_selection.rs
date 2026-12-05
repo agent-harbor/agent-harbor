@@ -769,6 +769,17 @@ fn select(
     Ok((profile, warnings))
 }
 
+/// The sandbox variables `env` sets (non-empty): `AH_SANDBOX_PROFILE` first,
+/// then each documented `AH_SANDBOX_*` override, in table order. A caller
+/// that cannot hand the environment's part of a selection on names them in
+/// its refusal.
+pub fn sandbox_variables_set(env: &dyn Fn(&str) -> Option<String>) -> Vec<&'static str> {
+    std::iter::once(PROFILE_ENV)
+        .chain(ENV_OVERRIDES.iter().map(|(variable, _, _)| *variable))
+        .filter(|variable| env(variable).is_some_and(|value| !value.is_empty()))
+        .collect()
+}
+
 /// The documented `AH_SANDBOX_*` overrides set in the environment.
 fn env_overrides(env: &dyn Fn(&str) -> Option<String>) -> Vec<FlagOverride> {
     let mut out = Vec::new();

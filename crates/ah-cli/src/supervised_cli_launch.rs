@@ -23,7 +23,8 @@
 //!    it prints the session id and exits.
 //!
 //! Only the options a supervised launch can carry to the daemon are accepted;
-//! any other is refused, never silently dropped. On a platform where the
+//! any other is refused, never silently dropped. The sandbox the launch
+//! resolved is carried, or the launch is refused ([`sandbox`]). On a platform where the
 //! daemon cannot verify the agent's identity (macOS and Windows until M4m and
 //! M4w) there is no supervised launch: the request is refused here, and
 //! launches without it are unchanged.
@@ -31,6 +32,9 @@
 use anyhow::{Context as _, Result, bail};
 
 use crate::agent_launchers::AgentLaunch;
+
+#[path = "supervised_cli_launch_sandbox.rs"]
+mod sandbox;
 
 /// `supervision.launch`: launch direct-launcher sessions through the daemon's
 /// supervised launch (`specs/Configuration.md` § "`[supervision]` Section";
@@ -212,11 +216,16 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
         );
     }
     refuse_uncarried_resolved_settings(&launch)?;
-    // A launcher sandboxes its agent by default; the daemon's task does only
-    // when the task asks for a sandbox. The launcher's own default is kept:
-    // the agent is sandboxed unless `--no-sandbox` (or a native bypass flag,
-    // which `uncarried_option` has refused) turns it off.
-    let sandboxed = launch.common.launches_sandboxed(launch.agent, &launch.extra_args);
+    // The sandbox the launch resolved from its flags, environment and
+    // configuration (`AgentLaunch::run` resolves it first), carried to the
+    // daemon's task or refused here, before anything starts: a profile the
+    // configuration or `AH_SANDBOX_PROFILE` selects is never dropped.
+    let resolved = launch
+        .common
+        .resolved_sandbox
+        .as_ref()
+        .context("the launch's sandbox was not resolved before the supervised launch")?;
+    let task_sandbox = sandbox::task_sandbox(resolved, &crate::sandbox_selection::process_env)?;
     let prompt = match (&launch.prompt, &launch.prompt_file) {
         (Some(prompt), _) => prompt.clone(),
         (None, Some(file)) => std::fs::read_to_string(file)
@@ -235,7 +244,7 @@ pub async fn run(launch: AgentLaunch) -> Result<()> {
         Some(rest_working_copy(launch.common.working_copy)?),
     )
     .map_err(anyhow::Error::msg)?;
-    task.sandbox = sandboxed.then(ah_rest_api_contract::SandboxConfig::default);
+    task.sandbox = task_sandbox;
     let request = ah_core::supervised_launch_wire::SupervisedLaunchRequest { task };
     let control_command_id = ah_server::supervised_launch::new_control_command_id();
 
@@ -375,6 +384,18 @@ mod tests {
             .expect("--no-sandbox resolves"),
         );
         assert_eq!(uncarried_option(&resolved).unwrap(), None);
+        // And the carried `--no-sandbox` reaches the daemon's task as
+        // `sandbox.profile = "disabled"`: no `sandbox` would now run the agent
+        // under `local` (Sandbox Profiles SBP-M3, decision B).
+        let carried_sandbox = sandbox::task_sandbox(
+            resolved.resolved_sandbox.as_ref().expect("resolved above"),
+            &|_| None,
+        )
+        .expect("disabled is carried");
+        assert_eq!(
+            carried_sandbox.and_then(|sandbox| sandbox.profile).as_deref(),
+            Some("disabled")
+        );
         let profile = parse(&["--sandbox-profile", "devcontainer"]);
         let option = uncarried_option(&profile).unwrap().expect("refused");
         assert!(option.contains("sandbox_profile"), "{option}");
