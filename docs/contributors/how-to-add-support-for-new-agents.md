@@ -206,6 +206,7 @@ This section condenses the concrete integration work based on our Gemini integra
 - `credential_paths()` → return plausible locations under `~/[agent-dir]/` that the agent uses (`config.json`, `auth.json`, `credentials.json`, etc.).
 - `get_user_api_key()` → resolve API key in priority order: environment var → file path in env → well-known credential files; return `Ok(None)` when absent.
 - `export_session(home_dir)` / `import_session(archive, home_dir)` → tar.gz round‑trip of the agent’s config dir for portability. The archive leaves out every file `credential_paths()` names: an export is shared for debugging and collaboration, and credentials reach a session only through credential copying, never through an imported archive.
+  Both directions go through the shared helpers `export_directory` and `import_directory` (`crates/ah-agents/src/session.rs`); an adapter writes no archive code of its own. An import accepts regular files and directories only, each under the destination: it refuses a link, device or FIFO entry, an absolute path and a `..` component, and it refuses an entry at a path `credential_paths()` names.
 - `parse_output(raw: &[u8])` → normalize agent output into `Vec<AgentEvent>` (Thinking/ToolUse/Output/Error) based on the agent’s stdout conventions.
 - `config_dir(home)` → return `home.join(".[agent-config-dir]")`.
 
