@@ -66,6 +66,7 @@
     =waiting_on_operator=, every count 0, at 10:43:15Z. The miss is between
     the recorder and the hub's projection (the recording the origin uploads,
     or the registration), not in the ledger.
+    This part is with hub-perf (routed by fm-mgr, 2026-12-05).
   - 5b606d5b (=sup-core=): the recorder agrees with the transcripts. Its three
     background sub-agents of 2026-12-03/04 each have a completion
     notification (the last at 02:21:07Z) and =finished: true= in their
@@ -87,3 +88,40 @@
   sessions on bare-001 (4d62ad2b), bare-003 (d2205974) and arch
   (f66f60d3), and why the hub's state for 1819cd0d stayed behind the
   recording's.
+
+* Findings (2026-12-05, d2205974 on bare-003: sub-agent transcripts never reach the ledger)
+
+  d2205974 (=fix-restarting-the-daemon-under-live-builds=): its sub-agent
+  a1b71284d827a3937 started five background commands in its own transcript
+  (=isSidechain: true=, =toolUseResult.backgroundTaskId=), among them
+  bzu8vf9lx at 09:18:26Z. The sub-agent reported completion at 09:21:25Z;
+  bk3fosn76 and bzu8vf9lx ran on (bzu8vf9lx notified at 09:37:27Z), which is
+  the screen's "2 shells still running" at 09:35:35Z. Replayed whole, the
+  ledger counts both at 09:35:35Z (=background: 2=). The recorder published
+  =waiting_on_operator= with =background: 0= from 09:21:26Z.
+
+  The cause is upstream of the ledger: the recording's ledger-line
+  projections hold no sub-agent line at all. Counted over 2026-12-01 to
+  2026-12-06 in the four recordings read so far (=isSidechain= of each
+  =session.activity.ledger-line=):
+
+  | recording | main lines | sub-agent lines |
+  |-----------+------------+-----------------|
+  | d2205974  |        551 |               0 |
+  | 1819cd0d  |        670 |               0 |
+  | 5b606d5b  |       1013 |               0 |
+  | e87f3587  |      11291 |               0 |
+
+  5b606d5b and e87f3587 ran sub-agents with transcripts of their own in that
+  time. So on these recorders (agent-harbor-cli 0.6.17), a sub-agent is
+  counted from its launch and completion in the main transcript, but nothing
+  it starts itself (background commands, Monitors) ever reaches the ledger,
+  and a sub-agent that completes while its commands run leaves them
+  uncounted. All four sessions are =claude --resume <id>= launches; whether
+  the watcher follows no sub-agent transcript of a resumed session (or of
+  any session) on current =agents= is the next thing to establish, with a
+  test that fails first. Spec: Session-Activity-States.md § Where the state
+  is computed ("It feeds the ledger every line the watcher reads, from the
+  main and the sub-agent transcripts").
+
+  Still to read: 4d62ad2b (bare-001) and f66f60d3 (arch).
