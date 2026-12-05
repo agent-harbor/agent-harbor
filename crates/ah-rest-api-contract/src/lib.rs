@@ -286,6 +286,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionWaitingForRateLimitResetEvent,
             SessionRateLimitWaitCompletedEvent,
             SessionAccountSwitchedEvent,
+            SessionAccountHandoffEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             PermissionOptionKind,
