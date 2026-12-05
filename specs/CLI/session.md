@@ -1171,8 +1171,8 @@ DESCRIPTION
   directory that does not exist here fail before anything is installed. A
   failed agent still registers its continuation (status failed), and the
   command then fails. When registering or uploading fails, the local
-  recording is kept and its path printed. The continuation belongs to
-  SESSION_ID's team (none for an organization-level session).
+  recording is kept and its path printed. The continuation takes
+  SESSION_ID's owner (its team or its personal profile).
 
   With --executor <EXECUTOR> other than `local`: the server places the
   continuation on that enrolled executor
