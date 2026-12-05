@@ -7,6 +7,7 @@
   :observed_in: the fleet hub (macbook-2012, 0.6.18-dev, hub-hff12); recorders on nixos-ci-bare-001, -002, -003 and m4
   :area: crates/ah-agent-activity/src/claude_ledger.rs (turn start and end), crates/ah-agent-activity/src/tracker.rs
   :related: [[file:../milestones/2026-11-05-Needs-Input-Classifier.milestones.org][NI-M6 After sample (2026-12-04)]]
+  :owner: attention-empty@agent-upgrades (arch; builds on home-pc), assigned by fm-mgr 2026-12-06
   :END:
 
 * Observed
