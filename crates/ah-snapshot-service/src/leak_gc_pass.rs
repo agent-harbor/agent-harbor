@@ -78,7 +78,7 @@ pub fn interval() -> Duration {
 
 /// The AH deployment whose objects this host's GC may consider.
 pub fn deployment_id() -> String {
-    std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+    ah_domain_types::replica_ids::deployment_id_from_env()
 }
 
 /// The ZFS half of one pass: inventory (all datasets), plan, and — when

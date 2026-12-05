@@ -58,6 +58,7 @@ pub mod practice_owner;
 pub mod prefix_normalization;
 pub mod proxy_note;
 pub mod remote_view;
+pub mod replica_ids;
 pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;

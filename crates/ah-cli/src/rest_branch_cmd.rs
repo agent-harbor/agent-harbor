@@ -830,8 +830,7 @@ impl BranchRmArgs {
 /// branch; a branch the ledger does not hold is reclaimed through its cleanup
 /// token instead.
 async fn reap_ledger_branch(branch_id: &str, json_output: bool) -> Result<()> {
-    let deployment_id =
-        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+    let deployment_id = ah_domain_types::replica_ids::deployment_id_from_env();
     let db = crate::agent::branch::open_branch_intent_db().await?;
     let store = ResourceIntentStore::new(db.pool());
     let mut executed = cleanup_durable_zfs_branch(branch_id, &store).await?;

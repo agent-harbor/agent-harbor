@@ -96,6 +96,7 @@ impl Fixture {
             postgres_min_memory_mib: POSTGRES_MIN_MEMORY_MIB_DEFAULT,
             owner: None,
             postgres_url: Some(POSTGRES_URL.to_string()),
+            coordination_db_claimed: false,
             now: NOW.to_string(),
         }
     }
@@ -854,6 +855,56 @@ fn a_postgresql_volume_with_per_host_sqlite_state_is_a_postgresql_volume() {
         check_volume(&fixture.state, DatabaseBackend::Postgresql).unwrap(),
         VolumeAdoption::Adopted
     );
+}
+
+/// A hub replica's volume on an external PostgreSQL (`specs/CLI/server.md`
+/// § "ah server hub-select", FHA-M8 G7): the queue-location marker beside the
+/// replica's per-host `db/daemon.sqlite` today, the marker alone once FHA-M4
+/// leaves the state directory read-only.
+fn put_replica_volume(fixture: &Fixture, with_per_host_sqlite: bool) {
+    if with_per_host_sqlite {
+        // A file that looks exactly like SQLite hub data: the rule must not
+        // be decided by the files.
+        fixture.put_sqlite_state();
+    }
+    fs::create_dir_all(fixture.state.join("db")).unwrap();
+    fs::write(fixture.state.join("db/queue-location"), "postgresql prod\n").unwrap();
+}
+
+/// Fails if a db-claimed replica's volume is refused as SQLite data, in
+/// either of its shapes.
+#[test]
+fn a_hub_replicas_volume_is_accepted_under_db_claimed_in_both_shapes() {
+    for with_per_host_sqlite in [true, false] {
+        let fixture = Fixture::new();
+        put_replica_volume(&fixture, with_per_host_sqlite);
+        fixture.write_env("AH_DATABASE_BACKEND=postgresql\n");
+        let mut options = fixture.options();
+        options.coordination_db_claimed = true;
+        let outcome = run_selection(&options).unwrap_or_else(|refusal| {
+            panic!("replica volume (per-host sqlite: {with_per_host_sqlite}) refused: {refusal}")
+        });
+        assert_eq!(outcome.record.database, DatabaseBackend::Postgresql);
+        assert_eq!(outcome.record.source, RecordSource::LauncherDocument);
+    }
+}
+
+/// Fails if the replica rule leaks into the appliance's own volume check: the
+/// same volume is refused without db-claimed, and db-claimed without a
+/// PostgreSQL URL is not a replica volume.
+#[test]
+fn the_appliance_refusals_stay_without_a_replica_selection() {
+    let fixture = Fixture::new();
+    put_replica_volume(&fixture, true);
+    fixture.write_env("AH_DATABASE_BACKEND=postgresql\n");
+    let refusal = run_selection(&fixture.options()).unwrap_err();
+    assert!(refusal.to_string().contains("daemon.sqlite"), "{refusal}");
+
+    let mut options = fixture.options();
+    options.coordination_db_claimed = true;
+    options.postgres_url = None;
+    assert!(run_selection(&options).is_err());
+    assert!(!fixture.record_path().exists());
 }
 
 #[test]

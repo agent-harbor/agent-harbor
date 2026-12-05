@@ -934,8 +934,7 @@ impl ProductionResumeMachinery {
         if provider.kind() == SnapshotProviderKind::Zfs {
             let branch_id = zfs_resume_branch_id(session_id, resume_generation);
             let token = format!("zfs-workspace:{branch_id}");
-            let owner =
-                std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+            let owner = ah_domain_types::replica_ids::deployment_id_from_env();
             let owner_liveness = self.owner_liveness.clone().ok_or_else(|| {
                 RunningAgentError::Transport(
                     "ZFS resume requires authoritative persisted session liveness".to_string(),

@@ -1033,8 +1033,17 @@ fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
                 return;
             }
         };
-        let deployment_id =
-            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let deployment_id = match super::replica::process_deployment_id() {
+            Ok(id) => id,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Task-Resource-Management: no deployment id; local resource reconciler not \
+                     started"
+                );
+                return;
+            }
+        };
         let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -1426,6 +1435,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // FHA-M8 (G7): `db-claimed` mode without a node or deployment id stops
+    // the start before anything reads those ids, so no part of a replica ever
+    // runs under the single-node defaults. The database check follows once
+    // the hub database is resolved (`resolve_replica_identity`).
+    super::replica::identity_from_env().context("resolving this hub replica's identity")?;
     // Installed as early, for the same reason: a request may arrive at any
     // time once the coordinator sees the PID file. Never resolves for a
     // daemon that does not take in-place hand-overs.
@@ -1821,15 +1835,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     .context("resolving the hub database for the hot-upgrade salvage extension")?;
                     match upgrade_database.open().await {
                         Ok(db) => {
-                            let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                                .unwrap_or_else(|_| "ah-local".to_string());
-                            let node_id = std::env::var("AH_NODE_ID").unwrap_or_else(|_| {
-                                format!(
-                                    "{}-{}",
-                                    gethostname::gethostname().to_string_lossy(),
-                                    std::process::id()
-                                )
-                            });
+                            // G7: the same ids the replica runs under; the
+                            // start already refused db-claimed without them.
+                            let deployment_id = super::replica::process_deployment_id()?;
+                            let node_id = super::replica::process_node_id()?;
                             let reattach_window = executor_presence
                                 .as_ref()
                                 .map(|p| p.cfg().reattach_window)
@@ -2001,6 +2010,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // with peers, one node lease lifetime (set once the replica identity is
     // resolved, in the REST start-up below); zero on a single node.
     let mut replica_startup_grace_floor = Duration::ZERO;
+    // FHA-M8 (G7): the node the PID file names; `Some` only in `db-claimed`
+    // coordination, once the REST start-up has claimed the state directory.
+    let mut replica_pid_file_node: Option<String> = None;
     let mut prompt_subscriber_controller: Option<
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
@@ -2257,6 +2269,37 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             .context("resolving this hub replica's identity")?;
         if replica.mode.is_multi_replica() {
             replica_startup_grace_floor = replica.node_lease_ttl;
+        }
+        // FHA-M8 (G7): the state directory (the PID file's) belongs to one
+        // replica. Claimed before anything else writes to it, so a server
+        // started under another node's directory stops here.
+        {
+            let state_dir = pid_file_path
+                .parent()
+                .map(Path::to_path_buf)
+                .context("the PID file path has no parent directory")?;
+            let adopt_from = std::env::var(super::replica::ADOPT_STATE_FROM_NODE_ENV)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let claim_db = if replica.mode.is_multi_replica() {
+                Some(
+                    hub_database
+                        .open()
+                        .await
+                        .context("opening the hub database to check the state directory's node")?,
+                )
+            } else {
+                None
+            };
+            super::replica::claim_state_directory(
+                &state_dir,
+                &replica,
+                adopt_from.as_deref(),
+                claim_db.as_ref().map(|db| db.pool()),
+            )
+            .await?;
+            replica_pid_file_node = replica.session_owner();
         }
         if replica.mode.is_multi_replica() {
             info!(
@@ -4455,6 +4498,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // (`daemon::upgrade::predecessor_path_env`).
         activation_store: ah_server::current_build::own_activation_store(),
         path_env: std::env::var("PATH").ok(),
+        node_id: replica_pid_file_node.clone(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;

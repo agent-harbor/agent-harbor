@@ -32,20 +32,192 @@ use super::hub_database::HubDatabase;
 /// endpoint they forward requests to.
 const NODE_ENDPOINT: &str = "internal";
 
+/// A single node's default node id: hostname plus PID. Never a replica's
+/// (`ah_domain_types::replica_ids`, G7).
+pub(crate) fn hostname_pid() -> String {
+    format!(
+        "{}-{}",
+        gethostname::gethostname().to_string_lossy(),
+        std::process::id()
+    )
+}
+
+/// The coordination mode and ids from the process environment, with no
+/// database check: the server runs it first thing at start, so nothing that
+/// reads `AH_NODE_ID` or `AH_DEPLOYMENT_ID` later in the process can meet
+/// `db-claimed` mode without them (G7).
+pub(crate) fn identity_from_env() -> Result<ReplicaIdentity> {
+    Ok(ReplicaIdentity::from_lookup(
+        |name| std::env::var(name).ok(),
+        hostname_pid,
+    )?)
+}
+
+/// This process's node id under the one rule of
+/// `ah_domain_types::replica_ids`: never hostname plus PID in `db-claimed`
+/// mode.
+pub(crate) fn process_node_id() -> Result<String> {
+    Ok(ah_domain_types::replica_ids::node_id(
+        |name| std::env::var(name).ok(),
+        hostname_pid,
+    )?)
+}
+
+/// This process's deployment id under the one rule of
+/// `ah_domain_types::replica_ids`: never `ah-local` in `db-claimed` mode.
+pub(crate) fn process_deployment_id() -> Result<String> {
+    Ok(ah_domain_types::replica_ids::deployment_id(|name| {
+        std::env::var(name).ok()
+    })?)
+}
+
+/// The file beside the PID file naming the replica a state directory
+/// belongs to (`specs/CLI/server.md` § "ENVIRONMENT (hub replicas)", G7).
+pub(crate) const NODE_ID_FILE: &str = "node-id";
+
+/// The variable that lets a replica take over a dead replica's state
+/// directory, naming the node recorded in it.
+pub(crate) const ADOPT_STATE_FROM_NODE_ENV: &str = "AH_ADOPT_STATE_FROM_NODE";
+
+/// What [`claim_state_directory`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StateDirClaim {
+    /// A single node: the directory is not claimed.
+    SingleNode,
+    /// The directory named no node (new, or from before G7) and now names
+    /// this one.
+    Recorded,
+    /// The directory already named this node.
+    Own,
+    /// The directory named `from`, whose lease had expired, and now names
+    /// this node.
+    Adopted { from: String },
+}
+
+/// Claim `state_dir` for this replica (G7). In `db-claimed` mode a state
+/// directory belongs to one node, recorded in [`NODE_ID_FILE`]: a directory
+/// naming no node is claimed; one naming another node is refused unless
+/// `adopt_from` names exactly that node and the database shows its node lease
+/// expired, under the expiry rule of reconciliation. Two replicas therefore
+/// never share a directory, even one after the other. The adopted node's
+/// sessions need nothing here: [`claim_reconciliation_scope`] adopts every
+/// expired node's.
+///
+/// On a single node nothing is recorded, and `adopt_from` is refused, since
+/// adoption has no meaning there. `pool` is the hub database, required in
+/// `db-claimed` mode.
+pub(crate) async fn claim_state_directory(
+    state_dir: &std::path::Path,
+    replica: &ReplicaIdentity,
+    adopt_from: Option<&str>,
+    pool: Option<&sqlx::AnyPool>,
+) -> Result<StateDirClaim> {
+    if !replica.mode.is_multi_replica() {
+        if let Some(adopt_from) = adopt_from {
+            anyhow::bail!(
+                "{ADOPT_STATE_FROM_NODE_ENV}={adopt_from} applies only to a hub replica \
+                 ({}=db-claimed); unset it to start this single node",
+                ah_local_db::coordination_mode::COORDINATION_MODE_ENV,
+            );
+        }
+        return Ok(StateDirClaim::SingleNode);
+    }
+    let path = state_dir.join(NODE_ID_FILE);
+    let recorded = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text.trim().to_string()).filter(|id| !id.is_empty()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "reading this state directory's node from {}",
+                    path.display()
+                )
+            });
+        }
+    };
+    let node_id = replica.node_id.as_str();
+    let Some(recorded) = recorded else {
+        // A new directory, or one a server from before G7 used: it names no
+        // node yet, so the first replica to start on it claims it.
+        write_node_id(&path, node_id)?;
+        info!(
+            node_id,
+            state_dir = %state_dir.display(),
+            "recording node {node_id} for state dir {}",
+            state_dir.display()
+        );
+        return Ok(StateDirClaim::Recorded);
+    };
+    if recorded == node_id {
+        if let Some(adopt_from) = adopt_from {
+            warn!(
+                node_id,
+                adopt_from,
+                "{ADOPT_STATE_FROM_NODE_ENV} is set, but the state directory is already this \
+                 node's; nothing to adopt"
+            );
+        }
+        return Ok(StateDirClaim::Own);
+    }
+    let Some(adopt_from) = adopt_from else {
+        anyhow::bail!(
+            "the state directory {} belongs to hub replica {recorded} ({}), and this server is \
+             {node_id}: replicas never share a state directory. If {recorded} is gone for good, \
+             set {ADOPT_STATE_FROM_NODE_ENV}={recorded} to take its directory over (accepted once \
+             its node lease has expired)",
+            state_dir.display(),
+            path.display(),
+        );
+    };
+    if adopt_from != recorded {
+        anyhow::bail!(
+            "{ADOPT_STATE_FROM_NODE_ENV}={adopt_from} does not name the node the state directory \
+             {} belongs to, which is {recorded}; set {ADOPT_STATE_FROM_NODE_ENV}={recorded} to \
+             take it over",
+            state_dir.display(),
+        );
+    }
+    let pool = pool.context("checking a state directory's node needs the hub database")?;
+    let live = ServerNodeStore::new(pool)
+        .lease_is_live(&recorded, replica.node_lease_ttl_secs())
+        .await
+        .with_context(|| format!("reading the node lease of {recorded}"))?;
+    if live {
+        anyhow::bail!(
+            "hub replica {recorded}'s node lease is live, so it may still be running: its state \
+             directory {} is not adopted. Stop it and retry once its lease has expired (at most \
+             {} s after its last renewal), keeping {ADOPT_STATE_FROM_NODE_ENV}={recorded}",
+            state_dir.display(),
+            replica.node_lease_ttl_secs(),
+        );
+    }
+    write_node_id(&path, node_id)?;
+    warn!(
+        node_id,
+        adopted_from = %recorded,
+        state_dir = %state_dir.display(),
+        "adopting the state directory of hub replica {recorded}, whose node lease has expired, \
+         as {node_id}"
+    );
+    Ok(StateDirClaim::Adopted { from: recorded })
+}
+
+/// Write `node_id` to `path` atomically: a crash leaves the old file or the
+/// new one, never a partial id.
+fn write_node_id(path: &std::path::Path, node_id: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{node_id}\n"))
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("recording node {node_id} in {}", path.display()))?;
+    Ok(())
+}
+
 /// This replica's identity, from the process environment. Refused when the
 /// `db-claimed` mode is selected without a node or deployment id, or over a
 /// database the replicas cannot share.
 pub(crate) fn resolve_replica_identity(hub_database: &HubDatabase) -> Result<ReplicaIdentity> {
-    let identity = ReplicaIdentity::from_lookup(
-        |name| std::env::var(name).ok(),
-        || {
-            format!(
-                "{}-{}",
-                gethostname::gethostname().to_string_lossy(),
-                std::process::id()
-            )
-        },
-    )?;
+    let identity = identity_from_env()?;
     if identity.mode == CoordinationMode::DbClaimed && !hub_database.is_single_owner_postgres() {
         anyhow::bail!(
             "{}=db-claimed needs the hub's database in PostgreSQL ({}): replicas cannot share a \
@@ -401,4 +573,182 @@ pub(crate) fn singleton_gate(
         }
     });
     SingletonGate { job, term, fence }
+}
+
+/// G7: a state directory belongs to one hub replica. Each test runs the claim
+/// against a real database (in-memory SQLite, whose `server_nodes` and
+/// database-time expiry are the ones PostgreSQL runs) and a real directory.
+#[cfg(test)]
+mod state_directory_tests {
+    use super::*;
+    use ah_local_db::Database;
+
+    fn replica(node_id: &str) -> ReplicaIdentity {
+        ReplicaIdentity {
+            mode: CoordinationMode::DbClaimed,
+            node_id: node_id.to_string(),
+            deployment_id: "prod".to_string(),
+            node_lease_ttl: Duration::from_secs(30),
+        }
+    }
+
+    /// A database where `node_id` holds a live node lease.
+    async fn database_with_live_node(node_id: &str) -> Database {
+        let db = Database::open_in_memory().await.expect("open in-memory database");
+        ServerNodeStore::new(db.pool())
+            .register(node_id, "v", "e")
+            .await
+            .expect("register the node");
+        db
+    }
+
+    /// Age `node_id`'s last renewal by an hour of database time.
+    async fn expire(db: &Database, node_id: &str) {
+        let hour_ago = ah_local_db::db_time::db_now_plus(db.pool(), -3600).await.unwrap();
+        sqlx::query("UPDATE server_nodes SET heartbeat_at = ? WHERE node_id = ?")
+            .bind(&hour_ago)
+            .bind(node_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    fn recorded(dir: &std::path::Path) -> String {
+        std::fs::read_to_string(dir.join(NODE_ID_FILE)).unwrap().trim().to_string()
+    }
+
+    /// Fails if a second replica can start on a directory a first one claimed.
+    #[tokio::test]
+    async fn a_start_under_another_node_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database_with_live_node("hub-a").await;
+        let claim =
+            claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool())).await;
+        assert_eq!(claim.unwrap(), StateDirClaim::Recorded);
+        // Its own restart keeps the directory.
+        let again =
+            claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool())).await;
+        assert_eq!(again.unwrap(), StateDirClaim::Own);
+
+        let refusal = claim_state_directory(dir.path(), &replica("hub-b"), None, Some(db.pool()))
+            .await
+            .expect_err("hub-b must not start on hub-a's directory");
+        let message = format!("{refusal:#}");
+        assert!(
+            message.contains("hub-a") && message.contains("hub-b"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("{ADOPT_STATE_FROM_NODE_ENV}=hub-a")),
+            "the refusal names the remedy: {message}"
+        );
+        assert!(
+            !message.contains("delete"),
+            "never 'delete the file': {message}"
+        );
+        assert_eq!(recorded(dir.path()), "hub-a");
+    }
+
+    /// Fails if a directory is adopted from a node whose lease is still live,
+    /// or under a name that is not the recorded node.
+    #[tokio::test]
+    async fn adoption_needs_the_recorded_node_and_its_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database_with_live_node("hub-a").await;
+        claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool()))
+            .await
+            .unwrap();
+
+        let live = claim_state_directory(
+            dir.path(),
+            &replica("hub-b"),
+            Some("hub-a"),
+            Some(db.pool()),
+        )
+        .await
+        .expect_err("hub-a's lease is live");
+        assert!(format!("{live:#}").contains("lease is live"), "{live:#}");
+
+        expire(&db, "hub-a").await;
+        let wrong = claim_state_directory(
+            dir.path(),
+            &replica("hub-b"),
+            Some("hub-c"),
+            Some(db.pool()),
+        )
+        .await
+        .expect_err("hub-c is not the recorded node");
+        assert!(format!("{wrong:#}").contains("does not name"), "{wrong:#}");
+        assert_eq!(recorded(dir.path()), "hub-a", "a refusal changes nothing");
+    }
+
+    /// Fails if an explicit adoption of an expired node's directory is
+    /// refused, or leaves the directory naming the old node.
+    #[tokio::test]
+    async fn adoption_is_accepted_once_the_recorded_nodes_lease_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database_with_live_node("hub-a").await;
+        claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool()))
+            .await
+            .unwrap();
+        expire(&db, "hub-a").await;
+
+        let claim = claim_state_directory(
+            dir.path(),
+            &replica("hub-b"),
+            Some("hub-a"),
+            Some(db.pool()),
+        )
+        .await;
+        assert_eq!(
+            claim.unwrap(),
+            StateDirClaim::Adopted {
+                from: "hub-a".to_string()
+            }
+        );
+        assert_eq!(recorded(dir.path()), "hub-b");
+        // hub-a can no longer start there.
+        claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool()))
+            .await
+            .expect_err("the directory is hub-b's now");
+    }
+
+    /// Fails if a directory a server from before G7 used (a PID file without
+    /// a node id, no node-id file) is not claimed by the first replica, or
+    /// stays open to a second one.
+    #[tokio::test]
+    async fn a_pre_g7_directory_is_claimed_once_then_refuses_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.pid"),
+            r#"{"pid":77,"version":"0.6.17","started_at":"2026-11-30T00:00:00Z","control_sock":"/run/ah.sock"}"#,
+        )
+        .unwrap();
+        let db = database_with_live_node("hub-a").await;
+
+        let claim =
+            claim_state_directory(dir.path(), &replica("hub-a"), None, Some(db.pool())).await;
+        assert_eq!(claim.unwrap(), StateDirClaim::Recorded);
+        assert_eq!(recorded(dir.path()), "hub-a");
+        claim_state_directory(dir.path(), &replica("hub-b"), None, Some(db.pool()))
+            .await
+            .expect_err("claimed once, then hub-a's");
+    }
+
+    /// Fails if a single node records a node or accepts the adoption variable.
+    #[tokio::test]
+    async fn a_single_node_claims_nothing_and_refuses_the_adoption_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = ReplicaIdentity {
+            mode: CoordinationMode::SingleNode,
+            ..replica("host-42")
+        };
+        let claim = claim_state_directory(dir.path(), &single, None, None).await;
+        assert_eq!(claim.unwrap(), StateDirClaim::SingleNode);
+        assert!(!dir.path().join(NODE_ID_FILE).exists());
+        let refusal = claim_state_directory(dir.path(), &single, Some("hub-a"), None)
+            .await
+            .expect_err("adoption outside db-claimed mode");
+        assert!(format!("{refusal:#}").contains("db-claimed"), "{refusal:#}");
+    }
 }

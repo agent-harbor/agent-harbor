@@ -1586,8 +1586,7 @@ pub struct GcResourcesArgs {
 impl GcResourcesArgs {
     /// Execute the provider sweep against this host's non-ZFS local providers.
     pub async fn run(&self) -> Result<()> {
-        let deployment_id =
-            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| DEFAULT_AH_DEPLOYMENT_ID.into());
+        let deployment_id = ah_domain_types::replica_ids::deployment_id_from_env();
         let providers = local_resource_providers();
         let min_age = std::time::Duration::from_secs(u64::from(self.min_age_hours) * 3600);
         let report = gc_providers(
@@ -1825,7 +1824,6 @@ fn zfs_temp_mount_root() -> PathBuf {
     PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT)
 }
 const DEFAULT_ZFS_GC_MIN_AGE_HOURS: u32 = 24;
-const DEFAULT_AH_DEPLOYMENT_ID: &str = "ah-local";
 
 /// The lease id AH stamps on both members of a workspace closure for
 /// `ah:branch=<branch>`: `zfs-workspace:<branch>` (`ZfsProvider`'s workspace
@@ -2230,8 +2228,7 @@ fn run_zfs_snapshot_gc_with(
     destroyer: &dyn ZfsGcDestroyer,
 ) -> Result<ZfsGcReport> {
     let resources = collect_zfs_gc_candidates(args, runner)?;
-    let deployment_id =
-        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| DEFAULT_AH_DEPLOYMENT_ID.into());
+    let deployment_id = ah_domain_types::replica_ids::deployment_id_from_env();
     let (candidates, mut protected) = partition_zfs_gc_resources(
         resources,
         args.min_age_hours,
@@ -4846,7 +4843,14 @@ exit 1
     #[serial_test::parallel(env)]
     fn zfs_gc_uses_canonical_default_deployment_id() {
         let _log = test_log("canonical-default-deployment");
-        assert_eq!(DEFAULT_AH_DEPLOYMENT_ID, "ah-local");
+        assert_eq!(
+            ah_domain_types::replica_ids::DEFAULT_DEPLOYMENT_ID,
+            "ah-local"
+        );
+        assert_eq!(
+            ah_domain_types::replica_ids::deployment_id(|_| None).as_deref(),
+            Ok("ah-local")
+        );
     }
 
     #[cfg(unix)]

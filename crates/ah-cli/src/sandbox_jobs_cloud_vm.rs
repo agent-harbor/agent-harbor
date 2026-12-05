@@ -94,10 +94,7 @@ pub const ENV_CONFIRM_SECS: &str = "AH_SANDBOX_CLOUD_VM_CONFIRM_TIMEOUT_SECS";
 
 /// The deployment id every AH-created cloud resource is stamped with.
 pub fn deployment_id_from_env() -> String {
-    std::env::var("AH_DEPLOYMENT_ID")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "ah-local".to_string())
+    ah_domain_types::replica_ids::deployment_id_from_env()
 }
 
 fn env_secs(key: &str, default: u64) -> Duration {

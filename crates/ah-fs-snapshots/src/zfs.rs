@@ -1766,7 +1766,7 @@ impl ZfsProvider {
     }
 
     fn resource_owner() -> String {
-        std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string())
+        ah_domain_types::replica_ids::deployment_id_from_env()
     }
 
     fn resource_policy(lifecycle: &str) -> ZfsResourcePolicy {

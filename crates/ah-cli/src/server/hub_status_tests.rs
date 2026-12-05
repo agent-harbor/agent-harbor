@@ -83,6 +83,7 @@ impl Hub {
             postgres_min_memory_mib: 0,
             owner: None,
             postgres_url: Some(PG_URL.to_string()),
+            coordination_db_claimed: false,
             now: NOW.to_string(),
         })
         .map(|_| ())
