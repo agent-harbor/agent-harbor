@@ -1930,7 +1930,11 @@ traces exist, on recorded metadata.
     strategy), is never worse than placing sessions by a concurrency cap alone, and does not
     decrease as the error grows. Launches the operator forced (a named
     account, or an explicit override after a warning) and spending outside Agent Harbor are
-    counted and reported apart.
+    counted and reported apart. _Proposed amendment to the measure (`[status:proposed]`, until the
+    operator confirms it):_ the pairs counted are those in which at least one session that Agent
+    Harbor placed by its own choice ran, whether it was launched in that window or carried into it
+    from the window before, so a window that only carried sessions placed earlier, with no new
+    launch, is measured too.
   - _Rationale_: One over-admission stalls every concurrent session on the account (and, if the
     cache hypothesis above holds, their caches), so it is worth more than any scoring preference.
   - _Observation_: a metric of 5-hour limit events per account window, split by cause (placed by
@@ -4022,6 +4026,31 @@ burn plus the candidate's must stay under $(1-\mu) R_{\text{eff}}/T$: with 20% o
 2.55 times the average rate $\hat C_5/5$ h, so the account takes more concurrent sessions
 than the cap would allow; with 60% of the time left and 20% of the capacity it takes fewer.
 
+**Spend carried into the next window.** A session that outlives the reset keeps spending in the
+window that follows, and the gate tests only new bindings, so nothing tests it again there. Each
+live session's projected spend beyond the reset is therefore charged to the next window, and the
+candidate is admitted only if that window takes it too. With $T$ the time left and $W_5$ the
+window's length, the **carry** of session $i$ is
+
+$$E^+_i = \min\big(b_i\, W_5,\ \max(0,\ S_i - s_i - b_i\, T)\big)$$
+
+(for the candidate $s = 0$ and $b, S$ the same upper quantiles as in $E_c$): what remains of its
+total once the current window has taken its share, at most one window at its burn; a session with
+no total carries $b_i W_5$. The next window opens with its whole capacity, so its **carry load** is
+
+$$L^+_a = \frac{\sum_{i \in \text{live}(a)} E^+_i + E^+_c + \delta\, W_5}{(1-\mu)\, \hat C_5}$$
+
+and the candidate is admitted iff it passes the test above **and** $L^+_a \le \theta_a$. A denial
+by the carry test is a denial like any other (it sets `closed_since` and ends as "When no account
+passes" below says). When the window has closed or none is open, $T$ is the time left of the window
+the next request opens, and its successor is charged the same way. A window with no reset instant
+(continuously rolling) has no next window and no carry test: its test already projects over
+$W_5$. After the reset the carried sessions are live sessions of the new window and its test counts
+them through $E_i$. Near the reset $T$ goes to 0, so the current window's test admits almost anything
+and the carry test is what decides: a burst admitted in the last minutes of a window cannot
+exhaust the next one. _Status:_ 🚧 not implemented: the gate tests the current window only
+([issue](../issues/2026-12-05-five-hour-admission-charges-no-spend-past-the-reset-so-a-burst-admitted-near-it-can-exhaust-the-next-window.org)).
+
 **Availability and the concurrency cap.** The gate is _available_ when $\hat C_5$ is known (a
 percent-only window's is 100, above), the
 observation is no older than `telemetry-max-age` (default 15 min), and the candidate has an
@@ -4150,7 +4179,8 @@ empty), by launch class:
   ($\theta = 1$ gives $b_c + \mu B$; clamped to $[0, T]$; the window's reset is the upper bound),
   because the left side shrinks faster than the right. The closed form ignores the totals that
   cap a session's projection, so the eta is checked by re-evaluating the gate minute by minute and
-  the re-evaluation wins when they differ. The request
+  the re-evaluation wins when they differ. The closed form covers the current window's test only;
+  when the carry test refuses, the eta is the re-evaluation's, and it can lie past the reset. The request
   waits at most `queue-max-wait` (default 30 min), re-tested each minute and on every session end
   or reset; then, if the eta is later, it is handed back to the scheduler as `deferred` with its
   next attempt at the eta. The scheduler keeps a deferred request durably on its run
@@ -4221,6 +4251,14 @@ _Worked examples_ (invented fixture `agy:a1`, $\hat C_5 = 100\,000$ units, $\mu 
    without the correction the budget is $42\,500$ and $L = 0.988$ would have admitted it.
 5. _Unavailable._ The reading is 20 min old (older than 15): the gate is unavailable and the
    cap applies: an account with 2 live sessions is excluded as today.
+6. _Carry into the next window._ $r_5 = 0.5$, 30 min left, a fresh reading: budget
+   $0.85 \cdot 50\,000 = 42\,500$. A live session at $20\,000$/h with $60\,000$ of its total left
+   projects $10\,000$ here and carries $\min(100\,000,\ 50\,000) = 50\,000$; a candidate at
+   $20\,000$/h with $S_{0.9} = 60\,000$ does the same. The current window gives
+   $L = 20\,000/42\,500 = 0.471$, but the carry load is
+   $L^+ = 100\,000/(0.85 \cdot 100\,000) = 1.176$: denied. Admitted, the two sessions would spend
+   the whole next window in its first 2.5 h. A candidate with $S_{0.9} = 30\,000$ carries
+   $20\,000$: $L^+ = 70\,000/85\,000 = 0.824$, admitted.
 
 <a id="mas-horizon"></a>
 
