@@ -3,7 +3,7 @@
 
 //! The front-ends an organization's person enrolled to decide approval requests
 //! themselves (`specs/Interactive-Login-Requests.md` APR-AREQ12; migration
-//! `20261205000100_approval_front_ends`).
+//! `20261205000200_approval_front_ends`).
 //!
 //! Each front-end holds a decision key in its platform's key store, used only
 //! after the platform confirms the person. Only the key's public half is

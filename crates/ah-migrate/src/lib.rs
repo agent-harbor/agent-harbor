@@ -449,7 +449,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///
 /// * `approval_front_ends`: the front-ends a person enrolled to decide approval
 ///   requests themselves (Interactive-Login-Requests.md APR-AREQ12; migration
-///   `20261205000100_approval_front_ends`). The front-end routes enrol one
+///   `20261205000200_approval_front_ends`). The front-end routes enrol one
 ///   (INSERT), read an organization's front-ends (SELECT) and record a
 ///   decision or revoke one (UPDATE), each in the organization's signed tenant
 ///   transaction. Nothing deletes a front-end (a revoked one stays on record),

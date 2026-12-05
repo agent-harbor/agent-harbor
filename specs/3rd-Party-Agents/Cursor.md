@@ -64,7 +64,29 @@ exactly what the verification exists to prevent.
 ### Extensions Compatibility
 
 - **MCP**: Merged into the workspace-local `.cursor/mcp.json` file.
-- **Rules**: Written to the workspace `.cursor/rules/` directory.
+- **Rules**: Written to the workspace `.cursor/rules/` directory as `.mdc`
+  files (see [Rules](#rules)); the Agents Window ignores `.md` files there.
+- **Skills**: `.cursor/skills/<name>/SKILL.md`; the Agents Window also reads
+  `.agents/skills/` (see [Cursor-CLI.md § Skill Files](Cursor-CLI.md#skill-files)).
+
+### Rules
+
+Cursor is now **Grok Build** (renamed 2026-11-30) and the IDE is the "Agents
+Window"; its paths stay `.cursor/` and `~/.cursor/`. Source for this section:
+<https://docs.grok.com/build/agents-window/rules>, checked 2026-12-04.
+
+- Project rules live in `.cursor/rules/**/*.mdc` (nested folders allowed).
+  The Agents Window **ignores `.md` files** there, so a rule Agent Harbor
+  writes must use the `.mdc` extension.
+- `.mdc` frontmatter: `description`, `globs` (comma-separated), `alwaysApply`.
+  The four rule types follow from it: Always (`alwaysApply: true`), Apply
+  Intelligently (`description` only), Specific Files (`globs`), Manual
+  (invoked as `@rule-name`).
+- `AGENTS.md` at the root and in subdirectories is read too; nested files
+  combine and the more specific one wins. The legacy `.cursorrules` is still
+  read.
+- User Rules live in the settings UI; `~/.cursor/rules/*.mdc` is read only by
+  self-hosted workers. Team Rules come from the dashboard.
 
 ### Remote LLM proxy
 

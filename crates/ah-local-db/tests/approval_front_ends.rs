@@ -3,7 +3,7 @@
 
 //! The store of enrolled approval front-ends (`ah_local_db::ApprovalFrontEnds`;
 //! `specs/Interactive-Login-Requests.md` APR-AREQ12; migration
-//! `20261205000100_approval_front_ends`).
+//! `20261205000200_approval_front_ends`).
 //!
 //! Run: `cargo nextest run -p ah-local-db --test approval_front_ends`
 
