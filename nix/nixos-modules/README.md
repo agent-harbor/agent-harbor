@@ -438,6 +438,17 @@ above does.
 | `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
 | `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
 
+Each hop to the database is protected on its own. PgBouncer reaches
+PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
+Unix socket or loopback, which `pgbouncer.listenAddress` (default
+`127.0.0.1`) gives. A non-loopback `pgbouncer.listenAddress` requires client
+TLS on the pool's own listener: a certificate and key for PgBouncer,
+`client_tls_sslmode = require` or stricter, and `hostssl` rules with
+`scram-sha-256` for the admitted networks in the pool's HBA file. The module
+refuses a non-loopback listener without them; PostgreSQL's
+`database.enableSSL` does not satisfy this, because it protects only
+PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
 #### Backup Options
 
 | Option                         | Type   | Default                 | Description                    |
@@ -466,6 +477,9 @@ the same passphrase; keep a copy outside the host.
 | `monitoring.enable`        | bool   | false       | Enable postgres_exporter |
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
+
+postgres_exporter reads the database over the local Unix socket, never
+over TCP to another host.
 
 #### Streaming Replication
 
