@@ -939,6 +939,67 @@ pub struct WithdrawApprovalRequest {
     pub reason: Option<String>,
 }
 
+/// Response of `POST /api/v1/approval-requests/{id}/decision-challenge`: a
+/// single-use challenge an enrolled front-end has its platform sign to decide
+/// the request (`specs/Interactive-Login-Requests.md` APR-AREQ12). It is bound
+/// to the request and to the decision it was asked for (the body of the
+/// challenge request: `decision`, `editedText`, `reason`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChallenge {
+    /// The challenge, base64url; sent back in `Ah-Decision-Challenge`.
+    pub challenge: String,
+    /// When it stops being accepted (ISO 8601, UTC): five minutes from now.
+    pub expires_at: String,
+    /// The bytes the platform signs (ECDSA P-256 with SHA-256), base64url:
+    /// `ah-approval-decision-v1`, the request id, the challenge and the
+    /// SHA-256 of the decision, one per line. The signature (DER or the
+    /// 64-byte `r || s`, base64url) goes in `Ah-Decision-Signature`.
+    pub signed_message: String,
+}
+
+/// Body of `POST /api/v1/approval-front-ends`: enrol a front-end to decide
+/// approval requests itself (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolApprovalFrontEnd {
+    /// Its name (`codetracer`): 1..=64 ASCII letters, digits, `-`, `_`, `.`.
+    pub name: String,
+    /// The public half of its decision key, held in its platform's key store:
+    /// a P-256 point, uncompressed SEC1, base64url.
+    pub public_key: String,
+}
+
+/// An enrolled approval front-end (APR-AREQ12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEnd {
+    /// Its name.
+    pub name: String,
+    /// The person who enrolled it; its decisions are that person's.
+    pub enrolled_by: String,
+    /// When it was enrolled.
+    pub enrolled_at: String,
+    /// When it last decided a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    /// When it was revoked; a revoked front-end's decisions are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+}
+
+/// Response of `GET /api/v1/approval-front-ends`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalFrontEndList {
+    /// The organization's front-ends, revoked ones included, by name.
+    pub front_ends: Vec<ApprovalFrontEnd>,
+}
+
 /// Response of `GET /api/v1/approval-requests`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
