@@ -1709,18 +1709,14 @@ version and the list of capabilities the holder is permitted to call.
 This lets the language wrappers fail fast on calls that aren't
 supported by the deployment (e.g. a self-hosted server without
 managed channels disables `channels.notify`). **The returned list is
-also role-filtered** (per the role-gated capabilities above): for a
-caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
-`channels.notify`, and `writeLoopState` are **omitted** from
-`capabilities`, so a well-behaved wrapper never offers them — but the
-server still enforces the gate on the wire (the discovery list is a
-convenience, not the boundary).
-
-The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
-non-`{manager, supervisor}` token is not offered `spawnSession`,
-`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
-`cancelOperation`, `resumeOperation`, `reconcileOperation`, or
-`deliverWaitEvent`.
+also role-filtered**: for a caller whose role ∉ `{manager, supervisor}`,
+every capability gated in [Authentication and scope](#authentication-and-scope)
+is **omitted** from `capabilities`, and so are `startOperation`,
+`cancelOperation`, `resumeOperation`, `reconcileOperation`,
+`deliverWaitEvent`, `startWorkflowRun` and `cancelWorkflowRun`. A
+well-behaved wrapper therefore never offers them, but the server still
+enforces the gate on the wire (the discovery list is a convenience, not the
+boundary). The filter is `handlers::sdk::capabilities_for_role`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server

@@ -548,6 +548,12 @@
       =(owner, term, epoch)= lineage (MAS-INV14), applied in order, a delayed plan
       of a previous term ignored; an operator-named =planner-owner= only for a
       deployment with no hub, never elected. A single active hub until MRP9 lands.
+    - [ ] The policy classes are planned jointly over shared accounts
+      (Credentials-Management.md § Placement, Policy classes): one computation
+      places every class's holds, =reserve_plan= rows carry =class_id=, rule 2's
+      $h_a$ sums every class's holds, and a hold on $M$ is drawn only by an
+      $M$-pinned slot of its own class; a class first seen since the last plan
+      honours every hold, draws none and triggers a recomputation.
     - [ ] Both selection sites read the plan through the library (MAS-CON1,
       stage order of MAS-INV1: hard exclusions, entitlement, admission, then the
       reserve tier, then scores and the expiry boost); named, affinity and
@@ -577,6 +583,12 @@
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-20 (stages permuted) and MUT-46 (the multi-site margin dropped) turn it red.
+    - test_name: test_reserve_policy_classes_share_holds
+      file: crates/ah-capacity-planner/tests/reserve.rs
+      description: Two policy classes share account a1; class A's floor for model M is held on a1. A non-pinned slot of class B and an M-pinned slot of class B both see a1 as a holder and are placed elsewhere; an M-pinned slot of class A draws the hold; a class first seen since the plan draws no hold. Control: with class A's hold absent, class B's slots take a1 on score.
+      status: pending
+      allowed_mocks: none (pure functions)
+      falsifying_mutation: rule 2's h_a restricted to the slot's own class (the independent plans) turns it red.
 
 ** MRP9: The hub holds no state outside its database (MAS-INV29): design and simulation
    :PROPERTIES:

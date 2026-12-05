@@ -308,6 +308,10 @@ pub mod muse;
 #[cfg(feature = "zcode")]
 pub mod zcode;
 
+// The ZCode version probe guard (also used by the recovery probe, which is
+// not feature-gated): never run the ZCode desktop app.
+pub mod zcode_probe;
+
 // ZCode session writer
 #[cfg(feature = "zcode")]
 pub mod zcode_session;

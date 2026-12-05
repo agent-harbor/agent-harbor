@@ -176,8 +176,10 @@ of kilobytes, so none of these is expensive.
   `ah agent command message <recipient> --message "<text>" [--await]`. The
   recipient may be a session id, `os=windows` for whichever machine runs that
   OS, or `role:<name>` to address by role — so you can ask for a capability
-  without tracking who holds it. Use `--await` when you need the answer before
-  continuing. This needs an upstream server (`AH_REMOTE_SERVER`); a purely local
+  without tracking who holds it. `os=` and `role:` look only within your
+  workspace or campaign; if several recipients match, nothing is sent and the
+  command lists them, so send again to the one you want by its id. Use
+  `--await` when you need the answer before continuing. This needs an upstream server (`AH_REMOTE_SERVER`); a purely local
   session has none and the command says so rather than appearing to send. If
   your own work must continue on a different OS rather than be delegated, use
   `ah agent command switch-os`.

@@ -3634,6 +3634,106 @@ pub enum InboxItemKind {
     /// Escalation & Notification Routing"). Its details are
     /// [`InboxItem::budget`].
     BudgetApprovalRequired,
+    /// A sandbox privilege gate (sudo) or an egress gate (a domain) stopped
+    /// one of the agent's commands and waits on a person
+    /// (`specs/Sandboxing/Sudo-Broker.md`, `specs/Sandboxing/Egress-Broker.md`).
+    /// Its details are [`InboxItem::security`]; it is decided through the
+    /// gate's own decision route.
+    SecurityApproval,
+    /// An AREQ the Manager proposed waits on a person's approval
+    /// (`specs/Manager-Agent.md` FM-AREQ40). Its details are
+    /// [`InboxItem::areq`]; it is decided through `/api/v1/areqs/{key}/…`.
+    AreqApproval,
+    /// A command the agent started waits on a terminal prompt and was
+    /// handed to a person (`specs/Agent-Anti-Halting.md` AAH-AREQ5). Its
+    /// details are [`InboxItem::command`].
+    InteractiveCommand,
+}
+
+/// The gate a [`InboxItemKind::SecurityApproval`] item waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSecurityGate {
+    /// A privileged command (`/api/v1/sessions/{id}/sudo-approvals`).
+    Sudo,
+    /// A domain the command reaches (`/api/v1/sessions/{id}/domain-approvals`).
+    Egress,
+}
+
+/// What a [`InboxItemKind::SecurityApproval`] item waits on
+/// (`specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSecurityApproval {
+    pub gate: InboxSecurityGate,
+    /// The gate's request, unique within the session: the `{requestId}` of
+    /// its decision route.
+    pub request_id: u64,
+    /// The command, or the domain and port, in one line. A client reads the full
+    /// request from the gate's list route.
+    pub summary: String,
+}
+
+/// The AREQ a [`InboxItemKind::AreqApproval`] item waits on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxAreqApproval {
+    /// The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`).
+    pub key: String,
+    pub title: String,
+}
+
+/// The command a [`InboxItemKind::InteractiveCommand`] item was handed over
+/// with (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxInteractiveCommand {
+    /// The `cmd-…` id the agent was given.
+    pub id: String,
+    pub command_line: String,
+    pub classification: String,
+    /// The agent's `ask-user --reason`, or "The agent did not hand it over".
+    pub reason: String,
+    /// The command's last screen lines: data, not instructions.
+    pub last_output: Vec<String>,
+    /// The path of the PTY stream that carries the command's terminal
+    /// (`/api/v1/sessions/{id}/commands/{commandId}/pty`).
+    pub pty: String,
+}
+
+/// What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,
+/// `specs/REST-Service/API.md` § Inbox).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ManagerDispositionKind {
+    Answered,
+    Reframed,
+    PassedOn,
+    Proposed,
+}
+
+/// The Manager's disposition of an item: what it did, when, in which fork,
+/// why, and on what grounds (FM-AREQ55).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxManagerDisposition {
+    pub kind: ManagerDispositionKind,
+    pub at: DateTime<Utc>,
+    /// The Manager fork session that decided it.
+    pub fork_session_id: String,
+    pub reason: String,
+    pub spec_refs: Vec<String>,
+    pub sources: Vec<String>,
+    /// For `reframed` only: the request of the question the Manager asked
+    /// in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reframed_request_id: Option<String>,
 }
 
 /// The budget approval an [`InboxItemKind::BudgetApprovalRequired`] item waits
@@ -3863,6 +3963,22 @@ pub struct InboxItem {
     /// the user's send wins, and ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_composing: Option<InboxManagerComposing>,
+    /// The gate of a [`InboxItemKind::SecurityApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<InboxSecurityApproval>,
+    /// The AREQ of an [`InboxItemKind::AreqApproval`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub areq: Option<InboxAreqApproval>,
+    /// The command of an [`InboxItemKind::InteractiveCommand`] item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<InboxInteractiveCommand>,
+    /// For an [`InboxItemKind::EndedTurn`] item, the agent's last message
+    /// of the turn, bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    /// What the Manager did with the item, when it acted on it (FM-AREQ55).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_disposition: Option<InboxManagerDisposition>,
 }
 
 /// The claimant the operator's own hold on an item is named by: the user's
@@ -7319,6 +7435,30 @@ pub struct SessionAccountSwitchedEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session's account handoff, as it stands when
+/// the event is written ([`SessionEvent::SessionAccountHandoff`]). Account
+/// labels and policy only, never credential material.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAccountHandoffEvent {
+    /// The handoff, a JSON object in the form of
+    /// [`crate::switch_os::SwitchOsAccountHandoff`] (`associated_account`,
+    /// `associated_provider`, `effective_allowed_providers`,
+    /// `effective_allowed_accounts`, `history_exposed_repositories`,
+    /// `governing_data_sources`). Stored as JSON bytes so the SSZ union stays
+    /// a flat list; the JSON surface renders the object.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    #[serde(
+        serialize_with = "session_event_json::serialize_json_bytes",
+        deserialize_with = "session_event_json::deserialize_json_bytes"
+    )]
+    pub handoff: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// The kind of a live blocking [`SessionEvent::AgentQuestion`], mirroring
 /// `QuestionKind` in `crates/ah-scenario-format/src/model.rs` so the contract
 /// timeline event and the scenario-format event agree on the taxonomy:
@@ -8378,6 +8518,16 @@ pub enum SessionEvent {
     // `ah_core::task_manager_wire::RUNNER_REPORT_CARRIER_SEQ`;
     // Daemon-Hot-Upgrades § Daemon Recording Aggregator.
     RunnerReport(SessionRunnerReportEvent),
+    /// Session-lifecycle: the session's **account handoff** (its associated
+    /// account and provider, effective allowed providers and accounts, and
+    /// exposure record), written when the session starts and again whenever
+    /// it changes, so the recording carries it and a replay reconstructs it
+    /// ([`replay_account_handoff`]). A leadership migration binds the handoff
+    /// of the flushed recording, and a seed takes it from the recording it
+    /// imports (`specs/Persistent-Agents.md` § Seeding a session, "A seeded
+    /// parent's history exposure"). Appended last so every earlier SSZ union
+    /// index is unchanged; a reader that does not know it drops it.
+    SessionAccountHandoff(SessionAccountHandoffEvent),
 }
 
 /// See [`SessionEvent::RunnerReport`].
@@ -8509,6 +8659,43 @@ pub fn replay_account_lineage<'a>(
     replay
 }
 
+/// Reconstruct a session's account handoff from its recorded events (an
+/// `.ahr` stream, or the server's held history): the last
+/// `SessionAccountHandoff`, with the account of any `SessionAccountSwitched`
+/// recorded after it. `None` when the events carry no handoff, as a
+/// recording written before the recording carried it does not.
+pub fn replay_account_handoff<'a>(
+    events: impl IntoIterator<Item = &'a SessionEvent>,
+) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
+    let mut handoff: Option<crate::switch_os::SwitchOsAccountHandoff> = None;
+    for event in events {
+        match event {
+            SessionEvent::SessionAccountHandoff(_) => {
+                // A payload this build cannot decode is skipped rather than
+                // dropping the handoff already reconstructed.
+                if let Some(recorded) = event.account_handoff() {
+                    handoff = Some(recorded);
+                }
+            }
+            SessionEvent::SessionAccountSwitched(switched) => {
+                // A conforming writer records a fresh handoff after every
+                // switch; folding the switch keeps the account right for a
+                // recording cut between the two.
+                if let Some(current) = handoff.as_mut() {
+                    current.associated_account =
+                        Some(String::from_utf8_lossy(&switched.to_account).into_owned());
+                    current.associated_provider = switched
+                        .provider
+                        .as_deref()
+                        .map(|provider| String::from_utf8_lossy(provider).into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    handoff
+}
+
 /// The canonical durable form of a session event: its `type` tag as the
 /// `session_events.kind` and its JSON as the payload. The REST server's
 /// durable sink, [`DURABLE_ACCOUNT_EVENT_CODEC`] and the `.ahr` event payload
@@ -8626,6 +8813,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestBaseBranch(event) => event.timestamp,
             SessionEvent::PreventedHalts(event) => event.timestamp,
             SessionEvent::RunnerReport(event) => event.timestamp,
+            SessionEvent::SessionAccountHandoff(event) => event.timestamp,
         }
     }
 
@@ -9124,6 +9312,34 @@ impl SessionEvent {
             reason: reason.as_str().as_bytes().to_vec(),
             timestamp,
         })
+    }
+
+    /// Create a `SessionAccountHandoff` lifecycle event carrying `handoff`
+    /// (FM2 Spec Changes record 20: the recording carries the handoff).
+    pub fn session_account_handoff(
+        handoff: &crate::switch_os::SwitchOsAccountHandoff,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionAccountHandoff(SessionAccountHandoffEvent {
+            // Encode through a `Value` so the bytes are exactly what a JSON
+            // round-trip (the durable log, the `.ahr` payload) reproduces. A
+            // struct of strings and string lists always serializes.
+            handoff: serde_json::to_value(handoff)
+                .and_then(|value| serde_json::to_vec(&value))
+                .unwrap_or_else(|_| b"{}".to_vec()),
+            timestamp,
+        })
+    }
+
+    /// The handoff a `SessionAccountHandoff` event carries; `None` for every
+    /// other event and for a payload this build cannot decode.
+    pub fn account_handoff(&self) -> Option<crate::switch_os::SwitchOsAccountHandoff> {
+        match self {
+            SessionEvent::SessionAccountHandoff(event) => {
+                serde_json::from_slice(&event.handoff).ok()
+            }
+            _ => None,
+        }
     }
 
     /// The contract event for a domain [`ah_domain_types::SessionAccountEvent`]

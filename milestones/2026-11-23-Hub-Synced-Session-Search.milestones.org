@@ -126,6 +126,10 @@ to SDS30, and merge =origin/agents= before starting backend work.
   description: Against a real server and real imports, =ah session import --count= sorts each session into one category. One is held as it is now, one was appended to since its upload (held but older), one was left unfinished by a killed run, one was never uploaded, and one the server refused (missing, with its retry marker). The test checks the per-agent and total counts, the bounded missing sample, the JSON shape, the table, and the same answer in batches of two keys.
   status: passing
   file: crates/ah-cli/tests/session_import_count.rs
+- test_name: a_grown_session_whose_finalize_waits_counts_as_growing
+  description: A session that grew after its upload, whose finalize the import deferred because its file changed within six hours (design choice: session-search-mgr, 2026-12-05; Fleet-Session-Archive.md §3 "Finalize of a grown session"), is counted as =growing= (finalize deferred), not as held or =upload_unfinished=, in the JSON and the table. A first upload a killed run left unfinished still counts as =upload_unfinished=.
+  status: passing
+  file: crates/ah-cli/tests/session_import_count.rs
 - test_name: an_unreachable_server_fails_the_count_without_a_report
   description: A server that cannot be reached fails the count with a non-zero exit and a message that says so, and prints no report.
   status: passing

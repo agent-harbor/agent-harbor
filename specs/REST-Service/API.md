@@ -2565,9 +2565,9 @@ part of the session event stream.
 - `lineage` is omitted: the server holds no cost of the sessions a conversation continues.
   `context.window.source` is `record` when the usage record carries its own context window,
   else `catalog`, `one-million-variant` or `default`.
-- A caller the session's row rules admit (a member of the owning team; for a session no team
-  owns, an organization owner or operator, or any user of a deployment without organization
-  roles) reads
+- A caller the session's row rules admit (a member of the owning team; for a session in a
+  personal profile, its owner or an organization operator, per
+  [Resource Ownership](../Organizations-and-Teams.md#resource-ownership)) reads
   the same records the session event stream carries to that caller: the launcher's proxy
   records, and none of another user's. The routes widen nothing for a session with a row; for a
   session with no row only the user its records are bound to is admitted.
@@ -3016,12 +3016,39 @@ and `project_id` query filters.
 ```
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
-  `login_request`, `approval_request`, `async_feedback` or
-  `budget_approval_required`. A blocked question carries its text as
+  `login_request`, `approval_request`, `async_feedback`,
+  `budget_approval_required`, `security_approval`, `areq_approval` or
+  `interactive_command`. A blocked question carries its text as
   `question`; an approval request its step's summary.
-- ☐ Proposed (2026-12-03, not built;
+- ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
-  three more kinds, each with its own block.
+  three more kinds, each with its own block. The kinds and their blocks are
+  in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
+  `.command`). A server lists `security_approval` items: one for each
+  sudo or egress request its sudo and domain approval bridges hold parked
+  for a person (the same requests `GET /sessions/{id}/sudo-approvals` and
+  `…/domain-approvals` list), on a session the caller's inbox scopes in,
+  since the request was parked; a request leaves when it is decided or
+  times out. A park and a decision wake the inbox stream. Only a request a
+  broker parks on the bridge's registry is listed, as for those list
+  routes: the launch path registers a sudo registry for a session that
+  arms the broker, but no broker parks on it yet, and no domain registry is
+  registered, so in practice nothing is listed until that wiring is built.
+  A server lists `areq_approval` items too: one for each AREQ in its
+  ledger's `proposed` stage, on the Manager session behind it (the session
+  that answered the proposal's conversation last, its `currentSessionId`,
+  else the first session the ledger tracks for it) when the caller's inbox
+  scopes that session in; a proposal with neither is not listed. It is
+  `normal`, `high` when that session is high or urgent, entered when the
+  AREQ became proposed, and leaves when it is approved, rejected or
+  withdrawn. The ledger is read as it last computed; a computation that
+  changes which AREQs await approval (its periodic refresh, or the one an
+  approval, rejection or proposal write makes) wakes the inbox stream. On a
+  server with several organizations, a proposal whose conversation another
+  organization holds falls back to the sessions the ledger tracks for it.
+  A kept Manager conversation session holds its items, so the item's claim
+  may name that session; the Manager never decides it. `interactive_command`
+  is not listed yet.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
@@ -3068,7 +3095,12 @@ and `project_id` query filters.
   `sources` and, for `reframed`, `reframedRequestId`
   ([Manager-Agent.md → FM-AREQ55](../Manager-Agent.md#fm-areq55-the-manager-answers-reframes-or-passes-on-a-sub-agents-question-as-the-answering-modes-allow)).
   An item the Manager owns is not listed; its reframed question is, with
-  `reframes` naming it.
+  `reframes` naming it. The field is in the contract
+  (`InboxManagerDisposition`), which the Manager's record (MQ2) reuses; no
+  server fills it yet.
+- ☐ Proposed (2026-12-04, the inbox page's ended-turn card in WebUI-PRD.md; the field is in the contract, no
+  server fills it yet): `lastMessage`, on an `ended_turn` item, the agent's
+  last message of the turn, bounded, which the inbox page's card shows.
 - `cacheWarmth` is the session's estimate as on the session list; the stake
   that ranks the items is never part of the response.
 - `managerComposing`: a Manager is composing an answer for the item now
@@ -4882,7 +4914,7 @@ them identically:
   }
   ```
 
-  `outcome` is `completed` (the default) or `failed`, and becomes the status. The continuation belongs to `{id}`'s team (none for an organization-level session), so a caller who reaches `{id}` through its team reaches the continuation, and uploads its recording, through the same team. Response `200 OK`: `{ "session_id": "…", "continues_from": "{id}" }`. Response `404` naming `{id}` when it is not a session the caller may address; `400` for a malformed registration (an agent name outside `[A-Za-z0-9._-]{1,64}`, an empty or over-long id, `ended_at` before `started_at`).
+  `outcome` is `completed` (the default) or `failed`, and becomes the status. The continuation takes `{id}`'s owner (its team or its personal profile), so a caller who reaches `{id}` reaches the continuation, and uploads its recording, the same way. Response `200 OK`: `{ "session_id": "…", "continues_from": "{id}" }`. Response `404` naming `{id}` when it is not a session the caller may address; `400` for a malformed registration (an agent name outside `[A-Za-z0-9._-]{1,64}`, an empty or over-long id, `ended_at` before `started_at`).
 
 - `POST /api/v1/sessions/{id}/continuations/launch`
 
@@ -8228,18 +8260,19 @@ workspace-preparation endpoints below instead.
 The server does not initiate any connections to executors. Multi‑OS execution (sync‑fence, run‑everywhere) is performed by the leader over SSH. For connectivity, clients use the server’s HTTP CONNECT tunnel to reach each executor’s local sshd, as defined in Executor‑Enrollment. To keep the UI and automations informed, the leader pushes timeline events to the server.
 
 - Control‑plane event flow: Session timeline events (`fence*`, `host*`, etc.) are delivered over the QUIC control channel from the leader to the server and rebroadcast on the session SSE stream. No REST ingestion endpoint is exposed for these events.
+- Identity and order: every event carries `seq` and `ts` ([schema](../Schemas/session-events.schema.json)). `seq` numbers the leader's events of one session from 0, one per event, in the order the leader produced them. The server stores an event once per session and `seq`, so an event the leader sends again after a reconnect is a duplicate and is dropped, orders the timeline by `seq`, and acknowledges the highest `seq` it has stored without a gap. A leader that reconnects or restarts resumes after that acknowledged `seq`.
 
 Accepted event types (minimum set):
 
 ```json
-{ "type": "followersCatalog", "hosts": [{"name":"win-01","os":"windows","tags":["os=windows"]}] }
-{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "ts": "...", "origin": "leader", "transport": "ssh" }
-{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"win-01": {"state": "consistent", "tookMs": 842}}, "ts": "..." }
-{ "type": "hostStarted",    "host": "mac-02", "ts": "..." }
-{ "type": "hostLog",        "host": "win-01", "stream": "stdout", "message": "Running tests...", "ts": "..." }
-{ "type": "hostExited",     "host": "mac-02", "code": 0, "ts": "..." }
-{ "type": "summary",        "passed": ["mac-02","lin-03"], "failed": ["win-01"], "ts": "..." }
-{ "type": "note",           "message": "optional annotation", "ts": "..." }
+{ "type": "followersCatalog", "hosts": [{"name":"win-01","os":"windows","tags":["os=windows"]}], "seq": 0, "ts": "..." }
+{ "type": "fenceStarted",  "snapshotId": "snap-01H...", "seq": 1, "ts": "...", "origin": "leader", "transport": "ssh" }
+{ "type": "fenceResult",   "snapshotId": "snap-01H...", "hosts": {"win-01": {"state": "consistent", "tookMs": 842}}, "seq": 2, "ts": "..." }
+{ "type": "hostStarted",    "host": "mac-02", "seq": 3, "ts": "..." }
+{ "type": "hostLog",        "host": "win-01", "stream": "stdout", "message": "Running tests...", "seq": 4, "ts": "..." }
+{ "type": "hostExited",     "host": "mac-02", "code": 0, "seq": 5, "ts": "..." }
+{ "type": "summary",        "passed": ["mac-02","lin-03"], "failed": ["win-01"], "seq": 6, "ts": "..." }
+{ "type": "note",           "message": "optional annotation", "seq": 7, "ts": "..." }
 ```
 
 #### Capability Discovery
@@ -8886,7 +8919,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/starting-points` → `NamedStartingPointList { workspaceId, startingPoints: [{ name, originScope, originSource?, definition, valid, refusals: [{ field, reason, message }] }], diagnostics }`: the named starting-point definitions of the workspace's DB workspace layer ([Named Starting Points → Definition](../Named-Starting-Points.md#definition-serves-nsp-areq1-nsp-areq2-nsp-areq5)). `GET .../starting-points/{name}` → one `NamedStartingPoint`. `GET .../starting-points/{name}/resolution` → `NamedStartingPointResolution { workspaceId, name, definitionDigest, cacheKey, descriptor, selected, focus?, cacheMode, trackedRefs, snapshotId }`, planned from the snapshot the server recorded for the enrolled commit (never fetched; `409` when none was recorded, `422` for a refused definition or a selection that does not resolve). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
-- `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
+- `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (for a workspace in a personal profile, its owner or an organization operator); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `GET /api/v1/workspaces/{id}/index`, `GET .../issues`, `GET .../issues/{name}`, `GET .../areqs` and `GET .../areqs/{areqId}` → the workspace index, served from the daemon's in-memory index of the checkout the server hosts ([Agentic-Issue-Tracking.md → The Daemon's In-Memory Index](../Agentic-Issue-Tracking.md#the-daemons-in-memory-index); rules: [Workspace-Index.md](../Workspace-Index.md) WSIX-AREQ5 and WSIX-AREQ6). Any team member; `400` for a malformed identity, `404` for another team's workspace or a missing issue or card, `409` when the server does not host the checkout (always, multi-tenant). Every answer carries `revision` (a digest of the indexed files' paths and stamps) and `computedAt`. `WorkspaceIndexSummary { workspaceId, issues { live, total, byStatus, legacyMarkdown }, areqs { outstanding, total, byStatus, uncarded } }`; `WorkspaceIssueList { items: [WorkspaceIssue { name, path, title, status, statusText, recorded, observedIn, area }], truncated }`, newest recorded first; `WorkspaceIssueDetail` adds `text` (the org source, up to 256 KiB) and `truncated`; `WorkspaceAreqList { items: [WorkspaceAreq { id, title, specPath, line, status, statusTag, outstanding, text, milestones: [{ file, id, title, status }] }], truncated }`, in id order; `WorkspaceAreqDetail` adds `section { heading, startLine, text, truncated }`. Issue `status` is `filed`, `provisional`, `open`, `in_progress` or `nonconforming`; AREQ `status` is `proposed`, `approved`, `planned`, `implemented`, `rejected`, `superseded` or `withdrawn` (`ah_rest_api_contract::workspace_index`).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
@@ -8905,9 +8938,9 @@ include `success`, `layersApplied`, `untrackedFilesWritten`,
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
 
-Drafts are durable, org-scoped records. When an active team is selected, draft
-visibility follows the standard OT4 rule: the active team sees its own drafts
-and org-level drafts, while drafts owned by another team remain hidden. An
+Drafts are durable, org-scoped records, each owned by a team or by its creator's
+personal profile; who sees one, and what a list returns, is
+[Organizations and Teams → Resource Ownership](../Organizations-and-Teams.md#resource-ownership). An
 empty prompt and an empty `agents` array are valid because the form is
 intentionally incomplete; task-launch validation happens only when the draft
 is launched.
