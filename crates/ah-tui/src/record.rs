@@ -6107,6 +6107,8 @@ mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod memory_warning;
+use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
 use self::passthrough_questions::{bridge_questions, spawn_question_events};
 use self::terminal_status::{RecorderStop, settle_terminal_status};
@@ -11933,6 +11935,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // the main loop on their own channel so they are written with
     // `EVENT_TAG_SESSION_INFO`, like the monitor's own events.
     let (silence_event_tx, mut silence_event_rx) = mpsc::unbounded_channel::<SessionEvent>();
+    // The guard's soft-limit warning is a session fact too (memory_warning.rs).
+    let _memory_warning_listener = record_memory_warnings(silence_event_tx.clone());
     // Authoritative question content the proxy extracted upfront (the earliest
     // signal): the notification listener forwards `QuestionAsked` notifications
     // here, and the main loop hands them to the native-TUI question pipe so it
