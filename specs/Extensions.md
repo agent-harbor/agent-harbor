@@ -1209,12 +1209,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1229,6 +1229,22 @@ home) or for a role root keeps the native `.mcp.json` file. In the translator
 this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
+
+Beyond the four columns above (facets re-checked against the configuration
+survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
+Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
+take skills at `.agents/skills/<name>/SKILL.md`, the location each of them
+reads at both the project and the user scope, so the same path is right for a
+workspace root and for a delivery home. Gemini CLI's MCP servers reach it
+through its launcher's `settings.json` `mcpServers`, Amp's through
+`amp --mcp-config` and Muse's through `muse -c mcpServers.<name>=…`. Goose,
+Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
+host skills, but Agent Harbor writes none for them yet, so their skill facet is
+_unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
+the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
+MiniMax Code. The authoritative table is
+`AgentSoftware::extra_translation_capability` in `crates/ah-domain-types`,
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`.
 
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
