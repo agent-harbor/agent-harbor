@@ -525,7 +525,9 @@ Then, per lease:
   with a terminal lease is reaped under that lease (`desired=terminated`),
   not quarantined as unknown.
 - **lease `running`, session gone/abandoned** (no live executor within the
-  salvage window, §6) → `desired=terminated`; reap.
+  salvage window, §6; on a hub of several replicas a live gateway lease of
+  the executor's organization on any replica counts as live, § 4 "Requests
+  for a connection another hub replica holds") → `desired=terminated`; reap.
 - **`session_instance` lease past its hard deadline** (§2, K2b) →
   `desired=terminated` and every SVID issued for the lease
   (`issued_svids.lease_id`) revoked, whether or not its executor is live, and
@@ -932,6 +934,59 @@ library + its tests guarantee the mechanism is correct and ready, not that it is
 on the hot path. This is the intended staging, not a
 gap. Either way, the **no-client-`307`** invariant holds: the first-release path
 never redirects clients across replicas.
+
+**Requests for a connection another hub replica holds (§10, FHA-AREQ7;
+plan milestone FHA-M9).** Writes need no owner routing, but a daemon's reverse
+stream and an executor's QUIC connection end on one replica, and a request on
+another replica that needs them must reach that one. In a hub's `db-claimed`
+mode ([CLI/server.md](CLI/server.md) § "ENVIRONMENT (hub replicas)") the
+owner routing above is therefore on the live path for those requests, keyed
+by a **presence row** rather than a shard:
+
+- **Presence rows.** An executor's connection is its `executor_gateways`
+  lease (axis 2 below), renewed by the gateway that terminates it. A daemon's
+  reverse stream
+  ([Auto-Daemonization.md § Daemon as local proxy](Auto-Daemonization.md#daemon-as-local-proxy-and-fleet-connection-broker-for-connected-servers),
+  item 6) is a `daemon_channels` row `(org_id, device_id, owner_node,
+generation, lease_deadline)`: written when the stream opens, replacing the
+  row of an older stream as the stream replaces it; renewed at the node
+  lease's cadence (a third of `AH_NODE_LEASE_TTL_SECS`) while the stream
+  stays open; deleted when the stream closes if the row is still its
+  generation. A row whose `lease_deadline` has passed in database time names
+  no connection.
+- **Calls with a deadline are forwarded.** A request answered within the
+  client's call (attaching to a session, its diff, logs, files,
+  participants, snapshots, a prompt or a claim relayed to the daemon, and
+  an executor's pull RPCs) is forwarded to the replica the presence row
+  names, at the internal endpoint it registered in `server_nodes.endpoint`,
+  over mutual TLS. That replica serves it as it serves a local request and
+  streams the answer back, an attachment for as long as it lasts. The
+  forward carries the original authorization context as a hint, re-checked
+  for destructive actions as above. When the named replica no longer holds
+  the connection (it moved), the caller reads the row again and retries
+  once.
+- **Commands go through the durable queue.** A command to an executor that
+  is not answered within the call is enqueued as an M5 `commands` row on
+  whichever replica receives it, for every executor, not only BYO ones; the
+  gateway holding the connection dispatches it (below).
+- **A daemon's answer finds its request.** The daemon answers on
+  `POST /api/v1/daemon-channel/{requestId}`, which can reach any replica.
+  The request id names the replica awaiting it, and a replica that receives
+  an answer it is not awaiting forwards it there.
+- **No live row: unreachable at once.** A request whose daemon or executor
+  has no live presence row is answered `503 origin_unreachable` as on a
+  single node; nothing waits for a reconnect.
+- **The reconciler counts a peer's connection.** An executor is live for
+  the reconciler's salvage rule (§3) when its organization's
+  `executor_gateways` lease is live in database time, whichever replica
+  holds it, as well as when this replica's own presence registry says so.
+  A reconciler therefore never reaps an executor connected to a peer while
+  that lease is live.
+- **A dead replica's connections move.** Its daemons and executors
+  reconnect through the hub's address to a surviving replica, which takes
+  the presence row over: a daemon's at once, by its newer generation; an
+  executor's when the dead replica's gateway lease expires (axis 2). A
+  request in flight on the dead replica fails, and its client retries it.
 
 ```sql
 CREATE TABLE server_nodes (             -- replica registry + liveness

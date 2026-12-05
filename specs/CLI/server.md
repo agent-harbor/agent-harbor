@@ -648,6 +648,29 @@ ENVIRONMENT (hub replicas; Durable-Execution-State-and-HA.md § 10)
                               under `<hostname>-<pid>` or `ah-local`.
   AH_NODE_LEASE_TTL_SECS      The node lease's lifetime, at least 3.
                               Default: 30.
+  AH_INTERNAL_LISTEN          The address and port this replica serves
+                              its peers on: the requests they forward
+                              for a daemon or executor connected here
+                              (Durable-Execution-State-and-HA.md § 4,
+                              "Requests for a connection another hub
+                              replica holds"). Required in `db-claimed`
+                              mode, refused otherwise.
+  AH_INTERNAL_URL             The `https://` URL peers reach that
+                              listener at, recorded as this replica's
+                              `server_nodes` endpoint. Required with
+                              AH_INTERNAL_LISTEN.
+  AH_INTERNAL_TLS_CERT, AH_INTERNAL_TLS_KEY
+                              This replica's certificate and key (PEM),
+                              presented both by its listener and when it
+                              forwards to a peer. Required with
+                              AH_INTERNAL_LISTEN.
+  AH_INTERNAL_TLS_CA          The deployment's internal CA (PEM). Both
+                              sides of a forward must present a
+                              certificate it signed; any other peer is
+                              refused. Required with AH_INTERNAL_LISTEN.
+                              The deployment delivers the same CA to
+                              every replica, and nothing of it is
+                              written to the state directory.
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
