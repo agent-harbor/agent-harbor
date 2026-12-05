@@ -2751,9 +2751,8 @@ async fn legacy_session_material_exists_given(
     // behind; none of it is a session again (NI-OD6,
     // `crate::session_deletion`). Only reached when the store holds no row
     // for the id.
-    if state.config.recordings_dir.as_deref().is_some_and(|recordings_dir| {
-        crate::session_deletion::recording_marked_deleted(recordings_dir, session_id)
-    }) {
+    // A deleted session is not found again by what it left behind.
+    if crate::session_deletion::deleted_on(state, session_id) {
         return Ok(false);
     }
 
