@@ -116,7 +116,8 @@ charges. The contract states the guarantee as a bound and requires that each lay
 - **L1, teardown by `ah`:** the session's end terminates and deletes everything the run created, then proves it
   through the EC2 API (describe by run tag returns nothing, including volumes, network interfaces, addresses,
   snapshots, images, security groups and key pairs). A failed teardown is retried, recorded in the local
-  **ledger** (every resource id created, written before the create call returns control), and reported loudly.
+  **ledger** (every resource id created, written before the create call returns control; see "The ledger"),
+  and reported loudly.
 - **L2, the guest's own dead-man:** every instance is launched with `InstanceInitiatedShutdownBehavior=terminate`
   and a shutdown scheduled at its deadline from user-data, so a vanished client does not leave a running
   instance. Volumes are `DeleteOnTermination`.
@@ -147,7 +148,8 @@ operator overrides it for that launch by name.
 ### AWC-AREQ7: The tools to inspect and clean up are part of the product
 
 `ah cloud aws audit` and `ah cloud aws reap [--run <id>|--all-expired]` (L1's retry, run by hand) are CLI
-commands with a JSON mode; the ledger is a documented file; `ah` logs which layer removed a resource.
+commands with a JSON mode; the ledger is a documented file ("The ledger"); `ah` logs which layer removed a
+resource.
 
 ### AWC-AREQ8: The reference implementation lives in the Agent Harbor repository; each org applies it through its own workflows
 
@@ -470,21 +472,25 @@ sessions; the legacy chain (`legacy-ambient`) is unchanged and applies none of t
   (`network.mode = given`) are used as they are and no group is created. A retried create of the same launch
   finds the group by its name and run tag instead of making a second one. A launch that fails after the group
   was created deletes it again; teardown deletes it once the instance is gone (next section).
-- **One place reports what was created.** The instance, an image and the security group are each created
-  through one path that reports the new id (`AwsEc2Orchestrator::record_created`); the ledger records it
-  there.
+- **The group in the ledger.** The group a launch creates is appended to the run's ledger ("The ledger" below)
+  by its create call, like the instance, before the launch goes on; the ledger is checked writable before the
+  group is created. Its deletion (by a failed launch, or by the teardown's verification) closes it there, and a
+  refused deletion is recorded as `teardown-failed`, so the group stays open until it is gone.
 
 ## Teardown verification
 
-After a session's instance is terminated, its run's teardown is finished and proven (AWC-AREQ5 L1) by
-`AwsEc2Orchestrator::verify_run_teardown`, under the launch's own session narrowed to the run:
+After a session's instance is terminated (the operations worker's delete runs the ledger's teardown,
+`AwsEc2Orchestrator::teardown_run`, first: "The ledger" below), its run's teardown is finished and proven
+(AWC-AREQ5 L1) by `AwsEc2Orchestrator::verify_run_teardown`, under the launch's own session narrowed to the
+run:
 
 - Each attempt describes every kind by the run tag (`tag:ah:run=<run id>`): instances (one in state
   `terminated` is gone), volumes, network interfaces, addresses, snapshots and images (`Owner=self`),
   security groups and key pairs. An attempt that finds nothing proves the teardown.
 - Otherwise, once no instance of the run remains, the run's security groups are deleted (EC2 refuses with
   `DependencyViolation` while an instance uses one), and the run is described again after a pause that
-  doubles (eight attempts, 2 s doubling to 30 s by default, about two and a half minutes).
+  doubles (eight attempts, 2 s doubling to 30 s by default, about two and a half minutes). Each deletion is
+  closed in the run's ledger, or recorded there as `teardown-failed`.
 - After the last attempt the report names every remaining resource by kind and id and the last errors, and
   is logged as an error.
 - The instance's own termination result is reported as it is and recorded first (the lease is marked
@@ -492,6 +498,73 @@ After a session's instance is terminated, its run's teardown is finished and pro
   remains, is reported separately and never turns the instance's teardown into a failure.
 - The session's end status carries the result: the delete operation's result is
   `{"teardown": {"run", "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`.
+
+## The ledger
+
+AWP2 recorded these details while it implemented the ledger of AWC-AREQ5 L1. They refine that requirement and
+change none of the others.
+
+- **Who keeps one.** An adapter that mints sessions (the run it is narrowed to names the ledger). The legacy
+  chain and an adapter on fixed credentials name no run, tag nothing of the contract's and keep no ledger;
+  they are not contract-conformant (AWC-AREQ2).
+- **Location.** One file per run: `<state>/cloud/aws/ledger/<run>.jsonl`, where `<state>` is Agent Harbor's
+  per-user state directory (`AH_HOME` when set, else the state root of
+  [Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots), e.g.
+  `~/.local/state/agent-harbor/` on Linux) and `<run>` is the run id the launch's session is narrowed to (its
+  `ah:run` tag, the launch's instance lease id), every byte outside `[A-Za-z0-9_-]` written as `%XX`. The
+  directory is `0700` and the file `0600` on Unix. It is a state file, not a setting: no configuration key
+  moves it.
+- **Format.** JSON Lines, UTF-8, one record per line, each line ending in `\n`; records are only ever
+  appended. Every record has `v` (the format version, `1`), `event`, `run`, `kind` (the EC2 resource type
+  as `TagSpecification` names it: `instance`, `volume`, `network-interface`, `image`, `snapshot`,
+  `security-group`), `id`,
+  `region`, `at` (UTC, RFC 3339, whole seconds) and `call` (the EC2 action). `event` is one of:
+  - `created`: the run created the resource; `call` is the create (`RunInstances`, `CreateImage`,
+    `CreateSecurityGroup`), `session`
+    the session id the STS session is named after, and `parent` the instance a volume or network interface
+    was created with, or an image was made from.
+  - `closed`: the resource was removed; `call` is the delete (`TerminateInstances`, `DeregisterImage`,
+    `DeleteSecurityGroup`) and
+    `layer` the layer that removed it (`teardown` for `ah`'s own). The `closed` records are the ledger's
+    **closed list**.
+  - `teardown-failed`: removing it failed (`call`, `layer`, and `error` the failure); it stays open.
+
+  ```json
+  {"v":1,"event":"created","run":"lease-0f3a","kind":"instance","id":"i-0abc","region":"eu-west-1","at":"2026-12-04T10:00:00Z","call":"RunInstances","session":"sess-71"}
+  {"v":1,"event":"closed","run":"lease-0f3a","kind":"instance","id":"i-0abc","region":"eu-west-1","at":"2026-12-04T11:02:13Z","call":"TerminateInstances","layer":"teardown"}
+  ```
+
+  A field with no value (`session`, `parent`, `layer`, `error`) is left out.
+
+- **What a create records.** `RunInstances`: the instance and every volume (`blockDeviceMapping`) and network
+  interface (`networkInterfaceSet`) its response names, as one append; a `pending` instance's response may
+  name no volume yet. `CreateSecurityGroup`: the run's own group ("Launch parameters"). `CreateImage`: the image. Its response does not name the image's snapshots, so they
+  are not in the ledger; the teardown's describe by run tag is what finds them (and anything else the ledger
+  does not hold).
+- **Durability.** Before the create call is sent, the ledger's directory is created (each new directory synced
+  into its parent) and checked: the file name must fit the file system's 255-byte name limit (a legal run id
+  can exceed it once escaped), and the directory must admit the file (an existing ledger is opened for
+  appending, a new one is probed by creating and removing a scratch file beside it). A ledger that cannot be
+  written thus refuses the launch before AWS creates anything; a launch refused or failed before its create
+  leaves no file. A create's records are written in one `write`
+  and synced (`fdatasync`) after AWS answered and before the create returns control; when the append creates
+  the file, its directory is synced too. If that append fails, the resources exist and carry the run's tags,
+  and the create fails with an error naming their ids rather than returning as if the ledger held them.
+- **A torn line.** A crash in the middle of an append can leave a last line without its `\n`, or a line that
+  does not parse. No such line was ever acknowledged (a create returns only after its line, newline included,
+  is synced), so a reader skips it and reports how many it skipped; the lines before it are intact, because
+  nothing rewrites them. The next append starts on a new line.
+- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which the operations worker runs
+  for a session's delete): it terminates every instance the ledger holds open, and the lease's instance
+  when the ledger does not hold it, then deregisters every open image, each in the region it was created in,
+  and appends a `closed` record for each one removed (an instance closes the volumes and network interfaces
+  created with it, which EC2 deletes with the instance) or a `teardown-failed` one; a failure keeps the
+  session's delete retrying. Any delete through the adapter of the run (`delete_vm`, `delete_image`) closes
+  its entry the same way. A resource is **open** when a `created` record names it and no `closed` record
+  does: what the run still owns as far as the ledger knows, which the audit (AWC-AREQ5 "Audit") reports.
+  The teardown does not delete the run's security group: EC2 refuses that until the instance has finished
+  terminating, which would keep the delete retrying. The verification that follows it deletes the group and
+  closes it ("Teardown verification").
 
 ## Reference module decisions
 

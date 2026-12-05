@@ -40,6 +40,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use ah_cloud_vm::aws::{AwsEc2Orchestrator, AwsLaunchOptions};
+use ah_cloud_vm::aws_ledger::{LedgerContents, LedgerEvent, RunLedger};
 use ah_cloud_vm::aws_tags::AwsLimits;
 use ah_cloud_vm::aws_teardown::{RemainingResource, TeardownPolicy};
 use ah_vm::VmOrchestrator;
@@ -67,6 +68,11 @@ fn launch(world: &World, run: &str) -> (AwsEc2Orchestrator, String) {
         .unwrap();
     let vm = launch.create_vm(&opts()).expect("the launch");
     (launch, vm)
+}
+
+/// The run ledger of `run` ([`ah_cloud_vm::aws_ledger`]).
+fn ledger(world: &World, run: &str) -> LedgerContents {
+    RunLedger::new(world.ledger_dir.path(), run).read().expect("the run's ledger")
 }
 
 /// The ids the endpoint holds for `run`, by kind.
@@ -111,10 +117,29 @@ fn aws_teardown_proves_nothing_remains_and_reports_what_does() {
         .find(|(kind, ..)| kind == "security-group")
         .map(|(_, id, _)| id)
         .expect("the run's group");
+    // The run's ledger holds the group, recorded by its create call.
+    let recorded = ledger(&world, "lease-awp2-td-ok");
+    assert!(
+        recorded.created().any(|r| r.kind == "security-group"
+            && r.id == group
+            && r.call == "CreateSecurityGroup"),
+        "{recorded:#?}"
+    );
     let from = world.ec2.requests().len();
     run.delete_vm(&vm, true).expect("terminate");
     let report = run.verify_run_teardown(&POLICY).expect("a contract adapter names its run");
     log.line(format!("behaving: {report:?}"));
+    // ... and the verification's deletion closed it: nothing of the run is
+    // open in its ledger any more (the instance, its volume and interface
+    // were closed by the termination).
+    let recorded = ledger(&world, "lease-awp2-td-ok");
+    assert!(
+        recorded.closed().any(|r| r.kind == "security-group"
+            && r.id == group
+            && r.call == "DeleteSecurityGroup"),
+        "{recorded:#?}"
+    );
+    assert!(recorded.open().is_empty(), "{recorded:#?}");
     assert!(report.verified, "{}", report.summary());
     assert_eq!(
         report.attempts, 2,
@@ -223,6 +248,27 @@ fn aws_teardown_reports_a_security_group_it_cannot_delete_apart_from_the_instanc
     assert!(report.summary().contains(&report.remaining[0].id));
     // The instance is reported terminated, not remaining.
     assert!(!report.remaining.iter().any(|r| r.kind == "instance"));
+    // The run's ledger keeps the group open, with each refused deletion
+    // recorded as `teardown-failed`.
+    let recorded = ledger(&world, "lease-awp2-td-group");
+    let open: Vec<(&str, &str)> =
+        recorded.open().iter().map(|r| (r.kind.as_str(), r.id.as_str())).collect();
+    assert_eq!(
+        open,
+        [("security-group", report.remaining[0].id.as_str())],
+        "{recorded:#?}"
+    );
+    assert_eq!(
+        recorded
+            .records
+            .iter()
+            .filter(|r| r.event == LedgerEvent::TeardownFailed
+                && r.call == "DeleteSecurityGroup"
+                && r.error.as_deref().is_some_and(|e| e.contains("DependencyViolation")))
+            .count(),
+        2,
+        "{recorded:#?}"
+    );
     assert!(
         held(&world, "lease-awp2-td-group")
             .iter()

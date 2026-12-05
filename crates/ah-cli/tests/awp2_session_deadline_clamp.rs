@@ -210,6 +210,8 @@ async fn aws_adapter(
     tokio::task::spawn_blocking(move || {
         let config = AwsEc2Config {
             endpoint_override: Some(ec2_url),
+            // The run ledgers beside the token, in the test's own directory.
+            ledger_dir: token_file.parent().map(|dir| dir.join("ledger")),
             ..AwsEc2Config::default()
         };
         let adapter = if minted {

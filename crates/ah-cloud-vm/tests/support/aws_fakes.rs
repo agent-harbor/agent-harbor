@@ -629,6 +629,16 @@ pub struct Ec2Inventory {
     /// The most instances one `DescribeInstances` page returns, whatever
     /// `MaxResults` asks for (to exercise pagination); `None` is no cap.
     pub page_size: Option<usize>,
+    /// Answer each create with fresh ids, as EC2 does (`i-`, `vol-`, `eni-`
+    /// and `ami-0awp2l<n>`, [`Ec2Fake::start_numbered`]).
+    numbered: bool,
+    /// The numbered mode's counter, shared by `RunInstances` and
+    /// `CreateImage`.
+    numbered_next: u32,
+    /// Every `(resource type, id)` a numbered fake's creates returned.
+    issued: Vec<(String, String)>,
+    /// The images whose `DeregisterImage` fails.
+    refused_images: BTreeSet<String>,
     next: u32,
 }
 
@@ -882,15 +892,28 @@ fn ec2_answer(
             )
         }
         "RunInstances" => {
-            let instance_id = if inv.resources.iter().any(|r| r.kind == "instance") {
-                inv.next_id("i")
+            let (instance_id, volume, interface) = if inv.numbered {
+                inv.numbered_next += 1;
+                let n = inv.numbered_next;
+                let ids = (
+                    format!("i-0awp2l{n:04}"),
+                    format!("vol-0awp2l{n:04}"),
+                    format!("eni-0awp2l{n:04}"),
+                );
+                inv.issued.push(("instance".into(), ids.0.clone()));
+                inv.issued.push(("volume".into(), ids.1.clone()));
+                inv.issued.push(("network-interface".into(), ids.2.clone()));
+                ids
             } else {
-                "i-0awp1launched".to_string()
+                let instance = if inv.resources.iter().any(|r| r.kind == "instance") {
+                    inv.next_id("i")
+                } else {
+                    "i-0awp1launched".to_string()
+                };
+                (instance, inv.next_id("vol"), inv.next_id("eni"))
             };
             let mut groups = numbered(form, "SecurityGroupId");
             groups.extend(numbered(form, "NetworkInterface.1.SecurityGroupId"));
-            let volume = inv.next_id("vol");
-            let interface = inv.next_id("eni");
             inv.resources.push(FakeResource {
                 kind: "instance".into(),
                 id: instance_id.clone(),
@@ -899,7 +922,10 @@ fn ec2_answer(
                 instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
                 links: groups,
             });
-            for (kind, id) in [("volume", volume), ("network-interface", interface)] {
+            for (kind, id) in [
+                ("volume", volume.clone()),
+                ("network-interface", interface.clone()),
+            ] {
                 inv.resources.push(FakeResource {
                     kind: kind.into(),
                     id,
@@ -911,19 +937,31 @@ fn ec2_answer(
             }
             ec2_ok(
                 action,
+                // The shape of the API reference's example, with the root
+                // volume and the network interface the launch created
+                // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html).
                 &format!(
                     "<instancesSet><item><instanceId>{instance_id}</instanceId>\
-                     <instanceState><code>0</code><name>pending</name></instanceState></item>\
-                     </instancesSet>"
+                     <instanceState><code>0</code><name>pending</name></instanceState>\
+                     <blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>\
+                     <ebs><volumeId>{volume}</volumeId><status>attaching</status>\
+                     <deleteOnTermination>true</deleteOnTermination></ebs></item></blockDeviceMapping>\
+                     <networkInterfaceSet><item><networkInterfaceId>{interface}</networkInterfaceId>\
+                     </item></networkInterfaceSet></item></instancesSet>"
                 ),
             )
         }
         "CreateImage" => {
+            let image = if inv.numbered {
+                inv.numbered_next += 1;
+                let image = format!("ami-0awp2l{:04}", inv.numbered_next);
+                inv.issued.push(("image".into(), image.clone()));
+                image
+            } else {
+                "ami-0awp2created".to_string()
+            };
             let snapshot = inv.next_id("snap");
-            for (kind, id) in [
-                ("image", "ami-0awp2created".to_string()),
-                ("snapshot", snapshot),
-            ] {
+            for (kind, id) in [("image", image.clone()), ("snapshot", snapshot)] {
                 inv.resources.push(FakeResource {
                     kind: kind.into(),
                     id,
@@ -933,10 +971,13 @@ fn ec2_answer(
                     links: Vec::new(),
                 });
             }
-            ec2_ok(action, "<imageId>ami-0awp2created</imageId>")
+            ec2_ok(action, &format!("<imageId>{image}</imageId>"))
         }
         "DeregisterImage" => {
             let image = form.get("ImageId").cloned().unwrap_or_default();
+            if inv.refused_images.contains(&image) {
+                return error_response(503, "Unavailable", "the fake refuses this image");
+            }
             inv.resources.retain(|r| !(r.kind == "image" && r.id == image));
             ec2_ok(action, "<return>true</return>")
         }
@@ -1037,6 +1078,15 @@ fn ec2_answer(
 /// `instance-id` filters and `InstanceId.N`, and paginates with `MaxResults`
 /// and `NextToken` as EC2 does; `DescribeInstanceTypes` answers
 /// [`FAKE_INSTANCE_TYPES`].
+///
+/// [`Ec2Fake::start`] answers the first `RunInstances` with `i-0awp1launched`
+/// and every `CreateImage` with the same image, as the AWP1 tests expect.
+/// [`Ec2Fake::start_numbered`] (the AWP2 ledger tests) answers each create
+/// with fresh ids: `RunInstances` an instance with a root volume and a
+/// network interface (`i-`, `vol-` and `eni-0awp2l<n>`), `CreateImage` an
+/// image (`ami-0awp2l<n>`); every id it returned is kept
+/// ([`Ec2Fake::created_ids`]). `DeregisterImage` of an image named by
+/// [`Ec2Fake::refuse_deregister`] fails.
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
@@ -1047,9 +1097,21 @@ pub struct Ec2Fake {
 impl Ec2Fake {
     /// Start a fake EC2 that verifies signatures against `keys`.
     pub fn start(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, false)
+    }
+
+    /// Like [`Self::start`], answering each create with fresh ids.
+    pub fn start_numbered(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, true)
+    }
+
+    fn start_with(keys: KeyStore, events: EventLog, numbered: bool) -> Self {
         let server = MockServer::start();
         let signers: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
-        let inventory: Arc<Mutex<Ec2Inventory>> = Arc::default();
+        let inventory = Arc::new(Mutex::new(Ec2Inventory {
+            numbered,
+            ..Ec2Inventory::default()
+        }));
         let recorded = signers.clone();
         let held = inventory.clone();
         let base_url = server.base_url.clone();
@@ -1074,6 +1136,23 @@ impl Ec2Fake {
     /// Change or read the inventory.
     pub fn with_inventory<T>(&self, f: impl FnOnce(&mut Ec2Inventory) -> T) -> T {
         f(&mut self.inventory.lock().unwrap())
+    }
+
+    /// Every `(resource type, id)` a numbered fake's creates returned, in
+    /// order.
+    pub fn created_ids(&self) -> Vec<(String, String)> {
+        self.with_inventory(|inv| inv.issued.clone())
+    }
+
+    /// Make `DeregisterImage` of `image` fail (`true`) or succeed again.
+    pub fn refuse_deregister(&self, image: &str, refuse: bool) {
+        self.with_inventory(|inv| {
+            if refuse {
+                inv.refused_images.insert(image.to_string());
+            } else {
+                inv.refused_images.remove(image);
+            }
+        });
     }
 
     /// Put an instance in the account, as another run or another workload

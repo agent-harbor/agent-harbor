@@ -73,6 +73,8 @@ pub struct World {
     pub sts: StsFake,
     pub ec2: Ec2Fake,
     _vault_dir: tempfile::TempDir,
+    /// The run ledgers' directory, so no launch writes to the user's state.
+    pub ledger_dir: tempfile::TempDir,
     store: Arc<VaultProvisionerStore>,
 }
 
@@ -97,6 +99,7 @@ impl World {
             sts,
             ec2,
             _vault_dir: vault_dir,
+            ledger_dir: tempfile::tempdir().unwrap(),
             store,
         }
     }
@@ -128,6 +131,7 @@ impl World {
                 limits,
                 network,
                 launch,
+                ledger_dir: Some(self.ledger_dir.path().to_path_buf()),
                 ..AwsEc2Config::default()
             },
             Some(self.store.clone()),

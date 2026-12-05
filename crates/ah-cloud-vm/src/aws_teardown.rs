@@ -235,11 +235,11 @@ impl AwsEc2Orchestrator {
             // The run's security groups go once its instances are gone.
             if !remaining.iter().any(|r| r.kind == "instance") {
                 for group in remaining.iter().filter(|r| r.kind == "security-group") {
-                    if let Err(e) = self.query(
-                        "DeleteSecurityGroup",
-                        vec![("GroupId".into(), group.id.clone())],
-                    ) {
-                        errors.push(format!("DeleteSecurityGroup {}: {e}", group.id));
+                    // Closed in the run's ledger, or recorded there as
+                    // `teardown-failed` ([`Self::delete_run_security_group`]).
+                    match self.delete_run_security_group(&group.id) {
+                        Ok(()) | Err(VmError::NotFound(_)) => {}
+                        Err(e) => errors.push(format!("DeleteSecurityGroup {}: {e}", group.id)),
                     }
                 }
             }
