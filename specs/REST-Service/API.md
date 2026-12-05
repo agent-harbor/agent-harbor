@@ -3034,7 +3034,21 @@ and `project_id` query filters.
   routes: the launch path registers a sudo registry for a session that
   arms the broker, but no broker parks on it yet, and no domain registry is
   registered, so in practice nothing is listed until that wiring is built.
-  The other two kinds are not listed yet.
+  A server lists `areq_approval` items too: one for each AREQ in its
+  ledger's `proposed` stage, on the Manager session behind it (the session
+  that answered the proposal's conversation last, its `currentSessionId`,
+  else the first session the ledger tracks for it) when the caller's inbox
+  scopes that session in; a proposal with neither is not listed. It is
+  `normal`, `high` when that session is high or urgent, entered when the
+  AREQ became proposed, and leaves when it is approved, rejected or
+  withdrawn. The ledger is read as it last computed; a computation that
+  changes which AREQs await approval (its periodic refresh, or the one an
+  approval, rejection or proposal write makes) wakes the inbox stream. On a
+  server with several organizations, a proposal whose conversation another
+  organization holds falls back to the sessions the ledger tracks for it.
+  A kept Manager conversation session holds its items, so the item's claim
+  may name that session; the Manager never decides it. `interactive_command`
+  is not listed yet.
   - `security_approval` carries `security`: `gate` (`sudo` or `egress`),
     `requestId` (the gate's request, decided through
     `POST /sessions/{id}/sudo-approvals/{requestId}/decision` or
