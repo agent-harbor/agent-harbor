@@ -6102,6 +6102,60 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     Ok(())
 }
 
+/// A fork of a baseline launched from the command line (`managerFeed` with a
+/// `launchConfig`, the adopted S of `ah manager tui`) runs in the launching
+/// user's own home, where S's conversation is (`--home-isolation host`); a
+/// launch of the host's own baseline (no launch configuration) keeps the
+/// AH-managed agent home.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_fork_of_a_command_line_baseline_runs_in_the_users_home() -> anyhow::Result<()> {
+    const ID: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    for (launch_config, host) in [
+        (
+            Some(serde_json::json!({ "workdir": "/w", "sandbox": "none" })),
+            true,
+        ),
+        (None, false),
+    ] {
+        let mut feed = serde_json::json!({
+            "conversation": ID, "launch": "fork", "stateDir": "/var/lib/ah/manager-feed",
+            "forkConversation": "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa",
+        });
+        if let Some(config) = launch_config {
+            feed["launchConfig"] = config;
+        }
+        let mut request = make_request();
+        request.agents[0].settings =
+            serde_json::from_value(serde_json::json!({ "managerFeed": feed }))?;
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session").session;
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+            "the prompt".to_string(),
+        ];
+        cli_args.extend(manager_feed_cli_args(&session, true, false)?);
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(
+            matches!(
+                claude.common.home_isolation,
+                ah_cli::agent::start::HomeIsolationMode::Host
+            ),
+            host,
+            "launch configuration present: {host}"
+        );
+        assert!(claude.common.manager_feed.is_some());
+    }
+    Ok(())
+}
+
 /// A Manager baseline launch (`settings.managerFeed`) reaches the `ah claude`
 /// launcher as Claude Code's own arguments after `--`, which the real
 /// launcher hands the agent verbatim: `--session-id S` to start the
