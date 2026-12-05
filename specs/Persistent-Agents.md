@@ -288,16 +288,17 @@ that moves or copies a session reads the handoff from that one data package:
 A branch pushed to VCS, with or without unpersisted patches, does not carry the
 exposure: it carries the tree, not the resources the transcript saw (a repository
 that was parked or removed, or whose history came from the parent's own parent, leaves
-no trace in it). For a recording that carries no account handoff (the open case
-below), the current build keeps what it did before: the parent's row in this
-machine's daemon database when the parent is one of its sessions, else the account
-the server's session view names (`accountAffinity`), with no history exposure.
-
-Open for the operator: a recording written before the AHR carried the account
-handoff has none, and this text does not yet say how a seed from such a recording
-derives the parent's exposure.
+no trace in it).
 
 _Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
+
+A recording that carries no account handoff, such as one written before the
+recording carried it, is no source of the exposure. A seed from it and a leadership
+migration of its session are refused, with an error that says the recording carries
+no account handoff, and the exposure is not derived from anything else (the
+parent's row in a daemon database, the account a server's session view names).
+☐ Not built yet (FM2 Spec Changes record 22, approved 2026-12-05 by ZK).
+_Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
 
 **Where `--json` reports the coverage.** A seeded launch's `--json` output is the
 launcher's usual single JSON object, which gains two fields: `seededFrom`, the
