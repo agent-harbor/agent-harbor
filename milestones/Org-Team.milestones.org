@@ -1631,6 +1631,30 @@
       description: In an organization with teams A and B, a member of no team lists sessions, tasks and workspaces and gets only the rows with team_id NULL; none of team A's or B's rows. Control: in a deployment with no teams, the same lists return every row of the organization.
       status: pending
 
+** OT11: An explicit team selection the caller cannot use is refused
+   :PROPERTIES:
+   :status: planned
+   :depends_on: OT2
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] Every credential path of `crates/ah-rest-server/src/middleware/tenant.rs`
+      honours an `X-AH-Team` header / `?team=` selection and refuses it `403` when
+      the caller is not an active member of that team, as
+      Organizations-and-Teams.md § "Identity and Active Team" specifies. The
+      hosted cookie path (`resolve_tenant_from_real_hosted_session`) refuses it
+      today; the bearer-JWT path (`resolve_jwt_caller`), the SDK-token path and
+      the hosted fixture-session path ignore `credentials.selected_team`, so a
+      selection is silently replaced by the claim hint, its fallback or
+      organization level. The parser reads the query form as
+      `__ah_selected_team` while the spec names `?team=`; align the two.
+
+*** Verification
+    - test_name: test_explicit_team_selection_of_a_lost_team_is_refused_on_every_credential_path
+      description: A user removed from team A sends `X-AH-Team: A` with a bearer JWT, an SDK token and a hosted session; each request answers 403 and none lists organization-level or team-B rows. Control: the same requests naming team B, where the user is an active member, answer 200 scoped to B; with no header, a stale `acting_team_id` hint naming A falls back to the user's first team.
+      status: pending
+
 * References
   - [[file:../specs/Organizations-and-Teams.md][Organizations-and-Teams.md]] — the design + Implementation Scope this plan executes
   - [[file:../specs/Workspaces.md][Workspaces.md]] — workspaces/executors as team resources

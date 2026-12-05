@@ -2204,7 +2204,7 @@ with bundled libs) or musl static binaries. These declare system dependencies li
   the AI tools have no channel
   ([Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels)).
 - Pro: uses standard system package conventions and the distribution's shared libraries
-- Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
+- Con: portable variants need a glibc at the floor of [§ Supported Linux systems](#supported-linux-systems) or newer; musl static works everywhere
 - Size (v0.6.17, `.deb`): `agent-harbor` 359 MB, 1.14 GB installed;
   `agent-harbor-ai-tools` 221 MB, 0.81 GB installed; `agent-harbor-fs` 4.9 MB, 16 MB
   installed. With the BPP-M2p size follow-ups below (one copy of the CLI, a stripped `ah`,
@@ -2299,8 +2299,9 @@ repackages the x86_64 tarball and installs `oq`, `ah-mcp-connector`,
 #### 4. Musl Static Binaries
 
 Fully static binaries linked against [musl libc](https://musl.libc.org/). Zero external
-dependencies — works on _any_ Linux including Alpine (musl-based) and older distributions
-(Ubuntu 20.04, Debian 11, CentOS 7) where glibc is too old for the portable approach.
+dependencies — works on _any_ Linux including Alpine (musl-based) and distributions
+older than the glibc floor of [§ Supported Linux systems](#supported-linux-systems)
+(RHEL 8, CentOS 7).
 
 Built via `pkgsStatic` in Nix with `CARGO_BUILD_TARGET` set to the musl target of the
 package's architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`).
@@ -2309,11 +2310,11 @@ package's architecture (`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-mu
 
 The portable tarball runs on x86_64 and aarch64 Linux, the musl static tarball on x86_64.
 The static musl executables have no C library requirement. The glibc-linked objects of the
-portable tarball ([§ 3](#3-portable-tarballs)) require glibc 2.31 or newer (Ubuntu
-20.04, Debian 11, RHEL 9 and their successors).
-
-> **Decision Needed:** the glibc floor. 2.31 is proposed; RHEL 8 (glibc 2.28) is then
-> served by the musl static tarball only.
+portable tarball ([§ 3](#3-portable-tarballs)) require the glibc of the
+[Linux binary compatibility floor](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/linux-binary-compatibility.md),
+which every Linux binary the organisation distributes follows. A system older than the
+floor (RHEL 8, for example) takes the musl static tarball, which carries `ah`, `oq` and
+`ah-mcp-connector` and no AgentHarborFS.
 
 ### Why Self-Contained Packages
 
@@ -4927,6 +4928,46 @@ change is pending.
 
 Verified by `tests/windows-msi-update-e2e/`, `windows_update_verdict_parity`,
 `tests/windows_update_publish_test` and `tests/windows_update_contract_test.py`.
+
+<!-- Approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-5.md),
+as written. He asked for the automation (bpp-answers-2026-11-29-uac.md) and
+approved its design and limits (bpp-answers-2026-11-29-uac-3.md) and the
+interim key input (bpp-answers-2026-11-29-uac-4.md) the same day. -->
+
+**The UAC prompt of a per-machine update** (✓ approved by Zahary Karadjov,
+2026-11-29). `windows_uac_update` (`tests/windows-uac-update/`) checks it once
+per release candidate, on a disposable Windows 11 VM restored from a warm
+snapshot through gosti's libvirt backend, with UAC as Windows ships it
+(`EnableLUA` 1, `ConsentPromptBehaviorAdmin` 5, `ConsentPromptBehaviorUser`
+3, `PromptOnSecureDesktop` 1). It runs once per account: an administrator in
+Admin Approval Mode (`uac-admin`, asked Yes or No) and a standard user
+(`uac-user`, asked for an administrator's credentials, which the host types
+for the administrator the prompt preselects). The logged-on account installs
+N per machine, starts the app and runs the update through the helper as the
+app does; the host reads the prompt from the VM's screen by OCR and answers
+it with the VM's keyboard. It requires, for both accounts:
+
+- the prompt is on the secure desktop and shows "Verified publisher:" with
+  the simple name `Get-AuthenticodeSignature` gives for the MSI's signer;
+  the program it names is a Windows Installer package (Windows names the
+  package by its installer-cache copy, `<hex>.msi`, not by the product);
+- declining leaves N installed per machine in the same directory and running
+  again, and `last-result.json` records msiexec's exit code **1602**
+  (the user cancelled), measured for both accounts on Windows 11 23H2
+  on 2026-11-29; 1625 never occurred, and the helper still treats it the
+  same;
+- accepting installs N+1 into the same directory, which then runs.
+
+It does not prove: what a person sees and does (the prompt is read by OCR
+and answered by virtual hardware input); other UAC policies; or the
+production publisher name, unless the run uses a signed release candidate
+(the test certificate shows `Agent Harbor E2E Test`). Two things Windows does
+that the test meets: a prompt requested by a process that is not in the
+foreground is held back as a flashing UAC button on the taskbar until it is
+activated (the test activates it from the keyboard), and an unanswered
+prompt is cancelled after about two minutes, with msiexec exiting 1602. The
+manual steps of BPP-M2u row (k) remain the fallback when the VM pool is
+unavailable.
 
 ### Key Source Files
 

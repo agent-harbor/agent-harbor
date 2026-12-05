@@ -149,11 +149,14 @@ impl Case {
         }
     }
 
-    /// The leaf's `manager` block (`specs/Manager-Agent.md` FM-AREQ8). An
-    /// ended turn needs no consent: `continue` is allowed under every set.
+    /// The leaf's `manager` block (`specs/Manager-Agent.md` FM-AREQ8). Since
+    /// operator decision B34 (FM25 S6) a session with no auto-answer
+    /// configuration gets no Manager action, not even `continue`: an ended
+    /// turn is covered by any gated category, so the ended-turn case names
+    /// one.
     fn consent(self) -> Option<Value> {
         match self {
-            Case::EndedTurn => None,
+            Case::EndedTurn => Some(json!({ "autoAnswer": ["questions"] })),
             Case::Question => Some(json!({ "autoAnswer": ["questions"] })),
             Case::Permission => Some(json!({ "autoAnswer": ["permissions"] })),
         }
@@ -406,6 +409,9 @@ enum ManagerUi {
     Native,
     /// The `ah` UI style: the long-lived ACP host, running claude-code-acp.
     Acp,
+    /// The `ah` UI style with agy as the Manager: the long-lived ACP host
+    /// runs `agy acp`, which forks through its language server.
+    AcpAgy,
 }
 
 /// Case 1: the leaf ends its first turn, the native Manager continues it,
@@ -462,13 +468,70 @@ async fn an_ended_turn_is_continued_by_the_acp_manager() -> Result<()> {
     full_loop(Case::EndedTurn, ManagerUi::Acp).await
 }
 
+/// Case 1 with agy as the Manager: the long-lived ACP host runs `agy acp`,
+/// feeds the baseline with real model turns, forks it through agy's
+/// language server (`ForkConversation`, `session/load`) and deletes the fork
+/// once read. agy talks to this run's mock on its Cloud Code routes
+/// (`--cloud_code_endpoint`) with a test OAuth token, so nothing leaves the
+/// machine and no credential is needed. Its binary is `$AH_TEST_AGY`, else
+/// `agy` on `PATH`; it needs agy 1.5.5 or later (`agy acp`).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-long-lived-acp-agent-host
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_turn_is_continued_by_the_agy_manager() -> Result<()> {
+    full_loop(Case::EndedTurn, ManagerUi::AcpAgy).await
+}
+
+/// The scenario for `case` under `ui`: agy's feeds are real model turns,
+/// so its run scripts them too.
+fn scenario_for(case: Case, ui: ManagerUi) -> PathBuf {
+    match (case, ui) {
+        (Case::EndedTurn, ManagerUi::AcpAgy) => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("scenarios/manager/manager-full-loop-acp-agy-continue.yaml"),
+        _ => case.scenario(),
+    }
+}
+
+/// agy's test credential: an OAuth token file in `home` whose access token
+/// is the scenario's key, as `agent_fork_harness`'s `agy_acp` writes it.
+fn write_agy_token(home: &Path) -> Result<()> {
+    let token = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().context("the token path has a parent")?)?;
+    std::fs::write(
+        &token,
+        serde_json::to_vec_pretty(&json!({
+            "auth_method": "consumer",
+            "token": {
+                "access_token": "test-key-main_agent",
+                "token_type": "Bearer",
+                "refresh_token": "agent-harbor-test-refresh-token",
+                "expiry": "2099-01-01T00:00:00Z"
+            }
+        }))?,
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// The body of every case.
 async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     let claude = require_binary("claude")?;
-    let acp_command = match ui {
+    // The Manager's ACP program; agy's command also names the mock, so it is
+    // completed once the mock's port is known.
+    let acp_program = match ui {
         ManagerUi::Native => None,
-        ManagerUi::Acp => Some(path(&require_binary("claude-code-acp")?)),
+        ManagerUi::Acp => Some(require_binary("claude-code-acp")?),
+        ManagerUi::AcpAgy => Some(match std::env::var_os("AH_TEST_AGY") {
+            Some(agy) => PathBuf::from(agy),
+            None => require_binary("agy")?,
+        }),
     };
+    let scenario = scenario_for(case, ui);
     let proxy_bin = resolve_or_build_binary("llm-api-proxy").context("the llm-api-proxy binary")?;
     let temp = tempfile::Builder::new().prefix("manager-full-loop-").tempdir()?;
     let dir = temp.path().to_path_buf();
@@ -517,7 +580,7 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
     progress.record(format!("Claude Code {claude_version}"));
     let proxy = orchestrator
         .spawn_proxy_for_agent_with_diagnostics(
-            case.scenario(),
+            scenario.clone(),
             0,
             AgentType::ClaudeCode,
             None,
@@ -531,6 +594,21 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
         .context("spawn the LLM API Proxy")?;
     let backend = format!("http://127.0.0.1:{}", proxy.port());
     drop(proxy);
+    let acp_command = acp_program.as_deref().map(|program| match ui {
+        // `ah agent start --agent acp` runs agy in the ACP agent's own
+        // isolated home, so `--gemini_dir` points agy at the fixture's
+        // `.gemini`, where `write_agy_token` puts its credential.
+        ManagerUi::AcpAgy => format!(
+            "{} acp --cloud_code_endpoint {backend} --gemini_dir {} --disable-telemetry \
+             --dangerously-skip-permissions",
+            path(program),
+            path(&home.join(".gemini"))
+        ),
+        _ => path(program),
+    });
+    if ui == ManagerUi::AcpAgy {
+        write_agy_token(&home)?;
+    }
 
     // Both sides go through the capture proxy: the Manager's feed stage runs
     // in it. Each launch keeps its own capture directory, the default
@@ -621,9 +699,17 @@ async fn full_loop(case: Case, ui: ManagerUi) -> Result<()> {
                 config.manager_agent_ui_style = AgentUiStyle::Ah;
                 config.manager_acp_command = Some(command.clone());
             }
-            config.manager_agent = Some(Ok(ManagerAgentChoice {
-                agent: AgentSoftware::Claude,
-                model: Some(MODEL.to_string()),
+            config.manager_agent = Some(Ok(match ui {
+                // agy runs on its own default model; the host keeps a
+                // fork on the baseline's model when agy reports one.
+                ManagerUi::AcpAgy => ManagerAgentChoice {
+                    agent: AgentSoftware::AntiGravity,
+                    model: None,
+                },
+                ManagerUi::Native | ManagerUi::Acp => ManagerAgentChoice {
+                    agent: AgentSoftware::Claude,
+                    model: Some(MODEL.to_string()),
+                },
             }));
             config.manager_spawn = Some(ManagerSpawnConfig {
                 seed: seed.clone(),

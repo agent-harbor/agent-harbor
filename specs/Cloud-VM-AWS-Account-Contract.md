@@ -116,7 +116,8 @@ charges. The contract states the guarantee as a bound and requires that each lay
 - **L1, teardown by `ah`:** the session's end terminates and deletes everything the run created, then proves it
   through the EC2 API (describe by run tag returns nothing, including volumes, network interfaces, addresses,
   snapshots, images, security groups and key pairs). A failed teardown is retried, recorded in the local
-  **ledger** (every resource id created, written before the create call returns control), and reported loudly.
+  **ledger** (every resource id created, written before the create call returns control; see "The ledger"),
+  and reported loudly.
 - **L2, the guest's own dead-man:** every instance is launched with `InstanceInitiatedShutdownBehavior=terminate`
   and a shutdown scheduled at its deadline from user-data, so a vanished client does not leave a running
   instance. Volumes are `DeleteOnTermination`.
@@ -147,7 +148,8 @@ operator overrides it for that launch by name.
 ### AWC-AREQ7: The tools to inspect and clean up are part of the product
 
 `ah cloud aws audit` and `ah cloud aws reap [--run <id>|--all-expired]` (L1's retry, run by hand) are CLI
-commands with a JSON mode; the ledger is a documented file; `ah` logs which layer removed a resource.
+commands with a JSON mode; the ledger is a documented file ("The ledger"); `ah` logs which layer removed a
+resource.
 
 ### AWC-AREQ8: The reference implementation lives in the Agent Harbor repository; each org applies it through its own workflows
 
@@ -367,7 +369,7 @@ rotates this way; a Roles Anywhere credential is renewed by issuing a new certif
 ## Tags and the deadline
 
 AWP2 recorded these details while it put the tags of AWC-AREQ4 on what the adapter creates and enforced the
-longest deadline of AWC-AREQ5 L5. They refine those requirements and change none of them.
+longest deadline and the instance and vCPU limits of AWC-AREQ5 L5. They refine those requirements and change none of them.
 
 - **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
   never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
@@ -404,12 +406,90 @@ session's lifetime deadline is beyond what its substrate admits`, with both valu
   `ah:deadline` tag report, so no caller is told 24 hours while the instance is terminated at 4; only a
   deadline a caller explicitly requests above the cap is refused (the manager's decisions of 2026-12-04; no
   `ah` command shows a session's deadline today).
+- **The instance and vCPU limits** (AWC-AREQ5 L5 as amended). On an adapter that mints sessions, a launch
+  counts, after its deadline is settled and before its `RunInstances`, the account's `<tags.prefix>managed=true`
+  instances in the launch's region from the account itself: `DescribeInstances` filtered by that tag and by the
+  states `pending`, `running` and `stopping`, every page (`NextToken`), so instances of other runs and other
+  hosts count and nothing local is trusted. Their vCPUs are the `defaultVCpus` that `DescribeInstanceTypes`
+  reports for each type present and for the requested type, in one request. The launch is refused, with no
+  create call and a diagnostic naming `limits.instances` or `limits.vcpus`, the current count with the
+  instances counted, and the request, when one more instance would exceed `limits.instances` or the requested
+  type's vCPUs would take the total past `limits.vcpus`; a launch that reaches a limit exactly proceeds.
+  `stopped`, `shutting-down` and `terminated` instances do not count (EC2's own vCPU quota counts running
+  instances). A count that cannot be taken (a describe fails, or a type's vCPUs are not reported) refuses the
+  launch rather than admitting it blind. The session policy's account-wide reads (`ec2:Describe*`) and the
+  provisioner's `Describe` statement already allow both calls. The limits are `[cloud.aws.limits] instances`
+  and `vcpus` in the host's configuration (4 and 8 by default). The same count, with the limits, is what the
+  doctor reports (`AwsEc2Orchestrator::limit_usage`). Two launches racing past one count can both proceed:
+  EC2 offers nothing that serialises them, and the account's limit alarms are the backstop. The legacy chain
+  tags nothing as managed and checks no limit, as for the tags.
 - **A launch that names no deadline** takes the request time plus `limits.max_deadline` as its deadline (the
   manager's decision of 2026-12-03), so callers that set none keep working on a conformant account while nothing
   outlives the cap, whereas refusing them would break existing callers for no safety gain and the lease's own
   fallback (creation plus the maximum session lifetime, 24 hours by default) exceeds the cap; the launch log
   says so (`the launch requested no deadline: its deadline defaults to the request time plus
 limits.max_deadline`, with the run and the deadline) and the `ah:deadline` tag carries that value.
+
+## The ledger
+
+AWP2 recorded these details while it implemented the ledger of AWC-AREQ5 L1. They refine that requirement and
+change none of the others.
+
+- **Who keeps one.** An adapter that mints sessions (the run it is narrowed to names the ledger). The legacy
+  chain and an adapter on fixed credentials name no run, tag nothing of the contract's and keep no ledger;
+  they are not contract-conformant (AWC-AREQ2).
+- **Location.** One file per run: `<state>/cloud/aws/ledger/<run>.jsonl`, where `<state>` is Agent Harbor's
+  per-user state directory (`AH_HOME` when set, else the state root of
+  [Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots), e.g.
+  `~/.local/state/agent-harbor/` on Linux) and `<run>` is the run id the launch's session is narrowed to (its
+  `ah:run` tag, the launch's instance lease id), every byte outside `[A-Za-z0-9_-]` written as `%XX`. The
+  directory is `0700` and the file `0600` on Unix. It is a state file, not a setting: no configuration key
+  moves it.
+- **Format.** JSON Lines, UTF-8, one record per line, each line ending in `\n`; records are only ever
+  appended. Every record has `v` (the format version, `1`), `event`, `run`, `kind` (the EC2 resource type
+  as `TagSpecification` names it: `instance`, `volume`, `network-interface`, `image`, `snapshot`), `id`,
+  `region`, `at` (UTC, RFC 3339, whole seconds) and `call` (the EC2 action). `event` is one of:
+  - `created`: the run created the resource; `call` is the create (`RunInstances`, `CreateImage`), `session`
+    the session id the STS session is named after, and `parent` the instance a volume or network interface
+    was created with, or an image was made from.
+  - `closed`: the resource was removed; `call` is the delete (`TerminateInstances`, `DeregisterImage`) and
+    `layer` the layer that removed it (`teardown` for `ah`'s own). The `closed` records are the ledger's
+    **closed list**.
+  - `teardown-failed`: removing it failed (`call`, `layer`, and `error` the failure); it stays open.
+
+  ```json
+  {"v":1,"event":"created","run":"lease-0f3a","kind":"instance","id":"i-0abc","region":"eu-west-1","at":"2026-12-04T10:00:00Z","call":"RunInstances","session":"sess-71"}
+  {"v":1,"event":"closed","run":"lease-0f3a","kind":"instance","id":"i-0abc","region":"eu-west-1","at":"2026-12-04T11:02:13Z","call":"TerminateInstances","layer":"teardown"}
+  ```
+
+  A field with no value (`session`, `parent`, `layer`, `error`) is left out.
+
+- **What a create records.** `RunInstances`: the instance and every volume (`blockDeviceMapping`) and network
+  interface (`networkInterfaceSet`) its response names, as one append; a `pending` instance's response may
+  name no volume yet. `CreateImage`: the image. Its response does not name the image's snapshots, so they
+  are not in the ledger; the teardown's describe by run tag is what finds them (and anything else the ledger
+  does not hold).
+- **Durability.** Before the create call is sent, the ledger's directory is created (each new directory synced
+  into its parent) and checked: the file name must fit the file system's 255-byte name limit (a legal run id
+  can exceed it once escaped), and the directory must admit the file (an existing ledger is opened for
+  appending, a new one is probed by creating and removing a scratch file beside it). A ledger that cannot be
+  written thus refuses the launch before AWS creates anything; a launch refused or failed before its create
+  leaves no file. A create's records are written in one `write`
+  and synced (`fdatasync`) after AWS answered and before the create returns control; when the append creates
+  the file, its directory is synced too. If that append fails, the resources exist and carry the run's tags,
+  and the create fails with an error naming their ids rather than returning as if the ledger held them.
+- **A torn line.** A crash in the middle of an append can leave a last line without its `\n`, or a line that
+  does not parse. No such line was ever acknowledged (a create returns only after its line, newline included,
+  is synced), so a reader skips it and reports how many it skipped; the lines before it are intact, because
+  nothing rewrites them. The next append starts on a new line.
+- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which the operations worker runs
+  for a session's delete): it terminates every instance the ledger holds open, and the lease's instance
+  when the ledger does not hold it, then deregisters every open image, each in the region it was created in,
+  and appends a `closed` record for each one removed (an instance closes the volumes and network interfaces
+  created with it, which EC2 deletes with the instance) or a `teardown-failed` one; a failure keeps the
+  session's delete retrying. Any delete through the adapter of the run (`delete_vm`, `delete_image`) closes
+  its entry the same way. A resource is **open** when a `created` record names it and no `closed` record
+  does: what the run still owns as far as the ledger knows, which the audit (AWC-AREQ5 "Audit") reports.
 
 ## Reference module decisions
 
