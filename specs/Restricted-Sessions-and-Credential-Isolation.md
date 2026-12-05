@@ -54,8 +54,10 @@ There is no way to give an agent **scriptable** access to a browser (Playwright,
 raw CDP) or a **shell-capable** desktop and _also_ keep that browser's cookies
 from it. `page.evaluate()` runs `document.cookie`; CDP exposes
 `Network.getAllCookies` / `Storage`; a desktop shell reads the profile files or
-opens DevTools. `browser.cookies()` even returns cookie _values_ by design
-(`Browser-Automation/Browser-Command.md`). A first-party bank-export harvester
+opens DevTools. `ah browser` withholds `httpOnly` cookie values and credential
+headers from its scripts (`Browser-Automation/Browser-Command.md` § "Sandboxing
+and safety"), but `browser.evaluate` still reads every cookie and token the page
+can read, and the page's requests still carry the rest. A first-party bank-export harvester
 would download the file via `browser.evaluate(() => fetch(url) → base64)` — the
 exact exfiltration primitive.
 
