@@ -3107,12 +3107,16 @@ under load. The tables read as follows:
     ([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The
     queue-location marker"). On such a hub, or when the marker cannot be used,
     it never opens the file. Its writes wait in one ordered queue, which retries
-    the daemon with backoff (1 s, doubling to 30 s) for up to 60 s from the first
-    write queued, so a later write never overtakes an earlier one (a session's
-    owner pid before its row). A write that cannot be performed in time is
-    dropped with one warning, and so are those still queued when the process
-    exits first. A query (a status, a priority, a held name) is not queued: it
-    fails at once. The writer says why once.
+    the daemon with backoff (1 s, doubling to 30 s), so a later write never
+    overtakes an earlier one (a session's owner pid before its row). Each queued
+    write has its own 60 s deadline. A handle whose queue has emptied asks the
+    daemon directly again. A write that cannot be performed in time is dropped
+    with a warning, and so are those still queued when the process exits first.
+    A query (a status, a priority, a held name) is not queued: it fails at once,
+    and a held-name check that could not be made does not refuse a launch. A
+    query that reaches the daemon while the handle's writes are still queued
+    may not see them yet (no status before the queued registration lands). The
+    writer says why once.
     So does a writer whose environment selects a PostgreSQL hub
     (`AH_HUB_POSTGRES_URL`, the daemon's own selector), whatever it finds on
     disk.
