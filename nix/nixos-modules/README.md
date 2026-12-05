@@ -493,6 +493,14 @@ scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
 
+The replication role's password comes from `replication.passwordFile`, which
+`replication.enable` requires. The setup unit fails when the file is missing,
+unreadable or empty. It runs every statement with `psql -X -v ON_ERROR_STOP=1`
+and passes the password as a psql variable (`ALTER ROLE ... PASSWORD :'pw'`),
+never spliced into the SQL text. It reports success only after an
+authenticated replication connection as the replication user
+(`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
+
 Each listed replica has one physical replication slot, named after it. The
 list is the set of slots the module owns: the setup unit creates the slot of
 every listed replica, records the names it created, and drops each recorded
