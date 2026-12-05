@@ -5,10 +5,10 @@
  * A page story's frame: the production {@link AppShellView} (the AppFrame and
  * the shell's one top bar, as `routes/(app).tsx`, `routes/portal.tsx` and
  * `routes/admin.tsx` render every page through `AppShell`) over the
- * stand-ins: the story workspaces with their counters for the crumb, a search
- * with nothing to complete, the stand-in tree in the left sidebar (open by
- * default on every page, WUI-SH-10) and the stand-in inbox. Wrap it in
- * `StorybookProviders`.
+ * stand-ins: the story workspaces with their counters for the crumb, the
+ * search box over the stand-in session index, the stand-in tree in the left
+ * sidebar (open by default on every page, WUI-SH-10) and the stand-in inbox.
+ * Wrap it in `StorybookProviders`.
  */
 
 import type { JSX } from 'solid-js';
@@ -16,6 +16,8 @@ import type { JSX } from 'solid-js';
 import { AppShellView } from '../components/layout/AppShell';
 import type { InboxItem } from '@agent-harbor/rest-client';
 import { createStandInExecutorSummary } from '../stand-ins/executors';
+import { createStandInSessionSearch } from '../stand-ins/session-search';
+import { createSessionsSearchSource } from '@agent-harbor/webui-shared/lib/session-search-results';
 import { FakeInboxProvider, type StandInInboxOptions } from '../stand-ins/inbox';
 import { createStandInWorkspaceSidebarServices } from '../stand-ins/sidebar';
 import { createFakeWorkspaceSwitcher } from '../stand-ins/workspaces';
@@ -40,6 +42,8 @@ export function AppPageFrame(props: {
   // One executor-summary service for the shell: its top bar's executor
   // button and its sidebar's fleet pulse read the same stand-in fleet.
   const executors = createStandInExecutorSummary();
+  // The bar's search box over the stand-in session index (HSS4).
+  const sessionSearch = createStandInSessionSearch();
   return (
     <FakeInboxProvider
       {...(props.inboxItems ? { items: props.inboxItems } : {})}
@@ -49,7 +53,11 @@ export function AppPageFrame(props: {
         {...(props.navbar === undefined ? {} : { navbar: props.navbar })}
         title={props.title}
         workspaceSwitcher={createFakeWorkspaceSwitcher()}
-        search={{ complete: async () => [], onSelect: () => {} }}
+        search={{
+          sources: [createSessionsSearchSource(sessionSearch.searchSessions)],
+          values: sessionSearch.values,
+          navigate: () => {},
+        }}
         executors={executors}
         sidebar={createStandInWorkspaceSidebarServices({ executors })}
         {...(props.calls ? { calls: props.calls } : {})}

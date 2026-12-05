@@ -1,0 +1,74 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+default_model = "kimi-for-coding"
+
+[providers.kimi-code]
+type = "anthropic"
+api_key_env = "KIMI_FIXTURE_API_KEY"
+base_url = "https://api.kimi.ai/coding"
+
+[models.kimi-for-coding]
+provider = "kimi-code"
+model = "kimi-for-coding"
+max_context_size = 262144
+
+[[hooks]]
+event = "SessionStart"
+command = "/HOOKTMP/cap.sh SessionStart"
+timeout = 30
+
+[[hooks]]
+event = "UserPromptSubmit"
+command = "/HOOKTMP/cap.sh UserPromptSubmit"
+timeout = 30
+
+[[hooks]]
+event = "TurnStarted"
+command = "/HOOKTMP/cap.sh TurnStarted"
+timeout = 30
+
+[[hooks]]
+event = "PreToolUse"
+matcher = ".*"
+command = "/HOOKTMP/cap.sh PreToolUse denymark"
+timeout = 30
+
+[[hooks]]
+event = "PostToolUse"
+matcher = ".*"
+command = "/HOOKTMP/cap.sh PostToolUse"
+timeout = 30
+
+[[hooks]]
+event = "PostToolUseFailure"
+matcher = ".*"
+command = "/HOOKTMP/cap.sh PostToolUseFailure"
+timeout = 30
+
+[[hooks]]
+event = "PermissionRequest"
+matcher = ".*"
+command = "/HOOKTMP/cap.sh PermissionRequest"
+timeout = 30
+
+[[hooks]]
+event = "PermissionResult"
+matcher = ".*"
+command = "/HOOKTMP/cap.sh PermissionResult"
+timeout = 30
+
+[[hooks]]
+event = "Stop"
+command = "/HOOKTMP/cap.sh Stop"
+timeout = 30
+
+[[hooks]]
+event = "SessionEnd"
+command = "/HOOKTMP/cap.sh SessionEnd"
+timeout = 30
+
+[[hooks]]
+event = "Notification"
+command = "/HOOKTMP/cap.sh Notification"
+timeout = 30

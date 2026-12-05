@@ -457,6 +457,17 @@ in the credentials file, `[profile name]` in the config file); the shared
 helper `creds::read_profile_section` applies the same rule for other
 callers.
 
+An adapter on a minted session also puts the contract's tags (`ah:managed`,
+`ah:run`, `ah:session`, `ah:deadline`, `ah:owner`; AWC-AREQ4) on everything
+it creates, in the create call itself: the instance, its volumes and network
+interface in `RunInstances`, an image and its snapshots in `CreateImage`. The
+deadline is the session's lifetime deadline clamped to the request time plus
+`limits.max_deadline` (`[cloud.aws.limits]`; with none, that cap itself),
+and only a deadline a caller explicitly requests beyond the cap is
+refused before any AWS call
+([Cloud-VM-AWS-Account-Contract.md § Tags and the
+deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+
 ### Request signing
 
 Every request is signed with Signature Version 4

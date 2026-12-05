@@ -850,6 +850,70 @@ enum InboxBackend {
     Postgres(sqlx::PgPool),
 }
 
+/// A `BEGIN IMMEDIATE` transaction on one pooled connection (production
+/// hotfix HF11, 0.6.18), the shape of `ah_local_db`'s `ImmediateTx`.
+///
+/// sqlx 0.8.0's `Pool::begin` issues a deferred `BEGIN` and has no
+/// `begin_with`, so the immediate transaction is opened by hand. A pooled
+/// connection must never go back to the pool with it open: for up to the
+/// connection's lifetime it would hold the write lock and pin the WAL. So
+/// the connection is in the guard before `BEGIN IMMEDIATE` is sent; a failed
+/// `COMMIT` is rolled back; and a guard dropped before its end (its future
+/// cancelled, or a panic) detaches (closes) the connection, which rolls the
+/// transaction back, instead of returning it to the pool. A connection is
+/// returned only after a `BEGIN` that failed (nothing open), a `COMMIT` or a
+/// `ROLLBACK` that succeeded.
+struct ImmediateTx {
+    conn: Option<sqlx::pool::PoolConnection<Sqlite>>,
+}
+
+impl ImmediateTx {
+    async fn begin(pool: &SqlitePool) -> Result<Self, StoreError> {
+        let mut tx = Self {
+            conn: Some(pool.acquire().await?),
+        };
+        if let Err(error) = sqlx::query("BEGIN IMMEDIATE").execute(tx.conn()).await {
+            // No transaction was opened: the connection goes back as it is.
+            drop(tx.conn.take());
+            return Err(error.into());
+        }
+        Ok(tx)
+    }
+
+    fn conn(&mut self) -> &mut sqlx::SqliteConnection {
+        self.conn.as_mut().expect("the transaction is open until commit or rollback")
+    }
+
+    async fn commit(mut self) -> Result<(), StoreError> {
+        match sqlx::query("COMMIT").execute(self.conn()).await {
+            Ok(_) => {
+                drop(self.conn.take());
+                Ok(())
+            }
+            Err(error) => {
+                self.rollback().await;
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Roll back; when even that fails, the dropped guard detaches the
+    /// connection.
+    async fn rollback(mut self) {
+        if sqlx::query("ROLLBACK").execute(self.conn()).await.is_ok() {
+            drop(self.conn.take());
+        }
+    }
+}
+
+impl Drop for ImmediateTx {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
 impl NotificationStore {
     /// Wrap an existing [`SqlitePool`].  The caller is responsible for
     /// running migrations (call [`Self::run_migrations`] after `new`).
@@ -2165,8 +2229,8 @@ impl NotificationStore {
         if let InboxBackend::Postgres(pg) = &self.inbox {
             return crate::postgres_inbox::update_payload_extras(pg, org_id, id, update).await;
         }
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let mut tx = ImmediateTx::begin(&self.pool).await?;
+        let conn = tx.conn();
         let result: Result<(), StoreError> = async {
             let row = sqlx::query("SELECT payload FROM notifications WHERE id = ? AND org_id = ?")
                 .bind(id.to_string())
@@ -2195,12 +2259,9 @@ impl NotificationStore {
         }
         .await;
         match result {
-            Ok(()) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(())
-            }
+            Ok(()) => tx.commit().await,
             Err(error) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                tx.rollback().await;
                 Err(error)
             }
         }
@@ -3222,5 +3283,120 @@ mod tests {
             .await
             .expect("list empty none-of");
         assert_eq!(empty_none_of.len(), 3);
+    }
+
+    /// HF11: a store over ONE pooled connection, so the connection an update
+    /// used is the one the next acquire gets. Rollback journal (not WAL), so a
+    /// reader's shared lock makes a COMMIT fail with `SQLITE_BUSY`.
+    async fn one_connection_store() -> (NotificationStore, SqlitePool, TempDir) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("nr.sqlite");
+        let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))
+            .expect("parse")
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Delete)
+            .busy_timeout(Duration::from_millis(200));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("pool");
+        let store = NotificationStore::new(pool.clone());
+        store.run_migrations().await.expect("migrate");
+        (store, pool, tmp)
+    }
+
+    /// Whether the pool's connection is free of an open transaction: a new
+    /// `BEGIN IMMEDIATE` on it succeeds.
+    async fn pooled_connection_has_no_open_transaction(pool: &SqlitePool) -> Result<(), String> {
+        let mut conn = tokio::time::timeout(Duration::from_secs(5), pool.acquire())
+            .await
+            .map_err(|_| "the pool's connection was not returned".to_string())?
+            .map_err(|e| format!("acquire: {e}"))?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| format!("the pooled connection is still in a transaction: {e}"))?;
+        sqlx::query("ROLLBACK").execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// HF11 (1): a `COMMIT` that fails (`SQLITE_BUSY`: a reader holds the
+    /// shared lock) leaves no transaction open on the pooled connection.
+    #[tokio::test]
+    async fn a_failed_commit_leaves_no_open_transaction_on_the_pooled_connection() {
+        let (store, pool, tmp) = one_connection_store().await;
+        let notif = store
+            .create_notification("t", &notification_of_kind(NotificationKind::TaskCompletion))
+            .await
+            .expect("create");
+
+        use sqlx::ConnectOptions as _;
+        let reader_options = SqliteConnectOptions::from_str(&format!(
+            "sqlite:{}",
+            tmp.path().join("nr.sqlite").display()
+        ))
+        .expect("parse")
+        .busy_timeout(Duration::from_millis(200));
+        let mut reader = reader_options.connect().await.expect("reader");
+        sqlx::query("BEGIN").execute(&mut reader).await.expect("begin reader");
+        let _: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+            .fetch_one(&mut reader)
+            .await
+            .expect("the reader takes the shared lock");
+
+        let written = store.set_payload_extra("t", notif.id, "k", serde_json::json!("v")).await;
+        assert!(
+            written.is_err(),
+            "the COMMIT must fail while the reader holds its lock"
+        );
+
+        // While the reader still holds its lock: the old code returned the
+        // connection with the failed COMMIT's transaction open (writers wait
+        // on it); HF11 rolled it back.
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction while the reader holds its lock");
+
+        sqlx::query("COMMIT").execute(&mut reader).await.expect("the reader ends");
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction");
+    }
+
+    /// HF11 (2): an update dropped between `BEGIN IMMEDIATE` and `COMMIT`
+    /// (here by a panic inside the transaction, which drops the future as a
+    /// cancellation does) leaves no transaction open on the pooled connection.
+    #[tokio::test]
+    async fn an_update_dropped_mid_transaction_leaves_no_open_transaction() {
+        let (store, pool, _tmp) = one_connection_store().await;
+        let notif = store
+            .create_notification("t", &notification_of_kind(NotificationKind::TaskCompletion))
+            .await
+            .expect("create");
+
+        let dropped = tokio::spawn({
+            let store = store.clone();
+            async move {
+                store
+                    .update_payload_extras("t", notif.id, |_| {
+                        panic!("dropped between BEGIN IMMEDIATE and COMMIT")
+                    })
+                    .await
+            }
+        })
+        .await;
+        assert!(
+            dropped.is_err(),
+            "the update's future was dropped mid-transaction"
+        );
+
+        pooled_connection_has_no_open_transaction(&pool)
+            .await
+            .expect("no open transaction");
+        store
+            .set_payload_extra("t", notif.id, "k", serde_json::json!("v"))
+            .await
+            .expect("a later update commits");
     }
 }

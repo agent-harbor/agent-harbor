@@ -1246,6 +1246,115 @@ pub fn switch_note_rows(state: &SwitchState) -> Vec<VersionRow> {
 /// and its plan, each window with its utilization, reset, burn rate and
 /// runway, then the alternates. `account` is the session's account as the
 /// usage ledger names it, `now_ms` the viewer's clock.
+/// The cost popup's two account rows (`specs/Session-Viewer-Status-Bar.md`
+/// § Cost popup, SVSB-AREQ17): the account in use, its limits and their
+/// resets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostPopupAccount {
+    /// The `Account` row's value: the account that served the session's
+    /// latest request, then its plan when the hub lists one
+    /// (`work-api · max_20x`).
+    pub account: String,
+    /// The `Limits` row; `None` with no hub to read the limits from, or when
+    /// the account has neither a 5-hour nor a weekly window.
+    pub limits: Option<CostPopupLimits>,
+}
+
+/// The cost popup's `Limits` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CostPopupLimits {
+    /// `5h 42%, resets 1h40m · week 18%, resets 3d4h`, a limited window read
+    /// `5h limited, resets 1h10m`; `checking…` before the hub's first answer,
+    /// `unknown` with no answer at all.
+    pub text: String,
+    /// A window is limited: the value is drawn in the error color.
+    pub limited: bool,
+}
+
+/// A window's short name in the cost popup's `Limits` row.
+fn short_window_name(kind: &str) -> &'static str {
+    match kind {
+        "rolling_5h" => "5h",
+        _ => "week",
+    }
+}
+
+/// The cost popup's account rows for the session's `account` (the one its
+/// latest request names), from what the hub served (`view`), when a hub
+/// serves the session's account (`has_source`), at `now_ms`. `None` before a
+/// request names an account. Without a hub the `Account` row stands alone;
+/// the limits are the account-wide 5-hour and weekly windows, the daily and
+/// monthly ones being left to the account popup. A later failure keeps the
+/// last answer, as the runway does.
+pub fn cost_popup_account(
+    account: Option<&str>,
+    view: &AccountView,
+    has_source: bool,
+    now_ms: i64,
+) -> Option<CostPopupAccount> {
+    let name = clean(account?);
+    if !has_source {
+        return Some(CostPopupAccount {
+            account: name,
+            limits: None,
+        });
+    }
+    let waiting = |text: &str| CostPopupLimits {
+        text: text.to_string(),
+        limited: false,
+    };
+    let Some(list) = view.list.as_deref() else {
+        let text = if view.list_error.is_some() {
+            UNKNOWN
+        } else {
+            CHECKING
+        };
+        return Some(CostPopupAccount {
+            account: name,
+            limits: Some(waiting(text)),
+        });
+    };
+    let Some(active) = find_account(list, &name) else {
+        return Some(CostPopupAccount {
+            account: name,
+            limits: Some(waiting(UNKNOWN)),
+        });
+    };
+    let account = match active.plan_tier.as_deref() {
+        Some(plan) if !plan.is_empty() => format!("{} \u{b7} {}", clean(&active.name), clean(plan)),
+        _ => clean(&active.name),
+    };
+    let windows: Vec<&AccountLimitWindow> = account_wide_windows(active)
+        .into_iter()
+        .filter(|window| matches!(window.window_kind.as_str(), "rolling_5h" | "weekly"))
+        .collect();
+    let limited = windows.iter().any(|window| window.status == "limited");
+    let parts: Vec<String> = windows
+        .iter()
+        .map(|window| {
+            let used = if window.status == "limited" {
+                "limited".to_string()
+            } else {
+                window
+                    .used_percent
+                    .map_or_else(|| UNKNOWN.to_string(), |used| format!("{used:.0}%"))
+            };
+            let mut part = format!("{} {used}", short_window_name(&window.window_kind));
+            if let Some(at) = window.reset_at_ms.filter(|at| *at > now_ms) {
+                part.push_str(&format!(", resets {}", duration(at - now_ms)));
+            }
+            part
+        })
+        .collect();
+    Some(CostPopupAccount {
+        account,
+        limits: (!parts.is_empty()).then(|| CostPopupLimits {
+            text: parts.join(" \u{b7} "),
+            limited,
+        }),
+    })
+}
+
 pub fn account_popup_rows(
     account: Option<&str>,
     view: &AccountView,
@@ -1348,6 +1457,107 @@ mod tests {
             at_ms,
             rate_pct_per_hour: rate,
         }
+    }
+
+    /// M16 (SVSB-AREQ17): the cost popup's account rows in every state: no
+    /// account named yet, no hub, the first answer awaited, no answer at
+    /// all, the hub not listing the account, the two windows with their use
+    /// and resets, a limited window (in the error color), and the last answer
+    /// kept after a failure.
+    #[test]
+    fn the_cost_popup_names_the_account_and_its_limits_in_every_state() {
+        let served = |windows: Vec<AccountLimitWindow>| {
+            let mut list: AccountLimitsList =
+                serde_json::from_value(serde_json::json!({"now_ms": NOW, "accounts": []}))
+                    .expect("a list");
+            list.accounts.push(account(windows, None));
+            Some(Arc::new(list))
+        };
+        let view = |list, list_error| AccountView {
+            list,
+            list_error,
+            ..AccountView::default()
+        };
+        let row = |account: &str, view: &AccountView, source: bool| {
+            cost_popup_account(Some(account), view, source, NOW)
+        };
+        let limits = |text: &str, limited: bool| {
+            Some(CostPopupLimits {
+                text: text.to_string(),
+                limited,
+            })
+        };
+        assert_eq!(
+            cost_popup_account(None, &AccountView::default(), true, NOW),
+            None
+        );
+        assert_eq!(
+            row("work", &AccountView::default(), false),
+            Some(CostPopupAccount {
+                account: "work".to_string(),
+                limits: None
+            }),
+            "no hub: the account alone"
+        );
+        assert_eq!(
+            row("work", &view(None, None), true).unwrap().limits,
+            limits(CHECKING, false)
+        );
+        assert_eq!(
+            row(
+                "work",
+                &view(None, Some(AccountSourceError::NoAnswer)),
+                true
+            )
+            .unwrap()
+            .limits,
+            limits(UNKNOWN, false)
+        );
+        let both = served(vec![
+            window("weekly", 18.0, Some(76 * 60 * MIN)),
+            window("rolling_5h", 42.4, Some(100 * MIN)),
+        ]);
+        let answered = row("work", &view(both.clone(), None), true).unwrap();
+        assert_eq!(answered.account, "work \u{b7} max_20x");
+        let expected = format!(
+            "5h 42%, resets {} \u{b7} week 18%, resets {}",
+            duration(100 * MIN),
+            duration(76 * 60 * MIN)
+        );
+        assert_eq!(answered.limits, limits(&expected, false));
+        // A failure after an answer keeps it.
+        assert_eq!(
+            row(
+                "work",
+                &view(both, Some(AccountSourceError::Http(503))),
+                true
+            ),
+            Some(answered)
+        );
+        assert_eq!(
+            row("nobody", &view(served(vec![]), None), true).unwrap().limits,
+            limits(UNKNOWN, false),
+            "the hub lists no such account"
+        );
+        let mut limited = window("rolling_5h", 100.0, Some(70 * MIN));
+        limited.status = "limited".to_string();
+        let limited_row = row("work", &view(served(vec![limited]), None), true).unwrap();
+        assert_eq!(
+            limited_row.limits,
+            limits(&format!("5h limited, resets {}", duration(70 * MIN)), true)
+        );
+        // A daily window is left to the account popup; with neither window
+        // there is no Limits row.
+        assert_eq!(
+            row(
+                "work",
+                &view(served(vec![window("daily", 5.0, None)]), None),
+                true
+            )
+            .unwrap()
+            .limits,
+            None
+        );
     }
 
     #[test]

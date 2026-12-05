@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: planned
+  :status: resolved
+  :resolved: 2026-12-04
   :recorded: 2026-12-01
   :observed_in: agent-harbor @ 004a92ac856
   :area: crates/ah-rest-server/src/dependencies.rs, ah-bot-manager
@@ -38,3 +39,13 @@
   migration and the store paths, test-first, with the feature's tests run on
   both backends. The copy tool gets the tables' delta rules once they exist.
   This issue is closed with the landing sha.
+
+* Resolution 2026-12-04
+
+  Landed on agents as 5dc5de09e578 (=fha-m4-pg-tables=, 603dcb33c1, by
+  =hub-ha-legacy=). Migration =20261204000100_github_channel_postgres_stores=
+  creates both tables on PostgreSQL with the SQLite columns, and the two
+  stores run on either backend; =github_channel_stores_on_both_backends=
+  runs them on both. A hosted plane does not serve the two tables
+  (=hosted_github_channel_tables_are_unserved=). The copy tool's rules for
+  them are added by whichever of FHA-M5 and this change landed second.

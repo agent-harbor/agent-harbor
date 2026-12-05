@@ -414,12 +414,12 @@ Q-1013	agent-harbor	inbox ed014/NQ-1	(from Q-101): do local stores of a producti
 Q-1014	platform	inbox ed014/NQ-2	(from Q-004): does platform's in-repo `issues/` move to agent-harbor-pm too?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1015	codetracer-pm	inbox ed022/followup-1	Follow-up to Q-944: what happens to the recorder-internal band's other entries, and to stub pages?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1016	reprobuild-pm	inbox ed028/N1	(from Q-615): how far does a death by signal disable cache hits?	answered	needs-operator	2026-12-03	2026-12-03
-Q-1017	reprobuild-pm	inbox ed028/N2	(from Q-619): macOS teardown of a run that io-mon does not monitor	open	needs-operator		
-Q-1018	reprobuild-pm	inbox ed028/N3	(from Q-629): the export marker for build-body bindings	open	needs-operator		
-Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through the full engine's agent before A20 lands?	open	needs-operator		
-Q-1020	runquota	inbox ed029/N2	(from Q-670): does "never a host lease" cover a stale or unsupported parent?	open	needs-operator		
-Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	open	needs-operator		
-Q-1022	reprobuild-pm	inbox ed031/N1	(from Q-968): How does the operator acknowledge the new plan id when the remote Anywhere apply stops after bootstrap?	open	needs-operator		
+Q-1017	reprobuild-pm	inbox ed028/N2	(from Q-619): macOS teardown of a run that io-mon does not monitor	answered	needs-operator	2026-12-03	2026-12-03
+Q-1018	reprobuild-pm	inbox ed028/N3	(from Q-629): the export marker for build-body bindings	answered	needs-operator	2026-12-03	2026-12-03
+Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through the full engine's agent before A20 lands?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1020	runquota	inbox ed029/N2	(from Q-670): does "never a host lease" cover a stale or unsupported parent?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	answered	needs-operator	2026-12-03	2026-12-04
+Q-1022	reprobuild-pm	inbox ed031/N1	(from Q-968): How does the operator acknowledge the new plan id when the remote Anywhere apply stops after bootstrap?	answered	needs-operator	2026-12-03	2026-12-03
 Q-1023	reprobuild-pm	inbox ed032/N-503a	Secrets on argv (`@FILE:`) under the trust-profile rule	open	needs-operator		
 Q-1024	reprobuild-pm	inbox ed032/N-503b	Attestation provisioning: broker signature vs authenticated HPKE (rb-b8 F0)	open	needs-operator		
 Q-1025	codetracer-trace-format-spec	inbox re034/new:1	Trace-filter composition of value policies (codetracer-trace-format-spec)	open	needs-operator		
@@ -548,7 +548,7 @@ Q-1147	codetracer-pm	inbox re062/new:3	Should CodeTracer's "redaction at capture
 Q-1148	platform	inbox re064/new:1	Does a reprobuild self-pin bind the engine's bytes, or only its name, version and platform?	open	needs-operator		
 Q-1149	reprobuild-pm	inbox re064/new:2	How does an approved `generation.stage` bind the bytes the user reviewed?	open	needs-operator		
 Q-1150	agent-harbor	inbox re064/new:3	Which executors may a federated session search reach, and how does a shared executor attribute native stores to owners?	open	needs-operator		
-Q-1151	codetracer-trace-format-spec	inbox ed066/H1	's out-of-turn split: how does the address reach the bucket split out of turn? (from Q-976)	open	needs-operator		
+Q-1151	codetracer-trace-format-spec	inbox ed066/H1	's out-of-turn split: how does the address reach the bucket split out of turn? (from Q-976)	answered	needs-operator	2026-12-03	2026-12-03
 Q-1152	codetracer-trace-format-spec	inbox d001/Q1	Must the calltrace viewport keep reader memory bounded, or is O(C) calltrace state accepted?	open	needs-operator		
 Q-1153	codetracer-pm	inbox d001/Q2	Must the recorder's index builders run in bounded memory?	open	needs-operator		
 Q-1154	codetracer-pm	inbox d001/Q3	A jump-table target far from its indirect `jmp`: recover the targets, or refuse multi-byte steals there?	open	needs-operator		
@@ -612,3 +612,39 @@ Q-1306	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Tier 5	May the ca
 Q-1307	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Modified apps	May the user-defined store patch and re-sign a proprietary APK for the user's own phone?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	answered	needs-operator	2026-12-01	2026-12-01
 Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1310	codetracer-pm	inbox/d075.md Q1	Does `ct-mcr replay-worker --verify` certify a faithful replay or a successful program?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1311	codetracer-pm	inbox/d075.md Q2	Should a per-object (non-total-order) recording of a Go program be refused?	answered	needs-operator	2026-12-03	2026-12-04
+Q-1312	codetracer-pm	inbox/d075.md Q3	May an acceptance run use an inherited `BB_BINARY_PATH`?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1313	codetracer-pm	inbox/d075.md Q4	Must a caption's number agree with the engine even when a valid mark is shown?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1314	codetracer-pm	inbox/d075.md Q5	What counts as a divergence in continuous production sampling?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1314a	codetracer-pm	Trace-Processing.md §5.3 (follow-up of Q-1314)	What divergence rate, over what window, marks a chain down?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1315	codetracer-pm	inbox/d075.md Q6	How long may the GPUI capture lane wait for the app to quit?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1316	agent-harbor	inbox/d085.md Q1	(F0): Which glibc must the portable Linux tarball support?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1317	metacraft-dev-guidelines	inbox/d115.md Q-d115-1	Is a test that fails on only one host exempt from regression investigation?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1318	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-1	must every park on the observation ring (and on the lease wait word) be bounded?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1319	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-2	the ring's dead-producer ticket — the three points already open in the 2026-11-16 record	answered	needs-operator	2026-12-04	2026-12-04
+Q-1320	agent-harbor	inbox/d118.md Q-d118-1	On a workspace's index page opened by a counter link, which workspace does the breadcrumb show: the page's, or the selected one?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1321	agent-harbor	inbox/d118.md Q-d118-2	Where does the inbox explanation strip go when the operator arrives through Next: the status bar from 1536 px, under the header, or nowhere in the bar?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1322	agent-harbor	inbox/d118.md Q-d118-3	When is an away-work remedy verified: when the away condition clears, or only when the unused away capacity actually fell?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1323	agent-harbor	inbox/d118.md Q-d118-4	With several people answering a workspace's items, does a person count toward operator supply for items they may not answer? (Fleet-Balance Open Question 5)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1324	agent-harbor, platform	inbox/d119.md Q1	Do VCS activity metrics ignore the user's global Git attributes, so two machines always agree?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1325	agent-harbor, platform	inbox/d119.md Q2	Which exchange rate tests the pricing floor of a non-USD Bundled Offering?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1326	agent-harbor, platform	inbox/d119.md Q3	Does a Commission retained by netting count toward the liability cap?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1327	agent-harbor, platform	inbox/d119.md Q4	In which billing period does a prepaid-year seat's Commission Base fall?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1328	agent-harbor, platform	inbox/d119.md Q5	At termination, does a Resold Partner hand over its customer mapping, or does each customer choose?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1329	agent-harbor, platform	inbox/d120.md d120-Q1	does "shortly" in BI-AREQ1 accept a first report up to about 70 minutes after the first breakage?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1330	agent-harbor, platform	inbox/d120.md d120-Q2	what may a shared office IP cost its users at sign-in?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1331	agent-harbor, platform	inbox/d120.md d120-Q3	is the source posture (D6) already decided as AGPL-3.0-only?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1332	agent-harbor, platform	inbox/d120.md d120-Q4	is the $15 Enterprise tier bought self-serve, or through sales?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requested team the caller no longer belongs to resolve to?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1335	agent-harbor, platform	inbox/d120.md d120-Q7	how does a newly provisioned single-owner enterprise reach the owners SSO enforcement needs?	open	needs-operator	2026-12-04	
+Q-1336	agent-harbor, platform	inbox/d121.md Q-d121-1	What must a `background_allowed` third-party grant name so that a background session can actually run in v0?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1337	agent-harbor	inbox/d122.md Q-d122-2	How long does a session's notification queue keep its events, and what does a reader's cursor mean after a restore?	open	needs-operator	2026-12-04	
+Q-1338	agent-harbor	inbox/d122.md Q-d122-3	May a design review that could not render the artifact end the refinement loop?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1339	agent-harbor, platform	inbox/d123.md Q-d123-1	How do the executor gateway and the badge service stop depending on the planner folding away the tenant floor?	open	needs-operator		
+Q-1340	agent-harbor, platform	inbox/d123.md Q-d123-2	Does a hosted PostgreSQL database get a rollback contract and a test of its own?	open	needs-operator		
+Q-1341	agent-harbor	inbox/ed067-new.md NQ-1	(from Q-965): does a launch with its own endpoint stay uncaptured?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1342	agent-harbor	inbox/ed067-new.md NQ-2	(from Q-987): who sets the per-user captcha cap?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1343	agent-harbor	inbox/ed067-new.md NQ-3	(from Q-987): approve the overcharge rule?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1344	codetracer-pm, metacraft-pm	inbox/ed068-new.md followup-1	From Q-1203: may a CodeTracer tab's presence hold a hosted session's compute, given the shared substrate owns idle policy and says it may not?	answered	needs-operator	2026-12-03	2026-12-03

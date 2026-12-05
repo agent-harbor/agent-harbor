@@ -264,6 +264,37 @@ fn session_share_capability_token(
 /// [`session_team_scope_middleware`] applies it at the HTTP boundary. The ACP
 /// gateway applies the same rule to every method that names a session
 /// (`acp::transport`), so the two surfaces cannot drift apart.
+/// The first lookup's facts about `session_id` in `org` on one pooled
+/// connection ([`ah_local_db::SessionWaitStateStore::session_presence`]),
+/// the legacy traces included on a single-user server. Its card row is
+/// remembered for the request under [`crate::wait_state::card_row_of`]'s key,
+/// so the handler's own card read is answered from memory. `None` when the
+/// read failed: the caller then asks the store, as before.
+async fn session_presence_of(
+    state: &AppState,
+    org: &str,
+    session_id: &str,
+) -> Option<ah_local_db::SessionPresence> {
+    let presence = ah_local_db::SessionWaitStateStore::session_presence(
+        &state.db,
+        org,
+        session_id,
+        allow_unscoped_sessions(state),
+    )
+    .await
+    .map_err(|error| tracing::warn!(session_id, "reading a session's presence failed: {error:#}"))
+    .ok()?;
+    if let Some(context) = ah_hub_metrics::context::current() {
+        let row: Option<std::sync::Arc<ah_local_db::SessionCardRow>> =
+            presence.card.clone().map(std::sync::Arc::new);
+        context.remember(
+            &format!("card_row:{org}:{session_id}"),
+            std::sync::Arc::new(row),
+        );
+    }
+    Some(presence)
+}
+
 pub(crate) async fn caller_may_address_session(
     state: &AppState,
     team_ctx: &ah_local_db::TeamContext,
@@ -297,20 +328,34 @@ pub(crate) async fn caller_may_address_session(
     }
     let lookup_started = std::time::Instant::now();
     // HHP-M6: a row the roster does not hold, read once on the read pool
-    // with its team (memoized for the request); a row with no organization,
-    // or none at all, asks the store.
+    // with its team (memoized for the request). M2f: that one read also
+    // brings, for a session with no row on a single-user server, the traces
+    // the legacy check below needs, so a first lookup of an unknown session
+    // takes one pooled connection ([`ah_local_db::SessionWaitStateStore::session_presence`]).
+    let mut presence: Option<ah_local_db::SessionPresence> = None;
     let held = match held {
         Some(team) => Some(team),
         None => {
             let org = tenant_ctx.org_id().as_ref();
-            match crate::wait_state::card_row_of(state, org, session_id, true).await {
-                Some(Some(row)) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
+            presence = session_presence_of(state, org, session_id).await;
+            match presence.as_ref().and_then(|presence| presence.card.as_ref()) {
+                Some(row) if row.org_id.as_deref() == Some(org) => Some(row.team_id.clone()),
                 _ => None,
             }
         }
     };
+    // No row at all: whether the store holds the session in memory before its
+    // row, asked without a read. A row of no organization, an answer the
+    // store cannot give, or a failed read keeps asking the store.
+    let cached = match (&held, &presence) {
+        (None, Some(presence)) if presence.card.is_none() => {
+            state.session_store.cached_session_facts(session_id).await
+        }
+        _ => None,
+    };
     let scope = match held {
         Some(team) => Some(team),
+        None if cached.is_some_and(|facts| !facts.held) => None,
         None => state
             .session_store
             .session_team_scope_for_tenant(
@@ -336,7 +381,10 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+            let known = presence.zip(cached);
+            if legacy_session_material_exists_given(state, tenant_ctx, session_id, known.as_ref())
+                .await?
+            {
                 return Ok(true);
             }
             // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
@@ -2676,6 +2724,23 @@ pub(crate) async fn legacy_session_material_exists(
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<bool> {
+    legacy_session_material_exists_given(state, tenant_ctx, session_id, None).await
+}
+
+/// [`legacy_session_material_exists`], with the database's and the store's
+/// facts about the id already read (`known`: one connection's
+/// [`ah_local_db::SessionPresence`] and the store's in-memory
+/// [`crate::models::CachedSessionFacts`]), so the check reads no database
+/// again; `None` reads them as before.
+async fn legacy_session_material_exists_given(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    known: Option<&(
+        ah_local_db::SessionPresence,
+        crate::models::CachedSessionFacts,
+    )>,
+) -> ServerResult<bool> {
     if !allow_unscoped_sessions(state) {
         return Ok(false);
     }
@@ -2690,9 +2755,18 @@ pub(crate) async fn legacy_session_material_exists(
         return Ok(false);
     }
 
-    if let Ok(events) = state.session_store.get_session_events(session_id).await {
-        if !events.is_empty() {
-            return Ok(true);
+    match known {
+        Some((presence, facts)) => {
+            if presence.has_stored_events || facts.has_events {
+                return Ok(true);
+            }
+        }
+        None => {
+            if let Ok(events) = state.session_store.get_session_events(session_id).await {
+                if !events.is_empty() {
+                    return Ok(true);
+                }
+            }
         }
     }
 
@@ -2704,7 +2778,18 @@ pub(crate) async fn legacy_session_material_exists(
             return Ok(true);
         }
 
-        if recordings_index_material_exists(state, recordings_dir, session_id).await? {
+        let indexed = match known {
+            Some((presence, _)) => {
+                ahr_events::is_safe_session_id_component(session_id)
+                    && presence.recording_events_path.as_deref()
+                        == Some(
+                            &*ahr_events::events_ahr_path(recordings_dir, session_id)
+                                .to_string_lossy(),
+                        )
+            }
+            None => recordings_index_material_exists(state, recordings_dir, session_id).await?,
+        };
+        if indexed {
             return Ok(true);
         }
     }
@@ -11423,12 +11508,14 @@ pub async fn update_session(
         }
         // SH-AREQ8 under SH-AREQ5: a held name is a conflict naming its
         // holder, an ended session cannot be renamed.
-        crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
+        let binding = crate::session_handles::rename(&state.db, &tenant_ctx, &session_id, &name)
             .await
             .map_err(ServerError::Database)?;
         // The sessions' lists and the inbox read the handle per request; the
-        // ingest facts of the session cache its row.
+        // ingest facts of the session cache its row; a follower of the
+        // lifecycle feed learns the new name from a frame.
         crate::ingest_facts::invalidate(&state, &session_id);
+        crate::session_handles::announce_rename(&state, &session_id, &binding);
     }
     let Some(priority) = request.priority else {
         return Ok(Json(renamed_view(&state, &tenant_ctx, &session_id).await?));
@@ -11977,6 +12064,16 @@ fn session_prompt_delivery_response(
         }
         SessionDeliveryState::Rejected if structured_prompt_unavailable => {
             (false, Some("structured_prompt_unavailable".to_string()))
+        }
+        // A resume refused before launch (a generic ACP agent that cannot load
+        // its session): `specs/REST-Service/API.md` § Send Prompt to Existing
+        // Session, the proposed amendment of 2026-12-02.
+        SessionDeliveryState::Rejected
+            if recorded_error
+                .as_deref()
+                .is_some_and(|error| error.contains("resume_unsupported")) =>
+        {
+            (false, Some("resume_unsupported".to_string()))
         }
         SessionDeliveryState::Rejected => (false, Some("delivery_rejected".to_string())),
         // The exact payload is durably reserved and may still be completed by

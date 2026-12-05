@@ -1,4 +1,5 @@
 <!-- cspell:ignore RMODE -->
+<!-- cspell:words buildx Buildah conmon graphroot runroot moby runquota runquotad unadmitted vhost -->
 
 # Local Sandboxing on Linux
 
@@ -19,6 +20,12 @@
 ---
 
 ## 1) Scope & goals (Linux‑specific)
+
+- Follow the approved sandbox principles, tool neutrality and "the sandbox
+  never blocks development progress"
+  ([Agent Harbor Sandboxing Strategies § Principles](Agent-Harbor-Sandboxing-Strategies.md#principles)).
+  Where this document conflicts with them, the principles win, and this
+  document changes.
 
 - Provide a **developer‑illusion** environment: paths, tools, and configs appear in their familiar locations; host build caches are immediately usable under the same paths.
 
@@ -229,6 +236,15 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - **Containers inside** the sandbox (rootless runtimes): allowed by default and can be disabled per session; must **not** reach the host Docker socket or any other root‑run container or VM daemon (§5.4.1, "Root‑run daemons are hidden"). Provide `/dev/fuse`, delegate a cgroup v2 subtree, and pre‑allow storage directories.
 
 - **VMs inside** the sandbox: allowed by default and can be disabled per session; prefer QEMU user‑mode networking. If exposing `/dev/kvm`, call out the increased kernel attack surface; keep other devices blocked.
+
+- `[status:approved]` **A static‑mode sandbox delegates no cgroup subtree to
+  its container runtime.**
+  - Its nested containers run without cgroup management (§5.4.1) and stay in
+    the workload's cgroup, unless a configured admission program places them
+    (§23.1).
+  - It serves a Docker‑compatible API only when asked (§23.1).
+  - `/dev/kvm` is reachable only with `--allow-kvm yes`, and hidden
+    otherwise (§23.2).
 
 ---
 
@@ -519,6 +535,344 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - QEMU with `-netdev user` by default; optional pass‑through of `/dev/kvm` when `--allow-kvm` is set; never expose arbitrary devices.
 
 - Pre‑allow VM images dir; throttle via cgroups; keep snapshots in RW area.
+
+### 23.1 A Docker-compatible API in a static-mode sandbox `[status:approved]`
+
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr), with per-container leasing opt-in. Proposed 2026-12-01, for the
+> deliverable that makes every Linux CI runner a sandbox job
+> ([Direct-Sandbox-Launch § Docker and KVM in a job](../REST-Service/Direct-Sandbox-Launch.md#docker-and-kvm-in-a-job-statusapproved)).
+> Nothing here is implemented, and the experiments it names have not run.
+> The operator's answers:
+>
+> 1. **Runtime:** `podman system service` (option (a) below).
+> 2. **Subordinate ids:** a per-job slice of the service user's
+>    `/etc/subuid` and `/etc/subgid` ranges, which the host's provisioning
+>    supplies.
+> 3. **buildx:** the `docker-container` driver only.
+> 4. **A container without `--memory`:** measured, not capped, when a
+>    resource governor admits containers (the `runquota` preset); with no
+>    admission program it stays within the job's bounds.
+
+CI jobs call the `docker` CLI: `docker pull` and `docker run`,
+`docker buildx build`, `docker compose`, sometimes `--privileged` with
+`/dev/fuse`. GitHub's runner also uses it for a job's `container:` and
+`services:`. Today such a job has nothing to talk to. The host's root‑run
+daemons are hidden (§5.4.1), as they must stay, and nothing in the sandbox
+serves the Docker API.
+
+**What exists today, and why it is not enough.**
+
+- `--allow-containers` only stops hiding `/dev/fuse`. `sandbox-devices`
+  logs what it would set up and changes nothing else.
+- M8's busybox test runs `podman run` through `sbx-helper`, not through the
+  static‑mode `ah sandbox` that jobs use. Nothing shows podman working in a
+  job.
+- In a job, podman's default storage (`$XDG_DATA_HOME/containers`) and
+  `/var/tmp` are read‑only (§5.4.1).
+- `ah sandbox` maps one id, the caller's uid to itself (`create_sandbox`), and
+  the workload runs with `NO_NEW_PRIVS`. So a nested runtime can map only that
+  one uid. It cannot gain a subordinate range either, because setuid
+  `newuidmap` does not elevate under `NO_NEW_PRIVS`.
+- Rootless podman's single‑mapping fallback, with containers-storage
+  `ignore_chown_errors`, runs images whose files are all root's. It cannot run
+  an image whose entrypoint drops to another uid: `setuid(999)` to an unmapped
+  id fails with `EINVAL`. The official `postgres`, `redis` and `nginx` images
+  do that, so the most common GitHub `services:` would fail.
+
+**Options compared.** The two options share every sandbox requirement except
+the cgroup and process model, so the comparison turns on those and on API
+compatibility.
+
+| Concern                                                | (a) `podman system service` in the sandbox                                                                                                                                                                                                                                                                                                                                                                                                                                      | (b) rootless `dockerd` in the sandbox                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| API                                                    | Podman's Docker‑compatible ("compat") REST API on a Unix socket ([podman-system-service(1)](https://docs.podman.io/en/latest/markdown/podman-system-service.1.html)). It is a reimplementation, with documented gaps.                                                                                                                                                                                                                                                           | The reference Docker Engine API ([Engine API](https://docs.docker.com/reference/api/engine/)).                                                                                                                                                                                                                                                                           |
+| `docker buildx`                                        | Podman does not serve BuildKit's session API, so buildx's default `docker` driver does not build against it. The `docker-container` driver works: it runs `moby/buildkit` in a `--privileged` container ([docker-container driver](https://docs.docker.com/build/builders/drivers/docker-container/)). That is the driver [`docker/setup-buildx-action`](https://github.com/docker/setup-buildx-action) creates by default. `docker build` without buildx goes through Buildah. | BuildKit is built in, so every driver works.                                                                                                                                                                                                                                                                                                                             |
+| `docker compose`                                       | Compose v2 runs against the socket. Podman documents this pairing ([podman-compose(1)](https://docs.podman.io/en/latest/markdown/podman-compose.1.html)).                                                                                                                                                                                                                                                                                                                       | Native.                                                                                                                                                                                                                                                                                                                                                                  |
+| Health checks (GitHub `services:` with `--health-cmd`) | Podman runs periodic checks from transient systemd timers ([podman-run(1) `--health-interval`](https://docs.podman.io/en/latest/markdown/podman-run.1.html#health-interval-interval)). The user's systemd is hidden in a sandbox (§5.4.1). **Unverified**: whether checks run there at all.                                                                                                                                                                                     | dockerd runs the checks itself.                                                                                                                                                                                                                                                                                                                                          |
+| User namespace                                         | It needs a subordinate range. Rootless podman gets one through setuid `newuidmap` ([rootless tutorial](https://github.com/containers/podman/blob/main/docs/tutorials/rootless_tutorial.md)), which `NO_NEW_PRIVS` defeats. The launcher must provision the namespace (below).                                                                                                                                                                                                   | Same need. [RootlessKit](https://github.com/rootless-containers/rootlesskit) calls `newuidmap` and also builds its own network namespace and port driver, which the sandbox already provides ([rootless Docker prerequisites](https://docs.docker.com/engine/security/rootless/#prerequisites)). Bypassing RootlessKit means running dockerd outside its supported mode. |
+| cgroups                                                | `cgroups = "disabled"` is a supported mode ([containers.conf(5)](https://github.com/containers/common/blob/main/docs/containers.conf.5.md)): containers stay in the service's cgroup. That matches the read‑only cgroupfs of §5.4.1 and the proposed `job/` subtree of §21.                                                                                                                                                                                                     | Rootless Docker limits resources only with cgroup v2 under a systemd user manager. Otherwise it runs with cgroup driver `none` ([rootless Docker: limiting resources](https://docs.docker.com/engine/security/rootless/#limiting-resources)).                                                                                                                            |
+| Processes                                              | One service; a `conmon` per container; `pasta` or `slirp4netns` for networking.                                                                                                                                                                                                                                                                                                                                                                                                 | `dockerd`, `containerd`, a shim per container, and RootlessKit with its network driver.                                                                                                                                                                                                                                                                                  |
+| State                                                  | `graphroot`, `runroot`, `volume_path` and `image_copy_tmp_dir` can each be relocated ([containers-storage.conf(5)](https://github.com/containers/storage/blob/main/docs/containers-storage.conf.5.md)).                                                                                                                                                                                                                                                                         | `--data-root`, `--exec-root`, and containerd's root and state.                                                                                                                                                                                                                                                                                                           |
+| In this repository today                               | In the dev shell; M8's tests use it.                                                                                                                                                                                                                                                                                                                                                                                                                                            | Absent.                                                                                                                                                                                                                                                                                                                                                                  |
+
+**Decision: (a), `podman system service`, with one reversal condition.** The
+reasons:
+
+- It runs without cgroup management in a supported mode. Static mode
+  requires this (§5.4.1), and it leaves the §21 cgroup layout untouched.
+- It brings no second network stack.
+- Its state relocates fully into the job.
+- It is the runtime M8 already ships.
+
+Two gaps are accepted:
+
+- **buildx** works with the `docker-container` driver only. That is the
+  driver setup-buildx-action creates; a job that runs `docker buildx build` on
+  the default `docker` driver is not supported.
+- **The compat API's other gaps** are covered by the tests below, not
+  promised away.
+
+**Reversal condition.** If `t_ah_sandbox_job_docker_healthcheck_turns_healthy`
+cannot be made to pass with podman, the GitHub `services:` that most CI uses
+cannot run. Then this decision returns to a human with option (b) and the
+evidence. Agent Harbor does not schedule health checks for podman.
+
+**The service's user namespace.** This applies only when the Docker API is
+requested.
+
+1. **Subordinate slice.** The launcher takes a 65536‑id slice of the service
+   user's `/etc/subuid` and `/etc/subgid` ranges. A daemon gives each running
+   job its own slice and records it in the job's ledger entry and
+   `cleanupToken`. A slice is not reused until the teardown that frees it has
+   finished.
+2. **Sandbox namespace.** The launcher still runs outside the sandbox, without
+   `NO_NEW_PRIVS`. It writes the sandbox user namespace's maps with
+   `newuidmap` and `newgidmap`
+   ([newuidmap(1)](https://man7.org/linux/man-pages/man1/newuidmap.1.html)).
+   The caller's uid stays mapped to itself, so the workload's identity and DAC
+   are unchanged. The slice is added at inside ids `100000–165535`, which no
+   workload process uses. sandbox-core already writes such maps from the
+   parent (`ProcessManager`'s subordinate path).
+3. **Service namespace.** The setup helper creates a child user namespace and
+   a mount namespace for the service. In it, `0` maps to the caller's uid and
+   `1–65535` map to the slice. It starts the service in that namespace, which
+   is how podman's own rootless re‑exec places itself
+   ([`pkg/rootless`](https://github.com/containers/podman/blob/main/pkg/rootless/rootless_linux.go)),
+   so podman calls no setuid helper itself. To verify by experiment: that
+   podman 5 accepts a namespace provisioned this way.
+4. **What the service can do.** It holds capabilities only in its own user
+   namespace. The sandbox's mounts reach its mount namespace **locked**
+   (`MNT_LOCK_READONLY`, `MNT_LOCKED`;
+   [mount_namespaces(7)](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html)),
+   so it cannot unseal a read‑only path or uncover a hidden one. The workload
+   keeps the caller's uid with no capabilities.
+5. **Hosts without the prerequisites.** A host with no subordinate range for
+   the service user, no `newuidmap`/`newgidmap`, or no podman does not offer
+   the Docker API. The capability manifest says so, and a request for it is
+   refused (Direct-Sandbox-Launch). Agent Harbor never falls back to single
+   mapping.
+
+**The socket and the environment.**
+
+- The service listens on `/run/docker.sock` in the sandbox's private `/run`.
+  On the host, `/var/run` is a symlink to `/run`, so `/var/run/docker.sock`
+  inside the sandbox is the same socket.
+- The host's `/run/docker.sock` is hidden as before: it is never mounted, and
+  the private `/run` replaces the host's.
+- The workload gets `DOCKER_HOST=unix:///run/docker.sock` and
+  `CONTAINER_HOST` set to the same value.
+- It gets `DOCKER_CONFIG=<container state>/docker-config`, because
+  `docker buildx create` and `docker login` write there and `$HOME` is
+  read‑only. CLI plugins (`buildx`, `compose`) must therefore be installed
+  system‑wide, not under `~/.docker`.
+- The variables are set before the caller's `env` is applied, so a job may
+  point them elsewhere. The boundary is what is reachable, not the variable.
+- Tools that hard‑code `/var/run/docker.sock`, including the GitHub runner's
+  bind of it into a `container:` job, reach the job's own service.
+
+**Storage and residue.** Everything the service and its containers write is
+kept in one per‑launch **container state directory**:
+
+- Its location:
+  - For a sandbox job: `<job directory>/containers/`, in the daemon's ledger
+    directory beside the job's logs.
+  - For an in‑process `ah sandbox`: a fresh directory under
+    `$XDG_STATE_HOME/agent-harbor/sandbox-containers/`.
+- It is carried into the sandbox read‑write, like a `--mount-rw` path, even
+  where its parent is a hidden state root (§5.4.1).
+- Its layout:
+  - `storage/`: `graphroot`, which holds image layers and volumes.
+  - `run/`: `runroot`.
+  - `tmp/`: `image_copy_tmp_dir`.
+  - `docker-config/`
+- The service gets a generated `containers.conf` and `storage.conf` that point
+  only there (`CONTAINERS_CONF`, `CONTAINERS_STORAGE_CONF`), with
+  `cgroups = "disabled"`.
+- The storage driver is `overlay`: native overlayfs in the user namespace,
+  where the kernel and the directory's filesystem allow it. Otherwise it is
+  `fuse-overlayfs` (`mount_program`), which needs `/dev/fuse`.
+- Nothing is written to `~/.local/share/containers`, `/var/tmp`, `/tmp` or
+  any other host path.
+
+Teardown removes the directory before the job is reported `destroyed`. It is
+not left to tombstone expiry, which keeps only the logs. Most of its files are
+owned by the slice's host ids, which the daemon's own uid cannot unlink. So the
+daemon removes them from a short‑lived helper in a user namespace that maps
+the slice (the equivalent of `podman unshare rm -rf`). The `cleanupToken` and
+orphan reapers do the same from the slice recorded in the token. The service's
+overlay mounts live in its mount namespace and end with it.
+
+**Lifetime.**
+
+- The setup helper starts the service inside the sandbox's PID, network and
+  IPC namespaces before it executes the workload. It runs as
+  `podman system service --time=0 unix:///run/docker.sock`.
+- The launcher waits until the service answers `GET /_ping` before it starts
+  the workload. A service that does not answer within 30 s fails the launch
+  closed. The service's stderr goes to the job's stderr log.
+- It is a process of the sandbox, so it ends with it. Teardown's recursive
+  `cgroup.kill` (§21) ends it, every `conmon` and every container. No
+  container outlives its job.
+
+**cgroups.**
+
+- With `cgroups = "disabled"`, the service, every `conmon` and every
+  container stay in the cgroup the service was started in. That is the
+  workload's cgroup: `sbx-<uuid>/` today, or `sbx-<uuid>/job/` under the
+  proposed §21 split.
+- The job's `pids.max`, `memory.max` and `cpu.max` therefore bound all its
+  containers together.
+- **Containers are admitted one by one only when the job's configuration
+  says so** (opt-in, restated 2026‑12‑04). By default nothing admits a
+  container: every container runs in the service's own cgroup inside the
+  job, under the job's bounds, as above. A host opts in through the job's
+  host integration
+  ([Configuration § Sandbox host integrations](../Configuration.md#sandbox-host-integrations)):
+  an integration in `[sandbox-jobs.integrations]` that delegates a cgroup
+  subtree (§21) may also name a `container-admission` program. Podman keeps
+  `cgroups = "disabled"`, so it creates no cgroups of its own. The service's
+  OCI runtime is Agent Harbor's wrapper around `crun`
+  (`runtime = "ah-oci-runtime"` in the generated `containers.conf`). With an
+  admission program configured, the wrapper hands each container to it:
+  1. **Create.** `crun create` makes the container's init process, stopped
+     before its program runs. The wrapper then starts the admission program
+     for that container, as the workload, inside the sandbox. Its
+     environment names the container:
+     - `AH_CONTAINER_PID`: the init process, as the sandbox's pid namespace
+       sees it;
+     - `AH_CONTAINER_IMAGE`: the image reference;
+     - `AH_CONTAINER_CPUS` and `AH_CONTAINER_MEMORY` (bytes): the container's
+       `--cpus` and `--memory`, when given;
+     - `AH_SANDBOX_JOB_ID`;
+     - `AH_CONTAINER_CGROUP_ROOT`: the delegated subtree's path inside
+       (the integration's `{cgroup}`);
+     - the integration's own `env`.
+  2. **Admission.** The program decides how the container runs. It may wait
+     as long as it needs, for example in a resource governor's queue. When it
+     has placed the init process in a cgroup under the delegated subtree, it
+     writes the line `admitted` to its standard output. The wrapper then runs
+     `crun start`. The container and everything it starts run at the limits
+     the program set on that cgroup.
+  3. **Holding.** The program stays running while the container runs, and
+     exits when the init process exits; it may watch the process through a
+     pidfd. `crun delete` closes the program's standard input and, after a
+     grace period, ends it. Teardown's recursive `cgroup.kill` ends what is
+     left.
+  4. **Refusal.** The program may write `refused <reason>`, exit, or fail to
+     start. The container then runs **unadmitted**, in the service's own
+     cgroup inside `job/`, under `job/`'s bounds. The wrapper writes one
+     notice line to the container's log and to the job's standard error,
+     naming the reason. A container is never failed for want of admission.
+  5. **What the program cannot do.** It runs as the workload, so it can write
+     only inside the delegated subtree (§21). It cannot raise `job/`'s or the
+     job's own bounds, whatever it places.
+
+  **The `runquota` preset** names Agent Harbor's built-in RunQuota holder,
+  `ah-oci-runtime runquota-hold`, as the program (decision of 2026‑12‑01 by
+  the CI campaign's owner that each container is a leased tree, applied only
+  where the preset is configured). The holder is a RunQuota client of the
+  job's carried endpoint (§5.4.2). It asks for one lease:
+  - width `1:<cores>`, or `1:N` when the container was started with
+    `--cpus N`;
+  - the container's `--memory` as the lease's memory, when given;
+  - stats key `ci/container/<image reference>`;
+  - session `ci/job/<AH_SANDBOX_JOB_ID>/containers`. This is the job's own
+    session group for its containers. The service starts before any step has
+    named its session, and session groups rank requests only within the job's
+    owner, so the step's session is not needed.
+
+  The request waits in admission as a leased step does. **A container
+  started without `--memory`** asks for the learned peak of its stats key
+  (RunQuota's measured command shape). With no history yet, it asks for the
+  client's default request. Its leaf's memory cap then **measures without
+  enforcing** (`memory.max = max`, the client's advisory cap), so the
+  container is not OOM-killed by a guess. A leased container's leaf sits
+  under `runquota/`, not under `job/`, so `job/`'s `memory.max` (the bound on
+  unleased work) does not apply to it either. What bounds it is the job's
+  `sbx-<uuid>/` ceiling (the host-relative `memory-max`) and RunQuota's
+  memory-pressure gate on later grants. Its measured peak is recorded under
+  the stats key, so the next start of the same image asks for that. With
+  `--memory M`, the lease asks for `M` and the cap is enforced at `M`, as
+  Docker's flag promises. On the grant the holder creates the placement leaf
+  that RunQuota's client creates for a capped tree
+  (`runquota/group-<session>/cap-<…>/`, with `cpu.max` = the grant and
+  `memory.max` = the lease's memory), moves the init process there and writes
+  `admitted`. It releases the lease when the init process exits; if the holder
+  itself dies, the daemon reclaims the lease as it does for any lost
+  supervisor. A refused lease, or an unreachable endpoint, is a refusal
+  (step 4).
+
+  Tests. The generic ones use an admission program the test writes, a shell
+  script that creates a cgroup under the delegated subtree, sets its
+  `cpu.max`, moves `AH_CONTAINER_PID` there and writes `admitted`. They need
+  no RunQuota:
+  - `t_ah_sandbox_job_container_runs_where_its_admission_program_placed_it`:
+    `docker run` of a busy loop runs at the test program's `cpu.max`, above
+    `job/`'s `cpu.max`, and the program saw the container's variables.
+  - `t_ah_sandbox_job_container_runs_unadmitted_when_refused`: a program that
+    writes `refused test` gives a container that still runs, within `job/`'s
+    `cpu.max`, with the notice line.
+  - `t_ah_sandbox_job_admission_program_ends_with_its_container`.
+  - Negative control, `t_ah_sandbox_job_without_admission_runs_containers_in_job`:
+    with no `container-admission`, no program runs and a busy container stays
+    within `job/`'s `cpu.max`.
+  - Preset, against a test-owned `runquotad`:
+    `t_ah_sandbox_job_container_holds_a_lease` (a lease in session
+    `ci/job/<id>/containers` in `leases --json`, and the container runs at the
+    granted width above `job/`'s `cpu.max`) and
+    `t_ah_sandbox_job_container_releases_its_lease_on_exit`.
+
+- Per‑container `--cpus` and `--memory` bound a container only as its
+  admission program applies them (with the `runquota` preset, above).
+  `--pids-limit`, and both flags for an unadmitted container, are not
+  enforced in this phase; the job's limits bound them. Test
+  `t_ah_sandbox_job_docker_resource_flags_are_bounded_by_the_job` pins what the
+  CLI reports.
+
+**What `--privileged` maps to.** It grants nothing beyond the job.
+
+- A privileged container gets every capability, **in a user namespace that is
+  a child of the service's**. It runs without seccomp or AppArmor confinement
+  of its own. It sees the devices the sandbox has, so `/dev/fuse`, and
+  `/dev/kvm` only with `--allow-kvm`.
+- Its "host" namespaces are the service's: `--pid=host`, `--net=host` and
+  `-v /:/host` give the sandbox's PID namespace, network and sealed view, with
+  hidden paths still hidden.
+- It cannot raise the job's cgroup limits: cgroupfs stays read‑only.
+- It cannot reach a host daemon, because none is visible.
+- Its uid 0 is a host subordinate id of the job's slice, not host root.
+
+**Devices.** With `--allow-containers`, `/dev/fuse` and `/dev/net/tun` are
+reachable. `pasta` and `slirp4netns` need `/dev/net/tun` for container
+networking. Everything else follows §23.2.
+
+### 23.2 `/dev/kvm` in a static-mode sandbox `[status:approved]`
+
+> Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed by rq-reform-mgr). Proposed 2026-12-01. **Precondition:** `--allow-kvm` and a job's
+> `allowKvm` are not offered until the host-`/dev` exposure is fixed
+> ([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)): until then a sandbox reaches `/dev/kvm`, and
+> other devices, whatever the flag says, so the flag would promise a
+> boundary that does not exist.
+
+**Today.** `ah sandbox` keeps the host's `/dev`. It hides only `/dev/mem`,
+`/dev/kmem`, `/dev/port` and, without `--allow-containers`, `/dev/fuse`.
+`--allow-kvm` changes nothing in sandbox-core: `sandbox-devices` only logs. So
+`/dev/kvm` is reachable whenever the host's mode and group allow it, even with
+`--allow-kvm no`. NixOS creates it `0666`. M8's `kvm_device_tester` passes
+whether the device is reachable or not
+([issue](../../issues/2026-12-01-ah-sandbox-keeps-the-hosts-dev-so-kvm-tun-vsock-gpu-and-the-callers-terminals-are-reachable.org)).
+
+**Amended behavior.**
+
+- `--allow-kvm yes` makes `/dev/kvm` reachable in the sandbox: the host's
+  node, with the host's mode.
+- `--allow-kvm no` hides it, as `/dev/mem` is hidden: a covering bind, so
+  opening it fails. The hiding fails closed, like the other hiding in §5.4.1.
+- Neither value exposes `/dev/vhost-net`, `/dev/vhost-vsock` or `/dev/vsock`.
+  vsock would bypass the network namespace (§10, the `AF_VSOCK` rule). A VM in
+  the sandbox uses QEMU user‑mode networking (`-netdev user`).
+- KVM exposes more kernel attack surface (§9). Hosts that serve untrusted jobs
+  grant it per job, not by default (Direct-Sandbox-Launch).
 
 ---
 

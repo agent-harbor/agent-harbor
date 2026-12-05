@@ -548,6 +548,11 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        # ah-search-query embeds the session-search catalogue it shares with
+        # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
+        # Select only that file: the rest of webui/ is not a Rust build input,
+        # and without it rustc fails with "couldn't read ...".
+        ../webui/shared/src/lib/session-search-catalogue.json
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -1299,17 +1304,24 @@
           "ah-fs-snapshots-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
-        # Ship the FUSE host helper *beside* the daemon. The daemon resolves
-        # `agentharborfs-fuse-host` relative to its own `current_exe()`
-        # (`fuse_manager::locate_host_bin`), which on Linux is the real binary
-        # behind `/proc/self/exe` even when the daemon is reached through a
-        # `symlinkJoin` bundle — so the host has to live in this derivation's
-        # own `bin/`, not merely be symlinked next to the daemon in a bundle.
-        # Without it a packaged / fleet daemon can never launch the host
-        # (issue 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-...).
+        # Ship both helpers the daemon spawns *beside* it: the FUSE host
+        # (`agentharborfs-fuse` mounts) and the interpose daemon
+        # (`agentharborfs-interpose` sessions). The daemon resolves each one
+        # relative to its own `current_exe()` (`helper_bin::HelperBinary`),
+        # which on Linux is the real binary behind `/proc/self/exe` even when
+        # the daemon is reached through a `symlinkJoin` bundle — so the
+        # helpers have to live in this derivation's own `bin/`, not merely be
+        # symlinked next to the daemon in a bundle. Without them a packaged /
+        # fleet daemon can never launch either helper
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "How the daemon
+        # resolves its helper binaries"; issues
+        # 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-... and
+        # 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
         postInstall = pkgs.lib.optionalString isLinux ''
           install -m 0755 ${agentharborfs-fuse-host-binary}/bin/agentharborfs-fuse-host \
             "$out/bin/agentharborfs-fuse-host"
+          install -m 0755 ${agentharborfs-daemon-binary}/bin/agentharborfs-daemon \
+            "$out/bin/agentharborfs-daemon"
         '';
         meta = with pkgs.lib; {
           description = "Agent Harbor Filesystem Snapshot Daemon";

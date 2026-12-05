@@ -30,7 +30,10 @@ import {
   spendByModelFromSummary,
   type ModelSwitchVMOptions,
 } from './session-models';
-import type { SearchCompletion } from '@agent-harbor/webui-shared/components/task-details/PageTopBar';
+import {
+  createSessionsSearchSource,
+  type SearchSource,
+} from '@agent-harbor/webui-shared/lib/session-search-results';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
 import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
@@ -1073,6 +1076,7 @@ export function createTaskDetailsPageVM(
     available: accountPopupVm !== null,
     segment: trackAccount(vm => vm.segment()),
     rows: trackAccount(vm => vm.rows()),
+    costRows: trackAccount(vm => vm.costRows()),
     button: trackAccount(vm => vm.switchButton()),
     notes: trackAccount(vm => vm.notes()),
     picker: trackAccount(vm => vm.switchPicker),
@@ -2612,26 +2616,49 @@ export function createTaskDetailsPageVM(
   });
 
   /**
-   * The top bar search's completions (the operator, 2026-11-19: a dropdown
-   * under the box, not a modal): the workspace's semantic index, through the
-   * injected API (the stand-in's index over the fixture in Storybook).
+   * The top bar search box's kinds of item (specs/Hub-Synced-Session-Search.md,
+   * HSS4; its hits drop down under the box, no modal, the operator
+   * 2026-11-19): the hub's sessions, and, for free text, the documents of the
+   * task's workspace from its semantic index (the stand-in's index over the
+   * fixture in Storybook). A document opens in the files view, as a link to
+   * it would.
    */
-  const searchCompletions = async (query: string): Promise<SearchCompletion[]> => {
-    const path = workspacePath();
-    if (!path) return [];
-    const response = await services.api.semanticSearch({ workspacePath: path, query, limit: 8 });
-    return response.results.map(result => ({
-      id: result.document.id,
-      title: result.document.title ?? result.document.sourcePath,
-      detail: result.snippet
-        ? `${result.document.sourcePath} · ${result.snippet}`
-        : result.document.sourcePath,
-      kind: result.document.docType,
-    }));
+  const sessionsSearchSource = services.search
+    ? createSessionsSearchSource(services.search.searchSessions)
+    : null;
+  const documentsSearchSource: SearchSource = {
+    id: 'documents',
+    items: 'documents',
+    label: 'Docs',
+    search: async request => {
+      const path = workspacePath();
+      if (!path) return [];
+      const response = await services.api.semanticSearch({
+        workspacePath: path,
+        query: request.query,
+        limit: 8,
+      });
+      return response.results.map(result => ({
+        key: `document:${result.document.id}`,
+        kind: result.document.docType,
+        title: result.document.title ?? result.document.sourcePath,
+        excerpt: result.snippet
+          ? `${result.document.sourcePath} · ${result.snippet}`
+          : result.document.sourcePath,
+        badges: [],
+        run: () => handleOpenFileLink({ path: result.document.id }),
+        links: [],
+      }));
+    },
   };
-  /** Opens a completion: its file, as a link to it would. */
-  const openSearchCompletion = (completion: SearchCompletion) =>
-    handleOpenFileLink({ path: completion.id });
+  const searchSources = createMemo((): SearchSource[] => [
+    ...(sessionsSearchSource ? [sessionsSearchSource] : []),
+    ...(workspacePath() ? [documentsSearchSource] : []),
+  ]);
+  /** The values the search box completes after `key:` (hosts, agents, repositories). */
+  const searchValues = services.search?.values;
+  /** Opens a search hit's page. */
+  const openSearchHit = (href: string) => navigate(href);
 
   // Smart links in the terminal (specs/WebUI-Terminal-Links.md). One resolver
   // per page (the page is keyed on the route's id, TDP-AREQ14), so its cache of
@@ -2801,8 +2828,9 @@ export function createTaskDetailsPageVM(
     handleLoadFullFile,
     handleNavigateToFile,
     handleOpenFileLink,
-    searchCompletions,
-    openSearchCompletion,
+    searchSources,
+    searchValues,
+    openSearchHit,
     handleOpenTerminalFileLink,
     handleOpenTerminalSession,
     terminalLinkResolver,

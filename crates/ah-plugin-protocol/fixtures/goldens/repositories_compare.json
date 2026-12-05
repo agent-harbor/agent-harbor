@@ -1,0 +1,10 @@
+{
+  "method": "repositories/compare",
+  "params": {
+    "requestId": "promotion-monitor:t1:8",
+    "plugin": "promotion-monitor",
+    "url": "git@github.com:metacraft-labs/nim-shm-queue.git",
+    "base": "dev",
+    "branchPrefix": "agents-to-dev-"
+  }
+}

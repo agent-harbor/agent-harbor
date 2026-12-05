@@ -190,9 +190,10 @@ pub struct AgentLaunchConfig {
     ///
     /// Claude Code starts its conversation under the pinned id
     /// (`--session-id`), which is how the proxy recognises the session's own
-    /// top-level conversation, and is allowed to run exactly the bootstrapped
-    /// command under its Bash permission rules, which is what the harness
-    /// checks a `Monitor` command against — nothing broader. Every other
+    /// top-level conversation, and is allowed to run the bootstrapped command,
+    /// alone or with further arguments (the proxy's re-arm appends
+    /// `--since <id>`), under its Bash permission rules, which is what the
+    /// harness checks a `Monitor` command against — nothing broader. Every other
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
@@ -380,6 +381,12 @@ pub trait AgentExecutor: Send + Sync {
     /// we preserve the current log file path via the `AH_LOG_FILE` environment variable.
     /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        // Department SaaS Connectors M7f: no capture wrapper runs around an
+        // exec'd agent, so it must not carry connector shield patterns.
+        crate::request_capture::refuse_unwrapped_exec_with_department_shield_patterns(
+            crate::request_capture::process_env,
+        )
+        .map_err(AgentError::ConfigurationError)?;
         let pipe_stdio = should_pipe_exec_stdio(self.name(), &config);
         let mut cmd = self.prepare_launch(config).await?;
         // Log the command being executed

@@ -171,6 +171,30 @@ impl SeedPlan {
         }
     }
 
+    /// The fields a seeded launch adds to the one JSON object its `--json`
+    /// prints: `seededFrom`, the import record ([`Self::record`]), and
+    /// `coverage`, the import's coverage (`specs/Persistent-Agents.md`
+    /// § Seeding a session; FM2 Spec Changes record 18, approved 2026-12-01).
+    /// They are folded into the launcher's own object, never printed as a
+    /// line of their own, so a `--json` caller reads one document.
+    ///
+    /// # Errors
+    ///
+    /// The record or the coverage cannot be serialized.
+    pub fn launch_json_fields(&self) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let mut fields = serde_json::Map::new();
+        fields.insert(
+            SEEDED_FROM_RUNTIME_KEY.to_string(),
+            serde_json::to_value(self.record()).context("serializing the seed's import record")?,
+        );
+        fields.insert(
+            "coverage".to_string(),
+            serde_json::to_value(&self.preflight.coverage)
+                .context("serializing the seed's import coverage")?,
+        );
+        Ok(fields)
+    }
+
     /// The stderr line a lossy seed prints, or `None` for a lossless one
     /// (`note: seeded from <id> (<source agent> → <target agent>) is lossy:
     /// <losses>`).
@@ -1118,6 +1142,85 @@ mod tests {
         assert!(acp.to_string().contains("--acp"));
         let empty = refuse_seed_launch(None, false, false).unwrap_err();
         assert!(empty.to_string().contains("--seed-from needs a task"));
+    }
+
+    /// FM2 Spec Changes record 18 (approved 2026-12-01): a seeded launch's
+    /// `--json` output is the launcher's one JSON object, which gains
+    /// `seededFrom` (the import record) and `coverage` (the import's
+    /// coverage). The plan gives exactly those two fields; the launch's
+    /// `DetachableWork` carries them from the plan it made; and the object a
+    /// `--detach --json` launch prints is still one document holding the
+    /// detach coordinates and them. A lossy cross-agent seed is used, so the
+    /// coverage has losses to report.
+    #[test]
+    fn test_a_seeded_launch_folds_its_record_and_coverage_into_its_json_object() {
+        let dir = tempfile::tempdir().expect("dir");
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).expect("cwd");
+        let ahr = dir.path().join("lossy.ahr");
+        write_ahr(
+            &ahr,
+            Some(&cwd),
+            &[user(FIRST_TURN), status(), says(FIRST_ANSWER)],
+        );
+        let plan = plan_seed_from_file(
+            &ahr,
+            source(SessionFileAgent::ClaudeCode),
+            SessionFileAgent::Codex,
+        )
+        .expect("a native seed is admitted");
+        let record = serde_json::to_value(plan.record()).expect("record");
+        let coverage = serde_json::to_value(&plan.preflight.coverage).expect("coverage");
+        assert_eq!(record["lossless"], false, "{record}");
+
+        let fields = plan.launch_json_fields().expect("fields");
+        let mut keys: Vec<&String> = fields.keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["coverage", "seededFrom"], "{fields:?}");
+        assert_eq!(fields["seededFrom"], record);
+        assert_eq!(fields["coverage"], coverage);
+
+        let command = <crate::common_agent_flags::CommonAgentFlags as clap::Args>::augment_args(
+            clap::Command::new("probe"),
+        );
+        let matches = command.try_get_matches_from(["probe"]).expect("no flags parse");
+        let common =
+            <crate::common_agent_flags::CommonAgentFlags as clap::FromArgMatches>::from_arg_matches(
+                &matches,
+            )
+            .expect("the launcher flags");
+        let launch = crate::agent_launchers::AgentLaunch {
+            agent: AgentSoftware::Codex,
+            prompt: Some("SEED-TASK".to_string()),
+            prompt_file: None,
+            common,
+            detach: crate::common_agent_flags::DetachFlags::default(),
+            extra_args: Vec::new(),
+            seed_from: Some("parent-session".to_string()),
+            seed_plan: Some(Box::new(plan)),
+            subcommand_words: 2,
+        };
+        let work = launch
+            .detachable_work(
+                false,
+                true,
+                ah_domain_types::SessionPriority::default(),
+                None,
+            )
+            .expect("work");
+        assert_eq!(
+            work.payload_fields, fields,
+            "the detach payload carries the plan's fields"
+        );
+
+        let printed =
+            crate::common_agent_flags::detach_coordinates_json("ses-seeded", &work.payload_fields);
+        assert_eq!(printed.lines().count(), 1, "one line: {printed}");
+        let payload: serde_json::Value = serde_json::from_str(&printed).expect("one document");
+        assert_eq!(payload["detached"], true, "{payload}");
+        assert_eq!(payload["session_id"], "ses-seeded", "{payload}");
+        assert_eq!(payload["seededFrom"], record, "{payload}");
+        assert_eq!(payload["coverage"], coverage, "{payload}");
     }
 
     #[test]

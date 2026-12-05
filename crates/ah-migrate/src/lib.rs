@@ -414,7 +414,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
 /// * `manager_session_installers`: the installer of each Manager session
 ///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
-///   `20261203000100_manager_session_installers`).
+///   `20261204000400_manager_session_installers`).
 ///   `ManagerSessionInstallers` records a session's installer once when the
 ///   Manager session is launched (`INSERT … ON CONFLICT DO NOTHING`) and
 ///   reads it back whenever the server mints the session's credential (a
@@ -896,6 +896,22 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `extension_owner_grants`: one organization's approvals and install
 ///   records.
 ///
+/// The inbox cursors (REST-Service/API.md "Inbox cursors"; migration
+/// `20261202000200_inbox_cursors`), each user's walk through the inbox. They
+/// walk the inbox `session_wait_state` lists, which no hosted path serves, and
+/// the cursor routes answer 404 on a multi-tenant server:
+///
+/// * `inbox_cursors`: each cursor's item, visited stack and version.
+///
+/// The GitHub-Channel project bindings (External-Conversation-Routing.md
+/// "chat_project_bindings"; migration
+/// `20261204000100_github_channel_postgres_stores`, FHA-M4), which a
+/// single-owner server on PostgreSQL reads and writes on its main database.
+/// No hosted path serves GitHub-Channel yet, so none reads or writes them:
+///
+/// * `chat_project_bindings`: each forge project's binding to an
+///   organization's workspace.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -903,7 +919,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 54] = [
+const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "agents",
     "runtimes",
     "operations",
@@ -958,7 +974,27 @@ const UNSERVED_TENANT_TABLES: [&str; 54] = [
     "vcs_author_features",
     "vcs_forge_lookups",
     "extension_owner_grants",
+    "inbox_cursors",
+    "chat_project_bindings",
 ];
+
+/// Product relations with no tenant column that no hosted serving path reads
+/// or writes. They cannot take the forced tenant floor (it is keyed on a
+/// tenant column), so convergence replaces their complete ACL with nothing:
+/// every grantee but the owner loses every table and column privilege,
+/// including the DML the platform migration grants the request role on every
+/// table. A future hosted accessor gets "permission denied" until it is
+/// designed and granted. The real-hosted boot check
+/// (`validate_real_hosted_unserved_tenantless_relation`) asserts the same.
+///
+/// * `chat_webhook_deliveries`: the GitHub-Channel webhook delivery claims
+///   (migration `20261204000100_github_channel_postgres_stores`, FHA-M4). A
+///   delivery is claimed before it is routed to any organization, so the
+///   relation has no tenant column.
+///
+/// `server_nodes` has no tenant column either but is served (the gateway's
+/// [`SERVER_NODES_GATEWAY_PRIVILEGES`]), so it is converged on its own.
+const UNSERVED_TENANTLESS_TABLES: [&str; 1] = ["chat_webhook_deliveries"];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";
 /// EP17), which the server starts at boot
@@ -1047,12 +1083,13 @@ const REPOSITORY_FETCHER_PRIVILEGES: [(&str, &str); 5] = [
 /// `cloud_launches.launch_id` (CLD-M3, `20261130000100_cloud_launcher`). The
 /// unit test `every_migration_owned_sequence_is_converged` checks this list
 /// against the sequences a fresh product migration creates.
-const UNSERVED_TENANT_SEQUENCES: [(&str, &str); 5] = [
+const UNSERVED_TENANT_SEQUENCES: [(&str, &str); 6] = [
     ("agents", "id"),
     ("runtimes", "id"),
     ("session_handles", "id"),
     ("cloud_session_events", "seq"),
     ("cloud_launches", "launch_id"),
+    ("chat_project_bindings", "id"),
 ];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
@@ -3299,6 +3336,15 @@ async fn converge_session_delivery_policy(
                         "GRANT SELECT ON TABLE {unserved_table} TO {maintenance}"
                     ))
                     .execute(transaction.as_mut())
+                    .await?;
+                }
+                // Tenant-less relations no hosted path touches: no grantee
+                // but the owner keeps anything.
+                for unserved_table in UNSERVED_TENANTLESS_TABLES {
+                    revoke_complete_relation_acl(
+                        transaction.as_mut(),
+                        &format!("{schema}.\"{unserved_table}\""),
+                    )
                     .await?;
                 }
                 for (unserved_table, column) in UNSERVED_TENANT_SEQUENCES {

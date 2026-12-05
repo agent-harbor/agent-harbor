@@ -8,10 +8,14 @@
 //! them, that a session-side call of one is never executed, and that an
 //! approved execution sends exactly the specified request.
 //!
-//! Slice S1 covers the `notion` connector and slice S2 the PandaDoc tools of
-//! `docusign-pandadoc`. The shared tests are tables over connectors, so the
-//! Google Workspace and DocuSign slices add their rows and cases to the same
-//! tests rather than writing new ones.
+//! Slice S1 covers the `notion` connector, slice S2 the PandaDoc tools of
+//! `docusign-pandadoc` and slice S3a its DocuSign tools. The shared tests are
+//! tables over connectors, so the Google Workspace slice adds its rows and
+//! cases to the same tests rather than writing new ones. The DocuSign
+//! writes' exact requests are shown in process
+//! (`legal_docusign_in_process.rs`), because no production build can reach
+//! DocuSign until the per-tenant host template exists; here they are listed
+//! by mode and never run from the session.
 //!
 //! An approved execution is driven the way the approved-call executor
 //! (`ah extensions connector-call`) drives it: the process is started with
@@ -63,6 +67,13 @@ const NOTION_SESSION_TOKEN: &str = "ah_broker_ref:notion:notion-integration-toke
 const PANDADOC_WRITE_TOKEN: &str = "ah_broker_ref:pandadoc:pandadoc-write-oauth";
 const PANDADOC_SESSION_TOKEN: &str = "ah_broker_ref:pandadoc:pandadoc-oauth";
 
+/// The session's DocuSign credential (`docusign-oauth`, scope `signature`,
+/// which operator decision (a) removes in M6 S3b). The executor has no
+/// DocuSign credential until S3b.
+const DOCUSIGN_SESSION_TOKEN: &str = "ah_broker_ref:docusign:docusign-oauth";
+const DOCUSIGN_ACCOUNT: &str = "8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f";
+const DOCUSIGN_DRAFT: &str = "93be49ab-afa0-4adf-933c-f752070d71ec";
+
 const PANDADOC_TEMPLATE: &str = "hryJY9mqYZHjQCYQuSjRQg";
 const PANDADOC_FOLDER: &str = "QMDSzwabfFzTgjW4kUijqQ";
 const PANDADOC_NEW_DOCUMENT: &str = "D3okRfgHRX7NEhavcACReB";
@@ -82,24 +93,26 @@ const NOTION_MISSING_PAGE: &str = "1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
 const NOTION_DATABASE: &str = "0f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f";
 
 /// One connector's write tools as this suite drives them: the handler, its
-/// packaged Extension, the variable its credential is injected as, the
-/// executor's value of it, and valid arguments for each write tool.
+/// packaged Extension, the variables its executor credentials are injected
+/// as with the executor's values of them, and valid arguments for each write
+/// tool.
 struct WriteConnector {
     handler: &'static str,
     extension: &'static str,
-    credential_env: &'static str,
-    executor_token: &'static str,
+    executor_env: &'static [(&'static str, &'static str)],
     valid_arguments: fn(&str) -> Value,
 }
 
-/// The connectors whose write tier is built: Notion (S1) and PandaDoc (S2).
-/// Later slices add theirs.
+/// The connectors whose write tier is built: Notion (S1), and PandaDoc (S2)
+/// with DocuSign (S3a), which share `docusign-pandadoc`. Its executor holds
+/// only `pandadoc-write-oauth`: `docusign-write-oauth` is declared with M6
+/// S3b, so the executor's environment has no DocuSign variable. Later
+/// slices add theirs.
 const WRITE_CONNECTORS: &[WriteConnector] = &[
     WriteConnector {
         handler: "notion",
         extension: "notion-knowledge",
-        credential_env: notion::CREDENTIAL_ENV,
-        executor_token: NOTION_WRITE_TOKEN,
+        executor_env: &[(notion::CREDENTIAL_ENV, NOTION_WRITE_TOKEN)],
         valid_arguments: |tool| match tool {
             "notion.pages.update" => notion_update_arguments(),
             "notion.databases.create_row" => notion_row_arguments(),
@@ -109,11 +122,15 @@ const WRITE_CONNECTORS: &[WriteConnector] = &[
     WriteConnector {
         handler: "docusign-pandadoc",
         extension: "docusign-pandadoc-legal",
-        credential_env: docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
-        executor_token: PANDADOC_WRITE_TOKEN,
+        executor_env: &[(
+            docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+            PANDADOC_WRITE_TOKEN,
+        )],
         valid_arguments: |tool| match tool {
             "pandadoc.documents.create_from_template" => pandadoc_create_arguments(),
             "pandadoc.documents.send" => pandadoc_send_arguments(),
+            "docusign.envelopes.create_draft" => docusign_draft_arguments(),
+            "docusign.envelopes.send" => docusign_send_arguments(),
             other => panic!("no arguments for {other}"),
         },
     },
@@ -158,6 +175,22 @@ fn pandadoc_send_arguments() -> Value {
         "subject": "Please sign: Acme MSA",
         "message": "Hello Jordan,\nthe MSA is ready for your signature.",
     })
+}
+
+/// A DocuSign draft envelope from a template, with an email message.
+fn docusign_draft_arguments() -> Value {
+    json!({
+        "account_id": DOCUSIGN_ACCOUNT,
+        "template_id": "b7c1d2e3-f4a5-4b6c-8d7e-9f0a1b2c3d4e",
+        "email_subject": "Please sign: Initech NDA",
+        "email_blurb": "Hello Peter,\nthe NDA is ready for your signature.",
+        "template_roles": [{"role_name": "Client", "name": "Peter Gibbons", "email": "peter@initech.example"}],
+    })
+}
+
+/// A send of the DocuSign draft envelope.
+fn docusign_send_arguments() -> Value {
+    json!({"account_id": DOCUSIGN_ACCOUNT, "envelope_id": DOCUSIGN_DRAFT})
 }
 
 fn invalid(answer: &Value) -> bool {
@@ -219,9 +252,11 @@ async fn each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_executio
             }
             "docusign-pandadoc" => {
                 assert_eq!(write, docusign_pandadoc::WRITE_TOOLS);
-                // Neither PandaDoc write is idempotent: a second create adds
-                // a second document, and what a second send answers is not
-                // documented, so the executor never re-sends either.
+                // No write is idempotent: a second PandaDoc create adds a
+                // second document and what a second send answers is not
+                // documented; a second DocuSign draft adds a second envelope,
+                // and its send's status read and `PUT` are two requests. So
+                // the executor never re-sends any of them.
                 assert!(
                     manifest_idempotent_tools(connector.extension).is_empty(),
                     "{}",
@@ -230,14 +265,14 @@ async fn each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_executio
             }
             other => panic!("no write tier expected for {other}"),
         }
-        let env = [(connector.credential_env, connector.executor_token)];
+        let env = connector.executor_env;
         for mode in ["read-only", "write-gated"] {
             let mut session = Session::start(
                 SUITE,
                 &format!("modes-{}-{mode}", connector.handler),
                 &[connector.handler, "--mode", mode],
                 FixtureSet::default(),
-                &env,
+                env,
             )
             .await;
             let listed = session.list().await;
@@ -268,7 +303,7 @@ async fn each_legal_tool_is_listed_by_mode_and_runs_only_as_an_approved_executio
                 connector.handler,
                 "read-only",
                 FixtureSet::default(),
-                &env,
+                env,
                 tool,
                 (connector.valid_arguments)(tool),
             )
@@ -1134,4 +1169,53 @@ async fn a_session_side_pandadoc_write_sends_nothing_with_the_session_credential
     }
     let requests = session.finish().await;
     assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// The session's own DocuSign credential never runs a DocuSign write (M6
+/// S3a): a session-side call in `write-gated` mode with only the session's
+/// `docusign-oauth` present (and the PandaDoc one) is the not-executed tool
+/// error and sends nothing, plain or carrying an idempotency key in a
+/// process the executor did not start, valid or not. (The production build
+/// has no DocuSign client in any case; the claim is that the session's call
+/// is refused before the write function, as the in-process handler test
+/// shows with a client present.)
+#[tokio::test]
+async fn a_session_side_docusign_write_sends_nothing_with_the_session_credential() {
+    let mut session = Session::start(
+        SUITE,
+        "docusign-session-side",
+        &["docusign-pandadoc", "--mode", "write-gated"],
+        FixtureSet::default(),
+        &[
+            (
+                docusign_pandadoc::DOCUSIGN_CREDENTIAL_ENV,
+                DOCUSIGN_SESSION_TOKEN,
+            ),
+            (
+                docusign_pandadoc::PANDADOC_CREDENTIAL_ENV,
+                PANDADOC_SESSION_TOKEN,
+            ),
+        ],
+    )
+    .await;
+    for (tool, arguments) in [
+        (
+            "docusign.envelopes.create_draft",
+            docusign_draft_arguments(),
+        ),
+        ("docusign.envelopes.send", docusign_send_arguments()),
+        (
+            "docusign.envelopes.send",
+            json!({"account_id": DOCUSIGN_ACCOUNT, "envelope_id": "../e"}),
+        ),
+    ] {
+        let answer = session.call(tool, arguments.clone()).await;
+        assert!(not_executed(&answer), "{tool} {arguments}: {answer}");
+        let keyed = session.call_keyed(tool, arguments.clone(), KEY).await;
+        assert!(not_executed(&keyed), "{tool} {arguments}: {keyed}");
+    }
+    let connects = session.proxy.connects();
+    let requests = session.finish().await;
+    assert!(requests.is_empty(), "{requests:?}");
+    assert!(connects.is_empty(), "{connects:?}");
 }

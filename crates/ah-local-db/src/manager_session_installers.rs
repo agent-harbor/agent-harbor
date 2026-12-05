@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The installer of each Manager session (`manager_session_installers`,
-//! migration `20261203000100_manager_session_installers`;
+//! migration `20261204000400_manager_session_installers`;
 //! `specs/Manager-Agent.md` FM-AREQ52, FM23 step 5).
 //!
 //! A Manager session's credential is an owner JWT whose `sub` is the
