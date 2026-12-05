@@ -1523,7 +1523,12 @@ stores, searches and excerpts entries).
   than their recording (an entry stores the recording's `acknowledged_seq` it
   was built from, `index_source_seq`): up to 32 of them, most recently
   started first, before answering, and the rest in one background task per
-  tenant. The background task logs at `info` when it starts (`backlog`, the
+  tenant. The server starts that task for every tenant when it starts, so an
+  entry that a stopped or folded rebuild left missing or older than its
+  recording is rebuilt without waiting for a search. A search's answer counts
+  the tenant's sessions still waiting at that moment (`index_pending`), so an
+  answer given before the catch-up ends says that its coverage is incomplete.
+  The background task logs at `info` when it starts (`backlog`, the
   sessions it found), after every 25 sessions and when it ends (`indexed`,
   `failed`, `left`), so how far a catch-up has come, and roughly when it
   will end, is in the server's log; after a store cutover the backlog is
@@ -1631,7 +1636,7 @@ stores, searches and excerpts entries).
 - **`GET /api/v1/search/sessions?q=&limit=&agent=&stream=`:** the server side
   of Federated-Session-Search.md §3.3, item 1, returning its §5 hit schema
   (`SessionSearchResponse`: `query`, `hits`, `total_hits`, `truncated`,
-  `elapsed_ms`). `limit` is 1 to 100 (default 20); `agent` keeps one agent's
+  `index_pending`, `elapsed_ms`). `limit` is 1 to 100 (default 20); `agent` keeps one agent's
   sessions. A hit is returned only for a session the caller may address: its
   tenant, and its team where teams scope sessions
   (`existing_session_ids_for_team`, as `GET /api/v1/sessions` lists), and on

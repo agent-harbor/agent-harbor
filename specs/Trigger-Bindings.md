@@ -186,12 +186,53 @@ creation. Source redelivery, server restart, or ambiguous creation must recover
 that task. Concurrency is explicit: queue, bounded parallelism, or coalescing
 where declared. Never replace an in-flight task merely because another event arrives.
 
-Level-triggered bindings reuse
-[Server-Initiated Workflows](Server-Initiated-Workflows.md): fenced ownership,
-unknown observations, startup/periodic repair, resumable obligations, and verified
-completion. A promotion webhook causes an observation of current remote refs;
-it does not create a promotion per push. Conditions and action workflows can
-both use the shared SDK; condition evaluation does not grant action authority.
+#### Level-triggered campaigns
+
+This section owns the level-triggered mode. A level-triggered binding keeps one
+**campaign record** per organization, binding and scope (the binding's declared
+scope key, empty when it declares none), unique on those three. The record holds:
+
+- `state`: `idle`, `active`, `clearing` or `stopped`;
+- the campaign's task, once one exists, and its launch intent, persisted in the
+  record before the task is created, so a restart or an ambiguous creation
+  recovers the task as a per-event run's launch intent does;
+- `observed_revision`: the revision of the last observation of the
+  authoritative condition the record acted on;
+- `lease_epoch`: the owner's fencing epoch;
+- the authorised stop, when there is one: who stopped the campaign and when.
+
+One server owns a record at a time. It takes the record's lease by raising
+`lease_epoch` in the record's row, and every later write is conditional on the
+epoch it raised, so a replica that has lost the lease writes nothing.
+
+The owner reconciles the record against an observation of the authoritative
+condition. An event only wakes the owner. The owner also observes on server
+start and periodically (the binding's repair interval). An observation older
+than `observed_revision` is ignored, and an observation that cannot be made
+(the condition is unknown) changes nothing. Then:
+
+| Condition | `state`    | Transition                                                                                            |
+| --------- | ---------- | ----------------------------------------------------------------------------------------------------- |
+| holds     | `idle`     | Create the campaign from its launch intent; `active`.                                                 |
+| holds     | `clearing` | Resume the same campaign (a clear is not an authorised stop); `active`.                               |
+| holds     | `active`   | Nothing, while the campaign is unfinished. A campaign that finished its work returns to `idle` first. |
+| clears    | `active`   | Apply the binding's `on-clear` (`drain`, `pause` or `continue`); `clearing`.                          |
+| clears    | `clearing` | Nothing; once the campaign finishes or is drained, `idle`.                                            |
+| any       | `stopped`  | Nothing.                                                                                              |
+
+An authorised stop is a cancellation of the campaign by a principal with
+authority over the binding. It sets `stopped`; only that principal's lift of the
+stop, or disabling and re-enabling the binding, returns the record to `idle`.
+Two replicas that observe the condition after a restart while an earlier
+campaign drains therefore resume that campaign: the record names it and only
+the lease holder writes.
+
+Completion is verified, not assumed: a campaign is finished when its workflow's
+own completion check passes, as the promotion workflow and persistent agents of
+[Server-Initiated Workflows](Server-Initiated-Workflows.md) verify theirs. A
+promotion webhook causes an observation of current remote refs; it does not
+create a promotion per push. Conditions and action workflows can both use the
+shared SDK; condition evaluation does not grant action authority.
 
 Wait nodes correlate events by binding/run and a declared key. A trigger
 delivery is addressed, not matched: its durable record names the organization,

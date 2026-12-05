@@ -199,6 +199,11 @@
     - [ ] Integration with existing ~AcpAgentSession~ from ~ah-agents~ crate
     - [ ] Completion detection (session end, exit code, idle timeout)
     - [ ] Automatic verification: run tests, validate status file structure
+    - [ ] Verification runs with the agent's confinement: with ~--sandbox~ the
+          ~AGENTS.md~ test command runs inside the run's sandbox
+          (~crates/loop-driver-poc/IMPLEMENTATION_SUMMARY.md~ § Automatic
+          Verification). Test: a sandboxed run whose agent rewrites
+          ~AGENTS.md~ to write a marker outside the workspace leaves no marker.
     - [ ] Structured run output directory with timestamped naming
     - [ ] ~REVIEW_THIS.md~ generated for each run with checklist
     - [ ] Test repository template with runnable tests and ~AGENTS.md~

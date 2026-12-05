@@ -805,6 +805,14 @@ slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
 filter = 'package(=ah-cli) & binary(=nsp10_plain_ami_fallback)'
 slow-timeout = { period = "900s", terminate-after = 4, grace-period = "30s" }
 
+# AWP2's dead-man (`crates/ah-cloud-vm/tests/aws_awp2_dead_man.rs`,
+# `just test-awp2-dead-man`) boots two plain base VMs and waits for each to
+# power itself off at its deadline, about eight minutes. 600s x 2 bounds a
+# hang at twenty minutes.
+[[profile.default.overrides]]
+filter = 'package(=ah-cloud-vm) & binary(=aws_awp2_dead_man)'
+slow-timeout = { period = "600s", terminate-after = 2, grace-period = "30s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
@@ -1800,6 +1808,17 @@ test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# FM25's Manager e2e runs a real hub and two daemons, and launches the
+# sessions of one of them with `ah claude --detach` on real pseudo-terminals,
+# so it shares the PTY pool. Each test waits up to 180 s for the session's
+# question to reach the hub, for the other daemon's Manager to answer it, and
+# for the answer to leave the hub's inbox, and the negative control then
+# watches three more of the scheduler's 15 s inbox reads.
+filter = 'package(ah-cli) & binary(fm25_fleet_manager_e2e)'
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The modified-migration launch reproductions run `ah` on a pseudo-terminal of
 # their own (`run_in_pty`, `openpty`), so they share the PTY pool.
 filter = 'package(ah-cli) & binary(modified_migration_launch)'
@@ -1843,6 +1862,14 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # --passthrough` on it.
 filter = 'package(ah-cli) & binary(remote_llm_proxy_e2e)'
 test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# The T0 withdrawal reproductions follow a transcript, then wait out the
+# watcher's 5 s successor-proof grace before it fails closed: about 20 s of
+# deliberate waiting on top of the recorder's start, which the default 60 s
+# leaves too little room for on a loaded host.
+filter = 'package(ah-cli) & binary(runner_prepare_upgrade_lu_m6) & test(/ni_t0_/)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # LU-M6's prepare-upgrade reproductions launch `--passthrough` and open their

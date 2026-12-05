@@ -3398,6 +3398,15 @@ choose the action that best keeps the campaign moving:
 4. **Make a product decision.** At higher autonomy (below), the Manager may decide an open
    product question itself rather than wait, as long as the decision aligns with the user's
    stated goals.
+5. **Leave it waiting.** ☐ Proposed; not built. When the question must stay with the user (the
+   consent boundary does not let the Manager answer it) and no work is independent of it, or
+   when the campaign is not running, the Manager sends nothing: an open request stays open and
+   the evaluation is [one that defers](#the-evaluation-scheduler). Every Manager prompt that
+   chooses among these cases offers this one, and the Manager's typed action has a kind for it.
+
+The Manager is told the campaign's lifecycle state (running, paused by the operator,
+cancelled, finished or failed) beside the implementer's turn state. Only a running campaign
+receives cases 1–4; any other is left waiting until the operator changes its state.
 
 Cases 1–3 all apply whether the agent **ended its turn with a report** or **parked on a
 question**: in either case the session would otherwise **sit awaiting user action** to

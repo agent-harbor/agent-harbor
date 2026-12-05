@@ -985,7 +985,9 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of spending less. Proposed: a settlement names the reservation it settles,
+and the ledger settles each reservation once, so a settlement sent again (a
+retry after a lost answer) changes nothing. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
 of a solve or of a failure, is counted as charged, audited as
 `captcha_overcharged`, and suspends the provider for the organization: every
 later captcha of the month goes to the person (`provider_suspended`) until an

@@ -312,6 +312,7 @@ impl RestHarness {
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),

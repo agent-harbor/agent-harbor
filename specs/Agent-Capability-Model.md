@@ -92,6 +92,12 @@ from "which question tool" to "which modes exist, and per mode: which questions,
 tools, which approval behavior, over which transport", and describes the plan to fold
 the question-specific `AgentMode`/`classify` surface into it.
 
+Two facets are not per mode: the [screen facts](#screen-facts) (which
+status-row facts an agent's own footer shows) and the
+[configuration facet](#configuration-facet) (which
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) values an
+agent version can host).
+
 ## Motivation & Principles
 
 - **Behavior differs by agent AND by mode.** The unit of capability is
@@ -289,12 +295,20 @@ facet of the agent, not of a mode.
   (`agents.codex.model-verbosity`), plus `native` and each `native-files.<id>`:
   - `support`: `supported`, `partial` with what is lost, `unsupported` with
     the reason, or `unverified`;
-  - `native_form`: where and how the value is delivered (a settings path, a
-    flag, a file), with the value mapping where it is not the identity (an
-    effort level, an inverted boolean, a unit conversion);
+  - `native_form`: how the value is delivered (a settings path, a flag, a
+    file kind and the syntax inside it), with the value mapping where it is
+    not the identity (an effort level, an inverted boolean, a unit
+    conversion). For commands it is the command file kind and the template
+    dialect ([Commands.md § Native forms](Shared-Agent-Configuration/Commands.md#native-forms)).
+    The launcher (`ah-agents`) renders the form and owns the locations it is
+    written to under the three delivery rules; it never decides whether a
+    value is delivered or in which form. An `unsupported` entry may name the
+    form the agent reads where delivery cannot reach it (Muse's plugin
+    commands);
   - `features`: for a concept with sub-features, each one's support (a command
-    template's `positional` or `shell` placeholders, a hook's events, a
-    sandbox's `network` field);
+    template's `arguments`, `positional`, `shell` and `file` placeholders and
+    its per-command `model`, a hook's events, a sandbox's `network` field); a
+    feature the entry does not list is `unverified`;
   - `basis`: `measured` with the version and the test, or `documented` with
     the source and the date;
   - for the Cursor CLI, `known_paths`: the native paths its settings schema
@@ -309,9 +323,25 @@ facet of the agent, not of a mode.
   from nothing else; no launcher keeps its own support table. The
   native-forms tables in `specs/Shared-Agent-Configuration/` are the design
   and a dated snapshot of it.
+- **Lookup.** `config_facet(agent, version, key)` takes the version as the
+  agent prints it (`2.1.322 (Claude Code)`, `codex-cli 0.167.1`) and reads
+  its first number (`normalize_agent_version`).
 - **Records** (`crates/ah-scenario-format/src/agent_question/config_facet.rs`,
-  ☐ planned, beside `screen_facts.rs`), each citing the measurement or
-  document it rests on.
+  beside `screen_facts.rs`), each citing the measurement or document it rests
+  on. ⚠ Only the `commands` key has records (SAC-M2, measured 2026-12-04 on
+  nixos-ci-bare-004):
+  - `supported` from the measured version, with every template feature and
+    `model` listed: Claude Code `2.1.322`, Gemini CLI `0.68.0`, Cursor CLI
+    `2026.11.10-731fb78`, OpenCode `1.19.5`, Grok Build `1.0.77`;
+  - `unsupported`: Codex from `0.118.0` (custom prompts removed), Muse from
+    `1.4.15`, MiniMax Code from `0.7.6`;
+  - `unverified`, `Any`, with the reason and the documented form: Codex before
+    `0.118.0`, Qwen Code, GitHub Copilot CLI, Goose, Amp, ZCode, Antigravity
+    CLI, and the Cursor and Antigravity GUI launchers.
+
+  ☐ The records of every other key and agent, and the upkeep check, are
+  SAC-M10's.
+
 - **The upkeep check.** Step (b) of the
   [upkeep workflow](#automated-capability-model-upkeep-ci-workflow) launches
   the new release through Agent Harbor with one value of each concept the
