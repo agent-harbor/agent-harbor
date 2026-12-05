@@ -783,15 +783,72 @@ impl DirectUpstream {
     /// A session registered on the daemon: it is owed to every server the
     /// pool holds (connected or not). Never blocks on a server.
     pub fn session_started(&self, session_id: &str) {
+        let servers = self.owe(session_id, true);
+        // Where this session will be sent, as the pool stands now. A server
+        // that joins while the session runs is owed it too, from then on: its
+        // worker logs `upstream_session_owed_late`.
+        match servers {
+            None => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %"",
+                "the session stays on this machine: no server is configured"
+            ),
+            Some(servers) => info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                "the session is owed to these servers"
+            ),
+        }
+        self.inner.owed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.wake_workers();
+    }
+
+    /// The sessions the daemon's start-up reconciliation left running
+    /// (G1 f1): owed to every server now, not only once each recorder
+    /// registers again, which an idle session does with its next event. They
+    /// are tracked but not live (no recorder is connected yet), so the upload
+    /// worker registers them in its pass; a recorder that registers later
+    /// makes the session live as [`Self::session_started`] does. Never blocks
+    /// on a server.
+    pub fn sessions_owed_at_start(&self, session_ids: &[String]) {
+        if session_ids.is_empty() {
+            return;
+        }
+        for session_id in session_ids {
+            let servers = self.owe(session_id, false).unwrap_or_default();
+            info!(
+                event = "upstream_session_owed",
+                session_id = %session_id,
+                servers = %servers.join(","),
+                reason = "start",
+                "the session the daemon's start left running is owed to these servers"
+            );
+        }
+        // One count per session, as `session_started` makes.
+        self.inner.owed.fetch_add(
+            session_ids.len() as u64,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.inner.wake_workers();
+    }
+
+    /// Owe `session_id` to every server the pool holds: write its outboxes,
+    /// track it, and note when each server became owed it. With `live`, the
+    /// session also becomes live, under the same hold of `live` as the
+    /// outboxes are written, so a server's worker never sees it live without
+    /// the outbox (see `owed_outbox`). `None` when no server is configured;
+    /// otherwise the servers whose outbox was written.
+    fn owe(&self, session_id: &str, live: bool) -> Option<Vec<String>> {
         let mut servers: Vec<String> =
             self.inner.pool.status().into_iter().map(|status| status.name).collect();
         servers.sort();
         let configured = !servers.is_empty();
-        // The session becomes live and its outboxes are written under one
-        // hold of `live`, so a server's worker never sees it live without the
-        // outbox this writes for that server (see `owed_outbox`).
-        let mut live = lock(&self.inner.live);
-        live.insert(session_id.to_string());
+        let mut live_sessions = lock(&self.inner.live);
+        if live {
+            live_sessions.insert(session_id.to_string());
+        }
         // Only a server whose outbox was written is owed the session.
         servers.retain(|server| {
             match ensure_outbox(&self.inner.recordings_dir, session_id, server) {
@@ -808,25 +865,7 @@ impl DirectUpstream {
                 }
             }
         });
-        drop(live);
-        // Where this session will be sent, as the pool stands now. A server
-        // that joins while the session runs is owed it too, from then on: its
-        // worker logs `upstream_session_owed_late`.
-        if !configured {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %"",
-                "the session stays on this machine: no server is configured"
-            );
-        } else {
-            info!(
-                event = "upstream_session_owed",
-                session_id = %session_id,
-                servers = %servers.join(","),
-                "the session is owed to these servers"
-            );
-        }
+        drop(live_sessions);
         {
             let now = Instant::now();
             let mut owed_at = lock(&self.inner.owed_at);
@@ -835,8 +874,13 @@ impl DirectUpstream {
             }
         }
         lock(&self.inner.tracked).insert(session_id.to_string());
-        self.inner.owed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.wake_workers();
+        configured.then_some(servers)
+    }
+
+    /// How many times a session became owed since the start
+    /// ([`Self::session_started`], [`Self::sessions_owed_at_start`]).
+    pub fn sessions_owed(&self) -> u64 {
+        self.inner.owed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The session's recording grew.
