@@ -858,6 +858,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_wait_state`: each session's projected wait state and the fold
 ///   it was projected from.
 ///
+/// The record of the sessions a server deleted (REST-Service/API.md
+/// `DELETE /api/v1/sessions/{id}`; migration `20261205000200_session_deletions`),
+/// which only a single-user server writes, in the transaction that deletes a
+/// session, and reads back when it starts; a multi-tenant server keeps no such
+/// record:
+///
+/// * `session_deletions`: each deleted session's id, organization and time.
+///
 /// The recorded state of each workspace's spend circuit breaker
 /// (Spend-Circuit-Breakers.md "Workspace-Template Circuit Breaker"; migration
 /// `20261123000100_workspace_breaker_states`), which the dispatch gate writes
@@ -912,7 +920,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 57] = [
+const UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -961,6 +969,7 @@ const UNSERVED_TENANT_TABLES: [&str; 57] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
