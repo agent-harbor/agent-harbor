@@ -29,6 +29,13 @@
 > certifies the hosted system: its tenant-isolation posture, the checks that
 > hold it and its open gaps are the registry of
 > `specs/Hosted-Tenant-Isolation.md`.
+>
+> Tenant isolation is the forced row-level-security floor of that spec
+> (§ "The forced tenant floor"): `FORCE ROW LEVEL SECURITY`, a `USING` and an
+> equal `WITH CHECK` clause, and a tenant read from the HMAC-signed org
+> context (`ah_security.current_org_id()`, Platform-Commercial § 7). The RLS
+> policies recommended below, keyed on a plain `app.current_tenant_id`
+> setting, are not that design.
 
 ## Executive Summary
 
