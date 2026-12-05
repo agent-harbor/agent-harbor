@@ -116,6 +116,11 @@ Each part of the launch line was measured:
   with weaker protection") to create a task whose sandbox policy it cannot forward
   faithfully. If the server does not know the executor's platform you get the
   capability gate's refusal first (`sandbox=local needs one of: sandbox.local`).
+  The flag withdraws only this client's local sandbox request. What confines the
+  remote session is the executor: its session identity domain
+  ([Executor-Enrollment.md §3.1.1](../../../specs/Executor-Enrollment.md#311-identity-domains))
+  and the isolation its deployment chose
+  ([Durable-Execution-State-and-HA.md](../../../specs/Durable-Execution-State-and-HA.md#multi-tenant-executors-isolation-is-a-deployment-choice-finding-from-review)).
 
 With those, it returns in well under a second and prints `session_ids`. For a
 comparison across platforms: one branch per executor, one session per branch, the
