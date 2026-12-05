@@ -80,7 +80,6 @@ impl World {
                 ..AwsEnvironment::default()
             },
             AwsEc2Config {
-                endpoint_override: Some(ec2.url().to_string()),
                 credential: AwsCredentialConfig {
                     selection: CredentialSelection::Session(AwsCredentialSource::WebIdentity),
                     role_arn: Some(PROVISIONER_ROLE.to_string()),
@@ -91,7 +90,7 @@ impl World {
                     ..AwsCredentialConfig::default()
                 },
                 limits,
-                ..AwsEc2Config::default()
+                ..ec2.config()
             },
             None,
         )

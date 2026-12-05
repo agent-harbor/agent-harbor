@@ -64,6 +64,10 @@ pub const DEFAULT_MAX_INSTANCES: u32 = 4;
 /// table).
 pub const DEFAULT_MAX_VCPUS: u32 = 8;
 
+/// `limits.volume_gib` when none is configured: 100 GiB (the contract's
+/// parameter table). An operator raises it for compute-heavy hosts.
+pub const DEFAULT_MAX_VOLUME_GIB: u32 = 100;
+
 /// The `[cloud.aws.limits]` keys.
 pub const AWS_LIMITS_CONFIG_KEYS: &[&str] = &[
     "max-deadline",
@@ -71,6 +75,7 @@ pub const AWS_LIMITS_CONFIG_KEYS: &[&str] = &[
     "instance-types",
     "instances",
     "vcpus",
+    "volume-gib",
 ];
 
 /// The limits `ah` enforces itself (AWC-AREQ5 L5): `[cloud.aws.limits]`.
@@ -91,6 +96,10 @@ pub struct AwsLimits {
     /// `limits.vcpus`: the most vCPUs those instances may hold at once; a
     /// launch past it is refused ([`crate::aws_limits`]).
     pub vcpus: u32,
+    /// `limits.volume_gib`: the largest root volume, in GiB, a contract
+    /// launch may configure or request; a larger one is refused before any
+    /// create call ([`crate::aws_launch_contract::check_volume_size`]).
+    pub volume_gib: u32,
 }
 
 impl Default for AwsLimits {
@@ -101,6 +110,7 @@ impl Default for AwsLimits {
             instance_types: DEFAULT_ALLOWED_INSTANCE_TYPES.iter().map(|t| t.to_string()).collect(),
             instances: DEFAULT_MAX_INSTANCES,
             vcpus: DEFAULT_MAX_VCPUS,
+            volume_gib: DEFAULT_MAX_VOLUME_GIB,
         }
     }
 }
@@ -110,8 +120,9 @@ impl AwsLimits {
     /// of seconds, or a string of one with an `s`, `m` or `h` suffix
     /// (`"4h"`, `"90m"`). `regions` and `instance-types` are non-empty
     /// arrays of strings (a comma-separated string is accepted too, as `ah
-    /// config set` writes one) that replace the defaults; `instances` and
-    /// `vcpus` are positive whole numbers (or strings of one). An unknown
+    /// config set` writes one) that replace the defaults; `instances`,
+    /// `vcpus` and `volume-gib` are positive whole numbers (or strings of
+    /// one). An unknown
     /// key or a malformed value is an error naming it, like the rest of
     /// `[cloud.aws]`; a null table is the default.
     pub fn from_config_table(table: &serde_json::Value) -> Result<Self, String> {
@@ -152,6 +163,7 @@ impl AwsLimits {
         for (key, slot) in [
             ("instances", &mut limits.instances),
             ("vcpus", &mut limits.vcpus),
+            ("volume-gib", &mut limits.volume_gib),
         ] {
             if let Some((_, value)) = map.iter().find(|(k, v)| norm(k) == key && !v.is_null()) {
                 *slot = parse_count(value).ok_or_else(|| {
@@ -373,9 +385,13 @@ mod tests {
     fn the_count_limits_default_to_the_contracts_values_and_parse_positive_counts() {
         let parse = |v: serde_json::Value| AwsLimits::from_config_table(&v);
         let default = AwsLimits::default();
-        assert_eq!((default.instances, default.vcpus), (4, 8));
-        let set = parse(serde_json::json!({"instances": 2, "vcpus": "16"})).unwrap();
-        assert_eq!((set.instances, set.vcpus), (2, 16));
+        assert_eq!(
+            (default.instances, default.vcpus, default.volume_gib),
+            (4, 8, 100)
+        );
+        let set =
+            parse(serde_json::json!({"instances": 2, "vcpus": "16", "volume_gib": 500})).unwrap();
+        assert_eq!((set.instances, set.vcpus, set.volume_gib), (2, 16, 500));
         assert_eq!(set.max_deadline, DEFAULT_MAX_DEADLINE);
         for bad in [
             serde_json::json!({"instances": 0}),
@@ -383,6 +399,8 @@ mod tests {
             serde_json::json!({"vcpus": 2.5}),
             serde_json::json!({"instances": "four"}),
             serde_json::json!({"vcpus": 5_000_000_000_u64}),
+            serde_json::json!({"volume-gib": 0}),
+            serde_json::json!({"volume-gib": "100GiB"}),
         ] {
             let err = parse(bad.clone()).unwrap_err();
             let key = bad.as_object().unwrap().keys().next().unwrap().clone();

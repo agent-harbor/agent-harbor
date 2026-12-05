@@ -80,14 +80,19 @@ ah codex \
   "List the top-level directories"
 ```
 
+The REST listener in this recipe is plain HTTP on every interface, with no API key: anyone who can
+reach port 4111 on this host can launch sessions, upload recordings and read sessions. The fleet
+certificate covers only the QUIC listener. Run the recipe only on a host whose other interfaces no
+untrusted peer can reach, or block port 4111 on every interface except the Tart bridge.
+
 ### Why the env overrides
 
-| Var                          | Why                                                                                                                                                                                                                                                                                   |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AH_VM_SESSION_LAUNCH_URL`   | Forces the CLI to POST `/vm-sessions/launch` at the Tart bridge IP instead of `127.0.0.1`. The same URL is stamped into the bootstrap.json as `enrollment.server_url`, so the in-VM daemon can dial back via the bridge. The default loopback URL is unreachable from inside the VM.  |
-| `AH_FLEET_URL`               | Sets `enrollment.fleet_url` so the in-VM daemon dials UDP/4433 for QUIC instead of the REST TCP port. The consolidated `ah server start` runs REST and fleet QUIC on separate ports; the legacy fallback assumes they are co-located.                                                 |
-| `AH_VM_SESSION_TENANT_ID`    | Forces the bootstrap JWT's `tenant_id` claim to match the fleet QUIC server's `expected_tenant_id`. In dev-identity mode the inventory's default tenant is the all-zero UUID. The launch handler stamps `ah-local` by default and the access-point rejects that as a tenant mismatch. |
-| `AH_FLEET_SERVER_EXTRA_SANS` | Adds the bridge IP to the fleet QUIC server cert's SAN list so the in-VM TLS verifier accepts the cert when dialing by IP.                                                                                                                                                            |
+| Var                          | Why                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AH_VM_SESSION_LAUNCH_URL`   | Forces the CLI to POST `/vm-sessions/launch` at the Tart bridge IP instead of `127.0.0.1`. The same URL is stamped into the bootstrap.json as `enrollment.server_url`, so the in-VM daemon can dial back via the bridge. The default loopback URL is unreachable from inside the VM.                                                                                        |
+| `AH_FLEET_URL`               | Sets `enrollment.fleet_url` so the in-VM daemon dials UDP/4433 for QUIC instead of the REST TCP port. The consolidated `ah server start` runs REST and fleet QUIC on separate ports; the legacy fallback assumes they are co-located.                                                                                                                                       |
+| `AH_VM_SESSION_TENANT_ID`    | Names the tenant stamped into the bootstrap JWT's `tenant_id` claim, which must match the fleet QUIC server's `expected_tenant_id`. The value shown is the handler's default, the dev-identity inventory's all-zero tenant ([`specs/CLI/server.md`](../../specs/CLI/server.md), VM / devcontainer launch variables); set it only when the inventory expects another tenant. |
+| `AH_FLEET_SERVER_EXTRA_SANS` | Adds the bridge IP to the fleet QUIC server cert's SAN list so the in-VM TLS verifier accepts the cert when dialing by IP.                                                                                                                                                                                                                                                  |
 
 ## Expected output
 
