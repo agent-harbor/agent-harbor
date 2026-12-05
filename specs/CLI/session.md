@@ -46,6 +46,18 @@ The rest of this page describes the commands as they are today.
   (✓ `Daemon:` today, as `ah session show`). `--json` carries `upstream`,
   `route`, `origin` and the live recorder's `relay` state.
 
+- ✓ **`ah session show <id>`** prints the session's consent to the Manager
+  (its `manager` block, `GET /api/v1/sessions/{id}` `manager`,
+  [Manager-Agent.md](../Manager-Agent.md) FM-AREQ8) as a `Manager:` line: `may
+  answer <categories>`, then `(timing: <mode>; question automation: <mode>)`
+  for what is not the default (`elapsed`, `manager`). An empty set reads "the
+  engine's default set", a set of only `none` reads "drafts only". A session
+  without a block shows no line, since an older server sends none either.
+  `--json` carries the block as stored. `ah inbox list` prints the same words
+  under an item that carries the block (`InboxItem.manager`)
+  ([inbox.md](inbox.md#ah-inbox-list)), so an operator can tell which
+  sessions consented.
+
 The decision names the group, the removal of the singular, the default
 listing of local and upstream sessions and filtering by such criteria as
 servers, executors and repositories. The option names above, and the
