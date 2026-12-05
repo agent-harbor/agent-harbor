@@ -141,7 +141,8 @@ Search results are delivered **asynchronously with streaming** as soon as they a
    - Event types:
      - `event: hit` — Emitted whenever a node (local scanner, local AH index, or remote executor) finds a matching session.
      - `event: progress` — Emitted when an individual node completes its search (e.g. `{"node": "local", "status": "completed", "duration_ms": 12}`).
-     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed or reached their timeout deadline.
+     - `event: done` — Emitted when all nodes (Tier 1 and Tier 2) have completed, failed or reached their timeout deadline. It counts each outcome (`completed_nodes`, `timed_out_nodes`, `failed_nodes`), so a client tells a complete search from a partial one.
+   - A query is its stream. A client that replaces a query closes the old stream, and a closed stream cancels the query: the server cancels its outstanding executor requests rather than letting them run to `timeout_ms`.
 
 ```http
 GET /api/v1/search/sessions?q=<query>&stream=true&include_native=true HTTP/1.1
@@ -158,7 +159,7 @@ event: hit
 data: {"session_kind":"agent_native","session_id":"codex-20260924","source_agent":"codex","title":"Refactor router","origin_node":"exec-gpu-01","origin_server":"prod-east",...}
 
 event: done
-data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"elapsed_ms":142}
+data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"failed_nodes":0,"elapsed_ms":142}
 ```
 
 ### 3.2 Tier 1: Client / Local Daemon to Local Node & Upstream Servers
@@ -197,7 +198,7 @@ message SearchNativeSessionsResponse {
 }
 ```
 
-As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor, and completes the stream without failing the developer's search.
+As each executor finishes or streams back hits, the server immediately forwards them to the downstream local daemon stream without waiting for other executors. If an individual executor is slow or fails to respond within `timeout_ms`, the server logs a warning, skips that executor (its hits already forwarded stay), counts it in `done` as timed out or failed, and completes the stream without failing the developer's search.
 
 ---
 

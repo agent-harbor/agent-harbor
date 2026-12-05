@@ -62,7 +62,7 @@
 *** Deliverables
     - [ ] Define `SearchNativeSessionsRequest` and `SearchNativeSessionsResponse` in `ah-core::control_plane_wire` and protobuf schemas.
     - [ ] Implement executor RPC multiplexer in `ah-server` allowing parallel broadcast across all actively enrolled executor connections.
-    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation.
+    - [ ] Implement per-executor timeout enforcement (default 3000 ms) and graceful partial response aggregation: `done` counts completed, timed-out and failed nodes, and a closed client stream cancels the query's outstanding executor requests (spec §3.1, §3.3).
 
 *** Verification
     - test_name: test_server_to_executor_search_broadcast_aggregates_responses
