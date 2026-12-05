@@ -11,7 +11,7 @@ related:
   - Credential-Threat-Model.md
 ---
 
-<!-- cspell:words principalmapper -->
+<!-- cspell:words principalmapper ROLESANYWHERE -->
 
 # Cloud VM AWS Account Contract
 
@@ -180,23 +180,253 @@ abandoned session, then one agent session), and costs are capped by the operator
 
 Each has a default; a team sets what it needs.
 
-| Parameter                          | Default                                    | Meaning                                                                                         |
-| ---------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| `regions`                          | `[us-east-1]`                              | Allowed regions                                                                                 |
-| `network.mode`                     | `default-vpc`                              | `default-vpc`, `given` (subnet and security group ids), or `managed` (the module creates a VPC) |
-| `network.ingress`                  | operator's IP only                         | Who the per-run security group admits                                                           |
-| `instance_types`                   | `[t3.small, t3.medium]`                    | Allowlist                                                                                       |
-| `limits.instances`, `limits.vcpus` | 4, 8                                       | Concurrent maximum                                                                              |
-| `limits.max_deadline`              | 4 hours                                    | Longest deadline a session may request                                                          |
-| `limits.volume_gib`                | 100                                        | Largest volume                                                                                  |
-| `ami.owners`                       | the Agent Harbor image owner and Canonical | Where images may come from                                                                      |
-| `tags.prefix`, `tags.extra`        | `ah:`, none                                | Tag schema additions                                                                            |
-| `credential.source`                | `vault-static-key`                         | One of the five in AWC-AREQ2                                                                    |
-| `credential.session_seconds`       | 3600                                       | Session length, at most 3600                                                                    |
-| `reaper.period`, `reaper.grace`    | 10 min, 5 min                              | See the bound                                                                                   |
-| `budget.cap`, `budget.currency`    | per team                                   | Monthly cap                                                                                     |
-| `boundary.arn` or `scp`            | module-created boundary                    | Permission cap                                                                                  |
-| `doctor.max_age`                   | 7 days                                     | See AWC-AREQ6                                                                                   |
+| Parameter                                                    | Default                                                                   | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `regions`                                                    | `[us-east-1]`                                                             | Allowed regions                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `network.mode`                                               | `default-vpc`                                                             | `default-vpc`, `given` (subnet and security group ids), or `managed` (the module creates a VPC)                                                                                                                                                                                                                                                                                                                                                            |
+| `network.ingress`                                            | operator's IP only                                                        | Who the per-run security group admits                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `instance_types`                                             | `[t3.small, t3.medium]`                                                   | Allowlist                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `limits.instances`, `limits.vcpus`                           | 4, 8                                                                      | Concurrent maximum                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `limits.max_deadline`                                        | 4 hours                                                                   | Longest deadline a session may request                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `limits.volume_gib`                                          | 100                                                                       | Largest volume                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `ami.owners`                                                 | the Agent Harbor image owner and Canonical                                | Where images may come from                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `tags.prefix`, `tags.extra`                                  | `ah:`, none                                                               | Tag schema additions                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `credential.source`                                          | `vault-static-key`                                                        | One of the five in AWC-AREQ2: `vault-static-key`, `roles-anywhere`, `profile`, `web-identity`, `ambient`. Compatibility rule (the manager, 2026-11-27): with no `[cloud.aws.credential]` table, the default applies whenever the vault holds a credential of kind `aws-provisioner`, whatever its name; otherwise the legacy chain runs as `legacy-ambient (not contract-conformant)`, which the doctor fails (see "Credential details" → "Configuration") |
+| `credential.session_seconds`                                 | 3600                                                                      | Session length, 900 to 3600                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `credential.rotate_after_days`                               | 30                                                                        | `vault-static-key` only: a vault key older than this is rotated before a session is minted; `0` turns automatic rotation off                                                                                                                                                                                                                                                                                                                               |
+| `credential.role_arn`                                        | the vault credential's `role_arn`                                         | The provisioner role the session assumes (for `profile` and `ambient`, the role that narrows the session)                                                                                                                                                                                                                                                                                                                                                  |
+| `credential.vault_name`                                      | none (found by kind)                                                      | Optional pin: the vault credential the two vault sources read. Without it they use the vault's only credential of kind `aws-provisioner`, whatever its name; with several, it is required, and a launch without it is refused with an error naming them all. A pin the vault does not hold is an error naming it (see "Credential details" → "Configuration")                                                                                              |
+| `credential.profile`                                         | `AWS_PROFILE`, else `default`                                             | The shared profile of the `profile` source                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `credential.region`                                          | the vault credential's `region`                                           | Where sessions are minted                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `credential.roles_anywhere.role_arn`                         | none (required for `roles-anywhere`)                                      | The entry role the certificate maps to; it assumes the provisioner role                                                                                                                                                                                                                                                                                                                                                                                    |
+| `credential.roles_anywhere.trust_anchor_arn`, `.profile_arn` | the vault credential's                                                    | Override the certificate's trust anchor and profile                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `credential.web_identity.token_file`, `.role_arn`            | `AWS_WEB_IDENTITY_TOKEN_FILE`; `credential.role_arn`, else `AWS_ROLE_ARN` | The OIDC token file and the role of the `web-identity` source                                                                                                                                                                                                                                                                                                                                                                                              |
+| `reaper.period`, `reaper.grace`                              | 10 min, 5 min                                                             | See the bound                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `budget.cap`, `budget.currency`                              | per team                                                                  | Monthly cap                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `boundary.arn` or `scp`                                      | module-created boundary                                                   | Permission cap                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `doctor.max_age`                                             | 7 days                                                                    | See AWC-AREQ6                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+## Credential details
+
+AWP1 recorded these details while it built the credential resolver and the vault credential. They refine
+AWC-AREQ2 and the parameters above and change no authoritative requirement.
+
+### Configuration
+
+The `credential.*` parameters are read from `[cloud.aws.credential]` of the host's own configuration, never a
+workspace's, because they decide what a launch may spend. Keys are kebab-case in the file (`session-seconds`;
+`_` is accepted too), with nested tables for the two sources that need one (`roles-anywhere`,
+`web-identity`). An unknown or mistyped key is an error that names it, so a typo never selects another source.
+
+`credential.source` follows a **compatibility rule**, which the manager decided on 2026-11-27 (it answers the
+open question of 2026-11-26):
+
+1. With a `[cloud.aws.credential]` table, its `source` is used; a table without `source` selects the contract's
+   default, `vault-static-key`, whatever the vault or the environment holds.
+2. With no table, the contract's default `vault-static-key` still applies whenever the vault holds a
+   credential of kind `aws-provisioner`, whatever its name (see "Which vault credential" below). The vault
+   is checked before anything in the environment, so a host that also exports `AWS_ACCESS_KEY_ID` still
+   launches through the vault credential's narrowed session. The kind is sealed inside the credential, so a
+   launcher first reads the vault's object ids, which are not secret and answer for a locked vault too: a
+   vault holding any credential of service `aws` may hold one of the kind, and must then unlock without a
+   prompt; a launch that cannot unlock it is refused rather than sent through another source. Once
+   unlocked, the kind decides.
+3. With no table and no such credential (or no vault on the device), the adapter keeps the credential chain it
+   had before this contract (environment, shared files, instance role; `Cloud-VM-Adapters.md`,
+   "Credentials"), so the mock-cloud lanes and a developer's existing setup keep working. That chain mints no
+   session and is not narrowed to the run tag, so it does not meet AWC-AREQ2: the adapter names it
+   `legacy-ambient (not contract-conformant)` as its resolved credential source, a stable label in the launch
+   log (a warning when the adapter is built and on every launch), and `ah cloud aws doctor` fails the
+   credential requirement for it, so the doctor gate of AWC-AREQ6 refuses a real launch on such a host unless
+   it is overridden by name.
+
+**Which vault credential** (the manager's decision of 2026-11-27, answering AWP1's review): the two vault
+sources, and rule 2, find the credential by its **kind**, `aws-provisioner`, not by its name, because the
+contract's own recipe seals it under the operator's label (`ah credentials push --kind aws-provisioner
+--account <label>`).
+
+- Exactly one credential of the kind in the vault: it is used.
+- Several: `credential.vault_name` must name one. Without it the adapter is not built: the error names every
+  credential of the kind and says to set `vault-name` in `[cloud.aws.credential]`, and no STS or EC2 call is
+  made. This applies with no table too, since rule 2 cannot choose among them.
+- `credential.vault_name` set: that credential is used, whatever else the vault holds; a name the vault does
+  not hold is an error naming it, again before any call.
+- None: with no table, rule 3; with a vault source configured, an error saying how to add one.
+
+The choice is made when the adapter is built. To learn the kinds, the adapter opens the vault's credentials of
+service `aws` and parses only their name, service and kind; no secret is kept. `credential.source` also
+accepts `env`, `file`,
+`imds` and `auto`, which select the legacy chain explicitly; the launch log names them `legacy env`,
+`legacy file`, `legacy imds` and `legacy auto`.
+
+Service endpoints may be overridden with the AWS SDKs' standard variables `AWS_ENDPOINT_URL_STS`,
+`AWS_ENDPOINT_URL_IAM` and `AWS_ENDPOINT_URL_ROLESANYWHERE`
+([SDK reference](https://docs.aws.amazon.com/sdkref/latest/guide/feature-ss-endpoints.html)); the tests use
+them to reach recording endpoints.
+
+### The minted session
+
+Every session is requested with:
+
+- `RoleSessionName` = `ah-<session id>`, with characters STS does not accept replaced by `-`, cut to 64;
+- `DurationSeconds` = `credential.session_seconds` (900 to 3600; a value outside is refused when the adapter
+  is built, before any call);
+- `Policy`, the **session policy**: creates only with `<tags.prefix>run=<run id>` in the request
+  (`aws:RequestTag`); `ec2:CreateTags` only inside a create call (`ec2:CreateAction`); the resources a launch
+  merely references (image, subnet, security group, key pair) allowed as references; changes and deletes only
+  on resources that carry the run tag (`aws:ResourceTag`); and account-wide reads. The run id is restricted to
+  letters, digits and `_.:/=+@-`, so it can never be read as a policy variable or a wildcard. The document is
+  at most 2048 characters (STS's limit) and can only narrow the provisioner role, never widen it.
+
+Every launch mints its own session, also through the one adapter the daemon shares between launches. The run id
+is the launch's instance lease id (`lease-<bootstrap token id>`), which a retried create of the same launch
+shares, so a retry stays inside its run; the session id is the session the lease records, or the lease id when
+it records none. The launch's create and its teardown by the operations worker run under that session. Calls
+the adapter makes for no launch (image resolution, garbage collection, the reconciler) mint under a run id and a
+session id the adapter generates once when it is built, and so does a launch `ah agent start` makes with no
+daemon (`--vm-orchestrator aws-ec2`), which builds an adapter of its own for the create and another for the
+teardown. Each session is minted on its first request and again
+shortly before it expires (five minutes, at most a quarter of the session).
+
+### How each source mints
+
+| Source             | Exchange                                                                                                                                                  |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vault-static-key` | `AssumeRole`, signed with the vault's access key                                                                                                          |
+| `roles-anywhere`   | `CreateSession`, signed with the vault's certificate key (`AWS4-X509-ECDSA-SHA256` or `AWS4-X509-RSA-SHA256`), then `AssumeRole` signed with that session |
+| `profile`          | the shared-profile chain (static keys, `credential_process`, an SSO or `aws login` profile through `aws configure export-credentials`), then `AssumeRole` |
+| `web-identity`     | `AssumeRoleWithWebIdentity` with the token file, unsigned                                                                                                 |
+| `ambient`          | the ECS task role (`AWS_CONTAINER_CREDENTIALS_*`) or the EC2 instance role (IMDSv2), then `AssumeRole`                                                    |
+
+**Roles Anywhere is role-chained.** `CreateSession` accepts no session policy and no session name
+([reference](https://docs.aws.amazon.com/rolesanywhere/latest/userguide/authentication-create-session.html)),
+so a Roles Anywhere session alone could not carry the run-tag narrowing of AWC-AREQ2. The certificate maps to
+an **entry role** (`credential.roles_anywhere.role_arn`) whose only permission is `sts:AssumeRole` into the
+provisioner role, the counterpart of the static key's IAM user. An entry role equal to the provisioner role is
+refused.
+
+**`profile` and `ambient` without `credential.role_arn`** use the identity's own temporary credentials as they
+are, neither narrowed nor renamed, and the log says so. They are for a person at a terminal (source 3 is never
+the unattended path) and for a host that already has a role; setting `credential.role_arn` gives them the
+narrowed, named session of the other sources.
+
+### The vault credential
+
+An `aws-provisioner` credential is a **named service credential** of the personal vault, service `aws`, sealed
+like every vault object: its own per-secret key under the vault key, and an entry in the sync state, so
+`ah credentials push` and `pull`, the vault's merge and its custody rules apply to it unchanged. The sealed
+JSON payload keeps the secret half only in `secret` (the secret access key, or the certificate's private
+key). The rest is metadata, which `ah credentials aws show` prints: account id, role ARN, region, key id (the
+access key id, or the certificate's decimal serial), `created_at`, `rotated_at`, and for a certificate the
+certificate, the trust anchor ARN and the profile ARN. A long-term key id (`AKIA…`) is required; a session key
+(`ASIA…`) is refused. The Extras injector and the endpoint brokers refuse this kind: only the minting process
+reads the secret.
+
+`ah credentials push --kind aws-provisioner --account <label> --from-stdin` (the manager's interface above)
+reads one JSON document from standard input: `account_id`, `role_arn`, `region` (default `us-east-1`) and
+either `access_key_id` with `secret_access_key`, or `certificate_pem` and `private_key_pem` with
+`trust_anchor_arn` and `profile_arn`. It seals the credential under `<label>`, then pushes like every vault
+object; with `--dry-run` it validates the document and seals nothing. `ah credentials aws add <name>` is the
+interactive equivalent (the secret from `AH_AWS_SECRET_ACCESS_KEY`, `--secret-stdin` or `--private-key-file`,
+never from a flag), `ah credentials aws show <name>` prints the metadata, and `ah credentials aws rotate
+<name>` rotates the key.
+
+### Rotation
+
+`ah` rotates the static key with the key itself, through the user's own four permissions of AWC-AREQ2. No
+`UserName` is sent, so IAM acts on the user that signed the request
+([reference](https://docs.aws.amazon.com/IAM/latest/APIReference/API_CreateAccessKey.html)), and
+`sts:GetCallerIdentity`, which verifies a key, needs no permission. The order:
+
+1. `GetCallerIdentity` with the old key: it works, and names its principal and account.
+2. `ListAccessKeys` (the signing user's keys): the user must hold fewer than two (a user already holding two is
+   refused before anything is created or deleted).
+3. `CreateAccessKey`.
+4. `GetCallerIdentity` with the replacement, retried a few times for IAM's propagation delay: it must answer as
+   the same principal.
+5. Replace the vault entry.
+6. `DeleteAccessKey` of the old key, signed with the replacement.
+
+A replacement that does not verify, or that the vault refuses, is deleted again and the old key stays in the
+vault. A failed deletion of the old key leaves a working vault and is reported with the old key's id. A
+rotation requested before the entry last changed (another device rotated it first) does nothing;
+`ah credentials aws rotate --max-age-days <n>` rotates only a key older than `n` days by the same rule.
+`iam:UpdateAccessKey` is granted but unused: the old key is deleted once the replacement is stored, so there is
+no window in which deactivating it first would help.
+
+**Automatic rotation at mint time** is how `ah` rotates "on a schedule" without a scheduler. Every time it mints
+a session from the static key (a launch, and each refresh of a long-lived adapter), it compares the key's age
+(`rotated_at`, else `created_at`) with `credential.rotate_after_days` (default 30; `0` turns it off) and
+rotates an older key by the sequence above before minting, so the session is minted with the new key. Thirty
+days bounds a stale copy of the key (a backup, a retired device) to a month for about five IAM calls a month. A
+rotation that fails for any reason keeps the old key, **logs a warning that names the failure, the key's
+masked id and its age**, and the launch proceeds with the old key, which still works: a housekeeping step must
+not stop work. The next mint tries again. Log lines name a key only masked (`AKIA…WXYZ`). Only the static key
+rotates this way; a Roles Anywhere credential is renewed by issuing a new certificate and adding it again.
+
+## Tags and the deadline
+
+AWP2 recorded these details while it put the tags of AWC-AREQ4 on what the adapter creates and enforced the
+longest deadline and the instance and vCPU limits of AWC-AREQ5 L5. They refine those requirements and change none of them.
+
+- **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
+  never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
+  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s. These are all the adapter creates
+  today: the security group, key pair and subnet a launch uses are configured ones it only references. A
+  resource kind the adapter later creates (the per-run security group of AWP2's launch parameters) is tagged
+  the same way.
+- **The values.** `managed` is `true`; `run` is the run id the launch's session is narrowed to (the launch's
+  instance lease id, see "The minted session"); `session` is the session id the STS session is named after;
+  `owner`, "the minting principal", is the principal STS returned for the launch's session
+  (`AssumedRoleUser/Arn`, `arn:aws:sts::<account>:assumed-role/<role>/ah-<session id>`); `deadline` is the
+  deadline described in the next three items, in the fixed form of "The deadline tag's form", its sub-second part dropped. A tag the caller passes under the contract's prefix is
+  replaced by the contract's value, so no key appears twice.
+- **Only minted sessions.** The tags and the cap below apply on an adapter that mints sessions. The legacy
+  chain (`legacy-ambient`) names no run and tags nothing of the contract's, as before: it is not
+  contract-conformant (AWC-AREQ2). A `profile` or `ambient` source without `credential.role_arn` passes the
+  identity's own credentials through without an `AssumeRole`, so it has no session principal and its creates
+  carry no `owner` tag.
+- **The longest deadline.** A deadline a caller explicitly requests that is later than the request time
+  plus `limits.max_deadline` is refused, with a diagnostic naming `limits.max_deadline`, the latest deadline
+  it allows and the request time, when the shared adapter is narrowed to the launch: before any STS or EC2
+  call of that launch. A deadline exactly at the cap is accepted. The request time is when the launch is
+  narrowed (the operations worker's create, or the launcher's inline create), never an earlier session start.
+  No caller requests an explicit deadline today (the adapter's `with_deadline`); the REST launch passes the
+  session's lifetime deadline, already clamped, instead (next item), and the adapter clamps it again as a
+  defence in depth. `limits.max_deadline` is `[cloud.aws.limits] max-deadline`
+  in the host's configuration (`Configuration.md`).
+- **A session's lifetime deadline** (its launch plus the deployment's maximum session lifetime, 24 hours by
+  default; Executor-Enrollment §3.1.1 D5) beyond the cap is clamped to the request time plus
+  `limits.max_deadline` (4 hours by default, `[cloud.aws.limits] max-deadline`) where it is decided, before the
+  session's instance lease and token are recorded, and that effective deadline is what the launch log (`the
+session's lifetime deadline is beyond what its substrate admits`, with both values), the instance lease's
+  `expires_at`, the session's token and SVID, the REST launch response (`session_deadline_unix`) and the
+  `ah:deadline` tag report, so no caller is told 24 hours while the instance is terminated at 4; only a
+  deadline a caller explicitly requests above the cap is refused (the manager's decisions of 2026-12-04; no
+  `ah` command shows a session's deadline today).
+- **The instance and vCPU limits** (AWC-AREQ5 L5 as amended). On an adapter that mints sessions, a launch
+  counts, after its deadline is settled and before its `RunInstances`, the account's `<tags.prefix>managed=true`
+  instances in the launch's region from the account itself: `DescribeInstances` filtered by that tag and by the
+  states `pending`, `running` and `stopping`, every page (`NextToken`), so instances of other runs and other
+  hosts count and nothing local is trusted. Their vCPUs are the `defaultVCpus` that `DescribeInstanceTypes`
+  reports for each type present and for the requested type, in one request. The launch is refused, with no
+  create call and a diagnostic naming `limits.instances` or `limits.vcpus`, the current count with the
+  instances counted, and the request, when one more instance would exceed `limits.instances` or the requested
+  type's vCPUs would take the total past `limits.vcpus`; a launch that reaches a limit exactly proceeds.
+  `stopped`, `shutting-down` and `terminated` instances do not count (EC2's own vCPU quota counts running
+  instances). A count that cannot be taken (a describe fails, or a type's vCPUs are not reported) refuses the
+  launch rather than admitting it blind. The session policy's account-wide reads (`ec2:Describe*`) and the
+  provisioner's `Describe` statement already allow both calls. The limits are `[cloud.aws.limits] instances`
+  and `vcpus` in the host's configuration (4 and 8 by default). The same count, with the limits, is what the
+  doctor reports (`AwsEc2Orchestrator::limit_usage`). Two launches racing past one count can both proceed:
+  EC2 offers nothing that serialises them, and the account's limit alarms are the backstop. The legacy chain
+  tags nothing as managed and checks no limit, as for the tags.
+- **A launch that names no deadline** takes the request time plus `limits.max_deadline` as its deadline (the
+  manager's decision of 2026-12-03), so callers that set none keep working on a conformant account while nothing
+  outlives the cap, whereas refusing them would break existing callers for no safety gain and the lease's own
+  fallback (creation plus the maximum session lifetime, 24 hours by default) exceeds the cap; the launch log
+  says so (`the launch requested no deadline: its deadline defaults to the request time plus
+limits.max_deadline`, with the run and the deadline) and the `ah:deadline` tag carries that value.
 
 ## Reference module decisions
 

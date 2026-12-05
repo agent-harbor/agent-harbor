@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! SDS3: `daemon.sqlite` opened under the daemon key through the production
-//! open path (`Database::open_sqlite_path_keyed`): a still-plaintext file is
-//! converted once, a new file is created encrypted, every pool is keyed, and
-//! the daemon key does not make the process the history-key holder.
+//! open path (`Database::open_sqlite_path_keyed`): an existing plaintext file
+//! is refused and left unchanged (no open converts one, SDS-AREQ14), a new
+//! file is created encrypted, every pool is keyed, and the daemon key does not
+//! make the process the history-key holder.
 //!
 //! CRITICAL SAFETY: every database is an invented fixture in a temporary
 //! directory, and every key is a fixed test constant or generated here. The
@@ -63,13 +64,12 @@ fn on_disk(path: &std::path::Path, needle: &str) -> bool {
     })
 }
 
-/// A migrated plaintext `daemon.sqlite` is converted by the first keyed open:
-/// afterwards the file has no plaintext header, the sentinel is nowhere on
-/// disk, it reads back through the runtime and the read pools, a second keyed
-/// open finds the file current, and opens without the key or with a wrong key
-/// fail.
+/// SDS-AREQ14: a keyed open of an existing plaintext `daemon.sqlite` does not
+/// convert it. It fails with `Error::PlaintextNotConverted`, naming the file,
+/// and the file is byte-identical afterwards, still plaintext, with no
+/// journal created; an unkeyed open still serves it.
 #[tokio::test]
-async fn a_keyed_open_converts_a_plaintext_daemon_database_once() {
+async fn a_keyed_open_refuses_an_existing_plaintext_database_and_changes_nothing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("daemon.sqlite");
     let plain = Database::open_sqlite_path(&path, &PoolConfig::default())
@@ -81,65 +81,46 @@ async fn a_keyed_open_converts_a_plaintext_daemon_database_once() {
         sqlite_file_is_plaintext(&path).expect("header"),
         "the fixture is plaintext"
     );
-    assert!(
-        on_disk(&path, SENTINEL),
-        "the control: plaintext shows the sentinel"
-    );
+    let before = std::fs::read(&path).expect("read the plaintext file");
 
-    let keyed = Database::open_sqlite_path_keyed(
+    let error = Database::open_sqlite_path_keyed(
         &path,
         &PoolConfig::default(),
         SymmetricKey::from_bytes(DAEMON_KEY),
     )
     .await
-    .expect("keyed open converts");
+    .expect_err("a keyed open never converts an existing plaintext file");
+    assert!(
+        matches!(&error, ah_local_db::Error::PlaintextNotConverted { path: refused } if refused == &path),
+        "a refusal naming the file: {error}"
+    );
+    assert!(
+        error.to_string().contains("ah server encrypt-database"),
+        "the refusal names the gated step: {error}"
+    );
     assert_eq!(
-        read_sentinel(&keyed).await,
-        SENTINEL,
-        "the rows survive the conversion"
+        std::fs::read(&path).expect("read again"),
+        before,
+        "the file is byte-identical"
     );
-    let through_reader: String = sqlx::query("SELECT body FROM fixture_notes WHERE id = 1")
-        .fetch_one(keyed.read_pool())
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    assert!(
+        !std::path::Path::new(&wal).exists(),
+        "no journal was created"
+    );
+
+    let unkeyed = Database::open_sqlite_path(&path, &PoolConfig::default())
         .await
-        .expect("the read pool is keyed")
-        .try_get("body")
-        .expect("body");
-    assert_eq!(through_reader, SENTINEL);
-    keyed.close().await;
-
+        .expect("an unkeyed open still serves it");
+    assert_eq!(read_sentinel(&unkeyed).await, SENTINEL);
+    unkeyed.close().await;
     assert!(
-        !sqlite_file_is_plaintext(&path).expect("header"),
-        "no plaintext header"
-    );
-    assert!(!on_disk(&path, SENTINEL), "the sentinel is nowhere on disk");
-
-    let again = Database::open_sqlite_path_keyed(
-        &path,
-        &PoolConfig::default(),
-        SymmetricKey::from_bytes(DAEMON_KEY),
-    )
-    .await
-    .expect("a second keyed open");
-    assert_eq!(read_sentinel(&again).await, SENTINEL);
-    again.close().await;
-
-    assert!(
-        Database::open_sqlite_path(&path, &PoolConfig::default()).await.is_err(),
-        "an unkeyed open of the encrypted file fails"
-    );
-    assert!(
-        Database::open_sqlite_path_keyed(
-            &path,
-            &PoolConfig::default(),
-            SymmetricKey::from_bytes([0x34; 32])
-        )
-        .await
-        .is_err(),
-        "a wrong key fails"
+        sqlite_file_is_plaintext(&path).expect("header"),
+        "still plaintext"
     );
 }
 
-/// A keyed open of a missing file creates it encrypted and migrated.
 #[tokio::test]
 async fn a_keyed_open_creates_a_new_database_encrypted() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -163,9 +144,40 @@ async fn a_keyed_open_creates_a_new_database_encrypted() {
     .expect("n");
     assert_eq!(migrated, 1, "the migration set was applied");
     write_sentinel(&db).await;
+    let through_reader: String = sqlx::query("SELECT body FROM fixture_notes WHERE id = 1")
+        .fetch_one(db.read_pool())
+        .await
+        .expect("the read pool is keyed")
+        .try_get("body")
+        .expect("body");
+    assert_eq!(through_reader, SENTINEL);
     db.close().await;
     assert!(!sqlite_file_is_plaintext(&path).expect("header"));
     assert!(!on_disk(&path, SENTINEL));
+
+    let again = Database::open_sqlite_path_keyed(
+        &path,
+        &PoolConfig::default(),
+        SymmetricKey::from_bytes(DAEMON_KEY),
+    )
+    .await
+    .expect("a second keyed open");
+    assert_eq!(read_sentinel(&again).await, SENTINEL);
+    again.close().await;
+    assert!(
+        Database::open_sqlite_path(&path, &PoolConfig::default()).await.is_err(),
+        "an unkeyed open of the encrypted file fails"
+    );
+    assert!(
+        Database::open_sqlite_path_keyed(
+            &path,
+            &PoolConfig::default(),
+            SymmetricKey::from_bytes([0x34; 32])
+        )
+        .await
+        .is_err(),
+        "a wrong key fails"
+    );
 }
 
 /// Keying `daemon.sqlite` does not declare the process the history-key

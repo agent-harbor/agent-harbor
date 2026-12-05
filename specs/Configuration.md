@@ -340,6 +340,24 @@ installation that configures one account needs. `AH_MANAGED_CONFIG` is for a
 tool that cannot write there (Home Manager), which sets it both in the
 session environment and in the daemon's service environment.
 
+#### Host layers under a test run
+
+The system file and the per-account managed file are the **host's**: on a
+fleet host its deployment writes them, and they declare the production
+server with the daemon's API key. Neither `AH_HOME` nor `HOME` moves them. So
+under a test run (`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a
+non-empty `AH_TEST_SUITE_RUN_ID`) the loader does not read the machine's
+real system file, nor the managed file derived from it
+(`config_core::paths::host_layers_withheld`). A test that wants a host layer
+points the system file into a temporary tree (the per-account managed path
+follows it) or names its managed file with `AH_MANAGED_CONFIG`, which is
+honoured as always. The test suite also points `AH_MANAGED_CONFIG` at a file
+that does not exist; this rule is what holds when a test scrubs `AH_*` from
+the `ah` it starts, since a scrub keeps `NEXTEST`. On 2026-12-03 test daemons
+that had lost the suite's variable that way signed in to the production hub
+with the host's API key and asked it to enroll the host's device
+(`issues/2026-12-03-test-daemons-signed-in-to-the-production-hub-through-the-hosts-managed-config-security.org`).
+
 ### Configuration Layers and Precedence
 
 Configuration values are resolved from multiple sources. Every source is a
@@ -711,6 +729,21 @@ on-demand-accounts` — honoured only from trusted scopes. A repository
     key is a ladder from `open` (the default) to `ask`: any scope may turn the
     confirmation on, and none can turn off a stricter value
     ([Intents.md § Open a session popup](Intents.md#open-a-session-popup)).
+  - the security-critical `[agent-config]` values — `agent-config.hooks`,
+    `agent-config.permissions` (`allow`, `ask`, `deny`, `approval-mode`,
+    `strict`), `agent-config.env`, `agent-config.mcp-servers.<name>.command` and
+    `.url`, `agent-config.commands.<name>.prompt` when it uses `!{…}`,
+    `agent-config.agent-sandbox` (monotonic), `agent-config.lsp.servers.<name>`,
+    `agent-config.{shell,tool-environment,additional-directories,dangerous-command-guard}`,
+    the agent-specific keys
+    [Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md) marks SC,
+    every `agent-config.agents.<agent>.native` leaf, and each of these in its
+    per-agent form `agent-config.agents.<agent>.<key>`. A
+    repository or workspace layer may add `deny` and `ask` rules, choose a
+    stricter mode and turn `strict` on freely; its other values of these keys
+    need the user's consent, recorded in the store `branch.post-create` uses,
+    and under a third-party grant they are refused
+    ([Shared Agent Configuration § Security](Shared-Agent-Configuration/README.md#security)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -901,7 +934,33 @@ files. A key whose purpose is a per-process override declares
 `process-input = admitted` and names the variable or flag
 (`daemon.idle-timeout-secs` and `ah server start --idle-timeout`;
 `llm-proxy.allow-plain-http` for `ah server start`). Each such admission is
-listed in the key's section.
+listed in the key's section. Decided (open question 2): a `host` key reads
+the environment or command line only if its declaration admits them, and
+`daemon.idle-timeout-secs` and `llm-proxy.allow-plain-http` are declared so,
+keeping what works today. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+
+**Daemon-wide keys a task may narrow (`host-narrowable`).** Decided (open
+question 3): a fourth scope for a key whose value the daemon holds for the
+host but which a workspace or repository may restrict for its own tasks.
+_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ As decided:
+
+- The host value, resolved from the `host` layers, is the ceiling.
+- A workspace or repository layer, resolved for the task as a `task` key is,
+  may move the value only in the narrowing direction the key declares (for
+  example: turn a probe off; add entries to an exclusion list); a value that
+  would widen it is refused and reported like a scope refusal.
+- The user sees one key name. `ah config --explain-security` shows the host
+  ceiling and the narrowed value for the task or directory it explains.
+
+Details below are approval: pending. The narrowing direction is the key's
+existing lattice where it has one (boolean `false` wins; a list is a union
+for exclusions, an intersection for allow-lists); a key without a lattice
+cannot be `host-narrowable`. The daemon applies the narrowed value for the
+work it does for that task's workspace or repository (the probe of that
+repository, the fetch of that workspace's remotes) and the ceiling for
+everything else. First candidates: the account limits probe's `enabled`,
+`repository-fetcher.exclude`, and `[inbox] default-priority` (whose
+narrowing direction CKS-M1 states).
 
 #### The declaration (proposed)
 
@@ -1053,22 +1112,28 @@ number of keys refused from it by scope.
 
 1. **Database organization and team layers for `host` keys.** They are
    administratively authored, not workspace settings, but which organization
-   applies depends on the task, and a server serves several. Proposed:
+   applies depends on the task, and a server serves several. Option A:
    refused for `host` keys (RSF-M1 amendment 27's rule), with an organization
    that wants to set a device-wide key doing so through the managed file its
-   deployment tool writes. Alternative: admitted on a device daemon signed in
-   to exactly one organization.
-2. **The daemon's environment and command line.** Proposed: not admitted
-   unless declared. Today the existing rules disagree: `daemon.idle-timeout-secs`
-   and `llm-proxy.allow-plain-http` admit the environment, and
-   `[repository-fetcher]` ignores it.
-3. **Keys with a daemon default that a workspace or task may narrow.** The
+   deployment tool writes. Option B: admitted on a device daemon signed in
+   to exactly one organization. The operator chose neither (2026-12-04) and
+   asked: "perhaps we can introduce some scoping of the configuration value
+   itself?" Option C, drafted below in
+   [Organization-scoped values](#organization-scoped-values-option-c-for-open-question-1), approval: pending.
+2. **The daemon's environment and command line.** Decided: not admitted
+   unless declared ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+   The existing rules disagreed: `daemon.idle-timeout-secs` and
+   `llm-proxy.allow-plain-http` admitted the environment (now declared so),
+   and `[repository-fetcher]` ignores it.
+3. **Keys with a daemon default that a workspace or task may narrow.**
+   Decided: the fourth scope, `host-narrowable`
+   ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ The cases that raised it: The
    account limits probe's `enabled` "may be turned off by a repository", but
    the scheduler is daemon-wide and no repository is in its resolution.
    `[inbox] default-priority` sets a session's priority per task, while the
    daemon orders the inbox from host configuration. A workspace may want its
    own remotes left out of background fetching, while
-   `repository-fetcher.exclude` is `host`. Options: a
+   `repository-fetcher.exclude` is `host`. The options were a
    fourth scope (`host`, narrowable per task, combined by the key's lattice),
    or declaring such keys as two keys.
 4. **`invocation` as its own scope** or a case of `task` (the foreground
@@ -1089,6 +1154,52 @@ number of keys refused from it by scope.
 7. **Reporting for one task.** Whether `ah config --explain-security` needs a
    `--session <id>` form that explains the resolution a running task used, as
    opposed to the one the current directory would get.
+
+#### Organization-scoped values (option C for open question 1)
+
+> **Status:** approval: pending. Drafted 2026-12-04 from the operator's
+> question on open question 1: "perhaps we can introduce some scoping of the
+> configuration value itself?"
+
+A `host` or `host-narrowable` key whose declaration says `org-scoped` may hold,
+besides its unscoped value, values scoped to an organization and to a team
+within it. One daemon then holds per-organization values and applies, for each
+piece of work, the value of the organization (and team) the work is for:
+
+- **Where scoped values come from.** The database organization and team
+  layers, which open question 1 asked about, are admitted for an
+  `org-scoped` key as values scoped to their own organization or team, never
+  as unscoped values. The system, managed and user files may also hold scoped
+  values, in a table naming the organization (and team) by its identifier. An
+  unscoped value comes only from the layers the key's scope already admits.
+- **Which value applies.** Work for a task or session uses the value scoped
+  to its organization and team, then its organization's, then the unscoped
+  value; pins and the monotonic policy floor apply within each scope as they
+  do today, and a scoped value never relaxes a pin or floor of the unscoped
+  layers. A daemon operation done for one organization (a fetch of a
+  repository only that organization's tasks use, that organization's account
+  limits probe) uses that organization's value.
+- **Work with no organization.** A task outside any organization, and daemon
+  work that is for no single organization (idle shutdown, enrollment, a fetch
+  of a repository tasks of several organizations share), use the unscoped
+  value. Where such work serves several organizations and the key is
+  security-critical, the daemon uses the most restrictive of those
+  organizations' values and the unscoped value, by the key's lattice.
+- **Keys that are not `org-scoped`.** A daemon-wide key whose behaviour has no
+  organization (`daemon.idle-timeout-secs`, `daemon.autostart`,
+  `user-config-location`, the enrollment keys) is not `org-scoped`. A scoped
+  value of such a key is refused and reported like a scope refusal.
+- **A hosted server.** The organization is the request's signed tenant. Its
+  scoped values come from that organization's database layers, the unscoped
+  value from the server's host files. A tenant's scoped value affects only
+  work for that tenant; keys that set the server's process-wide behaviour are
+  not `org-scoped`, so no tenant can change them.
+- **Reporting.** `ah config --explain-security` shows, for an `org-scoped` key,
+  the unscoped value and each organization's (and team's) scoped value the
+  daemon holds, with the layer each came from, and names which one the
+  explained task or directory uses. `--org <id>` restricts the report to one
+  organization's resolution. On a hosted server the report shows an
+  organization's scoped values only to that organization's administrators.
 
 ### Non-overridable pins (generalized)
 
@@ -1456,6 +1567,7 @@ Examples:
 - `network.quic-handshake-timeout`: duration (default `15s`) — how long an executor's QUIC handshake to its fleet endpoint may go unanswered before the attempt fails, is logged as `executor_handshake_timed_out` and is retried with the reconnect back-off ([Fleet-Observability.md FOBS-AREQ12](Fleet-Observability.md#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends)). Read by the enrollment daemon and the per-user daemon from the host's own layers (system, user, environment), never a workspace's, once when the daemon builds its connection pool, so changing it takes a daemon restart. A value that is not a positive duration is logged as an error and the default kept; one above `1h` is logged and capped at `1h`, well under the transport's six-hour idle timeout. The whole dial (loading the identity, redeeming a bootstrap token, resolving the address, then the handshake) is allowed 15 s more than this bound and at least 30 s, so an unanswered handshake usually fails at its own bound; a dial whose earlier steps are slow can still reach the dial's bound first. A bound above 45 s makes the dial's bound longer than the reconnect back-off's 60 s cap, so retries come at the timeout's pace. The per-hub override of FOBS-AREQ12 is not implemented: the daemon dials the hubs of `enrollments.toml`, which no `[servers.<name>]` entry names.
 - `cloud.public-address`: string (a host name or IP address; default: unset) — the address cloud guests reach this server at. An `aws-ec2` launch derives its guest's server and fleet URLs from the daemon's own URLs with their host replaced by this address (scheme and ports kept), and is refused, naming this key, when it is unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#guest-callbacks-and-the-server-tls-pin)). A value with a scheme, port or path, or a loopback, unspecified or link-local address, is logged and treated as unset. Read from the host's own layers (system, user, environment), never a workspace's, at every launch. `AH_CLOUD_PUBLIC_ADDRESS` overrides it for the daemon process.
 - `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string), `security-group-ids` (array of strings), `key-name` (string), `iam-instance-profile` (string, a name or an ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean), `associate-public-ip` (boolean) and `plain-base-ah-binary` (string, an absolute path: the static Linux `ah` a session launched on the plain base image is given over SSH, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3); not a `RunInstances` parameter, and a session on the plain base image is refused before any EC2 request without it). A launch's own options override them field by field. An unknown key or a value of the wrong type fails the adapter's construction with the key named. Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built.
+- `cloud.aws.limits`: table — the limits `ah` enforces itself on AWS launches ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), AWC-AREQ5 L5): `max-deadline` (a positive whole number of seconds, or a string such as `"4h"`, `"90m"` or `"3600s"`; default 4 hours), the longest deadline a session may request, counted from the request. Through a minted session, a session's lifetime deadline later than this is clamped to the request time plus this value (logged), a launch with none takes that value, and only an explicitly requested later deadline is refused before any AWS call. `instances` (a positive whole number; default 4) and `vcpus` (a positive whole number; default 8): the most `ah:managed` instances, and the most vCPUs among them, the account may hold at once. Through a minted session, before its `RunInstances` a launch counts the account's `ah:managed` instances that are `pending`, `running` or `stopping` (from the account, whatever run launched them) and their instance types' vCPUs, and is refused, naming the limit, the current count and the request, when one more instance would pass `instances` or the requested type's vCPUs would take the total past `vcpus`; reaching a limit exactly is allowed ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), "The instance and vCPU limits"). An unknown key or a malformed value fails the adapter's construction with the key named. Read from the host's own layers, like `cloud.aws`.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
@@ -1630,6 +1742,7 @@ exclude = ["~/scratch", "~/.claude/projects/*-private-*/**"]
 concurrency = 2                        # default; 1 to 16
 max-upload-bytes-per-second = 4194304  # default (4 MiB/s); 0 is unlimited
 low-priority = true                    # default
+conversion-time-limit-secs = 600       # default; 0: no limit
 ```
 
 - `upload`: `false` makes `ah session import --upload` upload nothing and
@@ -1647,6 +1760,12 @@ low-priority = true                    # default
 - `max-upload-bytes-per-second`: the rate limit, shared by every session of
   the run, over the bytes of the recording frames sent; one second's worth
   may go at once.
+- `conversion-time-limit-secs`: the longest one session's conversion may
+  take, in seconds; default 600, 0 for no limit. A session still converting
+  then is reported `unconvertible`, and later runs retry it once before they
+  skip it until its file changes
+  ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+  "Limits").
 - `low-priority`: run the import at the idle IO scheduling class and nice 10
   on Linux, throttled disk IO and nice 10 on macOS, and the background
   processing mode on Windows, so it does not starve the agents running on
@@ -2009,6 +2128,58 @@ as `extensions`, and `ah config` warns of each one, naming the file and the
 key and saying to rename it; an entry that sets both keys is a fault of its
 layer. The old key is read for one release
 (`issues/2026-11-28-drop-the-retired-extras-key-of-a-role-after-one-release.org`).
+
+### `[agent-config]` Section
+
+`[agent-config]` declares, once, the configuration that the third-party agents
+Agent Harbor launches share: slash commands, instructions and scoped rules,
+skills, MCP servers, subagents, lifecycle hooks, permission rules and the
+approval mode, model and reasoning effort, the session environment, context
+exclusion, telemetry, auto-memory, commit attribution and terminal
+presentation, the agent's own sandbox, language servers, and the session
+behaviour and tool settings two or more agents share. Every shared key also has
+a per-agent form under `agent-config.agents.<agent>`, which beats the shared
+value for that agent; a concept of one agent only, and any native setting, is
+set there too
+([Agent-Specific.md](Shared-Agent-Configuration/Agent-Specific.md)). Which
+value works in which agent version is the configuration facet of the
+[Agent Capability Model](Agent-Capability-Model.md#configuration-facet). At launch the effective values are translated into each agent's
+native form. The design, every key and its merge rule are in
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md) (concept
+index there); this section does not restate them.
+
+```toml
+[agent-config.commands.review]
+description = "Review a file for correctness bugs"
+arguments = ["file", "focus"]
+prompt = "Review $file for correctness bugs. Focus on: $focus."
+```
+
+- **Scope.** Every key is task-scoped
+  ([Key scopes](#key-scopes-daemon-wide-and-task-scoped-keys)).
+- **Merge.** The section has its own merge, applied over every layer by
+  `ah_config_types::agent_config::resolve_agent_config` rather than by the
+  generic deep merge: named items are replaced whole by a higher layer's
+  definition and removed by `enabled = false`, some lists accumulate, and
+  permissions are monotonic
+  ([The model](Shared-Agent-Configuration/README.md#the-model)).
+- **Validation.** Names, prompt-template placeholders, permission-rule syntax,
+  neutral tool names and the enums are checked when a layer loads; a fault
+  names its key, and the layer is reported as
+  [a layer that does not load](#a-layer-that-does-not-load).
+- **Security.** Hooks, permissions, `env`, an MCP server's `command` and `url`,
+  a command template using `!{…}`, the agent's own sandbox, language servers,
+  `shell`, `tool-environment`, `additional-directories`,
+  `dangerous-command-guard`, the agent-specific keys marked SC and every
+  `native` leaf are security-critical, in shared and per-agent form (listed
+  [below](#security-critical-keys-and-the-monotonic-policy-floor)). A
+  repository or workspace layer's value of one needs the user's consent, as a
+  [`branch.post-create`](#branch-section) hook does
+  ([Security](Shared-Agent-Configuration/README.md#security)).
+  `ah config <key> --explain` names the layer each item came from, and
+  `ah config --explain-security` lists every such value and its consent state.
+- **CLI.** [`ah agent-config preview`](CLI/agent-config.md) and
+  `ah <agent> --show-agent-config` show what a launch delivers.
 
 ### `[manager]` Section
 
@@ -2478,6 +2649,59 @@ example `upgrades.agents.grok.policy:`) and names the policies it accepts. A
 value of another type (`wait-for-background = 0`, not `"0"`), or an unknown
 key, fails the section. An agent name under `[upgrades.agents]` is not
 checked: a misspelled one applies to no agent.
+
+### `[supervision]` Section
+
+Agent Session Supervision's launch and runner keys
+([Agent-Session-Supervision.md §3.2 and §3.3](Agent-Session-Supervision.md#33-runner-heartbeats-and-lifecycle-reports);
+operator decision 2026-11-26: every knob of §3.3 is a configuration key).
+Each key declares its scope, as the per-key scopes require (CKS-AREQ2; the
+`host`, `task` and `invocation` scopes of "Key scopes: daemon-wide and
+task-scoped keys", proposed on 2026-11-24 and not yet merged into this
+document's branch).
+
+```toml
+[supervision]
+launch = false                    # ah <agent> --supervised
+report-spool = false
+report-spool-max-bytes = 65536
+report-spool-dir = "/run/user/1000/ah/spool"   # default: beside the runner manifest
+heartbeat-interval = "5s"
+stale-after = "15s"               # default: three heartbeat intervals
+report-spool-retention = "7d"
+```
+
+| Key                                  | Type, default             | Scope  | Flag                               | What it does                                                                                                                                                                                                           |
+| ------------------------------------ | ------------------------- | ------ | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `supervision.launch`                 | boolean, `false`          | `task` | `--supervised` (`ah <agent>`)      | Launch a direct launcher's session through the daemon's supervised launch (§3.2) and view it. Read from the launch's own resolution (its working directory's layers); Linux only until M4m and M4w, refused elsewhere. |
+| `supervision.report-spool`           | boolean, `false`          | `host` | runner: `--report-spool`           | Whether a runner spools its reports to disk while no daemon takes them.                                                                                                                                                |
+| `supervision.report-spool-max-bytes` | integer, `65536`          | `host` | runner: `--report-spool-max-bytes` | The spool's cap, 4096 to 16777216 bytes. One report is always kept.                                                                                                                                                    |
+| `supervision.report-spool-dir`       | absolute path, unset      | `host` | runner: `--report-spool-dir`       | Where spool files live; unset, beside the runner manifest. A relative path is refused.                                                                                                                                 |
+| `supervision.heartbeat-interval`     | duration, `5s`            | `host` | runner: `--heartbeat-interval`     | How often a runner sends a heartbeat, 1 s to 30 s, whole seconds.                                                                                                                                                      |
+| `supervision.stale-after`            | duration, three intervals | `host` | none                               | When a runner with no stored heartbeat is stale: at least two intervals and under 120 s, inside the salvage window. Staleness never proves a runner gone.                                                              |
+| `supervision.report-spool-retention` | duration, `7d`            | `host` | none                               | How old an undelivered spool of a terminal session must be before rehydration removes it, 1 h to 365 d (manager decision 2026-11-26, not yet seen by the operator).                                                    |
+
+The `host` keys are read by the daemon, once, when it starts, from the host's
+own layers (system, managed and user files), never a workspace, repository or
+database layer; a change takes effect at the next daemon start. They admit no
+process input of their own: the runner flags in the table are how the daemon
+hands a runner the values it resolved, not a way to set them, and the runner
+reads nothing else (no environment variable configures a runner). The host
+loader the daemon uses today (`load_host_config`) still merges the
+environment layer for every key it reads (`AH_SUPERVISION_*` here), as for
+`daemon.idle-timeout-secs`; refusing it for `host` keys is the scope
+enforcement CKS-M1 builds. A value that is malformed or out of bounds is
+logged by key and its default kept. The execution epoch a runner reports is
+not a key: the daemon passes it as `ah agent record --execution-epoch`, from
+the launch fence it consumed.
+
+`supervision.launch` is `task`-scoped: a workspace may turn it on for its
+own launches. It changes how a launch is started, not what it may do: the
+supervised launch runs under the same admission as `POST /api/v1/tasks`.
+
+The section is not in the configuration schema's root (like `[daemon]` and
+`[network]`), so its readers validate it: `ah_session_supervision::runner_settings`
+for the `host` keys and `ah_cli::supervised_cli_launch` for `launch`.
 
 ### `[notifications]` Section
 
@@ -3638,14 +3862,16 @@ The remote LLM API proxy agent launches route through
 `LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
 Any configuration layer may set it.
 
-| Key                          | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
-| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| `llm-proxy.url`              | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
-| `llm-proxy.server`           | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
-| `llm-proxy.ca-sha256`        | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
-| `llm-proxy.allow-plain-http` | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
-| `llm-proxy.direct-agents`    | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
-| `llm-proxy.unserved-agents`  | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
+| Key                              | Type             | Purpose                                                                                                                                                                                                                                                         | Default                        |
+| -------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`                  | string           | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.                                                                  | none (remote mode off)         |
+| `llm-proxy.server`               | string           | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands.                                                             | the server `ah login` resolves |
+| `llm-proxy.ca-sha256`            | string           | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                                                                            | none                           |
+| `llm-proxy.allow-plain-http`     | boolean          | Allow requesting a device or service proxy token from a server whose URL is plain `http://` to a non-loopback host. Only for a network that protects the traffic itself (an encrypted overlay): the issue response carries the token.                           | `false`                        |
+| `llm-proxy.persist-usage`        | boolean          | For a hub `ah server start` runs: the server key of the same name ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)). A device's launches ignore it.                                                                                                 | `false`                        |
+| `llm-proxy.usage-retention-days` | integer (≥ 1)    | For a hub `ah server start` runs: the server key of the same name. A device's launches ignore it.                                                                                                                                                               | `30`                           |
+| `llm-proxy.direct-agents`        | array of strings | Agents (names as `--agent` takes them, e.g. `agy`, `cursor-cli`) that launch directly, with the device's own login, even when remote mode is on. Each such launch prints one line on stderr. An unknown name fails the configuration.                           | `[]`                           |
+| `llm-proxy.unserved-agents`      | string           | `"fail"` or `"direct"`: what a remote-mode launch without `--account` does when the proxy answers `remote_proxy_no_account` (the proxy host has no account for the agent). `"direct"` launches it directly, with a line on stderr; no other refusal falls back. | `"fail"`                       |
 
 ```toml
 [llm-proxy]
@@ -3681,6 +3907,11 @@ server = "home"
 service-token mint` and launches, whether or not remote mode is on; setting only this key
   does not turn remote mode on. On a host that runs `ah server start`, the server reads the
   same key as its own ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
+- `llm-proxy.persist-usage` and `llm-proxy.usage-retention-days` are read only by a server
+  `ah server start` runs, from the layers it takes `allow-plain-http` from; a value another
+  layer sets is ignored with a warning. In the environment they are
+  `AH_LLM_PROXY_PERSIST_USAGE` and `AH_LLM_PROXY_USAGE_RETENTION_DAYS`
+  ([Mapping Rules](#mapping-rules-flags--config--envjson)).
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
   [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
@@ -3709,13 +3940,17 @@ from its own configuration:
 Both servers apply the section through one method (`ServerConfig::apply_llm_proxy_section`),
 so they read the same keys. The configuration is read once, at start.
 
-| Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
-| ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `llm-proxy.allow-plain-http` | boolean | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself. | `false` |
+| Key                              | Type          | Purpose                                                                                                                                                                                                                                                                                                                    | Default |
+| -------------------------------- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `llm-proxy.allow-plain-http`     | boolean       | Issue device and service proxy tokens to requests that reached the server over plain HTTP from another host (otherwise `403 llm_proxy_plain_http_refused`). Only for a network that protects the traffic itself.                                                                                                           | `false` |
+| `llm-proxy.persist-usage`        | boolean       | Commit each usage record the remote proxy posts as a database row before answering the post, so a hub restart, or a session no recorder reads, loses none ([LLM-Request-Capture.md LRC-AREQ7](LLM-Request-Capture.md#lrc-areq7)). Off, the records are kept in memory only, as before. A highly available hub needs it on. | `false` |
+| `llm-proxy.usage-retention-days` | integer (≥ 1) | With `persist-usage` on, how many days a stored usage record is kept after it was written; a session's records also go with the session.                                                                                                                                                                                   | `30`    |
 
 ```toml
 [llm-proxy]
 allow-plain-http = true   # the hub is reached over an encrypted overlay only
+persist-usage = true      # keep the proxy's usage records across a hub restart
+# usage-retention-days = 30
 ```
 
 ### `[experimental]` Section
@@ -4174,18 +4409,27 @@ behaviour is specified in
 `provider`, every captcha goes to the person. Only the user's, the
 organization's, the system's, the environment's and the command line's layers
 may set it; a repository or workspace layer's section is ignored and
-reported. A later layer's section replaces an earlier one as a whole.
+reported. A later layer's section replaces an earlier one as a whole, except
+the caps, which are read from their own layers whichever section is in effect:
+`monthly-cap-minor` in the organization's layer is the organization's cap and
+in the user's layer the user's own cap, and `monthly-cap-per-user-minor`,
+which only the organization's layer sets, caps each member of the
+organization. The server checks each cap on its own
+([Browser-Command.md §"Solving a captcha"](Browser-Automation/Browser-Command.md#solving-a-captcha),
+step 5). A cap in any other layer, and a per-member cap outside the
+organization's layer, is ignored and reported.
 
-| Key                                       | Type    | Purpose                                                                                                 | Default |
-| ----------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------- | ------- |
-| `captcha-solver.provider`                 | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger        | none    |
-| `captcha-solver.adapter`                  | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                       | none    |
-| `captcha-solver.url`                      | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment | none    |
-| `captcha-solver.credential`               | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value               | none    |
-| `captcha-solver.currency`                 | string  | ISO 4217 currency of the cap and of the costs the provider reports                                      | none    |
-| `captcha-solver.monthly-cap-minor`        | integer | The most spent per calendar month (UTC), in minor units; required                                       | none    |
-| `captcha-solver.max-cost-per-solve-minor` | integer | Reserved against the cap before each solve, from 1 to the cap; required                                 | none    |
-| `captcha-solver.timeout-secs`             | integer | How long one solve may take (1 to 600)                                                                  | 120     |
+| Key                                         | Type    | Purpose                                                                                                             | Default |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------- | ------- |
+| `captcha-solver.provider`                   | string  | The provider's name (letters, digits, `-`, `_`, `.`); names it in the audit and the spend ledger                    | none    |
+| `captcha-solver.adapter`                    | enum    | `http`, the generic HTTP wire format (the only adapter); required with `provider`                                   | none    |
+| `captcha-solver.url`                        | string  | The solve endpoint: `https://`, or `http://` to a loopback host only; no credentials, query or fragment             | none    |
+| `captcha-solver.credential`                 | string  | `vault:<name>`, a vault service credential sent as `Authorization: Bearer`; never a value                           | none    |
+| `captcha-solver.currency`                   | string  | ISO 4217 currency of the cap and of the costs the provider reports                                                  | none    |
+| `captcha-solver.monthly-cap-minor`          | integer | The most spent per calendar month (UTC), in minor units: the organization's or the user's cap, by layer             | none    |
+| `captcha-solver.monthly-cap-per-user-minor` | integer | The most each member of the organization spends per calendar month (UTC), in minor units; organization's layer only | none    |
+| `captcha-solver.max-cost-per-solve-minor`   | integer | Reserved against each cap before each solve, from 1 to the smallest cap; required                                   | none    |
+| `captcha-solver.timeout-secs`               | integer | How long one solve may take (1 to 600)                                                                              | 120     |
 
 ```toml
 [captcha-solver]
@@ -4198,7 +4442,7 @@ monthly-cap-minor = 2000
 max-cost-per-solve-minor = 300
 ```
 
-A configured provider with a missing cap, a reservation above the cap, a URL
+A configured provider with no cap in any layer, a reservation above a cap, a URL
 that is not allowed or a credential that is not a vault reference is an error
 (the captcha then goes to the person), never a provider without a cap.
 
@@ -4585,10 +4829,13 @@ connectors bring their own `shield_patterns` (financial identifiers, contact and
 signatory PII). The launch passes their union to the session's LLM proxy as
 `--shield-department-pattern <name>` flags, separate from the `patterns` backstop
 toggle; with any of them the proxy shields in `strict` mode even when `mode` is
-`off`, and a launch whose LLM traffic would not pass through the proxy is refused,
-which today includes every task the REST server launches and every launch on a
-remote executor (`--sandbox-type devcontainer` or `vm`), since neither carries the
-patterns to a proxy
+`off`, and a launch whose LLM traffic would not pass through the proxy is refused.
+Every launch path derives the patterns from the session's own Extension selection
+and hands them to the session's proxy: the local launch and a task the REST server
+launches itself do so; as of 2026-11-30 a task an image starting point hands off,
+a launch on a remote executor (`--sandbox-type devcontainer` or `vm`) and a role's
+Extension set refuse such connectors instead, until their hand-off delivers the
+selection
 (see [Department-SaaS-Connectors](Department-SaaS-Connectors.md#where-the-patterns-run-the-sessions-llm-proxy)).
 Separately, a session under a third-party grant (`third_party_no_store`) whose
 connectors declare credentials is refused on every launch path, whatever the
@@ -5088,6 +5335,13 @@ approval-inputs = [
 ### Sandbox Configuration
 
 Control Linux local sandboxing behavior and resource limits. These options apply to `ah sandbox` commands.
+
+Every sandbox setting follows the approved sandbox principles: tool
+neutrality, under which integrations that change behaviour (a resource
+governor, for example) are opt‑in, configured through generic settings with
+presets for well‑known systems; and the principle that the sandbox never
+blocks development progress
+([Agent Harbor Sandboxing Strategies § Principles](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#principles)).
 
 TOML keys (top-level section):
 

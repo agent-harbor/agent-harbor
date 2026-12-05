@@ -157,3 +157,24 @@ shows the dialog in bypass mode. Pressing Enter on the focused `Yes` ran the
 command. The only edit is the working-directory path in the banner, shortened.
 `claude_2_1_322_permission_prompt` in `../agent_question_tui.rs` asserts the
 recognizer reads it as a permission gate with options `Yes` and `No`.
+
+## Claude Code's multi-select question
+
+`claude_2_1_322_multi_select.screen` and
+`claude_2_1_322_multi_select_review.screen` are captures (`tmux capture-pane`)
+of Claude Code 2.1.322 answering an `AskUserQuestion` with `multiSelect: true`
+scripted by the LLM API Proxy test server: the picker as it opens (checkbox
+rows, `Enter to select`, the unnumbered `Submit` row), and the review step that
+`Submit` opens. Space or Enter ticks the focused box; Enter on `Submit` opens
+the review, whose focused `1. Submit answers` submits on Enter. The rules are
+shortened to the 80-column frame and the working directory is left out.
+The recognizer test that reads them
+(`claude_2_1_322_multi_select_and_its_review_step`) lands with ux-running-items
+995515ae5f; until then no Rust test reads these three screens. The WebUI's
+captured-prompt stand-in (webui/app/src/stand-ins/agent-prompts.ts) reads
+`claude_2_1_322_multi_select.screen` and `claude_2_1_322_preview.screen`.
+
+`claude_2_1_322_preview.screen` is the same release's picker for options that
+carry a `preview`: the focused option's preview is boxed to the right of the
+option rows (narrowed to the 80-column frame). The labels end where the box
+begins.

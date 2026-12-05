@@ -113,6 +113,8 @@ import type {
   ExecutorSummaryResponse,
   FleetExecutorsResponse,
   FleetServersResponse,
+  SessionSearchParams,
+  SessionSearchResponse,
   ExecutorUsageData,
   ExtensionInfo,
   ExtensionsListResponse,
@@ -386,11 +388,23 @@ import type {
   SessionWatchDetailFrame,
   SessionWatchHandlers,
   SessionWatchLevel,
+  SessionLifecycleCaughtUp,
+  SessionLifecycleEvent,
+  SessionLifecycleFailure,
+  SessionLifecycleHandlers,
+  SessionLifecycleResync,
+  SessionLifecycleSubscription,
   ContextBreakdown,
   ContextBreakdownQuery,
   AccountPickerQuery,
 } from './types.js';
-import { SESSION_WATCH_CHANGE_EVENT, SESSION_WATCH_SNAPSHOT_EVENT } from './types.js';
+import {
+  SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+  SESSION_LIFECYCLE_EVENT,
+  SESSION_LIFECYCLE_RESYNC_EVENT,
+  SESSION_WATCH_CHANGE_EVENT,
+  SESSION_WATCH_SNAPSHOT_EVENT,
+} from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import {
   readVoiceRingLost,
@@ -2070,6 +2084,116 @@ export class ApiClient {
     return eventSource;
   }
 
+  /** The URL of the session lifecycle feed, resuming after `after` when given. */
+  getSessionLifecycleEventsUrl(after?: string): string {
+    const query = after === undefined ? '' : `?after=${encodeURIComponent(after)}`;
+    return this.activeTeamUrl(`${this.baseUrl}/session-lifecycle/events${query}`);
+  }
+
+  /**
+   * Follows the session lifecycle feed with the browser's EventSource
+   * (`GET /api/v1/session-lifecycle/events[?after=<cursor>]`, REST-Service/API.md
+   * § Session Lifecycle Feed), as the other streams of this client do; the
+   * session cookie authenticates it.
+   *
+   * Frames arrive typed: `lifecycle` with its cursor, `resync` (rebuild from
+   * `GET /api/v1/sessions` and keep reading) and `caught_up`. The cursor of the
+   * last frame is kept (`cursor()`).
+   *
+   * On any error the subscription closes and reports it once: the browser's
+   * own retry would resend the URL's `?after=`, which the server prefers to
+   * `Last-Event-ID`, so the caller reopens it with `after: cursor()` on its own
+   * backoff. EventSource does not expose the status of a refused connection,
+   * so one plain request to the same URL reads it (aborted once the headers
+   * arrive): 501 is `unavailable` (the server keeps no journal), another
+   * non-2xx is `refused`, and no answer is `network`. A stream that had opened
+   * and dropped is `closed`.
+   */
+  subscribeSessionLifecycle(
+    handlers: SessionLifecycleHandlers,
+    options: { after?: string } = {},
+  ): SessionLifecycleSubscription {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getSessionLifecycleEventsUrl() outside the browser.',
+      );
+    }
+    const url = this.getSessionLifecycleEventsUrl(options.after);
+    const eventSource = new EventSource(url, { withCredentials: true });
+    let cursor = options.after;
+    let opened = false;
+    let done = false;
+    const parse = <T>(event: MessageEvent<string>): T | null => {
+      try {
+        return JSON.parse(event.data) as T;
+      } catch (error) {
+        console.error(`Failed to parse a session lifecycle ${event.type} frame:`, error);
+        return null;
+      }
+    };
+    eventSource.onopen = () => {
+      if (done) return;
+      opened = true;
+      handlers.onOpen?.();
+    };
+    eventSource.addEventListener(SESSION_LIFECYCLE_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleEvent>(event);
+      if (!frame) return;
+      if (event.lastEventId) cursor = event.lastEventId;
+      handlers.onLifecycle(frame, event.lastEventId);
+    });
+    eventSource.addEventListener(SESSION_LIFECYCLE_RESYNC_EVENT, (event: MessageEvent<string>) => {
+      if (done) return;
+      const frame = parse<SessionLifecycleResync>(event);
+      if (!frame) return;
+      cursor = frame.cursor;
+      handlers.onResync(frame);
+    });
+    eventSource.addEventListener(
+      SESSION_LIFECYCLE_CAUGHT_UP_EVENT,
+      (event: MessageEvent<string>) => {
+        if (done) return;
+        const frame = parse<SessionLifecycleCaughtUp>(event);
+        if (!frame) return;
+        cursor = frame.cursor;
+        handlers.onCaughtUp?.(frame);
+      },
+    );
+    const fail = (failure: SessionLifecycleFailure) => {
+      if (done) return;
+      done = true;
+      handlers.onError(failure);
+    };
+    eventSource.onerror = () => {
+      if (done) return;
+      const neverOpened = !opened && eventSource.readyState === EventSource.CLOSED;
+      eventSource.close();
+      if (!neverOpened) {
+        fail(opened ? { kind: 'closed' } : { kind: 'network' });
+        return;
+      }
+      // Refused before it opened: read the status the browser does not expose.
+      const abort = typeof AbortController === 'undefined' ? undefined : new AbortController();
+      this.fetchUrl(url, abort ? { signal: abort.signal } : {}).then(
+        response => {
+          abort?.abort();
+          if (response.status === 501) fail({ kind: 'unavailable', status: 501 });
+          else if (!response.ok) fail({ kind: 'refused', status: response.status });
+          else fail({ kind: 'network' });
+        },
+        () => fail({ kind: 'network' }),
+      );
+    };
+    return {
+      close: () => {
+        done = true;
+        eventSource.close();
+      },
+      cursor: () => cursor,
+    };
+  }
+
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
   async getAccountLimits(accountId: string): Promise<AccountLimits> {
     return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
@@ -3452,6 +3576,36 @@ export class ApiClient {
    */
   async listFleetServerExecutors(name: string): Promise<FleetExecutorsResponse> {
     return this.request(`/fleet/servers/${encodeURIComponent(name)}/executors`);
+  }
+
+  /**
+   * Lists the executors registered with this server (`GET /api/v1/executors`,
+   * the host registry's view; `crates/ah-rest-server/src/handlers/capabilities.rs`,
+   * `list_executors`). The session search box completes `host:` from their ids.
+   * A caller the server does not entitle to enumerate the fleet gets an error
+   * (403), not an empty list.
+   */
+  async listRegisteredExecutors(): Promise<FleetExecutorsResponse> {
+    return this.request('/executors');
+  }
+
+  /**
+   * Searches the sessions the server holds (`GET /api/v1/search/sessions`,
+   * `specs/Federated-Session-Search.md` §3.3 and §5; milestone FSA5). `q` is
+   * the query text as typed in the session-search language
+   * (`specs/Hub-Synced-Session-Search.md`, HSS2); the server parses it.
+   *
+   * @param params - The query and the hit limit
+   * @param signal - Aborts the request (a newer query supersedes it)
+   */
+  async searchSessions(
+    params: SessionSearchParams,
+    signal?: AbortSignal,
+  ): Promise<SessionSearchResponse> {
+    const searchParams = new URLSearchParams({ q: params.q });
+    if (params.limit !== undefined) searchParams.set('limit', String(params.limit));
+    if (params.agent) searchParams.set('agent', params.agent);
+    return this.request(`/search/sessions?${searchParams.toString()}`, signal ? { signal } : {});
   }
 
   /**
@@ -4943,6 +5097,32 @@ export class ApiClient {
   }
 
   /**
+   * The URL of an answered call's event stream
+   * (`GET /api/v1/voice/calls/{callId}/events`), for an `EventSource`: the
+   * call so far first, then each event as it happens.
+   */
+  voiceCallEventsUrl(callId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/events`;
+  }
+
+  /**
+   * The URL of an answered call's media socket
+   * (`GET /api/v1/voice/calls/{callId}/media?surface=<id>`), for the surface
+   * that answered only. It is an http(s) URL relative to the client's base;
+   * the caller turns it into ws(s) for a `WebSocket`.
+   */
+  voiceCallMediaUrl(callId: string, surfaceId: string): string {
+    return `${this.baseUrl}/voice/calls/${encodeURIComponent(callId)}/media?surface=${encodeURIComponent(surfaceId)}`;
+  }
+
+  /** Hangs up an answered call (`POST /api/v1/voice/calls/{callId}/hangup`, `user_requested`). */
+  async hangUpVoiceCall(callId: string): Promise<void> {
+    await this.request<unknown>(`/voice/calls/${encodeURIComponent(callId)}/hangup`, {
+      method: 'POST',
+    });
+  }
+
+  /**
    * Responds to a ring from `surface`: a call request through its `accept`
    * or `decline` route, an urgent call through `respond`. The first response
    * wins; a later one gets the hub's `409`, which is returned as
@@ -6322,7 +6502,7 @@ export class ApiClient {
    *
    * @returns The effective default set and installed store
    */
-  async listExtras(): Promise<ExtensionsListResponse> {
+  async listExtensions(): Promise<ExtensionsListResponse> {
     return this.request('/extensions');
   }
 
@@ -6486,7 +6666,7 @@ export class ApiClient {
 
   /**
    * Browses the Extensions PUBLISHED in a Marketplace registry — the registry
-   * catalog counterpart to {@link listExtras} (which lists the local store).
+   * catalog counterpart to {@link listExtensions} (which lists the local store).
    *
    * Backed by `GET /api/v1/marketplace/extensions`. Each returned Extension carries its
    * available versions, publisher id, and the latest version's declared
@@ -6522,7 +6702,7 @@ export class ApiClient {
    *
    * @returns The paid Extension SKU catalog
    */
-  async listExtraCatalog(): Promise<ExtensionSku[]> {
+  async listExtensionCatalog(): Promise<ExtensionSku[]> {
     return this.request('/catalog/extras');
   }
 
@@ -6554,7 +6734,7 @@ export class ApiClient {
    * @param sku - The self-serve `extra-*` SKU to purchase
    * @returns Checkout session URL and ID
    */
-  async createExtraCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
+  async createExtensionCheckout(orgId: string, sku: string): Promise<CheckoutSessionResponse> {
     return this.requestWithCookies(
       `/orgs/${encodeURIComponent(orgId)}/extras/${encodeURIComponent(sku)}/checkout`,
       { method: 'POST' },

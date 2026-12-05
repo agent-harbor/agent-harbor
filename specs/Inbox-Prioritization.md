@@ -89,10 +89,14 @@ manager's **draft answer** is shown on the item once it exists
 | Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 | Budget approval required     | paused by budget           | yes           |
+| Security approval            | stopped on the gate        | yes           |
+| AREQ approval                | the Manager waits          | no            |
+| ☐ Interactive command        | a command waits on a TTY   | yes           |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to every
-kind but the async feedback request. The recency boost applies to the same kinds.
+kind but the async feedback request and the AREQ approval. The recency boost applies
+to the same kinds.
 
 A budget approval is a session (or every session of a campaign, or of a higher
 scope) that a hard spend circuit-breaker paused
@@ -106,6 +110,41 @@ happen, the evidence and the expiry, and the person approves it, edits a text
 step and approves it, or rejects it with a reason. Only a person holding the
 request's category decides it, so the Manager never answers one on its own
 authority (`Organizational-Context.md`).
+
+☐ Proposed (2026-12-03, the operator: "under an active manager, I expect that
+pretty much everything will be questions and approvals"; not built): three more
+kinds, so that what a person must decide is in the inbox, not only on the
+session's page.
+
+- **Security approval** (`security_approval`; the inbox lists the requests
+  the server's sudo and domain approval bridges hold, since 2026-12-05, but
+  no broker parks its requests there yet, see
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): a sandbox privilege gate (sudo,
+  [Sandboxing/Sudo-Broker.md](Sandboxing/Sudo-Broker.md)) or an egress gate
+  (a domain, [Sandboxing/Egress-Broker.md](Sandboxing/Egress-Broker.md)) that
+  stopped a command. Today these have their own routes
+  (`/sessions/{id}/sudo-approvals`, `/sessions/{id}/domain-approvals`) and are
+  not inbox items, so a person sees them only on the session's page. The item
+  carries `security {gate: 'sudo'|'egress', requestId, summary}`; it is decided
+  through the gate's own decision route, as on the task page.
+- **AREQ approval** (`areq_approval`; listed since 2026-12-05, on the Manager
+  session behind the proposal, see
+  [REST-Service/API.md § Inbox](REST-Service/API.md#inbox)): an AREQ the Manager proposed that needs a
+  person's approval ([Manager-Agent.md → FM-AREQ40](Manager-Agent.md)), also shown
+  under "Needs your approval" in the changes sidebar. The item carries
+  `areq {key, title}`; approve, reject and reword use `/api/v1/areqs/{key}/…`.
+  It is `normal`, `high` when the session it is listed on is high or urgent. The
+  Manager's session keeps running, so no cache ages.
+- **Interactive command** (`interactive_command`): a command the agent started
+  that waits on a terminal prompt and was handed to a person
+  ([Agent-Anti-Halting.md → AAH-AREQ5](Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+  The item carries `command {id, commandLine, classification, reason,
+lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
+  cache ages.
+
+A plan approval has no flow of its own today (an agent's plan is shown, never
+approved), so it is not an inbox kind; a plan the agent asks to have approved
+reaches the inbox as its blocked question.
 
 ## Session Priority
 
@@ -785,8 +824,9 @@ the operator is typing, never moves for a change the operator did not cause
 inbox.
 
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
-under the header while the operator arrived through Next, with the position
-("2 of 5").
+in the status bar
+([status-bar.md → STAT-22](Design-System/WebUI/status-bar.md#26-inbox-item-explanation-strip))
+while the operator arrived through Next, with the position ("2 of 5").
 
 ## CLI and Streaming
 
@@ -853,6 +893,46 @@ needs reminding.
 the item's question card shows it pre-selected or pre-filled with its rationale,
 confidence, and a **Send draft** button. The explanation line gains
 "draft ready". A draft does not change the item's place in the order.
+
+<a id="manager-composing"></a>
+
+## Manager Composing
+
+_Approved 2026-11-26 by ZK (B35)._ The user must see
+that a Manager is composing an answer for an item, without that blocking
+them from typing their own answer, and has a button to stop the Manager's
+activity. The user's send always claims the item at send time and wins,
+cancelling the Manager's evaluation of it
+([Manager-Agent.md → The user's send wins](Manager-Agent.md#the-users-send-wins)).
+The inbox views show "Manager composing" on the item and offer the stop
+action.
+
+_Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._
+
+- **What the server serves.** An item a Manager is composing an answer for
+  carries `managerComposing` (`{"claimant", "since", "expiresAt"}`) in
+  `GET /api/v1/inbox`: the live claim a Manager holds on it where the item's
+  claims are held
+  ([REST-Service/API.md → Inbox](REST-Service/API.md#inbox)). The inbox
+  stream lists the item under `claims` when a Manager starts or stops
+  composing it, so a view reads the inbox again then
+  ([REST-Service/API.md → The inbox stream](REST-Service/API.md#inbox-stream)).
+  On a daemon's merged inbox, a fleet item carries the value its owning
+  server serves. A direct session's item on the hub carries none: its
+  claims are held at its origin.
+- **The badge.** The item's card (WebUI inbox and session pages, TUI
+  dashboard card) shows "Manager composing" while `managerComposing` is
+  present, beside the explanation line, with how long it has composed
+  (from `since`). The composer stays enabled: typing and sending are never
+  disabled or delayed by it. Sending ends the badge (the server ends the
+  claim).
+- **The stop button.** Beside the badge, "Stop Manager" calls
+  `POST /api/v1/inbox/items/{itemId}/stop-manager`
+  ([REST-Service/API.md → Stop the Manager's activity on an item](REST-Service/API.md#stop-the-managers-activity-on-an-item)).
+  The item stays in the inbox, with the operator, until its wait ends; the
+  Manager does not take it again.
+- The views are not built yet; the request to their owner is
+  `issues/2026-11-28-the-inbox-views-show-no-manager-composing-badge-and-no-stop-button.org`.
 
 ## WebUI Changes
 

@@ -79,3 +79,53 @@
   Next: on bare-001, check where its login shell's =AH_BIN= comes from
   (=env -i HOME=$(mktemp -d) bash -lc 'echo $AH_BIN'=), and rerun the test
   there with and without the fix.
+
+  Checked on bare-001, 2026-12-03: the mechanism cannot fire there either.
+  Its login shell exports =AH_BIN= only from the user's home-manager
+  session variables (=~/.nix-profile/etc/profile.d/hm-session-vars.sh=).
+  A login shell with a fresh =HOME= sets none, with or without =USER= and
+  =LOGNAME=, and the system profile does not set it. The test's task
+  window runs with the fixture's =HOME=, so it never sees the installed
+  =ah=. The login-profile fix stays (it is a real defect for any task
+  window whose =HOME= is the user's), but it does not explain this report.
+
+  The report's failing runs were of the whole file, whose tests run
+  concurrently against their own fixture daemons, not of this test alone.
+  The next evidence is a rerun loop of the whole file.
+
+  Reruns of the whole file on bare-003, 2026-12-03, at =d79352c8bb=
+  through =scripts/run-test-suite.sh=: 8 of 8 runs passed all 29 tests
+  (430–592 s each).
+
+  A second way the report's runs could have tested the installed =ah=,
+  2026-12-03. The e2e crates' =resolve_ah_bin= takes =AH_BIN= first.
+  =scripts/run-test-suite.sh= unsets it, but the report's runs were a
+  plain =cargo nextest run=, which the nextest guard admits with
+  =AH_TEST_RESOURCE_GUARD=1= and which then keeps the shell's =AH_BIN=. On
+  bare-001 that is the installed 0.6.17. Rerun that way on bare-003 with
+  =AH_BIN= set to bare-001's exact build
+  (=/nix/store/855k6na6kfa0lcrj95nsb6m13f59xbsy-agent-harbor-cli-0.6.17/bin/ah=,
+  confirmed in the test logs): 6 of 6 runs of the whole file passed this
+  test, and failed the three =e2e_cli_recorder_wrapped_sandboxed_agent_start_*=
+  tests every time. Those three exist at the report's =fd4eb1ff02f=, and
+  the report names one failure only, so its runs did not test 0.6.17
+  either: this path is ruled out as the cause too.
+
+  The gap is closed anyway: the nextest guard and =dev-bin/cargo='s =cargo test=
+  now refuse a run that kept an installed Agent Harbor's variables
+  (=scripts/lib/ambient-ah-vars.sh=, tested by
+  =scripts/test_ambient_ah_vars_guard.py=). The cause of =normal= is
+  still unknown: 8 of 8 whole-file runs of the build pass on bare-003.
+  Next: the same loop on bare-001, through =scripts/run-test-suite.sh=.
+
+  The loop on bare-001, 2026-12-05, at =agents= =7619c94348=, in a
+  workspace of its own, through =just test-rust-package
+  launcher-commands-e2e --test launcher_session_priority= under
+  =heavy-slot=: 8 of 8 runs passed all 29 tests (317–524 s each). So
+  =normal= does not reproduce on the report's host either: 16 of 16
+  whole-file runs pass across bare-001 and bare-003. What the
+  investigation fixed stays: the task window's login-profile
+  environment (=write_env_launcher_script=) and the test-run guard that
+  refuses an installed =ah='s =AH_BIN=. Proposed: resolve as not
+  reproducible at current =agents=; reopen with the failing run's
+  daemon log if it recurs.

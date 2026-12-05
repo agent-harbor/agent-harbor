@@ -1222,6 +1222,29 @@
       description: A check over =outer-agent.md= (in =specs/tests/verify_iterative_planning_doc_sync.sh=) finds the failed-sub-agent instruction, including that a round with a failed reviewer is not clean. Control: the check fails on the prompt without that paragraph.
       status: pending
 
+** IP-M16: =--iterations auto= ends at the coherence gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IP-M14
+   :END:
+
+   =specs/Iterative-Planning.md= § "Command shape", § "Flags" and § "Exit
+   codes": =auto= generates the plan and then refines it with
+   =ah plan refine --until-converged= until it passes its coherence gate, and
+   exits =5= when refinement stops short of the gate. Today =auto= is
+   =IterationMode::Auto=: the single planning agent reviews and stops when it
+   judges the file clean, and the command exits =0= whenever a milestone file
+   was produced.
+
+*** Deliverables
+    - [ ] =ah plan --iterations auto= (and bare =ah plan=, whose default is =auto=) runs the generation session and then the agentic =ah plan refine --until-converged= campaign on the plan it wrote.
+    - [ ] The command exits =5= when the refinement campaign ends without the gate passing (round cap, failed reviewer, interrupted campaign), and =0= only when the gate passed.
+
+*** Verification
+    - test_name: plan_iterations_auto_exits_nonzero_until_the_coherence_gate_passes
+      description: Drive =ah plan --iterations auto= with a scripted planning agent whose plan leaves one deliverable without a verification, and a scripted refinement that cannot fix it within its round cap. The command exits =5= and =ah plan status= names the uncovered deliverable. Control: the same run whose refinement adds the verification exits =0=.
+      status: pending
+
 * References
 
   Specs and guides governing this implementation:

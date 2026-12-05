@@ -566,7 +566,7 @@ fn resolve_recording_upload_request(
             if recording_upload_route(method, path).is_none() && !session_import_route(method, path)
             {
                 return Err(TenantError::Forbidden(
-                    "a session-import token is accepted only on the import route and the \
+                    "a session-import token is accepted only on the import routes and the \
                      recording routes of the sessions its executor imported"
                         .to_string(),
                 ));
@@ -1719,6 +1719,7 @@ mod tests {
 
         let accepted = [
             (Method::POST, "/api/v1/sessions/import"),
+            (Method::POST, "/api/v1/sessions/import/held"),
             (
                 Method::POST,
                 "/api/v1/sessions/any-session/recording/append",

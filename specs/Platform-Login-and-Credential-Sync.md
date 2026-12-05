@@ -714,12 +714,15 @@ refuses to start when it drifts.
 signed for its scope (`begin_vault_tx`). For an organization token the
 membership guard runs first, inside that transaction: the caller needs an
 **active** membership in an **active** organization, so a removed member's
-unexpired token is refused (`403`). Each audit row is written after the
-request's transaction commits, in a transaction of its own signed for the
-row's organization (the platform's system tenant for a personal-vault event,
-an enforcement gap recorded in
-[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)),
-so a failed audit write is logged without losing the committed vault write. A
+unexpired token is refused (`403`). Each audit row commits with the request's
+transaction
+([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)):
+an organization-vault event's `audit_events` row is inserted inside it, and a
+personal-vault event, whose row belongs to the platform's system tenant (an
+enforcement gap recorded in
+[Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#enforcement-gaps)), is
+inserted there as an audit intent and delivered after the commit. A vault
+write whose audit row or intent cannot be inserted rolls back. A
 replacement of an object is a compare-and-set on the version the request read,
 so a concurrent writer is a `409`, never a silent overwrite. The crate cannot
 depend on `ah-platform-api`, which mounts its router, so it receives the

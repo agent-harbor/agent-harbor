@@ -33,7 +33,14 @@
 //!     ([`crate::plugin_core_services`]); and a `repositories/query` line
 //!     (protocol 1.7, the `repositories.read` capability) is decided against
 //!     that tenant's grants and answered from the repository state fetcher's
-//!     model of its organization only ([`crate::plugin_repositories`]);
+//!     model of its organization only ([`crate::plugin_repositories`]), and
+//!     so is a `repositories/compare` line (protocol 1.8);
+//!   - **pass on the fetcher's change notices** (protocol 1.8): a
+//!     `repositories/changed` notice for a `(tenant, plugin)` is written to
+//!     the running generation only when that generation's `hello` for the
+//!     tenant granted the plugin `repositories.read`; one sent while no
+//!     generation runs, or past a full queue, is dropped (notices are not
+//!     durable);
 //!   - **tell each generation the TUI boxes**: the dashboard's
 //!     `contribution/resize` POSTs are forwarded once the child has said
 //!     `hello`, and right after that handshake the child is first told the last
@@ -74,7 +81,7 @@ use crate::plugin_core_services::{CoreServiceDecision, CoreServiceGrants};
 use crate::plugin_frames::{
     ContributionResizeRecord, ViewerCloseRecord, ViewerLine, ViewerOpenRecord, plugin_frame_hub,
 };
-use crate::plugin_repositories::{RepositoriesDecision, RepositoriesGrants};
+use crate::plugin_repositories::{CompareDecision, RepositoriesDecision, RepositoriesGrants};
 use crate::plugin_sessions::{SessionsDecision, SessionsGrants};
 
 /// Where the supervisor finds the host `serve` entry, its runner, and the plugin
@@ -157,6 +164,22 @@ pub struct PluginHostSupervisor {
     /// writes to the running child's stdin, in order. A line sent while no
     /// child is up waits for the next one.
     outbound_tx: mpsc::UnboundedSender<String>,
+    /// `repositories/changed` notices (protocol 1.8), bounded: written only
+    /// to a running generation that granted the plugin, otherwise dropped.
+    notices_tx: mpsc::Sender<RepositoryNotice>,
+}
+
+/// How many `repositories/changed` notices wait for the supervision loop at
+/// most; one past them is dropped (notices are not durable).
+pub const REPOSITORY_NOTICE_QUEUE: usize = 1024;
+
+/// One `repositories/changed` notice on its way to the host: the line, and
+/// whom it is for (checked against the running generation's grants).
+#[derive(Debug)]
+struct RepositoryNotice {
+    tenant: String,
+    plugin: String,
+    line: String,
 }
 
 impl PluginHostSupervisor {
@@ -175,6 +198,7 @@ impl PluginHostSupervisor {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (reload_tx, reload_rx) = watch::channel(0u64);
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+        let (notices_tx, notices_rx) = mpsc::channel(REPOSITORY_NOTICE_QUEUE);
         let pid_slot = Arc::new(Mutex::new(None));
         let restarts = Arc::new(AtomicUsize::new(0));
         info!(
@@ -186,6 +210,7 @@ impl PluginHostSupervisor {
             shutdown_rx,
             reload_rx,
             outbound_rx,
+            notices_rx,
             pid_slot.clone(),
             restarts.clone(),
         ));
@@ -196,6 +221,28 @@ impl PluginHostSupervisor {
             pid_slot,
             restarts,
             outbound_tx,
+            notices_tx,
+        }
+    }
+
+    /// Pass a `repositories/changed` notice (protocol 1.8) to the running
+    /// host for `tenant`, tagged with it. The supervision loop writes it only
+    /// to a generation whose `hello` for that tenant granted the plugin
+    /// `repositories.read` (the host checks the grant again before a worker
+    /// sees it); with no generation running, or with
+    /// [`REPOSITORY_NOTICE_QUEUE`] notices already waiting, it is dropped.
+    pub fn send_repositories_changed(
+        &self,
+        tenant: &str,
+        params: &ah_plugin_protocol::repositories::RepositoriesChangedParams,
+    ) {
+        let notice = RepositoryNotice {
+            tenant: tenant.to_string(),
+            plugin: params.plugin.clone(),
+            line: crate::plugin_repositories::changed_line(tenant, params),
+        };
+        if let Err(err) = self.notices_tx.try_send(notice) {
+            debug!(error = %err, "plugin-host: a repositories/changed notice was dropped");
         }
     }
 
@@ -426,6 +473,7 @@ async fn supervise(
     mut shutdown_rx: watch::Receiver<bool>,
     mut reload_rx: watch::Receiver<u64>,
     mut outbound_rx: mpsc::UnboundedReceiver<String>,
+    mut notices_rx: mpsc::Receiver<RepositoryNotice>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     restarts: Arc<AtomicUsize>,
 ) {
@@ -455,6 +503,9 @@ async fn supervise(
             }
         };
 
+        // Notices that arrived while no generation ran had no worker to reach:
+        // dropped, not replayed (protocol 1.8; plugins read again on start).
+        while notices_rx.try_recv().is_ok() {}
         let child_pid = child.id();
         if let Some(pid) = child_pid {
             *pid_slot.lock().unwrap() = Some(pid);
@@ -473,11 +524,15 @@ async fn supervise(
         // This generation's answers to its own requests (`sessions/result`),
         // written to its stdin; a generation's answers never reach the next.
         let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<String>();
+        // The `repositories.read` grants of this generation's `hello`s, which
+        // its pump records and the notices below are checked against.
+        let repositories_grants = Arc::new(Mutex::new(RepositoriesGrants::default()));
         let pump = tokio::spawn(pump_stdout_with_replies(
             stdout,
             config.commercial,
             Some(handshake_tx),
             Some(reply_tx),
+            Arc::clone(&repositories_grants),
         ));
         // Drain the child's stderr to tracing so a piped fd never fills / blocks
         // and host diagnostics are visible.
@@ -513,6 +568,19 @@ async fn supervise(
                         let _ = stdin.flush().await;
                     }
                     // On a write error the child is gone; `wait()` fires next.
+                }
+                Some(notice) = notices_rx.recv() => {
+                    // Protocol 1.8: only to a generation that granted the
+                    // plugin `repositories.read` for the tenant.
+                    let granted = repositories_grants
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .allows(&notice.tenant, &notice.plugin);
+                    if granted {
+                        let _ = write_line(&mut stdin, notice.line).await;
+                    } else {
+                        debug!(plugin = %notice.plugin, tenant = %notice.tenant, "plugin-host: repositories/changed for a plugin this generation did not grant; dropped");
+                    }
                 }
                 Some(line) = reply_rx.recv() => {
                     // An answer to one of this child's requests: one NDJSON
@@ -774,7 +842,25 @@ async fn pump_stdout<R>(stdout: R, commercial: bool, handshake: Option<oneshot::
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    pump_stdout_with_replies(stdout, commercial, handshake, None).await;
+    pump_stdout_with_replies(stdout, commercial, handshake, None, Default::default()).await;
+}
+
+/// Answer one host request off the stdout loop: its own task, which waits for
+/// one of `permits` (so a plugin asking in a loop queues instead of fanning
+/// out reads) and sends the line `answer` makes on `replies`.
+fn answer_off_loop<F>(
+    replies: &mpsc::UnboundedSender<String>,
+    permits: &Arc<tokio::sync::Semaphore>,
+    answer: F,
+) where
+    F: std::future::Future<Output = String> + Send + 'static,
+{
+    let (replies, permits) = (replies.clone(), Arc::clone(permits));
+    tokio::spawn(async move {
+        // Never closed: this waits for a permit.
+        let _permit = permits.acquire_owned().await;
+        let _ = replies.send(answer.await);
+    });
 }
 
 /// Read the child's stdout as `pump_stdout` does, and also answer the host's
@@ -790,12 +876,16 @@ where
 /// line (protocol 1.7, the `repositories.read` capability) against the
 /// `repositories.read` grants ([`RepositoriesGrants`]), answered from the
 /// repository state fetcher's model of the tenant's organization
-/// ([`crate::plugin_repositories`]).
+/// ([`crate::plugin_repositories`]), and a `repositories/compare` line
+/// (protocol 1.8) the same way. The `repositories.read` grants are recorded
+/// in `repositories_grants`, which the supervisor also checks a
+/// `repositories/changed` notice against.
 async fn pump_stdout_with_replies<R>(
     stdout: R,
     commercial: bool,
     mut handshake: Option<oneshot::Sender<()>>,
     replies: Option<mpsc::UnboundedSender<String>>,
+    repositories_grants: Arc<Mutex<RepositoriesGrants>>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -811,8 +901,6 @@ async fn pump_stdout_with_replies<R>(
     let mut activity: HashMap<String, Vec<(String, ActivityItem)>> = HashMap::new();
     // The plugins each tenant's `hello` granted `sessions.read` (protocol 1.3).
     let mut sessions_grants = SessionsGrants::default();
-    // The plugins each tenant's `hello` granted `repositories.read` (protocol 1.7).
-    let mut repositories_grants = RepositoriesGrants::default();
     // The consumers each tenant's `hello` declared (protocol 1.6 core providers).
     let mut core_grants = CoreServiceGrants::default();
     let core_calls = std::sync::Arc::new(tokio::sync::Semaphore::new(
@@ -870,7 +958,10 @@ async fn pump_stdout_with_replies<R>(
                     }
                     for tenant in &targets {
                         sessions_grants.record_hello(tenant, &params);
-                        repositories_grants.record_hello(tenant, &params);
+                        repositories_grants
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .record_hello(tenant, &params);
                         core_grants.record_hello(tenant, &params);
                     }
                     let plugins = params
@@ -928,12 +1019,13 @@ async fn pump_stdout_with_replies<R>(
                 let Some(replies) = replies.as_ref() else {
                     continue;
                 };
-                match crate::plugin_repositories::decide(
+                let decision = crate::plugin_repositories::decide(
                     envelope.scope.as_deref(),
                     envelope.tenant.as_deref(),
                     &envelope.params,
-                    &repositories_grants,
-                ) {
+                    &repositories_grants.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+                match decision {
                     RepositoriesDecision::Drop => {}
                     RepositoriesDecision::Refuse { tenant, result } => {
                         debug!(plugin = %result.plugin, "plugin-host: repositories/query refused");
@@ -947,25 +1039,53 @@ async fn pump_stdout_with_replies<R>(
                         org,
                         canonical,
                         query,
-                    } => {
-                        let replies = replies.clone();
-                        let repository_reads = repository_reads.clone();
-                        tokio::spawn(async move {
-                            // Never closed: this waits for a permit.
-                            let _permit = repository_reads.acquire_owned().await;
-                            let result = crate::plugin_repositories::answer(
-                                crate::plugin_repositories::current_plugin_repositories_fetcher(),
-                                &org,
-                                &canonical,
-                                &query,
-                            )
-                            .await;
-                            let _ = replies.send(crate::plugin_repositories::result_line(
-                                Some(&tenant),
-                                &result,
-                            ));
-                        });
+                    } => answer_off_loop(replies, &repository_reads, async move {
+                        let result = crate::plugin_repositories::answer(
+                            crate::plugin_repositories::current_plugin_repositories_fetcher(),
+                            &org,
+                            &canonical,
+                            &query,
+                        )
+                        .await;
+                        crate::plugin_repositories::result_line(Some(&tenant), &result)
+                    }),
+                }
+            }
+            // Protocol 1.8: a plugin compares a base with many heads.
+            ah_plugin_protocol::repositories::REPOSITORIES_COMPARE_METHOD => {
+                let Some(replies) = replies.as_ref() else {
+                    continue;
+                };
+                let decision = crate::plugin_repositories::decide_compare(
+                    envelope.scope.as_deref(),
+                    envelope.tenant.as_deref(),
+                    &envelope.params,
+                    &repositories_grants.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+                match decision {
+                    CompareDecision::Drop => {}
+                    CompareDecision::Refuse { tenant, result } => {
+                        debug!(plugin = %result.plugin, "plugin-host: repositories/compare refused");
+                        let _ = replies.send(crate::plugin_repositories::compare_result_line(
+                            tenant.as_deref(),
+                            &result,
+                        ));
                     }
+                    CompareDecision::Compare {
+                        tenant,
+                        org,
+                        canonical,
+                        request,
+                    } => answer_off_loop(replies, &repository_reads, async move {
+                        let result = crate::plugin_repositories::answer_compare(
+                            crate::plugin_repositories::current_plugin_repositories_fetcher(),
+                            &org,
+                            &canonical,
+                            &request,
+                        )
+                        .await;
+                        crate::plugin_repositories::compare_result_line(Some(&tenant), &result)
+                    }),
                 }
             }
             // Protocol 1.7: a plugin registers interest in a repository its
@@ -974,12 +1094,13 @@ async fn pump_stdout_with_replies<R>(
                 let Some(replies) = replies.as_ref() else {
                     continue;
                 };
-                match crate::plugin_repositories::decide_register(
+                let decision = crate::plugin_repositories::decide_register(
                     envelope.scope.as_deref(),
                     envelope.tenant.as_deref(),
                     &envelope.params,
-                    &repositories_grants,
-                ) {
+                    &repositories_grants.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
+                );
+                match decision {
                     crate::plugin_repositories::RegisterDecision::Drop => {}
                     crate::plugin_repositories::RegisterDecision::Refuse { tenant, result } => {
                         debug!(plugin = %result.plugin, "plugin-host: repositories/register refused");
@@ -994,27 +1115,18 @@ async fn pump_stdout_with_replies<R>(
                         canonical,
                         request,
                         decls,
-                    } => {
-                        let replies = replies.clone();
-                        let repository_reads = repository_reads.clone();
-                        tokio::spawn(async move {
-                            // Never closed: this waits for a permit.
-                            let _permit = repository_reads.acquire_owned().await;
-                            let result = crate::plugin_repositories::register(
-                                crate::plugin_repositories::current_plugin_repositories_service(),
-                                &tenant,
-                                &org,
-                                &canonical,
-                                &request,
-                                &decls,
-                            )
-                            .await;
-                            let _ = replies.send(crate::plugin_repositories::register_result_line(
-                                Some(&tenant),
-                                &result,
-                            ));
-                        });
-                    }
+                    } => answer_off_loop(replies, &repository_reads, async move {
+                        let result = crate::plugin_repositories::register(
+                            crate::plugin_repositories::current_plugin_repositories_service(),
+                            &tenant,
+                            &org,
+                            &canonical,
+                            &request,
+                            &decls,
+                        )
+                        .await;
+                        crate::plugin_repositories::register_result_line(Some(&tenant), &result)
+                    }),
                 }
             }
             // Protocol 1.6: a consumer calls a core provider (`core:github`).
@@ -1094,6 +1206,38 @@ async fn pump_stdout_with_replies<R>(
                             let answer = crate::plugin_intents::answer_viewed(
                                 &tenant, &viewer, &intent, *result,
                             );
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::DeliverSession {
+                            tenant,
+                            session_id,
+                            intent,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_session(
+                                &tenant,
+                                &session_id,
+                                &intent,
+                                *result,
+                            )
+                            .await;
+                            let _ = replies
+                                .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
+                        }
+                        crate::plugin_intents::IntentLine::SwitchAccount {
+                            tenant,
+                            session_id,
+                            account,
+                            result,
+                        } => {
+                            let answer = crate::plugin_intents::answer_switch(
+                                &tenant,
+                                &session_id,
+                                account,
+                                *result,
+                            )
+                            .await;
                             let _ = replies
                                 .send(crate::plugin_intents::result_line(Some(&tenant), &answer));
                         }

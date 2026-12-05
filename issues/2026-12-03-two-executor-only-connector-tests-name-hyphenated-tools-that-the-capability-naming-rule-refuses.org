@@ -1,0 +1,56 @@
+#+TITLE: Two executor-only connector tests name hyphenated connector tools, which the capability-set naming rule now refuses
+
+* Issue
+  :PROPERTIES:
+  :status: fixed in the saas-m7b merge of agents 85b22ecb542 (not yet on agents)
+  :recorded: 2026-12-03
+  :observed_in: agents 85b22ecb542 (clean worktree), `just test-rust-package-focused ah-cli an_executor_only_connector_is_refused_in_a_third_party_no_store_session` and `just test-rust-package-focused ah-rest-server a_third_party_task_with_an_executor_only_connector_is_refused_at_launch`
+  :area: crates/ah-cli/src/agent/extensions_launch.rs (test module), crates/ah-rest-server/tests/task_create_extensions_consume.rs; the rule is in crates/ah-extensions/src/capability_set.rs
+  :END:
+
+* Observed
+
+  ~3b71881ee2c~ ("refuse executor-only connectors under a third-party grant")
+  added two tests whose fixture connector ~ledger-executor~ declares its tools
+  as ~ledger-executor.bills.categorize~ and ~ledger-executor.accounts.delete~.
+  ~102478b2e78~ ("derive capability sets from the connector manifests"), landed
+  beside it the same day, refuses a manifest whose derived tool capability
+  breaks the registry's naming rule. Neither commit touched the other's code,
+  so both landed green, and on ~agents~ the two tests now fail at manifest
+  load:
+
+  #+begin_example
+  refusing to launch: Extension 'ledger-executor' is unresolvable (fail-closed)
+  ...
+  connector 'ledger-executor': derived capability
+  'ledger.categorize.ledger_executor.ledger-executor_bills_categorize' breaks
+  the registry's naming rule: segment 'ledger-executor_bills_categorize' is not
+  lowercase ASCII letters, digits and '_'; tool
+  'ledger-executor.bills.categorize' of a connector with a [connector_policy]
+  must be lowercase ASCII letters, digits, '_' and '.', because its tool
+  segment (each '.' becomes '_') names a capability
+  #+end_example
+
+  The REST server's test panics earlier, at its own fixture check
+  (~task_create_extensions_consume.rs:1240~, "the executor-only fixture is a
+  valid manifest: Validation(...)"), with the same naming-rule message.
+
+* Expected
+
+  ~specs/Department-SaaS-Connectors.md~ § "Capability sets: families,
+  connectors and tools" gives every derived capability the registry's naming
+  rule (lowercase ASCII letters, digits and ~_~ per segment), and the tool
+  segment keeps the tool's name with ~.~ replaced by ~_~; § "The manifest
+  rule" refuses a connector whose derived names break it. A test fixture of a
+  connector with a ~[connector_policy]~ must therefore name its tools within
+  the rule, as the rest of the suite already does
+  (~shielded_connector~ in ~extensions_launch.rs~, ~shield_connector_manifest~
+  in ~task_create_extensions_consume.rs~: ~name.replace('-', "_")~).
+
+* Resolution
+
+  The saas-m7b merge of ~agents~ (Department SaaS Connectors M7f S1) renames
+  both fixtures' tools with that idiom (~ledger_executor.…~ in the ah-cli test,
+  ~name.replace('-', "_")~ in the REST server's
+  ~install_connector_with_credential~), leaving every assertion unchanged.
+  Close this issue when that merge reaches ~agents~.

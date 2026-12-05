@@ -1,6 +1,6 @@
 ---
 status: Approved
-last_updated: 2026-11-26
+last_updated: 2026-12-05
 ---
 
 <!-- cspell:ignore spendind -- the operator's verbatim quote keeps its typo -->
@@ -406,17 +406,18 @@ building blocks and the questions, and invites solutions it does not name.
 
 ### Lifecycle
 
-| Remedy status       | When                                                                                                                                                          |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `offered`           | The condition holds and the remedy ranks in the top offers                                                                                                    |
-| `accepted`          | The request is sent (the conversation exists)                                                                                                                 |
-| `in_progress`       | The manager works in the conversation                                                                                                                         |
-| `waiting_on_person` | The conversation has an unanswered question to the operator, or a policy waits for the operator's approval to activate                                        |
-| `done`              | The manager settles the conversation (`ah agent conversation settle`) with a policy active                                                                    |
-| `verified`          | The condition clears within `fleet.balance.remedies.operator.away_work.verify-window` (default `7d`, one span) after `done`                                   |
-| `unverified`        | It still holds when that window ends: the policy runs but does not use the capacity. The remedy is generated again, with the last policy named in its request |
-| `expired`           | The condition clears before acceptance: something already uses the capacity, or the operator's hours changed                                                  |
-| `dismissed`         | The operator dismisses it, or settles the conversation declining any away work                                                                                |
+| Remedy status       | When                                                                                                                                                                                                                                          |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `offered`           | The condition holds and the remedy ranks in the top offers                                                                                                                                                                                    |
+| `accepted`          | The request is sent (the conversation exists)                                                                                                                                                                                                 |
+| `in_progress`       | The manager works in the conversation                                                                                                                                                                                                         |
+| `waiting_on_person` | The conversation has an unanswered question to the operator, or a policy waits for the operator's approval to activate                                                                                                                        |
+| `done`              | The manager settles the conversation (`ah agent conversation settle`) with a policy active                                                                                                                                                    |
+| `verified`          | In the span after `done` (`fleet.balance.remedies.operator.away_work.verify-window`, default `7d`), presence is known and the away hours are at least `min-away-hours`, and for both compute and inference `share_<r>` is below `clear-share` |
+| `unverified`        | It still holds when that window ends: the policy runs but does not use the capacity. The remedy is generated again, with the last policy named in its request                                                                                 |
+| `inconclusive`      | The verify window ends with the condition's prerequisites unmet, or cleared only because `unused_<r>` fell below half of `min-unused`. The remedy can be offered again after the next span                                                    |
+| `expired`           | The condition clears before acceptance: something already uses the capacity, or the operator's hours changed                                                                                                                                  |
+| `dismissed`         | The operator dismisses it, or settles the conversation declining any away work                                                                                                                                                                |
 
 Dismissal snoozes the action for `fleet.balance.remedies.operator.away_work.snooze`
 (default `7d`, one span, instead of the 24 hours of
@@ -564,14 +565,29 @@ does.
 
 ### Stopping when the operator returns
 
-On `cleared` with `operator_returned`:
+**Away work** is every run started because the condition held: a trigger
+binding's campaign or run on `fleet.away_spare`, a scheduled task or a
+`schedule`-source binding that checked the away state, and the work the fleet
+manager's behavior file started for the window. A schedule that runs whatever
+the presence ([§ Scheduled tasks and the away condition](#scheduled-tasks-and-the-away-condition))
+is not away work. Each away-work run records the window it started in, and
+checks before it starts each further item (a session, an issue, a campaign
+step) that the window is still open (`GET /api/v1/fleet/away` returns
+`active` with the same `away_window_id`, or no `cleared` for it has arrived on the
+event stream). On `cleared`, whatever the `clear_reason`, away work starts no
+further item; running sessions then stop as follows (☐ Proposed 2026-12-02).
 
-- a level-triggered binding's campaign stops starting work; each running
+On `cleared` with `operator_returned` or `disabled`:
+
+- away work stops starting work (above); each running
   session finishes the item it is on and stops at its next checkpoint, within
   `fleet.balance.away.drain` (default `30m`), after which it is paused with its
   state kept. The binding's `on-clear` (`drain`, the default; `pause` at once;
   or `continue` for work the operator wants to finish whatever the hour)
   chooses;
+- every other away-work run (a per-event binding's run, a scheduled task)
+  does the same, with the `on-clear` of its binding, or `drain` for a
+  scheduled task;
 - the fleet manager does the same for the work its behavior file started;
 - nothing the away work produced waits on the operator ahead of the work they
   left: its review items enter the inbox at their own priority, after the
@@ -600,6 +616,9 @@ fires on presence and capacity. They combine:
   misfire `skip`), and a schedule is easier to read and predict. The task's
   first step checks `GET /api/v1/fleet/away` and ends at once when the state
   is `inactive`, so an evening the operator works late costs one short run.
+  A run that went on is away work, and stops as
+  [§ Stopping when the operator returns](#stopping-when-the-operator-returns)
+  says.
 - A schedule is the right tool for work that must happen at a time whatever
   the presence: a nightly full test matrix, a weekly dreaming session
   ([Operator-Remedies.md → Dream](Operator-Remedies.md#3-dream)).
@@ -700,7 +719,10 @@ turn it on for a user who turned it off, as with the other balance keys.
 - **Remedy.** Accepting creates one conversation with `origin: "event"`,
   `originEvent.kind: "remedy"`, the rendered evidence and the guide's path;
   `href` becomes the conversation's page; settling it marks the remedy
-  `done`; the condition clearing within the window marks it `verified`; a
+  `done`; both shares falling below `clear-share` in the span after `done`,
+  with presence known and the away hours at least `min-away-hours`, marks it
+  `verified`; a span with half the away hours and the same unused share does
+  not verify it (`inconclusive`), nor does a span whose presence data lapsed; a
   condition that clears before acceptance expires the remedy.
 - **Away condition.** With a test clock: started after `settle`, one update
   per interval at most, cleared with `operator_returned` after
@@ -708,6 +730,8 @@ turn it on for a user who turned it off, as with the other balance keys.
   no more than `max-starts-per-window` times; no person's route receives it.
 - **Stopping.** A level-triggered binding's sessions finish their item and
   pause within `drain` after `operator_returned`; with `on-clear = "continue"`
-  they run on.
+  they run on. A scheduled task that passed its first-step check at window
+  start and a per-event binding's run start no further item after
+  `cleared`, and a schedule that runs whatever the presence is not stopped.
 - **Report.** A window with away work produces exactly one `away-report`
   conversation; a window without produces none.

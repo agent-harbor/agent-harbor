@@ -1,0 +1,51 @@
+#+TITLE: Linux portable tarballs are published without a signed SHA256SUMS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 25865c771ba
+  :area: scripts/upload-linux-portable-cloudflare.sh; .github/workflows/release.yml (the step that runs it, near line 3041); scripts/check-public-channels.sh (channel 3)
+  :spec: specs/Packaging.md § Linux portable tarball authentication; § Public Release Channels, row 3
+  :owner: the release pipeline (Install Script and Nix Route plan, beside IS-M4's repository signatures)
+  :END:
+
+* Observed
+
+  =scripts/upload-linux-portable-cloudflare.sh= computes each tarball's
+  SHA-256 and prints it, then uploads only the tarball, to =linux/v<ver>/=
+  and to the =linux/latest/= alias. It publishes no =SHA256SUMS= and no
+  signature. A user can check a downloaded tarball only against HTTPS and
+  the bucket's access control, and the channel probe compares =latest/=
+  with the versioned file by a checksum served from the same bucket.
+
+* Expected
+
+  specs/Packaging.md § Linux portable tarball authentication: each release
+  publishes =SHA256SUMS= for its portable tarballs and =SHA256SUMS.asc=, a
+  detached signature with the release GPG key (=gpg-key.asc=); the upload
+  writes the tarballs, then the versioned pair, then the =latest/= copies
+  last. The channel probe verifies the signature and the digests (row 3).
+
+* Work
+
+  1. The upload script writes =SHA256SUMS= (GNU format, versioned file
+     names) and signs it with =gpg --detach-sign --armor -u "$GPG_KEY_ID"=;
+     it fails before any upload when the key is missing on a real run.
+  2. =release.yml=: import the release key (as the repository job does)
+     in the job that runs the upload, and pass =GPG_KEY_ID=.
+  3. =check-public-channels.sh= channel 3: fetch the pair, verify against
+     =gpg-key.asc=, check the digests, and compare =latest/= with =v<ver>/=.
+
+* Test
+
+  =tests/linux_portable_release_publishing_test.py= (strict expected
+  failure, =unittest.expectedFailure=, so an unexpected pass fails the run):
+  =test_release_publishes_a_signed_sha256sums_and_latest_copies_it_last=
+  runs the upload script with a fake =rclone= and a throwaway key in a
+  temporary =GNUPGHOME=. Without the marker it fails with
+  "='r2:downloads-agent-harbor/linux/v0.7.0/SHA256SUMS' not found in [...]
+  : the release publishes no SHA256SUMS for its portable tarballs=". Its
+  control, =test_tarball_is_uploaded_to_versioned_and_latest_paths=, passes.
+  Run: =just test-linux-portable-release-publishing=. The fix removes the
+  marker.

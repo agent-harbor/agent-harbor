@@ -330,11 +330,12 @@ Agent Harbor launches `agy` with `HOME` set to the account's managed home and
   file is created with mode 0600; an existing one is restricted to 0600 before
   it is rewritten. Every directory between the managed home and each file is
   restricted to 0700 first.
-- ✓ **Keyring-unavailable markers.** Both stacks' markers in the managed home
-  are created, or have their mtime set to now, so `agy` runs file-only: it
-  neither reads the host user's keyring login ahead of the projected account
-  nor saves the account's refreshed token into the host keyring. Failing to
-  write a marker fails the launch. `DBUS_SESSION_BUS_ADDRESS` is left alone,
+- ⚠ **Keyring-unavailable markers.** Both stacks' markers in the managed home
+  are created, or have their mtime set to now, at launch and again well
+  inside each hour for as long as the session runs, so `agy` runs file-only
+  for the whole session: it neither reads the host user's keyring login
+  ahead of the projected account nor saves the account's refreshed token
+  into the host keyring. Failing to write a marker fails the launch. `DBUS_SESSION_BUS_ADDRESS` is left alone,
   because clearing it does not stop `agy` from finding `/run/user/<uid>/bus`
   and would break D-Bus users among the agent's commands.
 - ✓ **Freshest-copy re-import.** When the account is next launched, the managed

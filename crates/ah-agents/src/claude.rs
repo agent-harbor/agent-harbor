@@ -138,9 +138,10 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
 // (otherwise it is dead code on macOS and `-D warnings` fails the crate).
 #[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
-    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SecurityCli};
-    let KeyringLookup::Found(secret) =
-        SecurityCli::system().read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
+    // Through `SystemKeyring`, so a test run reads the developer's Keychain
+    // only when it opted in (`AH_TEST_OS_KEYRING`), like every other read.
+    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SystemKeyring};
+    let KeyringLookup::Found(secret) = SystemKeyring.read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
     else {
         return None;
     };
@@ -1105,7 +1106,8 @@ impl AgentExecutor for ClaudeAgent {
         // `ah agent monitor` command, and Claude Code checks a `Monitor` command
         // against its **Bash** permission rules. In the default permission mode
         // that call would prompt — and under `--print`, be denied outright — so
-        // the session is allowed exactly that one command, by one exact rule.
+        // the session is allowed that command, alone or with further arguments
+        // (the proxy's re-arm appends `--since <id>`), by one prefix rule.
         //
         // The rule is passed for this process only (`--settings`) and never
         // written into a settings file, whichever HOME this is. An isolated
@@ -4415,15 +4417,16 @@ mod tests {
     }
 
     /// Agent Notification Channel M9: a launch armed for the proxy's monitor
-    /// bootstrap starts the conversation under the pinned id and allows
-    /// **exactly** the bootstrapped `ah agent monitor` command — one exact
-    /// `Bash(<command>)` allow rule, the rule Claude Code checks a `Monitor`
-    /// command against — for this process only, through `--settings`, whether
-    /// the HOME is isolated (the AH-managed agent home every isolated session
-    /// shares, whose settings file keeps only the hooks) or the user's own; no
-    /// settings file ever holds the rule. No other permission changes, no
-    /// wildcard, no `Monitor` rule; and an unarmed launch gets neither the rule
-    /// nor `--session-id`.
+    /// bootstrap starts the conversation under the pinned id and allows the
+    /// bootstrapped `ah agent monitor` command, with any further arguments
+    /// (the re-arm's `--since <id>`) — one `Bash(<command>:*)` prefix rule,
+    /// the rule Claude Code checks a `Monitor` command against — for this
+    /// process only, through `--settings`, whether the HOME is isolated (the
+    /// AH-managed agent home every isolated session shares, whose settings
+    /// file keeps only the hooks) or the user's own; no settings file ever
+    /// holds the rule. No other permission changes, no wildcard but the
+    /// prefix rule's, no `Monitor` rule; and an unarmed launch gets neither
+    /// the rule nor `--session-id`.
     #[tokio::test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[serial_test::serial(env)]
@@ -4459,7 +4462,7 @@ mod tests {
         .expect("claude-code 2.1.272 is verified");
         let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
         let expected_rule = format!(
-            "Bash({})",
+            "Bash({}:*)",
             spec.command.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
         );
         let agent = ClaudeAgent {
@@ -4476,8 +4479,10 @@ mod tests {
             );
             let rule = settings["permissions"]["allow"][0].as_str().unwrap();
             assert!(
-                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ") && !rule.contains('*'),
-                "{variant}: an exact Bash rule for the bound command: {rule}"
+                rule.starts_with("Bash(AH_SESSION_ID=ses_m9 ")
+                    && rule.ends_with(":*)")
+                    && rule.matches('*').count() == 1,
+                "{variant}: a Bash prefix rule for the bound command, no other wildcard: {rule}"
             );
         };
         let assert_pinned = |args: &[String], variant: &str| {

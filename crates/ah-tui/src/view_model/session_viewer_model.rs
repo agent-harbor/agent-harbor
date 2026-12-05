@@ -596,11 +596,16 @@ pub struct SessionViewerViewModel {
     /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
     status_row_inset: u16,
 
+    /// The status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2), whose built-in widgets
+    /// this native view leaves out of its row (SVSB-AREQ16). Empty: none.
+    agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+
     /// `tui.status-bar.gutter`: measure the status row's gutter or use the
     /// configured one ([`Self::status_row_gutter`]).
     status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
 
@@ -841,6 +846,7 @@ impl SessionViewerViewModel {
             switch_affordance_short: String::new(),
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            agent_screen_facts: &[],
             status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
             status_template: Default::default(),
             contributed_widgets: Default::default(),
@@ -2020,8 +2026,26 @@ impl SessionViewerViewModel {
         self.status_row_inset = inset;
     }
 
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]): this native view's
+    /// row leaves out their built-in widgets, whatever the template names
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.agent_screen_facts = facts;
+    }
+
+    /// Whether the session's agent shows the fact of the built-in widget
+    /// `name` on its own screen (SVSB-AREQ16).
+    pub fn agent_shows(&self, name: &str) -> bool {
+        self.agent_screen_facts.iter().any(|fact| fact.widget_name() == name)
+    }
+
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// the native views' templates; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {

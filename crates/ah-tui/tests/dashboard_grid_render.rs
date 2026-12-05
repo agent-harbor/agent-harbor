@@ -60,6 +60,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = TaskMetadataViewModel {
@@ -1335,6 +1336,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     vm.task_cards = vec![Arc::new(Mutex::new(TaskExecutionViewModel {
@@ -1498,6 +1500,7 @@ fn test_arena_gap_cleared_after_render() {
         activity: vec![],
         delivery_status: vec![],
         working_dir: None,
+        handle: None,
     };
 
     let metadata = ah_tui::view_model::task_execution::TaskMetadataViewModel {

@@ -3428,8 +3428,10 @@ pub struct AppState {
     /// The closed registry of capabilities the capability policy resolves
     /// (`specs/Interactive-Login-Requests.md` APR-AREQ7): the step
     /// capabilities of APR-AREQ4, and the connector capabilities Department
-    /// SaaS Connectors registers.
-    pub capability_registry: Arc<ah_rest_api_contract::CapabilityRegistry>,
+    /// SaaS Connectors registers, with their capability sets. It is rebuilt
+    /// when the served Extension store changes
+    /// ([`crate::handlers::connector_catalog::ServedCapabilityRegistry::refreshed`]).
+    pub capability_registry: Arc<crate::handlers::connector_catalog::ServedCapabilityRegistry>,
 
     /// The reverse streams of the local daemons connected to this server, and
     /// the attach and diff requests sent down them

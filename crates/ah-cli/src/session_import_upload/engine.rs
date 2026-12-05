@@ -37,6 +37,7 @@ use ah_rest_client::{RestClient, RestClientError};
 use reqwest::StatusCode;
 use serde::Serialize;
 
+use super::pacing::paced;
 use super::throttle::RateLimiter;
 use crate::session_import::{ConvertedSession, ImportFrame, ParentRelation};
 
@@ -51,7 +52,8 @@ pub const MAX_APPEND_BYTES: usize = 1024 * 1024;
 pub const MAX_APPEND_FRAMES: usize = 256;
 
 /// Registrations one session may take before the upload gives up (each
-/// `verify`, lost race and superseded upload takes one).
+/// `verify`, lost race and superseded upload takes one; a `429` waited out
+/// by [`paced`] does not).
 const MAX_REGISTRATIONS: u32 = 8;
 
 /// Observes an upload; every method defaults to doing nothing.
@@ -166,8 +168,9 @@ enum Interrupted {
 /// # Errors
 ///
 /// A refusal the protocol does not resolve by registering again (an older
-/// converter, `403`, a malformed request), a transport failure, or more than
-/// [`MAX_REGISTRATIONS`] registrations.
+/// converter, `403`, a malformed request, a `429` that outlasted the pacing's
+/// retries), a transport failure, or more than [`MAX_REGISTRATIONS`]
+/// registrations.
 pub async fn upload_converted_session(
     client: &RestClient,
     converted: &ConvertedSession,
@@ -185,7 +188,14 @@ pub async fn upload_converted_session(
             )));
         }
         let request = registration_request(converted, options, prefix_len);
-        let response = match client.import_session(&request).await {
+        // A `429` is waited out and the same registration sent again; those
+        // waits are not registrations (§3 "Request limits of the import
+        // routes").
+        let response = match paced("registration", || {
+            client.import_session_with_retry_after(&request)
+        })
+        .await
+        {
             Ok(response) => response,
             Err(error) => {
                 let error = refused("registration", error);

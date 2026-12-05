@@ -1386,6 +1386,24 @@ pub async fn post_plugin_intent(
             &tenant, &viewer, &intent, *result,
         ))
         .into_response(),
+        crate::plugin_intents::IntentLine::DeliverSession {
+            tenant,
+            session_id,
+            intent,
+            result,
+        } => Json(
+            crate::plugin_intents::answer_session(&tenant, &session_id, &intent, *result).await,
+        )
+        .into_response(),
+        crate::plugin_intents::IntentLine::SwitchAccount {
+            tenant,
+            session_id,
+            account,
+            result,
+        } => {
+            Json(crate::plugin_intents::answer_switch(&tenant, &session_id, account, *result).await)
+                .into_response()
+        }
         crate::plugin_intents::IntentLine::Drop => StatusCode::BAD_REQUEST.into_response(),
     }
 }

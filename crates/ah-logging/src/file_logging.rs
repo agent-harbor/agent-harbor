@@ -20,6 +20,15 @@ pub const DEFAULT_RETAINED_LOG_FILES: usize = 5;
 
 const MAX_RETAINED_LOG_FILES: usize = 1_000;
 
+/// The environment variable overriding [`DEFAULT_MAX_LOG_FILE_SIZE_BYTES`]
+/// for [`FileLoggingConfig::from_env`]: a size in bytes, greater than zero.
+pub const MAX_FILE_SIZE_ENV: &str = "AH_LOG_MAX_FILE_SIZE_BYTES";
+
+/// The environment variable overriding [`DEFAULT_RETAINED_LOG_FILES`] for
+/// [`FileLoggingConfig::from_env`]: the number of files kept, the active one
+/// included, from 2 to 1000.
+pub const RETAINED_FILES_ENV: &str = "AH_LOG_RETAINED_FILES";
+
 /// Attempts allowed for a create-or-open that loses Darwin's `O_CREAT`
 /// lookup/create race. See the retry in
 /// [`ManagedDirectory::open_private_regular`] for why this is needed and why a
@@ -53,6 +62,39 @@ impl Default for FileLoggingConfig {
 }
 
 impl FileLoggingConfig {
+    /// The default policy with [`MAX_FILE_SIZE_ENV`] and
+    /// [`RETAINED_FILES_ENV`] applied where set. A value that is not a number
+    /// or is out of range is reported on stderr and its default kept, so a
+    /// mistyped setting never stops a service from logging.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut config = Self::default();
+        if let Some(value) = lookup(MAX_FILE_SIZE_ENV) {
+            match value.trim().parse::<u64>() {
+                Ok(size) if size > 0 => config.max_file_size_bytes = size,
+                _ => report_stderr(format_args!(
+                    "ignoring {MAX_FILE_SIZE_ENV}={value:?}: not a size in bytes greater than zero; \
+                     keeping {DEFAULT_MAX_LOG_FILE_SIZE_BYTES}"
+                )),
+            }
+        }
+        if let Some(value) = lookup(RETAINED_FILES_ENV) {
+            match value.trim().parse::<usize>() {
+                Ok(count) if (2..=MAX_RETAINED_LOG_FILES).contains(&count) => {
+                    config.retained_files = count;
+                }
+                _ => report_stderr(format_args!(
+                    "ignoring {RETAINED_FILES_ENV}={value:?}: not a file count from 2 to \
+                     {MAX_RETAINED_LOG_FILES}; keeping {DEFAULT_RETAINED_LOG_FILES}"
+                )),
+            }
+        }
+        config
+    }
+
     pub(crate) fn validate(self) -> anyhow::Result<Self> {
         if self.max_file_size_bytes == 0 {
             bail!("file logging max_file_size_bytes must be greater than zero");
@@ -1917,5 +1959,61 @@ mod tests {
         };
         let resolved = format!("{} does not exist", fixture.root.join("absent").display());
         fixture.assert_refusal_names(&error, &link, &resolved);
+    }
+}
+
+#[cfg(test)]
+mod env_config_tests {
+    use super::{
+        DEFAULT_MAX_LOG_FILE_SIZE_BYTES, DEFAULT_RETAINED_LOG_FILES, FileLoggingConfig,
+        MAX_FILE_SIZE_ENV, RETAINED_FILES_ENV,
+    };
+
+    fn config(size: Option<&str>, count: Option<&str>) -> FileLoggingConfig {
+        FileLoggingConfig::from_lookup(|name| match name {
+            MAX_FILE_SIZE_ENV => size.map(str::to_owned),
+            RETAINED_FILES_ENV => count.map(str::to_owned),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn rotation_settings_default_when_unset() {
+        let unset = config(None, None);
+        assert_eq!(unset, FileLoggingConfig::default());
+        assert_eq!(unset.max_file_size_bytes, DEFAULT_MAX_LOG_FILE_SIZE_BYTES);
+        assert_eq!(unset.retained_files, DEFAULT_RETAINED_LOG_FILES);
+    }
+
+    #[test]
+    fn rotation_settings_are_read_from_the_environment() {
+        let set = config(Some("67108864"), Some(" 20 "));
+        assert_eq!(set.max_file_size_bytes, 64 * 1024 * 1024);
+        assert_eq!(set.retained_files, 20);
+        assert_eq!(set.validate().expect("valid"), set);
+        // Each is independent of the other.
+        assert_eq!(
+            config(Some("4096"), None).retained_files,
+            DEFAULT_RETAINED_LOG_FILES
+        );
+        assert_eq!(
+            config(None, Some("2")).max_file_size_bytes,
+            DEFAULT_MAX_LOG_FILE_SIZE_BYTES
+        );
+    }
+
+    #[test]
+    fn invalid_rotation_settings_keep_their_defaults() {
+        for (size, count) in [
+            ("0", "1"),
+            ("-1", "0"),
+            ("ten", "many"),
+            ("", "1001"),
+            ("10MiB", "5.0"),
+        ] {
+            let kept = config(Some(size), Some(count));
+            assert_eq!(kept, FileLoggingConfig::default(), "{size:?} / {count:?}");
+            assert!(kept.validate().is_ok());
+        }
     }
 }

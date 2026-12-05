@@ -13,7 +13,7 @@
 //! the real plugin frame hub's kept opens. A granted popup of the viewer's own
 //! session is delivered down that viewer's stream (the `viewed` path,
 //! `specs/Intents.md` § Where the layer runs); one about another session needs
-//! the `any` path, which is not built yet, so it is `unavailable`.
+//! the `any` path: the origin daemon's registry delivers it, or it is `unavailable`.
 
 #[path = "support/test_log.rs"]
 mod test_log;
@@ -32,7 +32,7 @@ use ah_extensions::{
     RuntimeSupport, TrustedGrants, TrustedScope, install_verified_extension, load_extension,
     regrant_installed,
 };
-use ah_plugin_protocol::messages::{INTENT_ERROR_NOT_GRANTED, INTENT_ERROR_UNAVAILABLE};
+use ah_plugin_protocol::messages::INTENT_ERROR_NOT_GRANTED;
 use ah_plugin_protocol::relay::VIEWER_INTENT_EVENT;
 use ah_rest_server::plugin_frames::tui_event_is_for;
 use ah_rest_server::plugin_frames::{ViewerOpenRecord, plugin_frame_hub};
@@ -170,6 +170,8 @@ fn outcome_logged(
             result.error.expect("a code").code
         }
         IntentLine::Deliver { .. } => "deliver".to_string(),
+        IntentLine::DeliverSession { .. } => "deliver-session".to_string(),
+        IntentLine::SwitchAccount { .. } => "switch".to_string(),
         IntentLine::Drop => "drop".to_string(),
     }
 }
@@ -281,11 +283,8 @@ fn an_any_grant_covers_every_session() {
     let linked = grants(&fragment);
     // The viewer's own session is the `viewed` path: delivered down the stream.
     assert_eq!(outcome(&linked, PLUGIN, VIEWED, Some(VIEWER)), "deliver");
-    // Another session needs the `any` path, which is not built yet.
-    assert_eq!(
-        outcome(&linked, PLUGIN, OTHER, None),
-        INTENT_ERROR_UNAVAILABLE
-    );
+    // Another session is the `any` path: sent to its origin daemon.
+    assert_eq!(outcome(&linked, PLUGIN, OTHER, None), "deliver-session");
 }
 
 /// Negative control: the manifest declares the form, but the install approved
@@ -342,12 +341,12 @@ fn a_granted_popup_reaches_the_viewer_that_showed_it_and_no_other() {
     assert!(tui_event_is_for(&event, Some(VIEWER)));
     assert!(!tui_event_is_for(&event, Some("v-another-viewer")));
 
-    // An intent about another session needs the `any` path, which is not built.
+    // An intent about another session is the `any` path, to its origin daemon.
     let tmp_any = tempfile::tempdir().unwrap();
     let (other_fragment, _) = install(tmp_any.path(), "any", |_| true);
     let any = grants(&other_fragment);
     assert_eq!(
         outcome(&any, PLUGIN, OTHER, Some(VIEWER)),
-        INTENT_ERROR_UNAVAILABLE
+        "deliver-session"
     );
 }

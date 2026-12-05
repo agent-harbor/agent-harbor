@@ -1,0 +1,102 @@
+#+TITLE: The sandbox narrows only the proxy address ah resolved to its port, while addresses the sandbox's resolver admits for the same name stay open on every port
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor @ 5aa3a10dad
+  :area: crates/ah-cli/src/agent/remote_llm_proxy.rs (LinuxSandboxRoute), crates/sandbox-core (egress port restrictions, filtering resolver); specs/Remote-LLM-Proxy-Launch.md § The default Linux sandbox
+  :kind: contradiction
+  :severity: medium
+  :source: spec-review campaign 2026-12 (deep-think review of the remote-llm-proxy cluster, batch r15d001), checked 2026-12-04
+  :END:
+
+* Observed
+
+  =specs/Remote-LLM-Proxy-Launch.md= § "The default Linux sandbox (decision
+  Q93)", at =5aa3a10dad=. The rule:
+
+  #+begin_quote
+  The allowlist admits an address whole,
+  so the sandbox narrows this one to the proxy's port
+  (`Sandbox::with_egress_port_restrictions`, an nftables chain that drops every
+  other packet to the address): the proxy host's other services stay out of
+  reach.
+  #+end_quote
+
+  and under "Limits" of the same section:
+
+  #+begin_quote
+  A name that also resolves through DNS inside the sandbox (a name of the
+  public DNS rather than a `.local` one) has the addresses it resolves to
+  there admitted by the filtering resolver, as any allowlisted name's are,
+  without the port restriction. The relay never dials them; the name is
+  kept on the allowlist only so the sandbox's DNS stays filtered.
+  #+end_quote
+
+  Both cannot hold. A proxy host with a public DNS name that has more than
+  one address, or whose answer inside the sandbox differs from the one
+  =ah= got (rotation, split horizon), is reachable from the sandbox on every
+  port of the other addresses. "The relay never dials them" does not bound
+  the agent, which shares the sandbox's network namespace. The code
+  restricts exactly one address, the one =ah= resolved.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Launch.md= § "The default Linux sandbox", Limits
+  (amended in the same batch): every address the sandbox's resolver admits
+  for the proxy's name is narrowed to the proxy's port, as the dialled
+  address is, for as long as it is admitted.
+
+* Evidence
+
+  Demonstrated by a comparison over the document and a search of the code
+  at agent-harbor =5aa3a10dad= (=origin/agents=, 2026-12-04). No program
+  was run.
+
+  #+begin_example
+  $ git show 5aa3a10dad:specs/Remote-LLM-Proxy-Launch.md | grep -n -e "the proxy host's other services stay out of" -e "without the port restriction"
+  163:other packet to the address): the proxy host's other services stay out of
+  182:  without the port restriction. The relay never dials them; the name is
+  $ git grep -n "egress_port_restrictions: vec!\[" 5aa3a10dad -- crates/ah-cli/src/agent/remote_llm_proxy.rs | head -2
+  5aa3a10dad:crates/ah-cli/src/agent/remote_llm_proxy.rs:447:            egress_port_restrictions: vec![std::net::SocketAddr::new(address, url.port())],
+  5aa3a10dad:crates/ah-cli/src/agent/remote_llm_proxy.rs:475:        egress_port_restrictions: vec![dial],
+  #+end_example
+
+  =egress_port_restrictions= is built with one address in both routes
+  (line 447 for a host-loopback proxy, line 475 for the dialled address);
+  nothing passes the port restriction to the filtering resolver.
+
+  An independent reader (a fresh sub-agent given only the claim and the
+  repository) upheld it: kind =design=, severity =medium=; it noted that
+  for =.local= and =/etc/hosts= names (the reported fleet case) DNS inside
+  the sandbox does not resolve and the gap does not arise, and that it did
+  not read the filtering resolver's code. Filed as a contradiction because
+  the two statements of one section disagree.
+
+  Searched =issues/= (live and history, =git log -i -S=) for
+  =egress_port_restrictions=, =filtering resolver= and =without the port
+  restriction=: only
+  =2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-because-git-egress-has-no-sanctioned-route.org=,
+  a different defect.
+
+* Related
+
+  - [[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]] § The default Linux sandbox (decision Q93).
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison above. The test the
+  fix owes, attack-shaped, beside
+  =test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports=
+  in =crates/sandbox-core/src/tests.rs= and the Q93 end-to-end tests of
+  =crates/ah-cli/tests/remote_llm_proxy_e2e.rs= (Linux only):
+
+  1. Give the proxy a name that resolves to address A on the host and,
+     through the sandbox's DNS, to A and B (a test resolver), with the proxy
+     listening on A and a second service on another port of B.
+  2. Assertion: from inside the sandbox the agent cannot open a connection
+     to the second service on B. Today it can, because B is admitted whole.
+  3. Assertion: the proxy's port on B, if listening, is reachable (the
+     restriction narrows, it does not drop the name).
+  4. Control: the same connection to another port of A is refused today.

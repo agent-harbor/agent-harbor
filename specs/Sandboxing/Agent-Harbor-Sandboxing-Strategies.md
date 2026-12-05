@@ -1,3 +1,5 @@
+<!-- cspell:words runquota -->
+
 # Agent Harbor Sandboxing Strategies
 
 ## Implementation Status
@@ -10,6 +12,102 @@
 ---
 
 > **Scope:** Blocksense **agent-harbor** project. The primary "developer" is an **AI agent**, with humans able to enter sessions for manual testing. This document captures the **cross‑strategy, platform‑agnostic requirements** for sandboxed development. Strategy‑specific designs live in separate documents (e.g., _Local Sandboxing on Linux_).
+
+## Principles
+
+> **Status:** Approved, 2026-12-04, by the operator, Zahary Karadjov (relayed
+> by rq-reform-mgr). These principles bind every sandbox strategy, every
+> platform document and the configuration of sandboxes and integrations. A
+> spec that conflicts with them is wrong, and changes.
+
+### Tool neutrality
+
+Agent Harbor requires no particular build system, development environment or
+resource governor.
+
+- It knows the quirks of popular build systems and development tools, and
+  makes sure the sandbox does not interfere with them.
+- **Harmless accommodations are on by default.** An accommodation that
+  changes nothing for a user who does not use the tool it serves is enabled
+  by default. An example is the blessed‑daemon variable that tells
+  reprobuild's filesystem monitor which daemon connection belongs to Agent
+  Harbor.
+- **Integrations that change behaviour are opt‑in.** An integration that
+  changes what a sandbox or a job does, such as admission by a resource
+  governor like RunQuota, is enabled only by configuration. Without that
+  configuration Agent Harbor neither needs nor uses it.
+- **The mechanism is generic, and well‑known systems get shortcuts.** The
+  sandbox configuration is generic enough that a competing system can be
+  wired in by configuration alone, together with the user's own development
+  environment and build system. Well‑known systems, RunQuota among them, get
+  configuration shortcuts (presets) that fill in the generic settings.
+
+The operator's words: "Agent Harbor can know about RunQuota and it can offer
+configuration options to enable it, but its use should not be mandatory and
+it needs to be opt-in." "agent harbor doesn't require any particular build
+system or development tools to be used, but it can know the quirks of many
+popular build systems and development tools, and it makes sure the sandbox
+doesn't interfere with them ... This variable is enabled by default and it's
+harmless for users that are not using reprobuild."
+
+### The sandbox never blocks development progress
+
+The operator's words: "The agent harbor sandbox is designed to never block
+development progress. This is achieved by creating the illusion that the
+development session can write everywhere where the user launching the
+sandbox can write. For the paths outside of the workspace and the explicitly
+designated writable host directories (configured by the user launching the
+sandbox or by agent harbor itself), writes go to a created file system branch
+that will be discarded. This requires all datasets currently mounted within
+the filesystem and writable to the user to be snapshotted and branched on
+startup if zfs or btrfs branches are being used."
+
+So:
+
+- Writes to the workspace and to the designated writable host directories
+  are real.
+- Every other path the launching user can write is writable in the sandbox,
+  and its writes go to a filesystem branch that is discarded.
+- With ZFS or Btrfs branching in use, every mounted dataset or subvolume the
+  user can write is snapshotted and branched at startup.
+
+The sandbox's hiding of sensitive paths and host control sockets is not a
+blocked write, and stays: the principle widens where writes may land, not
+what a session may read or reach.
+
+### Consequences for the specifications
+
+Each consequence below is a requirement. The detailed designs are proposed
+separately, and change the documents linked here when approved.
+
+- **Starting-point maintenance**
+  ([Session Starting Points](../Session-Starting-Points.md)): admission of a
+  maintenance build by a resource governor is opt‑in configuration. A build
+  runs under a generic wrapper command that the configuration names, and a
+  `runquota` preset fills that wrapper in. With no configuration, builds run without admission.
+- **Sandboxes in a host's resource domain**
+  ([Direct Sandbox Launch](../REST-Service/Direct-Sandbox-Launch.md),
+  [Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md),
+  [Local Sandboxing on macOS](Local-Sandboxing-on-macOS.md),
+  [Configuration](../Configuration.md#sandbox-configuration)): the sandbox
+  configuration offers generic settings: expose a host endpoint or socket in
+  the sandbox, map its owner ids, delegate a cgroup subtree, and pass
+  environment variables. A `runquota` preset fills them in. Nothing in Agent
+  Harbor requires RunQuota.
+- **The snapshot daemon's datasets**
+  ([Privileged Daemon](Privileged-Daemon.md)): branching the datasets the
+  launching user can write, at sandbox startup, is how ZFS and Btrfs hosts
+  realize the never‑block principle. Per‑principal scoping keeps one user's
+  sandboxes from branching or destroying another user's datasets.
+- **Docker and KVM in a job**
+  ([Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md),
+  [Direct Sandbox Launch](../REST-Service/Direct-Sandbox-Launch.md)): leasing
+  each container from a resource governor is opt‑in configuration, like
+  every other admission.
+- **Build‑tool monitors beside the command‑trace shim**
+  ([Command Execution Tracing](../Command-Execution-Tracing.md)): the
+  blessed‑daemon variable is a harmless accommodation, so it is set by
+  default.
 
 ## Strategies in scope
 

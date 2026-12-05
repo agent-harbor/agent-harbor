@@ -232,6 +232,7 @@ impl TaskExecutor {
         .map_err(ManagedSpawnError::Refused)?;
 
         let manifest = format!("process-launcher:{}", runtime.executable_identity());
+        let runner_supervision = self.runner_supervision.clone();
         let ManagedSpawn {
             session: _,
             task_id: _,
@@ -248,9 +249,18 @@ impl TaskExecutor {
             headless,
             secrets,
         } = spawn;
-        let start = |observer: Option<ah_core::agent_executor::SpawnObserver>| async {
+        // `runner_args` are the runner's supervision flags (the epoch of the
+        // consumed launch fence and the `[supervision]` settings, §3.3): the
+        // execution's, appended at the spawn and never part of the capsule
+        // attested above (`spawn_agent_process_observed_with_runner_args`).
+        // Where the runner runs (`specs/Live-Upgrades.md` § Who starts the
+        // runner): a unit of its own where the daemon may start one, its child
+        // otherwise.
+        let placement = self.runner_placement(&session_id).await;
+        let start = |observer: Option<ah_core::agent_executor::SpawnObserver>,
+                     runner_args: Vec<String>| async {
             self.agent_executor
-                .spawn_agent_process_observed(
+                .spawn_agent_process_observed_with_runner_args(
                     &session_id,
                     &agent_type,
                     &model,
@@ -266,6 +276,8 @@ impl TaskExecutor {
                     headless,
                     observer,
                     secrets,
+                    runner_args,
+                    placement,
                 )
                 .await
         };
@@ -275,9 +287,14 @@ impl TaskExecutor {
             coordinator
                 .run_attested_spawn_with_identity(attested, |authorization| async move {
                     let (started, root) = tokio::sync::oneshot::channel();
-                    let handle = start(Some(Box::new(move |root| {
-                        let _ = started.send(root);
-                    })))
+                    let runner_args =
+                        runner_supervision.runner_args(Some(authorization.execution_epoch()));
+                    let handle = start(
+                        Some(Box::new(move |root| {
+                            let _ = started.send(root);
+                        })),
+                        runner_args,
+                    )
                     .await?;
                     // The owner reports the root as soon as the kernel accepted
                     // the spawn. A closed channel means it never did.
@@ -309,8 +326,14 @@ impl TaskExecutor {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = manifest;
+            // No identity is published here (M4m, M4w), and the runner has no
+            // session cgroup to report: it is given no epoch.
+            let runner_args = runner_supervision.runner_args(None);
             coordinator
-                .run_attested_spawn(attested, |_effect| async move { start(None).await })
+                .run_attested_spawn(
+                    attested,
+                    |_effect| async move { start(None, runner_args).await },
+                )
                 .await
                 .map_err(ManagedSpawnError::Ambiguous)
         }
@@ -338,6 +361,62 @@ impl TaskExecutor {
             },
             runtime,
         )
+    }
+
+    /// Where the runner of `session_id` runs (`specs/Live-Upgrades.md` § Who
+    /// starts the runner; Agent Session Supervision §3.2 rule 3).
+    ///
+    /// On Linux, for an executor that starts its runners as units
+    /// (`TaskExecutor::with_runner_units`, the per-user daemon) and with a
+    /// systemd user manager answering, it is a transient user service of its
+    /// own: generation 1, `ah-runner-<session id>-1`, since a launch through
+    /// here adopts no predecessor (a hand-over's runner is started by the
+    /// runner it replaces). Otherwise it is this process's child, as the
+    /// fallback of rule 3 there, and the log says why: no user manager, or a
+    /// session id that cannot be part of a unit's name.
+    pub(super) async fn runner_placement(
+        &self,
+        session_id: &str,
+    ) -> ah_core::agent_executor::RunnerPlacement {
+        use ah_core::agent_executor::{RunnerPlacement, UserUnitRunner};
+        if !self.runner_units || !cfg!(target_os = "linux") {
+            return RunnerPlacement::Child;
+        }
+        #[cfg(unix)]
+        let reachable =
+            tokio::task::spawn_blocking(ah_proc_contain::runner_env::user_manager_reachable)
+                .await
+                .unwrap_or(false);
+        #[cfg(not(unix))]
+        let reachable = false;
+        if !reachable {
+            info!(
+                session_id,
+                "no systemd user manager answers: the runner is started as this daemon's child, \
+                 in its unit, and does not outlive a stop of that unit (Live-Upgrades.md § Who \
+                 starts the runner, rule 3)"
+            );
+            return RunnerPlacement::Child;
+        }
+        let run_dir = ah_core::task_manager_wire::runner_manifests_dir();
+        match UserUnitRunner::first_runner(session_id, &run_dir) {
+            Some(runner) => {
+                info!(
+                    session_id,
+                    unit = %runner.unit,
+                    "the runner is started as a transient user service of its own"
+                );
+                RunnerPlacement::UserUnit(runner)
+            }
+            None => {
+                warn!(
+                    session_id,
+                    "the session id cannot be part of a unit name: the runner is started as \
+                     this daemon's child, in its unit, and does not outlive a stop of that unit"
+                );
+                RunnerPlacement::Child
+            }
+        }
     }
 
     /// Commit the obligation of a launch that is about to allocate its own
