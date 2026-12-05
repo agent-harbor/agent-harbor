@@ -222,6 +222,10 @@ pub(crate) struct CodexRecordOptions {
     /// while the session is still alive, as it does in an interactive
     /// session that waits for its next prompt.
     pub(crate) linger_after_codex: Option<Duration>,
+    /// Agent Harbor configuration (TOML) for the recorder, written to the
+    /// run's directory and passed as `ah --config`, the highest file layer
+    /// (`[anti_halting.overload_resume]`, …). `None` passes none.
+    pub(crate) ah_config: Option<String>,
 }
 
 /// What a run left behind. The directory is kept until the caller removes it
@@ -525,6 +529,11 @@ pub(crate) async fn record_codex_through_proxy_with(
     let ahr = dir.join("session.ahr");
     let mut cmd = Command::new(&ah);
     crate::capture_ahr::clear_enclosing_session_env(&mut cmd);
+    if let Some(config) = &options.ah_config {
+        let path = dir.join("ah-config.toml");
+        std::fs::write(&path, config).expect("write the recorder's ah configuration");
+        cmd.arg("--config").arg(path);
+    }
     cmd.args(["agent", "record", "--headless", "--out-file"])
         .arg(&ahr)
         .arg("--notification-socket")

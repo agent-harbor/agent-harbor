@@ -9,7 +9,9 @@
 //! the recorder writes it, and when Codex's turn then ends without an answer
 //! it opens one `OverloadResume` episode naming the held sequence. When Codex
 //! re-sends and the provider answers, the sequence ends `answered` and the
-//! turn's end opens nothing.
+//! turn's end opens nothing. With `[anti_halting.overload_resume]
+//! max_attempts = 0` in the recorder's configuration, the stopped turn opens
+//! nothing either.
 //!
 //! This is the **Trigger** of `specs/Halt-Discovery.md` § "The recorder
 //! resumes the session" (HD-AREQ6), proven through every layer: proxy →
@@ -126,6 +128,18 @@ fn recorded(events: &[SessionEvent]) -> Recorded {
 /// Record one Codex turn over `path` against `overloads` overloads and an
 /// answer, with Codex re-sending a failed request `resends` times.
 async fn record(path: ProxyPath, name: &str, overloads: usize, resends: u32) -> CodexRecordOutcome {
+    record_configured(path, name, overloads, resends, None).await
+}
+
+/// [`record`], with `ah_config` as the recorder's Agent Harbor
+/// configuration.
+async fn record_configured(
+    path: ProxyPath,
+    name: &str,
+    overloads: usize,
+    resends: u32,
+    ah_config: Option<&str>,
+) -> CodexRecordOutcome {
     record_codex_through_proxy_with(
         CodexRecordRun {
             path,
@@ -143,6 +157,7 @@ async fn record(path: ProxyPath, name: &str, overloads: usize, resends: u32) -> 
                 format!("stream_max_retries = {resends}"),
             ],
             linger_after_codex: Some(Duration::from_secs(4)),
+            ah_config: ah_config.map(str::to_string),
         },
     )
     .await
@@ -244,6 +259,42 @@ async fn assert_answer_after_handoff_opens_no_episode(path: ProxyPath) {
     run.cleanup();
 }
 
+/// `max_attempts = 0` disables overload resume (HD-AREQ6,
+/// `specs/Halt-Discovery.md` § "Resuming after an overload the proxy could
+/// not absorb" → Configuration), set through the recorder's configuration:
+/// the same stopped turn as [`assert_stopped_turn_opens_one_episode`]
+/// records its hand-off and its turn end, and opens no episode.
+async fn assert_disabled_resume_opens_no_episode(path: ProxyPath) {
+    let run = record_configured(
+        path,
+        "hd-resume-off",
+        8,
+        0,
+        Some("[anti_halting.overload_resume]\nmax_attempts = 0\n"),
+    )
+    .await;
+    let context = &run.context;
+    let events = session_events_from_ahr(&run.ahr);
+    let recorded = recorded(&events);
+    assert!(
+        recorded.holds.iter().any(|hold| hold.1 == "handed_off"),
+        "the hand-off is still recorded: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.holds.iter().all(|hold| hold.1 != "ended"),
+        "no answer ended the sequence: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.turn_ends >= 1,
+        "the recorder saw Codex's turn end: {recorded:?}; {context}"
+    );
+    assert!(
+        recorded.episodes.is_empty(),
+        "max_attempts = 0 opens no episode: {recorded:?}; {context}"
+    );
+    run.cleanup();
+}
+
 macro_rules! per_path {
     ($check:ident: $($name:ident => $path:expr),+ $(,)?) => {
         $(
@@ -273,4 +324,9 @@ per_path!(assert_answer_after_handoff_opens_no_episode:
     answer_after_handoff_opens_no_resume_episode_rewriting => ProxyPath::Rewriting,
     answer_after_handoff_opens_no_resume_episode_mitm_http => ProxyPath::MitmHttp,
     answer_after_handoff_opens_no_resume_episode_mitm_websocket => ProxyPath::MitmWebSocket,
+);
+// The switch is read by the recorder, after the transport: one path proves
+// that the configuration reaches it.
+per_path!(assert_disabled_resume_opens_no_episode:
+    disabled_resume_opens_no_episode_rewriting => ProxyPath::Rewriting,
 );

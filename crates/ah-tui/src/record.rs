@@ -2034,6 +2034,7 @@ mod session_metadata_tests {
             silence_investigator: None,
             unattended_launch: false,
             one_shot_agent: None,
+            overload_resume: None,
         }
     }
 
@@ -4956,6 +4957,13 @@ pub struct RecordArgs {
     /// arguments are a variant of the CLI's command enum.
     #[arg(skip)]
     pub anti_halting: Option<Box<ah_agents::LiveAntiHaltingSetup>>,
+    /// `[anti_halting.overload_resume]` (HD-AREQ6, `specs/Halt-Discovery.md`
+    /// § "Resuming after an overload the proxy could not absorb" →
+    /// Configuration), resolved and validated by the launcher the way
+    /// `anti_halting` is. The recording's overload-resume rule runs under it;
+    /// `max_attempts = 0` opens no episode. `None` runs the spec's defaults.
+    #[arg(skip)]
+    pub overload_resume: Option<ah_recorder::overload_resume::OverloadResumeConfig>,
     /// Command to execute
     #[arg(required_unless_present = "adopt", default_value = "")]
     pub command: String,
@@ -9215,6 +9223,16 @@ impl PassthroughFeed {
             overload_resume: Default::default(),
         }
     }
+
+    /// Run the feed's overload-resume rule under `config`
+    /// (`[anti_halting.overload_resume]`, [`RecordArgs::overload_resume`]).
+    fn with_overload_resume(
+        mut self,
+        config: ah_recorder::overload_resume::OverloadResumeConfig,
+    ) -> Self {
+        self.overload_resume = ah_recorder::overload_resume::OverloadResumeMonitor::new(config);
+        self
+    }
 }
 
 /// Ends the passthrough recording's span bridge however
@@ -9915,7 +9933,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             Some(session_watcher_stop_notice.clone()),
         ),
         passthrough_telemetry.clone(),
-    );
+    )
+    .with_overload_resume(args.overload_resume.clone().unwrap_or_default());
     // The start profile above claims no request capture, because none is
     // attached yet; the forwarder records the capturing profile once one is.
     let attached_capability = (!passthrough_no_monitoring).then(|| {
@@ -13138,6 +13157,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         writer,
         Some(recording_terminal_state.clone()),
     );
+    // HD-AREQ6: the overload-resume rule runs under the launcher's
+    // `[anti_halting.overload_resume]`, set before any session event is
+    // written through it.
+    if let Some(config) = args.overload_resume.clone() {
+        session.set_overload_resume_config(config);
+    }
     session.attach_backlog(pty_backlog);
     #[cfg(unix)]
     if let Some(channel) = supervisor_stop {

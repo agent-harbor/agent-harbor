@@ -1073,16 +1073,25 @@ async fn run() -> Result<()> {
                     args.terminal_status = Some(settlement.recorder_status());
                     settlement.own_run_directory();
                 }
-                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
-                    args.session_id.as_deref(),
-                    args.no_monitoring,
-                    args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                let anti_halting_settings =
+                    ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
                         ah_cli::live_anti_halting::settings_from_resolved(
                             &config_result.resolved_json,
                         ),
                         args.process_timeouts_mode.as_deref(),
-                    ),
+                    );
+                // HD-AREQ6: the recording's overload-resume rule runs under
+                // `[anti_halting.overload_resume]`.
+                args.overload_resume =
+                    Some(ah_cli::live_anti_halting::floored_overload_resume_config(
+                        &config_result,
+                        &anti_halting_settings,
+                    ));
+                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
+                    args.session_id.as_deref(),
+                    args.no_monitoring,
+                    args.repo.as_deref().map(std::path::Path::new),
+                    &anti_halting_settings,
                     args.agent_software.as_deref(),
                 )
                 .await

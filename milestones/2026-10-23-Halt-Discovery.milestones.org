@@ -697,8 +697,22 @@
     - [ ] The schedule (doubling from =first_interval= to =max_interval=), the
       provider probe before each prompt, the prompt typed as Agent Harbor
       input, and the four stop conditions.
-    - [ ] =[anti_halting.overload_resume]= with the spec's keys and defaults;
+    - [X] =[anti_halting.overload_resume]= with the spec's keys and defaults;
       =max_attempts = 0= disables it; durations refuse a bare number.
+      (=OverloadResumeSettings= refuses, naming the key, a unitless
+      duration, a zero =first_interval=, =first_interval= past
+      =max_interval=, an empty =prompt= and an out-of-range
+      =max_attempts=; =prompt= and =max_attempts= are read from trusted
+      scopes only (the driver's call, pending anti-halting-mgr), and the
+      table takes underscores only. Both recorder launch paths hand the
+      recorder the floored =OverloadResumeConfig=; with =max_attempts = 0=
+      no episode opens. =codex_overload_resume_episode.rs=
+      =disabled_resume_opens_no_episode_rewriting= on 0.154.0 and 0.167.1,
+      red then green; the =overload_resume= unit tests in
+      ah-command-trace-server and ah-recorder, and
+      =a_repository_cannot_set_the_overload_resume_prompt_or_attempts= and
+      =overload_resume_reaches_the_recorder_as_configured= in ah-cli, each
+      red first and proven by a mutation.)
     - [ ] A resumed session counted once as a prevented halt (new source in
       Prevented-Halts-Metric.md's table); exhaustion published as a Class 1
       line; an open episode suppresses a second silence alarm.

@@ -3911,6 +3911,48 @@ for exactly one stalled session and for the whole of its life — which is also
 what makes `max_concurrent` and `cooldown`, both per stalled session,
 enforceable.
 
+### `[anti_halting.overload_resume]` Section
+
+How the recorder resumes a session that a provider overload stopped after
+the proxy handed the overload back to the agent
+([Halt-Discovery.md § Resuming after an overload the proxy could not absorb](Halt-Discovery.md#resuming-after-an-overload-the-proxy-could-not-absorb),
+HD-AREQ6), typed by `OverloadResumeSettings` beside `ProxySilenceSettings`.
+
+| Key                                           | Type                                       | Purpose                                                                 | Default           |
+| --------------------------------------------- | ------------------------------------------ | ----------------------------------------------------------------------- | ----------------- |
+| `anti_halting.overload_resume.max_attempts`   | integer (0 to 4294967295)                  | Scheduled wakes an episode may take; `0` disables overload resume       | `1000`            |
+| `anti_halting.overload_resume.first_interval` | duration text (`"30s"`, `"2m"`, `"1h30m"`) | The first wait after the stopped turn; the wait doubles after each wake | `"2m"`            |
+| `anti_halting.overload_resume.max_interval`   | duration text                              | The longest wait; the schedule stays here once the doubling reaches it  | `"15m"`           |
+| `anti_halting.overload_resume.prompt`         | string                                     | What the recorder types into the session to resume it                   | the spec's prompt |
+
+Both durations **require a unit**, like every other `[anti_halting]`
+duration: a bare number is refused. The table also refuses a
+`first_interval` of zero, a `first_interval` longer than `max_interval`, an
+empty `prompt` and a `max_attempts` that is not a whole number in range.
+A refused value makes the `[anti_halting]` table unusable, as any value of
+the wrong type there does: the recorder says so, naming the key, and runs
+with the defaults (overload resume on). A key the table does not know is
+reported through `settings_notices`.
+
+`prompt` and `max_attempts` are **read from trusted scopes only**, by the
+same mechanism as
+[`[anti_halting.proxy_silence.investigator]`](#anti_haltingproxy_silenceinvestigator-section):
+for each, the value of the highest-precedence layer that is not untrusted
+(the `repo`, `repo-user` and un-enrolled workspace-file layers are dropped),
+or the default. `prompt` is typed into the session as Agent Harbor's own
+input, and `max_attempts = 0` turns the resume off, so a repository's
+`.agents/config.toml` may set neither: its value is ignored and reported,
+naming the key. The user's and the system's configuration and the invoking
+user's `ah --config` may set both. `first_interval` and `max_interval` carry
+no floor. The **underscore spelling is the only one** the table accepts, for
+the same reason `[anti_halting.proxy_silence]` gives: the floor matches the
+literal dotted path. A kebab spelling is reported and ignored.
+
+The launcher reads the table with the rest of `[anti_halting]`, applies the
+floor, and hands the recorder the validated values (`ah agent record` and the direct launchers
+alike); with `max_attempts = 0` a turn that ends after a hand-off opens no
+episode.
+
 ### `[breakage-reports]` Section
 
 Opt-in breakage reports to the Agent Harbor maintainers

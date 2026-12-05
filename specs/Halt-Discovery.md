@@ -488,7 +488,19 @@ prompt = "The session was interrupted due to Codex server overload. Please resum
 ```
 
 The defaults are agent-proposed apart from those HD-AREQ6 states (a very
-high `max_attempts`, a cap of about 15 minutes). It applies to every session
+high `max_attempts`, a cap of about 15 minutes). The table also refuses a
+zero `first_interval`, a `first_interval` longer than `max_interval` and an
+empty `prompt`; a refused value is reported, naming the key, and the
+defaults apply, as for any unusable `[anti_halting]` value
+([Configuration.md](Configuration.md#anti_haltingoverload_resume-section)).
+`prompt` and `max_attempts` are read from trusted scopes only (the user's
+and the system's configuration, and the invoking user's `ah --config`), the
+way `[anti_halting.proxy_silence.investigator]` is: `prompt` is typed into
+the session as Agent Harbor's own input and `max_attempts = 0` turns the
+resume off, so a repository's `.agents/config.toml` may set neither; its
+value is ignored and reported, naming the key (the driver's call, pending
+anti-halting-mgr, 2026-12-04). The table takes the underscore spelling only,
+because the floor matches the literal key. It applies to every session
 whose LLM traffic goes through the proxy, attended or not: a human who types
 ends the episode.
 

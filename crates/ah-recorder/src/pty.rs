@@ -1798,6 +1798,17 @@ impl RecordingSession {
         &self.overload_resume
     }
 
+    /// Run the overload-resume rule under `config`
+    /// (`[anti_halting.overload_resume]`, as the launcher resolved it).
+    /// Called once, before the first session event is written: it replaces
+    /// the rule, and with it anything the default one had observed.
+    pub fn set_overload_resume_config(
+        &mut self,
+        config: crate::overload_resume::OverloadResumeConfig,
+    ) {
+        self.overload_resume = crate::overload_resume::OverloadResumeMonitor::new(config);
+    }
+
     /// Feed a session event into the fusion buffer from an external source
     /// (e.g., the session watcher in ah-agents).
     ///

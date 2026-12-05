@@ -801,6 +801,7 @@ impl AntiHaltingConfig {
 /// | `[output_guard] max_lines`, `max_bytes`, `line_rate_limit`, `preview_head_lines`, `preview_tail_lines` | the output guard the monitor feeds |
 /// | `[process_timeouts] mode`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval` | [`ProcessTimeouts`]: each conclusion's delivery and its reminder schedule |
 /// | `[proxy_silence] enabled`, `threshold`, `on_silence`, `unattended_only` | [`ProxySilenceSettings`]: the LLM proxy's session-silence detector (`specs/Halt-Discovery.md` § "Session silence detection") |
+/// | `[overload_resume] max_attempts`, `first_interval`, `max_interval`, `prompt` | [`OverloadResumeSettings`]: the recorder's resume of a session a provider overload stopped (`specs/Halt-Discovery.md` § "Resuming after an overload the proxy could not absorb") |
 ///
 /// Every other key is reported by [`settings_notices`] — with the milestone
 /// that will honour it, or why it is refused — never silently accepted.
@@ -834,6 +835,9 @@ pub struct AntiHaltingSettings {
     /// `[anti_halting.proxy_silence]`. Underscores only — see
     /// [`ProxySilenceSettings`].
     pub proxy_silence: ProxySilenceSettings,
+    /// `[anti_halting.overload_resume]`. Underscores only — see
+    /// [`OverloadResumeSettings`].
+    pub overload_resume: OverloadResumeSettings,
 }
 
 impl Default for AntiHaltingSettings {
@@ -850,7 +854,196 @@ impl Default for AntiHaltingSettings {
             loop_detector: LoopDetectorSettings::default(),
             thinking_stall: ThinkingStallSettings::default(),
             proxy_silence: ProxySilenceSettings::default(),
+            overload_resume: OverloadResumeSettings::default(),
         }
+    }
+}
+
+/// `[anti_halting.overload_resume]` (`specs/Halt-Discovery.md` § "Resuming
+/// after an overload the proxy could not absorb" → Configuration, HD-AREQ6),
+/// with the spec's defaults.
+///
+/// Like `[anti_halting.proxy_silence]` this does not configure the
+/// in-process Anti-Halting Monitor: the launcher hands these values to the
+/// recorder, whose overload-resume rule (`ah_recorder::overload_resume`)
+/// opens an episode when a turn ends after the proxy handed an overload back
+/// to the agent, and runs the resume schedule under them.
+///
+/// **Validated as it is read.** A value the rule cannot run under is
+/// refused, with an error naming the key, rather than replaced: both
+/// durations need a unit (a bare number is refused, as every `[anti_halting]`
+/// duration refuses one), `first_interval` must be longer than zero and no
+/// longer than `max_interval` (the schedule doubles from the one to the
+/// other), `prompt` must not be empty, and `max_attempts` must be a whole
+/// number that fits a `u32`. A refused value makes the `[anti_halting]`
+/// table unusable, which the loader reports with this error, as it does
+/// for any value of the wrong type here.
+///
+/// **`max_attempts` and `prompt` are read from trusted scopes only**
+/// (`ah_cli::security_floor::floor_overload_resume`): `prompt` is typed into
+/// the session as Agent Harbor's own input, and `max_attempts = 0` turns the
+/// resume off, so a repository's `.agents/config.toml` may set neither; its
+/// value is ignored and reported. The launcher applies that floor before it
+/// hands the values to the recorder. `first_interval` and `max_interval`
+/// carry no floor.
+///
+/// **This subsection takes the underscore spelling only**, as
+/// `[anti_halting.proxy_silence]` does and for the same reason: the floor
+/// matches the literal dotted path a layer wrote, so a second accepted
+/// spelling of a floored key would be a bypass. A kebab spelling is reported
+/// by [`settings_notices`] and ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawOverloadResumeSettings")]
+pub struct OverloadResumeSettings {
+    /// How many scheduled wakes an episode may take. `0` disables overload
+    /// resume ([`Self::enabled`]). Default 1000.
+    pub max_attempts: u32,
+    /// The first wait after the stopped turn. Default 2 minutes.
+    #[serde(serialize_with = "duration_text::serialize")]
+    pub first_interval: Duration,
+    /// The longest wait the doubling reaches. Default 15 minutes.
+    #[serde(serialize_with = "duration_text::serialize")]
+    pub max_interval: Duration,
+    /// What the recorder types into the session to resume it.
+    pub prompt: String,
+}
+
+/// `[anti_halting.overload_resume] prompt`'s default.
+const OVERLOAD_RESUME_DEFAULT_PROMPT: &str = "The session was interrupted due to Codex server \
+     overload. Please resume all work. (Sent automatically by Agent Harbor.)";
+
+impl Default for OverloadResumeSettings {
+    fn default() -> Self {
+        Self {
+            max_attempts: 1000,
+            first_interval: Duration::from_secs(2 * 60),
+            max_interval: Duration::from_secs(15 * 60),
+            prompt: OVERLOAD_RESUME_DEFAULT_PROMPT.to_string(),
+        }
+    }
+}
+
+impl OverloadResumeSettings {
+    /// Whether overload resume is on: `max_attempts = 0` disables it
+    /// (HD-AREQ6).
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.max_attempts > 0
+    }
+
+    /// Whether the values relate as the resume schedule needs: a positive
+    /// `first_interval` no longer than `max_interval`, and a `prompt` with
+    /// something in it. The error names the key and says why.
+    ///
+    /// # Errors
+    ///
+    /// The first relation that does not hold.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.first_interval.is_zero() {
+            return Err(
+                "[anti_halting.overload_resume] first_interval must be longer than zero: the \
+                 recorder waits it before the first wake"
+                    .to_string(),
+            );
+        }
+        if self.first_interval > self.max_interval {
+            return Err(format!(
+                "[anti_halting.overload_resume] first_interval ({}ms) is longer than \
+                 max_interval ({}ms): the wait doubles from first_interval up to max_interval",
+                self.first_interval.as_millis(),
+                self.max_interval.as_millis()
+            ));
+        }
+        if self.prompt.trim().is_empty() {
+            return Err(
+                "[anti_halting.overload_resume] prompt is empty: it is what the recorder types \
+                 into the session to resume it"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// `[anti_halting.overload_resume]` as written, before it is validated into
+/// [`OverloadResumeSettings`]. Each value is kept as it was written so the
+/// refusal can name the key and quote the value: `duration_text`'s own error
+/// cannot say which key it was reading.
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawOverloadResumeSettings {
+    max_attempts: serde_json::Value,
+    first_interval: serde_json::Value,
+    max_interval: serde_json::Value,
+    prompt: serde_json::Value,
+}
+
+impl Default for RawOverloadResumeSettings {
+    fn default() -> Self {
+        let defaults = OverloadResumeSettings::default();
+        let duration =
+            |duration: Duration| serde_json::Value::String(format!("{}ms", duration.as_millis()));
+        Self {
+            max_attempts: defaults.max_attempts.into(),
+            first_interval: duration(defaults.first_interval),
+            max_interval: duration(defaults.max_interval),
+            prompt: defaults.prompt.into(),
+        }
+    }
+}
+
+/// `value`, written for the duration `key`, or the refusal naming the key.
+fn overload_resume_duration(key: &str, value: &serde_json::Value) -> Result<Duration, String> {
+    match value {
+        serde_json::Value::String(text) => duration_text::parse(text).ok_or_else(|| {
+            format!(
+                "[anti_halting.overload_resume] {key} = {value} is not a duration: write it with \
+                 a unit on every term, e.g. \"90s\", \"2m\" or \"1h30m\""
+            )
+        }),
+        serde_json::Value::Number(_) => Err(format!(
+            "[anti_halting.overload_resume] {key} = {value} is a bare number, which is refused: \
+             write it with a unit, e.g. \"2m\""
+        )),
+        _ => Err(format!(
+            "[anti_halting.overload_resume] {key} = {value} is not a duration: write it as text \
+             with a unit, e.g. \"2m\""
+        )),
+    }
+}
+
+impl TryFrom<RawOverloadResumeSettings> for OverloadResumeSettings {
+    type Error = String;
+
+    fn try_from(raw: RawOverloadResumeSettings) -> Result<Self, Self::Error> {
+        let max_attempts = raw
+            .max_attempts
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or_else(|| {
+                format!(
+                    "[anti_halting.overload_resume] max_attempts = {} is not a count of attempts: \
+                     write a whole number from 0 (which disables overload resume) to {}",
+                    raw.max_attempts,
+                    u32::MAX
+                )
+            })?;
+        let first_interval = overload_resume_duration("first_interval", &raw.first_interval)?;
+        let max_interval = overload_resume_duration("max_interval", &raw.max_interval)?;
+        let serde_json::Value::String(prompt) = raw.prompt else {
+            return Err(format!(
+                "[anti_halting.overload_resume] prompt = {} is not text",
+                raw.prompt
+            ));
+        };
+        let settings = Self {
+            max_attempts,
+            first_interval,
+            max_interval,
+            prompt,
+        };
+        settings.validate()?;
+        Ok(settings)
     }
 }
 
@@ -1376,6 +1569,11 @@ const INVESTIGATOR_KEYS: &[&str] = &[
 /// keeps an accepted-and-ignored table from being silent.
 const PROXY_SILENCE_DEFERRED_TABLES: &[(&str, &str)] = &[];
 
+/// The keys of `[anti_halting.overload_resume]` (`specs/Halt-Discovery.md` §
+/// "Resuming after an overload the proxy could not absorb" → Configuration),
+/// all honoured.
+const OVERLOAD_RESUME_KEYS: &[&str] = &["max_attempts", "first_interval", "max_interval", "prompt"];
+
 /// The keys of `[anti_halting.interactive_background]`.
 const INTERACTIVE_BACKGROUND_KEYS: &[&str] =
     &["enabled", "timeout", "max_concurrent", "show_alternatives"];
@@ -1685,6 +1883,39 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                                 ),
                             )),
                         }
+                    }
+                }
+            }
+            "overload_resume" => {
+                // Underscores only, as for `proxy_silence`: `max_attempts`
+                // and `prompt` are floored by the literal dotted path, so a
+                // second accepted spelling would be a bypass. Every key is
+                // honoured; a value it refuses makes the table unusable,
+                // which the loader reports with the refusal.
+                if key.contains('-') {
+                    notices.push(warn(
+                        key.clone(),
+                        "is spelled with dashes; [anti_halting.overload_resume] takes \
+                         underscores only, and this table is ignored"
+                            .into(),
+                    ));
+                    continue;
+                }
+                for inner in value.as_object().into_iter().flatten().map(|(inner, _)| inner) {
+                    if inner.contains('-') {
+                        notices.push(warn(
+                            format!("overload_resume.{inner}"),
+                            "is spelled with dashes; [anti_halting.overload_resume] takes \
+                             underscores only, and this key is ignored"
+                                .into(),
+                        ));
+                        continue;
+                    }
+                    if !OVERLOAD_RESUME_KEYS.contains(&inner.as_str()) {
+                        notices.push(warn(
+                            format!("overload_resume.{inner}"),
+                            "is not an [anti_halting] key and is ignored".into(),
+                        ));
                     }
                 }
             }
@@ -2509,6 +2740,232 @@ mod tests {
             !notices.iter().any(|notice| notice.key == "proxy_silence"),
             "the subsection itself is known: {notices:#?}"
         );
+    }
+
+    /// `[anti_halting.overload_resume]` (`specs/Halt-Discovery.md` §
+    /// "Resuming after an overload the proxy could not absorb" →
+    /// Configuration): the spec's defaults, which leave the feature on, and
+    /// every key read in the underscore spelling, the only one it takes.
+    #[test]
+    fn test_overload_resume_settings_follow_the_spec() {
+        let defaults = OverloadResumeSettings {
+            max_attempts: 1000,
+            first_interval: Duration::from_secs(120),
+            max_interval: Duration::from_secs(900),
+            prompt: "The session was interrupted due to Codex server overload. Please resume all \
+                     work. (Sent automatically by Agent Harbor.)"
+                .to_string(),
+        };
+        assert_eq!(
+            AntiHaltingSettings::default().overload_resume,
+            defaults,
+            "the spec's defaults: 1000 attempts, 2m doubling to 15m, the spec's prompt"
+        );
+        assert!(defaults.enabled(), "on by default");
+        for table in [
+            serde_json::json!({}),
+            serde_json::json!({ "overload_resume": {} }),
+        ] {
+            let settings: AntiHaltingSettings =
+                serde_json::from_value(table.clone()).expect("an absent or empty table loads");
+            assert_eq!(settings.overload_resume, defaults, "{table}");
+        }
+
+        let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": {
+                "max_attempts": 7,
+                "first_interval": "250ms",
+                "max_interval": "1h30m",
+                "prompt": "Carry on."
+            }
+        }))
+        .expect("the spec's table loads");
+        assert_eq!(
+            settings.overload_resume,
+            OverloadResumeSettings {
+                max_attempts: 7,
+                first_interval: Duration::from_millis(250),
+                max_interval: Duration::from_secs(5_400),
+                prompt: "Carry on.".to_string(),
+            }
+        );
+
+        let partial: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "max_interval": "30m" }
+        }))
+        .expect("a partial table loads");
+        assert_eq!(
+            partial.overload_resume,
+            OverloadResumeSettings {
+                max_interval: Duration::from_secs(1_800),
+                ..defaults.clone()
+            },
+            "an unset key keeps its default"
+        );
+
+        // Underscores only: `max_attempts` and `prompt` are floored by
+        // their literal dotted path, so a kebab spelling is not read (and
+        // `settings_notices` reports it).
+        let kebab: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload-resume": { "max_attempts": 0 },
+            "overload_resume": { "max-attempts": 0, "first-interval": "1m" }
+        }))
+        .expect("kebab spellings are ignored, not a parse error");
+        assert_eq!(
+            kebab.overload_resume, defaults,
+            "neither a kebab table nor a kebab key is a spelling of this table's keys"
+        );
+
+        // A settings value survives being written out and read back: the
+        // durations are written with a unit.
+        let round_trip: AntiHaltingSettings =
+            serde_json::from_value(serde_json::to_value(&settings).expect("serialize"))
+                .expect("the written settings read back");
+        assert_eq!(round_trip.overload_resume, settings.overload_resume);
+    }
+
+    /// `max_attempts = 0` disables overload resume (HD-AREQ6); any other
+    /// count leaves it on.
+    #[test]
+    fn test_overload_resume_max_attempts_zero_disables_it() {
+        let off: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "max_attempts": 0 }
+        }))
+        .expect("0 is a valid count");
+        assert_eq!(off.overload_resume.max_attempts, 0);
+        assert!(!off.overload_resume.enabled());
+        let one: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "max_attempts": 1 }
+        }))
+        .expect("1 is a valid count");
+        assert!(one.overload_resume.enabled());
+    }
+
+    /// The values `[anti_halting.overload_resume]` refuses, each with an
+    /// error naming the key: a duration without a unit (a bare number, or a
+    /// unitless string), a zero `first_interval`, a `first_interval` longer
+    /// than `max_interval`, an empty `prompt`, and a `max_attempts` that is
+    /// not a count.
+    #[test]
+    fn test_overload_resume_refuses_unusable_values() {
+        let refused = |table: serde_json::Value| -> String {
+            match serde_json::from_value::<AntiHaltingSettings>(serde_json::json!({
+                "overload_resume": table.clone()
+            })) {
+                Ok(settings) => panic!("{table} was accepted: {:?}", settings.overload_resume),
+                Err(error) => error.to_string(),
+            }
+        };
+        for key in ["first_interval", "max_interval"] {
+            let bare = refused(serde_json::json!({ key: 120 }));
+            assert!(
+                bare.contains(key) && bare.contains("bare number"),
+                "a bare number is refused, naming {key}: {bare}"
+            );
+            let unitless = refused(serde_json::json!({ key: "120" }));
+            assert!(
+                unitless.contains(key) && unitless.contains("unit"),
+                "a unitless string is refused, naming {key}: {unitless}"
+            );
+            let other = refused(serde_json::json!({ key: true }));
+            assert!(other.contains(key), "{other}");
+        }
+        let zero = refused(serde_json::json!({ "first_interval": "0s" }));
+        assert!(
+            zero.contains("first_interval") && zero.contains("zero"),
+            "a zero first wait is refused: {zero}"
+        );
+        let inverted =
+            refused(serde_json::json!({ "first_interval": "20m", "max_interval": "15m" }));
+        assert!(
+            inverted.contains("first_interval") && inverted.contains("max_interval"),
+            "a first wait past the cap is refused: {inverted}"
+        );
+        let past_default_cap = refused(serde_json::json!({ "first_interval": "16m" }));
+        assert!(
+            past_default_cap.contains("max_interval"),
+            "against the default cap too: {past_default_cap}"
+        );
+        for prompt in [
+            serde_json::json!(""),
+            serde_json::json!("  \n"),
+            serde_json::json!(5),
+        ] {
+            let error = refused(serde_json::json!({ "prompt": prompt }));
+            assert!(error.contains("prompt"), "{prompt} is refused: {error}");
+        }
+        for count in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("10"),
+            serde_json::json!(u64::from(u32::MAX) + 1),
+        ] {
+            let error = refused(serde_json::json!({ "max_attempts": count }));
+            assert!(
+                error.contains("max_attempts"),
+                "{count} is refused: {error}"
+            );
+        }
+
+        // The boundaries that are accepted.
+        let equal: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "first_interval": "15m", "max_interval": "15m" }
+        }))
+        .expect("a first wait equal to the cap is a schedule that never doubles");
+        assert_eq!(
+            equal.overload_resume.first_interval,
+            equal.overload_resume.max_interval
+        );
+        let max: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "overload_resume": { "max_attempts": u32::MAX }
+        }))
+        .expect("the largest count");
+        assert_eq!(max.overload_resume.max_attempts, u32::MAX);
+    }
+
+    /// `[anti_halting.overload_resume]` is honoured: its own keys are not
+    /// reported, an unknown key inside it is, and so are the kebab
+    /// spellings of the table and of a key, which it does not read.
+    #[test]
+    fn test_unknown_overload_resume_keys_are_reported() {
+        let notices = settings_notices(&serde_json::json!({
+            "overload_resume": {
+                "max_attempts": 5,
+                "first_interval": "1m",
+                "max_interval": "10m",
+                "prompt": "go on",
+                "jitter": "5s",
+                "max-interval": "20m"
+            },
+            "overload-resume": { "max_attempts": 5 }
+        }));
+        let said = |key: &str, needle: &str| {
+            notices
+                .iter()
+                .any(|notice| notice.key == key && notice.message.contains(needle))
+        };
+        assert!(
+            said("overload_resume.jitter", "not an [anti_halting] key"),
+            "{notices:#?}"
+        );
+        assert!(said("overload-resume", "underscores only"), "{notices:#?}");
+        assert!(
+            said("overload_resume.max-interval", "underscores only"),
+            "{notices:#?}"
+        );
+        for honoured in [
+            "overload_resume",
+            "overload_resume.max_attempts",
+            "overload_resume.first_interval",
+            "overload_resume.max_interval",
+            "overload_resume.prompt",
+        ] {
+            assert!(
+                !notices.iter().any(|notice| notice.key == honoured),
+                "{honoured}: {notices:#?}"
+            );
+        }
+        assert_eq!(notices.len(), 3, "{notices:#?}");
     }
 
     /// `[anti_halting.interactive_background]` loads with the spec's defaults

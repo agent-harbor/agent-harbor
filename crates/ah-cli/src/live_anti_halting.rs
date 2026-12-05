@@ -276,6 +276,82 @@ fn report_notices(table: &serde_json::Value) {
     }
 }
 
+/// `[anti_halting.overload_resume]` (HD-AREQ6, `specs/Halt-Discovery.md` §
+/// "Resuming after an overload the proxy could not absorb" → Configuration)
+/// as the recorder's overload-resume rule takes it.
+///
+/// The settings are already validated: the table refuses a bare-number
+/// duration, a zero `first_interval`, a `first_interval` past
+/// `max_interval` and an empty `prompt` when it is read, and a refused
+/// table leaves [`settings_from_resolved`] with the defaults, said loudly.
+/// `max_attempts = 0` passes through as it is: the recorder then opens no
+/// episode.
+#[must_use]
+pub fn overload_resume_config(
+    settings: &AntiHaltingSettings,
+) -> ah_recorder::overload_resume::OverloadResumeConfig {
+    let resume = &settings.overload_resume;
+    ah_recorder::overload_resume::OverloadResumeConfig {
+        max_attempts: resume.max_attempts,
+        first_interval: resume.first_interval,
+        max_interval: resume.max_interval,
+        prompt: resume.prompt.clone(),
+    }
+}
+
+/// [`overload_resume_config`] for the recorder of a launch whose
+/// configuration is `resolved`, with `settings` read from it: `max_attempts`
+/// and `prompt` taken from trusted scopes only
+/// ([`crate::security_floor::floor_overload_resume`]), so a repository's
+/// `.agents/config.toml` can neither turn the resume off nor choose what is
+/// typed into the session.
+///
+/// Both recorder launch paths (`ah agent record` and the direct launchers)
+/// go through this, and nothing else should hand the recorder a config.
+#[must_use]
+pub fn floored_overload_resume_config(
+    resolved: &crate::config::ConfigResult,
+    settings: &AntiHaltingSettings,
+) -> ah_recorder::overload_resume::OverloadResumeConfig {
+    let mut settings = settings.clone();
+    crate::security_floor::floor_overload_resume(
+        &resolved.provenance,
+        &resolved.resolved_json,
+        &mut settings.overload_resume,
+    );
+    overload_resume_config(&settings)
+}
+
+/// [`settings_for`] and the recorder's [`floored_overload_resume_config`]
+/// from the same configuration load.
+#[must_use]
+pub fn settings_and_overload_resume_for(
+    repo: Option<&Path>,
+) -> (
+    AntiHaltingSettings,
+    ah_recorder::overload_resume::OverloadResumeConfig,
+) {
+    let repo = repo.and_then(Path::to_str);
+    match crate::config::load_config(repo, None, None) {
+        Ok(resolved) => {
+            let settings = settings_from_resolved(&resolved.resolved_json);
+            let resume = floored_overload_resume_config(&resolved, &settings);
+            (settings, resume)
+        }
+        Err(error) => {
+            warn!(
+                component = "ah-cli",
+                operation = "live_anti_halting",
+                "could not load the configuration, monitoring with the [anti_halting] \
+                 defaults: {error:#}"
+            );
+            let settings = AntiHaltingSettings::default();
+            let resume = overload_resume_config(&settings);
+            (settings, resume)
+        }
+    }
+}
+
 /// The `[anti_halting]` settings of the configuration that applies in
 /// `repo` (the standard chain: system, user, repository, environment).
 #[must_use]
@@ -572,6 +648,60 @@ fn anchored_evidence_dir(dir: &Path, repo: Option<&Path>) -> PathBuf {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    use ah_recorder::overload_resume::OverloadResumeConfig;
+
+    /// `[anti_halting.overload_resume]` reaches the recorder as configured
+    /// (HD-AREQ6): the configuration's defaults are the recorder's, every
+    /// key is carried, `max_attempts = 0` arrives as a disabled rule, and a
+    /// refused table (a bare-number duration) leaves the defaults rather
+    /// than a half-read table.
+    #[test]
+    fn overload_resume_reaches_the_recorder_as_configured() {
+        assert_eq!(
+            overload_resume_config(&AntiHaltingSettings::default()),
+            OverloadResumeConfig::default(),
+            "the configuration's defaults and the recorder's are the same values"
+        );
+        let settings = settings_from_resolved(&serde_json::json!({
+            "anti_halting": {
+                "overload_resume": {
+                    "max_attempts": 0,
+                    "first_interval": "1s",
+                    "max_interval": "4s",
+                    "prompt": "Resume, please."
+                }
+            }
+        }));
+        let config = overload_resume_config(&settings);
+        assert_eq!(
+            config,
+            OverloadResumeConfig {
+                max_attempts: 0,
+                first_interval: Duration::from_secs(1),
+                max_interval: Duration::from_secs(4),
+                prompt: "Resume, please.".to_string(),
+            }
+        );
+        assert!(
+            !config.enabled(),
+            "max_attempts = 0 disables overload resume"
+        );
+        let kebab = settings_from_resolved(&serde_json::json!({
+            "anti-halting": { "overload_resume": { "max_attempts": 2 } }
+        }));
+        assert_eq!(overload_resume_config(&kebab).max_attempts, 2);
+        let refused = settings_from_resolved(&serde_json::json!({
+            "anti_halting": {
+                "overload_resume": { "max_attempts": 0, "first_interval": 120 }
+            }
+        }));
+        assert_eq!(
+            overload_resume_config(&refused),
+            OverloadResumeConfig::default(),
+            "a refused table is not read in part"
+        );
+    }
 
     /// The recorder's monitor follows the configuration: the spec's table
     /// (either spelling) is honoured, a malformed one falls back to the

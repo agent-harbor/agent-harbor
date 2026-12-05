@@ -25,14 +25,80 @@
 //! after it. An open episode is what the resume schedule, the provider probe
 //! and the prompt attach to; it closes for one of
 //! [`EpisodeCloseReason`]'s stop conditions.
+//!
+//! [`OverloadResumeConfig`] is `[anti_halting.overload_resume]` as the
+//! recorder uses it (`specs/Halt-Discovery.md` § "Resuming after an overload
+//! the proxy could not absorb" → Configuration). The launcher reads and
+//! validates the table (`ah_command_trace_server::anti_halting::
+//! OverloadResumeSettings`) and hands the recorder this typed copy; with
+//! `max_attempts = 0` the feature is off and the rule opens no episode.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ah_rest_api_contract::{
     AwaitingInputKind, OVERLOAD_HOLD_PHASE_ENDED, OVERLOAD_HOLD_PHASE_HANDED_OFF,
     OVERLOAD_RESUME_OPENED_TURN_ENDED_AFTER_HANDOFF, OVERLOAD_RESUME_STATE_CLOSED,
     OVERLOAD_RESUME_STATE_OPENED, SessionEvent,
 };
+
+/// `[anti_halting.overload_resume] max_attempts`'s default: the spec's "very
+/// high" bound on wakes (HD-AREQ6), about 10 days at the `max_interval` cap.
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 1000;
+
+/// `[anti_halting.overload_resume] first_interval`'s default: 2 minutes.
+pub const DEFAULT_FIRST_INTERVAL: Duration = Duration::from_secs(2 * 60);
+
+/// `[anti_halting.overload_resume] max_interval`'s default: the spec's cap of
+/// about 15 minutes (HD-AREQ6).
+pub const DEFAULT_MAX_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// `[anti_halting.overload_resume] prompt`'s default: what the recorder types
+/// into a session the provider's overload stopped.
+pub const DEFAULT_PROMPT: &str = "The session was interrupted due to Codex server overload. \
+     Please resume all work. (Sent automatically by Agent Harbor.)";
+
+/// `[anti_halting.overload_resume]`, validated, as the recorder uses it.
+///
+/// The launcher builds it from the configuration, which refuses a value
+/// that breaks the invariants below (a bare-number duration, a zero
+/// `first_interval`, a `first_interval` past `max_interval`, an empty
+/// `prompt`), so a recorder never sees one. [`Default`] is the spec's
+/// defaults, which is also what a recorder no launcher configured uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverloadResumeConfig {
+    /// How many scheduled wakes an episode may take before it closes as
+    /// [`EpisodeCloseReason::AttemptsExhausted`]. `0` disables the feature:
+    /// no episode opens ([`Self::enabled`]).
+    pub max_attempts: u32,
+    /// The first wait after the turn ends. Positive.
+    pub first_interval: Duration,
+    /// The longest wait: the schedule doubles from `first_interval` up to
+    /// this and stays there. At least `first_interval`.
+    pub max_interval: Duration,
+    /// What the recorder types into the session to resume it. Not empty.
+    pub prompt: String,
+}
+
+impl Default for OverloadResumeConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            first_interval: DEFAULT_FIRST_INTERVAL,
+            max_interval: DEFAULT_MAX_INTERVAL,
+            prompt: DEFAULT_PROMPT.to_string(),
+        }
+    }
+}
+
+impl OverloadResumeConfig {
+    /// Whether overload resume is on: `max_attempts = 0` disables it
+    /// (HD-AREQ6), and then a stopped turn opens no episode.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        self.max_attempts > 0
+    }
+}
 
 /// Why an overload-resume episode closed: the stop conditions of
 /// `specs/Halt-Discovery.md` § "The recorder resumes the session".
@@ -97,8 +163,13 @@ struct PendingHandoff {
 }
 
 /// The overload-resume rule over the session events the recorder writes.
+///
+/// [`Default`] runs it under the spec's default configuration.
 #[derive(Debug, Default)]
 pub struct OverloadResumeTracker {
+    /// `[anti_halting.overload_resume]`: whether the rule opens episodes at
+    /// all, and what the resume schedule an episode runs is.
+    config: OverloadResumeConfig,
     /// A delivered hand-off that no answer has followed yet: the trigger,
     /// armed until the turn ends (opening an episode) or an answer arrives.
     pending: Option<PendingHandoff>,
@@ -109,6 +180,20 @@ pub struct OverloadResumeTracker {
 }
 
 impl OverloadResumeTracker {
+    /// The rule under `config`.
+    #[must_use]
+    pub fn new(config: OverloadResumeConfig) -> Self {
+        Self {
+            config,
+            ..Self::default()
+        }
+    }
+
+    /// The configuration the rule runs under.
+    pub fn config(&self) -> &OverloadResumeConfig {
+        &self.config
+    }
+
     /// Observe one event the recorder wrote, at `now_ms`, and return the
     /// event to write after it, if it opened an episode.
     ///
@@ -118,7 +203,13 @@ impl OverloadResumeTracker {
     ///   one is already open: that stop is the open episode's. Either way the
     ///   trigger is spent, so one stop opens at most one episode however
     ///   many sources report the turn's end.
+    ///
+    /// Under `max_attempts = 0` nothing arms and nothing opens: the feature
+    /// is off ([`OverloadResumeConfig::enabled`]).
     pub fn observe_at(&mut self, event: &SessionEvent, now_ms: u64) -> Option<SessionEvent> {
+        if !self.config.enabled() {
+            return None;
+        }
         match event {
             SessionEvent::ProxyOverloadHold(hold) => {
                 if hold.phase == OVERLOAD_HOLD_PHASE_HANDED_OFF.as_bytes() {
@@ -207,6 +298,14 @@ pub struct OverloadResumeMonitor {
 }
 
 impl OverloadResumeMonitor {
+    /// A monitor whose rule runs under `config`.
+    #[must_use]
+    pub fn new(config: OverloadResumeConfig) -> Self {
+        Self {
+            tracker: Arc::new(Mutex::new(OverloadResumeTracker::new(config))),
+        }
+    }
+
     /// [`OverloadResumeTracker::observe_at`] now.
     pub fn observe(&self, event: &SessionEvent) -> Option<SessionEvent> {
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
@@ -339,6 +438,76 @@ mod tests {
         assert_eq!(
             opened(tracker.observe_at(&turn_ended(), 8)).episode_id,
             b"seq#2"
+        );
+    }
+
+    /// The configuration's defaults are the spec's
+    /// (`specs/Halt-Discovery.md` § "Resuming after an overload the proxy
+    /// could not absorb" → Configuration), and they leave the feature on.
+    #[test]
+    fn the_default_configuration_is_the_specs() {
+        let config = OverloadResumeConfig::default();
+        assert_eq!(config.max_attempts, 1000);
+        assert_eq!(config.first_interval, Duration::from_secs(120));
+        assert_eq!(config.max_interval, Duration::from_secs(900));
+        assert_eq!(
+            config.prompt,
+            "The session was interrupted due to Codex server overload. Please resume all work. \
+             (Sent automatically by Agent Harbor.)"
+        );
+        assert!(config.enabled());
+        assert_eq!(
+            OverloadResumeTracker::default().config(),
+            &config,
+            "an unconfigured rule runs under the defaults"
+        );
+        assert!(
+            OverloadResumeConfig {
+                max_attempts: 1,
+                ..config
+            }
+            .enabled(),
+            "one attempt is on"
+        );
+    }
+
+    /// `max_attempts = 0` disables overload resume (HD-AREQ6): a turn that
+    /// ends after a hand-off opens no episode, through the tracker and
+    /// through the monitor the recorders share, and nothing stays armed for
+    /// a later turn end. The same events open one under `max_attempts = 1`.
+    #[test]
+    fn max_attempts_zero_opens_no_episode() {
+        let disabled = OverloadResumeConfig {
+            max_attempts: 0,
+            ..OverloadResumeConfig::default()
+        };
+        assert!(!disabled.enabled());
+        let mut tracker = OverloadResumeTracker::new(disabled.clone());
+        assert_eq!(
+            tracker.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1),
+            None
+        );
+        assert_eq!(tracker.observe_at(&turn_ended(), 2), None, "no episode");
+        assert_eq!(tracker.observe_at(&turn_ended(), 3), None, "nor later");
+        assert!(tracker.open_episode().is_none());
+        assert_eq!(tracker.close_at(EpisodeCloseReason::SessionEnded, 4), None);
+
+        let monitor = OverloadResumeMonitor::new(disabled);
+        assert_eq!(
+            monitor.observe(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50)),
+            None
+        );
+        assert_eq!(monitor.observe(&turn_ended()), None, "the shared monitor");
+
+        let mut enabled = OverloadResumeTracker::new(OverloadResumeConfig {
+            max_attempts: 1,
+            ..OverloadResumeConfig::default()
+        });
+        enabled.observe_at(&hold("seq", OVERLOAD_HOLD_PHASE_HANDED_OFF, 1, 50), 1);
+        assert_eq!(
+            opened(enabled.observe_at(&turn_ended(), 2)).episode_id,
+            b"seq#1",
+            "the control: the same events open an episode when the feature is on"
         );
     }
 
