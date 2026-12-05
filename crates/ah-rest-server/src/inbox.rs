@@ -768,6 +768,12 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::LoginRequest => 3,
         ah_inbox::InboxItemKind::ApprovalRequest => 3,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => 4,
+        // An AREQ approval does not stop the agent: like an async feedback
+        // request, it never hides a wait that does.
+        ah_inbox::InboxItemKind::AreqApproval => 0,
+        ah_inbox::InboxItemKind::SecurityApproval | ah_inbox::InboxItemKind::InteractiveCommand => {
+            3
+        }
     }
 }
 
@@ -1120,6 +1126,19 @@ struct ItemContext {
     manager: Option<ah_rest_api_contract::ManagerRequest>,
     /// The budget approval of a `budget_approval_required` item.
     budget: Option<ah_rest_api_contract::InboxBudgetApproval>,
+    /// The gate of a security approval.
+    security: Option<ah_rest_api_contract::InboxSecurityApproval>,
+}
+
+/// A sudo or egress gate parked for a person on one of the caller's
+/// sessions: a `security_approval` item (`specs/Inbox-Prioritization.md`
+/// § Inbox Items). The gates live in the sudo and domain approval bridges
+/// (`crate::sudo_approvals`, `crate::domain_approvals`), not in a session's
+/// timeline, so a gate is listed beside the session's own wait, if it has one.
+struct SecurityGate {
+    session: Session,
+    security: ah_rest_api_contract::InboxSecurityApproval,
+    since: DateTime<Utc>,
 }
 
 /// One session paused on a tripped cap, before the sessions paused on the
@@ -1215,6 +1234,12 @@ pub async fn item_waits(
         return Ok(false);
     };
     let roster = state.session_store.active_sessions().filter(|topics| topics.roster.is_seeded());
+    // A gate parked on the session is listed beside its own wait, which the
+    // session's row does not hold: only the whole inbox says whether the
+    // item is one of its gates.
+    if has_parked_gate(state, session_id) {
+        return whole_inbox().await;
+    }
     let (true, Some(topics)) = (crate::wait_state::rows_kept(state), roster) else {
         return whole_inbox().await;
     };
@@ -1290,7 +1315,8 @@ async fn ranked_inbox(
             allow_unscoped,
         ))
         .await?;
-        let mut ranked = rank_waiting_sessions(state, waiting).await;
+        let gates = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+        let mut ranked = rank_waiting_sessions(state, waiting, gates).await;
         ranked.completeness = progress;
         // The sessions whose cache-warmth estimate is not hydrated are
         // hydrated in the background, queued once the answer is ranked so
@@ -1305,7 +1331,93 @@ async fn ranked_inbox(
     }
     let waiting =
         waiting_sessions_from_history(state, filters, org_id, team, allow_unscoped).await?;
-    Ok(rank_waiting_sessions(state, waiting).await)
+    let gates = security_gates(state, filters, org_id, team, allow_unscoped).await?;
+    Ok(rank_waiting_sessions(state, waiting, gates).await)
+}
+
+/// The sudo and egress gates parked on the caller's sessions (scoped as the
+/// session list is), each a `security_approval` item. The session list is
+/// read only when a gate is parked anywhere on this server.
+async fn security_gates(
+    state: &AppState,
+    filters: &FilterQuery,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+) -> anyhow::Result<Vec<SecurityGate>> {
+    use ah_rest_api_contract::{InboxSecurityApproval, InboxSecurityGate};
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut parked: Vec<(String, InboxSecurityApproval, std::time::SystemTime)> = state
+        .sudo_approvals
+        .pending_gates()
+        .into_iter()
+        .map(|(session_id, request, parked_at)| {
+            let security = InboxSecurityApproval {
+                gate: InboxSecurityGate::Sudo,
+                request_id: request.id,
+                summary: one_line(&request.command),
+            };
+            (session_id, security, parked_at)
+        })
+        .collect();
+    parked.extend(state.domain_approvals.pending_gates().into_iter().map(
+        |(session_id, request, parked_at)| {
+            let security = InboxSecurityApproval {
+                gate: InboxSecurityGate::Egress,
+                request_id: request.id,
+                summary: one_line(&request.host),
+            };
+            (session_id, security, parked_at)
+        },
+    ));
+    if parked.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A fixed order, so two gates parked in one millisecond get the same
+    // item ids on every read (see `rank_waiting_sessions`).
+    parked.sort_by(|a, b| {
+        (a.2, a.1.gate == InboxSecurityGate::Egress, a.1.request_id).cmp(&(
+            b.2,
+            b.1.gate == InboxSecurityGate::Egress,
+            b.1.request_id,
+        ))
+    });
+    let mut ids: Vec<String> = parked.iter().map(|(session_id, _, _)| session_id.clone()).collect();
+    ids.sort();
+    ids.dedup();
+    let sessions: HashMap<String, Session> = state
+        .session_store
+        .sessions_by_ids_for_team(&ids, filters, org_id, team, allow_unscoped)
+        .await?
+        .into_iter()
+        .filter(|session| {
+            !dismisses(&session.status)
+                && !crate::manager_session::is_feed_session(&session.task.labels)
+        })
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    Ok(parked
+        .into_iter()
+        .filter_map(|(session_id, security, parked_at)| {
+            Some(SecurityGate {
+                session: sessions.get(&session_id)?.clone(),
+                security,
+                since: DateTime::<Utc>::from(parked_at),
+            })
+        })
+        .collect())
+}
+
+/// Whether a sudo or egress gate is parked on `session_id` on this server.
+fn has_parked_gate(state: &AppState, session_id: &str) -> bool {
+    state
+        .sudo_approvals
+        .list_pending(session_id)
+        .is_some_and(|pending| !pending.is_empty())
+        || state
+            .domain_approvals
+            .list_pending(session_id)
+            .is_some_and(|pending| !pending.is_empty())
 }
 
 /// The sessions that wait, from their persisted wait-state rows
@@ -1524,7 +1636,11 @@ async fn waiting_sessions_from_history(
 
 /// Rank `waiting` at the server clock's now: one item per session, the
 /// sessions paused on one tripped cap folded into one item.
-async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -> RankedInbox {
+async fn rank_waiting_sessions(
+    state: &AppState,
+    waiting: Vec<WaitingSession>,
+    gates: Vec<SecurityGate>,
+) -> RankedInbox {
     let mut candidates = Vec::new();
     let mut contexts = HashMap::new();
     // The sessions paused on each tripped cap (`budget_pause::pause_key`),
@@ -1559,8 +1675,9 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             let topics = state.session_store.active_sessions()?;
             crate::roster::manager_of(&topics, &session.id).map(|manager| (*manager).clone())
         });
+        let id = waiting.item_id(&session.id);
         candidates.push(InboxCandidate {
-            id: waiting.item_id(&session.id),
+            id: id.clone(),
             session_id: session.id.clone(),
             kind: waiting.kind,
             priority: session.priority,
@@ -1568,7 +1685,7 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             warmth: state.cache_warmth.estimate(&session.id),
         });
         contexts.insert(
-            session.id.clone(),
+            id,
             ItemContext {
                 session: summary(&session),
                 question: waiting.question,
@@ -1582,6 +1699,7 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
                     .cloned(),
                 manager,
                 budget: None,
+                security: None,
             },
         );
     }
@@ -1597,8 +1715,48 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
             None => None,
         };
         let (candidate, context) = budget_item(state, members, now, spend);
-        contexts.insert(candidate.session_id.clone(), context);
+        contexts.insert(candidate.id.clone(), context);
         candidates.push(candidate);
+    }
+    for gate in gates {
+        // The item's id names its session and the gate's park, as every
+        // item's does; a gate parked in the millisecond of another item of
+        // its session gets the next free one, in the gates' fixed order. A
+        // gate that leaves can still pass its id on to one parked in the same
+        // millisecond after it; such parks are rare.
+        let mut ms = gate.since.timestamp_millis();
+        while contexts.contains_key(&format!("{}@{ms}", gate.session.id)) {
+            ms += 1;
+        }
+        let id = format!("{}@{ms}", gate.session.id);
+        candidates.push(InboxCandidate {
+            id: id.clone(),
+            session_id: gate.session.id.clone(),
+            kind: ah_inbox::InboxItemKind::SecurityApproval,
+            priority: gate.session.priority,
+            entered_at: gate.since,
+            warmth: state.cache_warmth.estimate(&gate.session.id),
+        });
+        contexts.insert(
+            id,
+            ItemContext {
+                session: summary(&gate.session),
+                question: None,
+                cache_warmth: None,
+                request_id: Some(gate.security.request_id.to_string()),
+                status: gate.session.status.clone(),
+                manager_role: gate
+                    .session
+                    .task
+                    .labels
+                    .get(crate::manager_session::MANAGER_ROLE_LABEL)
+                    .cloned(),
+                // A gate is a person's decision: no Manager reads it.
+                manager: None,
+                budget: None,
+                security: Some(gate.security),
+            },
+        );
     }
     let selector = &state.inbox.settings().selector;
     let ranked = ah_inbox::rank(candidates, selector, now);
@@ -1606,7 +1764,7 @@ async fn rank_waiting_sessions(state: &AppState, waiting: Vec<WaitingSession>) -
     let items = ranked
         .into_iter()
         .filter_map(|item| {
-            let context = contexts.remove(&item.candidate.session_id)?;
+            let context = contexts.remove(&item.candidate.id)?;
             Some((item, context))
         })
         .collect();
@@ -1676,6 +1834,7 @@ fn budget_item(
             .cloned(),
         // A budget approval is a person's decision: no Manager reads it.
         manager: None,
+        security: None,
         budget: Some(ah_rest_api_contract::InboxBudgetApproval {
             pause: first.pause,
             campaign_id: first.campaign,
@@ -1737,6 +1896,9 @@ pub(crate) fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
         ah_inbox::InboxItemKind::BudgetApprovalRequired => InboxItemKind::BudgetApprovalRequired,
+        ah_inbox::InboxItemKind::SecurityApproval => InboxItemKind::SecurityApproval,
+        ah_inbox::InboxItemKind::AreqApproval => InboxItemKind::AreqApproval,
+        ah_inbox::InboxItemKind::InteractiveCommand => InboxItemKind::InteractiveCommand,
     }
 }
 
@@ -1808,6 +1970,11 @@ fn wire_item(item: RankedItem, context: ItemContext) -> InboxItem {
         manager: context.manager,
         manager_role: context.manager_role,
         manager_composing: None,
+        security: context.security,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1821,6 +1988,9 @@ pub(crate) fn inbox_kind(kind: InboxItemKind) -> ah_inbox::InboxItemKind {
         InboxItemKind::ApprovalRequest => ah_inbox::InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback => ah_inbox::InboxItemKind::AsyncFeedback,
         InboxItemKind::BudgetApprovalRequired => ah_inbox::InboxItemKind::BudgetApprovalRequired,
+        InboxItemKind::SecurityApproval => ah_inbox::InboxItemKind::SecurityApproval,
+        InboxItemKind::AreqApproval => ah_inbox::InboxItemKind::AreqApproval,
+        InboxItemKind::InteractiveCommand => ah_inbox::InboxItemKind::InteractiveCommand,
     }
 }
 
@@ -1867,6 +2037,10 @@ fn fleet_warmth(warmth: &SessionCacheWarmth) -> ah_llm_cost::CacheWarmth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiryNotice {
     pub session_id: String,
+    /// The item the notice is raised for: the session's first-ranked item
+    /// with a cache boost (a session with a security gate beside its own
+    /// wait has two items, and one cache).
+    pub item_id: String,
     pub cache_boost_until: DateTime<Utc>,
 }
 
@@ -1883,16 +2057,21 @@ pub fn expiry_notices(
     let lead = chrono::Duration::from_std(notify_before).unwrap_or(chrono::Duration::MAX);
     let mut due = Vec::new();
     let mut next = None::<DateTime<Utc>>;
+    let mut sessions = std::collections::HashSet::new();
     for item in ranked {
         let cache_until = item.boosts.iter().find_map(|boost| match boost.reason {
             ah_inbox::BoostReason::CacheWarm => boost.until,
             ah_inbox::BoostReason::Recent => None,
         });
         let Some(until) = cache_until else { continue };
+        if !sessions.insert(item.candidate.session_id.as_str()) {
+            continue;
+        }
         let notify_at = until.checked_sub_signed(lead).unwrap_or(DateTime::<Utc>::MIN_UTC);
         if now >= notify_at {
             due.push(ExpiryNotice {
                 session_id: item.candidate.session_id.clone(),
+                item_id: item.candidate.id.clone(),
                 cache_boost_until: until,
             });
         } else {
@@ -1970,7 +2149,7 @@ pub fn start_cache_expiry_notifier(state: &AppState) -> Option<tokio::task::Join
                         let Some((item, context)) = ranked
                             .items
                             .iter()
-                            .find(|(item, _)| item.candidate.session_id == notice.session_id)
+                            .find(|(item, _)| item.candidate.id == notice.item_id)
                         else {
                             continue;
                         };

@@ -37,7 +37,8 @@ mechanism.
   responsible for it, instead of broadening its own sandbox or halting.
 - Address recipients by **responsibility/capability** (OS, hardware, deployment,
   subsystem, role) — not only by a session id — resolved through a directory grounded
-  in existing capability and org models.
+  in existing capability and org models, within the sender's workspace or campaign
+  ([Scope of a selector](#scope-of-a-selector)).
 - Support **agent and human recipients** uniformly: an agent recipient receives an
   attributed [`Session::deliver`](Session-Lifecycle.md#unified-delivery); a human
   recipient is reached on their channel via [Notification
@@ -109,10 +110,48 @@ of truth:
 - **Task peers** resolve through the task [session
   DAG](WebUI-PRD.md#task-details-page).
 
-When a descriptor matches **several** recipients (e.g. two Windows builders, or an
-escalation chain of people), the directory applies the same "first reachable wins"
-rule org context uses for escalation, or returns the set for the agent to choose,
-per the recipient class's policy.
+### Scope of a selector
+
+`by_capability` (`os=windows`, `hardware=fpga`) and `by_role` (`role:product-owner`)
+are **selectors**: they name what the recipient is, not who it is. A selector
+resolves within the **sender's scope**, never across the whole organization:
+
+- for agent recipients, the sender's **campaign** when the sending session runs in one
+  (the sessions its [Campaign Manager](Manager-Agent.md#the-campaign-manager) has
+  placed, the standing agents it holds, and the executors serving them), otherwise the
+  sender's **workspace** (the sessions and standing agents running for it, and the
+  executors enrolled to serve it);
+- for people, the roles the [Organizational Context](Organizational-Context.md) of the
+  sender's workspace binds.
+
+A recipient outside the sender's scope is reached only by `by_id`, under the same
+policy as any other send. `by_id` and `by_responsibility` name their recipient
+directly and are not narrowed by scope.
+
+Only a recipient whose standing is current matches: a running or dormant session, or
+a configured standing agent, on an executor whose enrollment is in force, and a person
+whose role binding and grant are in force. An ended session, an executor whose
+enrollment is revoked and a person whose role or grant was removed are not matches,
+even when the directory still lists them.
+
+### Several matches
+
+When a selector matches **more than one** recipient in scope (two Windows builders,
+two people holding a role), nothing is sent: the command answers with the matches
+(id, display name, and the executor or role that matched) and the sender sends again
+to the one it chooses, by id. A selector never fans out, because a request that two
+builders both act on is two pieces of work the sender did not ask for, and never
+picks silently, because the sender may care which one answers. A sender that wants
+several recipients sends to each by id, within the per-message fan-out cap (§ Policy
+and Governance). An **escalation chain** (the ordered people Organizational Context
+names for one role or responsibility) is one recipient with a delivery order, not
+several matches: it is delivered in its order, the first reachable person first.
+A selector with no match in scope answers that nothing matched; it is not widened
+to the organization.
+
+_Status:_ 🚧 the directory resolves selectors across the organization and sends to
+the first of several matches
+([issue](../issues/2026-12-05-cross-agent-selectors-resolve-across-the-organization-and-send-to-the-first-of-several-matches.org)).
 
 ## Delivery Paths
 

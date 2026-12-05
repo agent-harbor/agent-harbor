@@ -164,6 +164,7 @@ ENTRY_SCRIPTS = (
     "scripts/check-cargo-subcommand-toolchain.sh",
     "scripts/hooks/clippy-push-gate.py",
     "scripts/hooks/cargo_disk_guard.py",
+    "scripts/hooks/clippy-lint-args.sh",
 )
 
 
