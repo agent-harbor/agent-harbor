@@ -1284,9 +1284,17 @@ warm call carries what a forwarded request would.
   never from a counter, so a retried request gets the answer it got before
   (`llm_api_proxy::manager_seed`):
   - a turn whose last message answers step _k_'s calls gets step _k+1_, and
-    after the last step the **hand-off** turn; the first main-loop turn (one
-    that offers tools) gets step 1, and a request offering no tools (a quota
-    probe, a title request) gets the fixed reply. A step is one assistant
+    after the last step the **hand-off** turn; the first main-loop turn gets
+    step 1, and any other request offering no tools (a quota probe, a title
+    request) gets the fixed reply. The first main-loop turn is one that
+    offers tools, or one whose user turn holds the launcher's start prompt
+    (`SEED_START_PROMPT`) as a text block of its own; a title request quotes
+    the prompt inside its own text, so it stays a side request. A first
+    main-loop turn that offers no tools fails at step 1 as `tool_not_offered`
+    ("The request offered no tools."), never answered with the fixed reply,
+    so a misread of the request's tools ends in a recorded failure, not a
+    baseline that exits without a hand-off. _Approved 2026-12-05 by ZK (FM20
+    follow-up 4: a tool-less first seed turn fails visibly)._ A step is one assistant
     turn: its text, then its calls as `tool_use` blocks with positional ids
     (`toolu_ahseed_<step>_<call>`), `stop_reason: tool_use`, zero usage and
     a `msg_agentharbor_seed_` id, marked
