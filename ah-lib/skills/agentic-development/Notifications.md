@@ -180,8 +180,9 @@ session finished before treating it as breakage.
 
 **`--since` survives a restart.** Event ids are monotonic per session. Without it,
 the stream replays the queue from the start; with the last id you received, it
-returns only later events — no gap, no duplicate. An id beyond the last one the
-queue has assigned (a cursor from another recording) is refused with
+returns only later events — no gap, no duplicate. A cursor belongs to the session
+whose stream gave it to you; the queue cannot recognise another session's id
+unless it is beyond the last one assigned. Such an id is refused with
 `cursor_ahead`: re-read from the start and act on each correlation's current
 condition.
 
