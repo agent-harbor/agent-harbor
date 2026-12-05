@@ -11,7 +11,7 @@ related:
   - Credential-Threat-Model.md
 ---
 
-<!-- cspell:words principalmapper ROLESANYWHERE -->
+<!-- cspell:words principalmapper ROLESANYWHERE bootcmd boothook -->
 
 # Cloud VM AWS Account Contract
 
@@ -127,7 +127,9 @@ charges. The contract states the guarantee as a bound and requires that each lay
 - **L4, a budget guard:** a monthly budget with an alert at the cap's 80 percent and an action at 100 percent
   that attaches a deny-all-create policy to the provisioner; the cap is a parameter.
 - **L5, limits:** the permission boundary (IAM conditions) bounds the instance types, the regions and the volume
-  sizes. The number of instances and vCPUs is enforced by `ah`, which refuses a launch past `limits.instances`
+  sizes; `ah` refuses a launch outside the region and instance-type allowlists or larger than
+  `limits.volume_gib` first, before any create call ("Launch parameters"), so the boundary is the backstop.
+  The number of instances and vCPUs is enforced by `ah`, which refuses a launch past `limits.instances`
   or `limits.vcpus`, and reported by the doctor; the account watches both with alarms (CloudWatch or Budgets),
   because AWS does not lower service quotas below their defaults. The longest deadline a session may request
   is enforced by `ah`, which refuses a longer one before it calls AWS, and by the reaper (L3), which treats
@@ -149,7 +151,8 @@ operator overrides it for that launch by name.
 
 `ah cloud aws audit` and `ah cloud aws reap [--run <id>|--all-expired]` (L1's retry, run by hand) are CLI
 commands with a JSON mode; the ledger is a documented file ("The ledger"); `ah` logs which layer removed a
-resource.
+resource. Their rules are recorded under "Audit and reap" below, and their arguments, JSON documents and exit
+codes in [CLI/cloud-aws.md](CLI/cloud-aws.md).
 
 ### AWC-AREQ8: The reference implementation lives in the Agent Harbor repository; each org applies it through its own workflows
 
@@ -190,7 +193,7 @@ Each has a default; a team sets what it needs.
 | `instance_types`                                             | `[t3.small, t3.medium]`                                                   | Allowlist                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `limits.instances`, `limits.vcpus`                           | 4, 8                                                                      | Concurrent maximum                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `limits.max_deadline`                                        | 4 hours                                                                   | Longest deadline a session may request                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `limits.volume_gib`                                          | 100                                                                       | Largest volume                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `limits.volume_gib`                                          | 100                                                                       | Largest root volume (GiB) a launch may configure or request; `[cloud.aws.limits] volume-gib`. The operator raises it for compute-heavy hosts                                                                                                                                                                                                                                                                                                               |
 | `ami.owners`                                                 | the Agent Harbor image owner and Canonical                                | Where images may come from                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `tags.prefix`, `tags.extra`                                  | `ah:`, none                                                               | Tag schema additions                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `credential.source`                                          | `vault-static-key`                                                        | One of the five in AWC-AREQ2: `vault-static-key`, `roles-anywhere`, `profile`, `web-identity`, `ambient`. Compatibility rule (the manager, 2026-11-27): with no `[cloud.aws.credential]` table, the default applies whenever the vault holds a credential of kind `aws-provisioner`, whatever its name; otherwise the legacy chain runs as `legacy-ambient (not contract-conformant)`, which the doctor fails (see "Credential details" → "Configuration") |
@@ -373,10 +376,9 @@ longest deadline and the instance and vCPU limits of AWC-AREQ5 L5. They refine t
 
 - **Which create calls tag what.** Every resource is tagged in the call that creates it (`TagSpecification.N`),
   never by a later `CreateTags`. `RunInstances` tags the `instance`, its `volume`s and its
-  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s. These are all the adapter creates
-  today: the security group, key pair and subnet a launch uses are configured ones it only references. A
-  resource kind the adapter later creates (the per-run security group of AWP2's launch parameters) is tagged
-  the same way.
+  `network-interface`; `CreateImage` tags the `image` and its `snapshot`s; `CreateSecurityGroup` tags the
+  run's own `security-group` ("Launch parameters" below). The key pair and subnet a launch uses are configured
+  ones it only references, as is a configured security group.
 - **The values.** `managed` is `true`; `run` is the run id the launch's session is narrowed to (the launch's
   instance lease id, see "The minted session"); `session` is the session id the STS session is named after;
   `owner`, "the minting principal", is the principal STS returned for the launch's session
@@ -430,6 +432,88 @@ session's lifetime deadline is beyond what its substrate admits`, with both valu
   says so (`the launch requested no deadline: its deadline defaults to the request time plus
 limits.max_deadline`, with the run and the deadline) and the `ah:deadline` tag carries that value.
 
+## Launch parameters
+
+AWP2 recorded these details while it put the launch parameters of AWC-AREQ5 L2 and L5 into the adapter
+(`crates/ah-cloud-vm/src/aws_launch_contract.rs`). Like the tags, they apply on an adapter that mints
+sessions; the legacy chain (`legacy-ambient`) is unchanged and applies none of them.
+
+- **Allowlists.** `regions` and `instance_types` are `[cloud.aws.limits] regions` and
+  `[cloud.aws.limits] instance-types` in the host's own configuration (`Configuration.md`), never a
+  workspace's, and a launch cannot override them. A launch whose region or instance type is outside them is
+  refused before any create call (and before any EC2 call), with a diagnostic naming the key to change. The
+  defaults (`[us-east-1]`, `[t3.small, t3.medium]`) are deliberately small: larger types will be wanted, and an
+  operator raises `instance-types` (and adds regions) in the host's configuration. A launch sized by CPU count
+  (`m5.xlarge`, `m5.2xlarge`) is refused under the defaults rather than silently downsized.
+- **Volume size.** `limits.volume_gib` is `[cloud.aws.limits] volume-gib` (default 100) in the host's own
+  configuration, never a workspace's. A contract launch whose root volume is larger, whether the host
+  configures it (`[cloud.aws] root-volume-size-gb`) or the launch requests it (its launch options or its disk
+  size), is refused before any create call (no per-run security group, no `RunInstances`), with a diagnostic
+  naming the key. A volume exactly at the limit is admitted. The permission boundary's volume-size condition
+  stays the backstop, not the first line. Known limitation: a launch that names no size keeps the image's own
+  root volume, whose size is not known before the image is resolved, and `ah` does not check it; for such a
+  launch the permission boundary's condition is the only bound. The default suits the contract's small instance types; the operator raises it for
+  compute-heavy hosts. (Added 2026-12-05 by the manager.)
+- **Terminate on shutdown.** Every contract launch sets `InstanceInitiatedShutdownBehavior=terminate`,
+  whatever its caller asks. This includes the plain base launch of a starting-point bundle delivery (NSP7),
+  whose builds run over the SSH channel and which without the contract keeps EC2's default (`stop`): under the
+  contract a guest power-off ends that instance too.
+- **Volumes `DeleteOnTermination`.** A contract launch always sends the root volume's mapping
+  (`BlockDeviceMapping.1` on the AMI's `rootDeviceName`, so it describes the image first) with
+  `Ebs.DeleteOnTermination=true`, rather than trusting the AMI's mapping; the network interface a public-IP
+  choice creates carries `DeleteOnTermination=true` as before.
+- **The guest's dead-man.** Every contract launch's user data, on the session image's path, the plain base
+  path and a plain user-data launch alike, carries a cloud-init `bootcmd` (it runs on every boot) that writes
+  the deadline to `/var/lib/ah-deadman/deadline` (when that file is missing or belongs to another instance,
+  as in an image made from an earlier one) and starts a transient unit that powers the machine off once the
+  clock reaches the deadline the file holds, re-reading it every 10 seconds; an unreadable deadline powers it
+  off too. The deadline is the one value the `ah:deadline` tag carries, resolved once per launch. A
+  `#cloud-config` document gains the entry, keeping its other keys (the session image's reader takes
+  `write_files[0].content`); a `#!` script or a `#cloud-boothook` becomes a MIME multi-part document with a
+  `#cloud-config` part; any other user data is refused. The result is held to AWS's 8 KiB in-band limit like
+  every launch document. Because the deadline is kept in one file on the guest, a later extension that keeps
+  an instance alive while work is scheduled could renew it by replacing that file atomically (with the
+  `ah:deadline` tag); nothing renews it today.
+- **The per-run security group.** A contract launch with no configured `security-group-ids` (the contract's
+  `network.mode = default-vpc`) creates its run's own group, `ah-run-<run id>`, in the VPC of the configured
+  subnet (`DescribeSubnets`), else the default VPC, tagged in `CreateSecurityGroup` with the contract's tags,
+  and launches in it alone. It admits TCP 22 from the CIDRs of `[cloud.aws.network] ingress` only (the plain
+  base path is reached over SSH; the session image's guest dials out): empty by default, in which case the
+  group admits nothing and a plain base launch is refused before any AWS call, naming the key; `ah` never
+  guesses the operator's address and refuses a CIDR of prefix 0. Configured `security-group-ids`
+  (`network.mode = given`) are used as they are and no group is created. A retried create of the same launch
+  finds the group by its name and run tag instead of making a second one. A launch that fails after the group
+  was created deletes it again; teardown deletes it once the instance is gone (next section).
+- **The group in the ledger.** The group a launch creates is appended to the run's ledger ("The ledger" below)
+  by its create call, like the instance, before the launch goes on; the ledger is checked writable before the
+  group is created. Its deletion (by a failed launch, or by the teardown's verification) closes it there, and a
+  refused deletion is recorded as `teardown-failed`, so the group stays open until it is gone.
+
+## Teardown verification
+
+After a session's instance is terminated (a session's teardown, the operations worker's delete or the daemon
+launcher's inline `CloudVmSessionLauncher::teardown`, runs the ledger's teardown,
+`AwsEc2Orchestrator::teardown_run`, first: "The ledger" below), its run's teardown is finished and proven
+(AWC-AREQ5 L1) by `AwsEc2Orchestrator::verify_run_teardown`, under the launch's own session narrowed to the
+run:
+
+- Each attempt describes every kind by the run tag (`tag:ah:run=<run id>`): instances (one in state
+  `terminated` is gone), volumes, network interfaces, addresses, snapshots and images (`Owner=self`),
+  security groups and key pairs. An attempt that finds nothing proves the teardown.
+- Otherwise, once no instance of the run remains, the run's security groups are deleted (EC2 refuses with
+  `DependencyViolation` while an instance uses one), and the run is described again after a pause that
+  doubles (eight attempts, 2 s doubling to 30 s by default, about two and a half minutes). Each deletion is
+  closed in the run's ledger, or recorded there as `teardown-failed`.
+- After the last attempt the report names every remaining resource by kind and id and the last errors, and
+  is logged as an error.
+- The instance's own termination result is reported as it is and recorded first (the lease is marked
+  terminated before the verification runs); a security group that cannot be deleted, or anything else that
+  remains, is reported separately and never turns the instance's teardown into a failure.
+- The session's end status carries the result: the delete operation's result is
+  `{"teardown": {"run", "verified", "attempts", "remaining": [{"kind", "id"}], "errors"}}`; the inline
+  teardown returns the same report to its caller. The legacy chain (no run) verifies nothing and keeps its
+  plain `delete_vm`.
+
 ## The ledger
 
 AWP2 recorded these details while it implemented the ledger of AWC-AREQ5 L1. They refine that requirement and
@@ -447,14 +531,17 @@ change none of the others.
   moves it.
 - **Format.** JSON Lines, UTF-8, one record per line, each line ending in `\n`; records are only ever
   appended. Every record has `v` (the format version, `1`), `event`, `run`, `kind` (the EC2 resource type
-  as `TagSpecification` names it: `instance`, `volume`, `network-interface`, `image`, `snapshot`), `id`,
+  as `TagSpecification` names it: `instance`, `volume`, `network-interface`, `image`, `snapshot`,
+  `security-group`), `id`,
   `region`, `at` (UTC, RFC 3339, whole seconds) and `call` (the EC2 action). `event` is one of:
-  - `created`: the run created the resource; `call` is the create (`RunInstances`, `CreateImage`), `session`
+  - `created`: the run created the resource; `call` is the create (`RunInstances`, `CreateImage`,
+    `CreateSecurityGroup`), `session`
     the session id the STS session is named after, and `parent` the instance a volume or network interface
     was created with, or an image was made from.
-  - `closed`: the resource was removed; `call` is the delete (`TerminateInstances`, `DeregisterImage`) and
-    `layer` the layer that removed it (`teardown` for `ah`'s own). The `closed` records are the ledger's
-    **closed list**.
+  - `closed`: the resource was removed; `call` is the delete (`TerminateInstances`, `DeregisterImage`,
+    `DeleteSecurityGroup`, and the reap's other deletes) and
+    `layer` the layer that removed it (`teardown` for `ah`'s own teardown, `reap` for `ah cloud aws reap`).
+    The `closed` records are the ledger's **closed list**.
   - `teardown-failed`: removing it failed (`call`, `layer`, and `error` the failure); it stays open.
 
   ```json
@@ -466,7 +553,7 @@ change none of the others.
 
 - **What a create records.** `RunInstances`: the instance and every volume (`blockDeviceMapping`) and network
   interface (`networkInterfaceSet`) its response names, as one append; a `pending` instance's response may
-  name no volume yet. `CreateImage`: the image. Its response does not name the image's snapshots, so they
+  name no volume yet. `CreateSecurityGroup`: the run's own group ("Launch parameters"). `CreateImage`: the image. Its response does not name the image's snapshots, so they
   are not in the ledger; the teardown's describe by run tag is what finds them (and anything else the ledger
   does not hold).
 - **Durability.** Before the create call is sent, the ledger's directory is created (each new directory synced
@@ -482,14 +569,71 @@ change none of the others.
   does not parse. No such line was ever acknowledged (a create returns only after its line, newline included,
   is synced), so a reader skips it and reports how many it skipped; the lines before it are intact, because
   nothing rewrites them. The next append starts on a new line.
-- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which the operations worker runs
-  for a session's delete): it terminates every instance the ledger holds open, and the lease's instance
+- **Who reads it.** The run's teardown (`AwsEc2Orchestrator::teardown_run`, which every session teardown
+  runs: the operations worker's delete, and the daemon launcher's inline `CloudVmSessionLauncher::teardown`
+  alike, through one shared step, never `delete_vm` on the shared adapter): it terminates every instance the ledger holds open, and the lease's instance
   when the ledger does not hold it, then deregisters every open image, each in the region it was created in,
   and appends a `closed` record for each one removed (an instance closes the volumes and network interfaces
   created with it, which EC2 deletes with the instance) or a `teardown-failed` one; a failure keeps the
   session's delete retrying. Any delete through the adapter of the run (`delete_vm`, `delete_image`) closes
   its entry the same way. A resource is **open** when a `created` record names it and no `closed` record
   does: what the run still owns as far as the ledger knows, which the audit (AWC-AREQ5 "Audit") reports.
+  `ah cloud aws audit` reads every ledger in the directory, and `ah cloud aws reap` closes what it removes in
+  the run's ledger ("Audit and reap").
+  The teardown does not delete the run's security group: EC2 refuses that until the instance has finished
+  terminating, which would keep the delete retrying. The verification that follows it deletes the group and
+  closes it ("Teardown verification").
+
+## Audit and reap
+
+AWP3 recorded these details while it implemented `ah cloud aws audit` and `ah cloud aws reap` (AWC-AREQ5
+"Audit", AWC-AREQ7; `crates/ah-cloud-vm/src/aws_audit.rs`, the command line in
+[CLI/cloud-aws.md](CLI/cloud-aws.md)). They refine those requirements and change none. Where the reference
+reaper (L3, "Reference module decisions" below) had already decided a rule, the commands follow it, so the CLI
+and the account's reaper agree on what is expired and in what order it goes.
+
+- **What is listed.** Every resource tagged `<tags.prefix>managed=true`, of every kind L1 lists (instances that
+  are not terminated, addresses, images and snapshots with `Owner=self`, volumes, network interfaces, security
+  groups, key pairs), in every region of `[cloud.aws.limits] regions`; other regions are never described or
+  touched. The describe calls filter by the tag (`tag:<prefix>managed=true`, and `tag:<prefix>run=<run>` for
+  `reap --run`), follow every page (`NextToken`), and every answer is checked against the same tags again, so
+  an endpoint that ignored the filter cannot make the reaper touch an unmanaged resource. A describe that fails
+  fails its region: nothing in it is listed or deleted, and the region is reported.
+- **When a resource is expired.** Its effective deadline is its `deadline` tag (any valid RFC 3339 form),
+  capped at its creation time plus `limits.max_deadline` when its kind reports a creation time (an instance's
+  first launch: the earliest of `launchTime` and its interfaces' and volumes' attachment times; a volume's or
+  key pair's `createTime`, a snapshot's `startTime`, an image's `creationDate`). A missing or invalid tag falls
+  back to that cap; with neither the resource is **unreapable** and reported, never guessed at. It is
+  **expired** when the current time is at or past its effective deadline plus the grace (the contract's
+  `reaper.grace`, 5 minutes by default, the commands' `--grace`; no `[cloud.aws]` key sets it yet), and **within the grace** between the two.
+- **What `reap` deletes.** `--all-expired`: every expired resource, of every run. `--run <id>`: every managed
+  resource of that run whatever its deadline, because it is L1's retry and a session's teardown removes its run
+  before the deadline too; the operator names the run, and a run still in use is the operator's to choose not
+  to name (confirmed by the manager 2026-12-05). Before its first delete in a region the reap prints what it
+  will delete there, each resource with its expiry and effective deadline, and each outcome in its report
+  carries both, so a delete before the deadline is visible. A managed resource with no `run` tag is reported as unreapable by `ah` (no session can be narrowed
+  to it) and left to the account's reaper.
+- **How it deletes.** Each delete is made through a session narrowed to the resource's own run (the launch's
+  session policy, "The minted session"), so a reap can do nothing a launch of that run could not; on the
+  legacy chain the chain's own credentials are used. The order is the reference reaper's: instances are
+  terminated and waited for (at most 5 minutes by default, `--termination-wait`), then addresses
+  (disassociated, then released), images (deregistered) before the snapshots that back them, volumes,
+  network interfaces, security groups and key pairs. A delete EC2 refuses because a dependency still holds the
+  resource (`DependencyViolation`, `VolumeInUse`, `InvalidSnapshot.InUse` and the like, or an instance already
+  shutting down) is **deferred**, not failed: the next reap retries it. A `*.NotFound` answer is **gone**.
+- **The ledger.** `audit` reads every run ledger in the ledger directory and reports each entry still open with
+  whether the account holds it (`exists`; unknown for a region it did not describe), and marks each listed
+  resource `open` or `closed` when a ledger names it. `reap` closes each resource it deleted, or found gone, in
+  its run's ledger with the layer `reap` (an instance closes the volumes and interfaces created with it, as in
+  the teardown), and records a deferred or failed delete there as `teardown-failed`; a resource the ledger does
+  not hold (an image's snapshots, anything another host launched) is not added to it. The run's per-run
+  security group, recorded by its create call, is among the resources reaped and closed this way.
+- **Images and snapshots.** The images and snapshots `CreateImage` makes carry the contract's tags from their
+  creation, so `audit` lists and `reap` deletes them by tag like every other kind, whether or not a ledger
+  records them (images are recorded, snapshots are not). This closes the "Known gap: images and snapshots are
+  outside the ledger" below for these two commands; the doctor's part (AWC-AREQ6) is the doctor's.
+- **Who removed it.** The reap logs each removal with the layer `reap`, and its JSON report names it
+  (`"layer": "reap"`), so `ah` reports which layer removed a resource (AWC-AREQ7).
 
 ## Reference module decisions
 
@@ -623,6 +767,17 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   (AWP2) and the doctor's report (AWP3) only; in a dedicated account the
   alarms work as described above. Tracked in
   [the limit-alarms issue](../issues/2026-11-26-the-aws-modules-limit-alarms-count-the-whole-region-so-they-are-always-in-alarm-in-a-shared-account.org).
+- **Known gap: images and snapshots are outside the ledger** (_the manager,
+  2026-12-05_). The images and snapshots `CreateImage` makes carry the
+  contract's tags from their creation (AWP2), but the per-run ledger does
+  not record them and teardown does not delete them; teardown verification
+  reports them as remaining. Until the reaper and the doctor list and handle
+  `ah:managed` AMIs and snapshots (AWP3), an image a run made outlives the
+  run's teardown and rests on the reaper's deadline alone. Closing it is an
+  entry criterion of the proof run (AWP6). _The audit and reap commands
+  handle them since AWP3_ ("Audit and reap"): `ah cloud aws audit` lists
+  them and `ah cloud aws reap` deletes them by tag, images before their
+  snapshots; the doctor's part is still open.
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition

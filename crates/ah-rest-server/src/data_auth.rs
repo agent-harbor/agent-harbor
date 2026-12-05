@@ -278,6 +278,24 @@ pub fn is_session_ledger_route(path: &str) -> bool {
     })
 }
 
+/// The base of the session telemetry ingest
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle",
+/// "Telemetry from inside a sandbox"): a process inside a session's sandbox
+/// exports OTLP/HTTP here (`…/v1/traces`, `…/v1/metrics`) with the session's
+/// capability token, and the daemon forwards it to the session's collector
+/// ([`crate::handlers::telemetry_ingest`]). It is what a sandboxed session's
+/// `AH_TELEMETRY_RELAY` names.
+pub const SESSION_TELEMETRY_INGEST_PATH: &str = "/api/v1/telemetry/otel/ingest";
+
+/// Whether `path` is one of the session telemetry ingest's two routes
+/// ([`SESSION_TELEMETRY_INGEST_PATH`] `/v1/traces` and `/v1/metrics`). Like
+/// the session ledger routes they take a session capability token and nothing
+/// else, and the handlers attribute everything to the token's session.
+pub fn is_session_telemetry_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_TELEMETRY_INGEST_PATH)
+        .is_some_and(|signal| signal == "/v1/traces" || signal == "/v1/metrics")
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -1468,7 +1486,7 @@ pub async fn data_endpoint_auth_middleware(
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
     }
-    if is_session_ledger_route(&path) {
+    if is_session_ledger_route(&path) || is_session_telemetry_route(&path) {
         return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
@@ -2198,11 +2216,13 @@ async fn authorize_session_browser_route(
 }
 
 /// Admit a request to a session ledger route ([`is_session_ledger_route`])
-/// only with a session capability token of a recorded session, on a
-/// single-user daemon. The layer requires no data source: the routes serve
-/// the token's own session's rows and nothing else. An ended session's token
-/// is admitted: its own monitor reads the end of its stream here, and the
-/// handlers act only on that session's rows. Every other credential, and
+/// or to the session telemetry ingest ([`is_session_telemetry_route`]) only
+/// with a session capability token of a recorded session, on a single-user
+/// daemon. The layer requires no data source: the routes serve the token's
+/// own session's rows, or forward its own telemetry, and nothing else. An
+/// ended session's token is admitted: its own monitor reads the end of its
+/// stream here, a capture wrapper flushes its last spans as the session ends,
+/// and the handlers act only on that session. Every other credential, and
 /// none, is refused (`401`).
 async fn authorize_session_ledger_route(
     state: &AppState,
@@ -2212,7 +2232,8 @@ async fn authorize_session_ledger_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "a session's own ledger is served by a single-user daemon only".to_string(),
+            "a session's own ledger and telemetry ingest are served by a single-user daemon only"
+                .to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -2220,8 +2241,8 @@ async fn authorize_session_ledger_route(
                 authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a session's own ledger routes take the session's capability token \
-                 (AH_SESSION_TOKEN)"
+                "a session's own ledger and telemetry ingest routes take the session's \
+                 capability token (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
         }
@@ -2331,6 +2352,7 @@ pub async fn session_listener_gate(
                 && !is_session_tool_route(req.method(), req.uri().path())
                 && !is_session_browser_route(req.uri().path())
                 && !is_session_ledger_route(req.uri().path())
+                && !is_session_telemetry_route(req.uri().path())
                 && !is_session_manager_route(req.method(), req.uri().path())
             {
                 return ServerError::Forbidden(
@@ -2667,6 +2689,29 @@ mod tests {
             (Method::GET, "/areqs"),
         ] {
             assert!(!is_areq_ledger_read_route(&method, path), "{method} {path}");
+        }
+    }
+
+    /// The session telemetry ingest is exactly its two signal routes: nothing
+    /// under or beside them takes the session-token-only gate by accident.
+    #[test]
+    fn the_session_telemetry_ingest_is_its_two_signal_routes_only() {
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/traces"
+        ));
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/metrics"
+        ));
+        for path in [
+            "/api/v1/telemetry/otel/ingest",
+            "/api/v1/telemetry/otel/ingest/",
+            "/api/v1/telemetry/otel/ingest/v1/logs",
+            "/api/v1/telemetry/otel/ingest/v1/traces/",
+            "/api/v1/telemetry/otel/ingest/v1/traces/x",
+            "/api/v1/telemetry/otel/test-export",
+            "/telemetry/otel/ingest/v1/traces",
+        ] {
+            assert!(!is_session_telemetry_route(path), "{path}");
         }
     }
 

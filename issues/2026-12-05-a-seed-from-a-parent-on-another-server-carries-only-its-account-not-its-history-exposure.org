@@ -83,6 +83,22 @@
   =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= carries
   the approved text; its slice has no deliverable for the code.
 
+  2026-12-05, campaign batch u001: a second deep-think review of the
+  long-horizon-and-task-orchestration cluster reached the same finding
+  ("Cross-server seeding loses the restrictions associated with inherited
+  context"), and an independent checker upheld it at =0190b401c8= as this
+  record's divergence. It added one spec-side point:
+  [[file:../specs/Persistent-Agents.md][Persistent-Agents.md]] § "Seeding a
+  session" keeps, for a recording that carries no account handoff, "the
+  parent's row in this machine's daemon database ..., else the account the
+  server's session view names (=accountAffinity=), with no history
+  exposure", which is the fail-open reading the suggested direction below
+  warns about, and the open operator question under it is unanswered. That
+  question is put to the operator by the campaign (batch u001, question
+  Q-u001-1). Commit =6616fd6ac= ("feat(sessions): carry the account handoff
+  in the session's recording") landed on =agents= the same day; whether the
+  seed now reads it was not checked.
+
 * Suggested direction
 
   Write the account handoff into the AHR at session start and on each

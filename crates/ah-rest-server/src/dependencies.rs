@@ -253,7 +253,7 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 57] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 58] = [
     "agents",
     "runtimes",
     "operations",
@@ -302,6 +302,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 57] = [
     "email_threads",
     "email_thread_replies",
     "session_wait_state",
+    "session_deletions",
     "workspace_breaker_states",
     "vcs_activity_commits",
     "vcs_activity_reports",
@@ -5535,6 +5536,17 @@ impl DefaultServerDependencies {
         // (`REAL_HOSTED_UNSERVED_TENANT_TABLES`). The background store below
         // shares this setting.
         let session_store = session_store.with_wait_state(crate::wait_state::kept_on(&config));
+        // So is the durable record of deleted sessions (`session_deletions`,
+        // also an unserved tenant table): read back here, so a session this
+        // server deleted stays deleted across restarts.
+        let session_store = if crate::wait_state::kept_on(&config) {
+            let recorded = ah_local_db::recorded_session_deletions(db.pool())
+                .await
+                .context("reading the record of deleted sessions")?;
+            session_store.with_recorded_deletions(recorded)
+        } else {
+            session_store
+        };
         // Each session's configured LLM credential, at rest in the vault of
         // the daemon's credential registry (`crate::session_credentials`).
         let session_credentials = config.session_credentials.clone().or_else(|| {
@@ -6287,9 +6299,11 @@ impl DefaultServerDependencies {
             daemon_channels: Default::default(),
             session_presence: Default::default(),
             sdk_tokens,
+            session_exporters: Arc::default(),
             ui_auth,
             data_access,
             person_credentials: Default::default(),
+            approval_front_end_challenges: Default::default(),
             approval_surface_hosts: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),

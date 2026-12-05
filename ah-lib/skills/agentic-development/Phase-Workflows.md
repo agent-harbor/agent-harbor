@@ -87,8 +87,9 @@ Execution cycle:
 2. _Multi-lens reviewers_ evaluate the changes concurrently (`Security-Reviewer`,
    `Test-Integrity-Reviewer`, `Architecture-Layering-Reviewer`, …).
 3. _Supervisor_ triages findings and requests rework or advances to the gate.
-4. _Milestone gate_ runs `ah review milestone <ID> <FILE>`: the real verification
-   commands and integrity checks, before the milestone closes.
+4. _Milestone gate_ runs `ah review milestone <ID> <FILE> --run-tests`: the
+   milestone's verification tests and integrity checks, before the milestone closes
+   ([ai-workflow.md](../../../specs/CLI/ai-workflow.md)).
 
 ## The outer-loop spectrum (`--loop`)
 

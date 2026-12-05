@@ -43,7 +43,7 @@ mod user_profile;
 /// Helper to run `ah agent start` with given arguments.
 fn run_agent_start(args: &[&str], cwd: Option<&PathBuf>) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
-    cmd.args(["agent", "start"]);
+    cmd.args(["agent", "start", "--no-sandbox"]);
     cmd.args(args);
 
     if let Some(dir) = cwd {

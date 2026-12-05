@@ -1209,6 +1209,11 @@ refresh, and the lifetime is the one the session token has. A launch that cannot
 credential (no URL a local session reaches the server by, no signing key, no installer) goes without
 `AH_JWT` and logs why; the token is never logged, recorded in a launch record or returned by the API. The
 real-hosted platform routes refuse a token that carries the claim.
+The launcher the executor records for the session (`ah <agent> --no-record` under `ah agent record`) runs the
+agent where the executor started it and does not take that `AH_API_BASE_URL` as its own target; the agent's own
+launches do. _Approved 2026-12-05 by ZK (FM25 S5: pin only the executor's recorded launch)._ The rule that
+identifies that launch is in `specs/Self-Hosted-Fleet.md`, "Per-agent launchers and `ah session new`" (approval
+pending).
 
 **A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
 by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
@@ -1821,7 +1826,10 @@ conversation S, which the host chooses (a new UUID) when it starts a baseline:
 - An entry counts as fed when the feed session's turn has ended and the
   synthesized-turn ledger in that session's capture directory records a feed turn of
   S made since the feed was launched (a capture directory shared by every session,
-  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). ☐ Not yet shown: that
+  `AH_REQUEST_CAPTURE_OUT_DIR`, holds earlier feeds' records). The feed stage writes
+  a turn's ledger record before it answers the turn, and refuses a turn it cannot
+  record, so the record of an answered turn is there once the turn has ended.
+  ☐ Not yet shown: that
   the capture directory is keyed by the session id task creation returns (the live
   end-to-end run checks it). ☐ In fleet mode the ledger is in the fleet proxy's capture-session directory,
   which the host does not read yet. A start or feed whose turn has not ended within
@@ -2303,12 +2311,17 @@ already drive against both agents' mocks.
   timeout, a failed feed, a seed that no longer extends its baseline) is
   stopped, and its Manager session ended, when the last of its forks ends,
   counting a fork still being opened; a process with no forks is stopped at
-  once. Every request other than a fork's
+  once. A fork whose turn has ended and that its evaluation has not ended
+  within the feed limit is ended by the host, its session `completed`, so a
+  fork an evaluation lost does not keep a retired process running. Every
+  request other than a fork's
   turn (starting the process, registering, closing a fork, stopping it) is
   bounded by the feed limit, so a hung agent cannot hold up the spawns or the
   shutdown.
 - **Shutdown.** The server ends the forks and every process when it stops and
   when the Manager is reinstalled, and no spawn starts a process after it; a
+  spawn under way when it begins fails at once and its process is retired, so
+  the shutdown does not wait for that spawn's feeds; a
   process left by a previous run is found by its pid file in
   the feed state directory and ended at install.
 

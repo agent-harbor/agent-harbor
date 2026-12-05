@@ -1038,6 +1038,14 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       summary: Rewritten 2026-12-04 at the operator's request (it first held the question slice FM2-R17 left open: a seed parent whose server does not answer the account-handoff read). The exposure travels with the session: its recording (AHR) carries its account handoff (account and provider, effective allowed providers and accounts, exposure record), written at session start and whenever it changes; a leadership migration binds the handoff of the flushed recording, and a seed takes it from the recording it imports, with no other read of the parent's server and no connection to its executor. This replaces record 17's REST read (=GET /api/v1/sessions/{id}/account-handoff=, built in R17) and makes the unreachable-server case moot. Terminology: history exposure is the set of additional permissions a session obtained (access to sensitive data resources gated on accounts), and a repository is one such resource among others. The workspace metadata (which repositories the workspace includes, and whether the view is a subset of it) seeds the exposure record at session start, and the record grows during the session through dynamic requests, such as a granted access to a sensitive resource. The session-to-account pin is a performance optimisation that survives migration between machines and may be broken when the account reaches a limit; when it breaks, in a rotation of a seeded, migrated or local session, the exposure set (not the workspace metadata directly) decides which accounts are eligible to take the session over (corrected by the operator the same day). Open: how a seed derives the exposure of a recording written before the AHR carried the handoff. _Approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)._
       commits: 6616fd6acd
       approval: approved 2026-12-04 by ZK (record 20: exposure travels in the AHR; it decides rotation eligibility)
+    - spec: specs/Persistent-Agents.md
+      sections: Seeding a session ("A seeded parent's history exposure", the seed bullet)
+      summary: Proposed by the slice FM2-R17c review (2026-12-05). Record 20 says a seed "makes no other read of the parent's server"; the seed still reads the parent's session view, as it did before record 20, to learn the parent's agent (and, for a recording that carries no handoff, the account the view names). The precision limits the sentence to the handoff: the seed reads the handoff only from the recording it imports, and the session view it also reads names the parent's agent and carries none of the handoff. Rejected alternative: taking the parent's agent from the recording too, which would remove the view read but leave the open case of a recording without a handoff with no fallback account. _Approved 2026-12-05 by ZK (record 21: the seed's other read)._
+      approval: approved 2026-12-05 by ZK (record 21: the seed's other read)
+    - spec: specs/Persistent-Agents.md
+      sections: Seeding a session ("A seeded parent's history exposure", the paragraph on a recording that carries no account handoff); also specs/Session-Leadership-Migration.md (Migration Flow, step 6)
+      summary: Settles the case record 20 left open: how a seed derives the exposure of a recording written before the AHR carried the account handoff. It does not. A seed from a recording that carries no handoff, and a leadership migration of a session whose flushed recording carries none, are refused with an error that says the recording carries no account handoff; the exposure is not derived from the parent's row in a daemon database or from the account the server's session view names, and no compatibility code is kept for such recordings. Backwards compatibility becomes a concern once the product ships; no recording in use now has an exposure that matters. _Approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)._
+      approval: approved 2026-12-05 by ZK (record 22: a recording without an account handoff is refused, with no compatibility path)
 
 *** Deliverables
     - [X] Scoped seed assembly in =crates/ah-manager-agent=: a seed scope (new, in =seed.rs=) that =build_seed= and =ManagerContextSource::spawn= (=spawn.rs=) take. The fleet scope holds every entry. A focused scope is a plan slug and a set of governed repository names, and admits an entry with =:SCOPE: fleet=, a =:CAMPAIGN:= equal to the slug, or a =:REPOS:= that names a governed repository exactly. Entries are classified with =ah_domain_types::manager_journal::validate_journal_entry=. The filter applies to the committed journal before =plan_journal=; Workspace Index and Behavior File deltas are never filtered. Spawns of one scope share a prefix (=FM-AREQ23=; § The seed, "Scoped seeds"; Implementation Notes, "Approved basis").
@@ -2401,6 +2409,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     1. Done (2026-12-05): fleet mode is shown end to end by =e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code= (Verification). It found that a launch of a failed S whose spec carried no script was answered; the kept failed state now refuses it.
     2. Found by the m4 step-0 smoke (2026-12-04, Smoke 3): under Claude Code's subscription betas (mid-conversation-tool-changes, inline-tools) a tool can be offered by a system-role =tool_addition=, which the stage did not read, so step 2 failed as "Read not offered". Fixed: the offered tools include mid-conversation additions and removals, and a =tool_not_offered= failure names what was offered (=tools_offered_mid_conversation_count=). The hub and m4 need a build with the fix before the smoke is rerun.
     3. Open, pending the operator: refusing a FORK of a baseline whose seed failed, at the proxy or at =POST /manager/baseline= (see ~/fm-mgr-status/mgr-seed-proxy.md on m4).
+    4. Open, pending the operator (proposed 2026-12-05 by mgr-seed-proxy and mgr-seed-launch): a seeded baseline's request that carries =SEED_START_PROMPT= but offers no tools records =manager_seed_failed= (=tool_not_offered=, naming what was offered) and is refused, instead of getting the feed's fixed reply. Found by fm-mgr's smoke 4 on m4 (2026-12-05, 0.6.21, local mode): that build predates the fix of item 2. Claude Code's first main-loop turn offered its tools only inline, the stage read it as a side request and answered "Noted.", and S exited "without handing off" with only a =manager_feed_turn= in its ledger. The fix of item 2 (e58efb5307) covers that turn; FM21's first-turn regression test (mgr-seed-launch) guards it. This proposal makes any future misreading of the tools fail visibly. If approved, it needs a spec line in =specs/Active-Proxy.md= § Journal-feed turns and a unit test.
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
@@ -3052,9 +3061,18 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       =specs/Configuration.md=, approval pending). The e2e found that a
       daemon's scheduler started before its hub connection never polled the
       hub's inbox; the poll now arms when a server joins.
-    - [ ] S5 The hub variant: the Manager on the hub answers B's directly
+    - [X] S5 The hub variant: the Manager on the hub answers B's directly
       started, streamed-up session, as a process e2e (the claim relay it
-      needs is S3b).
+      needs is S3b). The e2e found that the hub's Manager session relaunched
+      its agent as a new hub session: the launcher the executor records
+      took the session's FM23 =AH_API_BASE_URL= as its server target
+      (=issues/2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server.org=).
+      The recorded launch of a session (=--no-record= under a recorder that
+      reports the session to a task manager) now runs here and does not take
+      the ambient =AH_API_BASE_URL= as its target; the agent's own launches
+      keep it (FM-AREQ52). =specs/Self-Hosted-Fleet.md= (M14 launchers) and
+      =specs/Manager-Agent.md= (the credential paragraph) say so; the rule
+      identifying that launch is approval pending.
     - [X] S6 (B34) Consent gates evaluation: the scheduler reads the
       session's consent (its own row, or for another server's item the
       item's =manager= or the owner's session) before it claims the item
@@ -3271,9 +3289,16 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: passing
     - test_name: a_manager_on_the_hub_answers_a_native_question_on_a_daemon
       file: crates/ah-cli/tests/fm25_fleet_manager_e2e.rs
-      description: S5. The hub's Manager answers B's directly started session's question; the claim is taken at B.
-      status: pending
-      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent
+      description: S5. Real ah server hub with its Manager (fresh-spawn) and daemon B, no other daemon; B's consenting direct session asks a question in its TUI; while the hub's Manager decides (held on a gate), a claim posted to the hub is relayed to B and answered 409 naming an evaluation scheduler, B's log showing it runs none of its own (the claim is held at B, for the hub's); then B's agent receives option 2 once, the hub's terminal shows it, the item leaves the hub's inbox, and the Manager was asked once, about the question.
+      status: passing
+      falsifying_mutation: remote_site in evaluation_scheduler.rs answering None for a direct session (the hub claiming and delivering locally, not at the origin), on the fixed tree (2026-12-05): red, the probe's claim relayed to B was granted 200 while the hub's Manager decided; and the launcher fix reverted (the recorded launch reading the ambient AH_API_BASE_URL again): red, B's agent never received an answer (the hub's Manager reply never read)
+      negative_control: in the same test, a session of B launched without --auto-answer, waiting before the consenting one, stays in the hub's inbox unclaimed (the probe's claim is granted) and its agent receives nothing
+      allowed_mocks: fake agent scripts for B's agent and the hub's Manager agent (deterministic answers)
+    - test_name: the_recorded_launch_of_a_session_ignores_the_ambient_server
+      file: crates/ah-cli/src/common_agent_flags.rs
+      description: S5 regression (issue 2026-12-05-a-managers-session-on-a-server-relaunches-its-agent-as-a-new-session-on-that-server). The recorded launch of a session (--no-record, AH_TASK_MANAGER_SOCKET and AH_SESSION_ID set) with AH_API_BASE_URL set selects no server target; --server still does. Companions in the same module: a_launch_without_no_record_keeps_the_ambient_server (FM-AREQ52 guard), a_typed_no_record_keeps_the_ambient_server (a caller's --no-record alone, or half the recorder variables, keeps the ambient server), the_launcher_and_its_agent_start_agree_on_a_recorded_launch (CommonAgentFlags::server_target and AgentStartArgs::direct_remote_base_url from the real process environment).
+      status: passing
+      falsifying_mutation: the pin removed from launch_server_target_in: red, the_recorded_launch_of_a_session_ignores_the_ambient_server and the_launcher_and_its_agent_start_agree_on_a_recorded_launch fail (Some("http://hub.example:8080") where None is expected); the two guard tests stay green
 
 *** Key Source Files
     - crates/ah-rest-server/src/evaluation_scheduler.rs - the scheduler

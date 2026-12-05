@@ -360,7 +360,11 @@ The bridge's caller (the Manager's long-lived host) may end it with `SIGKILL`
 to the launch's process group, which does not reach the agent's group; the
 watchdog then ends the agent and every helper still in its group within the
 same **4 s**. An agent whose watchdog cannot be started or armed is retired
-at once and the bridge fails.
+at once and the bridge fails. In the local sandbox the bridge is PID 1 of
+the sandbox's PID namespace; it starts no watchdog there, since the kernel
+kills every process of a PID namespace when its init exits
+([pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)),
+which ends the agent's group with the bridge.
 
 Rejected mechanisms, for the record: Linux's `PR_SET_PDEATHSIG` fires on the
 death of the _thread_ that started the child and reaches one process, not the

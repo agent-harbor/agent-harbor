@@ -53,6 +53,10 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 /// (AWC-AREQ5 L1; `ah` logs which layer removed a resource, AWC-AREQ7).
 pub const LAYER_TEARDOWN: &str = "teardown";
 
+/// The layer that closes an entry when `ah cloud aws reap` removes it: L1's
+/// retry, run by hand (AWC-AREQ7; [`crate::aws_audit`]).
+pub const LAYER_REAP: &str = "reap";
+
 /// What a record says happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -75,7 +79,8 @@ pub struct LedgerRecord {
     /// The run id (the `ah:run` tag).
     pub run: String,
     /// The EC2 resource type, as `TagSpecification.N.ResourceType` names it:
-    /// `instance`, `volume`, `network-interface`, `image`, `snapshot`.
+    /// `instance`, `volume`, `network-interface`, `image`, `snapshot`,
+    /// `security-group` (a contract launch's per-run group).
     pub kind: String,
     /// The resource id (`i-…`, `vol-…`, `eni-…`, `ami-…`, `snap-…`).
     pub id: String,
@@ -83,8 +88,9 @@ pub struct LedgerRecord {
     pub region: String,
     /// When it happened (UTC, RFC 3339, whole seconds).
     pub at: String,
-    /// The EC2 action: the create call (`RunInstances`, `CreateImage`) on a
-    /// `created` record, the delete call on the others.
+    /// The EC2 action: the create call (`RunInstances`, `CreateImage`,
+    /// `CreateSecurityGroup`) on a `created` record, the delete call on the
+    /// others.
     pub call: String,
     /// The session id the run's STS session is named after (`created`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,8 +153,15 @@ impl LedgerRecord {
         }
     }
 
-    /// The `teardown-failed` record of `entry`: `call` failed with `error`.
+    /// The `teardown-failed` record of `entry`: `call` failed with `error`
+    /// in `ah`'s own teardown ([`LAYER_TEARDOWN`]).
     pub fn teardown_failed(entry: &LedgerRecord, call: &str, error: &str) -> Self {
+        Self::failed_in_layer(entry, call, LAYER_TEARDOWN, error)
+    }
+
+    /// The `teardown-failed` record of `entry`: `call`, made by `layer`
+    /// ([`LAYER_TEARDOWN`] or [`LAYER_REAP`]), failed with `error`.
+    pub fn failed_in_layer(entry: &LedgerRecord, call: &str, layer: &str, error: &str) -> Self {
         Self {
             v: LEDGER_FORMAT_VERSION,
             event: LedgerEvent::TeardownFailed,
@@ -160,7 +173,7 @@ impl LedgerRecord {
             call: call.to_string(),
             session: None,
             parent: entry.parent.clone(),
-            layer: Some(LAYER_TEARDOWN.to_string()),
+            layer: Some(layer.to_string()),
             error: Some(error.to_string()),
         }
     }
@@ -359,6 +372,29 @@ pub fn read_ledger(path: &Path) -> io::Result<LedgerContents> {
         Err(e) => return Err(e),
     };
     Ok(parse_ledger(&bytes))
+}
+
+/// Every run ledger in `dir` (each `*.jsonl` file), read, in file-name
+/// order. A missing directory holds none. A file that cannot be read is
+/// returned with its error, so one unreadable ledger hides no other.
+pub fn read_ledger_dir(dir: &Path) -> io::Result<Vec<(PathBuf, io::Result<LedgerContents>)>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl") && path.is_file())
+        .collect();
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let contents = read_ledger(&path);
+            (path, contents)
+        })
+        .collect())
 }
 
 /// Parse a ledger's bytes.
