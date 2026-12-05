@@ -764,6 +764,13 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
             }),
         ),
         (
+            "SessionAccountHandoff",
+            SessionEvent::SessionAccountHandoff(SessionAccountHandoffEvent {
+                handoff: b"{\"associated_account\":\"account\"}".to_vec(),
+                timestamp: 1025,
+            }),
+        ),
+        (
             "CommandHandedToPerson",
             SessionEvent::CommandHandedToPerson(SessionCommandHandedToPersonEvent {
                 command: SessionHandedOverCommand {
@@ -774,7 +781,7 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                     last_output: vec![b"line 1".to_vec(), b"line 2".to_vec()],
                     pty: b"pty".to_vec(),
                 },
-                ts: 1025,
+                ts: 1026,
             }),
         ),
         (
@@ -782,9 +789,9 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
             SessionEvent::CommandReturned(SessionCommandReturnedEvent {
                 command_id: b"cmd-1".to_vec(),
                 outcome: CommandReturnOutcome::Killed,
-                exit_status: Some(1026),
+                exit_status: Some(1027),
                 last_output: vec![b"line 3".to_vec()],
-                ts: 1027,
+                ts: 1028,
             }),
         ),
     ]

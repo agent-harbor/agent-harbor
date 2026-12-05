@@ -30,6 +30,7 @@ This document addresses the comprehensive FSKit API review feedback provided by 
   - [ ] `cp` and `mv` operations preserve byte-identical names
   - [ ] Finder/XCode don't crash when listing directories with non-UTF-8 names
   - [ ] Round-trip create/list/delete works for files with names containing null bytes or invalid UTF-8 sequences
+  - [ ] A symlink whose target is not valid UTF-8 is refused with `EINVAL` and creates nothing (today `createSymbolicLink` substitutes an empty target), and `readlink` of a stored target returns its bytes unchanged, with no U+FFFD substitution
 
 **Implementation Details:**
 

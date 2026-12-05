@@ -2730,6 +2730,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::RunnerReport(_) => {
                             "RunnerReport".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionAccountHandoff(_) => {
+                            "SessionAccountHandoff".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::CommandHandedToPerson(_) => {
                             "CommandHandedToPerson".to_string()
                         }
@@ -4368,6 +4371,9 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
         | ApiSessionEvent::SessionAccountSwitched(_)
+        // The account handoff is what a migration or a seed reads from the
+        // recording, not a timeline item.
+        | ApiSessionEvent::SessionAccountHandoff(_)
         // Captured LLM traffic is evidence for the AHR reader, not a timeline item.
         | ApiSessionEvent::LlmTraffic(_)
         | ApiSessionEvent::LlmTrafficCapReached(_)

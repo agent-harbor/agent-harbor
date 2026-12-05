@@ -56,6 +56,12 @@ pub const SPEND_ANCESTOR_TOP_UP_REQUIRED: &str = "spend_ancestor_top_up_required
 /// again (`422`).
 pub const SPEND_TOP_UP_NOT_REQUIRED: &str = "spend_top_up_not_required";
 
+/// The workspace's circuit breaker window named by an approval of it is not
+/// tripped: it has no ceiling, or its ceiling in force is above its spend
+/// (`409`; `specs/Spend-Circuit-Breakers.md` § "Workspace-Template Circuit
+/// Breaker", item 11).
+pub const BREAKER_NOT_TRIPPED: &str = "breaker_not_tripped";
+
 /// The unit of a top-up; it must be the tripped ceiling's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -204,6 +210,93 @@ pub struct ApproveBudgetRequest {
     /// for any other ([`SPEND_TOP_UP_NOT_REQUIRED`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub top_ups: Vec<BudgetAncestorTopUp>,
+}
+
+/// The body of `POST /api/v1/workspaces/{id}/breaker/approve`: an approval
+/// of one window of a workspace's tripped spend circuit breaker
+/// (`specs/Spend-Circuit-Breakers.md` § "Workspace-Template Circuit
+/// Breaker", item 11). The fields after [`Self::window`] are those of
+/// [`ApproveBudgetRequest`] and mean the same; the breaker's ceilings are in
+/// USD, so `unit` is `usd`, and its only other ceiling is its other window,
+/// topped up as the `org` level.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApproveWorkspaceBreakerRequest {
+    /// The tripped window: `daily` or `monthly`.
+    pub window: String,
+    /// The unit of [`Self::amount`]: `usd`.
+    pub unit: BudgetTopUpUnit,
+    /// Whether the amount is a top-up or the new ceiling.
+    pub mode: BudgetTopUpMode,
+    /// Microdollars.
+    pub amount: u64,
+    /// The approver's note, kept in the audit row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The explicit top-up of the breaker's other window, as the `org`
+    /// level, when it would keep the breaker tripped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_ups: Vec<BudgetAncestorTopUp>,
+}
+
+impl ApproveWorkspaceBreakerRequest {
+    /// The approval of `window` that `budget` (an [`ApproveBudgetRequest`],
+    /// as the CLI's `--approve-budget` and `--top-up` grammar writes it)
+    /// stands for.
+    pub fn of_window(window: &str, budget: ApproveBudgetRequest) -> Self {
+        Self {
+            window: window.to_string(),
+            unit: budget.unit,
+            mode: budget.mode,
+            amount: budget.amount,
+            reason: budget.reason,
+            top_ups: budget.top_ups,
+        }
+    }
+
+    /// The top-up part of the request, as an [`ApproveBudgetRequest`].
+    pub fn budget(&self) -> ApproveBudgetRequest {
+        ApproveBudgetRequest {
+            unit: self.unit,
+            mode: self.mode,
+            amount: self.amount,
+            reason: self.reason.clone(),
+            top_ups: self.top_ups.clone(),
+        }
+    }
+}
+
+/// The answer of a recorded approval of a workspace breaker's window.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApproveWorkspaceBreakerResponse {
+    /// The workspace (`ws_<ULID>`).
+    pub workspace_id: String,
+    /// The raised window: `daily` or `monthly`.
+    pub window: String,
+    /// The `spend_budget_overrides` audit row (of the organization's window).
+    pub override_id: String,
+    /// The top-up, microdollars (an absolute top-up's difference from the
+    /// ceiling in force).
+    pub delta: u64,
+    /// The breaker window's ceiling in force after it, microdollars.
+    pub new_limit: u64,
+    /// What the organization's window has spent, microdollars.
+    pub spent: u64,
+    /// The approving `[[org.people]]` id, or the account (or `owner`) in a
+    /// workspace with no organization context.
+    pub approved_by: String,
+    /// The window's breaker state recorded after the approval: `armed`.
+    pub state: String,
+    /// The breaker's other window, when the request topped it up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<BudgetRaisedAncestor>,
+    /// Sessions paused by budget on the same organization window that the
+    /// approval resumed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed: Vec<BudgetResumedSession>,
 }
 
 /// Why a `--top-up <level>=<delta>` does not parse, or a set of them is not
@@ -507,8 +600,9 @@ pub struct SpendApprovalErrorBody {
     /// The refusal's code: `spend_approval_forbidden` or
     /// `spend_envelope_exceeded` (403); `not_paused_by_budget`,
     /// `spend_approval_ambiguous`, `spend_pause_already_approved`,
-    /// `session_paused_by_budget` or `spend_ancestor_top_up_required` (409,
-    /// with [`Self::top_up_gaps`]); `spend_top_up_invalid` or
+    /// `session_paused_by_budget`, `breaker_not_tripped` (the approval of a
+    /// workspace breaker's window) or `spend_ancestor_top_up_required` (409,
+    /// the last with [`Self::top_up_gaps`]); `spend_top_up_invalid` or
     /// `spend_top_up_not_required` (422).
     pub error: String,
     /// One human sentence saying why and what to do.

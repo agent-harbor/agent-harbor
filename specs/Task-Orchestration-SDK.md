@@ -510,6 +510,10 @@ Snapshot, fleet, sandbox etc. are inherited from the source session.
 Backs the WebUI's click-to-branch and edit-to-branch features but
 also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
+Through the SDK it is a role-gated capability
+([Authentication and scope](#authentication-and-scope)): an
+implementer or reviewer session cannot branch itself or another session of
+its task.
 
 In a hosted deployment the inherited fleet is the source session's
 executor: that executor forks the snapshot it holds into the branch's
@@ -896,6 +900,16 @@ first statement, which takes the writer lock). Every process serving the
 task therefore admits against the same committed state. Nothing in flight
 is ever killed to make room.
 
+**Admitted work stays under the ceiling.** A reservation is an estimate, so
+admission alone does not bound what an admitted session spends. Every model
+request of the task's sessions passes the proxies' turn gate
+([Spend-Circuit-Breakers.md §"Boundary 1"](Spend-Circuit-Breakers.md#boundary-1-llm-api-proxy-and-ah-active-proxy-turn-gate)),
+which counts the task's ceiling as one of the request's scopes and bounds
+what concurrent turns can overshoot it: once the task's spend reaches
+`total`, a session's next request is not sent, its current turn having
+completed, and the session parks in `PausedByBudget` until the user raises
+the ceiling.
+
 ### Context budget hints
 
 Two helpers that have no REST analogue — they live entirely in the
@@ -970,9 +984,12 @@ that the claimed session is a session of the token's `taskId` in the token's
 tenant (the signed claim is not trusted alone); when it is not, nothing is
 attributed and the ask proceeds unchanged.
 
-A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER
-mints, never a caller: the execution of a registered workflow command or
+No SDK caller mints tokens; the server does. It mints the Manager's
+task-scoped token when it launches the Manager, and when it admits a
+sub-session into the task it mints that sub-session a token of its own,
+carrying the role the sub-session was admitted under. The supervisor presents
+each session's own token for that session's calls, so a sub-session never acts
+with the Manager's token. (The execution of a registered workflow command or
 router is given a token for its task carrying the role its operation was
 created under and naming that operation as its origin. It is narrower than a
 token of the same role: it reads the task, creates and controls operations,
@@ -983,17 +1000,17 @@ invoked it — but it cannot spawn or branch a session other than through a
 `session` operation (which records its path like any operation), change one
 (`pause`/`resume`/`stop`/delete, `submitResult`), `putGraph` or
 `writeLoopState`; see [Graph Workflows](Graph-Workflows.md#workflow-runs). An
-SDK token still cannot reach the mint route.) **But the sub-sessions it spawns inherit
-the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
-capability check, a **prompt-injected implementer/reviewer session could
-call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
-the whole task (spawn fan-out, spoof user notifications, corrupt the
-loop-driver state) even though only the Manager is meant to orchestrate.
-Deferring narrower per-sub-session tokens to "future work" is therefore
-**not acceptable**: the privilege split is enforced **now**, at the
-supervisor/API layer, independent of token minting.
+SDK token still cannot reach the mint route.)
 
-**Role-gated capabilities (enforced now, not future work).** Every SDK
+Sub-sessions reach the SDK through the same `AH_SDK_SOCK` / supervisor
+endpoint as the Manager, so without a capability check a **prompt-injected
+implementer/reviewer session could call `spawnSession`, `channels.notify`,
+or `writeLoopState`** and drive the whole task (spawn fan-out, spoof user
+notifications, corrupt the loop-driver state) even though only the Manager
+is meant to orchestrate. The privilege split is therefore enforced at the
+supervisor and at the API, against the caller's own role.
+
+**Role-gated capabilities.** Every SDK
 call carries the caller session's **role** (attached server-side by the
 supervisor from the session identity — `SO_PEERCRED`-authenticated peer
 or the DPoP/mTLS-signed request — **never** a client-supplied value). The
@@ -1002,6 +1019,9 @@ following orchestration capabilities unless the caller's role ∈
 `{manager, supervisor}`:
 
 - `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `branchSession` — a branch is a new execution in the task, so it is
+  gated exactly as `spawnSession` is, and the role the caller gives the
+  branch is checked as a spawned sub-session's role is;
 - `putGraph` — a graph is a spawn fan-out with a scheduler attached, so
   it is gated exactly as `spawnSession` is (`readGraph` remains
   available to sub-sessions, which need to see the plan they are in);
@@ -1039,43 +1059,14 @@ a hardening.
 An implementer/reviewer/coordinator/research session calling any of the
 gated capabilities gets a terminal `role_forbidden` error at **both** layers (the supervisor
 drops it before it reaches the API, and the API re-checks so a direct
-call cannot bypass the supervisor). The check is **role-based and
-in-force in M19**, regardless of whether per-sub-session tokens exist yet;
-narrower per-sub-session **tokens** remain a later refinement, but the
-**capability gate does not wait for them**. Conformance: a prompt-injected
-`implementation` session that inherited `AH_SDK_SOCK` and calls
-`spawnSession` / `channels.notify` / `writeLoopState` — or
-`appendMilestoneEntry` with a privileged type
-(`supervisor_decision` / `milestone_completed` / `milestone_started` /
-`manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
+call cannot bypass the supervisor). The check is role-based, and the role
+is the caller's own: a sub-session's calls carry its own token's role, never
+the Manager's. Conformance: a prompt-injected
+`implementation` session that inherited `AH_SDK_SOCK` and calls any
+capability of the role-gated list above (for `appendMilestoneEntry`, with a
+privileged type) MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
-
-**What the gate is today: defense in depth, not a live boundary.** The
-rule above is implemented and asserted at both layers, and it is
-currently unreachable in production, because **no production path mints
-a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
-`manager`; `mint_token_for_role` — the function that would mint anything
-else — has test call sites only. So every 403 the gate returns is
-asserted against a token no real caller can hold.
-
-This is stated here rather than left to be rediscovered, because the two
-readings of "the gate is enforced" differ sharply in what they promise. A
-reader planning around it should take exactly this: **the gate will hold
-the moment sub-sessions are issued role-scoped credentials, and it holds
-nothing before that** — until then a prompt-injected sub-session that
-inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
-passes it. The gate is real code with real tests and it is the right
-shape; what it is not, yet, is the thing standing between an injected
-implementer and `spawnSession`.
-
-The order is deliberate and should not be inverted. Building the gate
-first means role-scoped minting can be turned on as a configuration
-change rather than as a security redesign, and it means the allowlist is
-already pinned by tests (five non-privileged roles get 403 and
-`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
-without a test going red. Minting first, with no gate, would have been
-the unsafe order.
 
 Every server of a deployment signs and verifies `AhSdkToken` with the
 deployment's key (`AH_SDK_TOKEN_HMAC_KEY`, 32 bytes, required in a hosted
@@ -1717,18 +1708,14 @@ version and the list of capabilities the holder is permitted to call.
 This lets the language wrappers fail fast on calls that aren't
 supported by the deployment (e.g. a self-hosted server without
 managed channels disables `channels.notify`). **The returned list is
-also role-filtered** (per the role-gated capabilities above): for a
-caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
-`channels.notify`, and `writeLoopState` are **omitted** from
-`capabilities`, so a well-behaved wrapper never offers them — but the
-server still enforces the gate on the wire (the discovery list is a
-convenience, not the boundary).
-
-The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
-non-`{manager, supervisor}` token is not offered `spawnSession`,
-`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
-`cancelOperation`, `resumeOperation`, `reconcileOperation`, or
-`deliverWaitEvent`.
+also role-filtered**: for a caller whose role ∉ `{manager, supervisor}`,
+every capability gated in [Authentication and scope](#authentication-and-scope)
+is **omitted** from `capabilities`, and so are `startOperation`,
+`cancelOperation`, `resumeOperation`, `reconcileOperation`,
+`deliverWaitEvent`, `startWorkflowRun` and `cancelWorkflowRun`. A
+well-behaved wrapper therefore never offers them, but the server still
+enforces the gate on the wire (the discovery list is a convenience, not the
+boundary). The filter is `handlers::sdk::capabilities_for_role`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server

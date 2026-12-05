@@ -657,7 +657,7 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - [x] Integrate FsSnapshot provider selection with fence mechanism (commit 2d8cb023: `FencedSyncConfig`, `FencedSyncManager`, provider auto-detection ZFS > Btrfs > Git).
   - [x] Add real SSH integration tests (commit 6df7716a: 9 tests gated by `AH_SSH_TESTS=1` covering ControlMaster lifecycle, RTT probing, error handling).
 
-## M9 — Observability & REST Surfacing ✅
+## M9 — Observability & REST Surfacing 🚧
 
 - **Deliverables**
   - REST endpoints `/api/v1/sessions/{id}/info` and SSE stream relaying `fence*`, `host*`, `connect.path.*` events; per-host log/artifact metadata for run-everywhere.
@@ -690,6 +690,7 @@ M5A is the foundation. M5B/M5C and M5D/M5E can proceed in parallel after M5A. M5
   - [x] CLI wiring to display fence status and per-host summaries (commit 77091be3: `ah agent status` command).
   - [x] TUI wiring to display fence status and per-host summaries (commit bfeade16: `FleetStatusViewModel`, `fleet_status_view` with 25 tests).
   - [x] Full E2E integration test with real SSE event stream (commit 5cde87fb: 6 tests covering fence events, path fixation, reconnection, timestamp ordering).
+  - [ ] Leader event identity ([REST-Service/API.md § Event Ingestion](../specs/REST-Service/API.md#event-ingestion-leader--server), `seq` and `ts` required by `specs/Schemas/session-events.schema.json`): the leader numbers its timeline events of a session from 0 and stamps each with `ts`; the server stores an event once per session and `seq`, orders the timeline by `seq`, acknowledges the highest gap-free `seq`, and a reconnecting or restarted leader resumes after it. Test: a leader that reconnects and resends its last three events (one of them `hostExited`) leaves each once on the session's SSE stream, in `seq` order; control: the same events without a reconnect.
 
 ## M11 — Unified CLI Integration (ah agent fleet services) ✅
 

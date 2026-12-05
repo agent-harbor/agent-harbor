@@ -57,8 +57,12 @@
 #![deny(missing_docs)]
 
 pub mod aws;
+pub mod aws_audit;
 pub mod aws_credentials;
 pub mod aws_images;
+pub mod aws_launch_contract;
+pub mod aws_ledger;
+pub mod aws_limits;
 pub mod aws_plain_base;
 pub mod aws_provisioner;
 pub mod aws_query;
@@ -66,6 +70,7 @@ pub mod aws_roles_anywhere;
 pub mod aws_rotation;
 pub mod aws_session;
 pub mod aws_tags;
+pub mod aws_teardown;
 pub mod azure;
 pub mod carrier;
 pub mod cloud_images;

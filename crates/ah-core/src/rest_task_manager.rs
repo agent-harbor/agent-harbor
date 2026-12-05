@@ -930,6 +930,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a view only notes it.
+        ah_rest_api_contract::SessionEvent::SessionAccountHandoff(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the session's account handoff".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // A command handed to a person and its return (ICH1 D0): the inbox
         // folds them into its `interactive_command` item; a client's timeline
         // notes them, like the other waits on a person above.

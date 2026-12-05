@@ -758,6 +758,9 @@ impl AgentStatusArgs {
             // A runner's report to its daemon, never stored (Agent Session
             // Supervision §3.3).
             SessionEvent::RunnerReport(_) => {}
+            // The account handoff a migration or a seed reads from the
+            // recording, not a timeline entry this listing prints.
+            SessionEvent::SessionAccountHandoff(_) => {}
             // A command handed to a person and its return (ICH1 D0); `ts` is
             // in milliseconds, as `format_timestamp` reads it.
             SessionEvent::CommandHandedToPerson(e) => {

@@ -28,7 +28,8 @@
   | ews-a (closed 2026-11-15)      | EWS3, EWS4, EWS5   | the selection-code chain; its host, nixos-ci-bare-004, is now the landing gate's; EWS5's remainder is a fresh session after EWS8 |
   | (fresh session, Linux host)    | EWS9               | MAS-AREQ9, weekly-window admission; launched by the manager after EWS8 lands, on a host that `fleet-campaign capacity` says has room |
   | (not launched)                 | EWS9b              | the weekly gate's estimator inputs, split from EWS9 on 2026-11-26 (plan change by the manager); planned, after EWS9 |
-  | (not launched)                 | EWS13              | the WebUI's admission decision per account, split from EWS9 on 2026-11-26 (the manager); proposed, a wire change for the operator |
+  | (not launched)                 | EWS13              | the WebUI's admission problem per account, only a problem (operator 2026-12-04), split from EWS9 on 2026-11-26 (the manager); proposed, a wire change for the operator |
+  | (not launched)                 | EWS15              | optional renderings of the per-account detail EWS13's default view leaves out (2026-12-04); after EWS13's wire |
   | (fresh session, Linux host)    | EWS10              | the WebUI binding (Option A, operator 2026-11-21); launched by the manager as ews10@selection-and-accounts                           |
   | selmetrics@selection-and-accounts (nixos-ci-bare-003) | EWS11 | the OBS-AREQ17 proxy counters (operator 2026-11-21); launched by the manager 2026-11-22, branch =selmetrics= |
   | nixos-ci-bare-002 (ews-b)      | EWS2, EWS8, EWS6   | the data export, the admission gate (added 2026-11-15) and the backtest; EWS6 reruns once EWS8 is completed                          |
@@ -3072,6 +3073,14 @@
       host sends every record once more, a no-op under newest-wins), and a batch the hub refuses for good
       settles the bindings it carried. =specs/REST-Service/API.md= § Account Limits: the same rules in short.
       =specs/Remote-LLM-Proxy.md= (=account_bindings_total=): =account-bindings.json= is now uploaded to the hub.
+    - 2026-12-04 (=selmetrics3@selection-and-accounts=): since LSM8-D14 the sender is the remote proxy's
+      limit outbox (=remote::limit_outbox::LimitObservationOutbox= with the store as its =binding_store=), so
+      =tests/remote_binding_upload.rs= now drives that outbox on tokio's paused clock; the
+      =IngestBufferSink::with_binding_store= path named in (3) above is removed. The properties are the same
+      (a failure that may pass is now resent by the outbox's retry rather than the next flush), plus one:
+      more than a batch against a hub older than EWS10 still goes once per flush
+      (=more_than_a_batch_for_an_older_hub_goes_once_per_flush=). Closes
+      =issues/2026-12-03-the-ingest-buffers-binding-upload-has-no-production-caller-after-lsm8-d14.org=.
     - Found on the way: =crates/ah-local-db/tests/migration_back_dated_allowance.rs= built its "older" database
       with every migration after the spend ledger, so any newer migration made the upgrade see
       =20261120000500= as back-dated; fixed in the test harness (the older build now also drops the later
@@ -3523,7 +3532,7 @@
       next Agent Harbor pin agent-upgrades rolls out to the proxy host; OBS-M12's dashboard reads "no data" until
       then.
 
-** EWS13: The WebUI shows the admission decision per account
+** EWS13: The WebUI shows an account's admission problem, and only a problem
    :PROPERTIES:
    :status: planned
    :depends_on: EWS9
@@ -3532,29 +3541,76 @@
    :END:
 
    Split from EWS9 on 2026-11-26 (the manager): the WebUI part of EWS9's status-surfaces
-   deliverable. Reason: it is a wire change, and the operator decides a wire change before it is
-   built, as for EWS10 (Option A, 2026-11-21); the manager brings this one to the operator. Proposed,
-   not approved: planned only in that sense (the milestone vocabulary has no "proposed" status), and
-   nothing is built before the operator's decision. The WebUI's only per-account source is the hub's =GET /account-limits=, and the hub
+   deliverable. Rewritten on 2026-12-04 for the operator's decision that the account listing shows
+   something only when there is a problem, as specific as possible about it
+   ([[file:../specs/Account-Limits-Dashboard.md][Account-Limits-Dashboard.md]] AL-AREQ1, "Problems
+   only"): an admitted account gets no admission line at all; a refused or gated one gets a line
+   that names the gating window, the refusal reason and when the account can be admitted again.
+   The full decision for every account (gating window, outcome, headroom) is an optional rendering,
+   EWS15, not this milestone.
+
+   Still a wire change, and the operator decides a wire change before it is built, as for EWS10
+   (Option A, 2026-11-21); the manager brings the wire shape to the operator. Until then this
+   milestone is spec text only: planned, nothing built (the milestone vocabulary has no "proposed"
+   status). The WebUI's only per-account source is the hub's =GET /account-limits=, and the hub
    learns of a proxy's decisions only through the observations batch, so the record the proxy host
    keeps (=account-admissions.json=, Credentials-Management.md § Weekly-window admission, the
    Observation bullet) does not reach it today.
 
 *** Deliverables
-    - [ ] Proposed, Option A shape (as EWS10): an optional =admissions= member of the observations
-      batch, accepted from a proxy credential only, the newest =at_ms= per account winning; a hub
-      table for it with its SQLite and Postgres migrations; =latest_admission= on =AccountLimits=,
-      served from the same record, optional on the wire so older clients and hubs are unaffected.
-    - [ ] The WebUI shows, per account, the gating window, the outcome (for a refusal its reason) and
-      the headroom the gate used, every number copied from the gate's decision (=MAS-CON1=).
+    - [ ] Proposed, Option A shape (as EWS10), awaiting the operator: an optional =admissions=
+      member of the observations batch, accepted from a proxy credential only, the newest =at_ms=
+      per account winning; a hub table for it with its SQLite and Postgres migrations;
+      =latest_admission= on =AccountLimits=, served from the same record, optional on the wire so
+      older clients and hubs are unaffected. The wire carries every outcome (EWS15 renders the
+      admitted ones); the default view filters.
+    - [ ] The WebUI's account listing shows an admission line only for an account whose latest
+      admission refused or gated it: the gating window, the reason, and the time the window lets
+      the account in again, every value copied from the gate's decision (=MAS-CON1=). An admitted
+      account, or one with no admission record, shows no admission line.
 
 *** Verification
     - Tests to be named when the operator has decided the wire; each with a falsifying mutation and a
-      vacuity guard as in EWS9.
+      vacuity guard as in EWS9. Fixed now: the view shows nothing for an admitted account (falsified
+      by a line rendered for every account), and a refused account's line carries the decision's
+      own window, reason and time (falsified by a line recomputed from the meters).
 
 *** Notes
     - 2026-11-26: created by the manager's plan change (EWS9 S7 option (1)); the proposal is EWS9's
       S7 Notes entry.
+    - 2026-12-04: rewritten for the problem-only decision (AL-AREQ1 "Problems only"); the full
+      per-account detail moved to EWS15 (selmetrics3@selection-and-accounts, on the manager's order).
+
+** EWS15: Optional renderings of the per-account selection detail
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EWS13
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   Created 2026-12-04 with the EWS13 rewrite. The default account listing shows only problems
+   (AL-AREQ1, "Problems only"); what it leaves out stays available as renderings the user turns on,
+   never shown by default. Spec text only until EWS13's wire is decided: these renderings read the
+   same =latest_admission= and =latest_binding= fields and add nothing to the wire.
+
+*** Deliverables
+    - [ ] A per-user setting in the WebUI (and the equivalent flag in the CLI and TUI listings) that
+      adds, for every account, the latest admission decision whatever its outcome: gating window,
+      outcome, headroom the gate used.
+    - [ ] The same setting shows the latest binding's ordering line (EWS10's "ordering decided this
+      binding, reason: ...") for every bound account; by default that line, too, appears only when
+      it explains a problem.
+    - [ ] Off by default; turning it on changes no number, only which lines are shown, and every
+      value is still copied from its record (=MAS-CON1=).
+
+*** Verification
+    - With the setting off, an account with nothing wrong shows no admission or binding line
+      (falsified by the setting defaulting to on); with it on, every account shows its latest
+      decision with the record's own values (falsified by a line omitted for an admitted account).
+
+*** Notes
+    - 2026-12-04: created by the manager's docs order (selmetrics3@selection-and-accounts).
 
 * Decisions that shape later campaigns
 

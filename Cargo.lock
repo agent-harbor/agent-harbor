@@ -1842,6 +1842,8 @@ name = "ah-cloud-vm"
 version = "0.6.18"
 dependencies = [
  "ah-cloud-bootstrap",
+ "ah-domain-types",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-vault",
  "ah-vm",
@@ -2606,6 +2608,7 @@ dependencies = [
  "nix 0.30.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
@@ -5277,6 +5280,7 @@ dependencies = [
  "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
+ "ah-memory-guard",
  "ah-mux",
  "ah-mux-ah",
  "ah-mux-core",
@@ -13721,6 +13725,7 @@ dependencies = [
  "ah-credential-broker",
  "ah-credentials",
  "ah-domain-types",
+ "ah-hub-metrics",
  "ah-ipc",
  "ah-llm-cost",
  "ah-llm-usage",

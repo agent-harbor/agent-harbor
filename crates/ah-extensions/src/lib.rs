@@ -32,6 +32,7 @@
 #![deny(missing_docs)]
 
 pub mod active_proxy;
+pub mod agent_config_pieces;
 pub mod approved_call;
 pub mod audit;
 pub mod builtin;
@@ -43,8 +44,10 @@ pub mod entitlement;
 pub mod floor;
 pub mod fragment;
 pub mod gate;
+pub mod gate_mcp;
 pub mod gateway_launch;
 pub mod grants;
+pub mod handoff;
 pub mod install;
 pub mod intent_requests;
 pub mod manage;

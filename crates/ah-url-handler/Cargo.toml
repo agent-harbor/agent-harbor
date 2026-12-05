@@ -44,6 +44,7 @@ objc2-foundation = { version = "0.3", features = [
 # of a notice (`notify`).
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
+  "Win32_Security",
   "Win32_System_Registry",
   "Win32_UI_WindowsAndMessaging",
 ] }

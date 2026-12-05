@@ -170,15 +170,20 @@ redirecting stdout to a file, divert tracing too:
 `ah --log-dir <dir> agent monitor` ([Observing Runs § Logs](Observing-Runs.md#logs)).
 
 **The stream ends when the session does — that is the answer, not a failure.** It
-exits `0` when the session reaches a terminal status: `completed`, `failed`,
-`cancelled`, `stopped`, `finished` or `reclaimed`
+exits `0` when the session reaches a terminal status
+([Agent-Session-Supervision.md § 2.1](../../../specs/Agent-Session-Supervision.md#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)
+defines the set): `completed`, `failed`, `cancelled`, `stopped`, `interrupted`,
+`finished` or `reclaimed`
 ([Forking and Fan-Out](Forking-And-Fan-Out.md#ask-what-you-spawned) explains the
 last two). **A watcher that ends is not an error to retry**; check whether its
 session finished before treating it as breakage.
 
 **`--since` survives a restart.** Event ids are monotonic per session. Without it,
 the stream replays the queue from the start; with the last id you acted on, it
-returns only later events — no gap, no duplicate.
+returns only later events — no gap, no duplicate. An id beyond the last one the
+queue has assigned (a cursor from another recording) is refused with
+`cursor_ahead`: re-read from the start and act on each correlation's current
+condition.
 
 ## What to do with each kind
 

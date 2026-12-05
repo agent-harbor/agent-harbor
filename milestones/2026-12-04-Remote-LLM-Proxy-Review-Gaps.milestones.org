@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Nothing is started. Each milestone brings the remote proxy, the device relay or the daemon in line with a Remote-LLM-Proxy or Remote-Mode spec section; take them in any order, each beginning with its failing test.
   :last_updated: 2026-12-04
-  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M6).
+  :executive_summary: Planned: gaps between the remote LLM proxy and remote-mode specs and the code (RLPG-M1 to RLPG-M7).
   :current_milestone: RLPG-M1
   :END:
 
@@ -91,6 +91,23 @@
 *** Outstanding Tasks
     - [ ] Write the test above first; it fails on today's code.
 
+** RLPG-M7: Every agent's TLS verifier is shown to enforce the CA's name constraints
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks= covers every verifier an agent checks the proxy CA with: Bun (Claude Code), Go on Linux, and Go on macOS through the system trust settings the launch installs the CA into (=agy=), beside rustls, curl and Node.js ([[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] § Key Integration Tests; [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] decision Q30, Rationale).
+
+*** Verification
+    - test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
+      description: For each verifier, a leaf for a host outside the permitted subtrees, signed by the name-constrained proxy CA, is refused; the macOS case runs a Go client after the CA is installed in the user's admin trust settings as the launch does. Control: a leaf for a permitted proxy name is accepted by the same verifier.
+      status: pending
+
+*** Outstanding Tasks
+    - [ ] Extend the test first; today it covers rustls, curl and Node.js only, and the macOS system-trust path is unverified (Remote-LLM-Proxy-Trust decision Q11: "macOS verification pending").
+
 ** RLPG-M4: A provider-restricting policy serves the Goose and Qwen Code accounts it permits
    :PROPERTIES:
    :status: planned
@@ -155,3 +172,28 @@
 *** Outstanding Tasks
     - [ ] Write the first test above; it fails on today's code.
     - [ ] Observe the methods agy 1.4.5 calls (its bundle and a captured session) and write the list.
+
+** RLPG-M8: A revoked device token is never renewed automatically
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A launch that renews an expired or nearly expired stored token asks the server to renew that token, naming it; =POST /api/v1/llm-proxy/device-tokens= refuses a renewal of a revoked token with =403= =llm_proxy_device_token_revoked= ([[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]] § Device authentication, the renewal and refused-token bullets).
+    - [ ] The device token store records a refusal (by the proxy or by the server's renewal) with the token, and =DeviceTokenStore::usable_or_register= neither renews nor replaces a token recorded as refused, whatever its expiry; =ah servers proxy register= alone replaces it.
+
+*** Verification
+    - test_name: a_revoked_token_in_its_renewal_window_is_not_renewed
+      description: Against the real REST server's device-token routes (as remote_proxy_client.rs's store tests do), register a device, revoke its token with the tokens-revoke route, set the stored expiry inside the five-minute margin, and launch. The launch fails naming the token id and ah servers proxy register, and the server issued no new token. Today usable_or_register registers again and a second token is active. Control: the same with an unrevoked token renews it and revokes the old one, as remote_proxy_token_store_registers_once_and_renews_expired asserts.
+      status: pending
+    - test_name: a_refused_token_stays_refused_past_its_expiry
+      description: After the proxy refuses a stored token, set its expiry in the past; the next launch fails the same way and issues nothing. Control: after ah servers proxy register, launches use the new token.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/llm_proxy_client.rs - =usable_or_register= registers again on any expiry; =StoredToken= records no refusal.
+    - crates/ah-rest-server/src/handlers/llm_proxy.rs - =issue_device_token= refuses only a revoked device.
+
+*** Outstanding Tasks
+    - [ ] Write the first test above first; it fails on today's code.

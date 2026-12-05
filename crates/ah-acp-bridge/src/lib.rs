@@ -136,6 +136,9 @@ pub fn session_event_to_notification(
         // A runner's report to its daemon, never stored or served (Agent
         // Session Supervision §3.3); one that reaches a client is only noted.
         ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a client is only told it was written.
+        ApiSessionEvent::SessionAccountHandoff(_) => agent_chunk("[session_account_handoff]"),
         // A command handed to a person and its return (ICH1 D0): noted, like
         // the other waits on a person above.
         ApiSessionEvent::CommandHandedToPerson(evt) => agent_chunk(&format!(
@@ -1433,7 +1436,8 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionStarted(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => {
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        | ApiSessionEvent::SessionAccountHandoff(_) => {
             serde_json::to_value(event).unwrap_or_else(|_| json!({}))
         }
         ApiSessionEvent::SessionAwaitingInput(evt) => json!({
