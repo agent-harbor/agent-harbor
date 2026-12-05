@@ -423,6 +423,17 @@ product-owner = { monthly_usd = 500 }
      `subscription_window_max_percent` when `subscription_accounting` is
      `"quota_only"` or `"both"`).
 
+   **Funding.** Every ledger entry records how its turn was paid for,
+   `funding`: `subscription` for a turn a subscription credential served,
+   `metered` for any other. The API-equivalent cost of a `subscription` turn
+   is recorded in every mode, so usage reports stay whole, and the rollups
+   keep it apart from the metered cost (`subscription_microdollars`, § "Database
+   Tables"). A USD cap weighs the cost its mode enforces: under `"quota_only"`
+   the metered cost alone (`spent_microdollars - subscription_microdollars`),
+   under `"api_equivalent"` and `"both"` the whole of `spent_microdollars`.
+   Because both sums are kept, a change of `subscription_accounting` applies
+   to the next check, to the window's turns before it as well.
+
    **The primary window.** `AccountLimitStore::subscription_window_used_percent`
    reads the account's most used account-wide plan window: of its latest
    window rows with scope `""` and a period kind (`rolling_5h`, `daily`,
@@ -1980,6 +1991,8 @@ The milestone that first serves them on the hosted plane designs their grants.
      `cache_write_5m_tokens BIGINT NOT NULL`, `cache_write_1h_tokens BIGINT NOT NULL`,
      `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
    - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
+   - `funding TEXT NOT NULL` (`metered` | `subscription`; §"Precision and
+     Accounting Rules", item 3, "Funding")
    - `recorded_at_ms BIGINT NOT NULL`
    - `usage_state TEXT NOT NULL` (`settled` | `pending` | `usage_unknown`)
    - `UNIQUE (session_id, request_id)` for idempotent replay. The insert is
@@ -2003,6 +2016,8 @@ The milestone that first serves them on the hosted plane designs their grants.
      (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
      `window_id TEXT NOT NULL DEFAULT ''`, `window_start_ms BIGINT NOT NULL`
    - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
+   - `subscription_microdollars BIGINT NOT NULL DEFAULT 0` (the part of
+     `spent_microdollars` from `subscription` entries)
    - `spent_tokens BIGINT NOT NULL DEFAULT 0`
    - `unpriced_requests BIGINT NOT NULL DEFAULT 0`
    - `last_warned_percent INT NOT NULL DEFAULT 0`
