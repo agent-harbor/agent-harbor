@@ -1258,6 +1258,12 @@ production database requirements are therefore explicit:
   append tables (session events, usage events, audit). We do **not**
   create a schema/partition per tenant by default — only for very large or
   regulated tenants once workload justifies it.
+  Where a tenant is given its own partitions, the partition DDL is built
+  from the validated tenant UUID inside one typed function call
+  (`SELECT provision_tenant_partitions($1::uuid)`): table names with
+  `format('%I', …)` from an allowlist of parent tables, the partition bound
+  with `format('%L', …)` of the UUID. The value never reaches the DDL as a
+  bind parameter, which neither a `DO` block nor a partition bound accepts.
 
 The shared primary is the **single largest failure domain**: every replica,
 shard/gateway lease, operations worker, command poller, billing reporter,
