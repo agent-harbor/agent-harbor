@@ -472,7 +472,10 @@ second time and linked it to itself, and every walk of the registry (each
 memory. Every walk also stops after 64 nodes, which keeps this version's walks
 finite when two older copies (which still export their node) have linked the
 registry into a loop; those older copies' own walks still loop, so two older
-copies must not be loaded together. During library
+copies must not be loaded together. The cap also bounds propagation: a
+registration prepends its node, so a walk sees the 64 most recently registered
+libraries, and in a process that loads more than 64 participating libraries the
+earliest-loaded ones are not propagated to its children. During library
 initialization (`#[ctor::ctor]`):
 
 1. **Capture Library Path**: Use `dladdr()` on a symbol from the library to get
