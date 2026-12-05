@@ -77,7 +77,7 @@ Implement FSKit’s volume operations by delegating to `FsCore`. Concrete method
 ### Case Sensitivity and Names
 
 - Default to case‑insensitive‑preserving; configure `FsConfig.case_sensitivity` accordingly.
-- FSKit presents names as `FSFileName`; adapter converts to UTF‑8 paths and calls core.
+- FSKit presents names, xattr names and symlink targets as `FSFileName`, a byte string. The adapter passes those bytes to the core unchanged and returns the core's bytes to FSKit unchanged (`readlink`, directory and xattr listings); it never decodes them through a Swift `String` on the way. A value the core refuses (its C API takes a symlink target only as UTF-8) fails with the core's error (`EINVAL`), never with an empty or substituted value. A decoded `String` serves only logging.
 
 ### Branch Directory Model
 
