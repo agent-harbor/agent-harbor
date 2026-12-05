@@ -706,6 +706,39 @@ pub(crate) fn manager_feed_fork_check(
     Ok(())
 }
 
+/// Put the armed broker's preambles in front of the launch's prompt: the
+/// privileged-commands one (sudo) and the network-access one (domain), each
+/// present only when its vertical is armed. The domain preamble ends up
+/// first, as it is prepended last.
+///
+/// Not under `--acp-stdio` (`acp_stdio`): that launch has no prompt of its
+/// own (the caller is the agent's ACP client and sends its prompts), and a
+/// prompt would be refused next to `ah tui acp-client --stdio-bridge`. The
+/// broker stays armed; telling the agent about it is left to the client.
+#[cfg(unix)]
+pub(crate) fn apply_broker_preambles(
+    prompt: &mut Option<String>,
+    sudo: Option<String>,
+    domain: Option<String>,
+    acp_stdio: bool,
+) {
+    if acp_stdio {
+        if sudo.is_some() || domain.is_some() {
+            tracing::info!(
+                "--acp-stdio: the broker is armed, but its prompt preamble is left to the ACP \
+                 client"
+            );
+        }
+        return;
+    }
+    for preamble in [sudo, domain].into_iter().flatten() {
+        *prompt = Some(match prompt.take() {
+            Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+            _ => preamble,
+        });
+    }
+}
+
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
 /// hand over, has no prompt of its own to send nor a model to select (the
@@ -13956,32 +13989,12 @@ impl AgentStartArgs {
             config.env_vars.push((k, v));
         }
 
-        // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed. Not
-        // under `--acp-stdio`: that launch has no prompt of its own (the
-        // caller is the agent's ACP client and sends its prompts), and a
-        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
-        if self.acp_stdio {
-            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
-                tracing::info!(
-                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
-                     ACP client"
-                );
-            }
-            return Ok(Some(armed));
-        }
-        if let Some(preamble) = armed.prompt_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
-        if let Some(preamble) = armed.domain_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
+        apply_broker_preambles(
+            &mut config.prompt,
+            armed.prompt_preamble(),
+            armed.domain_preamble(),
+            self.acp_stdio,
+        );
 
         Ok(Some(armed))
     }
