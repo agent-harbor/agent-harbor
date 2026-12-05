@@ -184,8 +184,10 @@ class Round:
         # macOS Keychain prompt (observed 2026-11-28: three reviews ran past their limit), so
         # the driver enforces its own wall-clock limit and kills the process.
         try:
+            # AH_ASK_CWD: `ah` loads the Electron app of the checkout it runs from; a directory whose
+            # `electron-app/` has no build makes it fall back to the installed, older app.
             proc = subprocess.run(argv, capture_output=True, text=True, check=False,
-                                  timeout=self.timeout + self.grace)
+                                  timeout=self.timeout + self.grace, cwd=os.environ.get("AH_ASK_CWD") or None)
             out, err, code, timed_out = proc.stdout, proc.stderr, proc.returncode, False
         except subprocess.TimeoutExpired as exc:
             def text(b):
