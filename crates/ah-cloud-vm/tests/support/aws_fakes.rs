@@ -618,10 +618,21 @@ struct Ec2Account {
 /// `DescribeInstanceTypes` with [`FAKE_INSTANCE_TYPES`]; `DescribeImages`
 /// with one image, `RunInstances` with one instance and `CreateImage` with
 /// one image id.
+///
+/// [`Ec2Fake::start`] answers every `RunInstances` with the same instance and
+/// every `CreateImage` with the same image, as the AWP1 tests expect.
+/// [`Ec2Fake::start_numbered`] (the AWP2 ledger tests) answers each create
+/// with fresh ids, as EC2 does: `RunInstances` returns an instance with a
+/// root volume and a network interface (`i-`, `vol-` and `eni-0awp2l<n>`),
+/// `CreateImage` an image (`ami-0awp2l<n>`); every id it returned is kept
+/// ([`Ec2Fake::created_ids`]), and `DeregisterImage` of an image named by
+/// [`Ec2Fake::refuse_deregister`] fails.
 pub struct Ec2Fake {
     /// The endpoint.
     pub server: MockServer,
     signers: Arc<Mutex<Vec<Result<String, String>>>>,
+    created: Arc<Mutex<Vec<(String, String)>>>,
+    refused_images: Arc<Mutex<BTreeSet<String>>>,
     account: Arc<Mutex<Ec2Account>>,
 }
 
@@ -762,10 +773,24 @@ fn instance_tags(form: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 impl Ec2Fake {
     /// Start a fake EC2 that verifies signatures against `keys`.
     pub fn start(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, false)
+    }
+
+    /// Like [`Self::start`], answering each create with fresh ids.
+    pub fn start_numbered(keys: KeyStore, events: EventLog) -> Self {
+        Self::start_with(keys, events, true)
+    }
+
+    fn start_with(keys: KeyStore, events: EventLog, numbered: bool) -> Self {
         let server = MockServer::start();
         let signers: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let created: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let refused_images: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
         let account: Arc<Mutex<Ec2Account>> = Arc::default();
         let recorded = signers.clone();
+        let issued = created.clone();
+        let refused = refused_images.clone();
+        let counter = Arc::new(AtomicU32::new(0));
         let state = account.clone();
         let base_url = server.base_url.clone();
         server.route(Method::Post, "/", move |req: &CapturedRequest| {
@@ -784,6 +809,41 @@ impl Ec2Fake {
                      <rootDeviceType>ebs</rootDeviceType><rootDeviceName>/dev/xvda</rootDeviceName>\
                      </item></imagesSet></DescribeImagesResponse>",
                 ),
+                "RunInstances" if numbered => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let (instance, volume, eni) = (
+                        format!("i-0awp2l{n:04}"),
+                        format!("vol-0awp2l{n:04}"),
+                        format!("eni-0awp2l{n:04}"),
+                    );
+                    let mut account = state.lock().unwrap();
+                    if account.record_launches {
+                        account.instances.push(FakeInstance {
+                            id: instance.clone(),
+                            instance_type: form.get("InstanceType").cloned().unwrap_or_default(),
+                            state: "pending".into(),
+                            tags: instance_tags(&form),
+                        });
+                    }
+                    drop(account);
+                    let mut ids = issued.lock().unwrap();
+                    ids.push(("instance".into(), instance.clone()));
+                    ids.push(("volume".into(), volume.clone()));
+                    ids.push(("network-interface".into(), eni.clone()));
+                    // The shape of the API reference's example
+                    // (https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_RunInstances.html).
+                    CannedResponse::ok_xml(format!(
+                        "<RunInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                         <instancesSet><item><instanceId>{instance}</instanceId>\
+                         <instanceState><code>0</code><name>pending</name></instanceState>\
+                         <blockDeviceMapping><item><deviceName>/dev/xvda</deviceName>\
+                         <ebs><volumeId>{volume}</volumeId><status>attaching</status>\
+                         <deleteOnTermination>true</deleteOnTermination></ebs></item></blockDeviceMapping>\
+                         <networkInterfaceSet><item><networkInterfaceId>{eni}</networkInterfaceId>\
+                         <privateIpAddress>10.0.0.{n}</privateIpAddress></item></networkInterfaceSet>\
+                         </item></instancesSet></RunInstancesResponse>"
+                    ))
+                }
                 "DescribeInstanceTypes" => describe_instance_types(&form),
                 "RunInstances" => {
                     let mut account = state.lock().unwrap();
@@ -807,10 +867,26 @@ impl Ec2Fake {
                          </instancesSet></RunInstancesResponse>"
                     ))
                 }
+                "CreateImage" if numbered => {
+                    let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    let image = format!("ami-0awp2l{n:04}");
+                    issued.lock().unwrap().push(("image".into(), image.clone()));
+                    CannedResponse::ok_xml(format!(
+                        "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
+                         <imageId>{image}</imageId></CreateImageResponse>"
+                    ))
+                }
                 "CreateImage" => CannedResponse::ok_xml(
                     "<CreateImageResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
                      <imageId>ami-0awp2created</imageId></CreateImageResponse>",
                 ),
+                "DeregisterImage"
+                    if form
+                        .get("ImageId")
+                        .is_some_and(|id| refused.lock().unwrap().contains(id)) =>
+                {
+                    error_response(503, "Unavailable", "the fake refuses this image")
+                }
                 "DescribeInstances" => describe_instances(&state.lock().unwrap(), &form),
                 _ => CannedResponse::ok_xml(
                     "<DescribeInstancesResponse xmlns=\"http://ec2.amazonaws.com/doc/2016-11-15/\">\
@@ -821,6 +897,8 @@ impl Ec2Fake {
         Self {
             server,
             signers,
+            created,
+            refused_images,
             account,
         }
     }
@@ -876,5 +954,21 @@ impl Ec2Fake {
     /// The requests received.
     pub fn requests(&self) -> Vec<CapturedRequest> {
         self.server.captured()
+    }
+
+    /// Every `(resource type, id)` a numbered fake's creates returned, in
+    /// order.
+    pub fn created_ids(&self) -> Vec<(String, String)> {
+        self.created.lock().unwrap().clone()
+    }
+
+    /// Make `DeregisterImage` of `image` fail (`true`) or succeed again.
+    pub fn refuse_deregister(&self, image: &str, refuse: bool) {
+        let mut refused = self.refused_images.lock().unwrap();
+        if refuse {
+            refused.insert(image.to_string());
+        } else {
+            refused.remove(image);
+        }
     }
 }
