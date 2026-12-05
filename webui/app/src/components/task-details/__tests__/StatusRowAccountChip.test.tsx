@@ -116,7 +116,9 @@ const settle = async () => {
   for (let i = 0; i < 12; i += 1) await Promise.resolve();
 };
 
-function mountAccount(options: { pinned?: boolean } = {}) {
+function mountAccount(
+  options: { pinned?: boolean; initialOpen?: 'cost' | 'context' | 'account' } = {},
+) {
   const sent: AccountSwitchRequest[] = [];
   const services: AccountPopupServices = {
     listAccountLimits: async () =>
@@ -148,12 +150,14 @@ function mountAccount(options: { pinned?: boolean } = {}) {
         costPopup={null}
         contextPopup={null}
         onShowRealCostChange={() => undefined}
+        {...(options.initialOpen ? { initialOpen: options.initialOpen } : {})}
         account={{
           segment: read(() => vm.segment()),
           rows: read(() => vm.rows()),
           button: read(() => vm.switchButton()),
           notes: read(() => vm.notes()),
           picker: read(() => vm.switchPicker),
+          costRows: read(() => vm.costRows()),
           onOpen: () => vm.open(),
           onSwitch: () => void vm.beginSwitch(),
         }}
@@ -176,6 +180,18 @@ async function openPopup() {
 }
 
 describe('the runway chip and the account popup', () => {
+  // M9e, the app's fallback (`?panel=account`): the popup the page opens with is
+  // the account popup even though the runway chip arrives after the page mounts,
+  // once the account limits are read.
+  it('an account popup asked for with the page opens when the runway chip arrives', async () => {
+    mountAccount({ initialOpen: 'account' });
+    expect(screen.queryByTestId('status-chip-runway')).toBeNull();
+    await settle();
+    expect(screen.getByTestId('status-chip-runway')).toBeTruthy();
+    await settle();
+    expect(screen.getByTestId('account-popup')).toBeTruthy();
+  });
+
   it('draws the chip between the spend chips and the context chip, and opens the popup with a click', async () => {
     mountAccount();
     await settle();
@@ -358,5 +374,52 @@ describe('Switch Account', () => {
     expect(screen.getAllByTestId('account-picker-confirm-line')[1]!.textContent).toBe(
       'The next request rewrites the cached prefix: the cache has expired: no extra cost',
     );
+  });
+});
+
+describe('the cost popup account rows (M16, SVSB-AREQ17, WPAR-AREQ1)', () => {
+  it('the spend chip opens the cost popup with Account and Limits first; Account opens the account popup', async () => {
+    mountAccount();
+    await settle();
+    fireEvent.click(screen.getByTestId('status-chip-cost'));
+    await settle();
+    expect(screen.getByTestId('cost-popup')).toBeTruthy();
+    expect(screen.getByTestId('cost-popup-account-name').textContent).toBe('work-api · max_20x');
+    const limits = screen.getByTestId('cost-popup-limits');
+    expect(limits.textContent).toBe('5h 62%, resets 2h40m\u00a0· week 31%, resets 3d4h');
+    expect(limits.getAttribute('data-limited')).toBe('false');
+    expect(limits.className).not.toContain('text-status-error');
+
+    fireEvent.click(screen.getByTestId('cost-popup-account-name'));
+    await settle();
+    expect(screen.queryByTestId('cost-popup')).toBeNull();
+    const popup = screen.getByTestId('account-popup');
+    expect(popup.getAttribute('aria-label')).toBe('Account');
+    // Anchored where the cost popup was: the spend chip is the one expanded.
+    expect(screen.getByTestId('status-chip-cost').getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTestId('status-chip-cost').getAttribute('aria-controls')).toBe(popup.id);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await settle();
+    expect(screen.queryByTestId('account-popup')).toBeNull();
+    expect(document.activeElement).toBe(screen.getByTestId('status-chip-cost'));
+  });
+});
+
+describe('the cost popup without the account service', () => {
+  it('shows no account rows', async () => {
+    render(() => (
+      <StatusRowChips
+        chips={[{ id: 'cost', text: '$0.61', ariaLabel: 'cost' }]}
+        costPopup={null}
+        contextPopup={null}
+        costPopupExtra={<p>extra</p>}
+        onShowRealCostChange={() => undefined}
+      />
+    ));
+    await settle();
+    fireEvent.click(screen.getByTestId('status-chip-cost'));
+    await settle();
+    expect(screen.getByTestId('cost-popup')).toBeTruthy();
+    expect(screen.queryByTestId('cost-popup-account')).toBeNull();
   });
 });

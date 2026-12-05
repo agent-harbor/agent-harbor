@@ -100,6 +100,13 @@ Every forced relation carries the same floor:
 4. Any further policy is named and scoped `TO` one role. Examples are the
    platform `ah_worker_cross_org` policies, the delivery worker's policies and
    the gateway's policies.
+5. A role whose own policy is constant `true` (`ah_executor_gateway`,
+   `ah_badge_service`) holds EXECUTE on `ah_security.current_org_id()` and
+   `current_user_id()`, and on no other `ah_security` function (never
+   `set_org_context` or `set_user_context`), so the PUBLIC floor evaluates for
+   it whatever plan PostgreSQL chooses; its own policy is what admits its rows.
+   The platform's audited EXECUTE ACL of the two accessors is exactly the
+   request, worker, maintenance, executor gateway and badge service roles.
 
 In ah-migrate this is `converge_forced_tenant_isolation`
 (`crates/ah-migrate/src/lib.rs`), which takes the tenant column as a
@@ -309,17 +316,22 @@ which purges memberships but not vault rows).
 The public telemetry badges ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md),
 "Badge Scope Across Organizations") keep one user's settings, deduplicated attribution
 ledger and materialized rollup, and each organization's badge opt-out. They are class B:
-the ledger and the opt-out carry `org_id`, the settings and rollups are keyed by user alone,
-and the one reader of all five is the badge service, which works across users and across
-organizations by design.
+the ledger, its per-organization observations and the opt-out carry `org_id`, the settings
+and rollups are keyed by user alone, and the one reader of all eight is the badge service,
+which works across users and across organizations by design. The owner's badge projection
+(amended in M9, approval: pending) carries both a user and `org_id`, and takes the tenant
+floor on `org_id`.
 
-| Relation                       | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                             |
-| ------------------------------ | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `badge_attributed_commits`     | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization a row is counted under; DELETE merges two rows of one change |
-| `badge_attributed_prs`         | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                           |
-| `org_telemetry_badge_settings` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                   |
-| `badge_user_rollups`           | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                             |
-| `user_telemetry_badge_configs` | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                            |
+| Relation                        | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                                   |
+| ------------------------------- | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `badge_attributed_commits`      | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization of a row's first observation; DELETE merges two rows of one change |
+| `badge_attributed_prs`          | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                                 |
+| `badge_commit_org_observations` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger commit; the badge counts the row under the earliest feeding one             |
+| `badge_pr_org_observations`     | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger request                                                                     |
+| `badge_owner_orgs`              | `org_id`     | B     | yes        | —            | S/I                | —       | S (gated)        | the organizations an owner had a session in while a member; never changed or deleted, so a former member keeps them     |
+| `org_telemetry_badge_settings`  | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                         |
+| `badge_user_rollups`            | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                                   |
+| `user_telemetry_badge_configs`  | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                                  |
 
 Each relation carries the forced floor of its scope: the PUBLIC `ah_tenant_isolation` on
 `org_id`, or the PUBLIC `ah_user_isolation` on `user_id`, with the gated
@@ -331,9 +343,8 @@ table or column privilege, and the floor admits no row to any other principal.
 The badge service is a **path**, not a login. `ah_badge_service` is NOLOGIN; the request
 login is its only member, with SET but without INHERIT, so an ordinary request statement
 gets "permission denied" on every badge relation, and only the badge service's own pool,
-whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
-executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service reads a user's
+whose connections run `SET ROLE ah_badge_service` when they open, reaches them. The role
+holds the floor accessors as § "The forced tenant floor" item 5 says. The badge service reads a user's
 sessions in the organizations
 [Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
 Organizations" names, each in that organization's signed transaction on the request login
@@ -555,9 +566,9 @@ Four mechanisms keep the catalog at the posture above.
      `validate_real_hosted_request_definer` on the product definers;
    - `validate_real_hosted_badge_service_role` on the badge service role (NOLOGIN,
      NOINHERIT, no parent, owning nothing, exactly the request role as a SET-only member,
-     and no table, sequence, view, column or default privilege on anything but the five
+     and no table, sequence, view, column or default privilege on anything but the eight
      badge relations, in any schema, since "it holds the badge relations alone")
-     and `validate_real_hosted_badge_relation` on the five class B relations
+     and `validate_real_hosted_badge_relation` on the eight class B relations
      (`HOSTED_BADGE_RELATIONS`): the exact policy set, no request privilege at all, and
      exactly the badge role's and maintenance's grants;
    - `validate_real_hosted_vault_relation` on the six vault relations
@@ -619,10 +630,10 @@ These are known and scheduled
   S or U relation is refused when an `ah-rest-server` replica boots, not when
   an access point does.
 - **Personal-vault audit rows are signed for the nil organization.**
-  `audit_events` has only the organization floor, so `ah-vault-sync` records a
-  personal-vault event in a transaction signed for the platform's system
-  tenant (`00000000-0000-0000-0000-000000000000`); that transaction executes
-  the one audit `INSERT` and nothing else. The database cannot tell this
+  `audit_events` has only the organization floor, so the delivery of a
+  personal-vault event's intent writes its row in a transaction signed for
+  the platform's system tenant (`00000000-0000-0000-0000-000000000000`); that
+  transaction executes the one audit `INSERT` and nothing else. The database cannot tell this
   signature from any other: whoever holds a nil-organization transaction
   reads the nil organization's rows of every forced relation, so the
   attributable metadata of every user's personal vault (user id, object and
@@ -646,15 +657,9 @@ These are known and scheduled
   scope, or a revoke.
 - The `audit_events` sequence ACL is converged against
   `acldefault('S', owner)`; the sequence object type is `'s'`.
-- The gateway's constant-`true` policies on relations that also carry the
-  PUBLIC tenant floor (those shared with tenant traffic, and since Batch 11d
-  its own `executor_gateways`) rely on the planner folding away the PUBLIC
-  tenant predicate. The
-  gateway has no EXECUTE on `current_org_id()`. The policies fail closed, and
-  the gateway's startup probe catches a regression, but the dependency is on
-  an undocumented optimisation. Either the gateway gets audited EXECUTE on
-  `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
-  sign.
+- The floor-accessor grants of § "The forced tenant floor" item 5 are not
+  issued yet, so the gateway's and the badge service's statements still
+  depend on the planner folding `floor_predicate OR true`.
 
 - **What a hosted workspace does not do yet (Batches E1, E2).** Task state,
   snapshots, seek, branches and the workspace inspections are served by the
@@ -693,8 +698,10 @@ accessor can find them.
 1. **One signed org transaction per hosted request.** A hosted handler
    authenticates and authorizes on the pool (membership resolves through the
    `user_memberships` resolver), then opens one signed transaction for the
-   path's org. The guard, every read and every write run inside it, and it
-   commits before the audit write. A write that matches no row is a 404,
+   path's org. The guard, every read, every write and the request's audit
+   record run inside it, so the write and its audit commit or roll back
+   together ([Audit in the request transaction](#audit-in-the-request-transaction)).
+   A write that matches no row is a 404,
    never a silent success. The rule is specified for team management and
    workspaces in
    [Organizations-and-Teams.md](Organizations-and-Teams.md#hosted-transaction-contract),
@@ -831,6 +838,41 @@ accessor can find them.
     ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
     "No long-lived secrets in durable payloads"; [Engines](#engines)).
 
+### Audit in the request transaction
+
+☐ M14 in
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org).
+
+A hosted write and its audit record commit together: no committed write is
+unaudited, and no audit row describes a write that rolled back. This is the
+audit half of rule 1, and every hosted handler that audits follows it.
+
+- **Same scope: the row itself.** When the audit row belongs to the scope the
+  request transaction is signed for (a team-management change and its
+  `admin_audit_log` row, an organization-vault event and its `audit_events`
+  row, an executor-policy decision and its `policy_decision_log` row), the
+  transaction inserts the row.
+- **Another scope: an intent.** When the audit row belongs to another scope
+  (a personal-vault event: the transaction is signed for its user, the row
+  for the platform's system tenant), the transaction inserts an **audit
+  intent** into an outbox relation of its own scope: the row's fields, the
+  target scope and a unique intent id. The outbox relations are
+  `audit_outbox` (class R, on `org_id`) and `user_audit_outbox` (class S, on
+  `user_id`); the request login holds INSERT on them, and SELECT and DELETE
+  only for delivery.
+- **Delivery.** A delivery step writes the audit row in a transaction signed
+  for the target scope, then deletes the intent in a transaction signed for
+  the intent's scope. The handler runs it right after its request commits; a
+  periodic sweep lists the intents left behind through a SELECT-only policy
+  of `ah_session_delivery_worker` and delivers each on `ah_request`, signed as
+  above. The audit row carries the intent id under a unique key, so a
+  delivery retried after its insert committed writes no second row. An
+  intent is never dropped: the sweep exports the age of the oldest one as a
+  metric.
+- **A failed audit fails the request.** When the audit row or the intent
+  cannot be inserted, the transaction rolls back with the write, and the
+  request answers `5xx`.
+
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
@@ -950,7 +992,11 @@ executor. The executor's `ExecuteAgent` result ends the **session**
 sessions by the rule the local executor applies
 (`final_task_status_from_session_records`). A sub-session or
 task-bound `POST /api/v1/sessions` session that finishes while the task's own
-session still runs leaves the task running. A task already terminal (a user
+session still runs leaves the task running. A task whose sessions were all
+spawned through the SDK is not reconciled from them: the manager that drives it
+ends it (`ah exec` closes the task it opened on every path out), so a round
+whose sessions have all ended while the manager arranges the next ends neither
+the task nor its SDK credential. A task already terminal (a user
 cancelled it) keeps its status. A task-less session has nothing to reconcile.
 
 Jobs start only after the session's other records exist. For a task, that
@@ -1727,8 +1773,9 @@ storage, which Batch 9 implemented:
 - `ah-vault-sync` runs each request in one transaction signed for its user
   and, for an organization vault, its organization (`begin_vault_tx`); the
   membership guard (an active membership in an active organization) runs
-  inside it, and each audit row is written after it commits, in a transaction
-  signed for the row's organization (the system tenant for a personal vault).
+  inside it, and so does each audit row: an organization-vault row directly,
+  a personal-vault event as an intent delivered to the system tenant
+  ([Audit in the request transaction](#audit-in-the-request-transaction)).
   It receives the platform signer through its `VaultTransactionContext` trait.
 - No worker principal holds anything: no background or cross-user path reads
   or writes the vault. The product's `TeamMembershipStore` reads the

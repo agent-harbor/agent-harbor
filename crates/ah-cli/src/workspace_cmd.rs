@@ -56,6 +56,11 @@ pub enum WorkspaceCommands {
     /// recurring schedules and the spend circuit-breaker, from its configuration
     #[command(name = "org-chart")]
     OrgChart(OrgChartArgs),
+    /// Approve a top-up of a window of the workspace's tripped spend circuit
+    /// breaker (the approval its trip page offers): needs spend.approve
+    /// within your [org.spend] monthly envelope
+    #[command(name = "approve-breaker")]
+    ApproveBreaker(ApproveBreakerArgs),
     /// Create a workspace at the given directory
     Create {
         /// Directory path for the new workspace
@@ -147,6 +152,42 @@ pub struct OrgChartArgs {
     /// /api/v1/workspaces/{id}/org-chart` answers) instead of text
     #[arg(long)]
     pub json: bool,
+}
+
+/// `ah workspace approve-breaker` (`specs/Spend-Circuit-Breakers.md` §
+/// "Workspace-Template Circuit Breaker", item 11).
+#[derive(Args, Debug, Clone)]
+pub struct ApproveBreakerArgs {
+    /// The workspace's identity (`ws_<ULID>`; the trip page's workspaceId)
+    pub workspace_id: String,
+    /// The tripped window of its circuit breaker
+    #[arg(long, value_name = "WINDOW", value_parser = ["daily", "monthly"])]
+    pub window: String,
+    /// The top-up of the window's ceiling: `+$50`, `+$12.50` or `+50usd` add
+    /// to it, `$150` or `150usd` set it (above what was spent and above the
+    /// ceiling in force)
+    #[arg(
+        long = "approve-budget",
+        value_name = "DELTA",
+        allow_hyphen_values = true
+    )]
+    pub approve_budget: String,
+    /// The top-up of the breaker's other window when it would keep the
+    /// breaker tripped: `org=<delta>` in the --approve-budget grammar
+    #[arg(
+        long = "top-up",
+        value_name = "LEVEL=DELTA",
+        allow_hyphen_values = true
+    )]
+    pub top_up: Vec<String>,
+    /// The approval's note, kept in the audit row
+    #[arg(long, value_name = "NOTE")]
+    pub reason: Option<String>,
+    /// Print the server's answer as JSON
+    #[arg(long)]
+    pub json: bool,
+    #[command(flatten)]
+    pub target: RestTargetArgs,
 }
 
 /// `ah workspace templates`.
@@ -271,6 +312,9 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> any
         WorkspaceCommands::Init(init) => run_workspace_init(init, cwd, config),
         WorkspaceCommands::Templates(templates) => run_workspace_templates(templates, config),
         WorkspaceCommands::OrgChart(org_chart) => run_org_chart(org_chart, cwd, config),
+        WorkspaceCommands::ApproveBreaker(approve) => {
+            Box::pin(run_approve_breaker(approve, config)).await
+        }
         WorkspaceCommands::Create { path, name } => run_create(path, name.as_deref()).await,
         WorkspaceCommands::Repos { path, format } => {
             run_repos(path.as_deref().unwrap_or(cwd), format).await
@@ -1795,6 +1839,94 @@ pub fn org_chart_with(
     Ok(())
 }
 
+/// The approval `ah workspace approve-breaker` sends: the --approve-budget and
+/// --top-up grammar of `ah session resume`, refused before a request is sent
+/// when a delta or a level does not parse.
+fn approve_breaker_request(
+    args: &ApproveBreakerArgs,
+) -> anyhow::Result<ah_rest_api_contract::ApproveWorkspaceBreakerRequest> {
+    let mut budget = ah_rest_api_contract::ApproveBudgetRequest::from_delta(
+        &args.approve_budget,
+        args.reason.clone(),
+    )?;
+    budget.top_ups = ah_rest_api_contract::BudgetAncestorTopUp::from_flags(&args.top_up)?;
+    Ok(ah_rest_api_contract::ApproveWorkspaceBreakerRequest::of_window(&args.window, budget))
+}
+
+/// `ah workspace approve-breaker <WORKSPACE_ID> --window <WINDOW>
+/// --approve-budget <DELTA> [--top-up org=<DELTA>] [--reason <NOTE>]`: ask
+/// the server to raise the tripped window's ceiling
+/// (`POST /api/v1/workspaces/{id}/breaker/approve`). When the target is this
+/// machine's daemon the local approver credential is presented, as `ah
+/// session resume --approve-budget` does.
+async fn run_approve_breaker(
+    args: &ApproveBreakerArgs,
+    config: &ConfigResult,
+) -> anyhow::Result<()> {
+    let request = approve_breaker_request(args)?;
+    let target = args.target.client_or_observe_local_daemon(&config.config).await?;
+    let token = crate::proposals_cmd::approver_token_for(&target, &args.target)?;
+    let approved = target
+        .rest_client()
+        .approve_workspace_breaker(&args.workspace_id, &request, token.as_deref())
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "approving the circuit breaker of workspace {} failed: {}",
+                args.workspace_id,
+                crate::rest_cli::describe_rest_client_error(&error)
+            )
+        })?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&approved)?);
+    } else {
+        println!("{}", breaker_approval_text(&approved));
+    }
+    Ok(())
+}
+
+/// The text form of a breaker approval: what was raised, to what, by whom,
+/// the breaker's state after it, and each other raised window and resumed
+/// session.
+fn breaker_approval_text(
+    approved: &ah_rest_api_contract::ApproveWorkspaceBreakerResponse,
+) -> String {
+    let usd = |value: u64| format!("${:.2}", value as f64 / 1_000_000.0);
+    let mut text = format!(
+        "approved +{} on the {} window of workspace {}'s circuit breaker, its ceiling now {} \
+         ({} spent), by {} (override {}); the window is {}",
+        usd(approved.delta),
+        approved.window,
+        approved.workspace_id,
+        usd(approved.new_limit),
+        usd(approved.spent),
+        approved.approved_by,
+        approved.override_id,
+        approved.state,
+    );
+    for ancestor in &approved.ancestors {
+        text.push_str(&format!(
+            "\nraised the {} {} window by +{}, now {} ({} spent) (override {})",
+            ancestor.scope,
+            ancestor.window,
+            usd(ancestor.delta),
+            usd(ancestor.new_limit),
+            usd(ancestor.spent),
+            ancestor.override_id,
+        ));
+    }
+    for session in &approved.resumed {
+        text.push_str(&format!(
+            "\nresumed {} ({})",
+            session.session_id, session.status
+        ));
+        if let Some(detail) = &session.detail {
+            text.push_str(&format!(": {detail}"));
+        }
+    }
+    text
+}
+
 /// `ah workspace templates list|show`.
 pub fn run_workspace_templates(args: &TemplatesArgs, config: &ConfigResult) -> anyhow::Result<()> {
     let store = crate::extensions_resolve::resolution_store(config);
@@ -1886,6 +2018,113 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod approve_breaker_tests {
+    //! `ah workspace approve-breaker`'s parsing and text, without a server.
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: WorkspaceCommands,
+    }
+
+    fn parsed(argv: &[&str]) -> anyhow::Result<ApproveBreakerArgs> {
+        let cli = Cli::try_parse_from(
+            std::iter::once("workspace")
+                .chain(std::iter::once("approve-breaker"))
+                .chain(argv.iter().copied()),
+        )?;
+        match cli.command {
+            WorkspaceCommands::ApproveBreaker(args) => Ok(args),
+            _ => anyhow::bail!("not approve-breaker"),
+        }
+    }
+
+    /// The flags become the request: the window, the --approve-budget delta
+    /// (an addition or a new ceiling) and the other window's --top-up.
+    #[test]
+    fn the_flags_become_the_breaker_approval() -> anyhow::Result<()> {
+        let args = parsed(&[
+            "ws_01JABCDEFGHJKMNPQRSTVWXYZ0",
+            "--window",
+            "monthly",
+            "--approve-budget",
+            "+$50",
+            "--top-up",
+            "org=$150",
+            "--reason",
+            "launch week",
+        ])?;
+        let request = approve_breaker_request(&args)?;
+        assert_eq!(request.window, "monthly");
+        assert_eq!(request.unit, ah_rest_api_contract::BudgetTopUpUnit::Usd);
+        assert_eq!(request.mode, ah_rest_api_contract::BudgetTopUpMode::Add);
+        assert_eq!(request.amount, 50_000_000);
+        assert_eq!(request.reason.as_deref(), Some("launch week"));
+        assert_eq!(request.top_ups.len(), 1);
+        assert_eq!(
+            request.top_ups[0].mode,
+            ah_rest_api_contract::BudgetTopUpMode::Set
+        );
+        assert_eq!(request.top_ups[0].amount, 150_000_000);
+        let set = approve_breaker_request(&parsed(&[
+            "ws_01JABCDEFGHJKMNPQRSTVWXYZ0",
+            "--window",
+            "daily",
+            "--approve-budget",
+            "$3000",
+        ])?)?;
+        assert_eq!(set.mode, ah_rest_api_contract::BudgetTopUpMode::Set);
+        assert_eq!(set.amount, 3_000_000_000);
+        Ok(())
+    }
+
+    /// A window other than daily or monthly, and a delta outside the
+    /// grammar, are refused before any request is sent.
+    #[test]
+    fn a_bad_window_or_delta_is_refused_before_a_request() -> anyhow::Result<()> {
+        assert!(parsed(&["ws_1", "--window", "weekly", "--approve-budget", "+$5"]).is_err());
+        let bad_delta = parsed(&["ws_1", "--window", "daily", "--approve-budget", "+5eur"])?;
+        assert!(approve_breaker_request(&bad_delta).is_err());
+        let bad_level = parsed(&[
+            "ws_1",
+            "--window",
+            "daily",
+            "--approve-budget",
+            "+$5",
+            "--top-up",
+            "team=+$5",
+        ])?;
+        assert!(approve_breaker_request(&bad_level).is_err());
+        Ok(())
+    }
+
+    /// The text names the window, the new ceiling, the approver and the
+    /// state after the approval.
+    #[test]
+    fn the_text_says_what_was_raised() {
+        let text = breaker_approval_text(&ah_rest_api_contract::ApproveWorkspaceBreakerResponse {
+            workspace_id: "ws_1".to_string(),
+            window: "monthly".to_string(),
+            override_id: "o-1".to_string(),
+            delta: 50_000_000,
+            new_limit: 2_550_000_000,
+            spent: 2_525_000_000,
+            approved_by: "fiona".to_string(),
+            state: "armed".to_string(),
+            ancestors: Vec::new(),
+            resumed: Vec::new(),
+        });
+        assert_eq!(
+            text,
+            "approved +$50.00 on the monthly window of workspace ws_1's circuit breaker, its \
+             ceiling now $2550.00 ($2525.00 spent), by fiona (override o-1); the window is armed"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -414,6 +414,82 @@ export function accountPopupRows(
 }
 
 // =============================================================================
+// The cost popup's account rows (SVSB § Cost popup, SVSB-AREQ17; WPAR-AREQ1)
+// =============================================================================
+
+/** The cost popup's `Limits` row. */
+export interface CostPopupLimits {
+  /** Each window's part (`5h 42%, resets 1h40m`, `5h limited, resets 1h10m`), or the one word
+   * `checking…` / `unknown`; the row joins them with ` · ` and wraps between them. */
+  parts: string[];
+  /** A window is limited: the value is drawn in the error color. */
+  limited: boolean;
+}
+
+/** The cost popup's two account rows, the TUI's `CostPopupAccount`. */
+export interface CostPopupAccount {
+  /** The `Account` row's value: the account, then its plan when the server lists one. */
+  account: string;
+  /** The `Limits` row; `null` when the account has neither a 5-hour nor a weekly window. */
+  limits: CostPopupLimits | null;
+}
+
+/** A window's short name in the `Limits` row. */
+function shortWindowName(kind: string): string {
+  return kind === 'rolling_5h' ? '5h' : 'week';
+}
+
+/**
+ * The cost popup's account rows for the session's `account` (its latest usage record's), from
+ * what the server served, at `nowMs`. `null` before a request names the account. The limits
+ * are the account-wide 5-hour and weekly windows (the daily and monthly ones are left to the
+ * account popup); `checking…` before the first answer, `unknown` with none, the last answer
+ * kept after a failure, as the runway does.
+ */
+export function costPopupAccount(
+  account: string | null,
+  snapshot: Pick<AccountSnapshot, 'list' | 'listErrorStatus'>,
+  nowMs: number,
+): CostPopupAccount | null {
+  if (account === null) return null;
+  const name = clean(account);
+  const word = (text: string): CostPopupLimits => ({ parts: [text], limited: false });
+  if (snapshot.list === null) {
+    return {
+      account: name,
+      limits: word(snapshot.listErrorStatus !== null ? UNKNOWN : CHECKING),
+    };
+  }
+  const active = findAccount(snapshot.list, name);
+  if (!active) return { account: name, limits: word(UNKNOWN) };
+  const windows = accountWideWindows(active).filter(
+    window => window.window_kind === 'rolling_5h' || window.window_kind === 'weekly',
+  );
+  const parts = windows.map(window => {
+    const used =
+      window.status === 'limited'
+        ? 'limited'
+        : window.used_percent === null
+          ? UNKNOWN
+          : `${window.used_percent.toFixed(0)}%`;
+    const reset =
+      window.reset_at_ms !== null && window.reset_at_ms > nowMs
+        ? `, resets ${shortDuration(window.reset_at_ms - nowMs)}`
+        : '';
+    return `${shortWindowName(window.window_kind)} ${used}${reset}`;
+  });
+  return {
+    account: active.plan_tier
+      ? `${clean(active.name)} · ${clean(active.plan_tier)}`
+      : clean(active.name),
+    limits:
+      parts.length === 0
+        ? null
+        : { parts, limited: windows.some(window => window.status === 'limited') },
+  };
+}
+
+// =============================================================================
 // Switch Account (SVSB § Account popup: the button, the confirmation, the notes)
 // =============================================================================
 
@@ -725,6 +801,11 @@ export class AccountPopupVM {
   /** The popup's rows. */
   rows(): AccountPopupRow[] {
     return accountPopupRows(this.account, this.snapshot(), this.services.now());
+  }
+
+  /** The cost popup's account rows (SVSB-AREQ17); `null` before a request names the account. */
+  costRows(): CostPopupAccount | null {
+    return costPopupAccount(this.account, this.snapshot(), this.services.now());
   }
 
   /**

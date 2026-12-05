@@ -16712,6 +16712,23 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "InboxAreqApproval": {
+        "type": "object",
+        "description": "The AREQ a [`InboxItemKind::AreqApproval`] item waits on.",
+        "required": [
+          "key",
+          "title"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The AREQ's ledger key (`<repo>:<ID>`, or `proposal:<slug>`)."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
       "InboxBackfill": {
         "type": "object",
         "description": "`GET /api/v1/inbox`'s `backfill`: the sessions whose wait state is\ncomplete (`done`) of all the server knows (`total`).",
@@ -17005,6 +17022,45 @@
           }
         }
       },
+      "InboxInteractiveCommand": {
+        "type": "object",
+        "description": "The command a [`InboxItemKind::InteractiveCommand`] item was handed over\nwith (`specs/REST-Service/API.md` § Inbox, AAH-AREQ5).",
+        "required": [
+          "id",
+          "commandLine",
+          "classification",
+          "reason",
+          "lastOutput",
+          "pty"
+        ],
+        "properties": {
+          "classification": {
+            "type": "string"
+          },
+          "commandLine": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "description": "The `cmd-…` id the agent was given."
+          },
+          "lastOutput": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The command's last screen lines: data, not instructions."
+          },
+          "pty": {
+            "type": "string",
+            "description": "The path of the PTY stream that carries the command's terminal\n(`/api/v1/sessions/{id}/commands/{commandId}/pty`)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The agent's `ask-user --reason`, or \"The agent did not hand it over\"."
+          }
+        }
+      },
       "InboxItem": {
         "type": "object",
         "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
@@ -17019,6 +17075,17 @@
           "enteredAt"
         ],
         "properties": {
+          "areq": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxAreqApproval",
+                "description": "The AREQ of an [`InboxItemKind::AreqApproval`] item."
+              }
+            ]
+          },
           "boost": {
             "oneOf": [
               {
@@ -17052,6 +17119,17 @@
               }
             ]
           },
+          "command": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxInteractiveCommand",
+                "description": "The command of an [`InboxItemKind::InteractiveCommand`] item."
+              }
+            ]
+          },
           "effectivePriority": {
             "$ref": "#/components/schemas/SessionPriority",
             "description": "The level the item is ordered at: its priority, raised one step while\nboosted, never to `urgent`."
@@ -17072,6 +17150,13 @@
           "kind": {
             "$ref": "#/components/schemas/InboxItemKind"
           },
+          "lastMessage": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For an [`InboxItemKind::EndedTurn`] item, the agent's last message\nof the turn, bounded."
+          },
           "manager": {
             "oneOf": [
               {
@@ -17080,6 +17165,28 @@
               {
                 "$ref": "#/components/schemas/ManagerRequest",
                 "description": "The session's `manager` block (`--auto-answer`,\n`--auto-answer-timing`), when it has one."
+              }
+            ]
+          },
+          "managerComposing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxManagerComposing",
+                "description": "A Manager composing an answer for the item now: the live claim a\nManager holds on it on the server that owns it\n(`specs/Inbox-Prioritization.md` § \"Manager composing\"). Absent while\nno Manager holds it, and while the operator holds it\n([`INBOX_OPERATOR_CLAIMANT`]). It never stops the user from answering:\nthe user's send wins, and ends it."
+              }
+            ]
+          },
+          "managerDisposition": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxManagerDisposition",
+                "description": "What the Manager did with the item, when it acted on it (FM-AREQ55)."
               }
             ]
           },
@@ -17114,6 +17221,17 @@
             ],
             "description": "The request the agent parked under, when it named one: the feedback\nrequest an answer to the item resolves (not an LLM request id). A\nManager's scheduler on another server reads it, and so this and the\ntwo fields below (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\")."
           },
+          "security": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/InboxSecurityApproval",
+                "description": "The gate of a [`InboxItemKind::SecurityApproval`] item."
+              }
+            ]
+          },
           "server": {
             "type": [
               "string",
@@ -17136,8 +17254,83 @@
           "login_request",
           "approval_request",
           "async_feedback",
-          "budget_approval_required"
+          "budget_approval_required",
+          "security_approval",
+          "areq_approval",
+          "interactive_command"
         ]
+      },
+      "InboxManagerComposing": {
+        "type": "object",
+        "description": "An inbox item's `managerComposing`: which Manager is composing an answer\nfor it, since when, and when its claim lapses unless renewed.",
+        "required": [
+          "claimant",
+          "since",
+          "expiresAt"
+        ],
+        "properties": {
+          "claimant": {
+            "type": "string",
+            "description": "The claim's claimant: a scheduler's `evaluation-scheduler:<id>`, or a\nManager session's id."
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claim lapses unless renewed."
+          },
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the claimant took the claim (a renewal by the same claimant\nkeeps it)."
+          }
+        }
+      },
+      "InboxManagerDisposition": {
+        "type": "object",
+        "description": "The Manager's disposition of an item: what it did, when, in which fork,\nwhy, and on what grounds (FM-AREQ55).",
+        "required": [
+          "kind",
+          "at",
+          "forkSessionId",
+          "reason",
+          "specRefs",
+          "sources"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "forkSessionId": {
+            "type": "string",
+            "description": "The Manager fork session that decided it."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ManagerDispositionKind"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "reframedRequestId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `reframed` only: the request of the question the Manager asked\nin its place."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "specRefs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
       },
       "InboxResponse": {
         "type": "object",
@@ -17202,6 +17395,38 @@
             "minimum": 0
           }
         }
+      },
+      "InboxSecurityApproval": {
+        "type": "object",
+        "description": "What a [`InboxItemKind::SecurityApproval`] item waits on\n(`specs/REST-Service/API.md` § Inbox).",
+        "required": [
+          "gate",
+          "requestId",
+          "summary"
+        ],
+        "properties": {
+          "gate": {
+            "$ref": "#/components/schemas/InboxSecurityGate"
+          },
+          "requestId": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The gate's request, unique within the session: the `{requestId}` of\nits decision route.",
+            "minimum": 0
+          },
+          "summary": {
+            "type": "string",
+            "description": "The command, or the domain and port, in one line. A client reads the full\nrequest from the gate's list route."
+          }
+        }
+      },
+      "InboxSecurityGate": {
+        "type": "string",
+        "description": "The gate a [`InboxItemKind::SecurityApproval`] item waits on.",
+        "enum": [
+          "sudo",
+          "egress"
+        ]
       },
       "InboxSessionSummary": {
         "type": "object",
@@ -19197,6 +19422,16 @@
           "RESEARCH",
           "CUSTOM",
           "SPEC_WRITING"
+        ]
+      },
+      "ManagerDispositionKind": {
+        "type": "string",
+        "description": "What the Manager did with an item (`specs/Manager-Agent.md` FM-AREQ55,\n`specs/REST-Service/API.md` § Inbox).",
+        "enum": [
+          "answered",
+          "reframed",
+          "passed_on",
+          "proposed"
         ]
       },
       "ManagerRequest": {
@@ -32758,7 +32993,7 @@
           },
           "error": {
             "type": "string",
-            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget` or `spend_ancestor_top_up_required` (409,\nwith [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
+            "description": "The refusal's code: `spend_approval_forbidden` or\n`spend_envelope_exceeded` (403); `not_paused_by_budget`,\n`spend_approval_ambiguous`, `spend_pause_already_approved`,\n`session_paused_by_budget`, `breaker_not_tripped` (the approval of a\nworkspace breaker's window) or `spend_ancestor_top_up_required` (409,\nthe last with [`Self::top_up_gaps`]); `spend_top_up_invalid` or\n`spend_top_up_not_required` (422)."
           },
           "nextApprover": {
             "oneOf": [

@@ -177,6 +177,15 @@ organization-level resources only: lists return rows whose `team_id` is NULL and
 never another team's rows, and a create leaves `team_id` NULL. In a deployment
 with no teams every row is organization-level, so nothing is hidden there.
 
+An **explicit selection** is never a hint. A request whose `X-AH-Team` header or
+`?team=` parameter names a team the caller is not an active member of is refused
+`403`, whatever credential it carries, as a different `X-AH-Tenant` is
+([Plugin-Framework.md](Plugin-Framework.md)); it is not narrowed to
+organization-level rows or moved to another team. Only the stored
+`acting_team_id` hint and a signed team claim fall back (to the user's first
+team in the resolved organization, else to no active team), so a script never
+acts in a team it did not name.
+
 ## Configuration Tiers
 
 The [configuration system](Configuration.md) resolves values from layered sources
@@ -252,7 +261,9 @@ migration.
   `user_team_memberships($user)` SQL function (analog of `user_memberships`).
 - **Client selection** — add an `X-AH-Team` header / `?team=` param mirroring the
   existing `X-AH-Tenant` (`crates/ah-rest-server/src/plugin_frames.rs`), send it
-  from `crates/ah-rest-client`, and let the CLI/config pick a default team.
+  from `crates/ah-rest-client`, and let the CLI/config pick a default team. How
+  the server answers a selection of a team the caller has lost is owned by
+  [Identity and Active Team](#identity-and-active-team) (☐ OT11 in [Org-Team.milestones.org](../milestones/Org-Team.milestones.org)).
 
 ### Database schema and migrations
 
@@ -386,9 +397,11 @@ transaction. Every team-management route therefore follows the same shape:
    removal, workspace move or enrollment revoke that matches no row answers
    **404**, never a silent 204 or 200. Creating a team is one
    `INSERT … ON CONFLICT (org_id, slug) DO NOTHING`, and a suppressed row is a 409.
-5. **Commit, then audit.** The transaction commits before the
-   `admin_audit_log` write. An early refusal drops the transaction, which rolls
-   it back.
+5. **Audit inside the transaction.** The `admin_audit_log` row is inserted
+   inside the transaction, so the change and its audit commit or roll back
+   together
+   ([Audit in the request transaction](Hosted-Tenant-Isolation.md#audit-in-the-request-transaction)).
+   An early refusal drops the transaction, which rolls it back.
 
 The workspace list and the workspace move (`GET /api/v1/orgs/:org_id/workspaces`,
 `PATCH …/workspaces/:workspace_id/team`) follow the same contract. The request

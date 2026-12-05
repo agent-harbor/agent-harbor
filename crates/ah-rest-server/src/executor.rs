@@ -161,6 +161,11 @@ fn records_a_resume(event: &SessionEvent) -> bool {
     }
 }
 
+/// How long a resume waits for a finished launch to be swept from
+/// `running_tasks` before reading it as still running: several runs of the
+/// once-a-second sweep.
+const FINISHED_LAUNCH_SWEEP_WAIT: Duration = Duration::from_secs(10);
+
 /// Request cooperative retirement and join it.
 ///
 /// Awaiting an [`AgentProcessHandle`] resolves only after its owner has
@@ -4129,8 +4134,21 @@ impl TaskExecutor {
                 resuming.remove(&reserved_session_id);
             }
         });
-        if self.running_tasks.read().await.contains_key(session_id) {
-            anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+        // A launch that has finished stays listed until the once-a-second
+        // sweep (`cleanup_completed_tasks`) joins and removes it, while the
+        // session already reads its end. A follow-up's resume waits for that
+        // removal instead of reading the launch as running (Note 764,
+        // finding (2)); a launch that still runs refuses it.
+        let deadline = tokio::time::Instant::now() + FINISHED_LAUNCH_SWEEP_WAIT;
+        loop {
+            let finished = match self.running_tasks.read().await.get(session_id) {
+                None => break,
+                Some(launch) => launch.is_finished(),
+            };
+            if !finished || tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("refusing resume recipe for already-running session {session_id}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(reservation)
     }
@@ -11345,21 +11363,27 @@ impl TurnControls {
         let (sender, mut frames) = mpsc::unbounded_channel();
         self.links.lock().await.insert(session_id.clone(), (id, sender));
         let (mut reader, mut writer) = tokio::io::split(stream);
-        loop {
-            tokio::select! {
-                frame = frames.recv() => match frame {
-                    Some(frame) => {
-                        if frame.write_to(&mut writer).await.is_err() {
+        // The echo of the registration tells the client this task manager
+        // serves the link (`ah_agents::turn_control::connect`): only then does
+        // it hold the agent's permission requests for answers sent here.
+        let echo = TaskManagerMessage::RegisterTurnControl(session_id.as_bytes().to_vec());
+        if echo.write_to(&mut writer).await.is_ok() {
+            loop {
+                tokio::select! {
+                    frame = frames.recv() => match frame {
+                        Some(frame) => {
+                            if frame.write_to(&mut writer).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    },
+                    // The client sends nothing after its opener: a read that ends
+                    // is the link closing.
+                    read = TaskManagerMessage::read_from(&mut reader) => {
+                        if read.is_err() {
                             break;
                         }
-                    }
-                    None => break,
-                },
-                // The client sends nothing after its opener: a read that ends
-                // is the link closing.
-                read = TaskManagerMessage::read_from(&mut reader) => {
-                    if read.is_err() {
-                        break;
                     }
                 }
             }

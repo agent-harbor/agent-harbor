@@ -1,0 +1,55 @@
+#+TITLE: A llama.cpp engine answers /health and its model list without the node's key
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: a node on a GPU host listening on 0.0.0.0, one llama-cpp engine (qwen3guard-gen-0.6b-q8, llama.cpp 9190), agent-harbor 230825d31f, 2026-12-04 22:30 EET
+  :area: specs/Inference-Node.md IN-AREQ9; crates/ah-inference-node (how a llama-cpp engine gets the node key); nix/inference-node.nix
+  :END:
+
+* Observed
+
+  From another host, without an =Authorization= header, the engine's port
+  answers:
+
+  | Endpoint                                                                  | Status |
+  |---------------------------------------------------------------------------+--------|
+  | =GET /health=, =GET /v1/health=, =GET /models=, =GET /v1/models=          |    200 |
+  | =GET /props=, =/slots=, =/metrics=                                        |    401 |
+  | =POST /v1/completions=, =/completion=, =/tokenize=, =/v1/embeddings=      |    401 |
+  | =POST /v1/chat/completions=                                               |    401 |
+
+  =GET /v1/models= with a wrong key also answers 200, and its body names the
+  served model.
+
+  The node's control port (=/health=, =/v1/node=, =/v1/node/models=) answers 401
+  on every endpoint.
+
+  The open endpoints are the ones llama-server itself exempts from
+  =--api-key=: its public-endpoint list (=tools/server/server.cpp=) skips the
+  key check for health and model listing. The node passes the key to
+  llama-server natively and puts no front of its own before it, as it does for
+  the talker, Kokoro and SGLang. So these endpoints are open.
+
+  Inference is refused without the key. What leaks is that the engine is up
+  and the name of its model.
+
+* Expected
+
+  IN-AREQ9: "When the node listens on a non-loopback address, every endpoint
+  requires a bearer key". Its test: "a request without the key is refused on
+  every endpoint".
+
+* Next
+
+  Owner: the inference node (IN-AREQ9). Either:
+
+  - front llama-cpp engines with the node's key check, as for the talker,
+    Kokoro and SGLang, and add a test that probes llama-server's public
+    endpoints; or
+  - amend IN-AREQ9 to exempt health and model listing. That changes an
+    approved requirement and needs the operator's approval.
+
+  Vertical slice: the spec's =Observed by= test, run against a real
+  llama-server, with every endpoint probed without the key.

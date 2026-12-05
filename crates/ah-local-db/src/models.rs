@@ -3540,6 +3540,19 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?
             .rows_affected();
+        // Its stored events go with it, in the same transaction: a server
+        // finds a session it holds no row for by its events (the REST
+        // server's legacy lookup), so events left behind brought a deleted
+        // session back on a server with no recordings directory to mark the
+        // deletion in
+        // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
+        if deleted > 0 {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "DELETE FROM session_events WHERE session_id = ?",
+            );
+            sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+        }
         if deleted == 0 {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;

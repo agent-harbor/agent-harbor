@@ -201,7 +201,7 @@ DESCRIPTION
 ### ah manager tui
 
 ```text
-ah manager tui --workspace <DIR> [--print-seed]
+ah manager tui --workspace <DIR> [--print-seed] [--no-sandbox]
 
 DESCRIPTION
   Launch the Manager as an interactive TUI in the current directory, seeded
@@ -215,8 +215,11 @@ OPTIONS
   --workspace <DIR>  The workspace root repository.
   --print-seed       Print the assembled seed as JSON (the script, the system
                      prompt, the allowed tools, the watches and the names of
-                     the inherited variables, never their values) and launch
-                     nothing.
+                     the inherited variables, never their values, and the
+                     sandbox) and launch nothing.
+  --no-sandbox       Run the Manager and every fork of it without a sandbox.
+                     Default: the workspace's [manager_agent.seed] sandbox,
+                     else the local sandbox with the network allowed.
 ```
 
 The launch: S, the baseline, runs `ah claude --non-interactive` in the current
@@ -225,6 +228,11 @@ directory with the seed in its feed spec. When S's ledger records
 to the terminal. A failed seed ends the command with the proxy's reason. The
 state of each launch (feed state, the system prompt file, the captures with
 S's ledger) is under `<ah state>/manager-seed/<conversation>/`.
+S, the operator's fork and the event forks run in the local sandbox with the
+network allowed unless the workspace (`sandbox = "none"`) or `--no-sandbox`
+turns it off (operator ruling 2026-12-04; Manager-Agent.md § The seed script,
+"The sandbox"). The command passes the posture to each process it starts and
+registers it in the launch configuration, so the event forks match.
 Before attaching the terminal, the command registers S with the running local
 daemon (`POST /api/v1/manager/baseline`), whose
 Manager then forks S at events, in S's launch configuration, with
@@ -245,7 +253,7 @@ baseline. Once S's state directory is gone, or a fork of it fails to launch,
 the server lets S go and events run on its own baseline again. ☐ Journal
 entries written after the seed are not fed to an adopted S:
 an event's fork sees the standing state and the uncommitted entries, and a
-relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document.
+relaunch re-seeds. ☐ The route is not yet in the published OpenAPI document. ☐ An S whose state directory survives after the operator has left it stays adopted: the registration's control connection closes once it is answered, so the server cannot tell, and events go on forking a baseline nobody is attached to until a later registration or a restart (FM14 review, 2026-11-26). The fix proposed: the command leaves a small child holding the control connection before it attaches the terminal, and the server lets S go when that connection's credential is revoked.
 
 ### ah manager journal
 

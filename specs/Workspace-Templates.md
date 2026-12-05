@@ -534,6 +534,14 @@ widens the zero-human rule below. That rule is this campaign's to specify
 and build
 (`issues/2026-11-29-a-capped-workspace-with-no-reachable-spend-approve-chain-is-not-refused.org`).
 
+_Amended 2026-12-04 by Spend Circuit-Breakers M7 (round I):_ carrying out
+the operator's answer of 2026-11-24 (M6-2 (a)), the alert now carries the
+approval of the breaker's window, which a `spend.approve` holder raises
+through Spend Circuit-Breakers' override store
+([same section](Spend-Circuit-Breakers.md#workspace-template-circuit-breaker),
+item 11; how it is built is pending the operator's review). This section's
+rules are unchanged.
+
 Loading is fail-closed: an unknown autonomy or question-automation mode, a
 negative or non-numeric ceiling, a `min_review_vendors` below `1`, a `zero-human`
 workspace whose `question_automation.mode` is not `oracle-consensus`, and a

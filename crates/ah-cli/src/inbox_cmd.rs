@@ -132,14 +132,23 @@ pub fn plan_answer(items: &[InboxItem], item_id: &str, text: &str) -> Result<Inb
 }
 
 /// `ah inbox approve`: the route and body that allow `item_id`'s permission
-/// gate (a held agent question whose options are permission kinds; the inbox
-/// lists no sudo or domain approval, which have their own routes). An approval request (AREQ) and a budget approval are the operator's
-/// decisions and are refused here, before anything is sent.
+/// gate (a held agent question whose options are permission kinds). An
+/// approval request, a budget approval, a security approval (a sudo or egress
+/// gate, decided through its own route), an AREQ approval and an interactive
+/// command are a person's decisions and are refused here, before anything is
+/// sent.
 pub fn plan_approve(items: &[InboxItem], item_id: &str) -> Result<InboxAct> {
     let item = find_item(items, item_id)?;
     match item.kind {
         InboxItemKind::PermissionGate => {}
-        InboxItemKind::ApprovalRequest | InboxItemKind::BudgetApprovalRequired => anyhow::bail!(
+        InboxItemKind::SecurityApproval => anyhow::bail!(
+            "inbox item {item_id} is a security_approval (a sudo or egress gate): decide it through \
+             the gate's route, POST /api/v1/sessions/{{id}}/sudo-approvals/{{requestId}}/decision \
+             or …/domain-approvals/{{requestId}}/decision, or on the session's page"
+        ),
+        InboxItemKind::ApprovalRequest
+        | InboxItemKind::BudgetApprovalRequired
+        | InboxItemKind::AreqApproval => anyhow::bail!(
             "inbox item {item_id} is a {} (an approval request): the operator decides those, `ah inbox approve` only allows a session's permission gate",
             kind_name(item.kind)
         ),
@@ -192,7 +201,8 @@ pub struct InboxListArgs {
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
     /// permission_gate, login_request, approval_request, async_feedback,
-    /// budget_approval_required, browser_handoff
+    /// budget_approval_required, security_approval, areq_approval,
+    /// interactive_command, browser_handoff
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<ListKind>,
 }
@@ -219,7 +229,8 @@ fn parse_kind(value: &str) -> Result<ListKind, String> {
             format!(
                 "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
                  permission_gate, login_request, approval_request, async_feedback, \
-                 budget_approval_required or browser_handoff"
+                 budget_approval_required, security_approval, areq_approval, \
+                 interactive_command or browser_handoff"
             )
         })
 }
@@ -561,6 +572,9 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
         InboxItemKind::BudgetApprovalRequired => "budget approval",
+        InboxItemKind::SecurityApproval => "security approval",
+        InboxItemKind::AreqApproval => "AREQ approval",
+        InboxItemKind::InteractiveCommand => "interactive command",
     }
 }
 
