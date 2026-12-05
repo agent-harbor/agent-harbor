@@ -168,7 +168,9 @@ async fn run_planned_call(
     run_dir: &Path,
 ) -> Result<std::process::ExitStatus> {
     use crate::agent::connector_broker_launch::{broker_ca_dir, start_connector_broker};
-    use crate::credentials::service_credentials::broker_bridge::ConnectorBindingSpec;
+    use crate::credentials::service_credentials::broker_bridge::{
+        BindingTable, approved_call_binding_specs,
+    };
     use sandbox_core::{ProcessConfig, ProcessEnvironmentPolicy};
 
     let program = planned_program(plan)?;
@@ -188,21 +190,13 @@ async fn run_planned_call(
     let broker = if plan.credentials.is_empty() {
         None
     } else {
-        let specs: Vec<ConnectorBindingSpec> = plan
-            .credentials
-            .iter()
-            .map(|binding| ConnectorBindingSpec {
-                connector: plan.connector.clone(),
-                service: binding.service.clone(),
-                credential: binding.credential.clone(),
-                manifest_hosts: Some(plan.allowed_egress_hosts.clone()),
-            })
-            .collect();
+        let specs = approved_call_binding_specs(plan);
         let config = llm_api_proxy::connector_broker::ConnectorBrokerConfig::for_session()
             .context("the approved call's egress broker CA")?;
         Some(
             start_connector_broker(
                 &specs,
+                BindingTable::ApprovedCall,
                 &[plan.connector.as_str()],
                 || {
                     let credentials =

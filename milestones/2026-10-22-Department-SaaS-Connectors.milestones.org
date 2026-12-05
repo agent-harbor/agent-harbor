@@ -4655,6 +4655,21 @@
       status: passing 2026-12-04 (`just test-rust-package-focused ah-config-types` 430/430, log d-config-green.log)
       negative_control: Each confinement's own profile is accepted, so the refusals are not a floor that refuses everything
 
+    - test_name: an_executor_credential_binds_only_in_an_approved_calls_table
+      file: crates/ah-cli/tests/connector_broker_vault.rs
+      description: Slice E1. With a real vault and the packaged quickbooks-accounting and xero-accounting manifests: QuickBooks has no session spec and one executor spec (qbo-write-oauth, kind ExecutorCredential), the same from executor_binding_specs and from the approved-call plan (approved_call_binding_specs); a session's load (load_connector_relay) refuses it naming the credential and [[executor_credentials]], an approved call's load (load_approved_call_relay) binds it; xero-accounting's session spec (kind SessionCredential) binds in a session's table and is refused by an approved call's
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --test connector_broker_vault` 2/2, log e1-after-cbv2.log); red with `BindingTable::accepts` returning true for every pair (log e1-red-cbv.log: "a session's table bound an executor credential")
+      negative_control: The session-table bind of xero-oauth and the approved-call bind of qbo-write-oauth in the same test succeed, so the refusals are not a load that refuses everything
+    - test_name: executor_credentials_bind_with_the_executor_kind_and_session_specs_are_unchanged, an_approved_calls_plan_binds_its_executor_credentials, a_credential_declared_by_two_connectors_is_refused_in_either_kind
+      file: crates/ah-extensions/src/connector_binding.rs
+      description: Slice E1. connector_binding_specs returns a connector's [[credentials]] exactly as before (now kind SessionCredential) and never its [[executor_credentials]]; executor_binding_specs returns those (kind ExecutorCredential), which only BindingTable::ApprovedCall accepts; a plan's specs equal the manifest's; a (service, name) declared by two connectors is refused in either kind
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-extensions -E 'test(/connector_binding::|approved_call::/)'` 8/8, log e1-ext.log)
+      negative_control: An Extension without [connector_policy] in the same call contributes no spec of either kind
+    - test_name: each_binding_table_accepts_exactly_its_own_kind
+      file: crates/ah-credentials/src/connector_binding.rs
+      description: Slice E1. BindingTable::Session accepts only SessionCredential and BindingTable::ApprovedCall only ExecutorCredential
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 1/1, log e1-cred.log)
+
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
       sections: Department SaaS connector hosts through the out-of-uid broker (new, after Third-party grant credential isolation profile; revised 2026-11-28); Which refusals this lifts, and when; Decisions on this proposal (connector hosts) (replaces Open questions for the approver); amended 2026-11-29 (status line; rules 4, 5, 6, 8, 9, 10 and 11; negative tests; lift conditions 4 and 5; decisions 15 to 25)
@@ -4942,11 +4957,71 @@
         approved-call executor's use of it is slice I, and a launcher's
         application of any profile is SBP-M10's.
 
+    - Slice E1 (2026-12-05): the connector binding code leaves `ah-cli`, and
+      a binding spec carries its kind (DSC M8 items 1 and 3; TPWI connector
+      hosts rules 1, 3, 5 and 9). A refactor plus an additive kind: no launch
+      path binds anything it did not bind before.
+      - *Where it lives now, and why.* The bridge split along the crate
+        graph, because no single existing crate sees both the manifests and
+        the vault: `ah-extensions` depends on `ah-credentials` (through
+        `ah-core`), so the vault load cannot live in `ah-extensions` without
+        new dependencies there, and the spec computed from manifests cannot
+        live in `ah-credentials`. The REST server (E2) and the broker service
+        (G, in `llm-api-proxy`) both already depend on both crates; the REST
+        server never depends on `llm-api-proxy` (which depends on it), so
+        neither half could go there.
+        - `ah_credentials::connector_binding`: `ConnectorBindingSpec` (now with
+          `kind`), `ConnectorBindingKind { SessionCredential, ExecutorCredential }`,
+          `BindingTable { Session, ApprovedCall }` with `accepts`, and, Unix
+          only, the vault load: `load_binding_table(vault, specs, table)`,
+          `load_connector_relay` (a session's table, the old name and
+          behaviour), `load_approved_call_relay` and `VaultTokenService`. The
+          crate gains `ah-credential-broker` as a Unix dependency (no new
+          crate: the broker links only crates `ah-credentials` already does).
+        - `ah_credentials::service_oauth`: the provider profiles, the sealed
+          `OAuthBundle`, `validate_endpoint_url` and the token-endpoint client
+          (`token_request`, `refresh_access_token`), which the load and its
+          refresh need; moved unchanged from `ah-cli`'s
+          `credentials::service_oauth`, which keeps the interactive acquisition
+          and the operator prompt and re-exports the moved items under their
+          old paths (its tests still run there, through the re-exports).
+        - `ah_extensions::connector_binding`: `connector_binding_specs`
+          (unchanged output, now `SessionCredential`), `executor_binding_specs`
+          (new) and `approved_call_binding_specs(plan)` (new; what
+          `ah extensions connector-call` built inline before). It re-exports
+          the spec types. `ah-extensions` gains a direct `ah-credentials`
+          dependency (already transitive).
+        - `ah-cli`'s `credentials::service_credentials::broker_bridge` keeps
+          its public paths as re-exports and one composition of its own,
+          `load_connector_bindings`. `connector_broker_launch::start_connector_broker`
+          takes the `BindingTable`: the session's broker passes `Session`,
+          the approved-call executor `ApprovedCall`.
+      - *The kind.* A spec's kind is the manifest table it came from. A
+        binding table accepts one kind, and `load_binding_table` refuses the
+        whole load, before it reads the vault, when a spec of another kind is
+        in it, naming the credential and its manifest table. So an executor
+        credential cannot reach a session's broker by a caller passing the
+        wrong list (the M7e falsifying mutation of
+        `the_session_never_sees_the_executor_write_credential` is now refused
+        in the load as well), and an approved call's table refuses a session
+        credential. DSC item 1 lets an approved call's table hold the called
+        connector's `[[credentials]]` for a held read once the executor runs
+        held reads; none does, so `ApprovedCall` does not accept them yet.
+      - *Deliberately unchanged.* `connector_binding_specs` still returns
+        only `[[credentials]]`: DSC item 3's "gaining the executor
+        credentials" is the launcher's frozen list for E2, which E2 builds
+        from `connector_binding_specs` and `executor_binding_specs`. Every
+        error message of the load is the same text. `llm-api-proxy`
+        (`ConnectorRelay::substitute`, `ConnectorEgressBroker`,
+        `ConnectorBrokerConfig`, `resolve_credential_broker`) is untouched.
+        The specs carry no serde form yet: E2 chooses the record's wire form.
+
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
     - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and `ah agent start` against a server, with or without `--executor`, refuse before anything is sent (D2; the `--executor` refusal corrected 2026-12-02, Implementation Details); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
     - [X] Slice D: `third_party_native_minimal_v2` (the connector listener's port beside the provider broker's), its own conformance probe and artifact, the grant router's rule selecting it only for an approved connector call of a session whose frozen binding list is not empty (refused, never fallen back, without a passing `_v2` artifact), and the policy floor's per-confinement pin (Implementation Details, Verification). Done 2026-12-04 (independent review: with `select_third_party_confinement` forced to `_v1`, four router tests fail; with the connector port's Landlock grant removed, `t_third_party_native_profile_v2_conformance_linux` fails under AH_REQUIRE_LANDLOCK_FIXTURE=1 because the connector port is PermissionDenied; restored, sandbox-third-party-profile 20/20, ah-sandbox 80/80 and ah-config-types 430/430 pass). No approved call runs under it until slice I.
+    - [X] Slice E1: the connector binding code moved out of `ah-cli` (specs and kind in `ah-credentials`/`ah-extensions`, the vault load and the OAuth refresh core in `ah-credentials`), and `ConnectorBindingSpec` carries a kind, executor credentials binding only in an approved call's table (Implementation Details, Verification). Done 2026-12-05 (independent review: the moved code is the removed code apart from the kind plumbing, every error message unchanged, llm-api-proxy untouched; before E1 the approved-call executor bound only the plan's `[[executor_credentials]]`, so `ApprovedCall` refusing session credentials changes no path; with `BindingTable::accepts` forced true, `an_executor_credential_binds_only_in_an_approved_calls_table` fails ("a session's table bound an executor credential", log rv-e1-red-cbv.log); restored byte-identical, connector_broker_vault 2/2, connector_approved_call 2/2, connector_broker_launch 4/4, the ah-cli lib set 57/57 and ah-credentials 920/920 pass; ah-extensions 369/370, its one failure `test_accounting_operations_practice_wraps_the_skill` being pre-existing drift between ah-lib's standalone and packaged accounting-operations skill, which E1 does not touch). Behaviour preserved, the same tests before and after the move (logs e1-base-* and e1-after-*, gpu-server-002): ah-cli lib `service_oauth::|service_credentials::|connector_broker_launch::|extensions_launch::|connector_call::` 57/57 and 57/57; `--test connector_broker_vault` 1/1 and 2/2 (the new test); `--test connector_gateway_cli` 9/9 and 9/9; `--test tpwi_m17_policy_floor` 6/6 and 6/6; `--test connector_approved_call` 2/2 and 2/2; `--test connector_broker_launch` 4/4 and 4/4; llm-api-proxy `--test connector_egress_broker` 7/7 and 7/7.
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
 
 ** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP

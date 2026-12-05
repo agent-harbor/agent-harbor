@@ -8,10 +8,11 @@
 //! an expired OAuth access token and re-sealing the rotated grant into that
 //! vault.
 //!
-//! The test lives in `ah-cli` because the loader does: the broker runs inside
-//! the `ah agent start` process (operator decision F, option F3), which is the
-//! crate that links both the broker and the vault bridge, so the bridge has no
-//! library of its own for `llm-api-proxy`'s tests to reach.
+//! The test lives in `ah-cli` because the launch's composition does: the
+//! broker runs inside the `ah agent start` process (operator decision F,
+//! option F3), and `ah credentials add`'s sealing is the CLI's. The loader
+//! itself is `ah_credentials::connector_binding` since M8 slice E1, reached
+//! here through `broker_bridge`'s re-exports, the paths the launch uses.
 //!
 //! Real: the vault (a temporary one, created with a passphrase and written by
 //! `ah credentials import`'s own sealing function), the built-in
@@ -49,7 +50,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ah_cli::credentials::service_credentials::broker_bridge::{
-    ConnectorBindingSpec, connector_binding_specs, load_connector_bindings,
+    ConnectorBindingKind, ConnectorBindingSpec, approved_call_binding_specs,
+    connector_binding_specs, executor_binding_specs, load_approved_call_relay,
+    load_connector_bindings, load_connector_relay,
 };
 use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
 use ah_credentials::CredentialsConfig;
@@ -296,6 +299,7 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
             service: SERVICE.into(),
             credential: CREDENTIAL.into(),
             manifest_hosts: Some(policy.allowed_egress_hosts.clone()),
+            kind: ConnectorBindingKind::SessionCredential,
         }]
     );
     let (relay, tokens) = load_connector_bindings(unlocked_vault(vault_dir.path()), [&manifest])
@@ -399,4 +403,102 @@ async fn the_broker_refreshes_an_expired_oauth_token_and_reseals_it() {
         }
     }
     serving.abort();
+}
+
+/// Department SaaS Connectors M8 slice E1: an executor credential binds only
+/// in an approved call's table, and a session credential only in a session's.
+///
+/// Real: the vault, `ah credentials add`'s sealing, the packaged
+/// `quickbooks-accounting` (no session credential; its `qbo-write-oauth` is an
+/// executor credential) and `xero-accounting` (its session `xero-oauth`)
+/// manifests, the approved-call planner and the binding load. The write key is
+/// sealed as a static key with its host so the static path binds it; what is
+/// under test is which table accepts which kind, not the OAuth refresh (the
+/// test above).
+#[test]
+fn an_executor_credential_binds_only_in_an_approved_calls_table() {
+    const QBO: &str = "quickbooks-accounting";
+    const QBO_SERVICE: &str = "quickbooks";
+    const QBO_WRITE: &str = "qbo-write-oauth";
+    const QBO_HOST: &str = "quickbooks.api.intuit.com";
+    let vault_dir = tempfile::TempDir::new().expect("vault dir");
+    Vault::open(vault_dir.path()).create(PASSPHRASE).expect("create the vault");
+    let config = credentials_config(vault_dir.path());
+    let sealed = [
+        (QBO_SERVICE, QBO_WRITE, QBO_HOST),
+        (SERVICE, CREDENTIAL, API_HOST),
+    ];
+    for (service, credential, host) in sealed {
+        let mut input = ServiceCredentialInput::new(
+            credential.into(),
+            service.into(),
+            ServiceCredentialKind::ApiKey,
+            format!("E1-{credential}-KEY"),
+        );
+        input.allowed_egress_hosts = vec![host.into()];
+        add_service_credential(&config, input, Some(PASSPHRASE.into()), true, "added")
+            .expect("seal the key");
+    }
+
+    // QuickBooks gives the session nothing to bind, and its approved call the
+    // executor credential, marked as such, by the manifest and by the plan.
+    let qbo = builtin(QBO);
+    assert_eq!(
+        connector_binding_specs([&qbo]).expect("session specs"),
+        vec![]
+    );
+    let executor = executor_binding_specs([&qbo]).expect("executor specs");
+    assert_eq!(
+        executor,
+        vec![ConnectorBindingSpec {
+            connector: QBO.into(),
+            service: QBO_SERVICE.into(),
+            credential: QBO_WRITE.into(),
+            manifest_hosts: Some(vec![QBO_HOST.into()]),
+            kind: ConnectorBindingKind::ExecutorCredential,
+        }]
+    );
+    let plan = ah_extensions::approved_call::plan_approved_call(
+        QBO,
+        "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+        &qbo,
+        true,
+        ah_extensions::approved_call::ApprovedCallSandbox::default(),
+    )
+    .expect("plan the approved call");
+    assert_eq!(approved_call_binding_specs(&plan), executor);
+
+    // The session's load refuses the executor credential, naming it, before it
+    // binds anything; the approved call's load binds it.
+    let refusal = match load_connector_relay(unlocked_vault(vault_dir.path()), &executor) {
+        Ok(_) => panic!("a session's table bound an executor credential"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refusal.contains(QBO_WRITE) && refusal.contains("[[executor_credentials]]"),
+        "{refusal}"
+    );
+    let (relay, _tokens) = load_approved_call_relay(unlocked_vault(vault_dir.path()), &executor)
+        .expect("an approved call binds its executor credential");
+    assert_eq!(
+        relay.placeholder(QBO_SERVICE, QBO_WRITE).as_deref(),
+        Some("ah_broker_ref:quickbooks:qbo-write-oauth")
+    );
+
+    // A session credential binds in a session's table, as before, and an
+    // approved call's table refuses it.
+    let session = connector_binding_specs([&builtin(CONNECTOR)]).expect("session specs");
+    assert_eq!(session.len(), 1);
+    assert_eq!(session[0].kind, ConnectorBindingKind::SessionCredential);
+    let (relay, _tokens) = load_connector_relay(unlocked_vault(vault_dir.path()), &session)
+        .expect("a session binds its own credential");
+    assert!(relay.placeholder(SERVICE, CREDENTIAL).is_some());
+    let refusal = match load_approved_call_relay(unlocked_vault(vault_dir.path()), &session) {
+        Ok(_) => panic!("an approved call's table bound a session credential"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        refusal.contains(CREDENTIAL) && refusal.contains("[[credentials]]"),
+        "{refusal}"
+    );
 }

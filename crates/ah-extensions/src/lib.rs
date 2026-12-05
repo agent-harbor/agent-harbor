@@ -37,6 +37,7 @@ pub mod audit;
 pub mod builtin;
 pub mod capability;
 pub mod capability_set;
+pub mod connector_binding;
 pub mod connector_capability;
 pub mod enablement;
 pub mod entitlement;

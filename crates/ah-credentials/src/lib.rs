@@ -28,6 +28,9 @@ pub mod claude_full_login;
 pub mod claude_full_relogin;
 pub mod claude_rotation;
 pub mod config;
+// The binding specs and vault load of a connector egress broker's binding
+// table (Department SaaS Connectors M8, slice E1).
+pub mod connector_binding;
 pub mod copilot_login;
 pub mod crypto;
 pub mod cursor_login;
@@ -90,6 +93,10 @@ pub mod selection;
 // The inputs and answer of the admission stage the selection library runs
 // (milestone EWS8, step 2).
 pub mod selection_admission;
+// The non-interactive core of the SaaS connectors' OAuth2 credentials: the
+// provider profiles, the sealed bundle and its refresh (Department SaaS
+// Connectors M2, moved out of `ah-cli` by M8 slice E1).
+pub mod service_oauth;
 // The closed-loop selection simulator of the expiry-weighted selection
 // backtest and property runs (milestone EWS6): test support, not product.
 #[cfg(any(test, feature = "test-support"))]
