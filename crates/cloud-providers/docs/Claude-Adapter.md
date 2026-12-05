@@ -740,7 +740,15 @@ async fn test_claude_export_chat() {
         .submit("Reply with the word EXPORT-MARKER-2 and nothing else.", &SubmitOptions::default())
         .await?;
     stream.collect::<Vec<_>>().await;
-    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
+    let chat_id = session
+        .id()
+        .expect("the first submission assigns the chat its id")
+        .to_owned();
+
+    // The session holds the page; export from outside it is refused
+    let held = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await;
+    assert!(matches!(held, Err(ChatError::PageInUse)), "got {held:?}");
+    drop(session);
 
     let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await?;
 
