@@ -18,9 +18,10 @@
   planned, not existing coverage. Reuse the existing engine, SDK, session
   supervision, placement, and scheduler. Enabled-Practices runs promotion from a
   practice-owned schedule (EP5, EP9) and owns the persistent-agent lifecycle
-  (EP11); it deliberately has no generic level-triggered controller. If reactive
-  bindings need one, it belongs here, in Trigger Bindings, and must keep the
-  promotion and persistent-agent rules of Server-Initiated-Workflows.md.
+  (EP11); it deliberately has no generic level-triggered controller. Reactive
+  bindings get theirs here, as Trigger Bindings' level-triggered campaigns (GW8),
+  which keep the promotion and persistent-agent rules of
+  Server-Initiated-Workflows.md.
   Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract.
   GW1's session operations admit through the existing =create_sub_session=
   without it; WA5 adapts them to the contract. GW10 embeds WA7's execution
@@ -189,6 +190,7 @@
     - [ ] Persist acceptance before acknowledgement; preserve identity across redelivery and ambiguous task creation.
     - [ ] Advance a polled cursor only past the prefix of a page whose entries are each accepted or rejected with a persisted diagnostic; a retryable refusal holds the cursor at the refused entry; write the cursor by compare-and-swap (spec § "Source adapters", "Checkpoints of a polled page").
     - [ ] Evaluate filters and mappings in the Graph Workflows operator vocabulary; a filter that is =unknown= (missing path, type mismatch) does not accept the event, and the decision is persisted with the envelope (spec § "Event envelope and mapping").
+    - [ ] Keep one campaign record per organization, binding and scope for a level-triggered binding (state, launch intent, observed revision, lease epoch, authorised stop), reconcile it on events, server start and the repair interval under a fenced lease, and apply the start, resume, clear and stop transitions (spec § "Level-triggered campaigns").
 
 *** Verification
     - test_name: e2e_gw_trigger_intake_redelivery_and_authority
@@ -196,6 +198,9 @@
       status: pending
     - test_name: polled_page_cursor_stops_at_a_refusal_and_passes_a_rejection
       description: A page of 100 entries whose entry 62 is malformed and whose intake fills at 80 advances the cursor to entry 80, records entry 62's rejection, and delivers 80-100 on the next poll without losing or duplicating a run.
+      status: pending
+    - test_name: level_triggered_campaign_resumes_across_replicas_after_restart
+      description: Two server replicas over one database restart while a level-triggered campaign on =fleet.away_spare= is draining; the condition holds again. Exactly one campaign record exists for the binding and scope, the earlier campaign is resumed (no second task), and the replica without the lease writes nothing. Control: after an authorised stop the same observation starts nothing.
       status: pending
 
 ** GW9: Triggered graphs, bridges, and practice integration
