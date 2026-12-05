@@ -123,8 +123,10 @@ Each part of the launch line was measured:
   ([Durable-Execution-State-and-HA.md](../../../specs/Durable-Execution-State-and-HA.md#multi-tenant-executors-isolation-is-a-deployment-choice-finding-from-review)).
 
 With those, it returns in well under a second and prints `session_ids`. For a
-comparison across platforms: one branch per executor, one session per branch, the
-same prompt to each, then compare.
+comparison across platforms: one session per executor, the same prompt to each,
+then compare. Each session works in the workspace its executor provisions; a
+branch from `ah branch create --executor` lives on the server (see
+[Limits](#limits)), so do not hand it to a remote session.
 
 ## Limits
 
