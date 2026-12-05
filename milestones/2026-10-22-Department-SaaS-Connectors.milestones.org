@@ -2037,17 +2037,17 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Credential Vault Acquisition and Egress Brokering (status); Delivered by M2, and what is not (item 3); Outbound Secret Shielding for Department Data ("Every launch path hands the patterns to the session's proxy"); Implementation; Key Integration Tests
       summary: S2 (2026-12-04), the lift entries 5 to 7 scheduled for when M8 delivers the selection. A task an image starting point hands to a remote REST access point is shielded (new item under "Every launch path": `dispatch_remote_rest_task` sends the stored selection, SaaS M8 B1, and the target launches it as its own task; the originating executor resolves the patterns before provisioning and no longer refuses them). New item: a Direct API `ah agent start` sends its selection (B1) and its server shields a task it launches itself; an `--executor` placement is stated as not shielded (its hosted placement delivers the selection only to prompt assembly, D3 unbuilt, so none of its connectors runs there, and the executor daemon runs no patterns; S3; reviewer correction 2026-12-05 of an overclaiming first draft). The "Still refused" list now names only a task an image starting point may run in a delegated cloud VM (decided before provisioning by asking the routed image launcher, `ProviderNativeImageLauncher::may_run_in_delegated_vm`, which fails closed; no launcher or an unresolvable starting point is refused too; provisioning asks again right before the launch and refuses a launch that may delegate when the check assumed it would not), the remote executors (a hosted placement named as one) and the role sets. Status line, item 3, the Implementation pointer and Key Integration Tests (the S2 tests) say the same.
-      commits: (uncommitted, 2026-12-04)
+      commits: 461535f06b0
       approval: pending
     - spec: specs/Outbound-Secret-Shielding.md
       sections: Department pattern registry ("Every launch path")
       summary: S2 (2026-12-04): a task an image starting point hands to a remote REST access point is shielded by the server its hand-off delivers the selection to; a task an image starting point may run in a delegated cloud VM, a remote executor and a role's set still refuse, until S3; a hosted placement (`ah agent start --executor` against a server) is stated as not shielded, since it does not deliver the selection to its executor and so none of its connectors runs there (reviewer correction 2026-12-05: the first draft listed it among the refusing paths, which it is not). Drops the stale "`ah agent start --executor` drops it".
-      commits: (uncommitted, 2026-12-04)
+      commits: 461535f06b0
       approval: pending
     - spec: specs/Configuration.md
       sections: Outbound Secret Shielding
       summary: S2 (2026-12-04): the same narrowing of the refused paths as entry 9.
-      commits: (uncommitted, 2026-12-04)
+      commits: 461535f06b0
       approval: pending
 
 *** Implementation Details
@@ -2334,7 +2334,7 @@
 
 *** Outstanding Tasks
     - [X] S1: a task the REST server launches itself hands its pattern-declaring connectors to its launcher, which runs their patterns in the session's LLM proxy (operator ruling 2026-11-30; Deliverables). Done 2026-11-30; landed on agents as `72826d21f52b` (pushed `ddbb96256a8`).
-    - [X] S2 (was blocked on SaaS M8 slice B1, merged `aaaf2196bc`, `993d378953`): lift the image-starting-point hand-off refusal for a remote REST access point once `dispatch_remote_rest_task` delivers the selection; the receiving server shields through S1. Deliverables. Done 2026-12-04 (not yet committed: a reviewer verifies and commits).
+    - [X] S2 (was blocked on SaaS M8 slice B1, merged `aaaf2196bc`, `993d378953`): lift the image-starting-point hand-off refusal for a remote REST access point once `dispatch_remote_rest_task` delivers the selection; the receiving server shields through S1. Deliverables. Done 2026-12-04; reviewed and committed 2026-12-05 as `461535f06b0` (not yet pushed).
     - [ ] S3 (blocked on SaaS M8 slice B2): the executor daemon's `execute_agent` derives and runs the patterns (or refuses), then the remote-executor and delegated-VM refusals are lifted. Deliverables.
     - Tool-result text that is itself JSON is scanned as text (emails, phones, identifiers are found), not walked by key, so a structured contact name inside a JSON-string tool result is not tokenized by its key.
     - [X] Operator approval of Spec Changes entries 5 to 7 (rewritten 2026-11-30 to the operator's ruling): approved 2026-12-02 by ZK; entries 1 to 4 were approved 2026-11-30 by ZK. `:status:` stays `partially_completed` until S2 and S3 are done.
