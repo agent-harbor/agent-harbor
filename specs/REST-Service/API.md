@@ -1231,6 +1231,11 @@ Notes:
   **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
 
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - Omitted, the task's agents run under the launcher's default sandbox profile, `local`, resolved on the executor as `ah agent start` and the direct launchers resolve it ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](../CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)). Before 2026-12-01 an omitted `sandbox` ran them unsandboxed.
+  - `profile`: `"disabled"` runs the task's agents without a sandbox (the launcher gets `--no-sandbox` and none of the sandbox flags the other keys become); a task whose agents need the host says so here. Another profile name is not forwarded to the launch yet. A `sandbox` that names `"disabled"` together with any other key (`mode`, `allow-network`, `rw-paths`, `limits`, `sudo`, …), or beside a top-level `sudo` (which the server would fold into `sandbox.sudo`), is refused with `400` naming each conflicting key, since none of them can apply to an unsandboxed launch; `POST /api/v1/sessions` refuses it the same way. The check reads the request as the caller sent it, before the server folds a top-level `sudo` or its host defaults into the sandbox. Until 2026-12-02 such keys were accepted and dropped.
+
+    _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
+
   - `mode`: Sandbox operating mode
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
     - `"static"`: Read-only with blacklists, no interactive gating
@@ -10018,6 +10023,39 @@ Neither response carries a header, a credential value or the self-test's canary.
   `timeoutSecs`; `409` when no table is configured or a self-test is already
   running; `422` when the table cannot export (validation error or missing
   credential variable).
+
+#### Session Telemetry Ingest
+
+Where a process inside a session's local sandbox (the request-capture wrapper)
+sends the telemetry it cannot export to the collector itself
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "Exporter Lifecycle", "Telemetry from inside a sandbox"). The session reaches it
+on the daemon's session listener, as `AH_TELEMETRY_RELAY`. The routes are
+OTLP/HTTP itself ([OTLP/HTTP](https://opentelemetry.io/docs/specs/otlp/#otlphttp)),
+so an OTLP exporter only points its endpoint here:
+
+- `POST /api/v1/telemetry/otel/ingest/v1/traces` (`ExportTraceServiceRequest`)
+- `POST /api/v1/telemetry/otel/ingest/v1/metrics` (`ExportMetricsServiceRequest`)
+
+The body is binary protobuf (`Content-Type: application/x-protobuf`), at most 16
+MiB. The only credential is the session's capability token
+(`Authorization: AhSessionToken <token>`), of a session that exists, ended or
+not. Any other credential, and none, is `401`, on the session listener and on the
+main port. A single-user daemon only. The daemon exports what it receives to the
+token's session's own collector, and to nothing else. It re-applies that
+session's content policy and shield, sets every span's `ah.session_id` to the
+token's session, and keeps the trace context. Answers:
+
+- `200` with the OTLP response message: queued for export;
+- `200` with a partial success rejecting every item: the session's configuration
+  exports no telemetry;
+- `400`: the body is not the signal's OTLP message;
+- `413`: the body is too large;
+- `415`: another media type (OTLP/JSON is not accepted);
+- `503`: the session's configuration cannot be resolved, or its exporter cannot
+  start.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 #### Inbound Email
 
