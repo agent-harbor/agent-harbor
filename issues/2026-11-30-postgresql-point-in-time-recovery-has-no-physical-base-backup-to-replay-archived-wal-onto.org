@@ -105,3 +105,8 @@
   8. The pruning step of step 2 runs as the chain-pruner identity of
      § "4. Create S3 Bucket" (=s3:DeleteObject= on =base/= and
      =wal_archive/= only), not as the backup writer.
+  9. (Spec-review batch r28d002, 2026-12-05, commit =a49cb7ee486a=.) WAL
+     archiving in Kubernetes mounts =aws-backup-writer= and sets
+     =AWS_S3_BUCKET=s3://agent-harbor-backups/wal_archive= on the postgres
+     container (=BACKUP-SETUP.md= step 6); the Secrets carry no bucket URL.
+     No manifest in the repository wires WAL archiving yet.

@@ -1531,14 +1531,39 @@ pub fn aws_ec2_config_from(
         table.get("network").unwrap_or(&serde_json::Value::Null),
     )
     .map_err(|e| anyhow::anyhow!("invalid AWS network configuration: {e}"))?;
+    // `[cloud.aws.reaper]`, `.budget`, `.boundary`, `.doctor`: what the
+    // doctor checks the account against (read here so a malformed table
+    // fails like the others), and `doctor.max_age` for the launch gate.
+    let doctor = ah_cloud_vm::aws_doctor::DoctorParameters::from_config_table(table)
+        .map_err(|e| anyhow::anyhow!("invalid AWS doctor configuration: {e}"))?;
+    let endpoint_override = endpoint.filter(|ep| !ep.trim().is_empty());
+    // The doctor's launch gate (AWC-AREQ6) applies to every real launch: one
+    // to AWS's own EC2 endpoint. An endpoint override is a mock-cloud lane or
+    // a test, never an account, and is not gated.
+    let launch_gate =
+        endpoint_override.is_none().then(|| ah_cloud_vm::aws_doctor_gate::LaunchGate {
+            dir: ah_cloud_vm::aws_doctor_gate::default_doctor_dir(),
+            max_age: doctor.max_age,
+            config_fingerprint: aws_config_fingerprint(table),
+            require_live: true,
+        });
     Ok(ah_cloud_vm::aws::AwsEc2Config {
-        endpoint_override: endpoint.filter(|ep| !ep.trim().is_empty()),
+        endpoint_override,
         launch,
         credential,
         limits,
         network,
+        launch_gate,
         ..ah_cloud_vm::aws::AwsEc2Config::default()
     })
+}
+
+/// The fingerprint of a host's `[cloud.aws]` table: the SHA-256 of its JSON
+/// text. The doctor stores it with its result, and the launch gate refuses a
+/// result taken for another configuration (`config-changed`).
+pub fn aws_config_fingerprint(table: &serde_json::Value) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(table.to_string().as_bytes()))
 }
 
 /// Build the AWS adapter for `config`: the configured credential source

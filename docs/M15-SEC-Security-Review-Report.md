@@ -4,6 +4,15 @@
 **Reviewer:** Claude Opus 4.5 (Automated Security Review)
 **Component:** Admin Dashboard Frontend (webui/app/src/components/admin/, webui/app/src/routes/admin/, webui/app/src/services/admin/)
 
+> **Correction.** There is no admin session. The admin client sends no
+> credential of its own (`adminApiClient` in `webui/app/src/services/admin/api.ts`
+> is created without `authToken`), the admin API accepts only an operator bearer
+> token (`platform/crates/ah-admin-api/src/auth.rs`), and the `settings.tsx`
+> page whose text §§ 2.2, 2.3 and 4 cite ("expire after 30 minutes of
+> inactivity", "TLS 1.3") is gone. Those sections describe no code. The
+> operator's session, where its credential is held and how it ends are
+> specified by `platform/specs/Operator-Console-PRD.md` § 1.
+
 ---
 
 ## Executive Summary

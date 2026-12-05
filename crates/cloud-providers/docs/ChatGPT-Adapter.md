@@ -421,23 +421,20 @@ async fn test_chatgpt_submit_prompt() {
     let adapter = ChatGptAdapter::new();
     let page = launch_authenticated("chatgpt-main").await?;
 
-    // Create new chat
-    let session = adapter.new_chat(&page).await?;
+    // Create new chat; the session holds the page, so the prompt goes through it
+    let mut session = adapter.new_chat(&page).await?;
 
     // Submit a simple prompt
-    let response = adapter.submit_and_wait(
-        &page,
-        "What is 2 + 2? Reply with just the number.",
-        &SubmitOptions::default(),
-    ).await?;
+    let stream = session
+        .submit("What is 2 + 2? Reply with just the number.", &SubmitOptions::default())
+        .await?;
+    let events: Vec<_> = stream.collect().await;
 
-    // Test assertions:
-    // - Returns ChatResponse
-    // - Response contains "4"
-    // - Response is not empty
-
-    assert!(!response.content.is_empty(), "Response should not be empty");
-    assert!(response.content.contains("4"), "Response should contain '4'");
+    assert!(events.iter().any(|e| matches!(e, Ok(ChatStreamEvent::Completed { .. }))));
+    // collect_text: the last TextReplace followed by the TextDeltas after it
+    let answer = collect_text(&events);
+    assert!(!answer.is_empty(), "Response should not be empty");
+    assert!(answer.contains("4"), "Response should contain '4'");
 }
 ```
 

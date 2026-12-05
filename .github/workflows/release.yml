@@ -2763,13 +2763,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # Wrangler comes from the flake's pinned nixpkgs, as PowerShell does in
+      # the bundle step. Cloudflare's Wrangler action ran `yarn` (the repository
+      # has a yarn.lock), which this job, with no dev shell since IS-M2, does
+      # not have: release run 47553558733 (v0.6.18) failed here with
+      # "Unable to locate executable file: yarn".
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
         if: ${{ !inputs.dry_run }}
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=agent-harbor-install --branch=main --commit-hash=${{ github.sha }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: >-
+          nix shell --inputs-from . nixpkgs#wrangler -c wrangler pages deploy dist --project-name=agent-harbor-install --branch=main
+          --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
         if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}

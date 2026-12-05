@@ -4084,6 +4084,9 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "auto")]
     pub vm_guest_os: String,
 
+    #[command(flatten)]
+    pub aws_doctor: crate::cloud::aws::AwsStartFlags,
+
     /// Name of an existing VM to use for VM-based sandboxing.
     ///
     /// When specified, uses the named VM instead of creating a temporary one.
@@ -20360,7 +20363,7 @@ impl AgentStartArgs {
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
-                let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
+                let config = self.aws_doctor.config()?;
                 let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
                     .map_err(|e| {
                         anyhow::anyhow!(
