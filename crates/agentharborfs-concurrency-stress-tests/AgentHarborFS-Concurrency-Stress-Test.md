@@ -136,8 +136,18 @@ enum LockKind { Shared, Exclusive, OfdShared, OfdExclusive }
 ```
 
 A non-waiting `Lock` returns success or `EAGAIN`/`EACCES`; a waiting one returns when the
-lock is granted. A worker process that exits while holding POSIX (`fcntl`) locks releases
-them, and the chaos phase kills workers that hold locks to check this.
+lock is granted. Each `Open` is a new open file description. The model releases locks as
+POSIX defines:
+
+- A `Close` of any handle on a file releases every `fcntl` lock the worker process holds on
+  that file, including locks taken through another handle.
+- An OFD lock belongs to the open file description it was taken through. Only `Unlock` through
+  that handle, or `Close` of that handle, releases it. Closing another handle on the same file
+  does not.
+- A worker process that exits releases its `fcntl` locks and the OFD locks of its handles.
+
+The generator opens one file twice in a worker, takes a lock through one handle and closes the
+other, for both kinds. The chaos phase kills workers that hold locks.
 
 Each property of the tables above is checked by named generators and assertions, and a run
 reports a property as covered only when its generator produced at least one operation:
