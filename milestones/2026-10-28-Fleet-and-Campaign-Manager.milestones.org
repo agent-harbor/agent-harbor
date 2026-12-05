@@ -2302,12 +2302,30 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       description: Step selection from the request (first turn, step k results, retries, side requests), failure on an error or missing result or an absent tool or an interruption, hand-off then the fixed reply, strict id parsing, wire bytes stable and the stream reassembling to the JSON turn.
       status: passing
 
+    - test_name: e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code
+      file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs
+      description: Fleet mode (Follow-ups 1). The real Claude Code 2.1.322 through =ah claude --manager-feed= on a device configured for the real fleet proxy, with the real server and device relay. The spec and its seed script travel in the capture-session request. S ends on the hand-off; the capture session's ledger holds =manager_seed_turn= and =manager_seed_handoff=; no Messages request of S reaches the provider; S's transcript holds the bytes written just before the launch; a fork's turns reach the provider carrying the seeded Read and the hand-off.
+      status: passing
+      allowed_mocks: a simulated provider for the LLM only
+      negative_control: A seed whose Read names a missing file records manager_seed_failed and ends on the failure text; the baseline's next launch, whose spec carries no script, is refused, adds no ledger record and reaches nothing upstream.
+    - test_name: tools_offered_mid_conversation_count
+      file: crates/llm-api-proxy/src/manager_seed_tests.rs
+      description: Regression for the m4 step-0 smoke of 2026-12-04, where the fleet proxy failed step 2 as "Read not offered". A request in the shape Claude Code sends under a subscription login (betas mid-conversation-tool-changes and inline-tools): =tools= holds only =DeferredToolPlaceholder=, Bash is added mid-conversation by =tool_definition=, and a trailing system-role message adds Read by =tool_reference= and adds then withdraws Edit. Step 2 is played. When a trailing =tool_removal= withdraws Bash, the step fails, naming what the request offered.
+      status: passing
+      falsifying_mutation: reading only the top-level =tools= (the code before the fix) makes it fail (checked 2026-12-05).
+    - test_name: a_failed_seed_is_refused_without_its_script
+      file: crates/llm-api-proxy/src/manager_feed.rs
+      description: A baseline whose seed failed is refused (=400=) even by a launch whose spec carries no script, from the kept state; an unseeded baseline with no kept state gets the ordinary feed reply.
+      status: passing
+
 *** Hand-off (2026-11-26)
     Landed on =agents= as b1366a7c72 (branch =mgr-seed-proxy= at ffff6a4118); the plan section as f1d3fbea1c. The stage is =llm_api_proxy::manager_seed= (step rule, wire form, kept state, ledger records), entered from =FeedStage::seed_answer= in =apply_manager_feed_stage= (=mitm.rs=). The launcher contract is in =specs/Active-Proxy.md= § Journal-feed turns: the script rides the baseline's spec only; fork S only after =manager_seed_handoff=; after =manager_seed_failed= every S turn is refused with =400= (not =409=, which the Anthropic SDK retries). Open: playing =watches= (refused in v1); fleet mode (Follow-ups 1); a ledger write failure is refused with =500=, which Claude Code retries, as it does the stage's existing feed refusals.
 
 *** Follow-ups
     Found by fm-mgr's audit of FM20 (2026-11-27).
-    1. Not yet shown: a seed script in a fleet-mode baseline's feed spec. Fleet mode carries the same =ManagerFeedSpec=, but no test launches a seeded baseline through the fleet path and checks that it plays and hands off.
+    1. Done (2026-12-05): fleet mode is shown end to end by =e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code= (Verification). It found that a launch of a failed S whose spec carried no script was answered; the kept failed state now refuses it.
+    2. Found by the m4 step-0 smoke (2026-12-04, Smoke 3): under Claude Code's subscription betas (mid-conversation-tool-changes, inline-tools) a tool can be offered by a system-role =tool_addition=, which the stage did not read, so step 2 failed as "Read not offered". Fixed: the offered tools include mid-conversation additions and removals, and a =tool_not_offered= failure names what was offered (=tools_offered_mid_conversation_count=). The hub and m4 need a build with the fix before the smoke is rerun.
+    3. Open, pending the operator: refusing a FORK of a baseline whose seed failed, at the proxy or at =POST /manager/baseline= (see ~/fm-mgr-status/mgr-seed-proxy.md on m4).
 
 ** FM21: The Seeded Launch: ah manager tui --workspace, Seed Assembly, Hand-off, Forks in the Launch Environment
    :PROPERTIES:
