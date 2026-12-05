@@ -96,7 +96,7 @@ This is the rule the daemon has always stated for sandbox launches. Before 2026-
 Clients therefore name an identity they hold. A non-root AgentHarborFS client names its effective uid, and the workspace directory's group when it holds that group (as its effective gid, or on Linux as a supplementary group), otherwise its effective gid. A root client names the workspace directory's owner, as before. The macOS sandbox launch and the FUSE helpers name the caller's effective uid and gid.
 
 Per-principal scoping of the ZFS dataset allowlist by socket credentials is
-proposed in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
+planned in [Per-principal ZFS dataset scoping](#per-principal-zfs-dataset-scoping).
 
 ---
 
@@ -307,7 +307,8 @@ If the daemon crashes:
 
 ### Per-principal ZFS dataset scoping
 
-[status:proposed]
+[status:approved] Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+rq-reform-mgr). Not yet implemented.
 
 **Problem.** Today the ZFS allowlist is one flat list
 (`--allowed-zfs-dataset`, the NixOS option
@@ -322,8 +323,8 @@ instance is not an acceptable way around that. This section makes each allowed
 dataset name the principals that may use it.
 
 **The sandbox principle.** Under
-[Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusproposed)
-(proposed), a sandbox launch also asks the daemon to branch every mounted
+[Agent Harbor Sandboxing Strategies §3.1](Agent-Harbor-Sandboxing-Strategies.md#31-the-sandbox-never-blocks-development-progress-statusapproved),
+a sandbox launch also asks the daemon to branch every mounted
 dataset that the launching user can write, so that writes outside the
 workspace land in a discard branch
 ([Local Sandboxing on Linux §5.5](Local-Sandboxing-on-Linux.md)). Most of
@@ -554,7 +555,8 @@ either kind is configured.
 
 #### Discard branches of writable datasets
 
-[status:proposed]
+[status:approved] Approved, 2026-12-06, by the operator, Zahary Karadjov (relayed by
+rq-reform-mgr). Not yet implemented.
 
 **What is branched, and who asks.** At sandbox startup the launcher, running
 as the launching user, discovers the mounted datasets that user can write,

@@ -573,9 +573,9 @@ The paths below show **production** locations (no `AH_DEV_MODE`). In dev mode, a
     allowlisted datasets, so only members of the dedicated `agent-harbor` group may.
   - Every member may use every allowlisted dataset. Scoping each allowlisted dataset
     to the users and groups that may use it, identified by the socket's peer
-    credentials, is proposed in
+    credentials, is planned in
     [Privileged-Daemon.md § Per-principal ZFS dataset scoping](../Sandboxing/Privileged-Daemon.md#per-principal-zfs-dataset-scoping)
-    `[status:proposed]`; the group stays the gate for connecting.
+    `[status:approved]`; the group stays the gate for connecting.
   - Deliberately not `/run/agent-harbor`, which the enrollment daemon owns.
 - Daemon socket (user-started daemon): `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
   - Or: `$XDG_RUNTIME_DIR/agentharborfsd/ah-fs-snapshots-daemon`
