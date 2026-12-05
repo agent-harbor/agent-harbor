@@ -26,6 +26,9 @@ live-openstack = []
 
 [dependencies]
 ah-cloud-bootstrap = { workspace = true }
+# The AWS resource ledger lives under the one state-directory resolver
+# (`ah_domain_types::workspace::ah_state_base_dir`, Local-State-Channels.md).
+ah-domain-types = { workspace = true }
 # `server_secrets::var`: the AWS credential chain reads the server's secrets
 # through its snapshot.
 ah-proc-contain = { workspace = true }

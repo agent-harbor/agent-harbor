@@ -901,14 +901,29 @@ async fn process_delete(
             None => None,
         };
         let adapter_for_blocking: &dyn CloudOrchestrator = match &aws_launch {
-            Some(aws) => aws,
-            None => adapter_for_blocking.as_ref(),
+            Some(aws) => {
+                // The run's teardown reads its ledger (AWC-AREQ5 L1): every
+                // instance and image the run created, the lease's instance
+                // among them, is removed and closed there. A removal that
+                // failed stays open in the ledger, and the op is retried.
+                let report = aws.teardown_run(std::slice::from_ref(&vm_for_blocking))?;
+                if !report.succeeded() {
+                    return Err(VmError::OperationFailed(format!(
+                        "the run's teardown failed: {}",
+                        report.failed.join("; ")
+                    )));
+                }
+                aws
+            }
+            None => {
+                match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
+                    Ok(()) | Err(VmError::NotFound(_)) => {}
+                    Err(VmError::StateUnknown(m)) => return Err(VmError::StateUnknown(m)),
+                    Err(e) => return Err(e),
+                }
+                adapter_for_blocking.as_ref()
+            }
         };
-        match adapter_for_blocking.delete_vm(&vm_for_blocking, true) {
-            Ok(()) | Err(VmError::NotFound(_)) => {}
-            Err(VmError::StateUnknown(m)) => return Err(VmError::StateUnknown(m)),
-            Err(e) => return Err(e),
-        }
         let listed = adapter_for_blocking.list_vms()?;
         Ok(!listed.iter().any(|v| v.id == vm_for_blocking))
     })
@@ -1399,6 +1414,7 @@ mod tests {
                     },
                     ..AwsCredentialConfig::default()
                 },
+                ledger_dir: Some(temp.path().join("ledger")),
                 ..AwsEc2Config::default()
             },
             None,
@@ -1601,6 +1617,7 @@ mod tests {
         // daemon wraps it, so neither its construction nor its drop happens
         // in an async context.
         let (sts_url, ec2_url) = (sts.base_url.clone(), ec2.base_url.clone());
+        let ledger_dir = temp.path().join("ledger");
         let shared: Arc<dyn CloudOrchestrator> = tokio::task::spawn_blocking(move || {
             crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator(
                 AwsEc2Orchestrator::from_session_credentials(
@@ -1624,6 +1641,7 @@ mod tests {
                             },
                             ..AwsCredentialConfig::default()
                         },
+                        ledger_dir: Some(ledger_dir),
                         ..AwsEc2Config::default()
                     },
                     None,
@@ -1736,6 +1754,228 @@ mod tests {
             clamp_lines(&capture.text()),
             1,
             "no clamp for a lifetime under the cap"
+        );
+    }
+
+    /// AWP2 (AWC-AREQ5 L1): the operations worker's delete of an AWS lease
+    /// tears the lease's run down from its ledger. The ledger of run
+    /// `lease-ledger-ok` holds the lease's instance and an image only the
+    /// ledger knows of; the delete terminates the instance, deregisters the
+    /// image, closes both in the ledger and completes the op. Negative
+    /// control: for run `lease-ledger-refused`, whose image the endpoint
+    /// refuses to deregister, the op is not completed (it is requeued) and
+    /// the ledger records `teardown-failed` for the image, which stays open.
+    /// Vacuity guard: the image ids reach `DeregisterImage` only through the
+    /// ledger (the lease names the instance alone).
+    ///
+    /// Mocks: STS and EC2 are recording `MockServer`s (AWS has no local
+    /// mode); the database is the in-memory one, and the worker's drain, the
+    /// minted-session adapter, the ledger and the teardown are the
+    /// production code.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aws_worker_delete_tears_the_run_down_from_its_ledger() {
+        use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment};
+        use ah_cloud_vm::aws_ledger::{LedgerEvent, LedgerRecord, RunLedger};
+        use ah_cloud_vm::aws_session::{
+            AwsCredentialConfig, AwsCredentialSource, CredentialSelection, WebIdentityConfig,
+        };
+        use ah_cloud_vm::mock_http::{CannedResponse, Method, MockServer};
+        use ah_local_db::{
+            Database, EnqueueOp, IdentityTuple, IntendParams, LeaseStore, OpState, OperationsStore,
+            ServerNodeStore, ShardStore, shard_id_for,
+        };
+
+        const REFUSED_IMAGE: &str = "ami-0ledgerrefused";
+        let temp = tempfile::TempDir::new().unwrap();
+        let token_file = temp.path().join("oidc-token");
+        std::fs::write(&token_file, "worker-oidc-token").unwrap();
+        let sts = MockServer::start();
+        sts.route(Method::Post, "/", |req| {
+            let n = req.body.len();
+            CannedResponse::ok_xml(format!(
+                "<AssumeRoleWithWebIdentityResponse><AssumeRoleWithWebIdentityResult>\
+                 <Credentials><AccessKeyId>ASIALEDGER{n:010}</AccessKeyId>\
+                 <SecretAccessKey>ledger-session-secret</SecretAccessKey>\
+                 <SessionToken>ledger-session-token</SessionToken>\
+                 <Expiration>{}</Expiration></Credentials>\
+                 </AssumeRoleWithWebIdentityResult></AssumeRoleWithWebIdentityResponse>",
+                (chrono::Utc::now() + chrono::Duration::hours(1))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ))
+        });
+        let ec2 = MockServer::start();
+        ec2.route(Method::Post, "/", |req| {
+            let body = String::from_utf8_lossy(&req.body);
+            if body.contains("Action=TerminateInstances") {
+                CannedResponse::ok_xml("<TerminateInstancesResponse/>")
+            } else if body.contains("Action=DeregisterImage") {
+                if body.contains(REFUSED_IMAGE) {
+                    CannedResponse::err(503, "the endpoint refuses this image")
+                } else {
+                    CannedResponse::ok_xml("<DeregisterImageResponse/>")
+                }
+            } else {
+                // Every instance is gone once terminated.
+                CannedResponse::ok_xml(
+                    "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>",
+                )
+            }
+        });
+
+        // Each run's ledger, as its launch left it: the lease's instance and
+        // an image of it.
+        let ledger_dir = temp.path().join("ledger");
+        let runs = [
+            ("lease-ledger-ok", "i-0ledgerok", "ami-0ledgerok"),
+            ("lease-ledger-refused", "i-0ledgerrefused", REFUSED_IMAGE),
+        ];
+        for (run, instance, image) in runs {
+            RunLedger::new(&ledger_dir, run)
+                .append(&[
+                    LedgerRecord::created(
+                        run,
+                        "sess",
+                        "instance",
+                        instance,
+                        "us-east-1",
+                        "RunInstances",
+                        None,
+                    ),
+                    LedgerRecord::created(
+                        run,
+                        "sess",
+                        "image",
+                        image,
+                        "us-east-1",
+                        "CreateImage",
+                        Some(instance),
+                    ),
+                ])
+                .unwrap();
+        }
+
+        let (sts_url, ec2_url) = (sts.base_url.clone(), ec2.base_url.clone());
+        let adapter_ledger_dir = ledger_dir.clone();
+        let shared: Arc<dyn CloudOrchestrator> = tokio::task::spawn_blocking(move || {
+            crate::agent::cloud_vm_session_launcher::async_safe_cloud_orchestrator(
+                AwsEc2Orchestrator::from_session_credentials(
+                    AwsEnvironment {
+                        endpoint_sts: Some(sts_url),
+                        region: Some("us-east-1".to_string()),
+                        ..AwsEnvironment::default()
+                    },
+                    AwsEc2Config {
+                        endpoint_override: Some(ec2_url),
+                        credential: AwsCredentialConfig {
+                            selection: CredentialSelection::Session(
+                                AwsCredentialSource::WebIdentity,
+                            ),
+                            role_arn: Some(
+                                "arn:aws:iam::123456789012:role/ah-provisioner".to_string(),
+                            ),
+                            web_identity: WebIdentityConfig {
+                                token_file: Some(token_file),
+                                role_arn: None,
+                            },
+                            ..AwsCredentialConfig::default()
+                        },
+                        ledger_dir: Some(adapter_ledger_dir),
+                        ..AwsEc2Config::default()
+                    },
+                    None,
+                )
+                .expect("the shared adapter"),
+            )
+        })
+        .await
+        .expect("build the adapter");
+        let mut orchestrators: BTreeMap<String, Arc<dyn CloudOrchestrator>> = BTreeMap::new();
+        orchestrators.insert("aws-ec2".to_string(), shared);
+
+        let db = Database::open_in_memory().await.expect("in-memory db");
+        let pool = db.pool().clone();
+        ServerNodeStore::new(&pool).register("node-a", "v1", "internal").await.unwrap();
+        let shards = ShardStore::new(&pool);
+        let sid = shard_id_for("org-1", "session", "0");
+        shards.ensure("default", &sid, "org-1", "0").await.unwrap();
+        let epoch = shards.claim("default", &sid, "node-a", 3600).await.unwrap().epoch;
+        let store = LeaseStore::new(&pool);
+        let ops = OperationsStore::new(&pool);
+        for (run, instance, _) in runs {
+            store
+                .intend(&IntendParams {
+                    lease_id: run.to_string(),
+                    org_id: "tenant-1".to_string(),
+                    team_id: None,
+                    orchestrator: "aws-ec2".to_string(),
+                    lease_kind: LeaseKind::SessionInstance,
+                    session_id: Some(format!("session-{run}")),
+                    session_group_id: None,
+                    shard_id: Some(sid.clone()),
+                    region: None,
+                    attributes: None,
+                    expires_at: None,
+                })
+                .await
+                .unwrap();
+            store.record_substrate_id(run, Some(instance), None).await.unwrap();
+            ops.enqueue(&EnqueueOp {
+                identity: IdentityTuple::new("default", "org-1", &sid, epoch, format!("op-{run}")),
+                lease_id: Some(run.to_string()),
+                op_type: "delete".to_string(),
+                payload: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        super::drain_once(&pool, &orchestrators, "node-a", "deploy-test").await;
+
+        let sent = |action: &str, field: &str| -> Vec<String> {
+            ec2.captured()
+                .iter()
+                .map(|r| -> BTreeMap<String, String> {
+                    url::form_urlencoded::parse(&r.body).into_owned().collect()
+                })
+                .filter(|f| f.get("Action").map(String::as_str) == Some(action))
+                .filter_map(|f| f.get(field).cloned())
+                .collect()
+        };
+        let mut terminated = sent("TerminateInstances", "InstanceId.1");
+        terminated.sort();
+        assert_eq!(terminated, ["i-0ledgerok", "i-0ledgerrefused"]);
+        let mut deregistered = sent("DeregisterImage", "ImageId");
+        deregistered.sort();
+        assert_eq!(
+            deregistered,
+            ["ami-0ledgerok", REFUSED_IMAGE],
+            "the images reach DeregisterImage from the ledger alone"
+        );
+
+        // The clean run: completed, and nothing open in its ledger.
+        assert_eq!(
+            ops.state_of("op-lease-ledger-ok").await.unwrap(),
+            Some(OpState::Succeeded)
+        );
+        let ok = RunLedger::new(&ledger_dir, "lease-ledger-ok").read().unwrap();
+        assert!(ok.open().is_empty(), "{ok:#?}");
+        assert_eq!(ok.closed().count(), 2, "{ok:#?}");
+
+        // Negative control: the refused image keeps the op from completing
+        // and stays open, recorded as a failed teardown.
+        assert_ne!(
+            ops.state_of("op-lease-ledger-refused").await.unwrap(),
+            Some(OpState::Succeeded)
+        );
+        let refused = RunLedger::new(&ledger_dir, "lease-ledger-refused").read().unwrap();
+        let open: Vec<&str> = refused.open().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(open, [REFUSED_IMAGE], "{refused:#?}");
+        assert!(
+            refused
+                .records
+                .iter()
+                .any(|r| r.event == LedgerEvent::TeardownFailed && r.id == REFUSED_IMAGE),
+            "{refused:#?}"
         );
     }
 }

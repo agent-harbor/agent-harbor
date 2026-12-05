@@ -39,20 +39,24 @@
 //! and the **replacement** key and secret it creates, are all needles, and
 //! the IAM requests are scanned like the STS ones.
 //!
-//! **Not covered, because it does not exist yet:** the session ledger of
-//! AWC-AREQ5 (milestone AWP2). The session directory scanned here is where it
-//! will be written, and AWP2's ledger test must extend this scan with the
-//! ledger file; this test makes no claim about it.
+//! The run's resource **ledger** (AWC-AREQ5 L1, AWP2) is scanned too: the
+//! child's `AH_HOME` is inside the launch's tree, so the adapter writes the
+//! ledger at its documented default location
+//! (`<AH_HOME>/cloud/aws/ledger/<run>.jsonl`), and the scan must have read
+//! that file, which must exist and hold the launch's instance.
 //!
 //! Vacuity guard: the same scan, run over a tree, a request pair and an
 //! environment dump into which the secret is deliberately planted, finds it
-//! in every one. A second guard: the recorder child and the `aws` stub do
-//! record the environment they were given (shown by the profile launch).
+//! in every one, a ledger file included. A second guard: the recorder child
+//! and the `aws` stub do record the environment they were given (shown by
+//! the profile launch); a third: the ledger file exists, is non-empty, holds
+//! the launched instance, and is among the files the scan read.
 //! Negative control: a launch from a profile source (no vault credential)
 //! scans clean, and its `aws` child ran with a recorded, clean environment.
 //! Falsifying mutation (performed by hand, recorded in the milestone file):
 //! making the minter run `aws` with the key in its environment, in
-//! `aws_session.rs`, turns the scan red.
+//! `aws_session.rs`, turns the scan red; leaving the ledger out of the scan
+//! turns the third guard red.
 
 #![cfg(unix)]
 
@@ -68,6 +72,7 @@ use ah_cloud_bootstrap::{
     BootstrapPayload, CreatorCredential, EnrollmentDetails, EnrollmentMethod,
 };
 use ah_cloud_vm::aws::{AwsEc2Config, AwsEc2Orchestrator, AwsEnvironment, AwsLaunchOptions};
+use ah_cloud_vm::aws_ledger::{ledger_file_name, read_ledger};
 use ah_cloud_vm::aws_provisioner::{
     AwsProvisionerCredential, ProvisionerMaterial, ProvisionerMetadata, Secret,
     VaultProvisionerStore,
@@ -90,6 +95,14 @@ const KEY_ID: &str = "AKIAHARBORPROV2026XQ";
 const SECRET: &str = "HarborVaultSecretHalfDistinct0123456789Z";
 const VAULT_PASSPHRASE: &str = "awp1-isolation-vault-passphrase";
 const CHILD_ROOT: &str = "AWP1_LAUNCH_CHILD_ROOT";
+/// The run the child's launch is narrowed to.
+const RUN_ID: &str = "run-awp1-0001";
+
+/// The launch's ledger under its tree: the documented default location below
+/// the child's `AH_HOME` (`<root>/state`).
+fn ledger_path(root: &Path) -> PathBuf {
+    root.join("state/cloud/aws/ledger").join(ledger_file_name(RUN_ID))
+}
 
 fn needles() -> Vec<(&'static str, &'static str)> {
     vec![("access key id", KEY_ID), ("secret access key", SECRET)]
@@ -163,7 +176,7 @@ fn awp1_launch_child() {
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
 
-    let context = AwsSessionContext::new("run-awp1-0001", "sess-awp1-0001").unwrap();
+    let context = AwsSessionContext::new(RUN_ID, "sess-awp1-0001").unwrap();
     let mode = var("AWP1_MODE");
     let env = AwsEnvironment::from_process();
     let mut config = AwsEc2Config {
@@ -221,7 +234,7 @@ fn awp1_launch_child() {
     std::fs::write(
         root.join("session/launch.json"),
         serde_json::json!({
-            "vm_id": id, "run_id": "run-awp1-0001", "session_id": "sess-awp1-0001", "mode": mode,
+            "vm_id": id, "run_id": RUN_ID, "session_id": "sess-awp1-0001", "mode": mode,
         })
         .to_string(),
     )
@@ -382,6 +395,8 @@ while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < '{p}
         .env("AWS_ENDPOINT_URL_STS", sts.url())
         .env("AWS_ENDPOINT_URL_IAM", iam.url())
         .env("TMPDIR", root.join("tmp"))
+        // The state directory, so the ledger lands inside the scanned tree.
+        .env("AH_HOME", root.join("state"))
         .env("AWS_REGION", "us-east-1")
         .env("AWS_EC2_METADATA_DISABLED", "true")
         .reliable_output()
@@ -428,9 +443,10 @@ fn scan_blob(label: &str, bytes: &[u8], needles: &[(&str, &str)]) -> Vec<String>
     found
 }
 
-fn scan_tree(root: &Path, needles: &[(&str, &str)]) -> (usize, Vec<String>) {
+/// Scan every file under `root`; returns the files read and the findings.
+fn scan_tree(root: &Path, needles: &[(&str, &str)]) -> (Vec<PathBuf>, Vec<String>) {
     let mut found = Vec::new();
-    let mut files = 0;
+    let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
@@ -438,9 +454,9 @@ fn scan_tree(root: &Path, needles: &[(&str, &str)]) -> (usize, Vec<String>) {
             if path.is_dir() {
                 stack.push(path);
             } else {
-                files += 1;
                 let bytes = std::fs::read(&path).unwrap();
                 found.extend(scan_blob(&path.display().to_string(), &bytes, needles));
+                files.push(path);
             }
         }
     }
@@ -487,8 +503,9 @@ fn scan_iam_request(req: &CapturedRequest, needles: &[(&str, &str)]) -> Vec<Stri
     found
 }
 
-/// Everything the launch produced, scanned.
-fn scan_launch(l: &Launched, log: &TestLog) -> (usize, Vec<String>) {
+/// Everything the launch produced, scanned; returns the files read and the
+/// findings.
+fn scan_launch(l: &Launched, log: &TestLog) -> (Vec<PathBuf>, Vec<String>) {
     let mut needles = needles();
     // Every long-lived key the IAM endpoint issued during the launch (the
     // replacement of a rotation) is a needle too: id and secret.
@@ -523,10 +540,33 @@ fn scan_launch(l: &Launched, log: &TestLog) -> (usize, Vec<String>) {
         found.extend(scan_iam_request(&req, &needles));
     }
     log.line(format!(
-        "scanned {files} files, {} EC2 requests: {found:?}",
+        "scanned {} files, {} EC2 requests: {found:?}",
+        files.len(),
         ec2_requests.len()
     ));
     (files, found)
+}
+
+/// The third vacuity guard: the launch wrote its ledger where the contract
+/// says, it is non-empty and records the launched instance, and the scan read
+/// it.
+fn assert_ledger_scanned(root: &Path, scanned: &[PathBuf]) {
+    let ledger = ledger_path(root);
+    let contents = read_ledger(&ledger).expect("read the ledger");
+    assert!(
+        std::fs::metadata(&ledger).map(|m| m.len()).unwrap_or(0) > 0,
+        "the launch wrote its ledger at {}",
+        ledger.display()
+    );
+    assert!(
+        contents.created().any(|r| r.id == "i-0awp1launched" && r.run == RUN_ID),
+        "the ledger records the launched instance: {contents:?}"
+    );
+    assert!(
+        scanned.contains(&ledger),
+        "the scan read the ledger {}: {scanned:?}",
+        ledger.display()
+    );
 }
 
 fn count_aws_calls(root: &Path) -> usize {
@@ -561,9 +601,21 @@ fn aws_provisioner_secret_never_leaves_the_vault_and_minter() {
             format!("PATH=/bin\nAWS_SECRET_ACCESS_KEY={SECRET}\n"),
         )
         .unwrap();
+        // The ledger, at the place a launch writes it.
+        let planted_ledger = ledger_path(&plant);
+        std::fs::create_dir_all(planted_ledger.parent().unwrap()).unwrap();
+        std::fs::write(
+            &planted_ledger,
+            format!("{{\"v\":1,\"event\":\"created\",\"id\":\"{KEY_ID}\"}}\n"),
+        )
+        .unwrap();
         let (files, tree) = scan_tree(&plant, &needles);
-        assert_eq!(files, 2);
+        assert_eq!(files.len(), 3);
         assert!(tree.iter().any(|f| f.contains("launch.log")), "{tree:?}");
+        assert!(
+            tree.iter().any(|f| f.contains(&ledger_file_name(RUN_ID))),
+            "{tree:?}"
+        );
         assert!(
             tree.iter().any(|f| f.contains("aws-call-1.env")),
             "{tree:?}"
@@ -654,7 +706,11 @@ fn aws_provisioner_secret_never_leaves_the_vault_and_minter() {
         "no AWS secret variable was exported"
     );
     let (files, findings) = scan_launch(&vault_launch, &log);
-    assert!(files >= 6, "the scan covered the launch's files: {files}");
+    assert!(
+        files.len() >= 7,
+        "the scan covered the launch's files: {files:?}"
+    );
+    assert_ledger_scanned(&vault_root, &files);
     assert!(
         findings.is_empty(),
         "the long-lived key leaked: {findings:#?}"
@@ -706,7 +762,8 @@ fn aws_provisioner_secret_never_leaves_the_vault_and_minter() {
     );
     // The vault on disk holds only ciphertext, and the scan includes it.
     let (files, findings) = scan_launch(&rotating, &log);
-    assert!(files >= 6, "{files}");
+    assert!(files.len() >= 7, "{files:?}");
+    assert_ledger_scanned(&rotating_root, &files);
     assert!(
         findings.is_empty(),
         "a key leaked during rotation: {findings:#?}"
@@ -736,7 +793,8 @@ fn aws_provisioner_secret_never_leaves_the_vault_and_minter() {
         aws_env.contains("AWP1_MODE=profile"),
         "the stub recorded the child's environment"
     );
-    let (_, findings) = scan_launch(&profile_launch, &log);
+    let (files, findings) = scan_launch(&profile_launch, &log);
+    assert_ledger_scanned(&profile_root, &files);
     assert!(findings.is_empty(), "{findings:#?}");
     log.line("negative control: the profile launch scans clean");
 }
