@@ -128,12 +128,13 @@ same prompt to each, then compare.
   branch is provisioned on the server's own filesystem; remote branch provisioning
   is not built. What a remote session's workspace is provisioned on is the executor
   gateway's business.
-- **Only a hosted deployment with BYO executors enabled honours `--executor`, and
-  one that does not will not tell you.** The placement label is read behind a gate
-  that needs multi-tenant mode with the platform and BYO executors on. Anywhere else
-  — including a single-user `ah server start` or `ah webui` — the target is
-  accepted, validated, recorded on the task and then **ignored**: the session runs on
-  the server's machine with no warning. To know where a session went, read it back
+- **Only a server with BYO executors enabled honours `--executor`, and one without
+  them will not tell you.** The placement label is read when BYO executors are on
+  (`platform.byo_executor_enabled`, off by default): hosted multi-tenant placement,
+  or a single-user server placing on its enrolled executors. Anywhere else —
+  including a default `ah server start` or `ah webui` — the target is accepted,
+  validated, recorded on the task and then **ignored**: the session runs on the
+  server's machine with no warning. To know where a session went, read it back
   (`runtime` and `workspace.mountPath` on `GET /api/v1/sessions/{id}`). Tracked as
   Agent Harbor issue
   `2026-10-06-executor-placement-label-is-silently-ignored-outside-hosted-byo-deployments`.

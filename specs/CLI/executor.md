@@ -151,6 +151,10 @@ caller may not use before provisioning the branch. On a session launch the
 target rides the `agentHarbor.executorId` placement label, which hosted
 placement already reads, and which a single-user server with BYO executors
 reads too ([Self-Hosted-Fleet.md §3.4](../Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+A server that places no work on named executors (BYO executors disabled)
+refuses a launch that names one before the task exists, saying that this
+deployment does not place work on named executors. It never records the target
+and runs the session on its own machine.
 
 `ah agent start --requires <feature>[@<semver-req>]` (repeatable; also on the
 per-agent launchers) asks for any executor advertising the feature instead of

@@ -76,3 +76,24 @@
   a small blast radius, but it does change a route whose hosted cells need the
   PostgreSQL environment, which is why the M9 verification pass filed it rather
   than taking it.
+
+* Update, 2026-12-05: the precondition is narrower, and the refusal is specified
+
+  Added by the spec-review campaign 2026-11 (batch u012), from a
+  deep-think finding on =ah-lib/skills/agentic-development/Remote-Executors.md=
+  § "Limits" that an independent reader upheld in part.
+
+  Since this record was written, a single-user server with BYO executors
+  enabled places on a named executor or refuses
+  (=crates/ah-rest-server/src/hosted_placement.rs=
+  =single_user_places_on_enrolled_executor=, called from
+  =handlers::tasks::create_task=). The label is still dropped without a word
+  wherever =platform.byo_executor_enabled= is off, which is the default
+  (=crates/ah-rest-server/src/config.rs=: "Disabled by default"), so a
+  default =ah server start= or =ah webui= behaves as * Observed says.
+  Read at agent-harbor =69f3f2d870=; nothing was run.
+
+  =specs/CLI/executor.md= § "Using an executor as a target" now states the
+  expectation of this record: a server that places no work on named
+  executors refuses a launch that names one before the task exists. The
+  skill's § "Limits" now names the narrower precondition.
