@@ -4113,16 +4113,44 @@ pub const LIVE_USAGE_LOG_TARGET: &str = "ah::live_usage";
 const REMOTE_USAGE_DRAIN_IDLE: Duration = Duration::from_millis(1500);
 /// The longest that read lasts in all.
 const REMOTE_USAGE_DRAIN_MAX: Duration = Duration::from_secs(10);
+/// [`REMOTE_USAGE_DRAIN_IDLE`] while the hub's feed has delivered nothing
+/// yet and waits on the recorder's requests (LRC-AREQ1, "Reconnecting to the
+/// hub's stream"): told of the ending, the feed connects only now, and a
+/// hub that refuses it until the proxy's first post lands is asked again
+/// 2 s later ([`crate::live_usage_feed::LocalRequests::ending`]). A short
+/// session's records then still reach the recording.
+const REMOTE_USAGE_FIRST_DRAIN_IDLE: Duration = Duration::from_secs(5);
+
+/// How long the recorder's drain waits for the hub's feed to be quiet:
+/// longer while a feed that waits on the recorder's requests has delivered
+/// nothing yet ([`REMOTE_USAGE_FIRST_DRAIN_IDLE`]).
+fn remote_usage_drain_idle(waits_on_requests: bool, delivered: bool) -> Duration {
+    if waits_on_requests && !delivered {
+        REMOTE_USAGE_FIRST_DRAIN_IDLE
+    } else {
+        REMOTE_USAGE_DRAIN_IDLE
+    }
+}
 
 /// Read the hub's feed of the remote proxy's usage records for `session_id`
 /// into a channel the recorder's loop takes them from (LRC-AREQ1); `None`
 /// when the launcher gave no feed or the session has no id.
+///
+/// With `requests`, the recorder signals each request it sees itself (the
+/// agent's transcript, the device's capture), and the feed asks a hub that
+/// does not serve the session again only then, or after a long ceiling
+/// (LRC-AREQ1, "Reconnecting to the hub's stream"). Without, it asks on a
+/// growing backoff.
 fn spawn_remote_usage_feed(
     feed: Option<&crate::live_usage_feed::RemoteUsageFeed>,
     session_id: Option<&str>,
+    requests: Option<crate::live_usage_feed::LocalRequests>,
 ) -> Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>> {
     let (feed, session_id) = (feed?, session_id?);
-    let mut records = feed.0.records(session_id.to_string());
+    let mut records = match requests {
+        Some(requests) => feed.0.records_on_requests(session_id.to_string(), requests),
+        None => feed.0.records(session_id.to_string()),
+    };
     let (tx, rx) = mpsc::channel(1024);
     tokio::spawn(async move {
         use futures::StreamExt as _;
@@ -4157,7 +4185,9 @@ enum PassthroughUsageInput {
 /// Once the recorder signals `stop` (the agent exited), it takes what the
 /// producers still send until they close and, at the same time, the remote
 /// proxy's last records until the hub's feed is quiet for
-/// [`REMOTE_USAGE_DRAIN_IDLE`], within [`REMOTE_USAGE_DRAIN_MAX`] of the stop
+/// [`REMOTE_USAGE_DRAIN_IDLE`] (longer before its first record when it waits
+/// on `local_requests`, which are told of the ending so that it asks the hub
+/// now), within [`REMOTE_USAGE_DRAIN_MAX`] of the stop
 /// in all, then passes on the
 /// transcript records no proxy reported. The recorder waits for `feed` to
 /// close for longer than that (its coordinated drain), so the last records
@@ -4168,8 +4198,14 @@ async fn run_passthrough_usage_feed(
     feed: PassthroughFeed,
     sink: Option<mpsc::Sender<SessionEvent>>,
     stop: Arc<AtomicBool>,
+    local_requests: Option<crate::live_usage_feed::LocalRequests>,
 ) {
     let mut usage = crate::live_usage_feed::LiveUsageFeed::new();
+    let request_seen = || {
+        if let Some(requests) = &local_requests {
+            requests.seen();
+        }
+    };
     let pass_on = |event: SessionEvent| {
         let feed = feed.clone();
         let sink = sink.clone();
@@ -4183,6 +4219,8 @@ async fn run_passthrough_usage_feed(
         }
     };
     let mut inputs_open = true;
+    // Whether the hub's feed delivered a record (the drain's idle wait).
+    let mut remote_delivered = false;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // While the session runs.
@@ -4190,11 +4228,13 @@ async fn run_passthrough_usage_feed(
         tokio::select! {
             input = inputs.recv(), if inputs_open => match input {
                 Some(PassthroughUsageInput::Proxy(record)) => {
+                    request_seen();
                     if let Some(event) = usage.offer_proxy(record) {
                         pass_on(event).await;
                     }
                 }
                 Some(PassthroughUsageInput::Transcript(record)) => {
+                    request_seen();
                     usage.offer_transcript(record, std::time::Instant::now());
                 }
                 None => inputs_open = false,
@@ -4206,6 +4246,7 @@ async fn run_passthrough_usage_feed(
                 }
             } => match record {
                 Some(record) => {
+                    remote_delivered = true;
                     if let Some(event) = usage.offer_proxy(record) {
                         pass_on(event).await;
                     }
@@ -4221,12 +4262,18 @@ async fn run_passthrough_usage_feed(
     }
     // The agent exited: the producers' last records and the hub's, read
     // together, until the producers closed and the hub's feed has been quiet
-    // for `REMOTE_USAGE_DRAIN_IDLE`, within `REMOTE_USAGE_DRAIN_MAX`.
+    // for `REMOTE_USAGE_DRAIN_IDLE` (`REMOTE_USAGE_FIRST_DRAIN_IDLE` while a
+    // feed that waits on requests has delivered nothing), within
+    // `REMOTE_USAGE_DRAIN_MAX`. A feed waiting on requests asks the hub now.
+    if let Some(requests) = &local_requests {
+        requests.ending();
+    }
     let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
     let mut remote_quiet_since = tokio::time::Instant::now();
     loop {
         let now = tokio::time::Instant::now();
-        let remote_quiet_until = remote_quiet_since + REMOTE_USAGE_DRAIN_IDLE;
+        let remote_quiet_until = remote_quiet_since
+            + remote_usage_drain_idle(local_requests.is_some(), remote_delivered);
         if now >= deadline || (!inputs_open && (remote.is_none() || now >= remote_quiet_until)) {
             break;
         }
@@ -4256,6 +4303,7 @@ async fn run_passthrough_usage_feed(
             } => match record {
                 Some(record) => {
                     remote_quiet_since = tokio::time::Instant::now();
+                    remote_delivered = true;
                     if let Some(event) = usage.offer_proxy(record) {
                         pass_on(event).await;
                     }
@@ -9785,19 +9833,28 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // proxy's as the hub forwards them, and the agent's transcript's (the
     // fallback).
     let (usage_input_tx, usage_input_rx) = mpsc::unbounded_channel::<PassthroughUsageInput>();
+    // The transcript fallback reads Claude Code's `message.usage`.
+    let transcript_usage = matches!(
+        recorder_watcher_agent_type,
+        Some(ah_core::AgentType::ClaudeCode)
+    );
+    // Each usage record the recorder sees itself tells the hub's feed of a
+    // request; only an agent whose transcript is read has such records in a
+    // remote launch, so only it waits on them.
+    let local_requests = transcript_usage.then(crate::live_usage_feed::LocalRequests::new);
     let usage_feed_task = tokio::spawn(run_passthrough_usage_feed(
         usage_input_rx,
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref()),
+        spawn_remote_usage_feed(
+            args.remote_usage.as_ref(),
+            args.session_id.as_deref(),
+            local_requests.clone(),
+        ),
         feed_tx.clone(),
         event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
         session_watcher_stop.clone(),
+        local_requests,
     ));
-    // The transcript fallback reads Claude Code's `message.usage`.
-    let transcript_usage_tx = matches!(
-        recorder_watcher_agent_type,
-        Some(ah_core::AgentType::ClaudeCode)
-    )
-    .then(|| usage_input_tx.clone());
+    let transcript_usage_tx = transcript_usage.then(|| usage_input_tx.clone());
     let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
         tokio::spawn(forward_captured_llm_requests(
             socket,
@@ -13714,8 +13771,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // agent's transcript is the fallback.
     let mut usage_feed = crate::live_usage_feed::LiveUsageFeed::new();
     let usage_session_id = args.session_id.clone();
-    let mut remote_usage_rx =
-        spawn_remote_usage_feed(args.remote_usage.as_ref(), args.session_id.as_deref());
+    // Each transcript record tells the hub's feed of a request (see
+    // `spawn_remote_usage_feed`).
+    let local_requests = transcript_usage_agent.then(crate::live_usage_feed::LocalRequests::new);
+    let mut remote_usage_rx = spawn_remote_usage_feed(
+        args.remote_usage.as_ref(),
+        args.session_id.as_deref(),
+        local_requests.clone(),
+    );
+    // Whether the hub's feed delivered a record (the drain's idle wait).
+    let mut remote_usage_delivered = false;
     let mut usage_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut llm_request_events_written: usize = 0;
@@ -14758,6 +14823,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     } => {
                         match remote_usage {
                             Some(record) => {
+                                remote_usage_delivered = true;
                                 if let Some(event) = usage_feed.offer_proxy(record) {
                                     write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
                                 }
@@ -14809,6 +14875,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 if let Some(record) =
                                     transcript_usage_record(&ev, usage_session_id.as_deref())
                                 {
+                                    if let Some(requests) = &local_requests {
+                                        requests.seen();
+                                    }
                                     usage_feed.offer_transcript(record, std::time::Instant::now());
                                 }
                             }
@@ -16156,16 +16225,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     .await;
     // LRC-AREQ1: the remote proxy's last records may still be on their way
     // through the hub; take them until the feed is quiet, then count the
-    // transcript records no proxy reported.
+    // transcript records no proxy reported. A feed that waits on the
+    // recorder's requests asks the hub now, and is given longer before its
+    // first record (`REMOTE_USAGE_FIRST_DRAIN_IDLE`).
     if let Some(mut rx) = remote_usage_rx.take() {
+        if let Some(requests) = &local_requests {
+            requests.ending();
+        }
         let deadline = tokio::time::Instant::now() + REMOTE_USAGE_DRAIN_MAX;
         while let Ok(Some(record)) = tokio::time::timeout(
-            REMOTE_USAGE_DRAIN_IDLE
+            remote_usage_drain_idle(local_requests.is_some(), remote_usage_delivered)
                 .min(deadline.saturating_duration_since(tokio::time::Instant::now())),
             rx.recv(),
         )
         .await
         {
+            remote_usage_delivered = true;
             if let Some(event) = usage_feed.offer_proxy(record) {
                 write_usage_record(&session, &mut daemon_client, &event, &mut agent_event_idx);
             }
