@@ -37,6 +37,9 @@ Electron 44 version, and the decision of 2026-11-24 that a `fleet-sign/<sha>`
 tag also starts the signing workflow; it amends PKG-AREQ5 and PKG-AREQ7. PKG-AREQ10 records the
 operator's decisions of 2026-11-20 and 2026-11-21 that Agent Harbor is one
 package, carrying the CLI core and the Electron app, on every platform.
+PKG-AREQ11 records the Sensitive-Data-Sources owner's decision of 2026-11-25 to
+keep Electron's `RunAsNode` fuse off, and the separately signed Node.js runtime
+the macOS app bundles instead; it amends PKG-AREQ5 and PKG-AREQ7.
 
 ### Source
 
@@ -97,6 +100,14 @@ present.
 [`nix/macos-app.nix`](../nix/macos-app.nix) take (Evidence below; `ah review` on
 a Mac with only this app is not yet observed, and the full Nix app build is not
 verified). It reaches users with the next release.
+
+**Amended by [PKG-AREQ11](#pkg-areq11-the-macos-app-runs-nodejs-programs-on-a-bundled-separately-signed-nodejs-runtime-that-the-key-custody-service-does-not-trust-statusproposed) (proposed 2026-12-05):**
+the shipped app's Electron cannot run as Node.js. Its `RunAsNode` fuse is off
+([Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)), so Electron ignores `ELECTRON_RUN_AS_NODE`. The evidence below came from
+a bundle assembled without the fuses (`scripts/assemble-macos-app.py` does not
+flip them); the DMG's app never passed the probe. The workflows run on the app's
+bundled Node.js runtime instead, which meets this requirement's `require(esm)`
+condition. The Electron pin stays, for the app itself (PKG-AREQ7).
 Operator decision of 2026-11-17, settling the choice in issue
 `2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node`
 (resolved by this pin, and removed).
@@ -282,8 +293,9 @@ the user could use it. _Observed by:_ on a fleet Mac after a pin `home-switch`,
 `codesign -dvvv "/Applications/Agent Harbor.app"` naming the team's
 Developer ID and the source revision of the pin
 (`AgentHarborSourceRevision`), `spctl --assess --type execute` and
-`xcrun stapler validate` accepting it, `ELECTRON_RUN_AS_NODE=1` with the app's
-executable printing the Node.js of the Electron 44 release the app pins
+`xcrun stapler validate` accepting it, the app's Electron framework
+(`Electron Framework.framework/Resources/Info.plist`, `CFBundleVersion`) naming
+the Electron 44 release the app pins
 (44.10.2 in the decision of 2026-11-21; the fork's current 44.x, 44.11.3 on
 2026-11-22, after the amendment), and a notification the app posts showing
 in Notification Center.
@@ -409,9 +421,11 @@ he changed them. They settle what the four points above left open.
 9. **The bundled AI agents are components (A5).** "Every component the DMG
    ships" includes the agents the DMG bundles in `Contents/Resources/cli/`:
    `codex`, `codex-code-mode-host`, `codex-acp` and `claude-code-acp` with
-   the `claude-code-acp-runtime/` it runs (K1 (a), "Bundled AI agents"). The
+   the `claude-code-acp-runtime/` it runs and the `node-runtime/` that runs
+   it (K1 (b), "Bundled AI agents"). The
    fleet bundle stages them as `just build-ai-agents-darwin` does for the
-   DMG, signs the bundled Claude Code with its own entitlements and runs
+   DMG, signs the bundled Claude Code and the Node.js runtime with their own
+   entitlements and runs
    `scripts/check-macos-claude-code-acp.sh` on the signed app. This is A5's option (a), not its option (b), an exception that the
    fleet gets them from `ah-agents`; confirmed by Zahary Karadjov on
    2026-11-23 (relayed by voice-mgr, `bpp-answers-2026-11-23.md` Part 3):
@@ -927,6 +941,48 @@ became "the MSI"; Windows ships one installer. -->
 CLI-only artifacts that are not packages, and the sentence "Server-role images
 are not end-user channels and are not counted by PKG-AREQ1." was added, on the
 operator's ruling, bpp-answers-2026-11-29-si.md SI14. -->
+
+### PKG-AREQ11: The macOS app runs Node.js programs on a bundled, separately signed Node.js runtime that the key-custody service does not trust `[status:proposed]`
+
+☐ Proposed 2026-12-05, pending operator approval (BPP-M5).
+
+The macOS app (the DMG and the fleet bundle) carries a Node.js runtime of its
+own, `Contents/Resources/cli/node-runtime/bin/node`, and runs its Node.js
+programs on it: the bundled `claude-code-acp` adapter, and the ah-lib workflows
+that the automatic Node.js choice runs for `ah review`, `ah exec` and `ah ask`.
+It never runs its Electron executable as Node.js, and the Electron app keeps
+its `RunAsNode` fuse off on every platform. The runtime:
+
+1. is the official Node.js release for `darwin-arm64` from nodejs.org, at a
+   pinned Node.js 24 LTS version whose SHA-256 the staging checks, so it has no
+   `/nix/store` reference and needs nothing outside the bundle;
+2. is signed with the team's Developer ID and the hardened runtime, with its
+   own entitlements file ([Entitlements](#entitlements)), under the signing
+   identifier `com.agentharbor.AgentHarbor.node-runtime`;
+3. carries no entitlement that reaches the sensitive store: no
+   `keychain-access-groups`, no `application-groups`, and nothing of the host
+   app's set beyond what V8 needs;
+4. is not a client the key-custody service accepts. The service's peer
+   verification ([Sensitive-Store-Key-Custody.md § Tier 1, "Client hardening"](Sensitive-Store-Key-Custody.md#tier-1-no-kernel-code)) checks the designated requirement, not the team id
+   alone, and none of the requirements it accepts matches this identifier.
+
+_Why:_ the Sensitive-Data-Sources owner's decision of 2026-11-25. The Client
+hardening of Sensitive-Store-Key-Custody.md requires `RunAsNode` off: with it
+on, any same-user process could run arbitrary code as the Developer-ID-signed
+app, with its entitlements, and read the store's keys. The owner rejected
+re-enabling it and adopted this runtime, on the condition of items 3 and 4:
+the thing that runs arbitrary JavaScript must not be the thing the service
+trusts. K1 (a), the app's executable as Node.js, cannot work while the fuse is
+off; every release dry run since 2026-11-24 fails "Check bundled
+claude-code-acp (app)".
+_Observed by:_ `scripts/check-macos-claude-code-acp.sh` on the signed app (the
+app's fuse off, the runtime's identifier and entitlements, and the adapter
+running on it); `codesign -d --entitlements :-` on the runtime listing only the
+two V8 entitlements; the automatic Node.js choice selecting the bundled runtime
+on a Mac with no `node` on `PATH`; and, once the key-custody service exists, the
+service refusing a connection from the runtime.
+
+The runtime adds roughly 100 MB to the app (to be measured in BPP-M5).
 
 ## Public Release Channels
 
@@ -2482,26 +2538,32 @@ host bundle that contains the FSKit system extension and the `ah` CLI binary as 
 resources. A separate native SwiftUI application (`AgentHarbor.app`) exists in the
 repository as a development playground but is **not** shipped to end users.
 
-Code that runs the installed Electron app (for example `ah ask`, which uses its
-binary as a Node.js runtime) looks for it by electron-builder's `productName`,
-`Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
-app's name, whose executable is not Electron.
+Code that needs a Node.js runtime from the installed app (for example `ah ask`,
+and the ah-lib loop driver behind `ah review` and `ah exec`) uses the app's
+bundled runtime, `Agent Harbor.app/Contents/Resources/cli/node-runtime/bin/node`
+([PKG-AREQ11](#pkg-areq11-the-macos-app-runs-nodejs-programs-on-a-bundled-separately-signed-nodejs-runtime-that-the-key-custody-service-does-not-trust-statusproposed)).
+It finds the app by electron-builder's `productName`, never under the SwiftUI
+app's name. It never runs the app's Electron executable as Node.js: the shipped
+app's `RunAsNode` fuse is off, so Electron ignores `ELECTRON_RUN_AS_NODE` and would
+open the GUI instead.
 
-Finding the app is not enough to run the ah-lib loop driver with it. The
-driver compiles to CommonJS and `require()`s the ESM-only
+The ah-lib loop driver compiles to CommonJS and `require()`s the ESM-only
 `@agent-harbor/sdk`, `@agent-harbor/workflow-sdk` and
 `@agent-harbor/milestones-file`, which needs a runtime with `require(esm)`
 (Node.js 20.19, 22.12, 23 or newer). The automatic interpreter choice
 (`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
-therefore runs each runtime it finds, Electron first and then `node` on
-`PATH`, with a probe that reads Node.js's `process.features.require_module`,
-and takes the first that reports it. The app pins Electron 41.10.7, which
-embeds Node.js 24.18 and reports it, so the app's own runtime runs the
-workflows and no system Node.js is needed
+therefore runs each runtime it finds, the app's bundled runtime first and then
+`node` on `PATH`, with a probe that reads Node.js's
+`process.features.require_module`, and takes the first that reports it. The
+bundled runtime is Node.js 24, so a Mac with only the app installed runs the
+workflows on it
 ([PKG-AREQ5](#pkg-areq5-the-shipped-macos-app-runs-on-electron-35-or-newer-so-it-can-run-the-workflows-itself-statusapproved)).
-An app built before that pin (Electron 33.4.11, Node.js 20.18, as in release
-0.6.17) fails the probe and is skipped; `node` on `PATH` is then used. The lookup takes the first install location that holds the app, so an old
-app in `/Applications` is skipped even when a newer one is in `~/Applications`.
+An app that predates the runtime is skipped, and `node` on `PATH` is used. The
+lookup takes the first install location that holds the app, so an old app in
+`/Applications` is skipped even when a newer one is in `~/Applications`. On
+Linux and Windows the packaged app bundles no Node.js runtime and its Electron's
+`RunAsNode` fuse is off too, so the choice there is `node` on `PATH` (the
+packages' `nodejs` dependency).
 Before the probe existed, finding the app (since the lookup used its real
 name) made every `ah review` and `ah exec` workflow on a Mac with the app
 installed fail with `ERR_REQUIRE_ESM` before any agent started.
@@ -2529,11 +2591,13 @@ Agent Harbor.app/                    # Electron app bundle (one per architecture
         codex                        # AI coding agent (upstream's executable, not the Nix wrapper; see below)
         codex-code-mode-host         # Code Mode host codex spawns from beside itself
         codex-acp                    # AI coding agent (ACP variant)
-        claude-code-acp              # /bin/sh launcher: the app's executable runs the adapter as Node.js (see below)
+        claude-code-acp              # /bin/sh launcher: the bundled Node.js runtime runs the adapter (see below)
         claude-code-acp-runtime/
-          launch.mjs                 # Bootstrap: removes ELECTRON_RUN_AS_NODE, imports the adapter
           package/                   # The claude-agent-acp npm tree (dist/, node_modules/)
           claude                     # The pinned Claude Code (claude-code-default) the adapter runs
+        node-runtime/                # Separately signed Node.js, outside the key-custody trust (PKG-AREQ11)
+          bin/node                   # Official Node.js 24 LTS for darwin-arm64, pinned by SHA-256
+          LICENSE                    # Node.js's license, shipped with its binary
         activate-system-extension    # FSKit extension activator utility
       sandbox-tools/                 # Non-SIP GNU tools (see Sandbox Tools Rationale)
         bin/
@@ -2562,27 +2626,23 @@ rewrites or refuses.
 
 `claude-code-acp` (the `claude-agent-acp` adapter) is a Node.js program, and
 in the Nix output it is two shell wrappers around the store's Node.js, the
-store's JS tree and the store's `claude`. The app ships no Node.js of its own
-but Electron's, so the bundle runs the adapter with the app's own executable
-as Node.js (operator decision K1 (a), Zahary Karadjov, 2026-11-23; the
-alternatives were a single-file executable or not bundling it). The staging
+store's JS tree and the store's `claude`. The bundle runs it on the app's
+bundled Node.js runtime, `cli/node-runtime/bin/node`
+([PKG-AREQ11](#pkg-areq11-the-macos-app-runs-nodejs-programs-on-a-bundled-separately-signed-nodejs-runtime-that-the-key-custody-service-does-not-trust-statusproposed)). This is K1 (b), proposed 2026-12-05. It replaces the
+operator's decision K1 (a) of 2026-11-23, which ran the adapter on the app's own
+executable as Node.js; that cannot work while the app's `RunAsNode` fuse is off,
+and the Sensitive-Data-Sources owner kept it off on 2026-11-25. The staging
 script writes:
 
 - `cli/claude-code-acp`, a `/bin/sh` launcher. It derives every path from its
-  own location (following symlinks), finds the app's executable as
-  `Contents/MacOS/<CFBundleExecutable>` and execs it on
-  `claude-code-acp-runtime/launch.mjs` with
-  [`ELECTRON_RUN_AS_NODE=1`](https://www.electronjs.org/docs/latest/api/environment-variables#electron_run_as_node).
+  own location (following symlinks) and execs `node-runtime/bin/node` on the
+  adapter's entry point in `claude-code-acp-runtime/package/`.
   It sets `CLAUDE_CODE_EXECUTABLE` to the bundled `claude`, overriding the
   caller's as the Nix wrapper's `--set` does, and `DISABLE_AUTOUPDATER=1` and
   `DISABLE_INSTALLATION_CHECKS=1`, as the Nix package of the pinned Claude
-  Code does. Outside an app bundle it exits 127 and says so.
-- `cli/claude-code-acp-runtime/launch.mjs`, which deletes
-  `ELECTRON_RUN_AS_NODE` from the environment and imports the adapter.
-  Electron reads the variable only at start-up; without the deletion,
-  everything the adapter starts (Claude Code, and the commands Claude Code
-  runs) would inherit it, and an Electron application started from such a
-  command would run as Node.js instead of opening.
+  Code does. Outside an app bundle it exits 127 and says so. There is no
+  bootstrap script: the runtime is plain Node.js, so nothing the adapter starts
+  inherits an `ELECTRON_RUN_AS_NODE`.
 - `cli/claude-code-acp-runtime/package/`, the adapter's npm package copied
   from the Nix output, without `node_modules/.bin` and without the Claude
   Agent SDK's per-platform native Claude Code (an optional dependency, about
@@ -2597,22 +2657,22 @@ script writes:
   check). It is signed with its own entitlements
   ([Entitlements](#entitlements)).
 
-The main executable runs as Node.js under the hardened runtime with the host
-app's entitlements: V8 needs only `allow-jit` and
-`allow-unsigned-executable-memory`, which the host app already has, and the
-adapter loads no native module. The adapter's `_meta.terminal-auth` login
-methods name `process.execPath`, which is the app's executable; started
-without `ELECTRON_RUN_AS_NODE` it opens the app instead. Agent Harbor does not
-run those methods (it selects a credential headlessly), so this matters only
-to another ACP client pointed at the bundled launcher.
+The runtime runs under the hardened runtime with its own entitlements
+([Entitlements](#entitlements)), and the adapter loads no native module. The
+adapter's `_meta.terminal-auth` login methods name `process.execPath`, which is
+now the bundled runtime. Agent Harbor does not run those methods (it selects a
+credential headlessly), so this matters only to another ACP client pointed at
+the bundled launcher.
 
 <!-- K1-A1 (this "Bundled AI agents" text for claude-code-acp and the
 claude-code-acp-runtime/ entries of the layout tree above: the pinned
 claude-code-default instead of the SDK's own Claude Code, the launcher's
 variables, the ELECTRON_RUN_AS_NODE bootstrap and the terminal-auth limit):
-Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2).
+K1 (b), proposed 2026-12-05, replaces its ELECTRON_RUN_AS_NODE launcher and
+bootstrap with the bundled Node.js runtime. -->
 
-**Open conflict, awaiting an operator decision (2026-11-24):** the DMG's app
+**Why K1 (a) was replaced (2026-11-24 to 2026-11-25):** the DMG's app
 cannot run the launcher. electron-builder's `afterPack` flips the hardened
 Electron fuses on every platform (`electron-app/build-resources/fuses.config.cjs`),
 and they disable `RunAsNode`, as
@@ -2620,12 +2680,16 @@ and they disable `RunAsNode`, as
 requires. With that fuse disabled Electron ignores `ELECTRON_RUN_AS_NODE`, so the
 launcher starts the GUI app instead of Node.js. Release dry runs 45320467851 and
 45414257822 show this: the process was killed (SIGKILL) after 5 s with no output.
-K1 (a) and the Client hardening requirement cannot both hold. See
+K1 (a) and the Client hardening requirement cannot both hold, and the
+Sensitive-Data-Sources owner kept the fuse off (2026-11-25), so K1 (b) replaces
+K1 (a). See
 `issues/2026-11-24-the-signed-macos-apps-bundled-claude-code-acp-is-killed-with-sigkill-when-the-release-check-starts-it.org`.
 
 `scripts/check-macos-claude-code-acp.sh` checks a signed app under `env -i`.
-First it reads the app's Electron fuse wire, and it fails at once, naming the
-fuse, when `RunAsNode` is disabled. Then
+First it checks what PKG-AREQ11 requires of the app: its Electron fuse wire has
+`RunAsNode` off, `node-runtime/bin/node` is signed with the identifier
+`com.agentharbor.AgentHarbor.node-runtime` and exactly the entitlements of its
+file, and it prints the pinned Node.js version. Then
 `claude-code-acp --version` prints the bundled adapter's version,
 `claude-code-acp --cli --help` reaches Claude Code through the adapter, and the
 bundled `claude --version` reports `claude-code-default`. Each command is
@@ -5100,6 +5164,24 @@ the set Anthropic signs it with (read from the darwin-arm64 Claude Code
 
 <!-- K1-A2 (the "Bundled Claude Code" entitlements file and table):
 Approved 2026-11-25 by Zahary Karadjov (bpp-answers-2026-11-25.md Part 2). -->
+
+**Bundled Node.js runtime** (`electron-app/build-resources/entitlements.mac.node-runtime.plist`,
+scoped to `Contents/Resources/cli/node-runtime/bin/node`, signing identifier
+`com.agentharbor.AgentHarbor.node-runtime`;
+[PKG-AREQ11](#pkg-areq11-the-macos-app-runs-nodejs-programs-on-a-bundled-separately-signed-nodejs-runtime-that-the-key-custody-service-does-not-trust-statusproposed)). Signing the app replaces the
+Node.js project's signature on that executable. It gets only what V8 needs:
+
+| Entitlement                                              | Purpose                |
+| -------------------------------------------------------- | ---------------------- |
+| `com.apple.security.cs.allow-jit`                        | V8's JIT               |
+| `com.apple.security.cs.allow-unsigned-executable-memory` | V8's executable memory |
+
+It carries none of the host app's other entitlements: no
+`keychain-access-groups`, no `application-groups`, no FSKit or
+system-extension entitlement and no provisioning profile. Library validation
+stays on, so a native addon that our team did not sign cannot load into it;
+the adapter loads none, and BPP-M5 checks the workflows' dependencies for
+native addons before this set is final.
 
 The `system-extension.install` entitlement is **restricted** — it requires explicit
 approval from Apple before it can be included in a Developer ID provisioning profile.
