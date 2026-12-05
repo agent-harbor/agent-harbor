@@ -725,6 +725,16 @@ exposed on purpose, and its operator puts authentication and TLS in front of
 it. The module's VM test asserts that no listener of the stack is bound to a
 non-loopback address in the default configuration.
 
+The module's dashboards and alert rules read the hub's request families,
+`ah_hub_http_requests_total{method,route,status_class}` and
+`ah_hub_http_request_duration_seconds` (`crates/ah-rest-server/src/perf.rs`).
+Every query aggregates explicitly; a legend never stands in for it. A ratio
+sums its numerator and its denominator over the same labels
+(`sum(rate(ah_hub_http_requests_total{status_class="5xx"}[5m])) / sum(rate(ah_hub_http_requests_total[5m]))`),
+so over no traffic it returns no series and its alert does not fire. A quantile
+sums its buckets by `le` before `histogram_quantile`. The VM test evaluates the
+error-rate rule over one `5xx` response in 1000 and asserts 0.001.
+
 ## Security Considerations
 
 ### Single-User Mode
