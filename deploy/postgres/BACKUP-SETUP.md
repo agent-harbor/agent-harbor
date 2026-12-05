@@ -396,10 +396,10 @@ Create a cron job on the host:
 crontab -e
 
 # Add daily backup at 2 AM
-0 2 * * * cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 2 * * * cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 
 # Add weekly tenant backup on Sunday at 3 AM
-0 3 * * 0 cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 3 * * 0 cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 ```
 
 Or use systemd timers:
@@ -413,17 +413,22 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/path/to/agent-harbor/fleets/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
+ExecStart=/path/to/agent-harbor/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
 User=postgres
 Environment="PGHOST=localhost"
 Environment="PGPORT=5432"
 Environment="PGDATABASE=agent_harbor"
-Environment="PGUSER=agent_harbor"
-Environment="PGPASSWORD=agent_harbor_dev"
-Environment="AWS_S3_BUCKET=s3://agent-harbor-backups"
+# PGUSER=backup_user, PGPASSWORD, AWS_S3_BUCKET and the backup writer's
+# AWS identity (AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+EnvironmentFile=/etc/agent-harbor/postgres-backup.env
 StandardOutput=journal
 StandardError=journal
 EOF
+
+# The credentials file is readable by root only; systemd reads it before
+# dropping to User=. Create backup_user as step 3 of the Kubernetes setup does.
+sudo install -d -m 0755 /etc/agent-harbor
+sudo install -m 0600 -o root -g root /dev/null /etc/agent-harbor/postgres-backup.env
 
 # Create timer
 sudo tee /etc/systemd/system/postgres-backup.timer <<EOF
