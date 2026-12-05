@@ -6680,6 +6680,20 @@ recording (§ Durable Persistence and Lifecycle Preservation), and it decides wh
 accounts may take the session over when its account pin breaks (§ Session-to-Account
 Affinity and Persistence).
 
+What the record holds, and how it grows (☐ precision proposed, approval pending: FM2 Spec
+Changes record 23). The workspace facts, the repositories the workspace includes and whether
+the session's view is a subset of it, are recorded beside the exposure set, not in it. A
+repository the workspace includes and the view parks never entered the session's context,
+so it does not narrow which accounts may take the session over; this keeps item 3's
+manifest-only triage, whose Manager has an empty $\text{HistoryExposedRepos}$. The
+repository part of the exposure set is $\text{GovernedRepos}(S)$ as defined below, and the
+rest is every governing data source. The facts are recorded whether or not any policy layer
+restricts the workspace. A forked, resumed or seeded session records the workspace facts of
+its own launch and inherits its parent's exposure set. Every writer of the record merges
+into what it holds: a resource is only ever added, and the allow-lists derived from the
+set are only ever narrowed, so no later write (a launch's re-bind, a projection, a fork's
+inheritance) can drop an exposed resource or widen the accounts the set admits.
+
 1. **Per-repository effective policy**: For each repository $r \in \text{GovernedRepos}(S)$,
    intersect the trusted routing rule match (if any), trusted workspace/DB metadata, and in-tree
    `[repo.llm-policy]` (`SecurityCriticalKey` monotonic narrowing). An omitted `allowed-providers`
