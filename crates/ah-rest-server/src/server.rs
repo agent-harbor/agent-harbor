@@ -1520,6 +1520,14 @@ impl Server {
                 post(handlers::voice_engine_calls::hang_up_call),
             )
             .route(
+                "/voice/calls/:call_id/verdicts",
+                get(handlers::voice_engine_calls::list_verdicts),
+            )
+            .route(
+                "/voice/calls/:call_id/verdicts/:n",
+                post(handlers::voice_engine_calls::answer_verdict),
+            )
+            .route(
                 "/manager/context-snapshot",
                 get(handlers::voice::get_manager_context_snapshot),
             )

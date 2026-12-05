@@ -12,6 +12,11 @@
 //!   only `ping`/`pong` and `player_stats`. Closing it ends the call
 //!   (`client_closed`).
 //! - `POST /api/v1/voice/calls/{callId}/hangup`: the user hangs up.
+//! - `GET /api/v1/voice/calls/{callId}/verdicts`: the call's verdicts, each
+//!   with its number, state and text (VCP-M1e, WCALL-AREQ5).
+//! - `POST /api/v1/voice/calls/{callId}/verdicts/{n}`: `{ "action": "confirm"
+//!   | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited
+//!   verdict, and a second confirm is a no-op.
 
 use std::convert::Infallible;
 use std::time::Duration;
@@ -37,7 +42,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::state::AppState;
-use crate::voice_engine::{CallFrame, EngineCall, ToSurface};
+use crate::voice_engine::{CallFrame, EngineCall, ToSurface, VerdictAction, VerdictAnswerError};
 
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 
@@ -187,4 +192,49 @@ pub async fn hang_up_call(
     }
     call.hang_up("user_requested").await;
     (StatusCode::ACCEPTED, Json(json!({ "callId": call_id }))).into_response()
+}
+
+/// `GET /api/v1/voice/calls/{callId}/verdicts`.
+pub async fn list_verdicts(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    Json(json!({ "verdicts": call.verdicts() })).into_response()
+}
+
+/// The body of `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+#[derive(Debug, Deserialize)]
+pub struct VerdictAnswerBody {
+    action: VerdictAction,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+pub async fn answer_verdict(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((call_id, n)): Path<(String, u64)>,
+    Json(body): Json<VerdictAnswerBody>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    match call.answer_verdict(n, body.action, body.text).await {
+        Ok(verdict) => Json(json!({ "verdict": verdict })).into_response(),
+        Err(VerdictAnswerError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such verdict" })),
+        )
+            .into_response(),
+        Err(VerdictAnswerError::Conflict(verdict_state)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "the verdict is already decided", "state": verdict_state })),
+        )
+            .into_response(),
+    }
 }
