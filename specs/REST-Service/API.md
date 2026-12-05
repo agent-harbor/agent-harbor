@@ -3089,6 +3089,13 @@ and `project_id` query filters.
   (`manager` on [`GET /api/v1/sessions/{id}`](#get-session)). A Manager's scheduler on another server
   reads them
   ([Inbox-Prioritization.md → A fleet's inbox through the local daemon](../Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon)).
+  As implemented (2026-12-05), an item carries the `requestId` of every wait
+  that names one: a question's or permission gate's, a turn end's, a login
+  request's (its `login_required` request) and an approval request's (its
+  `approval_required` request); a `security_approval` carries its gate's id.
+  A wait's request is the latest one of a park at least as specific as the
+  wait (a question while a login is pending leaves the login's). A wait the
+  server stored before this shows its request from its session's next park.
 - ☐ `managerDisposition` (approved 2026-11-27 by ZK (ah-manager-questions q2); not built): what the Manager did with the item, present once
   a Manager acted on it. Its fields are `kind` (`answered`, `reframed`,
   `passed_on` or `proposed`), `at`, `forkSessionId`, `reason`, `specRefs`,
