@@ -488,8 +488,11 @@ for the hosts in `replication.replicas`.
 
 Replication carries the WAL of every tenant, so it runs only over TLS.
 `replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
-for each replica is `hostssl replication <replicationUser> <host>/32
+for each replica is `hostssl replication <replicationUser> <address>
 scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+`<address>` is the replica's `host` in `pg_hba.conf` form: an IPv4 address
+with `/32`, an IPv6 address with `/128`, a CIDR as written, and a host name as
+written, with no mask.
 A replica connects with `sslmode=verify-full` against the CA that signed
 `database.sslCert`, so it refuses a primary it cannot authenticate.
 
@@ -501,7 +504,10 @@ never spliced into the SQL text. It reports success only after an
 authenticated replication connection as the replication user
 (`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
 
-Each listed replica has one physical replication slot, named after it. The
+Each listed replica has one physical replication slot, named after it, so a
+replica's `name` is a valid slot name: lowercase letters, digits and
+underscores, at most 63 characters (`replica_01`). Evaluation fails, naming
+the replica, when it is not. The
 list is the set of slots the module owns: the setup unit creates the slot of
 every listed replica, records the names it created, and drops each recorded
 slot whose replica has left the list. It never drops a slot it did not create.
