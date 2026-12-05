@@ -309,6 +309,7 @@ impl RestHarness {
             direct_sessions: Default::default(),
             handoff_hosts: Default::default(),
             sdk_tokens: Arc::clone(&sdk_tokens),
+            session_exporters: Arc::default(),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),
             person_credentials: Default::default(),

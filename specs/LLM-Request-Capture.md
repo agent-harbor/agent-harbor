@@ -918,6 +918,43 @@ the recorder attached, which is the evidence the
 headless passthrough recorder, whose start profile cannot claim a capture
 nobody has seen yet, records the captured profile when the capture attaches.
 
+### LLM spans from inside the sandbox
+
+The capture wrapper exports the session's LLM spans (and their wait child
+spans and its metrics) itself
+([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+§ "Delivery to the Proxy Processes"). Under the Linux local sandbox it runs
+inside the sandbox, where the configured OTLP collector is not reachable. The
+collector is not one of the session's necessary services and is never opened to
+the sandbox ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§7, "Necessary services"). Its spans leave through the daemon's session listener
+instead:
+
+- The launch gives the wrapper its session's `[telemetry.otel]` table and trace
+  context, as outside a sandbox, and `AH_TELEMETRY_RELAY`, the session listener's
+  telemetry ingest as the sandbox reaches it.
+- With a relay, the wrapper's exporter sends OTLP/HTTP (binary protobuf) to the
+  relay, authenticated with the session's capability token
+  (`authorization: AhSessionToken <AH_SESSION_TOKEN>`). It does not send to the
+  table's endpoint.
+  Nothing else about the spans changes: the parentage of § "W3C Trace Context
+  Propagation" (the request's `ah-traceparent`, the recorder's turn delivered
+  through the notification sink, the session context) and the session's secret
+  shield as the telemetry scanner.
+- The daemon exports what it receives to the session's own collector. It keeps
+  the spans' trace context, sets `ah.session_id` to the session the token names,
+  and re-applies the session's content policy and its own shield
+  ([OpenTelemetry-Observability-Export.md](OpenTelemetry-Observability-Export.md)
+  § "Exporter Lifecycle", "Telemetry from inside a sandbox").
+- A wrapper whose relay is unreachable loses those spans and counts them as its
+  exporter counts an unreachable collector's. The agent's traffic is never held
+  for telemetry.
+
+A wrapper outside a sandbox, or under another platform's sandbox, exports
+directly to the table's endpoint, as before.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 <a id="lrc-areq6"></a>
 
 #### LRC-AREQ6: Under the macOS sandbox the capture wrapper uses the socket-free notification sink `[status:approved]`

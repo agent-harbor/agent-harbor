@@ -134,6 +134,7 @@ pub mod suggestions;
 pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
+pub mod telemetry_ingest;
 pub mod telemetry_otel;
 pub(crate) mod topic_event_stream;
 pub mod usage_summary;

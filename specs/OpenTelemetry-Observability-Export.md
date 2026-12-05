@@ -838,13 +838,23 @@ session's secret shield as the telemetry scanner and flushes the exporter, bound
 when the agent exits. A table that fails validation or names an unset variable is
 logged and the proxy runs without export, because telemetry must never stop an
 agent's traffic. The table reaches the proxies by environment inheritance from
-the process that resolved it (see "Exporter Lifecycle").
+the process that resolved it (see "Exporter Lifecycle"). A proxy inside a local
+sandbox gets the table with its session's relay and sends its spans through the
+session listener instead of to the table's endpoint (see "Exporter Lifecycle",
+"Telemetry from inside a sandbox").
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 ### Exporter Lifecycle
 
 Every process that exports runs its own `ExportPipeline` and flushes it, bounded,
-when it ends: no process forwards another's spans, so no new channel or service
-exists between them.
+when it ends. No process forwards another's spans, with one exception: a process
+inside a session's local sandbox exports through the daemon's session listener,
+and the daemon forwards what it receives to the session's collector (below,
+"Telemetry from inside a sandbox"). That is the only channel between exporting
+processes.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 - **Which table a process uses** (`ah_otel::launch::effective_table`): an inherited
   `AH_TELEMETRY_OTEL` wins; otherwise the process's own layered configuration.
@@ -964,7 +974,108 @@ exists between them.
   from a shell has no launcher attributes, so its recorder exports only what it
   knows itself (tracked by [2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org](../issues/2026-11-16-a-direct-ah-agent-run-exports-no-launcher-attributes.org)).
 - **Proxies**: install from `AH_TELEMETRY_OTEL` as above (component
-  `llm-api-proxy`).
+  `llm-api-proxy`). A proxy inside a local sandbox exports through the relay
+  (next item).
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
+- **Telemetry from inside a sandbox** (`ah_otel::relay`,
+  `crates/ah-rest-server/src/handlers/telemetry_ingest.rs`). The
+  request-capture wrapper of a sandboxed session runs inside the sandbox
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md) § "LLM spans from inside the
+  sandbox"), and the configured collector is not one of the session's necessary
+  services: its port is never opened to the sandbox, on the host's loopback or
+  elsewhere ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §7, "Necessary services"). Telemetry from inside leaves only through the daemon's
+  token-only session listener, authenticated as the session, and the daemon exports
+  it:
+  - _Delivery._ For a launch whose sandbox reaches the session listener,
+    `ah agent start` sets `AH_TELEMETRY_RELAY` to the listener's ingest base,
+    `<listener>/api/v1/telemetry/otel/ingest` as the sandbox reaches it, and
+    carries the session's `AH_TELEMETRY_OTEL`, `AH_TRACEPARENT` and
+    `AH_TRACESTATE` across the sandbox's environment allowlist with it. None
+    holds a secret, and the vendor credentials still stop outside. A launch whose
+    sandbox reaches no session listener carries none of them: nothing inside
+    can reach a collector, so nothing inside exports.
+  - _The exporting side._ A process whose environment names a relay installs its
+    exporter from its table as usual. Only the transport changes: OTLP/HTTP with
+    binary protobuf bodies to `<relay>/v1/traces` and `<relay>/v1/metrics`, with
+    the single header `authorization: AhSessionToken <AH_SESSION_TOKEN>`. The
+    table's endpoint, protocol and credential references are not used. A relay
+    without a session token is refused like a table naming an unset variable
+    (`SettingsError::MissingEnv`), so the process exports nothing rather than
+    export unauthenticated. Service name, environment, vendor preset (and so its
+    attribute aliases), content policy, shield and queue tuning are the table's
+    and the process's as before.
+  - _Authentication._ The ingest takes the session's capability token and nothing
+    else, as the session's ledger routes do. A call without it, or with an SDK
+    token, which names no single session, is refused `401` on the session listener
+    and on the main port. An ended session's token is still accepted, so a
+    wrapper's last flush as its session ends is not lost. Served by a single-user
+    daemon only.
+  - _The forwarding side._ The body is decoded as the OTLP message of its signal
+    (another media type is `415`, a body that does not decode `400`, a body over
+    16 MiB `413`) and exported to the token's session's **own** collector: the
+    session's `[telemetry.otel]` table resolved as for the campaign span (its
+    organization and team database layers over its workspace files, export
+    settings from trusted layers only), through an exporter the daemon keeps per
+    distinct table (status component `ah-server`). It is never exported with the
+    daemon's host table or to a destination the request names. On the way the
+    daemon:
+    - re-applies the session table's content policy, which removes every content
+      attribute and event the table does not request, and every content attribute
+      of a metric point whatever the policy;
+    - runs the recorder's telemetry shield over every string, including the
+      resource's and each instrumentation scope's name, version and attributes,
+      and removes every attribute holding bytes, which the shield cannot scan;
+    - stamps every span `ah.session_id` = the token's session, replacing any value
+      the sender set, and so does an event's copy of it (a preset's alias).
+      The sender cannot name a session anywhere else: `ah.session_id` is removed
+      from the resource, from links and from metric points. Metric points get no
+      session attribute, which would multiply every series by the sessions
+      reporting it;
+    - sets the resource's `service.name` and `deployment.environment.name` to the
+      table's.
+
+    Everything else is kept as the sender exported it: the rest of the resource,
+    the scopes, and every span's trace and span ids, parent id, `tracestate`,
+    flags, times, kind, status, events and links. A relayed span therefore sits
+    in the session's trace exactly where it would have been exported directly.
+    The forwarded telemetry waits in a second bounded queue of the pipeline
+    (`max_queue_size` items, the oldest request dropped first, counted as
+    `queue_full`) and never makes the request wait on the collector.
+
+  - _Answers._ `200` with the OTLP response message once queued; `200` with a
+    partial success rejecting every item when the session's configuration
+    exports nothing (disabled, unset or refused), so the exporter does not
+    retry; `503` when the configuration cannot be resolved or the exporter
+    cannot start ([OTLP/HTTP response](https://opentelemetry.io/docs/specs/otlp/#otlphttp-response)).
+  - _When the listener is unreachable_ (the daemon stopped, the session
+    listener's port refused): the exporter treats it as an unreachable
+    collector. The batch is dropped and counted (`upstream_error` or
+    `timeout`), the exporter backs off, and the agent's traffic never waits on
+    it. Nothing is buffered on disk.
+  - _What the session can do with it._ The session's agent shares the
+    wrapper's environment, so it can export through the relay too, as can an
+    `ah` it starts. Everything it sends is attributed to its own session, scrubbed
+    and filtered as above, and reaches only the collector its own configuration
+    names. It gains no route to the collector and no vendor credential. The
+    daemon does not check a span's trace id against the session's: a span the
+    agent invents can claim any trace, but it carries the agent's session id.
+
+  Why OTLP/HTTP itself: it is the protocol the pipeline already speaks, so a
+  sandboxed exporter changes only its endpoint and one header, and the daemon
+  decodes the official `opentelemetry-proto` messages, keeping the sender's
+  resource and trace context without a translation of its own. Binary protobuf
+  only, because no exporter of Agent Harbor's sends OTLP/JSON. Rejected: the
+  notification sink the wrapper already connects to (the recorder would need an
+  exporter for another process's spans and a framing of its own, and a
+  session's sink takes one connection); and opening the collector as a further
+  necessary service (the operator's decision of 2026-12-04: a collector, local
+  or remote, is never reachable from the sandbox).
+
+  approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 - With no table, or `enabled = false`, no process starts an exporter.
 - **Vendor credentials stop at the exporters** (milestone M8). The variables
   that can hold a vendor credential are the presets' defaults

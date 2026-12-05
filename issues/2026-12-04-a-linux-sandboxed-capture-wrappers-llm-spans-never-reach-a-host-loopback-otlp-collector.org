@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-12-05
   :recorded: 2026-12-04
   :observed_in: agent-harbor sbp 8e5fff743b plus the uncommitted SBP-M3 necessary-services change, ah-rest-server::verification, Linux workstation
   :area: crates/ah-cli/src/agent/start.rs (Linux sandbox arm), llm-api-proxy OTLP export, crates/ah-rest-server/tests/verification.rs
@@ -53,3 +54,39 @@
   hands its spans to the recorder outside the sandbox (over the sink it
   already connects to) and the recorder exports them. Running the test with
   =sandbox.profile = "disabled"= would hide the gap rather than close it.
+
+* Resolution (2026-12-05)
+
+  The operator chose option (b) on 2026-12-04 (relayed by fm-mgr): the
+  in-sandbox capture wrapper hands its spans to the daemon outside the sandbox
+  through the session's authenticated session listener, and the daemon exports
+  them to the configured collector; the collector is never a sandbox service.
+  The spec amendments are pending approval (SBP-M3 =*** Spec Changes=).
+
+  Two gaps were closed, not one. The inferred cause above was only half of it:
+  the Linux sandbox arm's environment allowlist also dropped =AH_TELEMETRY_OTEL=
+  and =AH_TRACEPARENT=, so the sandboxed wrapper had no table and started no
+  exporter at all (which is why it wrote no status file).
+
+  - =ah agent start= (=agent::necessary_services::carry_session_telemetry=)
+    gives a sandbox that reaches the session listener =AH_TELEMETRY_RELAY=
+    (the listener's =…/api/v1/telemetry/otel/ingest=) together with the
+    session's table and trace context; without a listener it gives none.
+  - A process whose environment names a relay exports OTLP/HTTP protobuf
+    there with =authorization: AhSessionToken <AH_SESSION_TOKEN>=
+    (=ah_otel::relay::relayed_settings=); nothing else about its exporter
+    changes.
+  - The daemon's ingest (=handlers::telemetry_ingest=, session token only)
+    re-applies the session table's content policy and the recorder's shield,
+    stamps =ah.session_id=, and queues the requests on an exporter of the
+    session's own table, keeping their trace context and resource.
+
+  Tests: =crates/ah-cli/tests/sandbox_necessary_services.rs= (the wrapper's
+  exporter inside a real sandbox gets its LLM span to a host-loopback
+  collector through the listener; the ingest refuses an unauthenticated call;
+  the collector's port stays unreachable), =ah_otel::relay= unit tests. With
+  this change =verification= receives every LLM span and passes its trace,
+  cost and shielding assertions; it still fails earlier, on its sessions'
+  status, because upstream =1bef9bd18b= ends a supervised exit 0 without a
+  completion proof in =interrupted= rather than =completed=.
+

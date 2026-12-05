@@ -465,6 +465,26 @@
       summary: States the same necessary services for Windows, as per-session WFP permits for exactly their loopback ports; records that no Windows launch arranges them yet.
       commits: the commit that makes the upstream LLM and the REST server necessary services of a Linux sandboxed session
       approval: pending (operator decision 2026-12-04, relayed by fm-mgr: the upstream LLM and the REST server are necessary services of a sandboxed session)
+    - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
+      sections: 7) Networking requirements (Necessary services: Telemetry is not a necessary service); Key Integration Tests
+      summary: The configured OTLP collector is never reachable from the sandbox (no host-loopback exception, never on the egress allowlist). Telemetry from inside leaves only through the session listener, authenticated as the session: ah agent start sets AH_TELEMETRY_RELAY to the listener's ingest (…/api/v1/telemetry/otel/ingest) and carries AH_TELEMETRY_OTEL, AH_TRACEPARENT and AH_TRACESTATE across the environment allowlist, which dropped them (so the sandboxed capture wrapper had no table and exported nothing); without a reachable listener none is carried and nothing inside exports. Settles issue 2026-12-04-a-linux-sandboxed-capture-wrappers-llm-spans-never-reach-a-host-loopback-otlp-collector.org (option b).
+      commits: the commit that sends a Linux sandboxed session's telemetry through the session listener
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: Delivery to the Proxy Processes; Exporter Lifecycle (opening paragraph, Proxies, Telemetry from inside a sandbox)
+      summary: One forwarding channel exists: a process inside a local sandbox exports OTLP/HTTP protobuf to the session listener's ingest (<relay>/v1/traces, /v1/metrics) with authorization AhSessionToken <AH_SESSION_TOKEN>, the table's endpoint, protocol and credentials unused; a relay without a token exports nothing. The ingest takes the session token only (401 otherwise, ended sessions' tokens accepted, single-user daemon only) and exports to the session's own table's collector through a per-table daemon exporter, never the host table or a destination the request names. It re-applies the table's content policy and the recorder's shield (to resources and scopes too), drops bytes attributes, stamps every span ah.session_id = the token's session (replacing the sender's, an event's copy too, and removing it from the resource, links and metric points), sets the resource's service.name and environment to the table's, and keeps trace context, ids, parents, tracestate, flags, times, events and links. Forwarded telemetry has its own bounded queue; answers are 200, a full-rejection partial success when the session exports nothing, 503, 400, 413, 415; an unreachable listener is an unreachable collector (dropped and counted, never blocks). Records that the agent can export through the relay too, only as its own session and to its own collector, and that trace ids are not checked. Why OTLP/HTTP, and the rejected alternatives.
+      commits: the commit that sends a Linux sandboxed session's telemetry through the session listener
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+    - spec: specs/REST-Service/API.md
+      sections: Session Telemetry Ingest (new, after OpenTelemetry Export Health)
+      summary: POST /api/v1/telemetry/otel/ingest/v1/traces and /v1/metrics: OTLP/HTTP protobuf (16 MiB), the session capability token only (401 otherwise, on the listener and the main port, single-user daemon only), forwarded to the token's session's own collector with its content policy, shield, ah.session_id and trace context; answers 200, full-rejection partial success, 400, 413, 415, 503.
+      commits: the commit that sends a Linux sandboxed session's telemetry through the session listener
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+    - spec: specs/LLM-Request-Capture.md
+      sections: LLM spans from inside the sandbox (new, after The notification sink)
+      summary: A capture wrapper inside the Linux local sandbox sends its LLM spans and metrics through the relay to the session listener, authenticated as the session, instead of to the table's endpoint; parentage and shielding are unchanged; the daemon exports them to the session's collector; an unreachable relay loses and counts them without holding the agent's traffic. A wrapper outside a sandbox exports directly as before.
+      commits: the commit that sends a Linux sandboxed session's telemetry through the session listener
+      approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 *** Verification
     - test_name: agent_start_takes_its_configured_limits

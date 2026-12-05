@@ -12264,6 +12264,12 @@ impl AgentStartArgs {
                     env_vars.retain(|(key, _)| key != SDK_BASE_URL_ENV);
                     env_vars.push((SDK_BASE_URL_ENV.to_string(), base_url));
                 }
+                // Telemetry leaves only through the session listener (§7).
+                super::necessary_services::carry_session_telemetry(
+                    &mut env_vars,
+                    sandbox_session_url.as_deref(),
+                    |name| std::env::var(name).ok(),
+                );
                 env_vars.extend(daemon_access.env);
                 if let Some(port) = daemon_access.host_loopback_port {
                     if !host_loopback_ports.contains(&port) {

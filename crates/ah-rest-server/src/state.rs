@@ -2467,6 +2467,11 @@ pub struct AppState {
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
 
+    /// The exporters of the session telemetry ingest
+    /// ([`crate::handlers::telemetry_ingest`]): one per distinct session
+    /// `[telemetry.otel]` table, started on first use.
+    pub session_exporters: Arc<crate::session_otel::SessionTableExporters>,
+
     /// The daemon's UI credentials (WebUI login codes and sessions, the
     /// Electron GUI's token), minted only over the control socket and checked
     /// by `crate::data_auth` on data endpoints (SDS5).

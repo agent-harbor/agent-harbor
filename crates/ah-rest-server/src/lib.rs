@@ -157,6 +157,7 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
 pub(crate) mod unknown_sessions;

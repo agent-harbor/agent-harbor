@@ -9845,6 +9845,39 @@ Neither response carries a header, a credential value or the self-test's canary.
   running; `422` when the table cannot export (validation error or missing
   credential variable).
 
+#### Session Telemetry Ingest
+
+Where a process inside a session's local sandbox (the request-capture wrapper)
+sends the telemetry it cannot export to the collector itself
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "Exporter Lifecycle", "Telemetry from inside a sandbox"). The session reaches it
+on the daemon's session listener, as `AH_TELEMETRY_RELAY`. The routes are
+OTLP/HTTP itself ([OTLP/HTTP](https://opentelemetry.io/docs/specs/otlp/#otlphttp)),
+so an OTLP exporter only points its endpoint here:
+
+- `POST /api/v1/telemetry/otel/ingest/v1/traces` (`ExportTraceServiceRequest`)
+- `POST /api/v1/telemetry/otel/ingest/v1/metrics` (`ExportMetricsServiceRequest`)
+
+The body is binary protobuf (`Content-Type: application/x-protobuf`), at most 16
+MiB. The only credential is the session's capability token
+(`Authorization: AhSessionToken <token>`), of a session that exists, ended or
+not. Any other credential, and none, is `401`, on the session listener and on the
+main port. A single-user daemon only. The daemon exports what it receives to the
+token's session's own collector, and to nothing else. It re-applies that
+session's content policy and shield, sets every span's `ah.session_id` to the
+token's session, and keeps the trace context. Answers:
+
+- `200` with the OTLP response message: queued for export;
+- `200` with a partial success rejecting every item: the session's configuration
+  exports no telemetry;
+- `400`: the body is not the signal's OTLP message;
+- `413`: the body is too large;
+- `415`: another media type (OTLP/JSON is not accepted);
+- `503`: the session's configuration cannot be resolved, or its exporter cannot
+  start.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
+
 #### Inbound Email
 
 - `POST /api/v1/inbound-email/messages` → the provider-neutral inbound message

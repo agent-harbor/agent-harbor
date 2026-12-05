@@ -2527,6 +2527,23 @@ impl Server {
                 "/telemetry/otel/test-export",
                 post(handlers::telemetry_otel::post_otel_test_export),
             )
+            // The session telemetry ingest: OTLP/HTTP a sandboxed session's
+            // processes export through the session listener, forwarded to
+            // the session's collector. Session capability token only
+            // (`data_auth::is_session_telemetry_route`). See
+            // handlers/telemetry_ingest.rs.
+            .route(
+                "/telemetry/otel/ingest/v1/traces",
+                post(handlers::telemetry_ingest::post_traces).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
+            )
+            .route(
+                "/telemetry/otel/ingest/v1/metrics",
+                post(handlers::telemetry_ingest::post_metrics).layer(DefaultBodyLimit::max(
+                    handlers::telemetry_ingest::MAX_INGEST_BYTES,
+                )),
+            )
             .route(
                 "/sessions/:id/moments",
                 post(handlers::sessions::create_session_moment),

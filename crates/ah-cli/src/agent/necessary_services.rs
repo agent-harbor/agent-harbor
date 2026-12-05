@@ -8,6 +8,12 @@
 //! service, through the slirp uplink, and nothing else of the host's loopback
 //! is opened for them. `ah agent start` applies these to a Linux launch; they
 //! are re-exported from [`super::start`].
+//!
+//! The session's telemetry is not a service of its own: the configured OTLP
+//! collector is never reachable from the sandbox. What the processes inside
+//! export leaves through the REST server's session listener, authenticated as
+//! the session, and the daemon forwards it to the session's collector
+//! ([`carry_session_telemetry`]).
 
 /// Whether `url` names the host's loopback interface: a loopback IP literal
 /// or `localhost`. Inside the sandbox's network namespace such a URL would
@@ -136,4 +142,70 @@ pub fn sandbox_sdk_base_url(
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string)
+}
+
+/// The `AH_TELEMETRY_RELAY` a Linux local sandbox gives its session: the
+/// session listener's telemetry ingest, the only way telemetry leaves the
+/// sandbox (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7, "Necessary
+/// services"; `specs/OpenTelemetry-Observability-Export.md` § "Exporter
+/// Lifecycle", "Telemetry from inside a sandbox").
+///
+/// The configured OTLP collector is not a service of the session: it is
+/// never opened to the sandbox, on the host's loopback or elsewhere. A
+/// process inside that exports (the request-capture wrapper) sends OTLP/HTTP
+/// to the daemon's session listener instead, authenticated with the
+/// session's capability token (`AH_SESSION_TOKEN`, already in the sandbox),
+/// and the daemon forwards it to the session's own collector
+/// (`ah_otel::relay`). `sandbox_session_url` is the listener as the sandbox
+/// reaches it (the `AH_DAEMON_SESSION_URL` of `sandbox_daemon_session_access`,
+/// present only with the session's token and a slirp uplink); the relay is
+/// its `…/api/v1/telemetry/otel/ingest`. With no reachable listener there is
+/// no relay, and nothing inside the sandbox can export.
+#[cfg(target_os = "linux")]
+pub fn sandbox_telemetry_relay(sandbox_session_url: Option<&str>) -> Option<String> {
+    let url = sandbox_session_url.map(str::trim).filter(|url| !url.is_empty())?;
+    let root = ah_rest_server::data_auth::session_listener_root(url).ok()?;
+    let path = ah_rest_server::data_auth::SESSION_TELEMETRY_INGEST_PATH;
+    Some(format!("{}{}", root.trim_end_matches('/'), path))
+}
+
+/// The variables that carry a session's telemetry into a Linux local
+/// sandbox with its relay: the `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`)
+/// and the session's trace context (`AH_TRACEPARENT`, `AH_TRACESTATE`). None
+/// holds a secret; the vendor credentials stay out
+/// (`build_sandbox_process_environment`).
+#[cfg(target_os = "linux")]
+pub const SANDBOX_TELEMETRY_VARIABLES: [&str; 3] = [
+    ah_otel::TELEMETRY_OTEL_ENV,
+    ah_otel::trace_context::AH_TRACEPARENT_ENV,
+    ah_otel::trace_context::AH_TRACESTATE_ENV,
+];
+
+/// Carry the session's telemetry into the sandbox environment `env_vars`:
+/// `AH_TELEMETRY_RELAY` ([`sandbox_telemetry_relay`] of `session_url`) and,
+/// with it, the [`SANDBOX_TELEMETRY_VARIABLES`] as `lookup` (this process's
+/// environment) holds them, so the exporting processes inside (the capture
+/// wrapper) install their exporter as they do outside a sandbox and export
+/// through the relay. Every one of them is replaced, never taken from the
+/// launch's own entries. With no relay none is set: nothing inside the
+/// sandbox can reach a collector, and nothing exports there.
+#[cfg(target_os = "linux")]
+pub fn carry_session_telemetry(
+    env_vars: &mut Vec<(String, String)>,
+    session_url: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) {
+    let relay_env = ah_otel::relay::TELEMETRY_RELAY_ENV;
+    env_vars.retain(|(key, _)| {
+        key != relay_env && !SANDBOX_TELEMETRY_VARIABLES.contains(&key.as_str())
+    });
+    let Some(relay) = sandbox_telemetry_relay(session_url) else {
+        return;
+    };
+    env_vars.push((relay_env.to_string(), relay));
+    for name in SANDBOX_TELEMETRY_VARIABLES {
+        if let Some(value) = lookup(name).filter(|value| !value.trim().is_empty()) {
+            env_vars.push((name.to_string(), value));
+        }
+    }
 }

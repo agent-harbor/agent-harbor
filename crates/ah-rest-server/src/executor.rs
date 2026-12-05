@@ -2991,71 +2991,19 @@ impl TaskExecutor {
         }
     }
 
-    /// The configuration scope of `session` (its organization, team,
-    /// workspace and repository), defaulting to its organization alone when
-    /// the scope cannot be read.
+    /// The configuration scope of `session` ([`crate::session_otel::session_scope`]).
     async fn session_scope(&self, session: &Session) -> ah_local_db::SessionConfigScope {
-        let org_id = session
-            .org_id
-            .clone()
-            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        match crate::config::session_config_scope(&self.db, &org_id, &session.id).await {
-            Ok(Some(scope)) => scope,
-            Ok(None) | Err(_) => ah_local_db::SessionConfigScope {
-                org_id,
-                team_id: None,
-                workspace_uid: None,
-                repo_key: None,
-            },
-        }
+        crate::session_otel::session_scope(&self.db, session).await
     }
 
-    /// The `[telemetry.otel]` table of `session`'s own configuration — its
-    /// organization's and team's database layers over the file layers of its
-    /// workspace (`resolve_session_config`), their `enforced` pins applied,
-    /// and the export settings honoured only from trusted layers (M6) —
-    /// when one is set. `Err`: the configuration cannot be resolved or the
-    /// table does not deserialize (the reason).
+    /// The `[telemetry.otel]` table of `session`'s own configuration
+    /// ([`crate::session_otel::session_otel_table`]).
     async fn session_otel_table(
         &self,
         session: &Session,
         scope: &ah_local_db::SessionConfigScope,
     ) -> Result<Option<ah_config_types::telemetry::OtelConfig>, String> {
-        let workspace = (!session.workspace.mount_path.is_empty())
-            .then(|| std::path::PathBuf::from(&session.workspace.mount_path));
-        let paths = config_core::paths::discover_paths(workspace.as_deref());
-        crate::config::resolve_session_config(
-            &self.db,
-            &crate::config::DbLayerSelectors::for_session(scope),
-            &paths,
-            None,
-        )
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|resolved| {
-            // OpenTelemetry M6: the loader kept the repository's export
-            // settings out of the table (`config_core::otel_floor`); say
-            // which, per session, naming keys and never values.
-            if !resolved.otel_floor.is_empty() {
-                let keys: Vec<&str> =
-                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
-                warn!(
-                    session_id = %session.id,
-                    ?keys,
-                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
-                     trusted layer chooses where telemetry is exported and which credentials it \
-                     sends"
-                );
-            }
-            resolved
-                .json
-                .get("telemetry")
-                .and_then(|telemetry| telemetry.get("otel"))
-                .cloned()
-                .map(serde_json::from_value::<ah_config_types::telemetry::OtelConfig>)
-                .transpose()
-                .map_err(|error| error.to_string())
-        })
+        crate::session_otel::session_otel_table(&self.db, session, scope).await
     }
 
     /// Emit the `ah.campaign` span of the campaign `session_id` is the root
