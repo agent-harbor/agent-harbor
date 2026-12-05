@@ -477,6 +477,7 @@ async fn test_claude_streaming() {
 - [ ] Yields Started event
 - [ ] Yields TextDelta events
 - [ ] Yields Completed event
+- [ ] Passes the [streaming contract suite](ChatInterface-Design.md#testing-strategy)
 
 ---
 

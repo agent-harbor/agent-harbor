@@ -1091,8 +1091,29 @@ Each implementation must provide:
 2. **Capability tests** - Verify feature support flags are accurate
 3. **Mock integration tests** - Test against mock chat service
 4. **Live integration tests** (optional) - Test against real service with auth
+5. **Streaming contract suite** - One shared suite, run against every adapter
+   on a mock page built from that adapter's selectors, that holds the adapter
+   to the guarantees of [§ 3](#3-chathistoryprovider---history-management),
+   [§ 4](#4-streaming-event-model) and the
+   [DOM Observation Strategy](#dom-observation-strategy). Each scenario asserts
+   the exact event sequence and the final text:
+   - a conversation that already has several assistant turns: only the new
+     turn's text is emitted;
+   - a response element that appears only after a delay;
+   - a stop during generation: `Stopped`, never `Completed`;
+   - no response before the timeout: `Failed`, never `Completed` and no text;
+   - a re-render that replaces the response element or rewrites earlier text:
+     the `TextDelta`s since the last `TextReplace` concatenate to the final
+     text, with nothing lost or repeated;
+   - earlier turns removed or inserted while the response streams;
+   - navigation to another conversation, or a different signed-in account,
+     during streaming: the stream ends with `ConversationMismatch`;
+   - a signed-out page during streaming: `Failed`;
+   - two consecutive submissions: each stream carries only its own turn.
 
-See individual service design documents for specific test requirements.
+See individual service design documents for specific test requirements. A
+service's streaming milestone is complete only when its adapter passes the
+streaming contract suite.
 
 ## File Organization
 
