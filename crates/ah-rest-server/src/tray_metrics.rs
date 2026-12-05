@@ -571,7 +571,9 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::LlmUsageTiming(_)
         // The derived prevented-halts level (PHM-AREQ1) is a published number,
         // not activity the tray counts.
-        | SessionEvent::PreventedHalts(_) => 0,
+        | SessionEvent::PreventedHalts(_)
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_) => 0,
     }
 }
 

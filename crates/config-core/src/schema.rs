@@ -173,6 +173,19 @@ pub struct SchemaRoot {
     #[serde(default, rename = "captcha-solver")]
     pub captcha_solver: Option<ah_config_types::captcha_solver::CaptchaSolverSection>,
 
+    /// The agent notification channel (`[notifications]`): the `session.slow`
+    /// thresholds and the bounds on the LLM API proxy's re-arm of an ended
+    /// monitor watch (`monitor-rearm-min-interval`, `monitor-rearm-max`). See
+    /// `specs/Configuration.md` § "`[notifications]` Section". The section's
+    /// own object schema (not `anyOf [section, null]`), so a misspelled key
+    /// is reported by name. The same key also carries `ah task
+    /// --notifications <yes|no>`'s scalar toggle, which the schema admits
+    /// ([`ah_config_types::notifications::notifications_key_schema`]); the
+    /// table is read by `NotificationsConfig::from_resolved`.
+    #[serde(default)]
+    #[schemars(schema_with = "ah_config_types::notifications::notifications_key_schema")]
+    pub notifications: Option<serde_json::Value>,
+
     /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
     /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
     #[serde(default)]
@@ -186,7 +199,8 @@ pub struct SchemaRoot {
 
     /// Importing this host's native agent sessions into a central server
     /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
-    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `max-upload-bytes-per-second`, `low-priority`,
+    /// `conversion-time-limit-secs`). See
     /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
     /// § "`[import]` Section".
     #[serde(default)]
@@ -263,6 +277,14 @@ pub struct SchemaRoot {
     #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
     pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
 
+    /// `[semantic-index]`: the Semantic Index and its embedding provider
+    /// (`specs/Semantic-Index.md` § Configuration). `embedding-endpoint` and
+    /// the `embedding-api-key-*` references are security-critical; see
+    /// `ah_config_types::semantic_index`.
+    #[serde(default, rename = "semantic-index")]
+    #[schemars(with = "ah_config_types::semantic_index::SemanticIndexConfig")]
+    pub semantic_index: Option<ah_config_types::semantic_index::SemanticIndexConfig>,
+
     /// `[repository-fetcher]`: the repository state fetcher of the daemon
     /// (`specs/Repository-State-Fetcher.md` § "Configuration"). Every key is
     /// security-critical (`TrustedScopesOnly`), and the daemon reads the
@@ -303,6 +325,19 @@ pub struct SchemaRoot {
     #[serde(default)]
     #[schemars(with = "ah_config_types::intents::IntentsConfig")]
     pub intents: Option<ah_config_types::intents::IntentsConfig>,
+
+    /// Shared Agent Configuration (`[agent-config]`): slash commands,
+    /// instructions and rules, skills, MCP servers, subagents, hooks,
+    /// permissions and session settings, declared once and translated into
+    /// each launched agent's native form. See
+    /// `specs/Shared-Agent-Configuration/README.md`. Every key is task-scoped,
+    /// and the section is read only through
+    /// `ah_config_types::agent_config::resolve_agent_config`, which applies
+    /// its merge, monotonic and consent rules over every layer. The section's
+    /// own schema, so a misspelled key is reported by name.
+    #[serde(default, rename = "agent-config")]
+    #[schemars(with = "ah_config_types::agent_config::AgentConfigSection")]
+    pub agent_config: Option<ah_config_types::agent_config::AgentConfigSection>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.

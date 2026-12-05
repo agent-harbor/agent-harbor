@@ -423,8 +423,10 @@ pub enum TuiSubcommands {
 
         /// Hand the agent this process's stdin and stdout instead of driving
         /// it as an ACP client: the caller speaks ACP to the agent directly.
-        /// Used by `ah agent start --acp-stdio`.
-        #[arg(long = "stdio-bridge", conflicts_with = "prompt")]
+        /// Used by `ah agent start --acp-stdio`. Refuses `--prompt` and
+        /// `--model`: the caller opens the sessions, so it prompts them and
+        /// chooses their models itself.
+        #[arg(long = "stdio-bridge", conflicts_with_all = ["prompt", "model"])]
         stdio_bridge: bool,
     },
 }
@@ -4524,6 +4526,35 @@ exit 0
         match parsed.tui.subcommand {
             Some(TuiSubcommands::Dashboard { primary, .. }) => assert!(primary),
             _ => panic!("expected the dashboard subcommand"),
+        }
+    }
+
+    /// `acp-client --stdio-bridge` opens no ACP session, so it refuses a
+    /// `--model` (it would be dropped) and a `--prompt`; without the bridge
+    /// both parse (specs/CLI/tui.md).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_stdio_bridge_refuses_a_model_and_a_prompt() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            tui: TuiArgs,
+        }
+        let base = ["ah", "acp-client", "--acp-agent-cmd", "claude-code-acp"];
+        let parse = |extra: &[&str]| {
+            Wrapper::try_parse_from(base.iter().chain(extra.iter()).copied()).map(|_| ())
+        };
+        assert!(parse(&["--stdio-bridge"]).is_ok());
+        assert!(parse(&["--model", "opus", "--prompt", "hi"]).is_ok());
+        for extra in [&["--model", "opus"][..], &["--prompt", "hi"][..]] {
+            let bridged: Vec<&str> = ["--stdio-bridge"].iter().chain(extra).copied().collect();
+            let error = parse(&bridged).expect_err("refused with --stdio-bridge");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{extra:?}: {error}"
+            );
         }
     }
 

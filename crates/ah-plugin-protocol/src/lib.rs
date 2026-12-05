@@ -36,6 +36,7 @@ pub mod poll;
 pub mod providers;
 pub mod relay;
 pub mod repo_stats;
+pub mod repositories;
 pub mod sanitize;
 pub mod schema;
 pub mod secrets;
@@ -67,7 +68,7 @@ pub use inbox::{
     ActionOutcome, HeldItem, InboxActionKind, InboxItemState, InboxModel, ItemSource, Urgency,
 };
 pub use marketplace::{
-    ExtraBundle, HostContract, InstallError, InstallPlan, commit_install, disable, plan_install,
+    HostContract, InstallError, InstallPlan, commit_install, disable, plan_install,
     requested_capabilities,
 };
 pub use messages::{

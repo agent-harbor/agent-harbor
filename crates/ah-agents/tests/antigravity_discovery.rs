@@ -139,19 +139,20 @@ fn verify_capability_model_reports_gui_agent_facets() {
         )
     );
 
-    // Extras: MCP is hostable, skills are not — reported rather than silently
-    // dropped, per the Extras honest-unsupported convention.
+    // Extras: MCP is hostable; skills are unverified (Antigravity reads
+    // `.agents/skills`, but Agent Harbor writes none for it yet), reported
+    // rather than silently dropped, per the Extras honest-unknown convention.
     let extras = gui.extra_translation_capability();
     assert!(
         matches!(
             extras.mcp,
-            ah_domain_types::ExtraPieceSupport::Supported { .. }
+            ah_domain_types::ExtensionPieceSupport::Supported { .. }
         ),
         "Antigravity hosts MCP servers via ~/.gemini/config/mcp_config.json"
     );
     assert!(matches!(
         extras.skills,
-        ah_domain_types::ExtraPieceSupport::Unsupported
+        ah_domain_types::ExtensionPieceSupport::Unverified
     ));
 
     // The CLI and the GUI are distinct agents and must not be conflated.

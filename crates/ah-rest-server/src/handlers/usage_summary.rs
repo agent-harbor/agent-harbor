@@ -69,6 +69,35 @@ pub(crate) struct UsageAccess {
     pub(crate) announced: bool,
 }
 
+/// A watch card's access when the roster answers for it (HHP-M6, no read):
+/// the session's row is held in the tenant's scope, and no remote proxy
+/// holds or bound its usage, so [`authorize`]'s launcher pin would serve
+/// the card nothing. `None`: ask [`authorize`]. A card that then needs the
+/// folding stream (`crate::handlers::watch`) asks [`authorize`] for it.
+pub(crate) fn card_access_held(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    query: &HashMap<String, String>,
+    extensions: &axum::http::Extensions,
+) -> Option<UsageAccess> {
+    if !matches!(viewer_scope_redacts(query), RedactionPolicy::None) || query.contains_key("st") {
+        return None;
+    }
+    if request_extensions_admit_proxy_usage_only(extensions)
+        || state.proxy_usage.owner_of(tenant_ctx.org_id().as_str(), session_id).is_some()
+    {
+        return None;
+    }
+    crate::handlers::sessions::roster_holds_tenant_row(state, tenant_ctx, session_id).then_some(
+        UsageAccess {
+            has_row: true,
+            pinned: None,
+            announced: false,
+        },
+    )
+}
+
 /// The caller's access to `session_id`'s usage records, or `404`.
 pub(crate) async fn authorize(
     state: &AppState,
@@ -114,7 +143,8 @@ pub(crate) async fn authorize(
     // alone, whoever the binding was made for before the row existed. A
     // session the store reports but the database holds no launcher for (a
     // legacy recording) is pinned to its bound owner when that is the caller.
-    let pinned = match session_launcher_in_org(state, org.as_str(), session_id).await? {
+    let launcher = session_launcher_in_org(state, org.as_str(), session_id).await?;
+    let pinned = match launcher {
         Some(launcher) => Some(launcher),
         None => binding
             .as_ref()
@@ -156,6 +186,19 @@ pub(crate) fn start_state(
         {
             summary.fold(&event);
         }
+    }
+    // A subscription request's real cost is its account's plan cost
+    // (`specs/Credentials-Management.md` § Plan cost); the listing is the
+    // kept one, so a summary never waits for it. Only a session with a
+    // subscription request asks for it: the first ask computes the listing
+    // on a task that reads every usage record of the organization, and a
+    // session list attaches a summary to every item, so asking for sessions
+    // with nothing to price would start that work on every list and keep
+    // the store busy under the requests that follow.
+    if summary.has_subscription_requests() {
+        summary.set_plan_estimates(crate::handlers::account_limits::plan_estimates_now(
+            state, tenant_ctx,
+        ));
     }
     summary
 }
@@ -299,7 +342,8 @@ pub(crate) fn follow_sources(
         // A session with no row is served only while its binding holds: when it
         // goes, the stream closes, and the client reconnects and is admitted
         // afresh, or refused.
-        sources.push(state.proxy_usage.stream(
+        sources.push(state.proxy_usage.stream_with_stored(
+            crate::proxy_usage::stored_usage_pool(state),
             tenant_ctx.org_id().as_str(),
             session_id,
             pinned,

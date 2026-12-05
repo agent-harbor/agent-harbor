@@ -1821,6 +1821,22 @@ fn parent_element_needle(parent: &str) -> String {
     serde_json::to_string(parent).unwrap_or_else(|_| format!("\"{parent}\""))
 }
 
+/// The statuses a session list's status filter names, lower-cased: one, or
+/// several separated by commas. At least one entry, so the `IN` list
+/// [`push_session_list_filters`] writes is never empty.
+fn session_status_filter_entries(status: &str) -> Vec<String> {
+    let entries: Vec<String> = status
+        .split(',')
+        .map(|entry| entry.trim().to_ascii_lowercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        vec![String::new()]
+    } else {
+        entries
+    }
+}
+
 /// The values [`push_session_list_filters`] binds, in the order it appends
 /// their placeholders (`postgres` as given to it).
 fn session_list_filter_binds(
@@ -1830,7 +1846,7 @@ fn session_list_filter_binds(
 ) -> Vec<String> {
     let mut binds = Vec::new();
     if let Some(status) = filter.status.as_ref() {
-        binds.push(status.to_ascii_lowercase());
+        binds.extend(session_status_filter_entries(status));
     }
     if let Some(project_id) = filter.project_id.as_ref() {
         binds.push(project_id.clone());
@@ -1875,8 +1891,12 @@ const SHOWN_HANDLE_SUBQUERY_HEAD: &str = " AND id IN (SELECT h.session_id FROM s
 /// Append `filter`'s conditions; [`session_list_filter_binds`] gives their
 /// values in the same order. `postgres` selects the substring function.
 fn push_session_list_filters(sql: &mut String, filter: &SessionListFilter, postgres: bool) {
-    if filter.status.is_some() {
-        sql.push_str(" AND status = ?");
+    if let Some(status) = filter.status.as_ref() {
+        // One status, or several separated by commas (the REST list's
+        // `status=running,queued`): `IN` over each, bound in that order by
+        // [`session_list_filter_binds`].
+        let placeholders = vec!["?"; session_status_filter_entries(status).len()].join(", ");
+        sql.push_str(&format!(" AND status IN ({placeholders})"));
     }
     if filter.project_id.is_some() {
         sql.push_str(" AND project_id = ?");
@@ -3520,6 +3540,19 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?
             .rows_affected();
+        // Its stored events go with it, in the same transaction: a server
+        // finds a session it holds no row for by its events (the REST
+        // server's legacy lookup), so events left behind brought a deleted
+        // session back on a server with no recordings directory to mark the
+        // deletion in
+        // (`issues/2026-12-05-a-deleted-session-comes-back-on-a-server-without-a-recordings-directory.org`).
+        if deleted > 0 {
+            let sql = portable_conn(
+                tx.as_mut(),
+                "DELETE FROM session_events WHERE session_id = ?",
+            );
+            sqlx::query(&sql).bind(session_id).execute(tx.as_mut()).await?;
+        }
         if deleted == 0 {
             // Nothing of this tenant's was deleted: nothing ended either.
             tx.rollback().await?;
@@ -3814,18 +3847,19 @@ impl<'a> RecordingsIndexStore<'a> {
         Self { pool }
     }
 
-    /// Look up a session's recording index row, if any.
-    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
-        let sql = portable(
-            self.pool,
-            r#"
+    /// The statement [`Self::get`] runs, before its placeholder is translated
+    /// to the pool's dialect: one lookup by the primary key. Public so the
+    /// query-plan tests of the import's held lookup check what it runs.
+    pub const GET_SQL: &'static str = r#"
             SELECT session_id, events_ahr_path, acknowledged_seq,
                    finalized, final_event_seq, finalized_at
             FROM recordings_index
             WHERE session_id = ?
-            "#,
-        )
-        .await?;
+            "#;
+
+    /// Look up a session's recording index row, if any.
+    pub async fn get(&self, session_id: &str) -> crate::Result<Option<RecordingsIndexRecord>> {
+        let sql = portable(self.pool, Self::GET_SQL).await?;
         let row = sqlx::query(&sql).bind(session_id).fetch_optional(self.pool).await?;
 
         match row {
@@ -5014,6 +5048,10 @@ pub struct FeedbackRequestRecord {
     /// speculatively while the request is pending, the session exploring each,
     /// and what the answer did to them. `None` when nothing is explored.
     pub exploration: Option<serde_json::Value>,
+    /// The JSON array of related questions an `options` request asks together
+    /// (`specs/Agent-Feedback.md` § "Related options"). `None` on every other
+    /// request.
+    pub questions: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -5047,6 +5085,9 @@ pub struct CreateFeedbackRequestParams {
     pub question: String,
     /// Options for multiple choice (FeedbackType::Options)
     pub options: Option<serde_json::Value>,
+    /// Related questions of an options request, instead of `options`
+    /// (`specs/Agent-Feedback.md` § "Related options").
+    pub questions: Option<serde_json::Value>,
     /// Rich media or links attached to the feedback request.
     pub attachments: Option<serde_json::Value>,
     /// Agent-supplied structured context.
@@ -5097,6 +5138,23 @@ pub struct FeedbackRequestFilter {
     pub limit: Option<i64>,
     /// Number of results to skip (for pagination)
     pub offset: Option<i64>,
+    /// The order the results come in, which `limit` and `offset` count in.
+    pub order: FeedbackRequestOrder,
+}
+
+/// The order [`FeedbackRequestStore::list`] returns feedback requests in.
+///
+/// The order is applied by the query, before `LIMIT`, so a limited read keeps
+/// the first rows of this order rather than an arbitrary subset.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedbackRequestOrder {
+    /// Newest created first (`created_at DESC, id DESC`).
+    #[default]
+    NewestCreated,
+    /// Most recently answered first. A request from before `answered_at` was
+    /// recorded falls back to its `updated_at`; a request with neither time
+    /// comes last. Ties go to the newer id.
+    NewestAnswered,
 }
 
 /// Which state a feedback request's channel delivery must be in for a
@@ -5274,12 +5332,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
              CAST(exploration AS TEXT) AS exploration, \
-             CAST(answered_at AS TEXT) AS answered_at"
+             CAST(answered_at AS TEXT) AS answered_at, \
+             CAST(questions AS TEXT) AS questions"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration, answered_at"
+             origin, channel_delivery, relayed_from, exploration, answered_at, questions"
         }
     }
 
@@ -5406,6 +5465,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
+        let questions_json = params.questions.as_ref().map(serde_json::to_string).transpose()?;
         let attachments_json =
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
@@ -5435,12 +5495,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key, delivery_state
+                origin, origin_channel, relayed_from, relay_key, delivery_state, questions
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?, 'pending')
+                    {json_expression}, ?, {json_expression}, ?, 'pending', {json_expression})
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -5464,6 +5524,7 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&origin_channel)
             .bind(&relayed_from_json)
             .bind(&relay_key)
+            .bind(&questions_json)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -5647,7 +5708,25 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND origin_channel = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC, id DESC");
+        match filter.order {
+            FeedbackRequestOrder::NewestCreated => {
+                sql.push_str(" ORDER BY created_at DESC, id DESC");
+            }
+            // `updated_at` is NOT NULL, so the fallback leaves no NULL key
+            // in practice; NULLS LAST still keeps an unknown time behind every
+            // known one. PostgreSQL compares the `timestamptz` values
+            // themselves. SQLite stores text, so the key is `julianday`, which
+            // reads both the RFC 3339 form (`…T…Z`, what the store writes) and
+            // the `YYYY-MM-DD HH:MM:SS` form, and orders them as times rather
+            // than as strings (https://sqlite.org/lang_datefunc.html). SQLite
+            // already sorts NULL lowest, hence last under DESC.
+            FeedbackRequestOrder::NewestAnswered if is_postgres => {
+                sql.push_str(" ORDER BY COALESCE(answered_at, updated_at) DESC NULLS LAST, id DESC")
+            }
+            FeedbackRequestOrder::NewestAnswered => {
+                sql.push_str(" ORDER BY julianday(COALESCE(answered_at, updated_at)) DESC, id DESC")
+            }
+        }
 
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
@@ -6511,7 +6590,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// exploration, delivery_operation_state
+    /// exploration, answered_at, questions, delivery_operation_state (the last
+    /// two read by name)
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -6523,6 +6603,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
         let exploration_str: Option<String> = row.try_get(21)?;
+        let questions_str: Option<String> = row.try_get("questions")?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -6549,7 +6630,8 @@ impl<'a> FeedbackRequestStore<'a> {
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
             answered_at: row.try_get(22)?,
-            delivery_operation_state: row.try_get(23)?,
+            questions: questions_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get("delivery_operation_state")?,
         })
     }
 }
@@ -6995,6 +7077,31 @@ impl<'a> LoginRequestStore<'a> {
             result.push(Self::map_row(&row)?);
         }
         Ok(result)
+    }
+
+    /// Every organization (`org_id`) holding a request of `kind`, ordered:
+    /// what a one-time maintenance step at server start walks, such as the
+    /// fill of the capability policies' `admitted` lists
+    /// (`ah_rest_server::handlers::capability_policy::upgrade_admitted_at_start`).
+    /// It is not scoped to a tenant, like
+    /// `ConfigFragmentsStore::list_org_ids_with_fragment`; each organization's
+    /// records are then read through a store for that tenant.
+    pub async fn org_ids_with_kind(
+        database: &crate::Database,
+        kind: RequestKind,
+    ) -> crate::Result<Vec<String>> {
+        let mut conn = database.pool().acquire().await?;
+        // Cast for PostgreSQL, whose `org_id` the `Any` driver does not
+        // decode as a string otherwise.
+        let sql = portable_conn(
+            conn.as_mut(),
+            "SELECT DISTINCT CAST(org_id AS TEXT) AS org_id FROM login_requests \
+             WHERE kind = ? ORDER BY org_id",
+        );
+        let rows = sqlx::query(&sql).bind(kind.as_str()).fetch_all(conn.as_mut()).await?;
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("org_id").map_err(Into::into))
+            .collect()
     }
 
     /// Transition a pending login request into a terminal state.
@@ -9875,6 +9982,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "What is your favorite color?".to_string(),
@@ -10327,6 +10435,7 @@ mod tests {
         for idx in 0..128 {
             let feedback = feedback_store
                 .create(&CreateFeedbackRequestParams {
+                    questions: None,
                     task_id: "feedback-readback-task".to_string(),
                     feedback_type: FeedbackType::Question,
                     question: format!("Question {idx}?"),
@@ -10394,6 +10503,7 @@ mod tests {
 
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Choose an option".to_string(),
@@ -10425,6 +10535,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Do you approve?".to_string(),
@@ -10471,6 +10582,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: "Ship it?".to_string(),
@@ -10550,6 +10662,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Test question".to_string(),
@@ -10590,6 +10703,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Information,
                 question: "FYI: something happened".to_string(),
@@ -10621,6 +10735,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Keep the guest checkout?".to_string(),
@@ -10674,6 +10789,7 @@ mod tests {
         let tenant_ctx = TenantContext::default();
         let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let params = |question: &str| CreateFeedbackRequestParams {
+            questions: None,
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -10843,6 +10959,7 @@ mod tests {
     /// A Telegram-originated question on `task_id`.
     fn telegram_feedback_params(task_id: &str, question: &str) -> CreateFeedbackRequestParams {
         CreateFeedbackRequestParams {
+            questions: None,
             task_id: task_id.to_string(),
             feedback_type: FeedbackType::Question,
             question: question.to_string(),
@@ -11312,6 +11429,7 @@ mod tests {
         // Create feedback for task 1
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Task 1 Question 1".to_string(),
@@ -11328,6 +11446,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Confirmation,
                 question: "Task 1 Question 2".to_string(),
@@ -11346,6 +11465,7 @@ mod tests {
         // Create feedback for task 2
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Task 2 Question 1".to_string(),
@@ -11383,6 +11503,7 @@ mod tests {
         // Create multiple feedback requests
         let fb1 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 1".to_string(),
@@ -11399,6 +11520,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Pending question 2".to_string(),
@@ -11415,6 +11537,7 @@ mod tests {
             .unwrap();
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Question 3".to_string(),
@@ -11457,6 +11580,7 @@ mod tests {
         // Create various feedback requests
         feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-1".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "Q1".to_string(),
@@ -11473,6 +11597,7 @@ mod tests {
             .unwrap();
         let fb2 = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "task-2".to_string(),
                 feedback_type: FeedbackType::Options,
                 question: "Q2".to_string(),
@@ -11531,6 +11656,7 @@ mod tests {
         let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
         let feedback = feedback_store
             .create(&CreateFeedbackRequestParams {
+                questions: None,
                 task_id: "test-task".to_string(),
                 feedback_type: FeedbackType::Question,
                 question: "To be deleted".to_string(),
@@ -11559,6 +11685,7 @@ mod tests {
     #[test]
     fn test_feedback_record_is_terminal() {
         let record = FeedbackRequestRecord {
+            questions: None,
             id: FeedbackRequestId(1),
             task_id: "test-task".to_string(),
             feedback_type: FeedbackType::Question,

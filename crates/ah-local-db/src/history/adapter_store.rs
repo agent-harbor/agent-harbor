@@ -25,10 +25,10 @@
 //!   sealed, opened only to name a partition in the sources listing;
 //! - `encrypted_payload`: the whole normalized [`ConversationTranscript`],
 //!   compressed and sealed under its own conversation key with the id and
-//!   source bound in as associated data;
-//! - its blind-index tokens in `history_blind_index` (keyed HMACs of words
-//!   and 3-grams of the title, the bodies and the attachments' extracted
-//!   text), in the same scheme as `chat_blind_index`.
+//!   source bound in as associated data.
+//!
+//! No search index is kept beside them (SDS30): a search decrypts the most
+//! recently active conversations (`super::EncryptedHistoryStore::search`).
 //!
 //! **Writing a conversation again merges it** with the stored one: messages
 //! are united by their id (the newer copy of a message wins), the activity
@@ -48,11 +48,14 @@ use sqlx::Row as _;
 
 use super::{HistoryError, HistoryResult};
 use crate::chat_history::{
-    BLIND_TOKEN_HMAC_LEN, BlindTokenKind, ChatAeadCipher, ChatHistoryError,
-    EncryptedChatHistoryStore, ImmediateTx, build_blind_index_over, compress_and_encrypt_bytes,
-    compute_blind_token, decrypt_and_decompress_bytes, extract_word_trigrams,
-    format_chat_timestamp, hmac_sha256, parse_chat_timestamp,
+    ChatAeadCipher, ChatHistoryError, EncryptedChatHistoryStore, ImmediateTx,
+    compress_and_encrypt_bytes, decrypt_and_decompress_bytes, format_chat_timestamp, hmac_sha256,
+    parse_chat_timestamp,
 };
+
+/// The bytes of a keyed HMAC an id or a partition tag keeps (128 bits). Fixed:
+/// a stored id or tag must be minted again identically.
+const KEYED_TAG_LEN: usize = 16;
 
 /// The most messages one adapter conversation keeps (the newest). A channel
 /// day or a mail thread stays far below it; a runaway source cannot grow one
@@ -105,8 +108,7 @@ impl<'a> AdapterStore<'a> {
     /// The keyed tag of a partition: equal partitions have equal tags, and
     /// the tag discloses nothing of the account without the history key.
     pub(super) fn partition_tag(&self, source: &str, partition: &str) -> Vec<u8> {
-        self.keyed("AH/history/partition-tag/v1", &[source, partition])[..BLIND_TOKEN_HMAC_LEN]
-            .to_vec()
+        self.keyed("AH/history/partition-tag/v1", &[source, partition])[..KEYED_TAG_LEN].to_vec()
     }
 
     /// The store's id for a platform conversation.
@@ -303,89 +305,9 @@ impl<'a> AdapterStore<'a> {
         .bind(sealed)
         .execute(&mut *conn)
         .await?;
-
-        let mut texts: Vec<&str> = Vec::new();
-        for message in &merged.messages {
-            texts.push(message.message.body.as_str());
-            for attachment in &message.attachments {
-                if let Some(text) = &attachment.extracted_text {
-                    texts.push(text.as_str());
-                }
-                texts.push(attachment.name.as_str());
-            }
-        }
-        let tokens = build_blind_index_over(
-            self.store.keys().blind_index_key(),
-            &merged.conversation.title,
-            texts,
-        );
-        sqlx::query("DELETE FROM history_blind_index WHERE conversation_id = ?")
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        for (hmac, kind) in tokens {
-            sqlx::query(
-                "INSERT OR IGNORE INTO history_blind_index (token_hmac, token_kind, \
-                 conversation_id) VALUES (?, ?, ?)",
-            )
-            .bind(hmac.to_vec())
-            .bind(kind.as_i32())
-            .bind(id)
-            .execute(&mut *conn)
-            .await?;
-        }
         Ok(())
     }
-
-    /// The conversations whose blind index holds every 3-gram of every word
-    /// in `words`; `None` when no word has one (see
-    /// `EncryptedChatHistoryStore::trigram_candidates`).
-    pub(super) async fn trigram_candidates(
-        &self,
-        words: &[String],
-    ) -> HistoryResult<Option<BTreeSet<String>>> {
-        let hmacs: BTreeSet<[u8; BLIND_TOKEN_HMAC_LEN]> = words
-            .iter()
-            .flat_map(|word| extract_word_trigrams(word))
-            .map(|tri| {
-                compute_blind_token(
-                    self.store.keys().blind_index_key(),
-                    BlindTokenKind::Trigram,
-                    &tri,
-                )
-            })
-            .collect();
-        if hmacs.is_empty() {
-            return Ok(None);
-        }
-        let mut intersection: Option<BTreeSet<String>> = None;
-        for hmac in hmacs {
-            let rows = sqlx::query(
-                "SELECT conversation_id FROM history_blind_index \
-                 WHERE token_hmac = ? AND token_kind = ?",
-            )
-            .bind(hmac.to_vec())
-            .bind(BlindTokenKind::Trigram.as_i32())
-            .fetch_all(self.store.pool())
-            .await?;
-            let set: BTreeSet<String> = rows
-                .into_iter()
-                .filter_map(|row| row.try_get::<String, _>("conversation_id").ok())
-                .collect();
-            let next = match intersection {
-                None => set,
-                Some(previous) => previous.intersection(&set).cloned().collect(),
-            };
-            let empty = next.is_empty();
-            intersection = Some(next);
-            if empty {
-                break;
-            }
-        }
-        Ok(Some(intersection.unwrap_or_default()))
-    }
 }
-
 /// `HMAC-SHA-256(key, label ‖ 0 ‖ part₁ ‖ 0 ‖ part₂ …)`, the keyed value the
 /// adapter store derives its ids and partition tags from.
 fn keyed_mac(key: &[u8], label: &str, parts: &[&str]) -> [u8; 32] {
@@ -401,7 +323,8 @@ fn keyed_mac(key: &[u8], label: &str, parts: &[&str]) -> [u8; 32] {
 /// `mail-…`, `forum-…`): a keyed HMAC of the source, the partition, the
 /// platform and the platform's conversation id under `key`.
 ///
-/// The SDS8 store keys it with its blind-index key; the SDS3 store
+/// The SDS8 store keys it with `K_idx` (`ChatHistoryKeyHierarchy::blind_index_key`,
+/// which keys no index since SDS30); the SDS3 store
 /// (`super::fts_store`) keys it with the same key, carried over by the
 /// migration, so a conversation keeps its id across the move and a later sync
 /// of the same platform conversation merges into it.
@@ -418,10 +341,7 @@ pub(super) fn mint_conversation_id(
         "AH/history/conversation-id/v1",
         &[source, partition, platform, platform_conversation_id],
     );
-    Ok(format!(
-        "{prefix}-{}",
-        hex::encode(&mac[..BLIND_TOKEN_HMAC_LEN])
-    ))
+    Ok(format!("{prefix}-{}", hex::encode(&mac[..KEYED_TAG_LEN])))
 }
 
 /// The partition and the platform's conversation id an adapter source's

@@ -117,7 +117,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "f29a1d10757d909a7ff4e0405d5bbbccd5f3ed2c04a86b7909ff15f44d6171e7";
+  expectedDependencyManifestFingerprint = "593455c1bf01e0d9d5361cb96ce875d6aef2714c5613b224ac150679a01a9cc5";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

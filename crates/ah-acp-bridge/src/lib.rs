@@ -133,6 +133,12 @@ pub fn session_event_to_notification(
         ApiSessionEvent::PreventedHalts(evt) => {
             agent_chunk(&format!("[prevented_halts] {}", evt.count))
         }
+        // A runner's report to its daemon, never stored or served (Agent
+        // Session Supervision §3.3); one that reaches a client is only noted.
+        ApiSessionEvent::RunnerReport(_) => agent_chunk("[runner_report]"),
+        // The session's account handoff, which a migration or a seed reads
+        // from the recording; a client is only told it was written.
+        ApiSessionEvent::SessionAccountHandoff(_) => agent_chunk("[session_account_handoff]"),
         ApiSessionEvent::LlmUsage(evt) => agent_chunk(&format!(
             "[llm_usage] {} {} ({})",
             bytes_to_string(&evt.model),
@@ -1360,6 +1366,12 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "count": evt.count,
             "timestamp": evt.timestamp,
         }),
+        // Never served (Agent Session Supervision §3.3): its content (PIDs,
+        // a cgroup path) is not passed on.
+        ApiSessionEvent::RunnerReport(evt) => json!({
+            "type": "runner_report",
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::LlmUsage(evt) => json!({
             "type": "llm_usage",
             "requestId": bytes_to_string(&evt.request_id),
@@ -1403,7 +1415,8 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionStarted(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
-        | ApiSessionEvent::SessionAccountSwitched(_) => {
+        | ApiSessionEvent::SessionAccountSwitched(_)
+        | ApiSessionEvent::SessionAccountHandoff(_) => {
             serde_json::to_value(event).unwrap_or_else(|_| json!({}))
         }
         ApiSessionEvent::SessionAwaitingInput(evt) => json!({

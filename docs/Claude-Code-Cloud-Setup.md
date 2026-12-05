@@ -62,7 +62,7 @@ phases:
 | `get-task --get-setup-env` → `ah_export_setup_env`                  | Hook, every start. Accepted variables are written to `$CLAUDE_ENV_FILE` so Claude's Bash commands see them. The blocklist in `common-setup-env` still applies |
 | `download-internet-resources`                                       | Hook, once per VM                                                                                                                                             |
 | `.agents/<provider>-setup`, `.agents/common-post-setup`             | `.agents/claude-code-setup`, `.agents/common-post-setup`: hook, once per VM                                                                                   |
-| `common-materialize-extras`                                         | Hook, once per VM. Unpacks into `$HOME`, so bundled `.claude/` content lands in `~/.claude`                                                                   |
+| `common-materialize-extensions`                                     | Hook, once per VM. Unpacks into `$HOME`, so bundled `.claude/` content lands in `~/.claude`                                                                   |
 | `get-task` / `start-work` symlinks                                  | Setup links them into `/usr/local/bin`                                                                                                                        |
 | Move the checkout to `$TMPDIR`                                      | Not needed. `/opt/agent-harbor` is outside the workspace, and the hook needs the files in later sessions                                                      |
 
@@ -77,8 +77,12 @@ because SessionStart stdout is added to Claude's context.
 
 `claude-code-setup` registers the hook in `~/.claude/settings.json`. If your
 sessions don't pick up user-level hooks, commit this to the target
-repository's `.claude/settings.json` instead. It's safe for local users,
-because the hook exits immediately unless `CLAUDE_CODE_REMOTE=true`:
+repository's `.claude/settings.json` instead. It's safe for local users:
+where `/opt/agent-harbor` is absent the command succeeds without running
+anything, and the hook itself exits immediately unless
+`CLAUDE_CODE_REMOTE=true`. A hook that runs and fails keeps its non-zero
+status, so its failure line reaches the user as it does from the user-level
+hook:
 
 ```json
 {
@@ -89,7 +93,7 @@ because the hook exits immediately unless `CLAUDE_CODE_REMOTE=true`:
         "hooks": [
           {
             "type": "command",
-            "command": "[ -x /opt/agent-harbor/claude-code-session-start ] && /opt/agent-harbor/claude-code-session-start || true",
+            "command": "[ ! -x /opt/agent-harbor/claude-code-session-start ] || /opt/agent-harbor/claude-code-session-start",
             "timeout": 600
           }
         ]

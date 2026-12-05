@@ -262,6 +262,13 @@ impl HandoffFeedbackRelay {
                 .as_ref()
                 .map(|options| encode(serde_json::to_value(options), "options"))
                 .transpose()?,
+            // The mirror keeps the related questions, so the answer given here
+            // is checked against the same requirements before it is relayed.
+            questions: remote
+                .questions
+                .as_ref()
+                .map(|questions| encode(serde_json::to_value(questions), "questions"))
+                .transpose()?,
             attachments: remote
                 .attachments
                 .as_ref()

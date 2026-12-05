@@ -1,0 +1,114 @@
+#+TITLE: An inbound email answered 202 waits in an in-process queue, so a restart before dispatch loses it and every retry is a duplicate
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Communication-Channels.md, crates/ah-rest-server/src/inbound_email/sink.rs, crates/ah-rest-server/src/server.rs
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 round 4 (deep-think review of the communication-channels cluster, batch r4ah1), checked 2026-11-29
+  :END:
+
+* Observed
+
+  Found by reading the spec and code. Nothing was run.
+
+  =specs/Communication-Channels.md= § "Inbound email: agent mailboxes":
+
+  - "Verification order", steps 4 and 6: "4. The nonce is claimed (retry
+    semantics below)." ... "6. The message is handed to the dispatch seam:
+    `202 {\"status\":\"accepted\"}`."
+  - "The dispatch seam": "The server's sink is a bounded in-process queue
+    whose receiver purpose dispatch takes once at startup; a full queue is
+    `503`. Purpose dispatch consumes the queue and is not part of
+    ingestion."
+  - "Retries and replays": "the same nonce with the same digest, after the
+    delivery was accepted, is answered `202 {\"status\":\"duplicate\"}`
+    without reprocessing". Claims are durable: they "live in the server
+    database (`inbound_email_nonces`)".
+  - "Retention": "The raw message is never written to disk by ingestion or
+    dispatch".
+  - The hosted SES adapter: "It deletes the stored copy on `202`".
+
+  Read together: a message is acknowledged once it is in memory, its nonce
+  claim is durable, and no copy is kept anywhere else. If the server stops
+  between the =202= and dispatch (a crash, or an ordinary restart or
+  upgrade), the message is gone: the adapter has deleted its copy, and a
+  retry of the same delivery is answered =duplicate= and not processed.
+  The lost message may be a login verification mail or an agent's reply in
+  a conversation it waits on.
+
+  Code: =crates/ah-rest-server/src/inbound_email/sink.rs= declares
+  =DEFAULT_QUEUE_CAPACITY: usize = 256=, and =crates/ah-rest-server/src/server.rs=
+  registers the dispatcher as =dispatcher.spawn(receiver).abort_handle()=.
+  The checker found no drain of the queue on shutdown in the spec or the
+  code; this is read, not run.
+
+* Expected
+
+  Not specified. Proposed: a =202= means the server owns the message durably
+  — a restart after it neither loses the message nor turns its retry into a
+  no-op. The spec states which of these holds and the code follows.
+
+* Evidence
+
+  Inferred from reading at agent-harbor =8b3c12e15= (the review snapshot):
+  =specs/Communication-Channels.md=, =crates/ah-rest-server/src/inbound_email/=,
+  =crates/ah-rest-server/src/server.rs=. Nothing was run.
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim and widened it: an ordinary restart can drop
+  queued messages too, and the relay webhook (=200=) and the IMAP source
+  (which marks a message =\Seen= once ingestion decides) have the same
+  window. It rated it medium: the window is short, a lost login mail can be
+  recovered by retrying the login, and the hosted MX may not be live yet
+  (=milestones/2026-10-15-Inbound-Email.milestones.org=: "the MX for
+  mail.agent-harbor.com enabled once the adapter key is provisioned",
+  open).
+
+  Searched =issues/= at =8b3c12e15= for =in-process queue=, =inbound email=,
+  =InboundMessageSink= and =duplicate=, and the names of deleted records:
+  no record of this defect. Related, different:
+  =2026-11-28-the-login-mailbox-gives-the-server-a-fresh-sign-in-factor-that-the-zero-knowledge-threat-model-does-not-name.org=.
+
+* Suggested direction
+
+  The retention rule ("never written to disk") is deliberate, because login
+  mail carries credentials, so a durable inbox has a cost. Two options:
+  move the acknowledgement after dispatch (the adapter keeps its encrypted,
+  one-day copy until dispatch has settled each recipient, and the nonce
+  claim is completed only then, so a retry after a crash is processed); or
+  keep an encrypted durable inbox with per-recipient state and recover it
+  at startup, and amend the retention rule to bound it. The first keeps
+  the retention rule as it is.
+
+* Related
+
+  - [[file:../specs/Communication-Channels.md][Communication-Channels.md]] § "Inbound email: agent mailboxes".
+  - =milestones/2026-10-15-Inbound-Email.milestones.org=.
+
+* Confirmation
+
+  Not yet confirmed. Owning repository: agent-harbor.
+
+  An integration test of =ah-rest-server='s inbound message API, beside the
+  existing inbound-email tests in =crates/ah-rest-server/tests/=:
+
+  1. Start the server with a dispatcher that blocks (a test purpose handler
+     that waits on a barrier), post one signed message to a test mailbox,
+     and assert the =202 accepted=.
+  2. Stop the server before the handler is released (an ordinary shutdown;
+     a second variant aborts the process), and start it again on the same
+     database.
+  3. Assertion 1 (the loss claim): the message reaches its purpose handler
+     after the restart. Today it does not.
+  4. Assertion 2 (the retry claim): re-post the identical signed delivery;
+     either it is processed, or the first acceptance was already
+     dispatched. Today it is answered =202 duplicate= and nothing is
+     dispatched.
+  5. Control: the same post without a restart reaches the handler and
+     passes today.
+
+  Exact comparison of handler invocations. Linux is enough.

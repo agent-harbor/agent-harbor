@@ -33,11 +33,14 @@ operator's words and the dropped styles are Appendix A.
 
 - **FST-1** Five author roles, as in FEED-1..9: `self` (the viewer),
   `operator` (another human), `agent`, `subagent`, `system`. Each row has
-  exactly one; the prototype derives it from the event (`user_input` with no
-  `userName` or the viewer's own id → `self`; with another `userName` /
-  identity → `operator`; sub-agent rows and their members → `subagent`;
-  technical, hidden, orchestration, starting point → `system`; everything
-  else → `agent`).
+  exactly one, derived from the event: a `user_input` whose author account
+  id is the viewer's → `self`; one with another account id → `operator`;
+  one with no account id → `self` only while the session has no other human
+  participant, otherwise `operator`, named by its `userName`, or
+  "Unknown" with the initials `?` when it has none (a display name alone
+  never makes a row `self`); sub-agent rows and their members →
+  `subagent`; technical, hidden, orchestration, starting point → `system`;
+  everything else → `agent`.
 - **FST-2** Author colour tokens, defined once for every theme
   (`--author-self`, `--author-agent`, `--author-subagent`,
   `--author-system`, `--author-operator-0..7`; `tokens.css`), in OKLCH: an
@@ -72,11 +75,12 @@ operator's words and the dropped styles are Appendix A.
     in Solar Dark, Solar Light and Daylight, 0.074..0.078 in Nocturne, Fjord
     and Onyx (their text spans a shorter lightness range). Each operator is
     also paired with initials (FST-5).
-- **FST-4** Other operators' colour index = a stable hash (FNV-1a 32-bit)
-  of the operator's identity (account id; the display name only when no id
-  exists) modulo 4 (round 3; was 8); a second operator in the same session that hashes to a
-  taken index takes the next free one (FEED-4). Same operator, same colour
-  on every page and in both themes.
+- **FST-4** Other operators' colour index (the promise is FEED-4's) = a
+  stable hash (FNV-1a 32-bit) of the operator's identity (account id; the
+  display name only when no id exists) modulo 4, so the first four
+  operators of a session draw from the four hues of `operator-0..3`; an
+  operator that hashes to a taken index takes the next free one of the
+  eight `operator-0..7`.
 - **FST-5** Colour is never the only author cue (FEED-1, WCAG 1.4.1): every
   style pairs the hue with a **shape** — the mark (provider glyph for
   models, initials for humans, "You" for `self`) — and with its own
@@ -591,8 +595,9 @@ FST-B-29:
 
 - **FST-B-38 Time/avatar variants to choose from.** Historical: the
   variants were reviewed, T1 was kept (FST-B-37, FST-B-41) and the
-  prototypes are retired (FST-B-56); the `timeVariant` arg and the In Page
-  stories no longer exist. The operator
+  prototypes are retired (FST-B-56); the `timeVariant` arg, the In Page
+  stories and the T2–T4 code paths in `ActivityFeedView` and
+  `activity-feed.css` no longer exist (removed 2026-11-27). The operator
   (2026-11-23, verbatim): "You can drop the old abandoned prototypes and build some for solving the timestamp/avatars issues". The chat prototype offers four
   treatments behind the story arg `timeVariant`, on the same In Page
   stories (multi-author, Codex, Claude Code), all with no reserved column,
@@ -976,6 +981,12 @@ anymore as well"
   only the rows near the viewport are in the DOM, between two spacers,
   measured as they render (the shared `createRowVirtualizer`, TDP-AREQ7's
   "the GUI feed is virtualized"); a seek is an index lookup and a scroll.
+  The bound holds for expanded rows too: the members of an expanded Compact
+  group (FST-B-18) and the entries of an unfolded Executive turn
+  (FST-B-19) are windowed with the top-level rows, so expanding a group of
+  3,000 calls puts only the members near the viewport in the DOM; they stay
+  inside their parent row (no fork point between them), and the expanded
+  row's header keeps focus and its place on screen.
   Group titles (FST-B-48) measure in one batch per frame and code blocks
   on their resize observer's first report, so a scroll that mounts rows
   lays the page out once. Measured on the 2,000-call story

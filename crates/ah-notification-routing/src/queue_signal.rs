@@ -31,12 +31,13 @@
 //! yourself" (`RefusalKind::falls_back_to_direct_write`), which the writer
 //! makes straight to the file. The daemon sees those with
 //! [`ForeignQueueWrites::watch`]: once a second it reads
-//! `PRAGMA data_version` on a connection of its own, and when another
-//! connection committed, it names the sessions that gained a queue row and
-//! they are signalled; when it cannot tell, every waiter is. It watches the
-//! queue's own SQLite file, so it works whatever the daemon's main database
-//! is (in single-owner PostgreSQL mode the queue stays in a per-host SQLite
-//! file). The readers keep a long backstop read for anything else.
+//! `PRAGMA data_version` on a connection of its own, whose statements are
+//! not logged, and when another connection committed, it names the sessions
+//! that gained a queue row and they are signalled; when it cannot tell,
+//! every waiter is. It watches the queue's own SQLite file, so it works
+//! whatever the daemon's main database is (in single-owner PostgreSQL mode
+//! the queue stays in a per-host SQLite file). The readers keep a long
+//! backstop read for anything else.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +195,12 @@ pub fn signal(org_id: &str, session_id: &str) {
     QueueSignals::global().signal(org_id, session_id);
 }
 
+/// The look of [`ForeignQueueWrites::check`]: each session that gained a
+/// queue row past the bound rowid, with its highest one. Public so a test can
+/// hold its query plan to a rowid range (`tests/agent_session_queue.rs`).
+pub const FOREIGN_ROWS_SQL: &str = "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
+     NOT INDEXED WHERE rowid > ? GROUP BY org_id, session_id";
+
 /// The queue rows another connection added, found by rowid.
 ///
 /// Every write a reader must be woken for adds a row to
@@ -231,13 +238,8 @@ impl ForeignQueueWrites {
             self.seen = Some(newest);
             return Ok(0);
         };
-        let added: Vec<(String, String, i64)> = sqlx::query_as(
-            "SELECT org_id, session_id, MAX(rowid) FROM agent_session_events \
-             WHERE rowid > ? GROUP BY org_id, session_id",
-        )
-        .bind(seen)
-        .fetch_all(pool)
-        .await?;
+        let added: Vec<(String, String, i64)> =
+            sqlx::query_as(FOREIGN_ROWS_SQL).bind(seen).fetch_all(pool).await?;
         for (org_id, session_id, newest) in &added {
             signals.signal(org_id, session_id);
             self.seen = Some(self.seen.unwrap_or(seen).max(*newest));
@@ -249,8 +251,8 @@ impl ForeignQueueWrites {
     /// database and signal the sessions that gained a queue row. Runs until
     /// dropped (the daemon runs it for its lifetime).
     ///
-    /// `PRAGMA data_version` on a connection detached from the pool changes
-    /// when any *other* connection commits
+    /// `PRAGMA data_version` on a connection of its own, outside the pool,
+    /// changes when any *other* connection commits
     /// (<https://www.sqlite.org/pragma.html#pragma_data_version>), the
     /// pool's own included, so an unchanged value skips the look. The
     /// daemon's own writes are signalled already; looking after them finds
@@ -299,14 +301,21 @@ impl ForeignQueueWrites {
 /// How often the daemon looks for queue writes it did not make.
 pub const FOREIGN_WRITE_LOOK_INTERVAL: Duration = Duration::from_secs(1);
 
-/// `PRAGMA data_version` on the watch's own connection, detached from the
-/// pool so the pool's commits count as another connection's.
+/// `PRAGMA data_version` on the watch's own connection, outside the pool
+/// so the pool's commits count as another connection's.
+///
+/// The connection is opened with the pool's options (the same file, key and
+/// pragmas) but with statement logging disabled: a poll once a second would
+/// otherwise log a statement once a second for the daemon's lifetime, and
+/// keep a test that waits for a quiet statement log from ever seeing one.
+/// <https://docs.rs/sqlx/0.8/sqlx/trait.ConnectOptions.html#method.disable_statement_logging>
 async fn data_version(
     pool: &sqlx::SqlitePool,
     connection: &mut Option<sqlx::SqliteConnection>,
 ) -> Result<i64, sqlx::Error> {
     if connection.is_none() {
-        *connection = Some(pool.acquire().await?.detach());
+        let options = crate::store::quiet_sqlite_options(pool);
+        *connection = Some(sqlx::ConnectOptions::connect(&options).await?);
     }
     let connection = connection.as_mut().ok_or(sqlx::Error::PoolClosed)?;
     sqlx::query_scalar("PRAGMA data_version").fetch_one(connection).await

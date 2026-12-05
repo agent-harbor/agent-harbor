@@ -186,7 +186,7 @@ fn make_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: std::collections::HashMap::new(),
         webhooks: Vec::new(),
@@ -918,5 +918,186 @@ async fn e2e_switch_os_carries_associated_account_and_fails_closed_before_confir
     assert_eq!(
         target.portability,
         ah_rest_api_contract::AccountPortability::LongLivedIssuedToken
+    );
+}
+
+/// The handoff `bind_corp_session` records on the row.
+fn corp_row_handoff() -> ah_rest_api_contract::SwitchOsAccountHandoff {
+    ah_rest_api_contract::SwitchOsAccountHandoff {
+        associated_account: Some("corp-account-a".to_string()),
+        associated_provider: Some("anthropic".to_string()),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: Some(vec![
+            "corp-account-a".to_string(),
+            "corp-account-b".to_string(),
+        ]),
+        history_exposed_repositories: vec!["repo-company-a".to_string()],
+        governing_data_sources: Vec::new(),
+    }
+}
+
+/// A data source that admits `corp-account-a` only.
+fn finance_source() -> ah_domain_types::DataSourceGovernance {
+    ah_domain_types::DataSourceGovernance {
+        source: "directory:finance".to_string(),
+        allowed_providers: None,
+        allowed_accounts: Some(vec!["corp-account-a".to_string()]),
+    }
+}
+
+fn tool_result(id: &str) -> SessionEvent {
+    SessionEvent::ToolResult(ah_rest_api_contract::SessionToolResultEvent {
+        tool_name: b"Bash".to_vec(),
+        tool_output: b"ok".to_vec(),
+        tool_execution_id: id.as_bytes().to_vec(),
+        status: ah_rest_api_contract::SessionToolStatus::Completed,
+        exit_code: 0,
+        output_metrics_json: None,
+        pipeline_stages_json: None,
+        timestamp: 1,
+    })
+}
+
+/// FM2 Spec Changes record 20: the session's recording carries its account
+/// handoff, written at start and again whenever it changes. The server
+/// writes it from the session's row: right after `SessionStarted` (the
+/// binding the launch recorded), and, when a data source joined the
+/// governing set during the turn (a row change no event announces), right
+/// before the tool result that let its content in. An unchanged handoff is
+/// not written again. Replaying the `events.ahr` the server wrote gives the
+/// current handoff, exposure record included.
+#[tokio::test]
+async fn the_recording_carries_the_account_handoff_from_start_and_on_change() {
+    use ah_rest_server::ahr_events::{
+        AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
+    };
+
+    let (dir, db) = open_db().await;
+    let recordings = dir.path().join("recordings");
+    let writers = Arc::new(AhrEventWriterRegistry::new(
+        recordings.clone(),
+        ah_core::EventStoragePolicy::Hybrid,
+    ));
+    let store = Arc::new(DatabaseSessionStore::with_ahr_writers(
+        Arc::clone(&db),
+        Arc::clone(&writers),
+    ));
+    let session_id = seed_live_session(&store).await;
+    bind_corp_session(&db, &session_id).await;
+
+    store
+        .add_session_event(&session_id, SessionEvent::session_started(1))
+        .await
+        .unwrap();
+    // A tool reads a governed data source: the row's governing set grows.
+    assert!(
+        ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+            .record_data_source_read(&session_id, &finance_source())
+            .await
+            .expect("the read is recorded")
+    );
+    store.add_session_event(&session_id, tool_result("call-1")).await.unwrap();
+    // Nothing changed since: no handoff is written again.
+    store.add_session_event(&session_id, tool_result("call-2")).await.unwrap();
+    writers.flush_session(&session_id);
+
+    let recorded =
+        reconstruct_session_events(&events_ahr_path(&recordings, &session_id)).expect("read");
+    let kinds: Vec<&str> = recorded
+        .iter()
+        .map(|event| match event {
+            SessionEvent::SessionStarted(_) => "started",
+            SessionEvent::SessionAccountHandoff(_) => "handoff",
+            SessionEvent::ToolResult(_) => "result",
+            _ => "other",
+        })
+        .filter(|kind| *kind != "other")
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["started", "handoff", "handoff", "result", "result"],
+        "written at start, and again before the content the change let in"
+    );
+    let handoffs: Vec<_> = recorded.iter().filter_map(SessionEvent::account_handoff).collect();
+    assert_eq!(handoffs[0], corp_row_handoff(), "the handoff at start");
+    let mut grown = corp_row_handoff();
+    grown.governing_data_sources = vec![finance_source()];
+    assert_eq!(handoffs[1], grown, "the exposure record grew");
+    assert_eq!(
+        ah_rest_api_contract::replay_account_handoff(&recorded),
+        Some(grown),
+        "replaying the recording reconstructs the current handoff"
+    );
+}
+
+/// FM2 Spec Changes record 20 (`specs/Session-Leadership-Migration.md`
+/// § Migration Flow, steps 1 and 6): the target binds the handoff the
+/// flushed recording carries, exposure record included, not one rebuilt from
+/// the session row. The recording's handoff holds a data source that admits
+/// `corp-account-a` only; the row (rebuilt without it) admits
+/// `corp-account-b` as well. `corp-account-a` is HostBound, so with
+/// `--allow-account-switch` a row-based plan would bind `corp-account-b`;
+/// the recording's exposure leaves no permitted alternate, and the migration
+/// is refused before confirmation.
+#[tokio::test]
+async fn switch_os_binds_the_handoff_the_flushed_recording_carries() {
+    use ah_credentials::kind::CredentialKind;
+    use ah_rest_server::switch_os::RegistryAccountPortability;
+
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let creds = tempfile::tempdir().expect("credentials dir");
+    let host_bound = corp_registry(creds.path(), CredentialKind::RotatingToken).await;
+
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 2).await;
+    let mut recorded = corp_row_handoff();
+    recorded.governing_data_sources = vec![finance_source()];
+    store
+        .add_session_event(
+            &session_id,
+            SessionEvent::session_account_handoff(&recorded, 5),
+        )
+        .await
+        .unwrap();
+    bind_corp_session(&db, &session_id).await;
+
+    let provisioner = RecordingProvisioner::fresh(true);
+    let refused = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    )
+    .with_account_portability(Arc::new(RegistryAccountPortability::new(host_bound)))
+    .handle_switch_os(SwitchOsRequest {
+        session_id: session_id.clone(),
+        source_executor: None,
+        target_os: OperatingSystem::Linux,
+        pinned_executor: None,
+        flushed_seq: 3,
+        fenced_snapshot_id: None,
+        allow_account_switch: true,
+        account_handoff: None,
+    })
+    .await
+    .expect_err("the recorded exposure permits no alternate the target can materialize");
+    assert!(
+        matches!(refused, SwitchOsError::AccountAffinity(_)),
+        "{refused:?}"
+    );
+    assert!(
+        provisioner.provisioned().await.is_empty(),
+        "refused before step 3"
+    );
+    let row = ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+        .get(&session_id)
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(
+        row.associated_account.as_deref(),
+        Some("corp-account-a"),
+        "no alternate was bound"
     );
 }

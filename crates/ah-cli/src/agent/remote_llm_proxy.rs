@@ -61,6 +61,7 @@ use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
 pub mod acp_bridge;
+pub mod daemon_account_source;
 pub mod guest;
 mod held_placeholder;
 pub mod usage_feed;
@@ -1769,11 +1770,23 @@ pub async fn prepare_recorded_launch(
 fn hub_usage_feed(
     launch: &RemoteLlmProxyLaunch,
 ) -> Option<ah_tui::live_usage_feed::RemoteUsageFeed> {
+    // The account popup reads the daemon's relay when it relays this hub
+    // (RA-M3, daemon_account_source.rs); the launch's hub is the one
+    // RemoteProxyClient::for_config resolves.
+    let launch_server = launch
+        .proxy
+        .server
+        .clone()
+        .or_else(|| crate::login::resolve_server(None, &launch.config).ok());
+    let relay_hub = launch_server
+        .as_deref()
+        .and_then(|server| daemon_account_source::relay_hub_for_launch(server, &launch.config));
     match RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config) {
         Ok(client) => Some(ah_tui::live_usage_feed::RemoteUsageFeed(
-            std::sync::Arc::new(usage_feed::HubUsageSource::new(
-                client.server_target().rest_client().clone(),
-            )),
+            std::sync::Arc::new(
+                usage_feed::HubUsageSource::new(client.server_target().rest_client().clone())
+                    .with_daemon_relay(relay_hub),
+            ),
         )),
         Err(error) => {
             tracing::warn!(%error, "no hub usage feed for this launch; usage figures fall back to the transcript");
@@ -2938,6 +2951,8 @@ mod tests {
             server: Some("home".to_string()),
             ca_sha256: None,
             allow_plain_http: false,
+            persist_usage: false,
+            usage_retention_days: None,
             direct_agents: Vec::new(),
             unserved_agents: Default::default(),
         }

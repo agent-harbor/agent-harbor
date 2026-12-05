@@ -525,6 +525,10 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-fs-snapshots-daemon's installer embeds the LaunchDaemon plist the
+        # bundles ship and installs only a bundle copy equal to it
+        # (crates/ah-fs-snapshots-daemon/src/install.rs, DAEMON_PLIST).
+        ../electron-app/build-resources/daemons/com.agentharbor.daemon.plist
         # ah-cloud-bootstrap embeds the launchers' hub volume-mount script and
         # unit with `include_str!` (crates/ah-cloud-bootstrap/src/launcher.rs).
         ../packaging/cloud-launchers/common
@@ -544,6 +548,11 @@
         ../packaging/sc27-base-images/ubuntu/install-ah-session-services.sh
         ../packaging/sc27-base-images/ubuntu/ah-server-enrollment-agent.service
         ../packaging/sc27-base-images/ubuntu/ah-bootstrap-from-carrier.service
+        # ah-search-query embeds the session-search catalogue it shares with
+        # the WebUI with `include_str!` (crates/ah-search-query/src/catalogue.rs).
+        # Select only that file: the rest of webui/ is not a Rust build input,
+        # and without it rustc fails with "couldn't read ...".
+        ../webui/shared/src/lib/session-search-catalogue.json
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),
@@ -1046,6 +1055,19 @@
       # front-end repository's tests run it, fleet scenarios included
       # (specs/Scenario-Format.md § Fleet scenarios), without building Agent
       # Harbor: `nix build github:agent-harbor/agent-harbor#ah-mock-server`.
+      # The inference node and its cpu image (specs/Inference-Node.md, IN3).
+      inferenceNode = import ./inference-node.nix {
+        inherit (inputs) pyproject-nix uv2nix pyproject-build-systems;
+        inherit
+          pkgs
+          lib
+          workspaceRustPlatform
+          rustWorkspaceSource
+          workspaceCargoLock
+          agentHarborVersion
+          ;
+      };
+
       ah-mock-server = workspaceRustPlatform.buildRustPackage {
         pname = "agent-harbor-mock-server";
         version = agentHarborVersion;
@@ -1282,17 +1304,24 @@
           "ah-fs-snapshots-daemon"
         ];
         doCheck = false; # Skip tests for faster builds
-        # Ship the FUSE host helper *beside* the daemon. The daemon resolves
-        # `agentharborfs-fuse-host` relative to its own `current_exe()`
-        # (`fuse_manager::locate_host_bin`), which on Linux is the real binary
-        # behind `/proc/self/exe` even when the daemon is reached through a
-        # `symlinkJoin` bundle — so the host has to live in this derivation's
-        # own `bin/`, not merely be symlinked next to the daemon in a bundle.
-        # Without it a packaged / fleet daemon can never launch the host
-        # (issue 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-...).
+        # Ship both helpers the daemon spawns *beside* it: the FUSE host
+        # (`agentharborfs-fuse` mounts) and the interpose daemon
+        # (`agentharborfs-interpose` sessions). The daemon resolves each one
+        # relative to its own `current_exe()` (`helper_bin::HelperBinary`),
+        # which on Linux is the real binary behind `/proc/self/exe` even when
+        # the daemon is reached through a `symlinkJoin` bundle — so the
+        # helpers have to live in this derivation's own `bin/`, not merely be
+        # symlinked next to the daemon in a bundle. Without them a packaged /
+        # fleet daemon can never launch either helper
+        # (specs/FS-Snapshots/FS-Snapshots-Overview.md § "How the daemon
+        # resolves its helper binaries"; issues
+        # 2026-11-17-ah-branch-create-agentharborfs-fuse-on-linux-... and
+        # 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
         postInstall = pkgs.lib.optionalString isLinux ''
           install -m 0755 ${agentharborfs-fuse-host-binary}/bin/agentharborfs-fuse-host \
             "$out/bin/agentharborfs-fuse-host"
+          install -m 0755 ${agentharborfs-daemon-binary}/bin/agentharborfs-daemon \
+            "$out/bin/agentharborfs-daemon"
         '';
         meta = with pkgs.lib; {
           description = "Agent Harbor Filesystem Snapshot Daemon";
@@ -3513,6 +3542,8 @@
         inherit ah-release;
         # FES-M1: the mock REST server, for front-end repositories' tests.
         inherit ah-mock-server;
+        # The inference node (specs/Inference-Node.md); its images are Linux-only, below.
+        inherit (inferenceNode) ah-inference-node;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be
@@ -3553,6 +3584,30 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        # The inference node's cpu image (IN3; specs/Inference-Node.md).
+        inherit (inferenceNode)
+          inference-node-image-cpu
+          inference-node-image-llm
+          inference-node-image-llm-closure-check
+          ;
+        inherit (inferenceNode)
+          speaches-env
+          ah-speaches
+          kokoro-env
+          ah-kokoro-fastapi
+          talker-env
+          ah-voice-talker
+          inference-node-image-voice
+          voice-engines-check
+          voice-closure-check
+          vllm-env
+          ah-vllm
+          sglang-env
+          ah-sglang
+          driver-nvml-check
+          llm-engines-check
+          sglang-jit-check
+          ;
         # `nix build .#appimage-runtime-x86_64.unpatched` is the runtime
         # teardown test's negative control.
         appimage-runtime-x86_64 = appimageRuntime.runtimes.x86_64;

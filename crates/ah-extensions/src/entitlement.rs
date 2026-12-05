@@ -1,11 +1,11 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Paid-Extra entitlement: the injectable [`EntitlementSource`] seam and the
-//! fail-closed gate (EX9 of the Extras initiative).
+//! Paid-Extension entitlement: the injectable [`EntitlementSource`] seam and the
+//! fail-closed gate (EX9 of the Extensions initiative).
 //!
-//! A **paid** Extra declares a `[pricing]` `sku` in its manifest
-//! ([`crate::schema::Pricing`]). Before such an Extra is materialized / has its
+//! A **paid** Extension declares a `[pricing]` `sku` in its manifest
+//! ([`crate::schema::Pricing`]). Before such an Extension is materialized / has its
 //! credentials injected at launch, the launch path consults an
 //! [`EntitlementSource`] for the requesting org: only a positively
 //! [`Entitled`](EntitlementDecision::Entitled) answer lets it proceed. A
@@ -21,8 +21,8 @@
 //! `GET /api/v1/orgs/:org/entitlements/:sku`); tests inject a deterministic
 //! in-memory source. The [`InMemoryEntitlementSource`] here is for tests/dev
 //! ONLY — it is never an always-allow production default; a deployment with no
-//! configured platform simply cannot entitle a paid Extra, so paid Extras
-//! fail-closed there (free / skills-only Extras are unaffected).
+//! configured platform simply cannot entitle a paid Extension, so paid Extensions
+//! fail-closed there (free / skills-only Extensions are unaffected).
 
 use std::collections::HashMap;
 
@@ -38,7 +38,7 @@ use anyhow::{Result, bail};
 /// entitlement check is never satisfied by an absence of evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntitlementDecision {
-    /// The org holds an active entitlement for the SKU: the Extra may proceed.
+    /// The org holds an active entitlement for the SKU: the Extension may proceed.
     Entitled,
     /// The org positively does NOT hold an entitlement for the SKU (e.g. no
     /// subscription, expired, or dunning): refuse fail-closed.
@@ -55,7 +55,7 @@ pub enum EntitlementDecision {
     },
 }
 
-/// The injectable source of paid-Extra entitlement decisions.
+/// The injectable source of paid-Extension entitlement decisions.
 ///
 /// Production wires a real implementation that queries the platform entitlement
 /// endpoint (`GET /api/v1/orgs/:org/entitlements/:sku`); tests inject
@@ -121,10 +121,10 @@ impl EntitlementSource for InMemoryEntitlementSource {
     }
 }
 
-/// Enforce the paid-Extra entitlement gate for one Extra, **fail-closed**.
+/// Enforce the paid-Extension entitlement gate for one Extension, **fail-closed**.
 ///
 /// - `org` is the requesting platform org, or `None` when no org/platform is
-///   configured. A paid Extra with **no** org to check against is REFUSED
+///   configured. A paid Extension with **no** org to check against is REFUSED
 ///   (there is no way to establish entitlement) — the source is not even
 ///   consulted.
 /// - Otherwise the [`EntitlementSource`] is queried:
@@ -132,9 +132,9 @@ impl EntitlementSource for InMemoryEntitlementSource {
 ///   [`NotEntitled`](EntitlementDecision::NotEntitled),
 ///   [`Unknown`](EntitlementDecision::Unknown), and any transport `Err` ⇒ refuse.
 ///
-/// The error message names the Extra and its SKU so an operator can see exactly
+/// The error message names the Extension and its SKU so an operator can see exactly
 /// which entitlement is required. Callers MUST run this **before** any
-/// materialization or credential injection for the Extra.
+/// materialization or credential injection for the Extension.
 pub fn enforce_entitlement(
     source: &dyn EntitlementSource,
     org: Option<&str>,
@@ -143,7 +143,7 @@ pub fn enforce_entitlement(
 ) -> Result<()> {
     let Some(org) = org else {
         bail!(
-            "refusing to launch paid Extra '{extra_name}': it requires an entitlement for SKU \
+            "refusing to launch paid Extension '{extra_name}': it requires an entitlement for SKU \
              '{sku}', but no platform org is configured to check it against (fail-closed, nothing \
              materialized, no credentials injected)"
         );
@@ -152,16 +152,16 @@ pub fn enforce_entitlement(
     match source.is_entitled(org, sku) {
         Ok(EntitlementDecision::Entitled) => Ok(()),
         Ok(EntitlementDecision::NotEntitled { reason }) => bail!(
-            "refusing to launch paid Extra '{extra_name}': org '{org}' is not entitled to SKU \
+            "refusing to launch paid Extension '{extra_name}': org '{org}' is not entitled to SKU \
              '{sku}' ({reason}) (fail-closed, nothing materialized, no credentials injected)"
         ),
         Ok(EntitlementDecision::Unknown { reason }) => bail!(
-            "refusing to launch paid Extra '{extra_name}': could not confirm org '{org}' \
+            "refusing to launch paid Extension '{extra_name}': could not confirm org '{org}' \
              entitlement to SKU '{sku}' ({reason}) — treating an undetermined entitlement as \
              not-entitled (fail-closed, nothing materialized, no credentials injected)"
         ),
         Err(error) => bail!(
-            "refusing to launch paid Extra '{extra_name}': the entitlement check for SKU '{sku}' \
+            "refusing to launch paid Extension '{extra_name}': the entitlement check for SKU '{sku}' \
              (org '{org}') failed ({error}) (fail-closed, nothing materialized, no credentials \
              injected)"
         ),

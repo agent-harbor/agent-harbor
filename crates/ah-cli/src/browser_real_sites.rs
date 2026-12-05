@@ -2404,7 +2404,7 @@ fn run_site(
 /// ([`ah_extensions::site_pack::checked_site_packs`]).
 fn installed_packs() -> Vec<(
     String,
-    std::result::Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtraError>,
+    std::result::Result<ah_extensions::site_pack::ResolvedSitePack, ah_extensions::ExtensionError>,
 )> {
     let context = crate::browser_site_pack::pack_context();
     ah_extensions::site_pack::checked_site_packs(&context.store, &context.enabled)

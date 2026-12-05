@@ -308,6 +308,72 @@ OPTIONS (REST listener — SC2)
                               NOT written. Intended for test/dev
                               configurations only.
 
+OPTIONS (REST TLS and first-start init; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+  --rest-tls-dir <DIR>        Serve the REST/SSE listener over HTTPS from
+                              `<DIR>/server-chain.crt` and `<DIR>/server.key`,
+                              the files `ah server tls-internal` writes (a
+                              custom certificate is mounted in the same
+                              layout). Honors AH_REST_TLS_DIR. There is no
+                              plain-HTTP companion listener; the fleet QUIC
+                              service is unchanged. The server refuses to start
+                              when a file is missing, the key is not owned by
+                              the server's user or has a mode wider than 0600,
+                              or the key does not belong to the certificate.
+                              The two files are re-read when their
+                              modification time changes, so the weekly
+                              renewal needs no restart; a replacement that
+                              fails the same checks is logged and the previous
+                              certificate keeps serving. A request on this
+                              listener counts as HTTPS for the remote LLM-proxy
+                              token routes and for the WebUI session cookie's
+                              `Secure` attribute (Q29), as one behind a TLS
+                              front end does. Without the flag the listener
+                              stays plain HTTP, as today.
+  --rest-allow-plain-http     Allow a non-loopback `--rest-host` without
+                              `--rest-tls-dir` on a hub that serves the
+                              bootstrap redemption (`AH_HUB_STATE_DIR` set).
+                              Without this flag that combination is refused at
+                              start, because the bootstrap token, the owner
+                              key and every session would cross the network in
+                              clear text. The appliance binds loopback behind
+                              nginx and is unaffected.
+  (first-start init, no flag)  When `AH_HUB_STATE_DIR` names the state
+                              directory and the hub has not been claimed
+                              (no `bootstrap/redeemed.marker`, no owner key),
+                              `ah server start` runs the
+                              `ah server bootstrap-token --init` step in
+                              process before it listens: the same code path as
+                              `ah-hub-first-boot.service`. With
+                              `--rest-tls-dir` naming a directory that holds
+                              no certificate it first creates the internal CA
+                              and the server certificate as
+                              `ah server tls-internal` does, for `127.0.0.1`,
+                              `localhost` and the addresses in `AH_TLS_SANS`
+                              (an empty `AH_TLS_SANS` on a non-loopback bind
+                              refuses the start). The token carries the `_fp_`
+                              pin of `<DIR>/root-ca.crt` when that file
+                              exists, none for a mounted certificate without a
+                              root. The plaintext goes to
+                              `AH_BOOTSTRAP_RUNTIME_DIR` (tmpfs), never to the
+                              data volume. A failure of the step stops the
+                              start: the hub never listens unclaimed without a
+                              token pending. A claimed hub, or a pending token
+                              whose plaintext exists, is left unchanged
+                              (idempotent), so on the appliance, whose
+                              first-boot unit has already run the step, the
+                              hub's own run changes nothing. A pending token
+                              whose plaintext is gone (a container restart
+                              empties the tmpfs) is minted again, pinned to
+                              the same root, and the old one stops working;
+                              the log says whether a token was minted or left
+                              alone, never the token. The init runs after the
+                              start's other refusals, so a refused start
+                              leaves no state behind. A directory of the
+                              internal CA that a first start was killed in the
+                              middle of is finished; a directory holding only
+                              one of an operator's two files is refused with
+                              the missing file named, never completed.
+
 OPTIONS (fleet QUIC service)
   --fleet-listen <ADDR>       Address (host:port) to bind the fleet QUIC
                               endpoint that enrolled executors dial.
@@ -901,6 +967,37 @@ OPTIONS
   `--tls-ca-fingerprint`. An unreadable or certificate-less file fails the
   command before anything is written, rather than issuing a token the operator
   believes is pinned.
+
+### ah server healthcheck (hidden; M7, approved 2026-11-29 by operator (relayed by fm-mgr))
+
+```text
+ah server healthcheck [--url <URL>] [--tls-dir <DIR>] [--server-name <NAME>]
+                      [--timeout <SECONDS>]
+```
+
+The probe of the hub's container image (`HEALTHCHECK`), which has neither a shell
+nor `curl`. It sends `GET /api/v1/healthz` to the local listener and exits `0`
+only when the answer is `200` with `{"status":"ok", ...}`; otherwise it exits `1`
+and prints one line naming the reason (refused connection, timeout, certificate,
+status) and nothing else, never a token or a key. It is hidden from `--help`.
+
+- `--url <URL>`: The listener to probe. Default: the hub's own address, from
+  `AH_REST_HOST` (an unspecified address is probed on loopback: `127.0.0.1`, or
+  `localhost` for `::`) and
+  `AH_REST_PORT`, with the scheme `https` when `--tls-dir` (default
+  `$AH_REST_TLS_DIR`) is set. With neither a URL nor a port it fails, naming
+  both.
+- `--tls-dir <DIR>`: Verify the certificate fully (chain, validity, name) with
+  `<DIR>/root-ca.crt` as the only trust anchor, so the system's roots play no
+  part. Without `root-ca.crt` (a mounted certificate) the host's trust store is
+  used. The probe never goes through a proxy named in the environment.
+- `--server-name <NAME>`: Verify the certificate for NAME, connecting to the
+  address in the URL (which must be an address). For a mounted certificate that
+  does not cover `127.0.0.1`.
+- `--timeout <SECONDS>`: Default 5.
+
+It never skips verification. The certificates the first-start init creates cover
+`127.0.0.1` and `localhost`, so the default probe validates in full.
 
 ### ah server tls-internal
 
@@ -1603,6 +1700,15 @@ enters the recipient's approval queue instead (see
 [Cross-Agent-Messaging.md](../Cross-Agent-Messaging.md#policy-and-governance) and
 [Session-Sharing.md](../Session-Sharing.md#moderated-driving-suggest-and-approve)).
 
+Server and credential (FM23 step 4a, approved 2026-11-28 by operator, relayed by fm-mgr): unless the
+launch carries a parent endpoint for a message to its parent, the request is a
+`POST /api/v1/sessions/<AH_SESSION_ID>/messages` (the sender's own session; the recipient is in the
+body and the server resolves it, so no lookup precedes it) to `AH_API_BASE_URL`, else to
+`AH_REMOTE_SERVER`, with the credential the other REST commands present (`AH_API_KEY`, `AH_JWT`,
+`AH_BEARER`, …); with neither server set the command fails. A Manager session's environment
+carries `AH_API_BASE_URL` and `AH_JWT`, and its token may post this route to any session of its
+tenant with no consent check ([REST-Service/API.md](../REST-Service/API.md), the Manager allowlist).
+
 #### ah agent command fork
 
 ```text
@@ -2122,6 +2228,43 @@ EXIT STATUS
   reported, never hidden.
 ```
 
+### Proposed: handing a command to a person (`ah agent ask-user`)
+
+Proposed (2026-12-03; not built, so its heading does not yet name the command for
+`cli_doc_flag_parity`, which holds every `ah …` heading to the binary;
+[Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
+```text
+ah agent ask-user <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Hand a backgrounded command to a person: it becomes an `interactive_command` item in
+  the inbox, showing the command's terminal, and its auto-termination timer is suspended
+  while the item waits. Returns at once; it does not wait for the person. The agent keeps
+  working or ends its turn.
+
+  When the person is done (the command exits, or they choose "Hand back to the agent"),
+  `ah agent monitor` reports it with the command's last output and exit status, and the
+  command is the agent's again (its timer restarts when handed back).
+
+  Use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, or a choice that is the user's to make. Never type a secret with
+  `send-keys`.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --reason <TEXT>              Why a person is needed, one line; the inbox card's first
+                               line. Default: the command's last output line.
+  --json                       Output as JSON: the resolved id and the inbox item's id.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder
+  refuses (the command has ended, or was taken over without a terminal), or when the
+  command is already with a person.
+```
+
 ### ah sandbox
 
 ```text
@@ -2568,7 +2711,7 @@ ah agent start --agent codex --sandbox --sandbox-type vm \
 
 6. **Agent Launch**: Executes the specified agent type with the provided prompt:
    - **ACP client**: When `--agent acp` is selected, Agent Harbor wraps an external ACP-compliant binary. Launch command resolution: `--acp-agent-cmd` → `AH_ACP_AGENT_CMD` → PATH search for `acp-agent`/`mock-agent` (fallback `acp-agent`). Provide subcommand-style invocations directly, e.g., `--acp-agent-cmd "opencode acp"` or `--acp-agent-cmd "mock-agent --scenario foo.yaml"`. Environment forwarded: `ACP_LLM_API`, `ACP_LLM_API_KEY`, `ACP_INITIAL_PROMPT`, `ACP_OUTPUT=json` (when `--output json*`), `ACP_SNAPSHOT_CMD`.
-   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt`, runs no viewer and forwards no session events: the caller records the session from the ACP stream. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
+   - **ACP stdio** (`--acp-stdio`): With `--agent acp`, the launch hands the agent's stdio to its caller instead of driving it. `ah tui acp-client --stdio-bridge` runs the agent with the launch's own stdin and stdout, so the caller is the agent's ACP client and writes the agent's whole ACP stream; `ah` writes nothing to stdout. The launch otherwise is an ordinary one: it selects the account, isolates the home and wraps the agent in request capture, and it ends when the agent exits (the caller ends the agent by closing its stdin or by stopping the launch). It takes no `--prompt` and no `--model`, runs no viewer and forwards no session events: the caller records the session from the ACP stream, and chooses each session's model itself (`session/set_model`), since `ah` opens no session to apply one to. It is refused without `--agent acp` and `--acp-agent-cmd`, with `--prompt` or `--model`, for a launch handed to a server, and in a devcontainer or VM sandbox, none of which have the caller's pipes. Account limit rollover does not apply, since the stream cannot be replayed on another account. Its user is the Manager's long-lived ACP host (`specs/Manager-Agent.md` § "The long-lived ACP agent host").
    - **Interactive Mode**: When `--non-interactive` is not specified, launches agent in interactive mode. The `--prompt` parameter is optional and allows pre-seeding the agent's initial context.
    - **Non-Interactive Mode**: When `--non-interactive` is specified, launches agent in non-interactive mode (e.g., `codex exec`). The `--prompt` parameter is required in this mode.
    - **Output Formatting**: Output is controlled by two separate knobs:

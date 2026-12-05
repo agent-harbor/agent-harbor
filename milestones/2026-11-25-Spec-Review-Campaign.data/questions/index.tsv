@@ -1,0 +1,650 @@
+id	project	spec_or_record	question	status	confidence	asked	answered
+Q-001	all trackers	specs/Fleet-Balance/Issue-Hunting-Campaigns.md; ah-lib/guides/Provisional-Issues.md; D5	Does the bound of 10 provisional issues count per project tracker (all records) or per campaign?	answered	needs-operator	2026-11-30	2026-11-30
+Q-002	agent-harbor, platform, codetracer, reprobuild-pm, metacraft	~17 Proposed spec commits; D6	Do design-level spec fixes stand as reported, or need operator acceptance one by one?	answered	needs-operator	2026-11-30	2026-11-30
+Q-003	spec repos (ct, rb, mdg, mc, ah, ros)	Spec-Driven-Development.md; documentation-conventions.md; S12	How much current-state text may a spec carry (markers and a link only, or status notes)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-004	agent-harbor	metacraft recording-issues.md; Issue-Files.md; agent-harbor-pm register	agent-harbor issues: declare in-repo issues/ a deviation, or move to agent-harbor-pm?	answered	needs-operator	2026-11-30	2026-11-30
+Q-005	codetracer (public)	Provisional-Issues.md:300; PM-17	May a record of an unfixed security weakness stay in a public tracker?	open	needs-operator		
+Q-006	ct, runquota, mc, rb	PM-1/PM-2	Are measurement logs, landing memos, research and audit reports specs?	open	judgment		
+Q-007	campaign	workspace AGENTS.md; confirm-batch.md	Must campaign spec pushes come from a repro workspace so repro check runs?	open	judgment		
+Q-008	all trackers	Issue-Hunting-Campaigns.md:328; Provisional-Issues.md:323,383	Do awaiting-decision records count toward the 10? (no; own bound, default 5)	answered	judgment	2026-11-30	2026-11-30
+Q-009	all trackers	Provisional-Issues.md:311-328; Issue-Hunting-Campaigns.md:317	Does a gap shown by search count as confirmed? (only with a committed lint)	answered-by-spec	settled-by-spec		2026-11-30
+Q-010	campaign	Provisional-Issues.md:383; Issue-Hunting-Campaigns.md:334,422	Run round 12 / hold back clusters? (no new review while at the questions bound)	dropped	settled-by-spec		2026-11-30
+Q-011	ah, codetracer-pm, reprobuild-pm	Issue-Files.md:454; Provisional-Issues.md:418-435	Status words when lint or a tracker disagrees (spec vocabulary; local guide wins)	answered-by-spec	settled-by-spec		2026-11-30
+Q-012	all trackers	Provisional-Issues.md:338,348,169	Close a document-only record in its spec commit? (yes)	answered-by-spec	settled-by-spec		2026-11-30
+Q-101	agent-harbor	specs/Database-Promotion-Gates.md open question 3; specs/Local-State-Recovery.md § The lineage reset	May a flatten run against a populated hosted PostgreSQL database (reopen the 2026-10-25 ruling)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-102	agent-harbor	issues/2026-11-29-session-lifecycle-calls-an-ended-session-dormant-...org	Does delivery resume a completed, failed or cancelled session?	answered-by-spec	settled-by-spec		2026-11-30
+Q-103	agent-harbor	issues/2026-11-29-organizational-escrow-wraps-the-whole-umk-...org	Does org escrow recover the whole vault (UMK) or only that org's Team Keys?	open	needs-operator		
+Q-104	agent-harbor	issues/2026-11-28-the-login-mailbox-gives-the-server-a-fresh-sign-in-factor-...org	Hosted login mail: disclosed exception to zero knowledge, or user-controlled holder only?	open	needs-operator		
+Q-105	agent-harbor	issues/2026-11-29-scheduled-task-endpoints-check-only-the-tenant-...org	Which team role gates reading, changing and running a team's scheduled tasks?	answered	judgment	2026-11-30	2026-11-30
+Q-106	agent-harbor	issues/2026-11-29-the-first-hosted-release-makes-one-shards-epoch-...org	What does the executor fence on vs what a mutation compares-and-swaps?	open	judgment		
+Q-107	agent-harbor	issues/2026-11-29-switch-os-finalizes-the-recording-...org	Does switch-os finalize the server recording, or only flush?	open	judgment		
+Q-108	agent-harbor	issues/2026-11-29-a-token-only-view-join-cannot-check-...org	Are signed_in / org_members view links checked against the viewer's identity?	open	judgment		
+Q-201	agent-harbor	issues/2026-11-29-the-sessions-sidebar-keeps-showing-sessions-after-a-403-or-step-up-refusal-and-its-401-rule-disagrees-with-the-sign-in-gate.org	Which failures may the WebUI sessions sidebar and its session cache survive: all, or only those that say nothing about access?	open	needs-operator		
+Q-202	agent-harbor	issues/2026-11-29-on-a-developer-machine-parking-a-repository-unlocks-accounts-its-policy-forbids-while-its-live-checkout-stays-readable.org	On a focus-only developer machine, does parking a repository remove it from the account intersection?	open	needs-operator		
+Q-203	agent-harbor	issues/2026-11-29-recorded-substitution-learns-the-agent-version-and-sends-the-restart-request-only-over-a-shim-that-the-sessions-it-governs-do-not-have.org	In remote mode, how does a session with no native-login writer report its agent version and receive the stop-and-resume request?	open	needs-operator		
+Q-204	agent-harbor	issues/2026-11-29-plan-iterations-n-promises-exactly-n-review-and-fix-rounds-while-the-outer-agent-stops-at-the-first-clean-review.org	`ah plan --iterations N`: exactly N review-and-fix rounds, or at most N (stop at the first clean review)?	open	judgment		
+Q-205	agent-harbor	issues/2026-11-29-a-spec-change-approval-outlives-later-commits-that-change-the-spec-it-approved.org	Should a spec approval and a recorded verification status be bound to the content they were given for, so a later commit voids them?	open	needs-operator		
+Q-206	agent-harbor	issues/2026-11-29-the-native-planning-strategy-closes-milestones-without-the-gate-that-every-orchestrator-is-specified-to-close-through.org	May the native loop driver's planning strategy mark a milestone completed on its supervisor's acceptance without `ah milestone complete`?	open	judgment		
+Q-207	agent-harbor	issues/2026-11-29-an-inbound-email-answered-202-waits-in-an-in-process-queue-so-a-restart-before-dispatch-loses-it-and-every-retry-is-a-duplicate.org	Inbound email: acknowledge (202) only after dispatch, or keep a durable encrypted inbox?	open	judgment		
+Q-208	agent-harbor	issues/2026-11-29-hosted-vault-storage-selects-the-vault-by-an-organization-claim-that-the-normative-identity-contract-says-no-human-token-carries.org	Where does a hosted vault request name its vault (personal or an organization): path segment, header, or the session's acting org?	open	judgment		
+Q-209	agent-harbor	issues/2026-11-29-follow-cloud-task-runs-the-cloud-agents-wrapper-of-whatever-tree-it-is-started-in.org	Where does `ah agent follow-cloud-task` get its adapter code, and does the command ship in release builds?	open	judgment		
+Q-210	agent-harbor	(no record	PMB-AREQ2 "No wrapper or daemon takes a host down" `[status:implemented]`: narrow its wording to per-process, or keep it and mark it partial until a host-wide budget exists?	open	judgment		
+Q-211	agent-harbor	issues/2026-11-29-milestone-complete-run-tests-runs-no-test-so-closure-trusts-whatever-verification-status-the-file-records.org	Implement `--run-tests` or remove it?	answered-by-spec	settled-by-spec		
+Q-212	agent-harbor	(ledger item) specs/Manager-Agent.md § Across a restart	Does the owner accept that a crash consumes the scheduled evaluation point being evaluated?	answered-by-spec	settled-by-spec		
+Q-213	agent-harbor	(ledger item, waiting) specs/Hosted-Tenant-Isolation.md § Hosted session placement	Does a hosted REST executor ever serve root sessions of more than one organization?	answered-by-spec	settled-by-spec		
+Q-214	agent-harbor	issues/2026-11-29-an-imported-session-is-given-no-team-so-it-becomes-organization-level-and-visible-to-every-team.org	Which visibility does an imported native session get (owner-private, the executor's shared team, or organization-level)?	handed-over	needs-operator		
+Q-215	agent-harbor	issues/2026-11-29-the-visible-site-admission-margin-covers-one-candidate-per-other-site-while-a-burst-at-each-site-on-one-reading-admits-a-full-budget-at-each.org	What does the visible-site admission margin guarantee before a site's admissions reach the other sites?	handed-over	needs-operator		
+Q-216	agent-harbor	issues/2026-11-14-a-task-launched-with-a-parent-session-skips-its-contracts-workspace-preparation.org	Is a task admitted with its own contract and a `parent_session_id` (event fan-out) prepared from its contract?	handed-over	needs-operator		
+Q-217	agent-harbor	issues/2026-11-29-a-sessions-events-conversation-and-recording-routes-serve-its-transcript-on-the-unauthenticated-tenant-zero-path-while-sds5-says-http-callers-are-closed-out.org	In what order do the session routes' consumers (terminal view, `ah agent replay`, WebUI) get data credentials?	handed-over	judgment		
+Q-218	agent-harbor	specs/Voice-Apps.md D4 (voice-apps question 3)	Desktop Manager wake: may ambient input reach a session waiting in the focused window while D4 is pending?	handed-over	needs-operator		
+Q-219	agent-harbor	specs/Credentials-Management.md MAS-AREQ4	Should automated launches after `max-total-deferral` become a typed capacity-unavailable result?	dropped	settled-by-spec		
+Q-220	agent-harbor	specs/Scheduled-Tasks.md § Run history	Inbound lifetime: end a `delegated_agent_inbound` run at acceptance, or follow the delegated session?	dropped	settled-by-spec		
+Q-221	agent-harbor	specs/Remote-LLM-Proxy-Google-Logins.md	Q21 narrowed for Google logins (one replay after a refreshed 401): keep the narrowing?	dropped	settled-by-spec		
+Q-222	agent-harbor	specs/Tenant-Data-Moves.md	Does an unplanned spec (Tenant-Data-Moves) need a milestones file for its implementation gap?	dropped	settled-by-spec		
+Q-301	platform	issues/2026-11-29-the-organization-deletion-saga-puts-billing-closed-before-purge-yet-a-billing-close-that-fails-does-not-block-the-cutover.md	Does a billing close that fails hold organization deletion before purge?	answered	judgment	2026-11-30	2026-11-30
+Q-302	platform	issues/2026-11-28-seat-additions-and-removals-have-no-specified-proration-charge-or-credit.md	How is a seat added or removed mid-term charged or credited?	open	needs-operator		
+Q-303	platform	issues/2026-11-29-pagers-c-f-and-g-place-per-action-attribution-in-three-different-tiers.md	Which tier includes per-action human attribution?	open	needs-operator		
+Q-304	platform	specs/Marketing/Blind-Test-Round1.md; issues/2026-11-29-pagers-b-and-c-sell-only-bring-your-own-subscriptions-while-every-paid-page-must-also-offer-inference-from-agent-harbor.md	Do the pager copy fixes need a new blind-test round before publication?	open	needs-operator		
+Q-305	platform	issues/2026-11-28-a-subscription-sold-on-behalf-of-a-customer-has-no-specified-owning-organization-or-partner-access-scope.md	Who owns a subscription a partner sells on a customer's behalf?	open	needs-operator		
+Q-306	platform	issues/2026-11-28-partner-attribution-rules-name-the-billing-flow-but-not-which-partner-owns-a-sale-or-its-renewals.md	Which partner owns a paid sale and its renewals?	open	needs-operator		
+Q-307	platform	contracts/03-Partner-Agreement.md, 05-DPA.md, 17-Schedule-H, 21-Schedule-L (four records, batch r4ap1)	Draft the four customer-content positions of the partner contracts now, or leave them for counsel?	open	needs-operator		
+Q-308	platform	issues/2026-11-28-imported-organizations-accept-ordinary-logins-while-sso-enforcement-is-held-off.md	Who may sign in to an imported organization before its SSO is re-keyed?	open	judgment		
+Q-309	platform	specs/Platform-Support-Runbook.md § A5 (ahp-b1 ADM-5)	May support force-sign-out a compromised user when no admin of the org can act?	open	judgment		
+Q-310	agent-harbor	issues/2026-11-28-acp-and-bearer-requests-take-the-acting-organization-from-the-jwt-claim-which-superseded-models-retires.org	Where does an ACP or Bearer caller's acting organization come from?	open	judgment		
+Q-311	agent-harbor	issues/2026-11-28-the-proposed-database-schema-drops-task-launch-params-and-every-migration-that-hosted-placement-and-the-promotion-gates-keep.org	Rewrite or retire specs/Proposed-Database-Schema.md?	open	judgment		
+Q-312	platform	issues/2026-11-28-a-transport-a-full-page-redirect-...md; issues/2026-11-28-the-opener-less-completion-route-...md	How does a public client's consent flow complete after a full-page redirect?	open	judgment		
+Q-313	platform	issues/2026-11-29-cell-migration-publishes-the-destination-...md; issues/2026-11-29-origins-must-check-the-current-cell-assignment-version-...md	Cell cutover: settle pre-fence writes before publish, and how origins learn the current version?	open	judgment		
+Q-314	agent-harbor	specs/Glossary.md 'Checkout Id'; specs/Local-State-Channels.md § Build channels (ahp-b4 F09)	Should two worktrees at the same revision keep separate dev state in Nix builds?	open	judgment		
+Q-315	agent-harbor + platform	platform specs/Platform-Architecture-Map.md § 5; agent-harbor specs/Glossary.md (ahp-b4 F06)	Which document names the canonical org id: the Glossary or the platform map?	answered-by-spec	settled-by-spec		
+Q-316	platform	issues/2026-11-29-pagers-b-and-c-sell-only-bring-your-own-subscriptions-while-every-paid-page-must-also-offer-inference-from-agent-harbor.md	Must the paid pagers offer inference bought from Agent Harbor as well as BYOS?	answered-by-spec	settled-by-spec		
+Q-317	agent-harbor + platform	agent-harbor milestones/Hosted-Tenant-Isolation.milestones.org M10 (ahp-b1 ADM-4; r2bap-b1 #3)	Who may release a blocked organization deletion, and on what evidence?	handed-over	settled-by-spec		
+Q-401	metacraft-dev-guidelines	issues/2026-11-29-the-ci-policy-lets-a-credentialed-pull-request-job-run-on-a-persistent-runner-with-no-trust-rule-by-event.md	Must CI jobs that run pull-request code and hold an org credential use ephemeral runners?	open	needs-operator		
+Q-402	metacraft-dev-guidelines	issues/2026-11-28-the-branching-policy-does-not-say-how-a-release-branch-reaches-stable-or-a-tag.md	How does an exceptional release branch reach a tag: merged into stable, or tagged where it is?	open	needs-operator		
+Q-403	metacraft-dev-guidelines	issues/2026-11-28-a-tier-2-functional-split-takes-the-queue-out-of-the-business-transaction-with-no-replacement-protocol.md; issues/2026-11-28-the-tier-3-rebalance-requires-no-single-writer-cutover.md	Does the database scaling policy prescribe mechanisms for splits and rebalances, or only the invariant and its test?	open	needs-operator		
+Q-404	metacraft-dev-guidelines	issues/2026-11-28-an-approved-spec-status-is-not-bound-to-the-revision-it-approved.md	Is a spec's 'Approved' status bound to the text it approved, per passage or per commit?	open	needs-operator		
+Q-405	metacraft-dev-guidelines	issues/2026-11-28-live-docs-publishes-documentation-for-unreleased-software-that-pm-21-ties-to-its-release.md	Does published user documentation describe the released version or the mainline?	open	needs-operator		
+Q-406	metacraft-dev-guidelines	issues/2026-11-29-the-prescribed-s3-mirror-fails-on-every-windows-leg-with-only-a-warning-while-the-github-copy-expires-in-a-day.md	Does a failed CI artifact mirror get a visible signal, and how long does the GitHub copy stay?	open	needs-operator		
+Q-407	metacraft-dev-guidelines	issues/2026-11-29-the-ci-policies-name-clone-siblings-the-one-sibling-cloner-while-setup-dev-envs-repro-lock-strategy-provisions-siblings-without-it.md	Does setup-dev-env keep two sibling-provisioning mechanisms (clone-siblings and repro-lock), with the policy saying so?	open	needs-operator		
+Q-408	metacraft-specs (Metacraft API)	issues/2026-11-28-after-d-a5-nothing-signs-the-caller-assertion-that-upstreams-are-told-to-verify.md; issues/2026-11-28-the-gateway-threat-model-counts-an-edge-signed-assertion-as-no-trusted-edge-assertion.md; issues/2026-11-28-gateway-exposed-billing-routes-have-no-tenant-authorization-and-the-exit-condition-adds-none.md	After D-A5 removed the auth service, how do upstreams learn the caller: a gateway-signed assertion, or by validating the forwarded token themselves?	open	needs-operator		
+Q-409	metacraft-specs (Metacraft API)	issues/2026-11-28-the-identity-threat-model-bounds-a-stolen-signing-key-by-the-token-lifetime.md	What is the access-token lifetime: the configured 1 hour, or the written 'at most 15 minutes'?	open	needs-operator		
+Q-410	metacraft-specs (Metacraft API)	issues/2026-11-28-the-mcl-org-verbs-have-no-production-backend.md	What serves `mcl org` in production: the identity provider's management API directly, or a Metacraft service?	open	needs-operator		
+Q-411	metacraft-specs (shared database)	issues/2026-11-29-the-organization-relocation-state-machine-is-specified-three-incompatible-ways.md	Which organization relocation state machine governs: the approved shared-database spec's, or the cross-product document's?	open	needs-operator		
+Q-412	metacraft-specs (shared database)	issues/2026-11-28-evaluate-authorization-approves-actions-the-evaluators-clauses-deny.md; issues/2026-11-28-one-caller-can-create-an-active-cross-domain-bridge-with-two-invented-approvers.md	Which action and role vocabulary is the shared database's authorization catalog?	open	needs-operator		
+Q-413	io-mon	reprobuild-specs issues/2026-11-12-io-uring-is-classified-supported-without-recording-so-unobserved-file-i-o-grades.md; issues/2026-10-20-io-mon-windows-ipc-connect-does-not-record-alpc.md	Do io-mon's two known blind paths (Linux io_uring, Windows ALPC) fail closed, at the cost of cache hits?	open	needs-operator		
+Q-414	metacraft-dev-guidelines	issues/2026-09-24-ci-runner-mode-policy-conflicts-with-hosted-runner-ban.md	Which governs runner choice: the ban on GitHub-hosted runners, or the CI_RUNNER_MODE switch (and the unrecorded S2-D1 that sends public repos to hosted runners)?	open	needs-operator		
+Q-420	io-mon	reprobuild-specs issues/2026-11-29-io-mon-says-no-interest-set-can-move-the-grade-while-it-gates-the-process-records-the-grade-is-derived-from.md	Ungate the process lifecycle kinds, or withdraw §6's invariance claim?	answered-by-spec	settled-by-spec		
+Q-421	metacraft-dev-guidelines	issues/2026-11-28-the-external-red-promotion-exception-contradicts-the-rule-that-required-checks-pass-before-dev.md	Does the 2026-11-11 external-red promotion exception govern, or the policy's required-checks rule?	answered-by-spec	settled-by-spec		
+Q-422	metacraft-dev-guidelines	issues/2026-11-28-pm-17-permits-a-public-link-to-a-private-document-that-public-docs-referencing-specs-prohibits.md	May public content link to a private document (PM-17), or never (public-docs-referencing-specs)?	answered-by-spec	settled-by-spec		
+Q-490	metacraft-specs (back office)	mc-b1 F8	per-record key family vs dependency check	handed-over	judgment		
+Q-491	metacraft-dev-guidelines	r4mdg 5	category-2 token	dropped	settled-by-spec		
+Q-492	io-mon	io-b1 F2	Linux half to Bootstrap-Accounting	dropped	settled-by-spec		
+Q-501	reprobuild-specs (RunQuota)	issues/2026-11-12-restarting-the-daemon-under-live-builds-…	How a restarted daemon learns about running leases (options 1-5)	answered	judgment	2026-11-30	2026-11-30
+Q-502	reprobuild-specs (RunQuota)	issues/2026-11-12-other-users-executions-are-readable-…	Who may read other users executions on a shared host (A/B/C), all read paths	answered	judgment	2026-11-30	2026-11-30
+Q-503	reprobuild-specs	spec/Distributed-Execution-Threat-Model.md §3a; ~10 records	Extend the single-owner trusted-profile stance to hostile code elsewhere	answered	needs-operator	2026-11-30	2026-11-30
+Q-504	reprobuild-specs (RunQuota shm)	spec/RunQuota-Shared-Memory-Decision.md; ~8 records	Park shared-memory admission records while the transport is a non-goal	open	judgment		
+Q-505	reprobuild-specs (ReproOS)	issues/2026-11-28-the-dinit-disk-image-contract-…	Keep or retire the dinit disk-image path	open	needs-operator		
+Q-506	codetracer-specs	ctfs-container.md §6; Seek §1.3; 2 records, 3 ledger items	What a reader of an unfinished or killed recording is promised	open	judgment		
+Q-507	codetracer-specs	x3ct12 F2/F9, y4ct13 #1/#2, r5ct3	Security floor for ct host and collaborative sessions before launch	open	needs-operator		
+Q-508	codetracer-specs	MCR-Emulator-Replay-Contract.md; 2 records, 1 ledger item	Strict replay refuses by name at any boundary it cannot verify	open	judgment		
+Q-509	reprobuild-specs (commercial)	Quote-And-SLA.md, Managed-PSIRT-Service.md; 3 records	CRA PSIRT service: clock start, severe incidents, who submits	open	judgment		
+Q-510	reprobuild-specs	3 records (named locks, certify exit, repro test --strategy)	A certificate binds only what the gates check	open	judgment		
+Q-511	codetracer-specs, reprobuild-specs, RunQuota	Q-597, Q-598, Q-599 items marked Q-511	How the ~55 single-record owner decisions get decided	answered	needs-operator	2026-11-30	2026-11-30
+Q-512	reprobuild-specs	issues record 5f7fcac4 (SUP-4)	Which deliverable owns SUP-4	handed-over	settled-by-spec		
+Q-513	codetracer-specs	r6ct F4; CTFS-Binary-Format.md §2.16 M-1	Multi-writer comparison design	handed-over	settled-by-spec		
+Q-514	reprobuild-specs	Profile-Compilation-Model.md § Sandboxing	Hosted multi-tenant profile service as a direction	answered-by-spec	settled-by-spec		
+Q-701	agent-harbor	specs/WebUI-Task-Details-Page.md (TDP-AREQ12); commit 3357e41d4f	Keep, change or revert the agent-written commit: A sign-in 401 in the sessions sidebar defers to the sign-in gate (3357e41d4f)?	open	needs-operator		
+Q-702	agent-harbor	specs/Tenant-Data-Moves.md Protocol step 7, test 4; commits dfb3bd39fc and 5912521ce	Keep, change or revert the agent-written commit: A tenant move rechecks source and target before deleting the source (dfb3bd39fc, 5912521ce)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-703	platform	specs/Review-Methodology.md, specs/Platform-Architecture-Map.md; commit a57c071	Keep, change or revert the agent-written commit: The seam inventory records edges and the integration pass reads both ends (a57c071)?	open	needs-operator		
+Q-704	platform	specs/Platform-Architecture-Map.md §5 identity table; commit 68efb7c	Keep, change or revert the agent-written commit: Executor, instance lease and gateway connection are separate entities (68efb7c)?	open	needs-operator		
+Q-705	platform	specs/Operator-Console-PRD.md Flow L; specs/Enterprise-Control-Plane.milestones.org M17; commit c9ec5c2	Keep, change or revert the agent-written commit: GDPR erasure runs through the organization deletion saga (c9ec5c2)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-706	platform	contracts/11-Schedule-B-Commission-Schedule.md §3; commit c2eb0e3	Keep, change or revert the agent-written commit: Executor commission base is Schedule A's per-minute charge (c2eb0e3)?	open	needs-operator		
+Q-707	platform	specs/Platform-Commercial.md §5 (b) Dunning resource policy, R4; commit 522532c	Keep, change or revert the agent-written commit: Managed executors stop within 24–48 h of a failed invoice (522532c)?	open	needs-operator		
+Q-708	platform	specs/Platform-Commercial.md OpenRouter configuration; commit 468ae52	Keep, change or revert the agent-written commit: One Stripe meter per canonical token kind (468ae52)?	open	needs-operator		
+Q-709	platform	specs/Platform-Analytics.md § Identity Attribution; commit c0c04c7	Keep, change or revert the agent-written commit: Analytics identity attribution described as designed (c0c04c7)?	open	needs-operator		
+Q-710	platform	contracts/17-Schedule-H-Sectoral-Carve-outs.md §7; commit 2551eb0	Keep, change or revert the agent-written commit: Schedule H's cure completes the Section 3 scope change (2551eb0)?	open	needs-operator		
+Q-711	platform	contracts/06-BAA.md §3.3; commit 88aae34	Is the BAA's AI/ML default the Partner Agreement §13.1 (88aae34)?	answered-by-spec	settled-by-spec		2026-11-30
+Q-712	codetracer-specs (codetracer-pm)	spec/Trace-Files/Seek-Based-CTFS-Reader.md §5.6.2–5.6.6; commits f943fed8, 09befce6	Keep, change or revert the agent-written commit: The follow source detects finalization by container close and uses the container reader protocol (f943fed8, 09befce6)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-713	reprobuild-specs (reprobuild-pm)	spec/Project-Composition-And-Edge-References.md; commit ee045158	Keep, change or revert the agent-written commit: A build reference outside `uses:` is a compile error (ee045158)?	open	needs-operator		
+Q-714	reprobuild-specs (reprobuild-pm)	spec/Elevation-And-Privileged-Operations.md § Order Of Operations, § Failure And Partial Apply; spec/Windows-System-Resources.md; commit e2cdd346	Keep, change or revert the agent-written commit: An apply is ordered by dependency, not by privilege (e2cdd346)?	open	needs-operator		
+Q-715	metacraft-specs	infrastructure/shared-database-and-schema-evolution.md §7.4; commit f80a608	Keep, change or revert the agent-written commit: Row-level security for every tenant table in the shared database (f80a608)?	open	needs-operator		
+Q-601	codetracer-pm	issues/2026-11-29-memwrites-exact-address-lookups-miss-a-write-that-starts-below-the-queried-address.md	memwrites: exact lookups with canonical fragments, or an overlap index?	open	needs-operator		
+Q-602	codetracer-pm	issues/2026-11-29-the-filesystem-pane-says-rename-never-overwrites-and-then-lets-a-checked-rename-replace-an-entry-created-in-its-interval.md	Filesystem pane: does Rename never replace, or only refuse what exists when it checks?	open	needs-operator		
+Q-603	codetracer-pm	ledger entry (r5ct bt-3; no record filed, the decision queue was full)	BlockTracer: is `executionInputId` computed at ingestion, or is the pre-generation key the inclusion?	open	needs-operator		
+Q-604	codetracer-pm	ledger entry (r5ct bt-4)	BlockTracer: does the signer verify a recorder's evidence, or pass it through?	open	needs-operator		
+Q-605	codetracer-pm	ledger entry (r7ct s3-2)	MCR Mode A: which heap sequence after SBI-10 READY?	open	needs-operator		
+Q-606	codetracer-pm	issues/2026-11-29-the-trace-reader-trait-returns-borrows-that-an-evicting-chunk-cache-cannot-back-so-the-reader-keeps-every-decoded-step-for-its-lifetime.md	TraceReader: owned records, pinned chunk handles, or keep never-evicting borrows?	open	needs-operator		
+Q-607	codetracer-pm	spec/Planned-Work/native-recorder-open-decisions-2026-10.md §10; spec/CLI/ct-mcr/replay-worker.md ("Open")	Native replay: default replay modes, and does it read `--os-simulation`?	open	needs-operator		
+Q-608	codetracer-pm	ledger entry (r10ct #4); MCR-Emulator-Replay-Contract.md "Reads are not ordered"	MCR: do reads become ordered operations?	answered	needs-operator	2026-11-30	2026-11-30
+Q-609	codetracer-pm	issues/2026-11-29-joint-replay-bulk-records-cannot-name-an-operand-that-spans-two-objects-or-a-rep-movs-between-shared-objects.md	Joint replay: encode operands spanning two objects, or refuse them by name?	open	needs-operator		
+Q-610	codetracer-pm	issues/2026-11-29-joint-replay-classes-a-shared-object-private-when-nothing-shows-another-writer-so-a-descriptor-held-outside-the-recording-goes-unseen.md	Joint replay: how is "private" established for an object whose provenance is outside the recording?	open	needs-operator		
+Q-611	codetracer-pm	issues/2026-11-29-the-threat-models-capture-scope-rule-says-opt-in-and-collector-only-while-its-ingest-controls-default-on-and-admit-members.md	Span capture: default for a tenant with no settings row (off or on)?	open	needs-operator		
+Q-612	codetracer-pm	issues/2026-11-29-the-threat-models-capture-scope-rule-says-opt-in-and-collector-only-while-its-ingest-controls-default-on-and-admit-members.md	Span ingest: CI tokens only, or also signed-in members?	open	needs-operator		
+Q-613	codetracer-pm	issues/2026-11-29-the-threat-models-capture-scope-rule-says-opt-in-and-collector-only-while-its-ingest-controls-default-on-and-admit-members.md	Span capture "per service": a goal held until per-service tokens, or dropped?	open	needs-operator		
+Q-614	codetracer-pm	issues/2026-11-29-the-threat-models-capture-scope-rule-says-opt-in-and-collector-only-while-its-ingest-controls-default-on-and-admit-members.md	Span capture cutoff: is anything stored after the toggle answers?	open	needs-operator		
+Q-615	reprobuild-pm	issues/2026-11-12-lf-7-a-torn-insert-is-not-a-loss-holds-only-for-reads-in-a-single-threaded-process.md	LF-7: which mechanism detects a torn insert as event loss?	answered	needs-operator	2026-11-30	2026-11-30
+Q-616	reprobuild-pm	issues/2026-11-17-a-kill-before-flush-loss-can-hide-a-level-2-record-and-an-undeclared-write.md	Kill-before-flush loss: grade Level 2, Level 1 only for read-only losses, or accept?	answered	needs-operator	2026-11-30	2026-11-30
+Q-617	reprobuild-pm	issues/2026-11-12-the-level-1-soundness-proof-for-kill-before-flush-does-not-cover-the-affected-action-own-sidecar-or-the-memo-itself.md (in progress)	Memo records with a missing sidecar: keep serving them, or add a producer-version discriminator?	open	needs-operator		
+Q-618	reprobuild-pm	issues/2026-11-29-an-input-edited-while-its-action-runs-is-recorded-with-its-new-identity-against-the-output-of-the-old-one.md	Inputs edited while an action runs: adopt the before/after stability rule for every recorder?	answered	needs-operator	2026-11-30	2026-11-30
+Q-619	reprobuild-pm	issues/2026-11-12-macos-no-escape-teardown-cannot-be-built-with-the-specified-mechanism.md	macOS teardown: how is "no process escapes" enforced?	answered	needs-operator	2026-11-30	2026-11-30
+Q-620	reprobuild-pm	issues/2026-11-12-hybrid-is-promised-to-detect-content-changes-it-cannot-see.md	`hybrid` change detection: lower the promise, or make hybrid see content changes?	open	needs-operator		
+Q-621	reprobuild-pm	issues/2026-11-12-c-c-treats-md-depfiles-as-complete-but-they-omit-include-path-misses.md	C/C++ depfiles omit include-path misses: must a new shadowing header rebuild the object?	open	needs-operator		
+Q-622	reprobuild-pm	issues/2026-11-12-unwind-registration-before-publication-and-fail-closed-or-after-publication-and-degraded.md	HCR unwind registration: before publication and fail closed, or after and degraded?	open	needs-operator		
+Q-623	reprobuild-pm	issues/2026-11-12-partial-application-and-shared-library-fallback-rules-disagree-with-failure-semantics-and.md	HCR per-function refusal: skip and apply the rest, abort, or abort unless the client opts in?	open	needs-operator		
+Q-624	reprobuild-pm	issues/2026-11-12-partial-application-and-shared-library-fallback-rules-disagree-with-failure-semantics-and.md	HCR direct injection fails: fall back to shared-library loading automatically, or refuse?	open	needs-operator		
+Q-625	reprobuild-pm	issues/2026-11-12-incremental-linker-permits-freeing-patch-regions-on-a-condition-that-cannot-be-proven.md	Incremental linker: may superseded patch regions be freed?	open	needs-operator		
+Q-626	reprobuild-pm	issues/2026-11-12-the-convention-scanner-approximates-imports-by-scanning-text.md	Workspace graph: resolver edges, or the text scan as a proposer checked by monitoring?	open	needs-operator		
+Q-627	reprobuild-pm	issues/2026-11-29-a-routed-committed-file-backend-inside-the-repo-is-written-by-post-commit-although-in-tree-backends-are-pre-commit-only.md	Committed-file lock backend inside the repository it records: refuse, or key by parent commit?	open	needs-operator		
+Q-628	reprobuild-pm	issues/2026-11-29-the-lock-url-rewrite-turns-ssh-and-git-remotes-into-https-urls-that-may-not-exist-and-merges-port-distinct-repositories.md	Lock URL rewrite: keep the 2026-11-23 decision, or rewrite only for declared HTTPS hosts?	open	needs-operator		
+Q-629	reprobuild-pm	issues/2026-11-12-build-body-bindings-are-exported-by-default-which-breaks-the-interface-boundary.md	Project DSL: make build-body bindings private unless marked for export?	answered	needs-operator	2026-11-30	2026-11-30
+Q-630	reprobuild-pm	issues/2026-11-05-lint-allow-warnings-contradicts-warnings-never-block.md	`repro lint`: do warnings fail the run?	open	needs-operator		
+Q-631	reprobuild-pm	issues/2026-11-29-remix-activation-relies-on-a-reproos-store-substrate-that-no-spec-defines-and-no-open-decision-tracks.md (OD-12)	Staged data stores across a generation switch: a ReproOS substrate, or Remix behaviour?	answered	needs-operator	2026-11-30	2026-11-30
+Q-632	reprobuild-pm	issues/2026-11-12-nothing-roots-the-prefixes-an-in-flight-build-depends-on-eager-gc-can-reap-them-and-the.md	Store GC: how does a running build root the prefixes it uses?	open	needs-operator		
+Q-633	reprobuild-pm	issues/2026-11-16-action-default-weak-fingerprint-is-the-id-alone.md	Executor-backed builtins: which payload fields key a clone or a Nix provision?	open	needs-operator		
+Q-634	reprobuild-pm	issues/2026-11-29-the-portable-record-scan-treats-a-path-free-output-as-path-independent-but-a-compile-time-use-of-file-changes-bytes-without-a-path.md	Portable C records: prefix-map onto a fixed root, key on the physical root, or accept the limit?	open	needs-operator		
+Q-635	reprobuild-pm	issues/2026-11-29-an-attested-generation-switch-has-no-specified-crash-safe-order-and-no-fallback-from-a-candidate-that-fails-to-boot.md; issues/2026-11-29-attested-generation-rollback-keeps-the-share	Attested ReproOS generation update: adopt the proposed transaction (crash-safe order, boot fallback, rollback floor, pre-seal)?	answered	needs-operator	2026-11-30	2026-11-30
+Q-636	reprobuild-pm	issues/2026-11-29-the-incus-image-generation-is-the-hash-of-the-configuration-alone-so-a-rebuild-with-updated-packages-cannot-be-published.md	Incus image identity: a manifest digest binding config and rootfs, instead of the config hash alone?	open	needs-operator		
+Q-637	reprobuild-pm	issues/2026-11-29-a-lease-taken-by-repro-attest-launch-names-the-planning-process-as-its-owner-so-the-first-sweep-after-it-exits-reaps-the-instance-early.md	`repro attest launch` leases: deadline-only, or adopted by the instance holder?	open	needs-operator		
+Q-638	reprobuild-pm	issues/2026-11-12-the-full-engine-agent-on-an-add-on-host-keeps-on-disk-plaintext-and-root-side-decoders-the.md (D8)	D8: may the full engine's agent stay an add-on-host entry point with on-disk plaintext?	answered	needs-operator	2026-11-30	2026-11-30
+Q-639	reprobuild-pm	issues/2026-11-16-tpm-sealing-and-verification-code-use-pcr-11-alone.md	TPM launch-parameter entry: platform values in the manifest, or learned at enrolment?	open	needs-operator		
+Q-640	reprobuild-pm	spec/Unified-Locking-And-Hooks.md Q-E; milestones/Unified-Locking-And-Hooks.milestones.org HL-9	Participation records: a separate `participation/` namespace, a schema discriminator, or neither? Is `metacraft-manifests` public?	open	needs-operator		
+Q-641	reprobuild-pm	issues/2026-11-12-the-evidence-set-grows-without-bound-and-lives-in-tmpfs.md	Monitor evidence set: what bounds its size?	open	needs-operator		
+Q-642	reprobuild-pm	confirm-report-r4rbx.md F5 point 2 (no record)	Windows direct syscalls: a documented limit in both profiles, as on macOS?	open	needs-operator		
+Q-643	reprobuild-pm	issues/2026-11-29-roam-areq6-lets-attested-agentharboros-work-mint-subscription-credits-but-no-planned-change-acceptance-test-or-milestone-defines-it.md	ROAM-AREQ6 contribution credits: design the contract now, or defer the requirement?	open	needs-operator		
+Q-644	reprobuild-pm	issues/2026-11-29-the-shared-clone-borrower-registry-is-one-path-per-line-and-nothing-says-what-happens-to-a-leaf-path-with-a-line-break.md	Shared-clone borrower registry: refuse paths with line breaks, or change the separator?	open	needs-operator		
+Q-645	reprobuild-pm	issues/2026-11-12-d3-admission-condition-is-missing-from-the-owner-approved-rollout-gate.md	Add-on rollout gate: is D5's digest pinning a stage condition?	open	needs-operator		
+Q-646	reprobuild-pm	issues/2026-11-12-the-firewall-class-ignores-how-distributions-manage-nftables.md	Add-on firewall class vs `nftables.service`: refuse, or re-assert the table?	open	needs-operator		
+Q-647	reprobuild-pm	issues/2026-11-18-ucf-through-a-link-form-path-fails-on-the-read-only-store.md	Packages that manage a link-form path with ucf: copy every system file, convert before dpkg, or document?	open	needs-operator		
+Q-648	reprobuild-pm	issues/2026-11-16-addon-secrets-have-no-control-against-hibernation-or-a-recovered-retired-key.md	Add-on secrets and hibernation to unencrypted swap: accept, inhibit, refuse, or require encrypted swap?	open	needs-operator		
+Q-649	reprobuild-pm	issues/2026-11-16-addon-secrets-have-no-control-against-hibernation-or-a-recovered-retired-key.md	Add-on secrets: accept that a retired key's bytes survive, or bring TPM wrapping forward?	open	needs-operator		
+Q-650	reprobuild-pm	issues/2026-11-19-ar4-root-snapshot-minor-findings-to-resolve-at-landing.md (finding 7)	Debian on a btrfs root: add a gate base when AR4 lands, or accept the untested case?	open	needs-operator		
+Q-651	reprobuild-pm	spec (add-on §8.3 item 1, "A live mirror's lock has a shelf life"); no record	Locked `.deb` files: schedule binary-cache mirroring, or keep it described only?	open	needs-operator		
+Q-652	reprobuild-pm	issues/<a759cbea>: pool gc vs concurrent leaf naming (filed 2026-11-30, after the mirror snapshot)	Shared-clone pool: accept git's gc race with a leaf being named, or close it?	open	needs-operator		
+Q-653	reprobuild-pm	issues/<e30b614c>: explicit memory-cap kill skips the unit check (filed 2026-11-30)	Explicit memory-cap `kill`: refuse, run advisory, or accept the risk when the unit check cannot run?	open	needs-operator		
+Q-654	reprobuild-pm	issues/2026-11-29-anywhere-applies-a-conversion-with-no-evidence-sink-which-the-safety-contract-makes-mandatory.md	ReproOS Anywhere: is there an explicit fixture mode without an evidence sink?	open	needs-operator		
+Q-655	reprobuild-pm	issues/2026-11-29-anywhere-declares-a-machine-installed-without-the-sudo-health-and-network-checks-the-safety-contract-requires-of-readiness.md	ReproOS Anywhere fixture: give the payload `sudo`, or let the verdict name the unmet check?	open	judgment		
+Q-656	reprobuild-pm	issues/2026-11-29-the-installer-prd-promises-a-filesystem-change-by-re-applying-system-nim-and-no-specified-operation-can-make-it.md	ReproOS installer principle 5: is changing the filesystem layout after install a supported re-apply?	open	needs-operator		
+Q-657	reprobuild-pm	issues/2026-11-29-a-reproos-host-has-two-incompatible-system-configuration-files-and-no-document-says-which-governs.md	ReproOS host configuration: does `/etc/repro/system.nim` govern?	open	needs-operator		
+Q-658	reprobuild-pm	confirm-report-rbx-b5.md ("Who owns the installer: reproos or reprobuild. Both carry `apps/reproos-installer/src/installer_state.cpp`.")	Which repository owns the ReproOS installer: reproos or reprobuild?	open	needs-operator		
+Q-659	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § "Open decisions" AGT-OD-4 (line 774); issues/2026-11-29-agent-host-crash-recovery-must-tell-an-activation-before-its-commit-point-from-one-after-it-but-not	AGT-OD-4: on attested A/B systems, is "activate" stage plus a reboot prompt?	open	needs-operator		
+Q-660	reprobuild-pm	issues/2026-11-29-the-agent-protocol-spec-has-no-operation-to-grant-table-so-a-second-host-can-derive-different-authority-for-one-operation.md	Agent protocol `ownership.v1`: only the two forms the grant table admits, or also path and pid?	open	needs-operator		
+Q-661	reprobuild-pm	issues/2026-11-29-the-user-manual-dsl-reference-puts-compilers-in-builddeps-and-uses-a-servicedeps-section-the-dsl-does-not-have.md	User manual's DSL section: rewrite it, or retire it in favour of the canonical reference page?	open	judgment		
+Q-662	reprobuild-pm	issues/2026-11-29-the-fresh-machine-restore-procedure-never-puts-the-personal-lock-backend-on-the-new-machine.md	Fresh-machine restore: can sync clone a missing routed lock backend, and must it fail when it cannot?	open	needs-operator		
+Q-663	reprobuild-pm	issues/2026-11-29-destructive-gate-routing-sends-existing-service-configuration-to-the-developer-host-that-the-document-forbids.md (group F)	Destructive macOS gates: on the Mac host directly, or in a disposable macOS guest?	open	needs-operator		
+Q-664	reprobuild-pm	confirm-report-r5rb.md f6/f7 (no record)	Documented limits (release race, macOS fork escape): add deterministic tests that pin them?	open	needs-operator		
+Q-665	reprobuild-pm	milestones/Project-DSL-Composition.milestones.org M3 item 5; issues/2026-11-29-a-build-reference-to-a-project-outside-uses-is-accepted-though-the-composition-milestones-that-promise-its-rejection-are-	Reopen Project-DSL-Composition M3 item 5?	answered-by-spec	settled-by-spec		
+Q-666	reprobuild-pm	confirm-report-rb-b4.md finding 4 (direct spec correction, below the bar)	Was the direct spec correction of rb-b4 finding 4 wanted?	answered-by-spec	settled-by-spec		
+Q-670	reprobuild-pm (RunQuota)	issues/2026-11-12-nested-runquota-clients-have-no-lease-inheritance-which-reintroduces-hold-and-wait.md	Nested RunQuota clients: which clients take a sub-lease under an inherited parent?	answered	needs-operator	2026-11-30	2026-11-30
+Q-671	reprobuild-pm (RunQuota)	issues/2026-11-12-nested-runquota-clients-have-no-lease-inheritance-which-reintroduces-hold-and-wait.md	A `--benchmark` request inside a leased tree: sub-lease when the parent is a benchmark, or refuse at once?	open	needs-operator		
+Q-672	reprobuild-pm (RunQuota)	issues/2026-11-12-nested-runquota-clients-have-no-lease-inheritance-which-reintroduces-hold-and-wait.md	Non-jobserver clients inside a jobserver bridge: accept the deadlock, or let the bridge lend width?	open	needs-operator		
+Q-673	reprobuild-pm (RunQuota)	record named in confirm-report-r5rbq.md P4 and r9rbq2 #2 (RQE-M17; not in the mirror snapshot under a searchable name)	Container leases: what evidence ends one?	open	needs-operator		
+Q-674	reprobuild-pm (RunQuota)	issues/2026-11-29-an-action-served-from-the-cache-runs-no-process-so-its-ext-repro-action-row-has-no-execution-to-key-on.md	Where is a cache hit recorded: in the shared store as a logical row, or only in Reprobuild's own store?	open	needs-operator		
+Q-675	reprobuild-pm (RunQuota)	issues/2026-11-29-granted-sub-leases-keep-running-with-nothing-reserved-once-their-parent-is-released.md	Granted sub-leases after their parent is released: keep the parent charged, or accept the unbacked window?	open	needs-operator		
+Q-676	reprobuild-pm (RunQuota)	record named in confirm-report-r5rbq.md O5 ("Merge is not an immutable-row union ... `host_profiles.valid_to` and `hosts.last_boot_id`", filed confirmed)	Observation-store merge: how are rows that change in place (`last_boot_id`, `valid_to`) merged?	open	needs-operator		
+Q-677	reprobuild-pm (RunQuota)	issues/2026-11-30-sizing-total-bytes-adds-two-quantiles-so-it-can-report-0-when-the-combined-p99-is-100-gib.md	Sizing `total_bytes`: the p99 of per-run combined memory, instead of a sum of two quantiles?	open	needs-operator		
+Q-678	reprobuild-pm (RunQuota)	record filed by r10rbq (F8, "new, open (awaiting decision)"; after the mirror snapshot)	Does `--benchmark` refuse when no lease can be taken, instead of the unleased fallback?	open	needs-operator		
+Q-679	reprobuild-pm (RunQuota)	record filed by r10rbq (F10, "new, open (awaiting decision)")	Pipelined withdrawal in the RunQuota protocol: define its wire form, or drop it?	open	needs-operator		
+Q-680	reprobuild-pm (RunQuota)	record named in confirm-report-x3rbq.md F1 ("MSI validation does not exercise installation or the service", new record, open, metacraft-pm)	MSI install gate: which runner may hold Windows Installer admin rights?	open	needs-operator		
+Q-681	reprobuild-pm (RunQuota)	metacraft-pm io-mon batch record (options A, B, C; not read by the broker)	Release channels: partial publication across channels with no recovery (decision A, B or C)	open	needs-operator		
+Q-690	reprobuild-pm	r9rb F09 / r4rb5 F05 / r6rb1 f1: server-side private-ref check self-attested	r9rb F09 / r4rb5 F05 / r6rb1 f1: server-side private-ref check self-attested	dropped	settled-by-spec		
+Q-691	reprobuild-pm	y3rb15 #2 AGT-OD-8 consent-channel check	y3rb15 #2 AGT-OD-8 consent-channel check	dropped	settled-by-spec		
+Q-692	reprobuild-pm	r4rbx F1 closed typed broker runs parent-supplied argv; r4rbx F7 secrets through argv	r4rbx F1 closed typed broker runs parent-supplied argv; r4rbx F7 secrets through argv	dropped	settled-by-spec		
+Q-693	reprobuild-pm	r7rb F02 root agent binary trust basis; rb-b8 F0 broker signatures vs HPKE	r7rb F02 root agent binary trust basis; rb-b8 F0 broker signatures vs HPKE	dropped	settled-by-spec		
+Q-694	reprobuild-pm	rb-b6 #1 / r2rb-b1 F2 who may write a shared cache root; r2rb-b1 F3 and rb-b7 dm1 system daemon account	rb-b6 #1 / r2rb-b1 F2 who may write a shared cache root; r2rb-b1 F3 and rb-b7 dm1 system daemon account	dropped	settled-by-spec		
+Q-695	reprobuild-pm	r4rb5 amendment 1 (known-gap riders and their gates); r7rb add-on spec hygiene sweep; rbq-b1 stale O4 status sentence	r4rb5 amendment 1 (known-gap riders and their gates); r7rb add-on spec hygiene sweep; rbq-b1 stale O4 status sentence	dropped	settled-by-spec		
+Q-696	reprobuild-pm	rb-b5 L1, r5rb f5, r9rb F07, r2rb-b1 F8 named locks outside the gates; r2rb-b1 F5 certify exit status	rb-b5 L1, r5rb f5, r9rb F07, r2rb-b1 F8 named locks outside the gates; r2rb-b1 F5 certify exit status	dropped	settled-by-spec		
+Q-697	reprobuild-pm	x3rb f7 io-mon ALPC route	x3rb f7 io-mon ALPC route	dropped	settled-by-spec		
+Q-698	reprobuild-pm	rb-b7 dm4 macOS teardown; x3rb f9 OD-12	rb-b7 dm4 macOS teardown; x3rb f9 OD-12	dropped	settled-by-spec		
+Q-801	agent-harbor	questions/inbox/d001.md #1	In remote mode, with no permitted alternate, does RAR-AREQ8 require the session to be parked until reset?	answered	needs-operator	2026-11-30	2026-11-30
+Q-802	agent-harbor	questions/inbox/d001.md #2	Is an AH-managed agent home shared by every account of an agent family, or one per account?	open	needs-operator		
+Q-803	agent-harbor	questions/inbox/d001.md #3	Does an idle remote capture session keep its place in its account's live load?	open	needs-operator		
+Q-804	agent-harbor	questions/inbox/d002.md #2	What does a Muse TUI or `muse serve` launch do with a real API key, given that Muse's tools inherit its environment?	open	needs-operator		
+Q-805	agent-harbor	questions/inbox/d002.md #3	Does an explicit `--auto-answer none` still let the Manager `continue` a session?	answered	needs-operator	2026-11-30	2026-11-30
+Q-806	agent-harbor	questions/inbox/d002.md #4	Who may read an `ah ask` consultation that runs inside a recorded coding session?	answered	needs-operator	2026-11-30	2026-11-30
+Q-807	agent-harbor	questions/inbox/d002.md #5	Under `oracle-consensus`, what happens when the quorum of model families cannot be formed or does not agree?	answered	needs-operator	2026-11-30	2026-11-30
+Q-808	agent-harbor	questions/inbox/d002.md #6	May a free-text answer that begins with an approval word approve a permission gate when the rest of the answer qualifies it?	open	needs-operator		
+Q-809	agent-harbor	questions/inbox/d002.md #7	Must a Manager placed on a hosted multi-tenant server be able to act there, and what happens to a Manager launch that cannot be given a credential?	open	needs-operator		
+Q-810	agent-harbor (ah-lib)	questions/inbox/d003.md #1	Which terminal dispositions does a supervisor decision have?	open	needs-operator		
+Q-811	agent-harbor (ah-lib)	questions/inbox/d003.md #2	Should an unauthorized requirement change block adoption and closure?	open	needs-operator		
+Q-812	agent-harbor (ah-lib)	questions/inbox/d003.md #3	Does a rule learned by the agent need approval before it governs the next cycle?	open	needs-operator		
+Q-813	agent-harbor (ah-lib)	questions/inbox/d003.md #4	Where do sensitive provider copies live, and who may read them?	open	needs-operator		
+Q-814	agent-harbor (ah-lib)	questions/inbox/d003.md #5	What may an agent-authored site tool write into the agent-readable drop location?	open	needs-operator		
+Q-815	agent-harbor	questions/inbox/d004.md #1	May the Manager answer the design-first mockup question for an absent operator? (F02)	open	needs-operator		
+Q-816	agent-harbor	questions/inbox/d004.md #2	Who may start paid work by assigning the bot or adding its label on GitHub/Linear? (F11)	open	needs-operator		
+Q-855	codetracer-pm	questions/inbox/d005.md #1	How is the flame's Bug A glitch timed in one continuous take? (finding F29)	open	needs-operator		
+Q-857	codetracer-pm	questions/inbox/d005.md #2	Which result-row sources may run scripts in a rich row? (finding F9)	open	needs-operator		
+Q-858	codetracer-pm	questions/inbox/d006.md #1	Who may connect to the editor pane server's DAP endpoint? (finding 14)	answered	needs-operator	2026-11-30	2026-11-30
+Q-859	codetracer-pm	questions/inbox/d006.md #2	How is Homeostate's verification window defined when the fault is new? (finding 19)	open	needs-operator		
+Q-860	codetracer-pm	questions/inbox/d006.md #3	Does a late callee error re-attribute an already counted occurrence? (finding 20)	open	needs-operator		
+Q-861	codetracer-pm	questions/inbox/d006.md #4	How long are refused boundary requests kept? (finding 23)	answered	needs-operator	2026-11-30	2026-11-30
+Q-856	codetracer-pm	questions/inbox/d006.md #5	What does the flame demo's Bug A look like, and what proves its cause? (finding 0)	open	needs-operator		
+Q-862	codetracer-pm	questions/inbox/d006.md #6	Does C2 promise a recording for every red test, or for every sampled one? (finding 2)	open	needs-operator		
+Q-863	codetracer-pm	questions/inbox/d006.md #7	What happens when a C3/C4 recording cap is reached? (finding 3)	open	needs-operator		
+Q-864	codetracer-pm	questions/inbox/d006.md #8	Who carries the risk of the C7 pilot, and what does it take as input? (finding 5)	open	needs-operator		
+Q-865	codetracer-pm	questions/inbox/d006.md #9	How strong is the parallel-replay claim for racy programs? (finding 7)	open	needs-operator		
+Q-866	codetracer-pm	questions/inbox/d006.md #10	Is C4 priced as a multiplier on C3 or in CPU-hours? (finding 8)	open	needs-operator		
+Q-867	codetracer-pm	questions/inbox/d006.md #11	Where is the native free/paid line: recording or replay? (finding 4)	open	needs-operator		
+Q-905	io-mon / nim-stackable-hooks / reprobuild-pm	questions/inbox/d007.md #1	Which trapped Linux syscalls must run in the program's own context, not inside the SIGTRAP handler? (finding 8)	answered	needs-operator	2026-11-30	2026-11-30
+Q-906	io-mon / nim-stackable-hooks / reprobuild-pm	questions/inbox/d007.md #2	Who owns a Windows child parked on `EB FE` when the injector dies? (finding 20)	answered	needs-operator	2026-11-30	2026-11-30
+Q-907	io-mon / nim-stackable-hooks / reprobuild-pm	questions/inbox/d007.md #3	May a macOS SIP drop-in be a different program from the binary it replaces? (finding 15)	open	needs-operator		
+Q-919	metacraft-dev-guidelines	questions/inbox/d008.md #1	May an object-locked backup hold personal data?	open	needs-operator		
+Q-920	metacraft-dev-guidelines	questions/inbox/d008.md #2	What does EVID-1 promise for a detector that fires after the request?	open	needs-operator		
+Q-921	metacraft-dev-guidelines	questions/inbox/d008.md #3	When the Evidence sink is down at an Edge instance's reset deadline, what wins?	open	needs-operator		
+Q-922	metacraft-dev-guidelines	questions/inbox/d009.md #2	Who may create, move or delete a release tag?	open	needs-operator		
+Q-923	metacraft-dev-guidelines	questions/inbox/d009.md #3	Is a release tag cut on `dev`, with `stable` fast-forwarded after, or on `stable`?	open	needs-operator		
+Q-924	metacraft-pm	questions/inbox/d010.md #1	Is a cloud entitlement versioned per product or per product family? (finding #16)	open	needs-operator		
+Q-925	metacraft-pm	questions/inbox/d010.md #2	Accept or reject the shared database's §11 amendment? (finding #17)	open	needs-operator		
+Q-926	metacraft-pm	questions/inbox/d010.md #4	Close §12 decision 2 (the individual organization strategy)? (finding #21)	open	needs-operator		
+Q-868	codetracer-pm	questions/inbox/d011.md #1	What does an autopsy agent receive: the incident's slice range, or the whole recording?	open	needs-operator		
+Q-869	codetracer-pm	questions/inbox/d011.md #2	What does an evidence capture of a refused request keep?	open	needs-operator		
+Q-870	codetracer-pm	questions/inbox/d011.md #3	May a `SystemAdmin` act through the delegate channel in a tenant they are not a member of?	open	needs-operator		
+Q-871	codetracer-pm	questions/inbox/d011.md #4	Which milestone must close G-DIVE-4 (`ct host` sends its storage token to manifest-named URIs)?	open	needs-operator		
+Q-872	codetracer-pm	questions/inbox/d011.md #5	What survives the retention of an acted-on incident?	open	needs-operator		
+Q-873	codetracer-pm	questions/inbox/d011.md #6	How is a slice-set (upload-session) recording downloaded by id?	open	needs-operator		
+Q-874	codetracer-pm	questions/inbox/d011.md #7	Must the public `codetracer` repository build and test from a clean clone without private access?	open	needs-operator		
+Q-875	codetracer-pm	questions/inbox/d011.md #8	Should `rakFrame.callPath` be counted over the whole call tree instead of the held window?	open	needs-operator		
+Q-876	codetracer-pm	questions/inbox/d011.md #9	What does `ct upload --visibility` do for a recording?	open	needs-operator		
+Q-927	metacraft-pm	questions/inbox/d012.md #1	Which organization lifecycle governs, and what does each state do to sign-in and tokens?	open	needs-operator		
+Q-928	metacraft-pm	questions/inbox/d012.md #2	Who owns the public session operations (`mcl session …`, `/v1/sessions/`)?	open	needs-operator		
+Q-929	metacraft-pm	questions/inbox/d012.md #3	Does the gateway forward whole prefixes minus a deny-list, or only enumerated operations?	open	needs-operator		
+Q-930	metacraft-pm	questions/inbox/d012.md #4	Is an access token bound to one organisation, or does it carry an authentication context the gateway checks?	open	needs-operator		
+Q-877	codetracer-pm	questions/inbox/d013.md #1	Which hash function defines the BlockTracer trace artifact id: BLAKE3 (spec) or SHA-1 (code)?	open	needs-operator		
+Q-878	codetracer-pm	questions/inbox/d013.md #3	Does the licence client compare the team and user of a signed lease with the ones it asked for?	open	needs-operator		
+Q-879	codetracer-pm	questions/inbox/d013.md #4	Should an encrypted artifact's envelope bind the artifact id and the upload it belongs to?	open	needs-operator		
+Q-880	codetracer-pm	questions/inbox/d013.md #5	Is a workspace image reference authorised per tenant and project, or are all images product-wide?	open	needs-operator		
+Q-817	agent-harbor	questions/inbox/d014.md #1	How does an installed Linux client learn a new package-signing key during a planned rotation? (F02)	open	needs-operator		
+Q-818	agent-harbor	questions/inbox/d014.md #2	How does a person on a hosted deployment recover after losing their last passkey? (F15)	open	needs-operator		
+Q-819	agent-harbor	questions/inbox/d014.md #3	What stops a non-release job from creating a `v*` tag in the public mirror? (F03)	open	needs-operator		
+Q-820	agent-harbor	questions/inbox/d014.md #4	When `ah session migrate --verify` cannot rule out that `claude` is routed elsewhere, does it run the check or refuse? (F20)	open	needs-operator		
+Q-821	agent-harbor	questions/inbox/d015.md #1	Should credentials on a personal workstation be encrypted at rest by default?	open	needs-operator		
+Q-822	agent-harbor	questions/inbox/d015.md #2	Must a newly enrolled device, or one that lost its sync ledger, be protected against a relay rollback?	open	needs-operator		
+Q-823	agent-harbor	questions/inbox/d015.md #3	Who may bind a group chat room to a workspace, and does the binding outlive its binder's access?	open	needs-operator		
+Q-824	agent-harbor	questions/inbox/d015.md #4	What does revoking a sender's grant, membership or binding, or editing a policy, do to a live inbound-triggered session?	open	needs-operator		
+Q-825	agent-harbor	questions/inbox/d015.md #5	After a crash, what happens to a notification delivery that was being sent?	open	needs-operator		
+Q-826	agent-harbor	questions/inbox/d015.md #6	Which `AHRE` envelope is the recording format, and how does a reader know that a recording must be sealed?	open	needs-operator		
+Q-827	agent-harbor	questions/inbox/d015.md #7	Where may the lockable history key live, given that SDS3 makes the CLI a key holder?	open	needs-operator		
+Q-828	agent-harbor	questions/inbox/d015.md #8	How is a stored email that cannot be split between two accounts mapped?	open	needs-operator		
+Q-829	agent-harbor	questions/inbox/d015.md #9	Is a matching pair of `daemon.sqlite` and `history.sqlite` backups a supported restore point, and should the hub back up `history.sqlite` on a schedule?	open	needs-operator		
+Q-830	agent-harbor	questions/inbox/d015.md #10	Should a deployment be able to require encryption, refusing to run while `daemon.sqlite` is plaintext?	open	needs-operator		
+Q-831	agent-harbor	questions/inbox/d015.md #11	What must `drop-legacy-history` verify before it drops the legacy tables?	open	needs-operator		
+Q-832	agent-harbor	questions/inbox/d016.md #1	Do REST-executor sessions survive a hot upgrade, or does the upgrade refuse to start while they run?	open	needs-operator		
+Q-833	agent-harbor	questions/inbox/d016.md #2	How is an irreversible step a script performs directly in the browser kept under APR-AREQ1?	open	needs-operator		
+Q-834	agent-harbor	questions/inbox/d016.md #3	How does the notification sink tell the capture from the agent after a fail-open launch?	open	needs-operator		
+Q-835	agent-harbor	questions/inbox/d016.md #4	May a locally buffered audit record authorize a third-party action while the WORM sink is down?	open	needs-operator		
+Q-836	agent-harbor	questions/inbox/d016.md #5	Is notification text quoted into injected notes customer content under `third_party_no_store`?	open	needs-operator		
+Q-837	agent-harbor	questions/inbox/d016.md #6	May the production CLI's `--sign-in-url` name an origin the provider does not own?	open	needs-operator		
+Q-838	agent-harbor	questions/inbox/d016.md #7	What happens to an unclassified provider endpoint on a budget-capped grant?	open	needs-operator		
+Q-839	agent-harbor	questions/inbox/d016.md #8	Should the shim refuse an unmatched exec in a remote workspace instead of running it locally?	open	needs-operator		
+Q-840	agent-harbor	questions/inbox/d016.md #9	In which representation does command routing compare a command that carries a shielded value?	open	needs-operator		
+Q-841	agent-harbor	questions/inbox/d016.md #10	May anyone other than the requesting person drive a login surface?	open	needs-operator		
+Q-842	agent-harbor	questions/inbox/d016.md #11	Do hosted browser handoffs get a person credential?	open	needs-operator		
+Q-843	agent-harbor	questions/inbox/d016.md #12	Does control 5's interim (named API keys) satisfy the gate before hard credentials?	open	needs-operator		
+Q-931	metacraft-pm	questions/inbox/d017.md #4	Adopt §14's proposed amendment to the WebUI parity obligation? (F02, metacraft-api-spikes)	open	needs-operator		
+Q-932	metacraft-pm	questions/inbox/d017.md #5	Should `mcl files put` refuse instead of uploading unencrypted? (F01, metacraft-api-spikes)	open	needs-operator		
+Q-933	metacraft-pm	questions/inbox/d017.md #6	Which `isonim-platform` operational routes are public? (F11, metacraft-api-spikes)	open	needs-operator		
+Q-844	agent-harbor	questions/inbox/d018.md #1	May an IRC network without `account-tag` still bind users by nickname?	open	needs-operator		
+Q-845	agent-harbor	questions/inbox/d018.md #2	Does revoking an install cancel the agent work it started?	open	needs-operator		
+Q-846	agent-harbor	questions/inbox/d018.md #3	Should an inbound-email adapter key's allowance be charged before its signature is verified?	open	needs-operator		
+Q-847	agent-harbor	questions/inbox/d018.md #4	May a non-hosted multi-tenant server run tenants' work on its own filesystem?	open	needs-operator		
+Q-881	codetracer-pm	questions/inbox/d019.md #1	May a page with no script state a trace verdict?	open	needs-operator		
+Q-882	codetracer-pm	questions/inbox/d019.md #2	Failover to a mirror that lacks the pinned generation	open	needs-operator		
+Q-883	codetracer-pm	questions/inbox/d019.md #3	May a user request a non-default recording profile on demand?	open	needs-operator		
+Q-884	codetracer-pm	questions/inbox/d019.md #4	Chain budget exhausted, and a charged requester who withdraws	open	needs-operator		
+Q-885	codetracer-pm	questions/inbox/d019.md #5	Keep an expired trace's original digest for ever?	open	needs-operator		
+Q-886	codetracer-pm	questions/inbox/d019.md #6	Remedy for a mis-stamped recording and for wrong page data	open	needs-operator		
+Q-887	codetracer-pm	questions/inbox/d019.md #7	What does "Download" return?	open	needs-operator		
+Q-888	codetracer-pm	questions/inbox/d019.md #8	Does the replay worker keep `fetch`?	open	needs-operator		
+Q-889	codetracer-pm	questions/inbox/d019.md #9	Up to what size may a container be stored encoded?	open	needs-operator		
+Q-890	codetracer-pm	questions/inbox/d019.md #10	A staging stage distinct from live, and a served-bytes promotion gate	open	needs-operator		
+Q-891	codetracer-pm	questions/inbox/d019.md #11	Republishing source whose licence reserves distribution	open	needs-operator		
+Q-892	codetracer-pm	questions/inbox/d019.md #12	Who writes entity HTML on the application origin?	open	needs-operator		
+Q-893	codetracer-pm	questions/inbox/d019.md #13	v1 trust source and launch-blocking fuzzing	open	needs-operator		
+Q-894	codetracer-pm	questions/inbox/d019.md #15	What does `ct-mcr record` report when a requested upload fails?	open	needs-operator		
+Q-895	codetracer-pm	questions/inbox/d019.md #16	Does a partial-coverage race analysis get its own exit code?	open	needs-operator		
+Q-896	codetracer-pm	questions/inbox/d019.md #17	Keep `--managed-upload-token`?	open	needs-operator		
+Q-897	codetracer-pm	questions/inbox/d019.md #18	Windows default recorder while the debug server refuses every real Windows MCR recording	open	needs-operator		
+Q-898	codetracer-pm	questions/inbox/d019.md #19	The recorded program's stdin when `ct` has no terminal	open	needs-operator		
+Q-899	codetracer-pm	questions/inbox/d019.md #20	Recorder exit code: program status or recording status?	open	needs-operator		
+Q-900	codetracer-pm	questions/inbox/d021.md #1	A GDScript reload that adds or removes a member variable: refuse it, or apply it?	open	needs-operator		
+Q-901	codetracer-pm	questions/inbox/d021.md #2	Which signature scheme, and which tool, verifies a downloaded CodeTracer component?	open	needs-operator		
+Q-902	codetracer-pm	questions/inbox/d021.md #3	Which server-setting names does CodeTracer read for Agent Harbor?	open	needs-operator		
+Q-908	reprobuild	questions/inbox/d022.md #1	Should the multi-distro WSL harness enforce host-filesystem containment, or stay trusted-code-only?	open	needs-operator		
+Q-848	agent-harbor (+ platform)	questions/inbox/d023.md #1	Are raw terminal bytes in `.ahr` recordings redacted at capture?	open	needs-operator		
+Q-849	agent-harbor (+ platform)	questions/inbox/d023.md #2	How does a site verify an Embed SDK release's signature and that it saw the same log as everyone else?	open	needs-operator		
+Q-909	reprobuild / reprobuild-pm	questions/inbox/d024.md #1	Does the `runquotad` IPC exemption cover its history queries? (finding F8)	open	needs-operator		
+Q-910	reprobuild / reprobuild-pm	questions/inbox/d024.md #2	Which convention owns a mixed-language workspace with several consumers, and is the mode chosen per package? (finding F11)	open	needs-operator		
+Q-911	reprobuild-pm	questions/inbox/d025.md #1	where does an action that compiles and runs its own helper execute?	open	needs-operator		
+Q-912	reprobuild-pm	questions/inbox/d025.md #2	are submodule contents part of a workspace snapshot?	open	needs-operator		
+Q-913	reprobuild-pm	questions/inbox/d025.md #3	what proves a ReachGoal input artifact's provenance?	open	needs-operator		
+Q-914	reprobuild-pm	questions/inbox/d025.md #4	how are handshake frames counted in the evidence-sink budget?	open	needs-operator		
+Q-915	reprobuild-pm	questions/inbox/d025.md #5	what byte and memory budgets accompany the message-count limits?	open	needs-operator		
+Q-916	reprobuild-pm	questions/inbox/d025.md #6	should a substitute have a minimum-progress rule?	open	needs-operator		
+Q-850	agent-harbor	questions/inbox/d026.md #1	Does a failed re-verification, or a rotation, take an `active` login mailbox out of unattended use?	open	needs-operator		
+Q-851	agent-harbor	questions/inbox/d026.md #2	May the login fast path import a personal browser session without the person choosing it?	open	needs-operator		
+Q-852	agent-harbor	questions/inbox/d026.md #3	On a web-mail UI with no adapter, may the setup agent perform actions whose effect it cannot establish?	open	needs-operator		
+Q-853	agent-harbor	questions/inbox/d026.md #4	Should a named setup profile keep its web-mail session after setup, and sync it?	open	needs-operator		
+Q-854	agent-harbor	questions/inbox/d026.md #5	What may the captcha solver be sent?	open	needs-operator		
+Q-917	reprobuild-pm	questions/inbox/d027.md #1	May a failed attempt's surviving descendants keep writing into the paths a retry uses?	open	needs-operator		
+Q-918	reprobuild-pm	questions/inbox/d027.md #2	Are dependency cycles in a foreign-package closure legal?	open	needs-operator		
+Q-903	codetracer-pm	questions/inbox/d029.md #1	Which source is authoritative for quota decisions: the entitlement claims in the identity token, or a live read from the billing service?	open	needs-operator		
+Q-904	codetracer-pm	questions/inbox/d029.md #2	Can a published Noir Studio snapshot be withdrawn, and must publication warn that it cannot?	open	needs-operator		
+Q-013	agent-harbor workspace	~/ah/dev .repro/workspace-state.toml	How to unblock pushes from ~/ah/dev (no project set recorded)	answered	judgment	2026-11-30	2026-11-30
+Q-014	campaign	D1; campaign/spec-review-fleet	Where the campaign record lives (D1)	answered	needs-operator	2026-11-30	2026-11-30
+Q-934	agent-harbor	specs/Department-SaaS-Connectors.md § Approval Proposals; specs/REST-Service/API.md § Proposals	Does an approval bind the exact target (integration action, Extension, credential) it approved?	answered	needs-operator	2026-11-30	2026-11-30
+Q-935	agent-harbor	specs/REST-Service/API.md § Proposals; specs/CLI/proposals.md	Which sessions may read a proposal's receipt: any caller of the tenant, or the bound session and deciders?	answered	needs-operator	2026-11-30	2026-11-30
+Q-936	reprobuild-pm	spec/Unified-Locking-And-Hooks.md (published); issues/2026-11-30-publication-is-proven-by-a-ref-of-any-remote-…	Which remote proves a commit is published: any remote-tracking ref, or only the lock's canonical remote?	answered	needs-operator	2026-11-30	2026-11-30
+Q-937	agent-harbor	deploy/postgres/BACKUP-SETUP.md; docs/PostgreSQL-Backup-Recovery.md § PITR	Does the PostgreSQL deployment promise point-in-time recovery (physical base backups + WAL) or dump-only recovery?	answered	needs-operator	2026-11-30	2026-11-30
+Q-938	reprobuild-pm	issues/2026-11-12-the-image-recipe-puts-the-user-password-hash-into-the-content-addressed-build.md	Where does a ReproOS image's login credential come from, so no password hash enters a content-addressed build or generation?	answered	needs-operator	2026-11-30	2026-11-30
+Q-939	reprobuild-pm	spec/ReproOS-Configuration-Architecture.md §4.2; issues/2026-11-30-the-development-activity-puts-every-declared-user-in-the-root-equivalent-docker-group.md	What should the ReproOS `development` activity grant, given `docker` is root-equivalent?	answered	needs-operator	2026-11-30	2026-11-30
+Q-940	agent-harbor	specs/Spend-Circuit-Breakers.md § Boundary 1; issues/2026-11-30-a-proxied-turn-that-ends-without-a-usage-report-is-never-written-to-the-spend-ledger.org	What is a proxied turn charged when its usage is never reported?	answered	needs-operator	2026-11-30	2026-11-30
+Q-941	agent-harbor	specs/Sensitive-Data-Sources.md (SDS-AREQ3, SDS-AREQ4)	Does restricting a source to an LLM account also confine the session's other egress?	answered	needs-operator	2026-11-30	2026-11-30
+Q-942	agent-harbor	specs/Account-Limits-Dashboard.md § Access control	On a multi-tenant server, who may see an organization's account limits?	open	needs-operator		
+Q-943	codetracer-pm	MCR-Snapshot-Lockstep-Soundness.md §2.2	What does the snapshot barrier do when a live thread can never arrive?	answered	needs-operator	2026-11-30	2026-11-30
+Q-944	codetracer-pm	MCR-Recreation-API-v2.md §1.4, §2.4	Should recorder-internal band entries be bound to the issuing thread on replay?	answered	needs-operator	2026-11-30	2026-11-30
+Q-945	codetracer-pm	MCR-Joint-Replay.md §2.3; MCR-Linux-Instruction0.md XW-3	Does an outside opener of a recorded shared object promote it to X, or refuse the recording?	answered	needs-operator	2026-11-30	2026-11-30
+Q-946	codetracer-pm	Multi-Core-Recorder.md (trust boundary); MCR-Linux-Instruction0.md §3.2; MCR-Ring-Drain-Modes.md §3.4	Is the recorded program trusted not to attack the in-process recorder?	answered	needs-operator	2026-11-30	2026-11-30
+Q-947	codetracer-pm	MCR-Cross-Mode-Replay-Core.md §8; MCR-CPU-Identity-Reads-macOS.md §7; issues/2026-11-30-the-macos-emulator-answers-an-unrecorded-counter-read-…	Does an unrecorded macOS counter read hard-fail, or may the emulator answer it from its progress model?	answered	needs-operator	2026-11-30	2026-11-30
+Q-948	agent-harbor	specs/Public-Telemetry-Badges.md § Badge Scope Across Organizations	Does a departed member's public badge keep counting their work in the organization they left?	answered	needs-operator	2026-11-30	2026-11-30
+Q-949	agent-harbor	specs/OpenTelemetry-Observability-Export.md § Exporter Pipeline (VAM-M2 amendment)	Should retired gauge series count against a memory limit while they wait for their final export?	open	needs-operator		
+Q-950	agent-harbor	specs/Graph-Workflows.md § Workflow runs	Should a registered command's SDK token be able to change operations and runs outside its own lineage?	answered	needs-operator	2026-11-30	2026-11-30
+Q-951	agent-harbor	scripts/dev/setup-daemon-dev-sudo.sh; docs/development/daemon-development.md; issues/2026-11-30-the-daemon-development-sudoers-rule-grants-passwordless-root-…	Which design does daemon development use for passwordless root: a root-owned copy, or the developer-writable binary?	answered	needs-operator	2026-11-30	2026-11-30
+Q-952	agent-harbor	specs/Manager-Agent.md § The long-lived ACP agent host; specs/Hosted-Tenant-Isolation.md § Hosted session placement	Where does a tenant's long-lived Manager ACP host run on a multi-tenant server?	answered	needs-operator	2026-11-30	2026-11-30
+Q-953	reprobuild-pm	spec/ReproOS-Add-On-Mode-Threat-Model.md §6 T64, §8, §9	Is selective suppression by a compromised evidence shipper closed (sequence-gap detection) or accepted as a deviation?	answered	needs-operator	2026-11-30	2026-11-30
+Q-954	reprobuild-pm	spec/ReproOS-Add-On-Mode-Threat-Model.md §6 T2 (residual R2)	After the add-on agent loses its sequence floor (disk restore, re-bootstrap), may it apply an older signed manifest once?	answered	needs-operator	2026-11-30	2026-11-30
+Q-955	reprobuild-pm	spec/Push-Gateway-Wiring-And-Policy.md §4.2 Freshness	When the gateway cannot refresh its ratchet anchor, may a push that relaxes its own policy still be forwarded?	answered	needs-operator	2026-11-30	2026-11-30
+Q-956	reprobuild-pm	spec/Push-Gateway-Wiring-And-Policy.md §8	Should a repository whose policy is `required` keep pushing directly upstream when wiring its gateway fails?	open	needs-operator		
+Q-957	codetracer-pm	CTFS-Correlation-Marker-Contract.md §9, §11b.2	When a correlation marker's id does not decode, should the index skip that marker or freeze?	answered	needs-operator	2026-11-30	2026-11-30
+Q-958	codetracer-pm	Blockchain-Recorder-Test-Suites.md §2.1; Repo-Requirements.md Part 2	What is a blockchain recorder's captured fixture: a `.ct` container, or the captured chain input?	open	needs-operator		
+Q-959	reprobuild-pm (RunQuota)	spec/RunQuota-Observation-Store.md § ambient_samples; runquota ambient.nim	On what memory basis is a sample's RunQuota share measured, so `foreign_rss_bytes` is meaningful?	answered	needs-operator	2026-11-30	2026-11-30
+Q-960	reprobuild-pm (RunQuota)	issues/2026-11-29-an-observation-send-must-not-block-but-the-only-way-to-drop-a-partly-written-frame-closes-the-lease-connection.md	How does a non-blocking observation send work on the framed lease stream?	answered	needs-operator	2026-11-30	2026-11-30
+Q-961	codetracer-pm	spec/Testing/Cross-Repo-Test-Catalog.md; Cross-Repo-CI-Integration.md	May a lane's reusable workflow float at `@dev` while the tuple it tests is pinned?	answered	needs-operator	2026-11-30	2026-11-30
+Q-962	codetracer-pm + reprobuild-pm	spec/Testing/EVM-Portable-Standard-Hooks.md; reprobuild-pm spec/CLI/hooks.md Re-anchoring Flag	May the EVM shell-entry installer pass `--re-anchor` against reprobuild's rule?	answered	needs-operator	2026-11-30	2026-11-30
+Q-963	codetracer-pm	spec/Testing/Launcher-Recorder-Compatibility-Tests.md (LRC-5); spec/CLI.md	What should `ct console` do: implement, exit 1, or be dropped from the help surface?	open	needs-operator		
+Q-964	agent-harbor	specs/Design-System/WebUI/activity-feed-gui.md FST-B-56; activity-feed.md FEED-78; modals-and-popups.md POP-34	Does the task page's activity feed keep an in-session search?	answered	needs-operator	2026-11-30	2026-11-30
+Q-965	agent-harbor	activity-feed-gui.md FST-B-11/12; center-views.md VIEW-34	Where does an operator read an entry's source facts when the session has no LLM traffic?	answered	needs-operator	2026-11-30	2026-11-30
+Q-966	agent-harbor	specs/Design-System/WebUI/right-sidebar.md RSB-16; specs/Task-Details-Review-Sidebar.md RS-AREQ11	When Approve is clicked during an inline edit of an AREQ card, which text is approved?	answered	needs-operator	2026-11-30	2026-11-30
+Q-967	reprobuild-pm	spec/ReproOS-Add-On-Mode.md §5.1, §9.1; issues/2026-11-30-booting-an-older-root-snapshot-rewinds-the-agents-anti-replay-state-with-etc.md	Where do the agent's anti-replay records live, so that booting an older root snapshot cannot rewind them?	answered	needs-operator	2026-11-30	2026-11-30
+Q-968	reprobuild-pm	spec/ReproOS-Add-On-Mode.md §6.5.3, §7.1; issues/2026-11-30-the-anywhere-acknowledgement-pins-the-profile-text-not-the-service-transitions-…	How does the remote Anywhere flow bind the service transitions the apply will make?	answered	needs-operator	2026-11-30	2026-11-30
+Q-969	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § Capabilities, § Privacy	Is sending source off the device (remote inference) a capability of its own?	answered	needs-operator	2026-11-30	2026-12-01
+Q-970	reprobuild-pm	spec/ReproOS-Agent-Integration-Protocol.md § Parties; milestones/ReproOS-Agent-Harbor-Integration M0	Does a user get one ReproOS integration host, or one per desktop session?	answered	needs-operator	2026-11-30	2026-11-30
+Q-971	agent-harbor	specs/Workspaces.md § Where enrollment state lives; issues/2026-11-30-the-cached-db-workspace-layer-is-shared-between-accounts-and-survives-a-403-…	Should a 403 that refuses the caller also withdraw the trust of the enrolled workspace file on this machine?	answered	needs-operator	2026-11-30	2026-11-30
+Q-972	reprobuild-pm	spec/Test-Designs/Shm-Queue-Downstream-Lane.md § Known red	Does the nim-shm-queue downstream lane gate promotion while nim-shm-lease case B is undecided?	answered	needs-operator	2026-11-30	2026-11-30
+Q-973	reprobuild-pm	Research/Commercialization-Options/Commercialization-Roadmap.md §1, §5	What is the disposition of Options E, Q and R in the approved portfolio?	open	needs-operator		
+Q-974	reprobuild-pm	Commercialization-Roadmap.md §5(4); Deep-Dive-Option-R-…md §3	Is escrow part of Option R at launch, or a later upgrade?	open	needs-operator		
+Q-975	codetracer-pm	spec/Testing/UI-CTFS-Schema6-Source-Materialization.md Required behavior	May the source importer copy host files a trace names into the trace payload, and from where?	answered	needs-operator	2026-11-30	2026-12-01
+Q-976	codetracer-trace-format-spec	ctfs-keyed-families.md §1 G6, §5.3, §5.8.4	Does the live correlation index owe a worst-case insert bound (G6), or an expected one?	answered	needs-operator	2026-11-30	2026-11-30
+Q-977	codetracer-trace-format-spec	trace-events.md § Encoding Rules	How does a column refinement stay "not a step" when the encoding rule writes it as an AbsoluteStep?	answered	needs-operator	2026-11-30	2026-11-30
+Q-978	codetracer-trace-format-spec	ctfs-container.md §6 (writer liveness)	May a reader or co-writer take over a hosted writer whose process still exists but whose heartbeat is stale?	answered	needs-operator	2026-11-30	2026-11-30
+Q-979	codetracer-pm	issues/2026-11-30-filemap-bin-is-laid-out-three-ways-and-version-2-names-two-different-layouts.md; MCR-Portable-Trace-Format.md; CTFS-Binary-Format.md §3.7	Which `filemap.bin` layout is version 2?	answered	needs-operator	2026-11-30	2026-11-30
+Q-980	codetracer-trace-format-spec	ctfs-container.md §1 (Encryption byte)	Is `Encryption = 1` (AES-256-GCM) a format feature to specify, or an allocation to withdraw?	open	needs-operator		
+Q-981	reprobuild-pm	Marketing/Reprobuild-Com-Copy.md (standing promise, /pricing); Legal/Legal-Readiness.md W1	Does a company below the employer threshold pay for hosted usage?	open	needs-operator		
+Q-982	reprobuild-pm	Marketing/Website-Design-Brief.md §3, §7; spec/Reprobuild-Overview.md	Should the approved W0 hero name only what W0 ships?	open	needs-operator		
+Q-983	reprobuild-pm	Legal/Legal-Readiness.md W1/W2; Research/CRA-Compliance/Rollout-Roadmap.md	May paid hosted processing of customer code start before the DPA is published?	open	needs-operator		
+Q-984	reprobuild-pm	Research/CRA-Compliance/Quote-And-SLA.md §6; Managed-PSIRT-Service.md §3	What does "EU data residency" cover for the managed PSIRT: storage only, or processing and the audit log too?	open	needs-operator		
+Q-985	reprobuild-pm	spec/Home-Profile-Resource-Lifecycle.md § Resource Addresses, § Lifecycle Decision Algorithm	What does `repro home apply` do when a resource's address changes without `repro home resource move`?	answered	needs-operator	2026-11-30	2026-12-01
+Q-986	reprobuild-pm (RunQuota)	spec/RunQuota-Host-Configuration.md § The shared per-user daemon (POSIX)	Should an unprovisioned multi-user POSIX host warn about, or refuse, a second user's per-user RunQuota daemon?	open	needs-operator		
+Q-987	agent-harbor	specs/Browser-Automation/Browser-Command.md § Solving a captcha; specs/Configuration.md § [captcha-solver]	Whose is the captcha solver's monthly cap (daemon, user, organization), and what does an overcharge do?	answered	needs-operator	2026-11-30	2026-11-30
+Q-988	agent-harbor	specs/CLI/ai-workflow.md; specs/Agentic-Loop-Design-Insights.md; crates/ah-cli/src/implement.rs	Should the relaunch watchdog restart a supervisor that exits cleanly before the campaign is done, and is it on for `ah implement --loop agentic`?	answered	needs-operator	2026-12-01	2026-12-01
+Q-989	agent-harbor	specs/Local-State-Recovery.md § Import; specs/Local-State-Isolation.md DBISO-AREQ17	When an import partly fails, should a failed child table hold back its parent table's rows?	answered	needs-operator	2026-12-01	2026-12-01
+Q-990	codetracer-trace-format-spec + codetracer-pm	Trace-Filters.md §1, §2, §3	Do trace filters protect every channel of a trace, or only variable values?	open	needs-operator		
+Q-991	codetracer-pm	milestones/Value-Origin-Tracking.milestones.org; codetracer-wasm-recorder replay.go (spec §8)	Should WASM boundary replay support a host callback that re-enters the module?	open	needs-operator		
+Q-992	platform	contracts/03-Partner-Agreement.md §5.2, §5.4; contracts/15-Schedule-F-…md §8; specs/Platform-Partner-Program.md goal 3	Is the partner pricing floor absolute, or may a commission-funded promotion take the bundle below it?	answered	needs-operator	2026-11-30	2026-11-30
+Q-993	platform	Schedule A v0.1; specs/Platform-Partner-Program.md §7.3	Which paid SKUs can earn the 30% Software-Only partner tier?	open	needs-operator		
+Q-994	platform	contracts PA §17.1(d); Schedule K §2, §4, K-S, §7	Is a Critical-CVE upgrade automatic, and is a release supported until EOL or only for its adoption window?	open	needs-operator		
+Q-995	platform	contracts Schedule G §4.1, §9; PA §9.2, §9.6	When does an SLA clock start after a severity reclassification, and what counts as one SLA miss?	answered	needs-operator	2026-11-30	2026-11-30
+Q-996	platform	contracts Schedule C §2, §3; PA §2.4–2.6, §18.6	Can a D6 response authorize a change Schedule C says needs a PA amendment?	open	needs-operator		
+Q-997	platform	contracts PA §6.7(e); Schedule B §8	How is a refund on a Resold SKU settled now that Resold commission is netted?	open	needs-operator		
+Q-998	platform	todo F4 (metering retention); DPA §9.2; Schedule L §3	How long may raw metering events outlive the DPA's 90-day deletion?	open	needs-operator		
+Q-999	reprobuild-pm (RunQuota)	reprobuild-pm f1ecc285; spec/RunQuota-Host-Configuration.md	Proposed commit f1ecc285: a host-scope runquotad holds a lifetime lock. Keep, change or revert?	open	needs-operator		
+Q-1000	reprobuild-pm (RunQuota)	reprobuild-pm 84f7cf69; spec/RunQuota-Memory-Caps.md	Proposed commit 84f7cf69: the first-run memory cap leaves other classes' unheld reservations. Keep, change or revert?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1001	reprobuild-pm	reprobuild-pm 528058d0; spec/CLI/store/materialize.md	Proposed commit 528058d0: `repro store materialize` refuses a destination inside its source. Keep, change or revert?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1002	agent-harbor (voice)	specs/Voice-Channel.md § Manager Thinking Assistant Contract	How long may a voice finding wait before the user hears it?	handed-over	judgment		
+Q-1003	agent-harbor (voice)	specs/Voice-Channel.md § Live Responder Prompt Contract; PoC/voice-mode/conductor-design.md § Screen context	May the voice talker answer about the screen from the previous reading?	handed-over	judgment		
+Q-1004	agent-harbor (voice)	specs/Voice-Channel.md § The Prepared Call, § Live Responder Prompt Contract	How is the live responder's 4000-token context split between brief, screen and call?	handed-over	judgment		
+Q-1005	agent-harbor (Fleet-Balance)	specs/Fleet-Balance/Away-Hours.md § Detection; Operator-Capacity.md § Presence	Does an operator who works during their quiet hours end the away window?	handed-over	judgment		
+Q-1006	agent-harbor (Fleet-Balance)	specs/Fleet-Balance/Remedies.md § Near the practical limit; Operator-Capacity.md § Privacy and consent	May the hub learn whether the operator put in a full load, to compute `near-practical-limit`?	handed-over	judgment		
+Q-1007	agent-harbor (Fleet-Balance)	specs/Hub-Trust.md § Executors without a TEE; Fleet-Balance/Compute-Remedies.md § Attestation	What does a daemon verify and sign for a managed executor without a TEE?	handed-over	judgment		
+Q-1008	agent-harbor	specs/Passkey-Credential-Importer.md § Use: unattended sign-in (Counter)	How are a shared passkey's signature counter updates ordered across devices?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1009	codetracer-pm	MCR-Linux-Instruction0.md §3.7, §3.8 (XW-3, XO-3)	Is a read-only or private mapping of a file another process writes refused, or recorded as the bytes at finalize?	dropped	decided-by Q-945		
+Q-936a	reprobuild-pm	spec/Unified-Locking-And-Hooks.md; Q-936	When teams use different remotes for one repository, how is the lock identity resolved and checked?	answered	needs-operator	2026-11-30	2026-11-30
+Q-936b	reprobuild-pm	spec/Unified-Locking-And-Hooks.md; Q-936	Is a push to a remote the team metadata does not describe gated for sibling publication?	answered	needs-operator	2026-11-30	2026-11-30
+Q-1010	agent-harbor	inbox ed002/NQ-1	(agent-harbor, from Q-805): Does `safety-prompts` on its own let the Manager `continue` a session?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1011	agent-harbor	inbox ed002/NQ-2	(agent-harbor, from Q-702): Does "keep both commits" approve them, so that the "Proposed" marker in Tenant-Data-Moves' status line goes?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1012	codetracer-pm	inbox ed010/NQ-1	(from Q-961): does the example-recordings lane also call codetracer's reusable workflow at `@dev`?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1013	agent-harbor	inbox ed014/NQ-1	(from Q-101): do local stores of a production release count as production databases?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1014	platform	inbox ed014/NQ-2	(from Q-004): does platform's in-repo `issues/` move to agent-harbor-pm too?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1015	codetracer-pm	inbox ed022/followup-1	Follow-up to Q-944: what happens to the recorder-internal band's other entries, and to stub pages?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1016	reprobuild-pm	inbox ed028/N1	(from Q-615): how far does a death by signal disable cache hits?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1017	reprobuild-pm	inbox ed028/N2	(from Q-619): macOS teardown of a run that io-mon does not monitor	answered	needs-operator	2026-12-03	2026-12-03
+Q-1018	reprobuild-pm	inbox ed028/N3	(from Q-629): the export marker for build-body bindings	answered	needs-operator	2026-12-03	2026-12-03
+Q-1019	reprobuild-pm	inbox ed029/N1	(from Q-638): may a host be admitted through the full engine's agent before A20 lands?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1020	runquota	inbox ed029/N2	(from Q-670): does "never a host lease" cover a stale or unsupported parent?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1021	reprobuild-pm	inbox ed030/N1	(from Q-954): Where does an add-on agent that lost its sequence floor get the host's minimum sequence?	answered	needs-operator	2026-12-03	2026-12-04
+Q-1022	reprobuild-pm	inbox ed031/N1	(from Q-968): How does the operator acknowledge the new plan id when the remote Anywhere apply stops after bootstrap?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1023	reprobuild-pm	inbox ed032/N-503a	Secrets on argv (`@FILE:`) under the trust-profile rule	answered	needs-operator	2026-12-04	2026-12-04
+Q-1024	reprobuild-pm	inbox ed032/N-503b	Attestation provisioning: broker signature vs authenticated HPKE (rb-b8 F0)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1025	codetracer-trace-format-spec	inbox re034/new:1	Trace-filter composition of value policies (codetracer-trace-format-spec)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1026	codetracer-trace-format-spec	inbox re034/new:2	Trace-filter classifier signature (codetracer-trace-format-spec + codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1027	codetracer-trace-format-spec	inbox re034/new:3	Stack projection when a scope is skipped (codetracer-trace-format-spec)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1028	codetracer-pm	inbox re034/new:4	JS recorder return and unwind events (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1029	codetracer-pm	inbox re034/new:5	Shell wire-protocol producer ids (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1030	codetracer-pm	inbox re034/new:6	Shell recording session end and drain policy (codetracer-pm)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1031	agent-harbor	inbox re034/new:7	Five-hour admission across the reset (agent-harbor)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1032	agent-harbor	inbox re034/new:8	Policy-class plans over shared accounts (agent-harbor)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1033	agent-harbor	inbox re034/new:9	Scope of `os=` / `role:` recipient selectors (agent-harbor ah-lib)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1034	platform	inbox re036/new:1	Homeostate dispatch: reconcile a lost response by `Idempotency-Key`, or keep `response_lost` final?	open	needs-operator		
+Q-1035	agent-harbor	inbox re037/new:1	Does an `Acknowledge` response answer a notification that requires a response?	open	needs-operator		
+Q-1036	agent-harbor	inbox re038/new:1	agent-harbor: where does PgBouncer get its SCRAM verifiers, and how does the `agent_harbor` role get a password? (batch d018, F19, cluster `cov-agent-harbor-doc	open	needs-operator		
+Q-1037	codetracer-pm	inbox re039/new:1	What does an Aztec AVM `ChainSnapshot` carry? (codetracer-pm)	open	needs-operator		
+Q-1038	agent-harbor	inbox re039/new:2	How do load-balanced Agent Harbor replicas reach backends on other hosts? (agent-harbor)	open	needs-operator		
+Q-1039	codetracer-pm	inbox re041/new:1	codetracer-pm: normative schema for `bootevt.bin` V3–V6 slot classes	open	needs-operator		
+Q-1040	codetracer-pm	inbox re041/new:2	codetracer-pm: replay policy per `IoControlCode` for device-state-changing IOCTLs	open	needs-operator		
+Q-1041	reprobuild-pm	inbox re041/new:3	reprobuild-pm: authorization for a hosted multi-tenant binary cache, or narrower launch copy	open	needs-operator		
+Q-1042	agent-harbor	inbox re042/new:1	agent-harbor: how is a user-started GUI protected from a second extract-and-run start deleting its extraction directory?	open	needs-operator		
+Q-1043	codetracer-pm	inbox re043/new:1	Founding-thread identity for macOS CPU-identity reads (d036 F07, ledger L1)	open	needs-operator		
+Q-1044	codetracer-pm	inbox re043/new:2	Releasing a turn owner whose creator does not exist yet (d036 F08, ledger L2)	open	needs-operator		
+Q-1045	codetracer-pm	inbox re043/new:3	Writes that race `exit_group` (d036 F27)	open	needs-operator		
+Q-1046	codetracer-pm	inbox re045/new:1	Cardano/Fuel hook install interrupted after the dispatcher moved (d044 F2)	open	needs-operator		
+Q-1047	codetracer-pm	inbox re045/new:2	Fuel variable-identity map binds no source digest (d044 F15)	open	needs-operator		
+Q-1048	codetracer-trace-format-spec	inbox re045/new:3	`ct-print --json` cannot tell decoded-empty from undecodable values (d044 F19, residual)	open	needs-operator		
+Q-1049	codetracer-trace-format-spec	inbox re047/new:1	How do logical-context ids and OS thread ids share `ThreadSwitch`'s id space? (codetracer-trace-format-spec)	open	needs-operator		
+Q-1050	reprobuild-pm	inbox re047/new:2	Is guarded collection membership ever deferred past emission? (reprobuild-pm)	open	needs-operator		
+Q-1051	agent-harbor	inbox re048/new:1	Receipt for a multi-agent or scheduled launch (d061 #0, d061 Q1)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1052	agent-harbor	inbox re048/new:2	How a folded launch form is edited on terminal and GPUI (d061 #1, d061 Q2)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1053	agent-harbor	inbox re048/new:3	"Nothing waiting" claims while a fleet server is unreadable (d061 #5, d061 Q3)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1054	agent-harbor	inbox re048/new:4	Which source decides an initiative's sessions (d061 #6, d061 Q4)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1055	agent-harbor	inbox re048/new:5	Does the P3 layout gate judge the `panel` size (d061 #9, d061 Q5)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1056	agent-harbor	inbox re048/new:6	A visible expand cue on the ACI-AREQ5 sidebar line (d061 #12, d061 Q6)	dropped	superseded by Q-1054: the sidebar groups by branch		
+Q-1057	agent-harbor	inbox re048/new:7	How long a typed sudo password may live (d061 #18, d061 Q7)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1058	agent-harbor	inbox re048/new:8	Is DeepReview an offering (d061 #26, d061 Q8)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1059	agent-harbor	inbox re048/new:9	What the TPS plan's overheat flash looks like (d061 #27, d061 Q9)	open	needs-operator		
+Q-1060	agent-harbor	inbox re049/new:1	(d063 F19, usage-limits-and-telemetry, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1061	platform	inbox re049/new:2	(d064 F01, cov-platform-misc, platform)	open	needs-operator		
+Q-1062	platform	inbox re049/new:3	(d064 F09, platform-admin-operations, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1063	platform	inbox re049/new:4	(d064 F14, platform-go-to-market, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1064	platform	inbox re049/new:5	(d064 F18, platform-identity-access, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1065	platform	inbox re049/new:6	(d064 F19, platform-identity-access, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1066	platform	inbox re049/new:7	(d064 F28, platform-partner-program, platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1067	codetracer-pm	inbox re049/new:8	(d065 F19, cov-codetracer-specs-misc-s3, codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1068	agent-harbor	inbox re049/new:9	(d066 F02, workflow-graphs-and-triggers, agent-harbor)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1069	platform	inbox re050/new:1	Does hosted billing alone put a SKU in the 20% tier? (d067 Q1, F00; platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1070	platform	inbox re050/new:2	How does the pricing floor treat a metered capability inside a flat-priced bundle? (d067 Q2, F02; platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1071	platform	inbox re050/new:3	What does a price change do to existing fixed-term commitments and renewals? (d067 Q3, F03; platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1072	platform	inbox re050/new:4	Which training regime governs a workspace served by SKUs with different regimes? (d067 Q4, F04; platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1073	platform	inbox re050/new:5	Which objection timeline governs a new LLM sub-processor, and may content reach it while an objection is pending? (d067 Q5, F06; platform)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1074	reprobuild-pm	inbox re050/new:6	Should the store bump `user_version` for `prefix_references`? (d068 Q1, F21; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1075	reprobuild-pm	inbox re050/new:7	Does peer publishing waive the S7 completeness gate for in-place restores? (d068 Q2, F22; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1076	reprobuild-pm	inbox re050/new:8	Is the system shared store public-only, or tenant-confidential? (d068 Q3, F25; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1077	reprobuild-pm	inbox re050/new:9	Is M70 a real-host gate, or a sandboxed gate plus a separate real-host qualification? (d068 Q4, F27; reprobuild-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1078	codetracer-pm	inbox re050/new:10	What does a project diff "equal" over a truncated ABI v2 input mean? (d069 Q1, F05; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1079	codetracer-pm	inbox re050/new:11	`chain-snapshot@3`, or keep the in-place `@1`/`@2` exception? (d069 Q2, F08; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1080	codetracer-pm	inbox re050/new:12	What path layout separates the search index format from its rebuild generation? (d069 Q3, F10; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1081	codetracer-pm	inbox re050/new:13	On indexable transaction pages, does warming yield to the SEO rule? (d069 Q4, F12; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1082	codetracer-pm	inbox re050/new:14	Must block suggestions check published coverage, and is name search exact-token or prefix? (d069 Q5, F11; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1083	codetracer-pm	inbox re050/new:15	Should the anonymous job `GET` return state only? (d069 Q6, F13; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1084	codetracer-pm	inbox re050/new:16	What does `trace events --range S:E` count, and how are threads merged? (d069 Q7, F24; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1085	codetracer-pm	inbox re050/new:17	Does `trace info`'s `supportedReplayModes` stay posture-only, or become host- and engine-aware? (d069 F21; codetracer-pm)	open	needs-operator		
+Q-1086	codetracer-pm	inbox re050/new:18	Should `ct record --backend rr|mcr|ttd` be refused for a target with a dedicated recorder? (d070 Q1, #3; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1087	codetracer-pm	inbox re050/new:19	Which file declares build tasks? (d070 Q2, #9; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1088	codetracer-pm	inbox re050/new:20	Which language is `primary` for a native binary that links two languages? (d070 Q3, #14; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1089	codetracer-pm	inbox re050/new:21	How does a reader tell a qualified interning payload from a bare name? (d070 Q4, #10; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1090	codetracer-pm	inbox re050/new:22	Where do a Noir Studio snapshot's immutable bytes live, given that `/s/<id>` is also the page? (d070 Q5, #19; codetracer-pm)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1091	agent-harbor	inbox re051/new:1	Hard round limit for the agentic design campaign (d071 Q1, finding F5)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1092	agent-harbor	inbox re051/new:2	Autonomy class when no operator-latency samples exist (d071 Q2, finding F23)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1093	agent-harbor	inbox re051/new:3	Does `:external_prereqs:` gate milestone admission? (d071 Q3, finding F27)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1094	agent-harbor	inbox re051/new:4	What reopening a milestone does to its dependents and its verification (d071 Q4, finding F28)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1095	nim-stackable-hooks	inbox re051/new:5	Must separately built stackable-hooks shims cooperate in one process? (d072 Q1, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1096	agent-harbor	inbox re051/new:6	Concurrent first consumers of a leased state (d073 Q1, finding F03)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1097	platform	inbox re051/new:7	Does a run-edge's command die with `repro`? (d073 Q2, finding F07)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1098	agent-harbor	inbox re051/new:8	Order of the certifying lock-update node (d073 Q3, finding F09)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1099	reprobuild-pm	inbox re051/new:9	Provider used to clean up a leased record (d073 Q4, finding F11)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1100	agent-harbor	inbox re051/new:10	Remote dev-session control API over plain HTTP (d073 Q5, finding F17)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1101	codetracer-pm	inbox re051/new:11	Fail-first evidence for the class-initialisation rule (d074 Q1, finding #15)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1102	agent-harbor	inbox re052/new:1	How is a Linux portable tarball authenticated? (agent-harbor, d076 F24)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1103	agent-harbor	inbox re052/new:2	Should `time-to-answer` accept `auto`? (agent-harbor, d076 F1)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1104	metacraft-dev-guidelines	inbox re052/new:3	Does licence verification check the start of a key's validity window? (metacraft-dev-guidelines, d077 F18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1105	metacraft-dev-guidelines	inbox re052/new:4	Who renews host-service certificates signed by the development root? (metacraft-dev-guidelines, d077 F19)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1106	codetracer-pm	inbox re052/new:5	Which toolchain builds the shipping Linux x64 launcher? (codetracer-pm, d078 #9)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1107	codetracer-pm	inbox re052/new:6	Does x86_64-darwin gate the Marketing promotion while no runner exists for it? (codetracer-pm, d078 #18)	answered	needs-operator	2026-12-01	2026-12-01
+Q-1108	codetracer-pm	inbox re052/new:7	Narrow CI App tokens to one repository, and pin secret-receiving actions to a commit SHA? (codetracer-pm, d078 #20 and #21)	answered	needs-operator	2026-12-01	2026-12-02
+Q-1109	codetracer-pm	inbox re052/new:8	May the Windows ARM64 production leg accept AMD64 Bash under x64 emulation? (codetracer-pm, d078 #25)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1110	reprobuild-pm	inbox re052/new:9	Where does the root workspace repository's trust anchor come from? (reprobuild-pm, d079 F01)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1111	reprobuild-pm	inbox re052/new:10	Should a freshly cloned `.envrc` be auto-trusted? (reprobuild-pm, d079 F02)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1112	reprobuild-pm	inbox re052/new:11	Is the host Reprobuild executor part of the bootstrap's trusted base? (reprobuild-pm, d079 F07)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1113	agent-harbor	inbox re053/new:1	Jules `--parallel` attempts (d080 F24)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1114	agent-harbor	inbox re053/new:2	Two different voice triggers in one utterance (d082 F4)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1115	agent-harbor	inbox re053/new:3	Resume summary after a checkpoint upgrade (d082 F20)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1116	agent-harbor	inbox re053/new:4	Session that hangs before its first request (d084 Q1, finding 19)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1117	agent-harbor	inbox re053/new:5	Evidence that an intervention prevented a halt (d084 Q2, finding 20)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1118	agent-harbor	inbox re053/new:6	Completed, unlanded branch in the AREQ ledger (d084 Q3, finding 22)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1119	agent-harbor	inbox re053/new:7	AREQ id allocation and colliding cards (d084 Q4, finding 21)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1120	agent-harbor	inbox re053/new:8	How a capped full listing reaches the tail (d084 Q5, finding 24)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1121	agent-harbor	inbox re053/new:9	Chat-history AAD and `session_kind` (d084 Q6, finding 26)	answered	needs-operator	2026-12-02	2026-12-02
+Q-1122	reprobuild-pm	inbox re054/new:1	reprobuild-pm: refuse an undeclared host in `repro infra apply`?	answered	needs-operator	2026-12-02	2026-12-02
+Q-1123	reprobuild-pm	inbox re054/new:2	reprobuild-pm: refuse a Nim package whose `.nimble` has hooks, or run the hooks?	answered	needs-operator	2026-12-02	2026-12-02
+Q-1124	codetracer-pm	inbox re054/new:3	codetracer-pm: what does a scoped direnv authorization bind after it is granted?	answered	needs-operator	2026-12-02	2026-12-03
+Q-1125	codetracer-pm	inbox re054/new:4	codetracer-pm: what freshness contract does runner-availability evidence carry?	answered	needs-operator	2026-12-02	2026-12-02
+Q-1126	codetracer-pm	inbox re054/new:5	codetracer-pm: what concurrency contract does the constant Repro Cargo target slot have?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1127	codetracer-pm	inbox re054/new:6	codetracer-pm: does the native-header provenance boundary admit the inherited `CPATH` suffix?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1128	codetracer-pm	inbox re054/new:7	codetracer-pm: what is the approval state of producer interfaces that are already implemented?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1129	codetracer-trace-format-spec	inbox re054/new:8	trace-format: is an incomplete decode status a mandatory acceptance decision?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1130	codetracer-trace-format-spec	inbox re054/new:9	trace-format-spec: under what condition does the 69 µs pause budget hold?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1131	codetracer-trace-format-spec	inbox re054/new:10	trace-format-spec: are the conformance non-vacuity checks a release gate?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1132	codetracer-trace-format-spec	inbox re054/new:11	trace-format / codetracer-pm: what do the `meta.dat` totals mean when the file is written once at open?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1133	codetracer-trace-format-spec	inbox re054/new:12	trace-format-spec: add a "not observed" return value for the Bash recorder?	open	needs-operator		
+Q-1134	codetracer-trace-format-spec	inbox re054/new:13	trace-format-spec: must a trace carry its filter files' bytes?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1135	codetracer-pm	inbox re054/new:14	codetracer-pm: does `ct shell` promise every build system?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1136	metacraft-pm	inbox re054/new:15	metacraft-pm: how does a partner-link click reach the checkout, and how long does it count?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1137	gosti	inbox re055/new:1	Does the gosti-serve liveness probe sit outside the work-handler pool?	open	needs-operator		
+Q-1138	nim-shm-gset	inbox re055/new:2	Must a gset attach name the action it belongs to?	open	needs-operator		
+Q-1139	nim-shm-gset	inbox re055/new:3	Must a gset registry entry's identity be unable to recur under pid reuse?	open	needs-operator		
+Q-1140	agent-harbor	inbox re057/new:1	Split-package postinstall: stage a whole verified version, or merge in place with per-file renames and a completion marker?	open	needs-operator		
+Q-1141	platform	inbox re057/new:2	History partitions: qualify by the forge server's host, which renames existing Enterprise/self-managed partitions and grants?	open	needs-operator		
+Q-1142	nim-stackable-hooks	inbox re058/new:1	Is M-FW-3 (MCR migration onto nim-stackable-hooks) still the plan?	open	needs-operator		
+Q-1143	codetracer-pm	inbox re060/new:1	Before a range is final, how does BlockTracer keep a fork's address history out of a URL cached as immutable? (codetracer-pm)	open	needs-operator		
+Q-1144	codetracer-pm	inbox re060/new:2	What evidence binds a bundle's source map, ABI and storage layout to the deployed code, for each chain family? (codetracer-pm)	open	needs-operator		
+Q-1145	reproos	inbox re062/new:1	Must a ReproOS image pass a mandatory release-qualification target before it is published?	open	needs-operator		
+Q-1146	codetracer-pm	inbox re062/new:2	Which harness decides that a CodeTracer MCR replay succeeded, and does it read the child's exit status?	open	needs-operator		
+Q-1147	codetracer-pm	inbox re062/new:3	Should CodeTracer's "redaction at capture" and "findings never leak recorded secrets" claims be gated?	open	needs-operator		
+Q-1148	platform	inbox re064/new:1	Does a reprobuild self-pin bind the engine's bytes, or only its name, version and platform?	open	needs-operator		
+Q-1149	reprobuild-pm	inbox re064/new:2	How does an approved `generation.stage` bind the bytes the user reviewed?	open	needs-operator		
+Q-1150	agent-harbor	inbox re064/new:3	Which executors may a federated session search reach, and how does a shared executor attribute native stores to owners?	open	needs-operator		
+Q-1151	codetracer-trace-format-spec	inbox ed066/H1	's out-of-turn split: how does the address reach the bucket split out of turn? (from Q-976)	answered	needs-operator	2026-12-03	2026-12-03
+Q-1152	codetracer-trace-format-spec	inbox d001/Q1	Must the calltrace viewport keep reader memory bounded, or is O(C) calltrace state accepted?	open	needs-operator		
+Q-1153	codetracer-pm	inbox d001/Q2	Must the recorder's index builders run in bounded memory?	open	needs-operator		
+Q-1154	codetracer-pm	inbox d001/Q3	A jump-table target far from its indirect `jmp`: recover the targets, or refuse multi-byte steals there?	open	needs-operator		
+Q-1155	codetracer-pm	inbox d001/Q4	Should a reporter declaration (op 2) stay process-wide?	open	needs-operator		
+Q-1156	codetracer-pm	inbox d001/Q5	Pin mapped-file bytes at the mapping, or keep the finalize-time hash with residual (d)?	open	needs-operator		
+Q-1157	codetracer-pm	inbox d001/Q6	XW-3 and descriptor I/O: make them coherent, or refuse mixed use?	open	needs-operator		
+Q-1158	codetracer-pm	inbox d001/Q7	How are XW-3's changes made durable at every end of the address space?	open	needs-operator		
+Q-1159	platform	inbox d001/Q8	May a hosted service replay an untrusted recording natively?	open	needs-operator		
+Q-1160	codetracer-pm	inbox d001/Q9	Foreign section views: reconstruct one shared section per object, or name self-aliasing as a boundary?	open	needs-operator		
+Q-1161	codetracer-pm	inbox d001/Q10	Special user APCs before their delivery protocol exists: refuse, or accept with a named residual?	open	needs-operator		
+Q-1162	codetracer-pm	inbox d001/Q11	Defaults and a Strong requirement: the open Windows-defaults decision, plus a fail-closed rule	open	needs-operator		
+Q-1163	reprobuild-pm	inbox d002/Q4	Which component exports the per-sibling `CT_<NAME>_SIBLING` variables when the environment is Reprobuild (dev machine and CI)?	open	needs-operator		
+Q-1164	reprobuild-pm	inbox d002/Q5	Does SUP-3 (provenance verified before the artefact runs) cover the Reprobuild engine that CI installs?	open	needs-operator		
+Q-1165	codetracer-pm	inbox d003/Q1	Retained data under a subject key that erasure destroys	open	needs-operator		
+Q-1166	codetracer-pm	inbox d003/Q2	When may recovery conclude that a payment submission had no effect?	open	needs-operator		
+Q-1167	codetracer-pm	inbox d003/Q3	Is a vault access single-use, or one log entry per opening?	open	needs-operator		
+Q-1168	platform	inbox d003/Q4	May a live erasure take every instance out of readiness?	open	needs-operator		
+Q-1169	codetracer-pm	inbox d003/Q5	The CodeTracer licence holder's email on a write-once row	open	needs-operator		
+Q-1170	reproos	inbox d004/Q1	Who authorizes the first login key of a ReproOS cloud instance?	open	needs-operator		
+Q-1171	reprobuild-pm	inbox d005/Q1	What evidence may release a supervisor-lost reservation?	open	needs-operator		
+Q-1172	runquota	inbox d005/Q2	Does runquotad bound state per owner and host-wide?	open	needs-operator		
+Q-1173	reprobuild-pm	inbox d051/Q1	Does the signed Incus index expire, and if so, after how long?	open	needs-operator		
+Q-1174	reprobuild-pm	inbox d051/Q2	How is a release key retired or replaced?	open	needs-operator		
+Q-1175	reprobuild-pm	inbox d062/Q1	Should graph generation re-run when `PATH` or a shell-expanded variable changes? (finding F00)	open	needs-operator		
+Q-1176	platform	inbox d062/Q2	Should the enforced lock gate refuse a conditional `uses:` constraint it cannot decide? (finding F12)	open	needs-operator		
+Q-1177	reprobuild-pm	inbox d062/Q3	May a plugin solved under one lock file be loaded by a host solved under another? (finding F15)	open	needs-operator		
+Q-1178	platform	inbox d067/followup-1	Already in the tracker (not a new question) [duplicate of Q-307]	dropped	needs-operator		
+Q-1179	codetracer-pm	inbox d081/Q1	May `ct-mcr replay-worker`'s internal query protocol be JSON?	open	needs-operator		
+Q-1180	platform	inbox d092/Q1	May a milestone be `passed` while one of its platform legs has never run?	open	needs-operator		
+Q-1181	reprobuild-pm	inbox d093/Q1	How does an apply-time command's cached output learn that the files the command reads changed?	open	needs-operator		
+Q-1182	reprobuild-pm	inbox d094/Q1	Does `repro store gc` keep the pin root of a project whose directory or lock is absent?	open	needs-operator		
+Q-1183	reproos	inbox d095/Q1	May an urgent security fix reach binary-consuming ReproOS clients before the publication time-lock expires?	open	needs-operator		
+Q-1184	reprobuild-pm	inbox d097/Q1	Do the Anywhere deviations accepted on 2026-11-19 change the target design, or only the prototype?	open	needs-operator		
+Q-1185	platform	inbox d097/Q2	When the host file does not parse, which memory-cap mode does a newly launched command use?	open	needs-operator		
+Q-1186	reprobuild-pm	inbox d098/Q1	Should the add-on rollout gate require the VM gate matrix at the engine commit to be deployed?	open	needs-operator		
+Q-1187	reprobuild-pm	inbox d098/Q2	What may the add-on's evidence outbox drop when a long sink outage fills it?	open	needs-operator		
+Q-1188	reprobuild-pm	inbox d099/Q1	What does a hand-written `depends_on` edge mean when it is not a library link?	open	needs-operator		
+Q-1189	codetracer-pm	inbox d100/Q1	What does an HCR patch do while a debugger holds the target stopped?	open	needs-operator		
+Q-1190	reprobuild-pm	inbox d100/Q2	Does an unselected package instance enter `lockIdentity`?	open	needs-operator		
+Q-1191	reprobuild-pm	inbox d100/Q3	Where does a develop sibling's recorded version come from?	open	needs-operator		
+Q-1192	reprobuild-pm	inbox d100/Q4	How large may the default portable memo plane grow?	open	needs-operator		
+Q-1193	reprobuild-pm	inbox d101/followup-1	Q-d101-1 How does a Reprobuild benchmark gate decide pass or fail, and who may move its baseline?	open	needs-operator		
+Q-1194	runquota	inbox d102/followup-1	Q-d102-3: How must runquotad bound peers that stall, and how many connections may it serve at once?	open	needs-operator		
+Q-1195	reprobuild-pm	inbox d103/followup-1	Q-d103-2: May an installation have no administrator?	open	needs-operator		
+Q-1196	agent-harbor	inbox d104/Q1	Should enrolled hard factors (TOTP seeds, soft-passkey private keys, the email channel) reach every executor of the vault by default?	open	needs-operator		
+Q-1197	platform	inbox d104/Q2	Should synced hard factors be usable on an executor that unlocks its vault without a passphrase (TPM or OS keystore)?	open	needs-operator		
+Q-1198	nim-stackable-hooks	inbox d107/Q1	Where do the Windows IAT helpers belong: shared in nim-stackable-hooks, or kept in MCR?	open	needs-operator		
+Q-1199	metacraft-dev-guidelines	inbox d108/Q1	Should the landing-queue review notes branch land on `latest`?	open	needs-operator		
+Q-1200	agent-harbor	inbox d108/Q2	May the gate run in a different push from the privileged push to `agents`?	open	needs-operator		
+Q-1201	metacraft-pm	inbox d109/followup-1	Q-d109-2 How should the `.github/copilot-instructions.md` and `.agents/AGENTS.md` instruction files work on Windows?	open	needs-operator		
+Q-1202	reprobuild-pm	inbox d111/followup-1	Q-d111-3 Where does the trust anchor that verifies a workspace's root repository come from? [duplicate of Q-1110]	dropped	needs-operator		
+Q-1203	codetracer	hosted CodeTracer sessions (no spec yet)	What keeps a hosted CodeTracer session alive while its browser tab is open?	answered	needs-operator	2026-11-30	2026-11-30
+Q-985a	reprobuild-pm	spec/Configurable-System.md §§ 2-3; spec/Home-Profile-Resource-Lifecycle.md; Q-985	How does a rename reach recorded state, and how is a real move expressed?	answered	needs-operator	2026-11-30	2026-12-01
+Q-1300	reproos	reprobuild-pm spec/ReproOS-Mobile.md; Marketing/ReproOS-Product-Vision.md; Status-Taxonomy-And-Roadmap.md	Which of the six new ReproOS capabilities are v1, and in what order do the rest land?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1301	reproos	reprobuild-pm spec/ReproOS-Mobile.md § Platform	Which Android base does the ReproOS phone build from (AOSP, GrapheneOS-derived, LineageOS)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1302	reproos	reprobuild-pm spec/ReproOS-Mobile.md § Google services	What Google services does the ReproOS phone carry?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1303	reproos	reprobuild-pm spec/ReproOS-Hardened-Mode.md § Isolation technique	Which isolation technology is hardened mode built on (Xen, KVM + minimal VMM, both)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1304	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Hosting model	Who holds the cloud account behind a personal ReproOS server?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1305	reproos	reprobuild-pm spec/ReproOS-Mobile-Device-Management.md § Stock iOS	Whose Apple signing identity signs modified apps on a user's iPhone?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1306	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Tier 5	May the catalog use Google Play (binaries or listing metadata)?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1307	reproos	reprobuild-pm spec/ReproOS-Mobile-Catalog.md § Modified apps	May the user-defined store patch and re-sign a proprietary APK for the user's own phone?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1308	reproos	reprobuild-pm spec/ReproOS-Personal-Cloud.md § Domain names	Does a public personal-cloud site get a Metacraft-provided domain name?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1309	reproos	reprobuild-pm spec/ReproOS-Roaming-Profiles.md § Group connectivity modes	Who chooses the decentralised group VPN technology, and by when?	answered	needs-operator	2026-12-01	2026-12-01
+Q-1310	codetracer-pm	inbox/d075.md Q1	Does `ct-mcr replay-worker --verify` certify a faithful replay or a successful program?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1311	codetracer-pm	inbox/d075.md Q2	Should a per-object (non-total-order) recording of a Go program be refused?	answered	needs-operator	2026-12-03	2026-12-04
+Q-1312	codetracer-pm	inbox/d075.md Q3	May an acceptance run use an inherited `BB_BINARY_PATH`?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1313	codetracer-pm	inbox/d075.md Q4	Must a caption's number agree with the engine even when a valid mark is shown?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1314	codetracer-pm	inbox/d075.md Q5	What counts as a divergence in continuous production sampling?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1314a	codetracer-pm	Trace-Processing.md §5.3 (follow-up of Q-1314)	What divergence rate, over what window, marks a chain down?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1315	codetracer-pm	inbox/d075.md Q6	How long may the GPUI capture lane wait for the app to quit?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1316	agent-harbor	inbox/d085.md Q1	(F0): Which glibc must the portable Linux tarball support?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1317	metacraft-dev-guidelines	inbox/d115.md Q-d115-1	Is a test that fails on only one host exempt from regression investigation?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1318	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-1	must every park on the observation ring (and on the lease wait word) be bounded?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1319	nim-shm-gset, nim-shm-lease	inbox/d116.md Q-d116-2	the ring's dead-producer ticket — the three points already open in the 2026-11-16 record	answered	needs-operator	2026-12-04	2026-12-04
+Q-1320	agent-harbor	inbox/d118.md Q-d118-1	On a workspace's index page opened by a counter link, which workspace does the breadcrumb show: the page's, or the selected one?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1321	agent-harbor	inbox/d118.md Q-d118-2	Where does the inbox explanation strip go when the operator arrives through Next: the status bar from 1536 px, under the header, or nowhere in the bar?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1322	agent-harbor	inbox/d118.md Q-d118-3	When is an away-work remedy verified: when the away condition clears, or only when the unused away capacity actually fell?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1323	agent-harbor	inbox/d118.md Q-d118-4	With several people answering a workspace's items, does a person count toward operator supply for items they may not answer? (Fleet-Balance Open Question 5)	answered	needs-operator	2026-12-04	2026-12-04
+Q-1324	agent-harbor, platform	inbox/d119.md Q1	Do VCS activity metrics ignore the user's global Git attributes, so two machines always agree?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1325	agent-harbor, platform	inbox/d119.md Q2	Which exchange rate tests the pricing floor of a non-USD Bundled Offering?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1326	agent-harbor, platform	inbox/d119.md Q3	Does a Commission retained by netting count toward the liability cap?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1327	agent-harbor, platform	inbox/d119.md Q4	In which billing period does a prepaid-year seat's Commission Base fall?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1328	agent-harbor, platform	inbox/d119.md Q5	At termination, does a Resold Partner hand over its customer mapping, or does each customer choose?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1329	agent-harbor, platform	inbox/d120.md d120-Q1	does "shortly" in BI-AREQ1 accept a first report up to about 70 minutes after the first breakage?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1330	agent-harbor, platform	inbox/d120.md d120-Q2	what may a shared office IP cost its users at sign-in?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1331	agent-harbor, platform	inbox/d120.md d120-Q3	is the source posture (D6) already decided as AGPL-3.0-only?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1332	agent-harbor, platform	inbox/d120.md d120-Q4	is the $15 Enterprise tier bought self-serve, or through sales?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1333	agent-harbor, platform	inbox/d120.md d120-Q5	what does an explicitly requested team the caller no longer belongs to resolve to?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1334	agent-harbor, platform	inbox/d120.md d120-Q6	must a security-relevant vault audit row commit with the vault write?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1335	agent-harbor, platform	inbox/d120.md d120-Q7	how does a newly provisioned single-owner enterprise reach the owners SSO enforcement needs?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1336	agent-harbor, platform	inbox/d121.md Q-d121-1	What must a `background_allowed` third-party grant name so that a background session can actually run in v0?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1337	agent-harbor	inbox/d122.md Q-d122-2	How long does a session's notification queue keep its events, and what does a reader's cursor mean after a restore?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1338	agent-harbor	inbox/d122.md Q-d122-3	May a design review that could not render the artifact end the refinement loop?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1339	agent-harbor, platform	inbox/d123.md Q-d123-1	How do the executor gateway and the badge service stop depending on the planner folding away the tenant floor?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1340	agent-harbor, platform	inbox/d123.md Q-d123-2	Does a hosted PostgreSQL database get a rollback contract and a test of its own?	answered	needs-operator	2026-12-04	2026-12-04
+Q-1341	agent-harbor	inbox/ed067-new.md NQ-1	(from Q-965): does a launch with its own endpoint stay uncaptured?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1342	agent-harbor	inbox/ed067-new.md NQ-2	(from Q-987): who sets the per-user captcha cap?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1343	agent-harbor	inbox/ed067-new.md NQ-3	(from Q-987): approve the overcharge rule?	answered	needs-operator	2026-12-03	2026-12-03
+Q-1344	codetracer-pm, metacraft-pm	inbox/ed068-new.md followup-1	From Q-1203: may a CodeTracer tab's presence hold a hosted session's compute, given the shared substrate owns idle policy and says it may not?	answered	needs-operator	2026-12-03	2026-12-03

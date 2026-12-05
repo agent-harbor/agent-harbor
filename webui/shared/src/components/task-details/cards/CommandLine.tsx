@@ -110,7 +110,7 @@ export interface CommandLineProps {
   variant?: 'card' | 'inline';
   /** Draw the `$` prompt (default true). */
   prompt?: boolean;
-  /** Extra classes on the root. */
+  /** Extension classes on the root. */
   class?: string;
   /** Inline after the command (and its stop button): e.g. a short status cue. */
   trailing?: JSX.Element;
@@ -177,8 +177,7 @@ function pipeTooltip(stage: PipelineStage): string {
 const OP_CLASS = 'text-cmd-op font-medium';
 
 /** Shared classes of the line's buttons: a 24 px target that does not grow the line box. */
-const LINE_BUTTON =
-  'inline-block -my-[3px] py-[3px] rounded-sm cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary';
+const LINE_BUTTON = 'inline-block -my-[3px] py-[3px] rounded-sm cursor-pointer focus-ring';
 
 /**
  * Tokens of one stage, the command name in the status colour; with
@@ -278,7 +277,7 @@ export function CommandLine(props: CommandLineProps): JSX.Element {
         <span class={OP_CLASS}>|</span>{' '}
         <button
           type="button"
-          class="group/inlay inline-block -my-[4px] py-[4px] rounded-sm cursor-pointer text-[11px] leading-4 align-[1px] font-normal text-cmd-inlay hover:text-primary select-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-primary"
+          class="group/inlay inline-block -my-[4px] py-[4px] rounded-sm cursor-pointer text-[11px] leading-4 align-[1px] font-normal text-cmd-inlay hover:text-primary select-none focus-ring"
           data-pipe-bytes={i}
           data-pipe-binary={stage.outputBinary ? '' : undefined}
           title={pipeTooltip(stage)}

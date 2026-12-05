@@ -643,6 +643,9 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 first_usage_at_ms: 0,
                 // JSON only, like the time above: an SSZ round trip reads None.
                 context_window_tokens: None,
+                // JSON only too (see
+                // `the_record_number_is_json_only_and_keeps_the_pinned_layout`).
+                number: None,
             }),
         ),
         (
@@ -751,6 +754,20 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
             SessionEvent::PreventedHalts(SessionPreventedHaltsEvent {
                 count: 1022,
                 timestamp: 1023,
+            }),
+        ),
+        (
+            "RunnerReport",
+            SessionEvent::RunnerReport(SessionRunnerReportEvent {
+                report_json: b"report_json".to_vec(),
+                timestamp: 1024,
+            }),
+        ),
+        (
+            "SessionAccountHandoff",
+            SessionEvent::SessionAccountHandoff(SessionAccountHandoffEvent {
+                handoff: b"{\"associated_account\":\"account\"}".to_vec(),
+                timestamp: 1025,
             }),
         ),
     ]
@@ -1010,6 +1027,55 @@ fn the_first_usage_time_is_json_only_and_keeps_the_pinned_layout() {
         panic!("decodes as LlmUsage");
     };
     assert_eq!(older.first_usage_at_ms, 0);
+}
+
+/// A record's number and its capture session (`specs/LLM-Request-Capture.md`
+/// LRC-AREQ1, "Record numbers") are keys of its JSON form only, the form of
+/// the hub's stream: the shipped SSZ layout stays the pinned build's, an SSZ
+/// round trip drops them, and a record without them (an older hub or proxy)
+/// reads with none.
+#[test]
+fn the_record_number_is_json_only_and_keeps_the_pinned_layout() {
+    let pinned = golden()
+        .into_iter()
+        .find(|(name, _)| name == "LlmUsage")
+        .map(|(_, bytes)| bytes)
+        .expect("the golden pins LlmUsage (fleet pin 48a07b0ca)");
+    let Some((_, SessionEvent::LlmUsage(mut record))) =
+        samples().into_iter().find(|(name, _)| *name == "LlmUsage")
+    else {
+        panic!("a LlmUsage sample");
+    };
+    record.number = Some(Box::new(UsageRecordNumber {
+        capture_session_id: b"cs-1".to_vec(),
+        seq: 7,
+    }));
+    let numbered = SessionEvent::LlmUsage(record);
+    assert_eq!(
+        to_hex(&numbered.as_ssz_bytes()),
+        to_hex(&pinned),
+        "the record number changed the shipped SSZ layout"
+    );
+    let SessionEvent::LlmUsage(decoded) =
+        SessionEvent::from_ssz_bytes(&numbered.as_ssz_bytes()).expect("decode")
+    else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(decoded.number, None, "SSZ does not carry them");
+
+    let json = serde_json::to_value(&numbered).expect("JSON");
+    assert_eq!(json["seq"], 7);
+    assert_eq!(json["captureSessionId"], "cs-1");
+    let back: SessionEvent = serde_json::from_value(json.clone()).expect("JSON back");
+    assert_eq!(back, numbered, "JSON carries them");
+    let mut older = json;
+    let fields = older.as_object_mut().expect("object");
+    fields.remove("seq");
+    fields.remove("captureSessionId");
+    let SessionEvent::LlmUsage(older) = serde_json::from_value(older).expect("older JSON") else {
+        panic!("decodes as LlmUsage");
+    };
+    assert_eq!(older.number, None);
 }
 
 /// A runner's task-manager connection carries a record's first-usage time in

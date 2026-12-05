@@ -46,6 +46,9 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/scratch_user_env.rs"]
+mod scratch_user_env;
+
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -249,6 +252,8 @@ fn reports_read_only(stderr: &str, path: &Path) -> bool {
 /// that directory, and even onto an existing file; the host is untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_rootfs_is_read_only_and_host_is_untouched() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_rootfs_is_read_only_and_host_is_untouched");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -345,6 +350,8 @@ async fn session_rootfs_is_read_only_and_host_is_untouched() {
 /// `/tmp` inside the sandbox is private.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_workspace_is_writable_and_tmp_is_private() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_workspace_is_writable_and_tmp_is_private");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -401,6 +408,8 @@ async fn session_workspace_is_writable_and_tmp_is_private() {
 /// read-only ones; the host's files are unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_isolated_network_resolves_only_allowlisted_names() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_isolated_network_resolves_only_allowlisted_names");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -492,6 +501,8 @@ async fn session_isolated_network_resolves_only_allowlisted_names() {
 /// network session (no isolation) sees the host's interfaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_empty_allowlist_resolves_nothing_and_host_network_is_shared() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log =
         TestLog::new("session_empty_allowlist_resolves_nothing_and_host_network_is_shared");
     if !host_supports_unprivileged_sandboxes(&mut log) {
@@ -554,6 +565,8 @@ async fn session_empty_allowlist_resolves_nothing_and_host_network_is_shared() {
 /// seccomp filter, which denies creating further namespaces.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_runs_unprivileged_without_setuid_helpers() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_runs_unprivileged_without_setuid_helpers");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -633,6 +646,8 @@ async fn session_runs_unprivileged_without_setuid_helpers() {
 /// stdout, stderr and the exit code are reported separately and exactly.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_captures_stdout_stderr_and_exit_code() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_captures_stdout_stderr_and_exit_code");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -689,6 +704,8 @@ async fn session_captures_stdout_stderr_and_exit_code() {
 /// `run` keeps stdin at `/dev/null` (the control).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_run_with_stdin_delivers_a_host_file() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_run_with_stdin_delivers_a_host_file");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -741,6 +758,8 @@ async fn session_run_with_stdin_delivers_a_host_file() {
 /// is also the `PATH` the program is looked up on (not the supervisor's).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_environment_is_exactly_the_callers() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_environment_is_exactly_the_callers");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -814,6 +833,8 @@ async fn session_environment_is_exactly_the_callers() {
 /// drain concurrently with the workload, so it never blocks).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_captures_large_output_without_blocking() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_captures_large_output_without_blocking");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -885,6 +906,8 @@ async fn spawn_with_background_process(
 /// and the status reports the kill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_kill_tears_down_the_whole_sandbox() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_kill_tears_down_the_whole_sandbox");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -919,6 +942,8 @@ async fn session_kill_tears_down_the_whole_sandbox() {
 /// A deadline kills the sandbox and is reported as a timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_timeout_kills_and_reports_timed_out() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_timeout_kills_and_reports_timed_out");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -963,6 +988,8 @@ async fn session_timeout_kills_and_reports_timed_out() {
 /// Dropping an un-waited child tears the sandbox down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_drop_tears_down_the_sandbox() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_drop_tears_down_the_sandbox");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -989,6 +1016,8 @@ async fn session_drop_tears_down_the_sandbox() {
 /// launches).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_concurrent_sandboxes_stay_separate() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_concurrent_sandboxes_stay_separate");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1085,6 +1114,8 @@ fn host_run_sockets() -> Vec<PathBuf> {
 /// the sockets: `/run` is hidden in every posture.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_default_view_hides_host_files_and_daemon_sockets() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_default_view_hides_host_files_and_daemon_sockets");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1197,6 +1228,8 @@ async fn session_default_view_hides_host_files_and_daemon_sockets() {
 /// reach the workload: it gets stdin, stdout and stderr only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_inherited_descriptors_do_not_reach_the_workload() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     use std::os::fd::AsRawFd as _;
     let mut log = TestLog::new("session_inherited_descriptors_do_not_reach_the_workload");
     if !host_supports_unprivileged_sandboxes(&mut log) {
@@ -1245,6 +1278,8 @@ async fn session_inherited_descriptors_do_not_reach_the_workload() {
 /// timeout) still tears the sandbox down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_cancelled_wait_tears_down_the_sandbox() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_cancelled_wait_tears_down_the_sandbox");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1277,6 +1312,8 @@ async fn session_cancelled_wait_tears_down_the_sandbox() {
 /// the devices work, and allocating a new pseudo-terminal still works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_dev_is_minimal_with_private_pseudo_terminals() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_dev_is_minimal_with_private_pseudo_terminals");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1335,6 +1372,8 @@ async fn session_dev_is_minimal_with_private_pseudo_terminals() {
 /// `/dev/shm`, which hides everything else there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_workspace_below_dev_shm_stays_writable() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_workspace_below_dev_shm_stays_writable");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1389,6 +1428,8 @@ async fn session_workspace_below_dev_shm_stays_writable() {
 /// was validated (the workspace is bound again at every launch).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_setup_failure_is_reported_on_stderr() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_setup_failure_is_reported_on_stderr");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1433,6 +1474,8 @@ async fn session_setup_failure_is_reported_on_stderr() {
 /// the writes landed in the swap target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_workspace_swapped_after_validation_is_never_written() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_workspace_swapped_after_validation_is_never_written");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1522,6 +1565,8 @@ async fn session_workspace_swapped_after_validation_is_never_written() {
 /// mount.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_without_working_dir_starts_in_the_workspace() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_without_working_dir_starts_in_the_workspace");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1571,6 +1616,8 @@ const SECCOMP_ARGUMENT_PROBE: &str =
 /// the argument register set; ordinary sockets keep working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_seccomp_denies_terminal_injection_and_vsock() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_seccomp_denies_terminal_injection_and_vsock");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1624,6 +1671,8 @@ async fn session_seccomp_denies_terminal_injection_and_vsock() {
 /// filter's `clone`/`clone3` rules).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_seccomp_denies_nested_namespaces_and_keeps_process_creation() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log =
         TestLog::new("session_seccomp_denies_nested_namespaces_and_keeps_process_creation");
     if !host_supports_unprivileged_sandboxes(&mut log) {
@@ -1684,6 +1733,8 @@ const NODE_WORKLOAD_PROBE: &str =
 /// by changing the filter's `clone3` action).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_seccomp_keeps_node_working() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("session_seccomp_keeps_node_working");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1853,6 +1904,8 @@ fn supervisor_crate_dir(log: &mut TestLog) -> PathBuf {
 /// where `Cargo.toml` stayed readable under the hidden parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_without_working_dir_cannot_reach_a_hidden_supervisor_dir() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("launcher_without_working_dir_cannot_reach_a_hidden_supervisor_dir");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1883,6 +1936,8 @@ async fn launcher_without_working_dir_cannot_reach_a_hidden_supervisor_dir() {
 /// files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_without_working_dir_or_workspace_starts_in_the_sandbox_root() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log =
         TestLog::new("launcher_without_working_dir_or_workspace_starts_in_the_sandbox_root");
     if !host_supports_unprivileged_sandboxes(&mut log) {
@@ -1912,6 +1967,8 @@ async fn launcher_without_working_dir_or_workspace_starts_in_the_sandbox_root() 
 /// not in the workspace.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_without_working_dir_keeps_a_visible_supervisor_dir() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("launcher_without_working_dir_keeps_a_visible_supervisor_dir");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -1948,6 +2005,8 @@ async fn launcher_without_working_dir_keeps_a_visible_supervisor_dir() {
 /// workspace's files, and the hidden files stay out of reach.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_without_working_dir_enters_the_cover_of_a_hidden_supervisor_dir() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log =
         TestLog::new("launcher_without_working_dir_enters_the_cover_of_a_hidden_supervisor_dir");
     if !host_supports_unprivileged_sandboxes(&mut log) {
@@ -1984,6 +2043,8 @@ async fn launcher_without_working_dir_enters_the_cover_of_a_hidden_supervisor_di
 /// which would repair `PWD` itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_points_pwd_at_the_directory_it_entered() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log = TestLog::new("launcher_points_pwd_at_the_directory_it_entered");
     if !host_supports_unprivileged_sandboxes(&mut log) {
         return;
@@ -2098,6 +2159,8 @@ async fn path_class_launch(
 /// reads the sibling's file, so the probe can see a leak.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings() {
+    // A scratch HOME/XDG_*: a launch creates Agent Harbor directories there.
+    let _user_env = scratch_user_env::ScratchUserEnv::new();
     let mut log =
         TestLog::new("carve_outs_under_a_hidden_root_keep_their_class_and_hide_their_siblings");
     if !host_supports_unprivileged_sandboxes(&mut log) {

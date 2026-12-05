@@ -45,6 +45,15 @@ The chat interface system provides:
 ### 1. ChatCapabilities - Feature Discovery
 
 ```rust
+/// Reasoning depth, as `ask.thinking-level` names it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingLevel {
+    Instant,
+    Think,
+    XThink,
+    DeepThink,
+}
+
 /// Features that may be supported by chat services
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatFeature {
@@ -116,6 +125,11 @@ pub trait ChatCapabilities: Send + Sync {
     fn tier_info(&self) -> Option<TierInfo> {
         None
     }
+
+    /// The adapter as `Any`, so a caller can reach its service-specific
+    /// interface (see Pattern 2: Service Downcasting). Every adapter
+    /// implements it as `self`.
+    fn as_any(&self) -> &dyn std::any::Any;
 }
 
 #[derive(Debug, Clone)]
@@ -237,12 +251,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_web_search"))
     }
 
-    /// Enable or disable extended thinking for the next prompt
+    /// Set the reasoning depth for the next prompt.
+    ///
+    /// The levels are those of `ask.thinking-level` (specs/Configuration.md).
+    /// Each adapter maps them to the controls its service shows (its design's
+    /// "Supported Features"); when the account does not offer the mapped
+    /// control, it selects the deepest one offered and reports the substitution.
     async fn set_extended_thinking(
         &self,
         page: &Page,
-        enabled: bool,
-        budget: Option<u32>,
+        level: ThinkingLevel,
     ) -> Result<(), ChatError> {
         if !self.supports(ChatFeature::ExtendedThinking) {
             return Err(ChatError::FeatureNotSupported(ChatFeature::ExtendedThinking));
@@ -250,7 +268,16 @@ pub trait ChatInterface: ChatCapabilities {
         Err(ChatError::NotImplemented("set_extended_thinking"))
     }
 
-    /// Start a deep research session
+    /// Start a deep research session.
+    ///
+    /// When the service stops for the user to review its research plan, the
+    /// stream yields `ResearchPlanCreated { awaiting_approval: true, .. }`.
+    /// With `options.plan_approval == PlanApproval::Auto` (the default) the
+    /// adapter then accepts the plan as shown and research continues. With
+    /// `PlanApproval::Caller` the stream yields nothing more until the caller
+    /// answers through `respond_to_research_plan`; dropping the stream or
+    /// calling `stop_generation` abandons the research, and nothing ever
+    /// starts it without an accept.
     async fn start_deep_research(
         &self,
         page: &Page,
@@ -262,6 +289,36 @@ pub trait ChatInterface: ChatCapabilities {
         }
         Err(ChatError::NotImplemented("start_deep_research"))
     }
+
+    /// Answer a research plan that is awaiting approval: start it as shown, or
+    /// ask the service to revise it (the stream then yields a new
+    /// `ResearchPlanCreated`)
+    async fn respond_to_research_plan(
+        &self,
+        page: &Page,
+        decision: ResearchPlanDecision,
+    ) -> Result<(), ChatError> {
+        if !self.supports(ChatFeature::DeepResearch) {
+            return Err(ChatError::FeatureNotSupported(ChatFeature::DeepResearch));
+        }
+        Err(ChatError::NotImplemented("respond_to_research_plan"))
+    }
+}
+
+/// Who answers a research plan that awaits approval
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlanApproval {
+    /// The adapter accepts the plan as shown
+    #[default]
+    Auto,
+    /// The caller answers through `respond_to_research_plan`
+    Caller,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResearchPlanDecision {
+    Accept,
+    Revise { instructions: String },
 }
 
 /// Selector with fallback options
@@ -329,15 +386,15 @@ pub trait ChatHistoryProvider: ChatCapabilities {
 
     /// Load a specific chat by ID
     ///
-    /// Returns a ChatSession that provides access to the chat's messages
-    /// and the ChatInterface for sending new messages.
+    /// Returns a ChatSession bound to `page`; while it lives, the chat
+    /// operations on that page go through it.
     async fn load_chat(
         &self,
         page: &Page,
         chat_id: &str,
     ) -> Result<ChatSession, ChatError>;
 
-    /// Create a new chat session
+    /// Create a new chat session bound to `page`
     async fn new_chat(&self, page: &Page) -> Result<ChatSession, ChatError>;
 
     /// Delete a chat
@@ -351,7 +408,12 @@ pub trait ChatHistoryProvider: ChatCapabilities {
         new_title: &str,
     ) -> Result<(), ChatError>;
 
-    /// Export a chat (if ChatExport is supported)
+    /// Export one chat (if ChatExport is supported): open it, read its whole
+    /// history from the page, scrolling back to its first message, and
+    /// serialize that conversation in `format`. The result holds this chat
+    /// only. A provider's account-wide data export (a settings page that mails
+    /// an archive of every chat later) is a different operation and never
+    /// implements this one.
     async fn export_chat(
         &self,
         page: &Page,
@@ -376,6 +438,25 @@ pub trait ChatHistoryProvider: ChatCapabilities {
         }
         Err(ChatError::NotImplemented("share_chat"))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Markdown,
+    Json,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportedChat {
+    /// The chat that was exported
+    pub chat_id: String,
+    pub title: Option<String>,
+    pub format: ExportFormat,
+    /// The serialized conversation, in `format`
+    pub content: String,
+    /// `true` only when the reader reached both the first message and the
+    /// composer after the last turn; otherwise part of the history is missing
+    pub complete: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -411,44 +492,79 @@ pub struct ChatSummary {
     pub url: Option<String>,
 }
 
-/// A loaded chat session with message access
+/// A loaded chat session with message access.
+///
+/// A session is bound to the page it was opened on: it keeps that page's
+/// handle, and its operations take no other page. Navigation and submission on
+/// that page are serialized through the session while it lives. Before every
+/// operation the session checks that the page still shows its conversation
+/// (the page URL resolves to `id` on `service_id`, and the signed-in account is
+/// `account`), and fails with `ChatError::ConversationMismatch` otherwise; it
+/// never submits into, or reads messages from, a page that has moved. A new chat has no `id` until its first
+/// submission is acknowledged; the session then adopts the conversation ID the
+/// service assigns and checks it from then on.
+///
+/// The session does not hand out its `ChatInterface`, and a caller that has
+/// opened a session on a page performs that page's chat operations through the
+/// session until it drops it. `submit` borrows the session mutably for as long
+/// as its stream lives, so no other operation of the session runs while a response is being
+/// observed. Before each event it yields, the stream checks that the page still
+/// shows the session's conversation; if it does not, the stream ends with
+/// `ChatError::ConversationMismatch` and emits no further text. Dropping the
+/// stream stops the observer on the page; it does not stop the service's
+/// generation. `messages` is the snapshot taken when the chat was loaded or by
+/// the last `refresh_messages`; a submission does not change it.
 pub struct ChatSession {
-    pub id: String,
+    pub id: Option<String>,
     pub title: Option<String>,
     pub service_id: String,
+    /// The provider account the session was opened under
+    pub account: String,
     pub url: String,
+    /// The page this session is bound to
+    page: Page,
     /// Messages loaded from the chat
     messages: Vec<ChatMessage>,
-    /// Reference to the chat interface for sending new messages
+    /// The service's chat interface; private, so every page operation goes
+    /// through the session
     interface: Arc<dyn ChatInterface>,
 }
 
 impl ChatSession {
-    /// Get the chat interface for sending messages
-    pub fn interface(&self) -> &dyn ChatInterface {
-        self.interface.as_ref()
-    }
-
     /// Get loaded messages
     pub fn messages(&self) -> &[ChatMessage] {
         &self.messages
     }
 
-    /// Refresh messages from the page
-    pub async fn refresh_messages(&mut self, page: &Page) -> Result<(), ChatError> {
-        self.messages = self.interface.enumerate_messages(page).await?;
+    /// Refresh messages from the session's page
+    pub async fn refresh_messages(&mut self) -> Result<(), ChatError> {
+        self.verify_page().await?;
+        self.messages = self.interface.enumerate_messages(&self.page).await?;
         Ok(())
     }
 
     /// Submit a prompt in this session
     pub async fn submit(
-        &self,
-        page: &Page,
+        &mut self,
         prompt: &str,
         options: &SubmitOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
-        self.interface.submit_prompt(page, prompt, options).await
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError> {
+        self.verify_page().await?;
+        // The returned stream borrows `self` and re-checks the page before each event
+        self.observed_submission(prompt, options).await
     }
+
+    /// Fails with `ConversationMismatch` unless the page shows this session's
+    /// conversation under this session's account
+    async fn verify_page(&self) -> Result<(), ChatError>;
+
+    /// Submits on the session's page and observes the response element of this
+    /// submission (see [DOM Observation Strategy](#dom-observation-strategy))
+    async fn observed_submission(
+        &mut self,
+        prompt: &str,
+        options: &SubmitOptions,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<ChatStreamEvent, ChatError>> + Send + '_>>, ChatError>;
 }
 ```
 
@@ -475,6 +591,13 @@ pub enum ChatStreamEvent {
         duration_ms: Option<u64>,
     },
 
+    /// Generation stopped before the service finished the response
+    /// (`stop_generation`, the service, or a lost session); the text emitted
+    /// so far is partial. Never reported as `Completed`
+    Stopped {
+        message_id: Option<String>,
+    },
+
     /// Stream failed
     Failed {
         error: String,
@@ -484,7 +607,7 @@ pub enum ChatStreamEvent {
 
     // === Thinking/Reasoning Events ===
 
-    /// Thinking content delta (Claude extended thinking, Grok think mode)
+    /// Thinking content delta (Claude extended thinking, Grok reasoning models)
     ThinkingDelta {
         content: String,
         /// Whether this is summarized (Claude 4) or full thinking
@@ -499,10 +622,12 @@ pub enum ChatStreamEvent {
 
     // === Research Events (Deep Research) ===
 
-    /// Research plan created
+    /// Research plan created. `awaiting_approval` is true when the service
+    /// will not start research until the plan is accepted
     ResearchPlanCreated {
         steps: Vec<ResearchStep>,
         estimated_duration: Option<Duration>,
+        awaiting_approval: bool,
     },
 
     /// Research step progress
@@ -522,8 +647,14 @@ pub enum ChatStreamEvent {
 
     // === Response Content Events ===
 
-    /// Main response text delta
+    /// Main response text delta: text appended after everything emitted so far
     TextDelta {
+        content: String,
+    },
+
+    /// The whole response text so far, replacing everything emitted before
+    /// (the page re-rendered text that was already emitted)
+    TextReplace {
         content: String,
     },
 
@@ -672,12 +803,8 @@ pub trait ChatGptService: ChatInterface + ChatHistoryProvider {
 /// Claude.ai-specific operations
 #[async_trait]
 pub trait ClaudeService: ChatInterface + ChatHistoryProvider {
-    /// Set extended thinking budget
-    async fn set_thinking_budget(
-        &self,
-        page: &Page,
-        tokens: u32,
-    ) -> Result<(), ChatError>;
+    /// Read the Effort level the model menu shows ("Low" .. "Max")
+    async fn current_effort(&self, page: &Page) -> Result<String, ChatError>;
 
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
@@ -727,15 +854,16 @@ pub trait GeminiService: ChatInterface + ChatHistoryProvider {
         services: &[GoogleService],
     ) -> Result<(), ChatError>;
 
-    /// Set quality mode (Fast, Quality, etc.)
+    /// Choose a row of the mode picker
     async fn set_quality_mode(&self, page: &Page, mode: GeminiMode) -> Result<(), ChatError>;
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum GeminiMode {
-    Fast,
-    Quality,
-    Creative,
+    Auto,
+    EverydayHelp,
+    DeeperAnalysis,
+    CodeAndComplexWork,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -751,12 +879,6 @@ pub enum GoogleService {
 /// Grok/xAI-specific operations
 #[async_trait]
 pub trait GrokService: ChatInterface + ChatHistoryProvider {
-    /// Enable Think Mode for extended reasoning
-    async fn set_think_mode(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
-    /// Enable DeepSearch for comprehensive web search
-    async fn set_deepsearch(&self, page: &Page, enabled: bool) -> Result<(), ChatError>;
-
     /// Get thinking content from last response
     async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError>;
 
@@ -801,11 +923,14 @@ async fn set_web_search(&self, page: &Page, enabled: bool) -> Result<(), ChatErr
 When you need service-specific features:
 
 ```rust
-fn use_service_specific_features(service: &dyn ChatInterface, page: &Page) {
+async fn use_service_specific_features(
+    service: &dyn ChatInterface,
+    page: &Page,
+) -> Result<(), ChatError> {
     // Check if this is a Claude service
     if let Some(claude) = service.as_any().downcast_ref::<ClaudeAdapter>() {
         // Use Claude-specific features
-        claude.set_thinking_budget(page, 10000).await?;
+        claude.current_effort(page).await?;
         claude.list_artifacts(page).await?;
     }
 
@@ -814,6 +939,8 @@ fn use_service_specific_features(service: &dyn ChatInterface, page: &Page) {
         // Use Gemini-specific features
         gemini.select_gem(page, "research-assistant").await?;
     }
+
+    Ok(())
 }
 ```
 
@@ -846,43 +973,69 @@ async fn deep_research(
 
 ## DOM Observation Strategy
 
-For streaming observation, implementations should use MutationObserver:
+For streaming observation, implementations use a MutationObserver on the one
+response element that belongs to this submission, and emit text by comparing
+that element's whole text with what has already been emitted:
+
+- **Which element.** Before submitting, the adapter marks the response
+  containers already on the page (a per-submission attribute set on each). The
+  response element is the first `response_selector` match that carries no
+  mark. Observation starts on it, not on the first match of the selector in the
+  document, and never on a match found by its position: earlier turns may be
+  removed, inserted or virtualized while the response streams.
+- **Detachment.** When the observed element leaves the document (the page
+  re-rendered the turn), the observer resolves the response element again by
+  the same rule and re-reads its whole text, which the next rule then emits as
+  a `TextDelta` or a `TextReplace`.
+- **What is emitted.** After each batch of mutations the observer reads the
+  element's whole text (`innerText`, so added element subtrees count). When it
+  extends the emitted text, the new suffix is a `TextDelta`. When it does not
+  (the page re-rendered earlier text), the whole text is a `TextReplace`. A
+  batch that changes nothing emits nothing.
+- **The check at the end.** When the response is complete, the adapter extracts
+  the final message the way `enumerate_messages` does. If it differs from the
+  emitted text, the adapter emits a `TextReplace` with the extracted text before
+  `Completed`. Concatenating the `TextDelta`s since the last `TextReplace`
+  (or since `Started`) therefore always yields the final response.
+- **No generated source.** The selector and the mark are passed to the page
+  script as serialized arguments, never formatted into its source.
 
 ```rust
-/// Observe DOM mutations for streaming content
+/// Observe the response element of one submission and emit text events.
+/// `mark` names the attribute set on the containers that existed before it.
 async fn observe_streaming(
     page: &Page,
-    container_selector: &str,
+    response_selector: &str,
+    mark: &str,
     callback: impl Fn(ChatStreamEvent) + Send + 'static,
 ) -> Result<ObserverHandle, ChatError> {
-    let js = format!(r#"
-        const container = document.querySelector('{}');
-        const observer = new MutationObserver((mutations) => {{
-            for (const mutation of mutations) {{
-                if (mutation.type === 'childList') {{
-                    // Handle new nodes
-                    for (const node of mutation.addedNodes) {{
-                        if (node.nodeType === Node.TEXT_NODE) {{
-                            window.__streamCallback({{ type: 'text', content: node.textContent }});
-                        }}
-                    }}
-                }} else if (mutation.type === 'characterData') {{
-                    // Handle text changes
-                    window.__streamCallback({{ type: 'text', content: mutation.target.textContent }});
-                }}
-            }}
-        }});
-
-        observer.observe(container, {{
-            childList: true,
-            subtree: true,
-            characterData: true
-        }});
-
-        return observer;
-    "#, container_selector);
-
-    // Execute and set up callback channel
+    const OBSERVE_JS: &str = r#"
+        ({ selector, mark }) => {
+            const resolve = () => [...document.querySelectorAll(selector)]
+                .find((el) => !el.hasAttribute(mark));
+            let target = null;
+            let emitted = '';
+            const flush = () => {
+                if (!target || !target.isConnected) target = resolve();
+                if (!target) return;
+                const text = target.innerText;
+                if (text === emitted) return;
+                if (text.startsWith(emitted)) {
+                    window.__streamCallback({ type: 'text_delta', content: text.slice(emitted.length) });
+                } else {
+                    window.__streamCallback({ type: 'text_replace', content: text });
+                }
+                emitted = text;
+            };
+            const observer = new MutationObserver(flush);
+            observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+            flush();
+            return observer;
+        }
+    "#;
+    page.evaluate(OBSERVE_JS, json!({ "selector": response_selector, "mark": mark }))
+        .await?;
+    // Forward callbacks as TextDelta / TextReplace
     // ...
 }
 ```
@@ -897,6 +1050,10 @@ pub enum ChatError {
 
     #[error("Not implemented: {0}")]
     NotImplemented(&'static str),
+
+    /// An argument outside the range the service accepts
+    #[error("Invalid parameter: {0}")]
+    InvalidParameter(&'static str),
 
     #[error("Not authenticated")]
     NotAuthenticated,
@@ -915,6 +1072,9 @@ pub enum ChatError {
 
     #[error("Navigation failed: {url}")]
     NavigationFailed { url: String },
+
+    #[error("Page shows {found:?}, not this session's conversation {expected:?}")]
+    ConversationMismatch { expected: Option<String>, found: Option<String> },
 
     #[error("Streaming error: {0}")]
     StreamingError(String),
@@ -935,8 +1095,29 @@ Each implementation must provide:
 2. **Capability tests** - Verify feature support flags are accurate
 3. **Mock integration tests** - Test against mock chat service
 4. **Live integration tests** (optional) - Test against real service with auth
+5. **Streaming contract suite** - One shared suite, run against every adapter
+   on a mock page built from that adapter's selectors, that holds the adapter
+   to the guarantees of [§ 3](#3-chathistoryprovider---history-management),
+   [§ 4](#4-streaming-event-model) and the
+   [DOM Observation Strategy](#dom-observation-strategy). Each scenario asserts
+   the exact event sequence and the final text:
+   - a conversation that already has several assistant turns: only the new
+     turn's text is emitted;
+   - a response element that appears only after a delay;
+   - a stop during generation: `Stopped`, never `Completed`;
+   - no response before the timeout: `Failed`, never `Completed` and no text;
+   - a re-render that replaces the response element or rewrites earlier text:
+     the `TextDelta`s since the last `TextReplace` concatenate to the final
+     text, with nothing lost or repeated;
+   - earlier turns removed or inserted while the response streams;
+   - navigation to another conversation, or a different signed-in account,
+     during streaming: the stream ends with `ConversationMismatch`;
+   - a signed-out page during streaming: `Failed`;
+   - two consecutive submissions: each stream carries only its own turn.
 
-See individual service design documents for specific test requirements.
+See individual service design documents for specific test requirements. A
+service's streaming milestone is complete only when its adapter passes the
+streaming contract suite.
 
 ## File Organization
 

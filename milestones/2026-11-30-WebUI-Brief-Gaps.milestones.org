@@ -1,0 +1,349 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: WebUI Brief Gaps Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Nothing is started. Each milestone brings WebUI or CLI code in line with a design brief or spec section; take them in any order, each beginning with its failing test.
+  :last_updated: 2026-12-05
+  :executive_summary: Planned: gaps between the WebUI design briefs or the cloud-coding notes and the code (WBG-M1 to WBG-M15).
+  :current_milestone: WBG-M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make the code meet what the WebUI design briefs and their behaviour specs state, where a spec review found the two apart.
+  :related_specs: [[file:../specs/ArenaMode.md][ArenaMode.md]], [[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]], [[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]], [[file:../specs/Design-System/WebUI/feedback.md][feedback.md]]
+  :END:
+  Each milestone names the spec section that defines the behaviour; the
+  milestone says only what is built and how it is verified. WebUI tests use
+  vitest; a test written ahead of its fix is committed with =test.fails=,
+  which reports an unexpected pass, never with =test.skip=.
+
+* Milestones
+
+** WBG-M1: A battle side that does not complete ends the battle without a vote
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =createArenaPageVM= (=webui/app/src/pages/arena/arena-page-vm.ts=) gives each side its own end (completed, failed, timed out) and a cancel action; a rejected or timed-out =startBattle= leaves no battle in =streaming= ([[file:../specs/ArenaMode.md][ArenaMode.md]] § When an answer does not complete).
+    - [ ] =ArenaPageView= shows the failed side's reason in its pane and offers New battle and Retry in place of the vote row (arena-leaderboard.md ARENA-7).
+    - [ ] The platform's battle API reports a side's failure or time-out to the page, and records no vote and no ELO change for such a battle (platform repository; [[file:../specs/ArenaMode.md][ArenaMode.md]] § API Endpoints).
+
+*** Verification
+    - test_name: a_battle_whose_start_fails_offers_retry_and_no_vote
+      description: Services whose =startBattle= rejects; the VM leaves =streaming=, records the failure, exposes Retry and New battle, and =vote= is not available. Control: services that resolve both answers reach =voting=.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/arena/arena-page-vm.ts - the battle phases; today idle → streaming → voting → revealed with no failure branch.
+    - webui/app/src/pages/arena/services.ts - =ArenaServices.startBattle=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM, whose =startBattle= promise has no rejection handler.
+
+** WBG-M2: An expanded group's members are windowed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The members of an expanded Compact group and the entries of an unfolded Executive turn are windowed with the top-level rows, so the DOM stays bounded when one parent holds thousands of children; the expanded header keeps focus and its place ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-B-55).
+
+*** Verification
+    - test_name: expanding_a_three_thousand_call_group_keeps_the_dom_bounded
+      description: A session of 3,000 consecutive tool calls with no prose, Compact style, the group expanded; the rendered member rows stay under the same bound as the top-level window. Control: the same session collapsed renders one group row.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/activity-feed/ActivityFeedView.tsx - =RowList= with =nested=, which renders all of a parent's children.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, where the nested =RowList= is not windowed.
+
+** WBG-M3: API keys show Expired, and a lost create answer sends the user to the list
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] An expired key is dimmed like a revoked one and has no Revoke action ([[file:../specs/Design-System/WebUI/portal-and-admin.md][portal-and-admin.md]] PORT-11; today =PortalApiKeyManager= shows an =Expired= chip but keeps the row's Revoke while =is_active=).
+    - [ ] When =createApiKey= fails with no answer from the server (network error or timeout), the create modal closes, the key list reloads, and the banner says the key may have been created (PORT-14).
+
+*** Verification
+    - test_name: a_create_with_no_answer_reloads_the_list_and_warns
+      description: An API stub that creates the key and then fails the request with a network error; the list is fetched again, the new key's row is shown, and the banner carries the may-have-been-created text. Control: a create that answers shows the key-created modal.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/portal/PortalApiKeyManager.tsx - =handleCreateKey=, the status cell.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which shows the error message and does not reload the list.
+
+** WBG-M4: An answered question's row names the person who answered
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The feed row of an answered question (FB-20) is authored by the request's =respondedBy=: You for the viewer, the other operator's name and colour otherwise; one row per answer ([[file:../specs/Design-System/WebUI/feedback.md][feedback.md]] FB-20, [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]] § Human Feedback System).
+
+*** Verification
+    - test_name: a_question_answered_by_another_operator_is_not_shown_as_yours
+      description: A shared session where operator B answers a question; viewer A's feed shows one answered row authored by B in the operator colour. Control: A's own answer shows as You.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/task-details/ActivityFeed.tsx - the session's feed (the answered row is not built yet; FB-20 "Current").
+
+*** Outstanding Tasks
+    - [ ] Build the row with the attribution above, and its story (feedback.md section 9).
+
+** WBG-M5: The cloud-coding wrapper never fetches tsx at run time
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =execute_cli_wrapper= (=crates/ah-cli/src/cloud_coding.rs=) runs the workspace's installed tsx with package installation disabled (=npx --no-install tsx=, or the =node_modules/.bin/tsx= path), and fails with an install hint when dependencies are missing, instead of letting =npx= fetch a package (IMPLEMENTATION_SUMMARY.md § External Dependencies: tsx is a pinned devDependency).
+
+*** Verification
+    - test_name: the_cloud_wrapper_does_not_fetch_tsx_when_dependencies_are_missing
+      description: A workspace root with =scripts/cloud-agents= and no =node_modules=, and an =npx= stand-in first on =PATH= that logs its arguments; the command line carries =--no-install= (or names the local binary) and the CLI prints the install hint. Control: with dependencies installed the wrapper runs.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/cloud_coding.rs - =execute_cli_wrapper=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's code, which runs bare =npx tsx=.
+
+** WBG-M6: An unattributed message is not shown as the viewer's
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =humanAuthor= (=webui/shared/src/lib/activity-feed/feed-items.ts=) makes a =user_input= =self= only by the viewer's account id, or, with no account id, while the session has no other human participant; otherwise the row is an =operator= named by its =userName=, or "Unknown" with the initials =?= ([[file:../specs/Design-System/WebUI/activity-feed-gui.md][activity-feed-gui.md]] FST-1). A display name equal to the viewer's, or one of =SELF_NAMES=, no longer makes a row =self=.
+    - [ ] The feed knows the session's human participants (the session's owner and the account ids of its =user_input= events).
+
+*** Verification
+    - test_name: is not the viewer in a session another operator has joined
+      file: webui/app/src/components/activity-feed/__tests__/feed-authors.test.ts
+      description: A session with inputs from the viewer's account id and from another account id, plus one =user_input= with no =user_id= and no =user_name=; the third row is an =operator= labelled Unknown, not You. Control: the same unattributed input in a session with no other participant is =self=.
+      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with roles =[self, operator, self]=, expected =[self, operator, operator]=. The fix flips it to =it=.
+
+*** Key Source Files
+    - webui/shared/src/lib/activity-feed/feed-items.ts - =humanAuthor=, =SELF_NAMES=.
+
+*** Outstanding Tasks
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
+
+** WBG-M7: Rows after a pending fork keep readable text
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =.af[data-dimmed]= (=webui/shared/src/components/activity-feed/activity-feed.css=) draws the row's text in =--text-muted= and fades only its marks, avatars, rails and card fills to 45 %, instead of =opacity: 0.45= on the whole row ([[file:../specs/Design-System/WebUI/activity-feed.md][activity-feed.md]] FEED-40).
+
+*** Verification
+    - test_name: keeps every text token at 3:1 on the page in every theme
+      file: webui/app/src/__tests__/theme-contrast.test.ts
+      description: For every theme, the text of a dimmed row (each text token, or the dimmed rule's own colour, at the rule's opacity over =--surface-page=) is at least 3:1 on the page. Control: the file's other tests hold the undimmed tokens to 4.5:1.
+      status: failing (expected): committed as =it.fails= in the describe "dimmed fork rows (FEED-40)"; on 2026-12-01 the body failed with 26 token/theme pairs under 3:1 (light primary 2.92, daylight primary 2.75, solar-light primary 2.55, dusk primary 2.77; secondary or muted text in every theme). The fix flips it to =it=.
+
+*** Key Source Files
+    - webui/shared/src/components/activity-feed/activity-feed.css - =.af[data-dimmed]=.
+    - webui/app/src/__tests__/theme-contrast.test.ts - the theme token contrast checks.
+
+*** Outstanding Tasks
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
+
+** WBG-M8: An invitation opened under another account says so
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The invite-accept page compares the signed-in account's email with the invitation's and, when they differ, shows both and offers "Sign in as <invited email>", which signs out and returns to the invitation with its token ([[file:../specs/Design-System/WebUI/auth.md][auth.md]] AUTH-46).
+    - [ ] An acceptance the server refuses because of the account shows the same state instead of a generic error.
+    - [ ] Its story, =pages-auth-inviteaccept--another-account=.
+
+*** Verification
+    - test_name: an_invitation_for_another_email_offers_to_switch_account
+      description: Invitation details for alice@example.com while signed in as bob@example.com; the VM exposes the mismatch with both emails and a switch action whose target keeps the token. Control: signed in as alice@example.com, Accept invitation is the primary action.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/auth/invite-accept-page-vm.ts - =signInHref=, the page's states.
+    - webui/shared/src/components/sign-in/InviteAcceptView.tsx - the card.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM, which has no account-mismatch state.
+
+** WBG-M9: The leaderboard sorts, filters by task type, and tells a failed read from an empty one
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =createLeaderboardPageVM= (=webui/app/src/pages/leaderboard/leaderboard-page-vm.ts=) has distinct loading, error, empty and ready states: a failed read shows the error banner with Retry and keeps an earlier read's rows marked stale, and never falls back to the empty "No battles yet" ([[file:../specs/Design-System/WebUI/arena-leaderboard.md][arena-leaderboard.md]] ARENA-28, ARENA-29).
+    - [ ] Sortable column headers with =aria-sort=, ELO descending by default, ties in rank order (ARENA-22); the task-type filter for coding and the Research category (ARENA-20, ARENA-21).
+    - [ ] The stories the brief's section 9 waits on: =pages-leaderboard--loading=, =--error=, =--sorted-by-win-rate=, =--research-leaderboard=.
+
+*** Verification
+    - test_name: a_failed_leaderboard_read_is_an_error_not_an_empty_board
+      description: Services whose =readLeaderboard= rejects on the first read; the VM is in its error state with Retry and does not expose the empty state. A later read that rejects after a successful one keeps the earlier rows, marked stale. Control: a read that resolves with no ratings is the empty state.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/leaderboard/leaderboard-page-vm.ts - =current=, which falls back to =data.latest ?? EMPTY=.
+    - webui/app/src/pages/leaderboard/live-services.ts - =readLeaderboard= (empty until the server serves the arena routes; WBG-M1's battle API).
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's VM.
+
+** WBG-M10: A raw-LLM reference fixture whose Turn tab has content
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] A recorded LLM-traffic fixture in the reference set whose exchanges carry a parsed request and an assistant response, so the Turn tab shows the turn's additions and the response as chat blocks ([[file:../specs/Design-System/WebUI/center-views.md][center-views.md]] VIEW-27, the hard gate of its section 9); the =components-llmtraffic-rawllmview--*= and =pages-taskdetails--recorded-*-raw-llm= stories use it.
+
+*** Verification
+    - test_name: the_reference_raw_llm_fixture_has_a_turn_with_content
+      description: Load the reference fixture into the raw-LLM view model; at least one exchange's Turn tab has a parsed request with the turn's added messages and a response with content blocks, not "The request has no parsable body" or "The response has no content blocks". Control: an exchange whose body is not JSON shows the no-parsable-body notice.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/llm-traffic/LlmTrafficView.stories.tsx - the raw-LLM stories and their fixtures.
+
+*** Outstanding Tasks
+    - [ ] Find why the recorded fixtures lack the parsed conversation (the recorder, or the fixture's capture) and fix that rather than hand-editing the fixture.
+
+** WBG-M11: The workspace index says when the index is truncated
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] When a list answer is =truncated=, the count reads =N of the first 5,000 indexed= and a notice under the toolbar says the workspace's other files are not indexed ([[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-13); today the page reads only the per-file =truncated= of an issue's text and an AREQ's section.
+
+*** Verification
+    - test_name: a_truncated_issue_list_shows_the_index_limit
+      description: Services whose issue list answer has =truncated: true=; the page shows the first-5,000 count and the notice. Control: an untruncated answer shows =N of M= and no notice.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - the count (=shown() of total()=) and the notices.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page.
+
+** WBG-M12: At 900 px the task page opens with the right sidebar collapsed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Below the width at which the even split would leave the centre under its 360 px minimum beside an open right sidebar of its 220 px minimum, the task page opens with the right sidebar collapsed (its toggle visible); opened, the sidebar takes what the centre leaves above 360 px and overlays the centre when that is under 220 px ([[file:../specs/Design-System/WebUI/task-details.md][task-details.md]] § 3.1, TDP-18). Today =TaskDetailsShell= opens it and only narrows it.
+
+*** Verification
+    - test_name: the_task_page_opens_with_the_right_sidebar_collapsed_at_900
+      file: webui/app/src/components/task-details/__tests__/TaskDetailsShell.test.tsx
+      description: The shell at 900 px with no saved widths starts with the right sidebar collapsed and the centre at least 360 px; opening it gives a right sidebar of at least 220 px and a centre of at least 360 px. Control: at 1280 px both are open and the centre and right sidebar are equal within 1 px.
+      status: pending
+
+*** Key Source Files
+    - webui/shared/src/components/task-details/TaskDetailsShell.tsx - the default widths and the excess rule.
+    - webui/shared/src/lib/shell-layout.ts - =SIDEBAR_MIN_WIDTH_PX=, =CENTER_MIN_WIDTH_PX=.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's shell, which opens the right sidebar at 900 px.
+
+** WBG-M13: A queued instruction can be sent with the pointer while the agent works
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] =InstructionsCard= shows Stop in Go's place only while the agent works and the text area is empty; with text, Go sends the instruction as queued and Stop stays beside it as a secondary button ([[file:../specs/Design-System/WebUI/instruction-card.md][instruction-card.md]] CARD-23, CARD-33). Today the card's one button calls =onStop= whenever =isProcessing=.
+    - [ ] The task page passes the session's real processing state to the card (today =TaskDetailsPageView= passes =isProcessing={false}=), and a queued instruction shows as a pending row until the agent takes it.
+
+*** Verification
+    - test_name: sends a typed instruction while processing, with Stop beside it
+      file: webui/app/src/components/task-details/__tests__/InstructionsCard.test.tsx
+      description: The card with =isProcessing= true and text typed; clicking the primary button calls the submit handler and not =onStop=, and a separate Stop button calls =onStop=. Control: the existing "shows Stop label in the danger style when processing" (empty text area).
+      status: failing (expected): committed as =it.fails=; on 2026-12-01 the body failed with "expected spy to not be called at all, but actually been called 1 times" (=onStop= on the primary click). The fix flips it to =it=.
+
+*** Key Source Files
+    - webui/shared/src/components/task-details/InstructionsCard.tsx - the Go/Stop handler.
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - =isProcessing={false}=.
+
+*** Outstanding Tasks
+    - [ ] Make the test above pass and change its =it.fails= to =it=.
+
+** WBG-M14: A workspace's index page names its own workspace in the crumb
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] On =/workspaces/:id/issues= and =/areqs= the breadcrumb's workspace item shows workspace =:id=, its name and its two counters, while the selected workspace stays as it was; the item's ▾ still opens the popup with the selected workspace as its current row ([[file:../specs/Workspace-Index.md][Workspace-Index.md]] WSIX-AREQ8; [[file:../specs/Design-System/WebUI/workspace-index.md][workspace-index.md]] WSI-47, WSI-73; [[file:../specs/Design-System/WebUI/top-bar.md][top-bar.md]] TOP-60). Today =BrowsePageFrame= renders =PageTitleCrumbs= from the switcher's services, so B's index is labelled with the selected workspace A and A's counters.
+    - [ ] Opening the page by a counter link, a pasted URL, Back, or in a new tab never changes the selected workspace; a page whose workspace the operator cannot read shows the page's unavailable state and leaves the selection as it was.
+
+*** Verification
+    - test_name: a_workspace_index_page_names_its_own_workspace_in_the_crumb
+      file: webui/app/src/pages/workspace-index/__tests__/workspace-index-page.test.tsx
+      description: Selected workspace A; the page for workspace B renders; the crumb's workspace item names B and its counters are B's, the switcher's selected workspace is still A, and the counters link to B's pages. Variants: the page opened in a fresh tab (no prior selection change), after Back from B to A's page, and with B's index answering 404. Control: the page for the selected workspace A names A.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/components/browse-page/BrowsePageFrame.tsx - the crumbs from =shell.workspaceSwitcher=.
+    - webui/app/src/components/layout/PageWorkspaceSwitcher.tsx - =PageTitleCrumbs=.
+    - webui/app/src/pages/workspace-index/WorkspaceIndexPageView.tsx - passes the page's workspace.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, whose crumb names the selected workspace.
+
+** WBG-M15: The status bar holds no page chip but the inbox strip
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] The task page puts only the inbox strip (=InboxItemStrip=, while the operator arrived through Next) into the status bar's =start= group; the session handle chip, the upgrade badges and the session =<select>= elements leave the bar ([[file:../specs/Design-System/WebUI/status-bar.md][status-bar.md]] STAT-3, STAT-22, STAT-26). Today =TaskDetailsPageView= portals all four into the left group from 1536 px, so they show in the 1600 and 1920 captures.
+    - [ ] A story of the task page arrived at through Next, over a stand-in inbox that opens pages, so the 1600 and 1920 captures show the strip and the 900 and 1280 captures the compact "1 of 3" beside the bell (status-bar.md § 9).
+
+*** Verification
+    - test_name: the_task_pages_status_bar_shows_only_the_inbox_strip
+      file: webui/app/src/pages/task-details/__tests__/
+      description: The task page at 1600 px, arrived through Next with a session that has a handle and an upgrade state; the status bar's start group holds the inbox strip and no handle chip, upgrade badge or select. Control: the same page not arrived through Next has an empty start group.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/pages/task-details/TaskDetailsPageView.tsx - the status bar's =start= children.
+
+*** Outstanding Tasks
+    - [ ] Write the test above first; it fails on today's page, which portals the handle chip, the upgrade badges and the selects.

@@ -116,14 +116,21 @@ the server performs the executor management.
    leader's migration-scope filesystem state is captured as a **content-addressed snapshot**
    and published to the server's snapshot store, so it is identified by its existing
    content-addressed [snapshot identity](#content-addressed-snapshot-identity-and-presence-skip)
-   and any other machine can recognize whether it already holds it.
+   and any other machine can recognize whether it already holds it. ✓ The flushed recording
+   also carries the session's account handoff (its account and provider, effective allowed
+   providers and accounts, and exposure record), so the handoff travels in the same data
+   package as the history (FM2 Spec Changes record 20, approved 2026-12-04 by ZK;
+   [Persistent-Agents.md](Persistent-Agents.md#seeding-a-session)).
 2. **Request the switch.** The agent tells the server it wants to migrate (target `<os>`,
    optional pinned executor). The server validates entitlement/policy, selects the target per
    the [Executor target policy](#ah-agent-command-switch-os), and prepares the handoff.
-3. **Server confirms; local agent exits.** Once the server confirms it has accepted the switch
-   and holds the flushed history, the **local agent instance exits cleanly** (the local session
-   transitions to `Dormant` per [`Session-Lifecycle.md`](Session-Lifecycle.md); its history is
-   durable).
+3. **Server confirms; local agent exits.** The server's confirmation bumps the session's
+   **execution epoch** and marks the source lease desired-terminated
+   ([`Task-Resource-Management.md` §8.2](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart)),
+   so from then on every AH sink rejects the source's effects whether or not it exits. The
+   **local agent instance then exits cleanly** (the local session transitions to `Dormant` per
+   [`Session-Lifecycle.md`](Session-Lifecycle.md); its history is durable). A source that
+   crashes or is partitioned after the confirmation is fenced the same way.
 4. **Provision/select the target executor.** Via the **standard executor-management
    protocols** (durable instance leases + the provisioning orchestrator), provision or select a
    target-OS executor — the `--executor` machine, or one the server picks (preferring a host
@@ -154,8 +161,12 @@ the server performs the executor management.
    If the target executor lacks credentials for `associated_account` (or the credential is
    `HostBound`), placement/handoff either provisions/syncs the account from the vault before
    step 3 confirms or refuses the migration before step 3 unless `--allow-account-switch` was
-   explicitly passed. The new process is the session's new live handle; the old lease is marked
-   desired-terminated and torn down.
+   explicitly passed. The target launches under the bumped epoch and resumes from the fenced
+   snapshot, which is what [`Task-Resource-Management.md` §8.6](Task-Resource-Management.md#8-actor-liveness-fencing-and-split-brain-safe-restart)
+   (b) requires of a replacement whose predecessor's substrate is not yet confirmed gone; the
+   source substrate is torn down and confirmed gone through the operations ledger (§8.3), and
+   the source's writes after the fence are discarded, not merged (§8.4). The new process is
+   the session's new live handle.
 
    _Implementation (`RAR4`):_ before confirming, `SwitchOsOrchestrator` reads the session's
    durable affinity into a `SwitchOsAccountHandoff` (`associated_account`,
@@ -169,7 +180,14 @@ the server performs the executor management.
    permitted alternate the target can materialize is bound on the session row and recorded as
    `SessionAccountSwitched(reason = "executor_migration")`. The target lease's attributes
    and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
-   `ah agent start` re-binds it from the session row.
+   `ah agent start` re-binds it from the session row. ✓ Under FM2 Spec Changes record 20
+   (approved 2026-12-04 by ZK), the handoff is the one the flushed recording carries (step 1), not
+   one read from the session row; the session-to-account pin it names survives the move as a
+   performance optimisation, and if a rotation later breaks it, the exposure record decides
+   which accounts may take the session over; a seed from the session takes the same handoff from the
+   recording it imports, so no REST read of the handoff exists
+   ([Persistent-Agents.md](Persistent-Agents.md#seeding-a-session), "A seeded parent's
+   history exposure").
 
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved

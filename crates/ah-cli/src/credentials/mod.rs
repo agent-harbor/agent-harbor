@@ -6,6 +6,7 @@
 pub mod acquisition_service;
 pub mod adoption;
 pub mod amp;
+pub mod aws_provisioner_cmd;
 pub mod cdp_consent;
 pub mod commands;
 pub mod custodian_sync;
@@ -29,6 +30,7 @@ pub mod import_opencode;
 pub mod login;
 pub mod mint;
 pub mod passkey;
+pub mod passphrase_change;
 pub mod projection;
 pub mod refresh;
 pub mod refresh_adapter;

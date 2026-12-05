@@ -6,11 +6,11 @@ last_updated: 2026-11-27
 
 # Phone PWA
 
-<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle -->
+<!-- cspell:words WebAPK VAPID CallKit PushKit CallStyle geolocation beforeinstallprompt appinstalled -->
 
 > **Status:** ☐ Planned. Plan: [Agent Harbor Phone](../milestones/2026-11-27-Agent-Harbor-Phone.milestones.org).
 
-_Approved 2026-11-27 by Zahary Karadjov (relayed by voice-mgr, from the phone proposal of the
+_Approved 2026-11-27 by ZK (relayed by voice-mgr, from the phone proposal of the
 same day)._
 
 ## Summary
@@ -33,17 +33,18 @@ the native shell ([The Native Shell](#the-native-shell-p2)).
   [WebUI-PRD.md](WebUI-PRD.md) § Incoming Calls.
 - Which sink a notification takes: [Notification-Routing.md](Notification-Routing.md).
 - Offline use of tasks and sessions: the service worker caches only the app shell.
+- Always-on listening in the PWA or the shell (see [The Terminal App](#the-terminal-app-android)).
 
 ## Platforms
 
-|                                 | Android (Chrome)                          | iOS / iPadOS (Safari)                                                                      |
-| ------------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------ |
-| Install                         | Chrome's install prompt, or menu → Install app | Share → Add to Home Screen (no prompt; the WebUI shows a guide)                       |
-| Push                            | Yes, with the app closed                  | Only when installed, iOS 16.4+; permission only from a user action                         |
-| Notification actions            | Yes (Answer, Decline)                     | No: a tap opens the target                                                                 |
-| Icon shortcut "New voice note"  | Manifest `shortcuts` (long-press the icon) | None: the capture page is one tap inside the app; an iOS Shortcut can open its URL        |
-| Audio during a call             | In the foreground                         | In the foreground; it stops when the screen locks or the app leaves the foreground         |
-| Badge                           | Badging API                               | Badging API (installed only)                                                               |
+|                                | Android (Chrome)                               | iOS / iPadOS (Safari)                                                              |
+| ------------------------------ | ---------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Install                        | Chrome's install prompt, or menu → Install app | Share → Add to Home Screen (no prompt; the WebUI shows a guide)                    |
+| Push                           | Yes, with the app closed                       | Only when installed, iOS 16.4+; permission only from a user action                 |
+| Notification actions           | Yes (Answer, Decline)                          | No: a tap opens the target                                                         |
+| Icon shortcut "New voice note" | Manifest `shortcuts` (long-press the icon)     | None: the capture page is one tap inside the app; an iOS Shortcut can open its URL |
+| Audio during a call            | In the foreground                              | In the foreground; it stops when the screen locks or the app leaves the foreground |
+| Badge                          | Badging API                                    | Badging API (installed only)                                                       |
 
 Sources: [WebKit, Web Push for Web Apps on iOS and iPadOS](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/);
 [MDN, Web app manifest `shortcuts`](https://developer.mozilla.org/en-US/docs/Web/Manifest/Reference/shortcuts);
@@ -58,6 +59,23 @@ with a certificate the phone's stock browser trusts without installing a root. A
 the same hub is a second app to the phone. The origin is configured once (`[webui] public_origin`)
 and the manifest's `start_url`, `scope` and `id` are relative to it.
 
+Which origin a phone uses:
+
+- **Hosted users:** the production hub's origin, `https://agent-harbor.com`. No user gets a name
+  of their own. The hosted WebUI is served through the hosted platform's front door rather than by
+  `ah-rest-server`, and it serves the same manifest, service worker and headers.
+- **A self-hosted hub:** the hub's operator brings one public name with a publicly trusted
+  certificate (for example from ACME), and sets it as `[webui] public_origin`.
+- **Fallback:** a certificate from a private root (the hub's internal CA, or a home-network
+  development root) works only on phones where that root was installed by hand. Whether Chrome
+  installs the app and whether push works with such a root is unverified.
+- **Development:** `localhost-app.agent-harbor.com`, which resolves to the loopback address, for
+  a phone connected to the developer's machine, and `dev-app.agent-harbor.com` for a development
+  hub on the local network. They follow the environment-prefix naming of production names, and
+  they are never offered to users.
+
+☐ Proposed, approval pending (2026-11-27): the text of this list, including the development names and what the hosted front door serves, was written by the driver and has not been shown to the operator. His decisions behind it (relayed by voice-mgr, 2026-11-27) were that end users use the production hub at agent-harbor.com and no user gets a subdomain, and that the name proposed for the home hub becomes a development name.
+
 ## The Manifest
 
 Served at `/manifest.webmanifest` (`application/manifest+json`) and linked from `index.html`:
@@ -69,6 +87,25 @@ Served at `/manifest.webmanifest` (`application/manifest+json`) and linked from 
 - `shortcuts`: "New voice note" → `/notes/new?source=shortcut`, and "Inbox" → `/inbox`.
 
 Reference: [W3C, Web Application Manifest](https://www.w3.org/TR/appmanifest/).
+
+## Installing
+
+The WebUI offers the install in a small banner at the bottom of the app's pages, on a phone's
+browser only: a touch screen (`pointer: coarse`), not already the installed app
+(`display-mode: standalone`, or `navigator.standalone` on iOS), and not the desktop app.
+
+- **Android (Chrome):** the banner appears once Chrome fires `beforeinstallprompt`, which it does
+  only when the app is installable. Its **Install** button shows Chrome's own prompt; the banner
+  goes away when the app is installed (`appinstalled`) or the prompt is answered.
+- **iOS / iPadOS:** Safari has no prompt, so the banner is the guide: "Tap Share, then Add to Home
+  Screen."
+- **Not now** hides the banner on that browser (its local storage) until the site's data is
+  cleared. Installing from the browser's menu stays possible.
+
+_Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
+
+References: [web.dev, How to provide your own in-app install experience](https://web.dev/articles/customize-install);
+[MDN, `display-mode`](https://developer.mozilla.org/en-US/docs/Web/CSS/@media/display-mode).
 
 ## The Service Worker
 
@@ -95,6 +132,14 @@ Delivered by Notification-Routing's Push sink over Web Push
    the user can edit;
 3. lists the user's devices in Settings, each removable, with "Send a test notification".
 
+It uses Notification-Routing's push-subscription routes
+([Notification-Routing.md § Push subscriptions](Notification-Routing.md#push-subscriptions)).
+A hub without a VAPID key answers the key's route `503`, and the page says notifications are not
+set up on that hub. The device id is a random id the browser keeps, and the label defaults to the
+phone's kind ("Android phone", "iPhone"). A single-user daemon authenticates no user, so the routes
+need one named: when the daemon answers that no user is known, the PWA names `operator`, the role
+the WebUI's notifications already address. _Approved 2026-12-03 by ZK (PHN-M2, relayed by voice-mgr)._
+
 A push carries `{v, kind, id, tag, title, body, url, actions?, badge?}`, where `kind` is
 `notification`, `call` or `retract`. A push never carries secrets or session content beyond
 `title` and `body`, which are written for a lock screen. A retract closes the notification with
@@ -119,11 +164,22 @@ the same `tag`, which is how a call answered elsewhere stops showing on the phon
 
 - Opened from the shortcut, it is ready to record; one tap starts and one tap stops (a second
   design, hold-to-record, is a setting). It shows the elapsed time and a level meter.
-- On stop it shows "Noted" and vibrates briefly where the platform allows. Nothing is read back.
+- On stop it shows "Noted" and vibrates briefly where the platform allows, once the note is
+  uploaded or its write to the queue below has committed. Nothing is read back.
 - The audio is uploaded at once. Offline, it waits in the browser's storage (IndexedDB) and is
   uploaded by the service worker or the next launch; the phone deletes its copy when the hub
   acknowledges it. A note is never lost by closing the app.
+- The browser may evict that storage under pressure unless the origin's storage is persistent.
+  Before it queues its first note the PWA asks for persistence (`navigator.storage.persist()`).
+  While persistence is not granted, the capture page shows the number of notes waiting and says
+  they may be lost if the phone runs low on storage.
+- A note whose write to the queue fails (a full quota, a storage error) is not "Noted": the page
+  says it was not saved and keeps the audio in memory, uploading it when the network returns,
+  until the page is closed.
 - The microphone opens only while recording, on the user's tap.
+
+_The note queue's durability ("Noted" once the queue write commits, persistent storage, a failed
+queue write): approved 2026-12-04 by ZK (PHN-M4, relayed by voice-mgr)._
 
 ## Sign-In
 
@@ -159,6 +215,51 @@ A later phase wraps the same WebUI in Capacitor. It adds:
 The shell loads the hub origin, and its native parts call the same REST endpoints. It needs an
 Apple Developer Program membership (push, PushKit, TestFlight), a Play Console account and a
 Firebase project for FCM, which are the operator's to open.
+A phone used as an always-on voice endpoint runs neither the PWA nor this shell: it runs the
+Android terminal app ([The Terminal App](#the-terminal-app-android)).
+
+## The Terminal App (Android)
+
+A small native Android app turns a phone into an always-on voice endpoint of
+[Voice-Apps.md](Voice-Apps.md#voice-endpoints). It is the phone's Device Owner, provisioned on a
+phone with no accounts, and its persistent Home activity, so it starts at every boot and runs in
+Lock Task mode. The Home activity starts the microphone foreground service, because Android 14
+and later do not allow a microphone service to start at boot. The phone has no screen lock, so it
+recovers from a reboot without a person, and it holds only its endpoint key. The app restarts its
+audio pipeline when its frames stop or its level stays flat, re-arms the microphone after every
+session, reports a heartbeat to the hub every 30 s, and accepts the hub's signed restart and
+reboot commands. A web page or the PWA is never an always-on endpoint: browsers stop capture when
+the screen turns off or the app leaves the foreground. iPhones are not supported as terminals.
+
+_Approved 2026-11-27 by ZK (mobile-pwa question 2, Decision 1 and Decision 2; the
+text of question 2 § 7.2; relayed by voice-mgr)._
+
+_Approved 2026-12-04 by ZK (mobile-pwa q2 points)._
+
+- The app is written in Kotlin, with no WebView in the audio path. A WebView may show the hub's
+  endpoint page on a phone with a screen; it never owns the microphone.
+- The hub is configurable: the app takes the hub's URL at pairing, and is not tied to one hub.
+- The phone stays on its charger. The heartbeat carries the charging state, whether the charge
+  cap holds, the battery level and its temperature. The hub alerts when a terminal stops
+  charging, which usually means a power cut or an unplugged charger, with the battery's
+  estimated time left, and warns above a set battery temperature
+  (`[voice.terminals] max_battery_temp_c`, default 45). When power returns before the battery drains,
+  nothing is needed; after a full drain, the phone is powered on by hand.
+- The charge cap is the phone's own (for example, Battery Defender on a Pixel), checked on each
+  phone; no custom ROM.
+
+From the operator's request that the terminal listen with the screen off (2026-11-29). _Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
+
+- **The screen is off unless needed.** The microphone service keeps capturing with the screen
+  off; only its start needs a visible app. So Home starts the service while visible, at boot and
+  after a restart, and then turns the screen off (`DevicePolicyManager.lockNow()`). Stay-on while
+  plugged in is off, and a wake (a touch, the power button) turns the screen off again after the
+  screen timeout (`[voice.terminals] screen_off_secs`, default 15). The hub sends both settings to
+  its terminals; a user's own values belong in that user's hub configuration.
+  Since the phone has no screen lock, a wake shows Home at once.
+- **The screen is used for:** a pairing code, an error the terminal cannot report to the hub, and
+  a deliberate wake.
+- **The service keeps the CPU awake** with a partial wake lock while it listens.
 
 ## Cross-References
 

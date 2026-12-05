@@ -88,7 +88,8 @@ pub fn classify(event: &SessionEvent) -> DataClass {
         | SessionEvent::SessionLeadershipMigrated(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => DataClass::Lifecycle,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::SessionAccountHandoff(_) => DataClass::Lifecycle,
         // Command/tool outcomes + errors — never dropped (audit/command-outcome).
         SessionEvent::ToolResult(_) | SessionEvent::Error(_) | SessionEvent::TurnComplete(_) => {
             DataClass::CommandOutcome
@@ -444,6 +445,8 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
+        SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
     }
 }
 

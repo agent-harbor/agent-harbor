@@ -69,18 +69,28 @@
    :END:
 
 *** Deliverables
-    - [ ] Add an =InputIdempotency { idempotency_key, client_seq }= argument and an
+    - [ ] Add an =InputIdempotency { idempotency_key, client_id, client_seq }= argument and an
       =InputAck { accepted, input_seq, duplicate }= return to =send_input=,
       =set_model=, and =respond_to_permission=.
-    - [ ] Record applied =idempotency_key=s for the session lifetime: a repeated
-      key is not re-applied and returns the original =InputAck= (same =input_seq=)
-      with =duplicate: true=.
-    - [ ] Stamp a monotonic =client_seq= per client, assign a monotonic
+    - [ ] Record applied =idempotency_key=s with their payload digest and
+      =InputAck= for the session lifetime: a repeated key with the same payload is
+      not re-applied and returns the original =InputAck= (same =input_seq=) with
+      =duplicate: true=; a repeated key with a different payload is rejected.
+    - [ ] Track =client_seq= per =(session, client_id)=, assign a monotonic
       session-side =input_seq=, apply inputs in =input_seq= order, and reject a
-      regressing =client_seq= as stale/duplicate rather than reordering.
+      =client_seq= that regresses within its =client_id= as stale/duplicate rather
+      than reordering.
+    - [ ] Persist the idempotency ledger with the input's delivery operation in
+      one durable write before dispatch, so it survives a process restart,
+      dormant/resume and an executor replacement; a duplicate is answered with the
+      operation's current delivery state (=pending=, =uncertain=, =delivered=, ...),
+      and an operation left =uncertain= by a crash after dispatch is reconciled,
+      never dispatched again.
     - [ ] Serialize concurrent =input=/=model=/=permissions= calls into a single
       deterministic order by =input_seq=; make =respond_to_permission= idempotent
-      on =req_id= so a duplicated approval does not double-resolve the prompt.
+      on =req_id= so a duplicated approval does not double-resolve the prompt, and key
+      =req_id= with the session's execution epoch so a response for an earlier
+      execution's prompt is refused.
 
 *** Verification
     - test_name: test_duplicate_idempotency_key_not_reapplied
@@ -89,8 +99,20 @@
     - test_name: test_regressing_client_seq_rejected_stale
       description: A client_seq that regresses below one already applied is rejected as stale rather than reordered.
       status: pending
+    - test_name: test_two_clients_sequences_are_independent
+      description: Two clients with different client_ids, each starting at client_seq 1, both have their inputs applied; a regression within one client_id is still rejected.
+      status: pending
+    - test_name: test_idempotency_ledger_survives_restart
+      description: A retry of an applied key after the serving process restarts returns the original InputAck with duplicate:true and is not re-applied.
+      status: pending
+    - test_name: test_crash_after_dispatch_is_not_redispatched
+      description: An input whose dispatch outcome was lost in a crash is reported uncertain to a retry of its key and is not dispatched a second time; the control, a crash before dispatch, dispatches it once.
+      status: pending
     - test_name: test_concurrent_inputs_serialized_by_input_seq
       description: Concurrent input/model/permissions calls are serialized into a single deterministic input_seq order.
+      status: pending
+    - test_name: test_permission_response_of_an_earlier_execution_is_refused
+      description: After a resume whose agent reuses native permission id 1, a response naming the earlier epoch's req_id 1 is refused and does not resolve the new prompt; the control, a response for the current epoch, resolves it.
       status: pending
     - test_name: test_respond_to_permission_idempotent_on_req_id
       description: A duplicated approval for a req_id does not double-resolve the permission prompt.
@@ -104,8 +126,8 @@
    :END:
 
 *** Deliverables
-    - [ ] Carry the idempotency envelope (=Idempotency-Key= header + =clientSeq=
-      body field) on =/sessions/{id}/input=, =/sessions/{id}/model=, and
+    - [ ] Carry the idempotency envelope (=Idempotency-Key= header + =clientId=
+      and =clientSeq= body fields) on =/sessions/{id}/input=, =/sessions/{id}/model=, and
       =/sessions/{id}/permissions/{req_id}=, echoing the session-assigned
       =inputSeq= and a =duplicate= flag in the response.
     - [ ] Return the original =inputSeq= with =duplicate: true= (no re-apply) for a

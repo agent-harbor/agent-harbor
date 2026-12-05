@@ -42,11 +42,12 @@ set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 #
 # Recipes that forward `*args` therefore take `[positional-arguments]` and
 # pass `"$@"` (or `"${@:N}"` past their named parameters) to the command they
-# run. When the command is a `bash -c` STRING, `"$@"` cannot be passed as that
-# shell's arguments: `scripts/run-test-suite.sh` extracts the string and `eval`s
-# it with `--no-run` to pre-build outside its memory cgroup, where "$@" would
-# mean its own arguments. Such recipes append `"$({{quote-args}})"` to the
-# string instead (after `shift N;` inside the substitution to drop named
+# run. When the command is a `bash -c` STRING, the arguments go into the string
+# itself rather than after it as that shell's `"$@"`, so the whole cargo
+# command is one string that reads as it runs (scripts/run-test-suite.sh once
+# extracted that string and `eval`ed it to pre-build outside a memory cgroup,
+# where "$@" would have meant its own arguments). Such recipes append
+# `"$({{quote-args}})"` to the string instead (after `shift N;` inside the substitution to drop named
 # parameters). It prints every positional argument re-quoted with `printf %q`,
 # whose output is valid bash input, each preceded by one space, and prints
 # nothing at all when there are none, so a bare run gains no `''` argument.
@@ -57,6 +58,30 @@ set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 # recording stand-ins and fails if a multi-word argument reaches the final
 # command as anything but one word.
 quote-args := 'for a in "$@"; do printf " %q" "$a"; done'
+
+# RunQuota bridges: put the heavy command under a lease from the host's shared
+# CPU and memory budget (reprobuild docs/user-guide/runquota-in-justfiles.md).
+# `{{rqj}}` serves a GNU make jobserver of the granted width (cargo and the
+# rustc it starts follow it); `{{rq-webui}}` runs Playwright with
+# RUNQUOTA_RUN_WIDTH, which webui/e2e-tests/playwright.config.ts caps its
+# workers by. scripts/runquota-bridge.sh probes for the verb and runs the
+# command unchanged where RunQuota is not available, so no recipe needs a
+# fallback. It is a script rather than a backtick probe because `just`
+# evaluates every variable up front, and this Justfile's shell enters the dev
+# environment.
+#
+#   RQ unset   the bridge (auto)
+#   RQ=        off: every bridged command runs without a lease
+#   RQ="..."   any other value is the prefix, e.g. RQ="runquota jobserver --width 4 --"
+#
+# Put it after any `VAR=value` words, in front of the program
+# (`VAR=1 {{rqj}} cargo build`), and once per command chain: a bridge nested
+# inside another asks the host's ledger again and can queue behind its own
+# parent. Test runs do not use these: scripts/run-test-suite.sh takes its own
+# `jobserver` lease for every nextest recipe. tests/runquota_bridge_test.py
+# (`just test-runquota-bridge`) checks the recipes that carry them.
+rqj := env_var_or_default("RQ", '"' + justfile_directory() + '/scripts/runquota-bridge.sh" jobserver --')
+rq-webui := env_var_or_default("RQ", '"' + justfile_directory() + '/scripts/runquota-bridge.sh" run --width 1:2 --')
 
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
@@ -232,7 +257,7 @@ CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
 # `target/debug`; nextest builds the test harness under `target/debug/deps`
 # but does not materialize the standalone binary at the path the E2E cells use.
 CARGO_BUILD_AGENT_MATRIX_SANDBOX_MODES := "-p agent-matrix-sandbox-modes"
-# The Extras E2E tests spawn `extras_fixture_mcp` from the `ah-agents` package.
+# The Extras E2E tests spawn `extensions_fixture_mcp` from the `ah-agents` package.
 # Build it before nextest starts so no test launches Cargo while the workspace
 # is already saturated by concurrent test processes.
 CARGO_BUILD_AH_AGENTS := "-p ah-agents"
@@ -647,6 +672,22 @@ test-nixos-fleet-hub-volume:
 test-nixos-oss-hub-appliance:
     {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh appliance
 
+# The hub's PostgreSQL pair (FHA-M6): Patroni with etcd, synchronous
+# replication and the router; the primary is powered off (t_hub_pg_failover).
+test-nixos-hub-pg-failover:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-failover-test"
+
+# The hub database's backups (FHA-M6): LUKS volumes, an encrypted SFTP
+# repository, the restore drill, and a point-in-time restore behind the
+# restore-barrier hook (t_hub_pg_backup_restore).
+test-nixos-hub-pg-backup-restore:
+    {{nix}} build -L ".#checks.$({{nix}} eval --impure --expr builtins.currentSystem --raw).ah-hub-pg-backup-restore-test"
+
+# The hub database modules without a VM: their evaluation and refusals, and
+# the alert rules' promtool unit tests (FHA-M6).
+test-hub-database-modules-nix:
+    system=$({{nix}} eval --impure --expr builtins.currentSystem --raw) && {{nix}} build -L ".#checks.${system}.ah-hub-database-eval-test" ".#checks.${system}.ah-hub-database-alerts-test"
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -667,6 +708,18 @@ test-devcontainer-entrypoint-docker:
     target="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug"
     bash {{root-dir}}/packaging/devcontainers/tests/ah-container-entrypoint-docker-test.sh \
       --image-tar "$image" --bin-dir "$target"
+
+# The hub's container form (M7) against a real Docker daemon: a stock Debian
+# container as uid 65532 with one volume, the health check, the token by
+# `docker exec`, `ah login` over the published HTTPS port, a restart of a
+# claimed hub, and the refusal of all interfaces without TLS. The tests are
+# `#[ignore]`d in the ordinary suite because they need Docker; this recipe runs
+# only them (`--run-ignored only`) and FAILS, never passes, when the daemon or
+# the `debian:bookworm` image is missing.
+test-server-container-form-docker:
+    @docker version --format '{{ "{{.Server.Version}}" }}' >/dev/null 2>&1 || { echo "test-server-container-form-docker: no reachable Docker daemon; this test cannot be skipped" >&2; exit 1; }
+    @docker image inspect debian:bookworm >/dev/null 2>&1 || { echo "test-server-container-form-docker: debian:bookworm is not present locally (docker pull debian:bookworm)" >&2; exit 1; }
+    "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --locked -p ah-cli --test server_container_form --run-ignored only
 
 # Run the nix-darwin N -> N+1 switch-flow integration test on a prepared
 # macOS guest over SSH, or on an explicitly approved dedicated local Darwin host.
@@ -962,11 +1015,11 @@ validate-cloud-launchers:
 # the set (see the warning above those variables). It therefore needs its own
 # cargo call.
 build-mock-agent-acp-example:
-    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} -p mock-agent --example acp_client
+    {{CARGO_DEBUG_ENV}} {{rqj}} cargo build {{CARGO_BUILD_JOBS}} -p mock-agent --example acp_client
 
 # Build all test binaries needed for Rust workspace tests
 build-rust-test-binaries: build-fuse-test-binaries build-mock-agent-acp-example
-    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
+    {{CARGO_DEBUG_ENV}} {{rqj}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM}}
 
 # Clean up the CI skipped tests directory before running tests
 # This ensures we start with a fresh slate for tracking skipped tests
@@ -1306,7 +1359,7 @@ test-incremental-migration-embedding *args:
 # matching `--test`/`--lib`/`--bin` options, so only those are built
 # (scripts/focused_test_targets.py says which filters it can bound, and
 # prints what it did). They precede the caller's arguments, inside the
-# `bash -c` string, so run-test-suite.sh's `--no-run` pre-build is bounded too.
+# `bash -c` string.
 [doc("Run one package's tests, building only that package (the fastest single-test loop)")]
 [positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
@@ -1316,6 +1369,12 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 [positional-arguments]
 eval-semantic-index *args:
     cargo run -q -p ah-semantic-index --example evaluate -- --root "{{root-dir}}" "$@"
+
+[doc("Run M9i's end-to-end link test from the OS (xdg-mime, xdg-open, ah-url-handler, ah open) under Xvfb; builds ah-url-handler beside ah first")]
+[positional-arguments]
+test-url-handler-e2e *args: clean-ci-skipped-tests
+    cargo build -p ah-url-handler
+    "{{root-dir}}/scripts/xvfb-run-test.sh" "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single -E "binary(=url_handler_xdg_m9i)" '"$({{quote-args}})"
 
 [doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
@@ -1586,7 +1645,7 @@ test-vm-recipe-live-nix-context:
 #
 # Unlike `just -f platform/Justfile test-platform-pg` (which sets
 # AH_TEST_RESOURCE_GUARD=1 to bypass it), these route through
-# scripts/run-test-suite.sh, so platform tests get the same cgroup memory cap
+# scripts/run-test-suite.sh, so platform tests get the same RunQuota lease
 # and per-worktree tmux socket as every other suite in the repo.
 
 # Verify that missing PostgreSQL tooling cannot turn platform coverage green.
@@ -1594,6 +1653,15 @@ test-platform-runner:
     #!/usr/bin/env bash
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
+
+# The clippy hook's dep-info workaround (scripts/hooks/clippy-lint-args.sh) and
+# its detector (scripts/hooks/check-clippy-depinfo-workaround.sh): the value
+# matches what the pinned toolchain records, the hook takes its arguments from
+# the helper, and the detector stays quiet with the workaround and warns for a
+# wrong value and for a dep-info that records CLIPPY_ARGS. Runs the real
+# toolchain on a two-crate probe workspace.
+test-clippy-depinfo-workaround:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_clippy_depinfo_workaround
 
 # Verify that every test recipe forwards its `*args` with the caller's quoting
 # intact (see `quote-args` at the top of this file).
@@ -2616,7 +2684,7 @@ record-agent-archive tool version:
 #
 # Routed through run-test-suite.sh — NOT bare cargo. The capture runs the full
 # agreement suite per version, so it needs the per-worktree tmux socket and the
-# cgroup cap exactly as much as any other test run; the script refuses to start
+# RunQuota lease exactly as much as any other test run; the script refuses to start
 # otherwise. The wrapper also makes the capture mark itself
 # (AH_AGENT_ARCHIVE_CAPTURE), which is what roots the agent workspace outside
 # $HOME so the recording cannot pick up personal instruction files — see
@@ -2768,6 +2836,58 @@ test-webui-term-e2e *args: webui-build-libs webui-build-csr
         AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
         "{{root-dir}}/scripts/xvfb-run-test.sh" \
         node ../../node_modules/playwright/cli.js test --config=webui-term/playwright.config.ts "$@"
+
+# The WebUI's calls against a real hub and a real call engine
+# (webui/e2e-tests/voice-calls; VCP-M1d's vcp_1d_call_survives_navigation): the
+# voice prototypes' conductor as the engine on its local stubs, an `ah server
+# start` hub pointed at it, and a browser that answers a call and keeps it
+# across pages. Needs the conductor's Python environment
+# (PoC/voice-mode/conductor/run.sh once, or AH_VOICE_CONDUCTOR_PYTHON). The
+# browser's microphone is Chromium's fake device and its audio is muted.
+[positional-arguments]
+test-voice-calls-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=voice-calls/playwright.config.ts "$@"
+
+# The phone PWA's fast loop on a real phone (scripts/phone-dev-loop.sh): a dev
+# hub on this host serving the CSR build from disk, reached by a USB phone on
+# another host through one ssh session and `adb reverse`; Playwright drives
+# Chrome on the phone through the forwarded adb server. No gates: they apply
+# when the work lands. Examples: `just phone-dev up --phone-host m4`,
+# `just phone-dev status`, `just phone-dev down`.
+[positional-arguments]
+phone-dev *args:
+    "{{root-dir}}/scripts/phone-dev-loop.sh" "$@"
+
+# The phone PWA against a real hub (specs/Phone-PWA.md; plan
+# milestones/2026-11-27-Agent-Harbor-Phone.milestones.org): each spec starts an
+# `ah server start` hub of its own serving the CSR build, and drives it from an
+# emulated Pixel 7 (Chromium) and iPhone 13 (WebKit): the manifest and icons,
+# the service worker's registration, its offline shell and its never-cached
+# API, and the microphone policy. Builds the `ah` binary, the WebUI libraries
+# and the CSR WebUI first; runs under Xvfb like the other browser e2e targets.
+[positional-arguments]
+test-phone-pwa-e2e *args: webui-build-libs webui-build-csr
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build -p ah-cli --bin ah
+    target_dir="${CARGO_TARGET_DIR:-{{root-dir}}/target}"
+    cd "{{root-dir}}/webui/e2e-tests"
+    AH_BIN="$target_dir/debug/ah" \
+        AH_WEBUI_DIR="{{root-dir}}/webui/app/dist/client" \
+        "{{root-dir}}/scripts/xvfb-run-test.sh" \
+        node ../../node_modules/playwright/cli.js test --config=phone-pwa/playwright.config.ts "$@"
+
+# Tests of the phone dev loop script (its hub lifecycle and exact commands).
+test-phone-dev-loop:
+    cd "{{root-dir}}" && python3 -m unittest tests/phone_dev_loop_test.py
 
 # M12c (WPAR-AREQ3, WPAR-AREQ4) against a real hub: the WebUI's account switch
 # in a real browser, with the in-process hub, the real remote LLM proxy with two
@@ -3693,8 +3813,9 @@ build-tui-test-binaries:
     cargo build {{CARGO_BUILD_TUI_TESTING}}
 
 # Build FUSE test binaries (requires FUSE support)
+# One lease for the script's six cargo builds, which run one after another.
 build-fuse-test-binaries:
-    {{ if os_family() == "windows" { "echo 'Skipping FUSE test binary build on Windows'" } else { "./scripts/build-fuse-test-binaries.sh" } }}
+    {{ if os_family() == "windows" { "echo 'Skipping FUSE test binary build on Windows'" } else { rqj + " ./scripts/build-fuse-test-binaries.sh" } }}
 
 # Build FUSE host binary (requires FUSE support)
 build-fuse-host:
@@ -4393,6 +4514,31 @@ webui-mock-server:
 webui-storybook: webui-build-libs
     ./scripts/webui-storybook-dev.sh
 
+# Check that Storybook's preview builds: a static build into a temporary
+# directory that fails on any build error and on Vite's "@import must precede
+# all other statements" (which otherwise only warns while it drops the later
+# imports from app.css). Heavy (several GB of memory): run it on a host with
+# room, not alongside other builds. The fast guard for the import order is
+# webui/app/src/architecture/app-css-imports.test.ts.
+webui-storybook-build-check: webui-build-libs
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=$(mktemp -d)
+    log="$out/build.log"
+    trap 'rm -rf "$out"' EXIT
+    if ! (cd webui/app && yarn exec storybook build --test --quiet -o "$out/static") > "$log" 2>&1; then
+        tail -n 60 "$log"
+        echo "webui-storybook-build-check: storybook build failed" >&2
+        exit 1
+    fi
+    if grep -q '@import must precede' "$log"; then
+        grep -n '@import must precede' "$log" | head -n 20
+        echo "webui-storybook-build-check: an @import follows another statement; Vite drops it" >&2
+        exit 1
+    fi
+    test -f "$out/static/iframe.html"
+    echo "webui-storybook-build-check: the preview builds"
+
 # Capture Storybook screenshots for visual design review. Review groups
 # (webui/app/scripts/design-review-groups.ts) capture stories x sizes x themes
 # into ~/.cache/ah/design-captures/<round>/ with a manifest.json; popup-open
@@ -4479,7 +4625,7 @@ webui-test-unit: webui-build-libs
 
 [positional-arguments]
 webui-test *args: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh "$@"
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh "$@"
 
 # Run WebUI E2E tests in headless X11 (Xvfb)
 # Uses virtual framebuffer for running Playwright tests without a display
@@ -4489,7 +4635,7 @@ webui-test *args: webui-build-libs webui-build-mock
 #        just webui-test-xvfb --stream           # Run tests with live streaming to mpv
 [positional-arguments]
 webui-test-xvfb *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in headless Wayland
 # Uses nested Wayland compositor (Weston/Sway/Cage) for running Playwright tests
@@ -4500,7 +4646,7 @@ webui-test-xvfb *args: webui-build-libs webui-build-mock
 #        just webui-test-wayland --compositor cage  # Force Cage compositor
 [positional-arguments]
 webui-test-wayland *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI tests in Wayland with specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
@@ -4508,29 +4654,29 @@ webui-test-wayland *args: webui-build-libs webui-build-mock
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
 [positional-arguments]
 webui-test-wayland-sway *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor sway "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor sway "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 [positional-arguments]
 webui-test-wayland-weston *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor weston "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor weston "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 [positional-arguments]
 webui-test-wayland-cage *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor cage "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/wayland-run-test.sh --compositor cage "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests with video recording (default: Xvfb)
 # Automatically enables recording and saves video to test-output/
 # Useful for debugging test failures and visual regression testing
 [positional-arguments]
 webui-test-headless-record *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in CI mode (headless with recording on failure)
 # This is the recommended target for CI/CD pipelines
 # Records video automatically for failed tests, keeps logs minimal on success
 [positional-arguments]
 webui-test-ci *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    {{rq-webui}} ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run only API contract tests (mock server only)
 webui-test-api: webui-build-mock
@@ -4594,7 +4740,7 @@ webui-test-scenario:
 # fix removes. `webui-test` already declared these deps; the e2e/perf/display
 # variants did not, despite launching the same servers.
 webui-test-e2e: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh
 
 # Run WebUI accessibility tests only
 webui-test-a11y:
@@ -4602,7 +4748,7 @@ webui-test-a11y:
 
 # Run WebUI performance tests only
 webui-test-perf: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh tests/performance-tests.spec.ts
+    cd webui/e2e-tests && {{rq-webui}} ./start-servers.sh tests/performance-tests.spec.ts
 
 # Run all WebUI test suites (unit, scenario, Storybook stories, E2E).
 # a11y and perf are NOT included — run `just webui-test-a11y` /
@@ -4977,6 +5123,12 @@ test-nix-bundler-release-outputs:
 test-appimage-activation-channel-retired:
     @python3 -I "{{root-dir}}/tests/appimage_activation_channel_retired_test.py"
 
+# Validate scripts/pin_staging_check.py (the staging-hub check before a
+# proxy-only pin from agents) against a loopback stub hub: each row's verdict,
+# that the token is only ever the Authorization header, synthetic ids only.
+test-pin-staging-check:
+    @python3 -I "{{root-dir}}/tests/pin_staging_check_test.py"
+
 # The Windows install script, install/install.ps1 (IS-M11): Pester 5 under pwsh
 # on Linux, with the Windows-only commands mocked behind the script's seams.
 # Needs the dev shell (pwsh, and AH_PESTER_MODULE from nix/pester.nix).
@@ -4996,6 +5148,31 @@ test-install-script-windows-served *ARGS:
 # scripts/upload-windows-cloudflare.sh, with a fake rclone. No network.
 test-windows-release-publishing:
     @"{{root-dir}}/tests/windows-release-publishing-test"
+
+# The channel 3 upload of the Linux portable tarballs and their signed
+# SHA256SUMS (specs/Packaging.md § Linux portable tarball authentication),
+# with a fake rclone and a throwaway gpg key. No network.
+test-linux-portable-release-publishing:
+    @python3 -I "{{root-dir}}/tests/linux_portable_release_publishing_test.py"
+
+# The Windows updater's build and publication (BPP-M2u): the publication rule
+# of the channel 3 upload against a local rclone tree, the osslsigncode
+# signature check, the probe's Windows checks (--prefix), and the contracts of
+# the feed, the WiX package guard, the UpgradeCode and the release jobs. Needs
+# the dev shell (rclone, osslsigncode, openssl, node).
+test-windows-updates:
+    @"{{root-dir}}/tests/windows_update_publish_test"
+    @"{{root-dir}}/tests/verify_windows_msi_authenticode_test"
+    @"{{root-dir}}/tests/check-public-channels-windows-test"
+    @python3 "{{root-dir}}/tests/windows_update_contract_test.py"
+
+# windows_update_verdict_parity (BPP-M2u): install.ps1 and ah-update-helper
+# give the same verdicts on one fixture set. On Linux the SHA256SUMS, version
+# and signature-fact cases run; on Windows the real signed-file cases too.
+# Needs Pester 5 (AH_PESTER_MODULE, the dev shell) and cargo.
+test-windows-update-verdict-parity:
+    cargo build -p ah-windows-updater --bin ah-update-helper
+    AH_UPDATE_HELPER="${CARGO_TARGET_DIR:-{{root-dir}}/target}/debug/ah-update-helper$(if [ "$(uname -o 2>/dev/null)" = Msys ]; then echo .exe; fi)" pwsh -NoProfile -NonInteractive -Command "Import-Module -Name \$env:AH_PESTER_MODULE -MinimumVersion 5.7.1 -Force; \$c = New-PesterConfiguration; \$c.Run.Path = '{{root-dir}}/tests/install-script-windows/UpdateVerdictParity.Tests.ps1'; \$c.Run.Exit = \$true; Invoke-Pester -Configuration \$c"
 
 # Windows binaries are signed inside electron-builder (MSI4 (a)): the hook and
 # its wiring in electron-builder.yml and release.yml, its argument handling,
@@ -5223,6 +5400,12 @@ test-verify-electron-linux-staging:
 test-release-cli-build-bins:
     @python3 -I "{{root-dir}}/tests/release_cli_build_bins_test.py"
 
+# A commit hash is never a package version, even one made only of digits: nFPM
+# rewrites such a version but not the relations that cite it (release dry run
+# 46298029534: agent-harbor could not be installed).
+test-package-version-hash:
+    @python3 -I "{{root-dir}}/tests/package_version_hash_test.py"
+
 # ah-cli names no Unix-only ah-server module unguarded: that breaks the Windows
 # build only after hours of compiling (release dry run 45768959783).
 test-ah-cli-unix-only-server-modules:
@@ -5417,6 +5600,12 @@ test-macos-release-codex-contract:
 test-macos-fleet-signing-contract:
     @python3 "{{root-dir}}/tests/macos_fleet_signing_contract_test.py"
 
+# The emergency lane's device gate (specs/Packaging.md PKG-AREQ8 items 3 and
+# 8, BPP-M4 (a) and (d)): a development profile that does not list the Mac's
+# provisioning UDID is refused, naming the UDID and the last CI-signed app.
+test-macos-dev-profile-device-gate:
+    @python3 "{{root-dir}}/tests/macos_dev_profile_device_gate_test.py"
+
 # The post-deploy check `ah system check-macos-install` (specs/Packaging.md
 # PKG-AREQ8, BPP-M4 (c)) against a scripted Mac, and the privileged daemon's
 # installer against a temporary root (it stages the daemon out of the bundle
@@ -5459,8 +5648,9 @@ test-private-submodule-checkout-contract:
 test-workflow-reprobuild-paths-contract:
     @bash "{{root-dir}}/tests/workflow-reprobuild-paths-contract-test"
 
-# Validate that every workflow runs metacraft-github-actions at a full commit
-# SHA, and that setup-dev-env's pin names the ref it was taken from.
+# Validate that every workflow runs metacraft-github-actions' setup-reprobuild
+# and setup-dev-env from a checkout at the `mga-ref` dispatch input (default
+# `dev`), so a failed run can be replayed at the revision it used.
 test-workflow-action-pins-contract:
     @python3 "{{root-dir}}/tests/workflow_action_pins_contract.py"
 
@@ -5507,6 +5697,24 @@ test-git-hook-install:
 # race that reuses the passed tree).
 test-land-queue:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# RunQuota is the only CPU and memory authority of a test run
+# (tests/runquota_bridge_test.py): the real scripts/run-test-suite.sh,
+# runquota-bridge.sh and nextest guard over a 12-crate fixture workspace,
+# against a private runquotad with 3 slots; sampled peaks of rustc and test
+# processes within the grant, no systemd-run scope, the AH_TEST_MEMORY_LIMIT
+# reservation on the lease, `--profile single` still serial, and the bridges
+# on the Justfile's cargo-build and Playwright recipes. `--mutate NAME`
+# (restore-cgroup, bridge-off, justfile-no-bridge, serial-profile-ignored)
+# must print MUTATION KILLED.
+#
+# NOT RUN IN CI: CI's dev shell has no `runquota` with the `run` and
+# `jobserver` verbs, and the test exits 3 ("not run") without one rather than
+# passing. Run it locally after changing the wrapper, the bridge or the
+# recipes that carry it.
+[positional-arguments]
+test-runquota-bridge *args:
+    python3 -I "{{root-dir}}/tests/runquota_bridge_test.py" "$@"
 
 # The landing queue's own health (gate host, user unit, running since,
 # heartbeat, depth, last landing) and, per registered branch, its last landing
@@ -5624,7 +5832,7 @@ test-milestone-hook-target-contract:
 
 # Keep public-library Extras integration tests inside required Unix CI.
 test-extras-ci-coverage-contract:
-    @bash "{{root-dir}}/tests/extras-ci-coverage-contract-test" "{{just_executable()}}"
+    @bash "{{root-dir}}/tests/extensions-ci-coverage-contract-test" "{{just_executable()}}"
 
 # CI runs on `agents`, and the Linux integration suites run where their
 # capabilities are (ci.yml `test` and `sandbox-isolation`).
@@ -7401,6 +7609,13 @@ smoke-hosted-local-with-negative-control:
     @echo "=== positive arm: dev services UP, the check must report UP ==="
     @just hosted-local-bootstrap
     @bash "{{root-dir}}/scripts/hosted-local-smoke.sh" --expect-up
+
+# The hosted-local smoke check asserts a `tracing::info!` line, so it must force
+# the log level of the server it launches instead of inheriting the caller's; the
+# serve script must NOT, so an operator running it in the foreground keeps their
+# own RUST_LOG. Proves itself by mutation on every run.
+test-hosted-local-smoke-log-level-contract:
+    @python3 -I "{{root-dir}}/tests/hosted_local_smoke_log_level_contract.py"
 
 # ----------------------------------------------------------------------------
 # Local TPWI THIRD-PARTY lane (TPWI M30 D5)
@@ -9304,7 +9519,7 @@ build-cli-linux-arm64:
 # vendored OpenSSL, whisper.cpp) are shared with the build that follows. Runs on
 # a Windows host inside the dev environment.
 check-cli-windows-x64:
-    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo check --locked --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc cargo check --locked --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector --package ah-windows-updater --package ah-msi-guard
 
 # Build CLI binaries for Windows x64
 # Output: target/x86_64-pc-windows-msvc/release/
@@ -9317,6 +9532,11 @@ check-cli-windows-x64:
 #                                       pin; scripts/build-oq-from-cargo-lock.py)
 #   - ah-mcp-connector.exe             (built-in SaaS connector server; the Connector
 #                                       Tool Gateway starts it only from beside ah.exe)
+#   - ah-update-helper.exe             (the Windows updater's helper, packaged in
+#                                       resources\cli\; its feed is AH_WINDOWS_UPDATE_FEED,
+#                                       scripts/windows-update-feed.sh in CI)
+#   - ah_msi_guard.dll                 (the MSI's package guard custom actions; not
+#                                       installed, the MSI's Binary table carries it)
 # The interpose DLL is required for sandbox sessions per
 # specs/Sandboxing/Local-Sandboxing-on-Windows.md §15 Components.
 #
@@ -9334,7 +9554,7 @@ check-cli-windows-x64:
 # Stage Cargo outputs before provisioning: CARGO_TARGET_DIR may relocate the
 # build tree, while electron-builder reads this repository's fixed target/ tree.
 build-cli-windows-x64:
-    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector --package ah-windows-updater --package ah-msi-guard
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target x86_64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch x64 --dest "{{root-dir}}/target/x86_64-pc-windows-msvc/release"
@@ -9348,8 +9568,9 @@ build-cli-windows-x64:
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 #   - oq.exe                           (Org query/schema CLI; see build-cli-windows-x64)
 #   - ah-mcp-connector.exe             (built-in SaaS connector server; see build-cli-windows-x64)
+#   - ah-update-helper.exe, ah_msi_guard.dll (the updater; see build-cli-windows-x64)
 build-cli-windows-arm64:
-    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector
+    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim --package ah-mcp-connector --package ah-windows-updater --package ah-msi-guard
     python3 "{{root-dir}}/scripts/build-oq-from-cargo-lock.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/stage-windows-cli-binaries.py" --target aarch64-pc-windows-msvc
     python3 "{{root-dir}}/scripts/provision-onnxruntime-windows.py" --arch arm64 --dest "{{root-dir}}/target/aarch64-pc-windows-msvc/release"
@@ -9387,28 +9608,28 @@ provision-voice-models-windows:
 build-electron-windows-x64: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron app for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
+    cd electron-app && AH_MSI_GUARD_DLL="{{root-dir}}/target/x86_64-pc-windows-msvc/release/ah_msi_guard.dll" bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --x64
     @echo "Windows packages built in electron-app/release/"
 
 # Build Electron app for Windows arm64 (the MSI)
 build-electron-windows-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron app for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
+    cd electron-app && AH_MSI_GUARD_DLL="{{root-dir}}/target/aarch64-pc-windows-msvc/release/ah_msi_guard.dll" bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win --arm64
     @echo "Windows arm64 packages built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows x64
 build-electron-windows-msi: electron-build-webui stage-ah-lib-runtime build-cli-windows-x64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows x64..."
     cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --x64
+    cd electron-app && AH_MSI_GUARD_DLL="{{root-dir}}/target/x86_64-pc-windows-msvc/release/ah_msi_guard.dll" bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --x64
     @echo "MSI installer built in electron-app/release/"
 
 # Build Electron MSI installer only for Windows arm64
 build-electron-windows-msi-arm64: electron-build-webui stage-ah-lib-runtime build-cli-windows-arm64 provision-voice-models-windows
     @echo "Building Electron MSI installer for Windows arm64..."
     cd electron-app && yarn build:dev
-    cd electron-app && bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --arm64
+    cd electron-app && AH_MSI_GUARD_DLL="{{root-dir}}/target/aarch64-pc-windows-msvc/release/ah_msi_guard.dll" bash "{{root-dir}}/scripts/electron-builder-windows-toolsets.sh" yarn electron-builder --publish never --win msi --arm64
     @echo "MSI installer built in electron-app/release/"
 
 # Build portable sandbox-tools for macOS Electron bundle.

@@ -310,6 +310,17 @@ completed items may continue to stream when the provider protocol permits it.
 Parallel tool calls have independent buffers keyed by provider item ID and
 `call_id`.
 
+Releasing a corrected item commits its correction for the rest of the
+response. The proxy keeps the item's rewrite until the response terminates and
+applies it to every later representation of the item (an output-item or
+response-completed copy). A later copy whose arguments are not the original
+ones the correction was made from, or that the profile cannot parse, is a
+typed protocol violation: the encoder does not pass it through, the configured
+failure policy decides the rest of the stream, and the session's profile is
+demoted to observe-only as for a convergence failure. Silent correction is
+qualified only on a wire profile whose [experiment matrix](#mandatory-experiment-matrix) shows that later
+copies repeat the arguments of the item-done event.
+
 Limits are mandatory:
 
 - maximum logical-item bytes;
@@ -1243,7 +1254,7 @@ warm call carries what a forwarded request would.
 - **How entries arrive.** The Manager host delivers each entry to the
   baseline as a user turn: as a prompt to the resumed baseline, or as an
   `ah agent monitor` notification where the baseline runs Claude Code's
-  `Monitor` stream tool (2.1.140–2.1.312), started by the first-response
+  `Monitor` stream tool (2.1.140–2.1.332), started by the first-response
   monitor bootstrap
   ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
   Either way the turn the agent sends is answered by the rule above; the
@@ -1262,7 +1273,7 @@ warm call carries what a forwarded request would.
   operator, 2026-11-24 ([`FM-AREQ36`](Manager-Agent.md#fm-areq36-claude-codes-manager-sessions-are-made-by-the-proxy-fed-baseline),
   "The seeded start"): the proxy answers the baseline with scripted turns
   whose tool calls the agent executes, then hands off, and only forks are
-  forwarded. ☐ Proposed, pending the operator's approval: the rules below.
+  forwarded. The rules below: _Approved 2026-12-04 by ZK (FM20 seed-script rules)._
   A baseline's spec may carry a seed script
   (`ManagerFeedSpec.seed`, the format `ah_domain_types::manager_seed::SeedScript`,
   defined with the launcher: [Manager Agent → The seed script](Manager-Agent.md#the-seed-script)).
@@ -1312,6 +1323,15 @@ warm call carries what a forwarded request would.
     `e2e_claude_code_seed_reads_current_bytes_and_hands_off`): a scripted Read
     holds bytes written just before the launch, the fork's first upstream Edit
     of that file applies, and a seed whose Read fails is refused afterwards.
+    Shown in fleet mode too (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`,
+    `e2e_fleet_proxy_plays_the_seed_for_the_real_claude_code`): through the
+    real fleet proxy, server and device relay, the capture session's ledger
+    holds the seed's records, no request of S reaches the provider, a fork's
+    turns carry the seeded history, and a failed seed's next launch is refused
+    even when its spec carries no script. The tools a request offers include
+    those Claude Code adds or withdraws mid-conversation (system-role
+    `tool_addition` and `tool_removal` blocks, under its
+    `mid-conversation-tool-changes` and `inline-tools` betas).
 - **Wires.** Production reads Anthropic Messages only, the wire of Claude Code,
   the one agent this mechanism is decided for. The OpenAI Responses rule the
   measurement build used for Codex (the last `input` item that is a user
@@ -1384,7 +1404,8 @@ warm call carries what a forwarded request would.
   requests with adaptive thinking (measured 2026-11-16), so its Manager
   baselines are warmed; with `claude-sonnet-4-5` it sends a budget
   (`budget_tokens: 31999`), and such a baseline is not. Warming is Anthropic-only: OpenAI caches every
-  request's prefix itself and charges no cache write.
+  request's prefix itself and reads any of its many earlier breakpoints
+  ([§ OpenAI](#openai)), so it has no lookback to keep warm.
 - **Long-lived host (role `host`).** A host that runs several sessions in
   one agent process behind one capture wrapper (claude-code-acp under
   [Manager Agent → The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy))
@@ -1510,8 +1531,10 @@ normalization), in `llm_api_proxy::prefix_normalization`:
      [Manager Agent → Results (2026-11-15)](Manager-Agent.md#results-2026-11-15-cache-parity-for-claude-code-acp-agy-on-claude-and-agys-in-process-fork-codex-and-opencode-blocked-on-the-hub)).
      Continuing forward never sends it. The stage drops every `user` turn of
      the request's Gemini `contents` whose parts are all text and whose text
-     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`; a turn
-     quoting a notice, a model turn or a turn with a file is kept.
+     holds a whole `<fork_notice>` element and a `<SYSTEM_MESSAGE>`, which
+     includes a turn that quotes a whole notice in a `<SYSTEM_MESSAGE>` (see
+     Risks); a turn quoting part of a notice, a model turn or a turn with a
+     file is kept.
 
   Both rules are needed for agy's measured parity: without the first a fork
   shares nothing past the start of its system instruction (§ Results

@@ -153,8 +153,9 @@ refer to the canonical term and include the legacy name in parentheses.
   property of its `* Document` heading
   ([Milestones-Files.md](Milestones-Files.md)); a file without one lands on its
   repository's agentic mainline (`agents`, or `latest` in a spec repository).
-  A branch is active while a milestones file declaring it has a milestone that
-  is not completed, or while a live session works on it.
+  When a branch is active is
+  [Manager-Agent.md → FM-AREQ43](Manager-Agent.md#fm-areq43-who-works-on-each-areq-is-computed-and-the-manager-fills-the-gaps-in-its-journal)'s
+  rule.
 - **Notes**: Defined by the operator on 2026-11-19, replacing **initiative**:
   "I'm moving towards dropping the vaguely defined term initiative in favor of
   the precisely defined term 'active branch'. An active branch is a shared
@@ -493,9 +494,9 @@ agentic` sits inside.
 
 **Session**
 
-- **Definition**: A single agent execution that contributes to task progress. Bounded by context window and execution time. Belongs to exactly one task.
-- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths.
-- **Notes**: Multiple sessions per task. Each session is stateless; state is reconstructed from external sources.
+- **Definition**: The unit of agent work, under one session id, that contributes to task progress. Belongs to exactly one task. A session runs one or more executions: `stopped` and `interrupted` end only the current one (**Terminal Status**), and resuming starts the next under the same id. Each execution has a monotonic execution epoch, and only reports of the current epoch are stored ([Agent Session Supervision](Agent-Session-Supervision.md) § 3, § 3.3).
+- **Code**: Stored in SQLite: `id`, `task_id`, agent config, status, timestamps, log paths; the execution epoch in `crates/ah-local-db/src/session_fence.rs`.
+- **Notes**: Multiple sessions per task. An execution is bounded by the context window and execution time. Not the **Execution ID**, which names a tool or shell execution inside a session.
 
 **Session Subset**
 
@@ -836,9 +837,11 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
   [Organizations-and-Teams.md](Organizations-and-Teams.md)). Distinct from
   `vault_team_members` (a credential-vault key directory) and from the
   org-member manager currently mislabeled "team".
-- **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
-  org-level), never an isolation boundary — the organization (`tenant_id`) stays
-  the RLS key. Do not conflate a Team with an Organization.
+- **Notes**: `team_id` is an ownership **sub-scope** on team-owned resources,
+  never an isolation boundary — the organization (`org_id`) stays the RLS key. A
+  resource that is not a team's belongs to a member's personal profile
+  ([Organizations-and-Teams.md → Resource Ownership](Organizations-and-Teams.md#resource-ownership)).
+  Do not conflate a Team with an Organization.
 
 **Active Team**
 

@@ -369,6 +369,20 @@ impl std::fmt::Display for AgentSoftwareParseError {
 impl std::error::Error for AgentSoftwareParseError {}
 
 impl AgentSoftware {
+    /// The keys that interrupt the agent's current turn in its own terminal
+    /// and keep it at its prompt ("Esc to interrupt"), which its recorder
+    /// types when the session is interrupted (`specs/REST-Service/API.md`
+    /// § Interrupt the Current Turn). `None` for an agent whose interrupt is
+    /// not known: it is not interrupted rather than sent a guess (Ctrl-C
+    /// ends some agents).
+    #[must_use]
+    pub fn interrupt_keys(&self) -> Option<&'static [u8]> {
+        match self {
+            Self::Claude | Self::Codex => Some(b"\x1b"),
+            _ => None,
+        }
+    }
+
     /// Get the CLI argument string for this agent software (lowercase)
     pub fn cli_arg(&self) -> &'static str {
         match self {
@@ -1109,13 +1123,13 @@ impl AgentSoftware {
     /// materialization surface** for this agent, following the honest-unknown
     /// discipline of the [Agent-Capability-Model](../../../specs/Agent-Capability-Model.md):
     ///
-    /// - [`ExtraPieceSupport::Supported`] names the concrete surface the piece
+    /// - [`ExtensionPieceSupport::Supported`] names the concrete surface the piece
     ///   materializes to (e.g. `.claude/skills/<name>/SKILL.md`, `.mcp.json`,
     ///   `config.toml`, Goose `--with-remote-extension`).
-    /// - [`ExtraPieceSupport::Unsupported`] is a hard "the agent cannot host
+    /// - [`ExtensionPieceSupport::Unsupported`] is a hard "the agent cannot host
     ///   this piece" (e.g. the cloud browser-automation adapters and the
     ///   generic ACP bridge have no local materialization surface at all).
-    /// - [`ExtraPieceSupport::Unverified`] means the translator has not yet
+    /// - [`ExtensionPieceSupport::Unverified`] means the translator has not yet
     ///   confirmed a surface for this agent/version; the feasibility gate
     ///   surfaces it honestly rather than pretending the piece is active.
     ///
@@ -1125,97 +1139,167 @@ impl AgentSoftware {
     /// exact agent build it applies to.
     ///
     /// [`credential_switching_capability`]: AgentSoftware::credential_switching_capability
-    pub fn extra_translation_capability(&self) -> ExtraTranslationCapability {
-        // The four agents in the Extras.md per-agent translation table have a
-        // materializer implemented in `ah_agents::extras_translate`; their
-        // skill facet tracks the real `AgentExecutor::supports_skills()`
-        // reality (Claude/Codex/Cursor write skill dirs; Goose has no skill
-        // surface). Agents without a verified translator surface are honestly
-        // `Unverified`; the browser/bridge adapters are `Unsupported`.
+    pub fn extra_translation_capability(&self) -> ExtensionTranslationCapability {
+        // A facet is `Supported` only when both hold: the agent's documented
+        // (or locally measured) native surface for the piece, per the
+        // configuration survey of 2026-12-04
+        // (`docs/research/Agent-Configuration-Survey-2026-12/`), and an Agent
+        // Harbor delivery to it — a translator materializer
+        // (`ah_agents::extensions_translate`) or the launcher's own skill /
+        // MCP handling of `AgentLaunchConfig`. A surface the agent has but
+        // Agent Harbor does not deliver to is `Unverified`, never
+        // `Unsupported`; `Unsupported` is only "the agent cannot host it".
+        // `ah_agents` test `sac_m0_capability_facets_match_survey` pins this
+        // table to the survey row by row.
         match self {
-            Self::Claude => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Supported {
+            Self::Claude => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
                     native_surface: ".claude/skills/<name>/SKILL.md",
                 },
-                mcp: ExtraPieceSupport::Supported {
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: ".mcp.json",
                 },
-                plugins: ExtraPieceSupport::Unverified,
+                plugins: ExtensionPieceSupport::Unverified,
                 verified_version: "Claude Code 2.1.137",
                 last_verified: "2026-07-13",
             },
-            Self::Codex => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Supported {
-                    native_surface: ".codex/skills/<name>/SKILL.md",
+            // Codex documents repo `.agents/skills` (cwd up to the project
+            // root) and user `$HOME/.agents/skills`
+            // (<https://learn.chatgpt.com/docs/build-skills>, checked
+            // 2026-12-04), so the translator writes `.agents/skills` under its
+            // root, which is valid at both scopes. The launcher also writes the
+            // session `$CODEX_HOME/skills`, the deprecated user location Codex
+            // still reads (`codex-rs/ext/skills/src/host_roots.rs`).
+            Self::Codex => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
+                    native_surface: ".agents/skills/<name>/SKILL.md",
                 },
-                mcp: ExtraPieceSupport::Supported {
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: ".codex/config.toml",
                 },
                 // Codex has no plugin/extension install surface ("—" in the
                 // Extras.md table).
-                plugins: ExtraPieceSupport::Unsupported,
-                verified_version: "Codex CLI 0.130.0",
-                last_verified: "2026-07-13",
+                plugins: ExtensionPieceSupport::Unsupported,
+                verified_version: "Codex CLI 0.167.1",
+                last_verified: "2026-12-04",
             },
-            Self::CursorCli => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Supported {
+            Self::CursorCli => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
                     native_surface: ".cursor/skills/<name>/SKILL.md",
                 },
-                mcp: ExtraPieceSupport::Supported {
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: ".cursor/mcp.json",
                 },
-                plugins: ExtraPieceSupport::Unverified,
+                plugins: ExtensionPieceSupport::Unverified,
                 verified_version: "Cursor Agent 2026.04.08-a41fba1",
                 last_verified: "2026-07-13",
             },
-            Self::Cursor => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Supported {
+            Self::Cursor => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
                     native_surface: ".cursor/skills/<name>/SKILL.md",
                 },
-                mcp: ExtraPieceSupport::Supported {
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: ".cursor/mcp.json",
                 },
-                plugins: ExtraPieceSupport::Unverified,
+                plugins: ExtensionPieceSupport::Unverified,
                 verified_version: "Cursor 3.11.19",
                 last_verified: "2026-07-17",
             },
-            Self::Goose => ExtraTranslationCapability {
-                // Goose has no skill-file surface ("n/a" in the Extras.md
-                // table; `supports_skills()` is false).
-                skills: ExtraPieceSupport::Unsupported,
-                mcp: ExtraPieceSupport::Supported {
+            Self::Goose => ExtensionTranslationCapability {
+                // Goose reads skills from `~/.agents/skills`, `.agents/skills`
+                // and `.goose/skills` (survey, goose `documentation/docs/guides`,
+                // checked 2026-12-04), but Agent Harbor writes none for it yet.
+                skills: ExtensionPieceSupport::Unverified,
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: "goose --with-remote-extension / --with-extension",
                 },
-                plugins: ExtraPieceSupport::Supported {
+                plugins: ExtensionPieceSupport::Supported {
                     native_surface: "goose --with-extension",
                 },
                 verified_version: "Goose 1.28.0",
-                last_verified: "2026-07-13",
+                last_verified: "2026-12-04",
             },
-            // Native-launcher agents the Extras translator has not yet grown a
-            // verified materializer for: honest-unknown, not a silent claim.
-            Self::Copilot
-            | Self::Gemini
-            | Self::Opencode
+            // Gemini CLI reads `.agents/skills` (workspace) and
+            // `~/.agents/skills` (user) beside its own `.gemini/skills`
+            // (<https://geminicli.com/docs/cli/skills>; installed 0.68.0
+            // `Storage.getUserAgentSkillsDir()`), and its launcher writes MCP
+            // servers into the session `settings.json` `mcpServers`.
+            Self::Gemini => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
+                    native_surface: ".agents/skills/<name>/SKILL.md",
+                },
+                mcp: ExtensionPieceSupport::Supported {
+                    native_surface: "~/.gemini/settings.json mcpServers",
+                },
+                plugins: ExtensionPieceSupport::Unverified,
+                verified_version: "Gemini CLI 0.68.0",
+                last_verified: "2026-12-04",
+            },
+            // Copilot CLI reads project `.github/skills`, `.agents/skills`,
+            // `.claude/skills` and personal `~/.copilot/skills`,
+            // `~/.agents/skills` (customization cheat sheet, checked
+            // 2026-12-04). Its MCP launch flag was not confirmed against the
+            // current command reference, so MCP stays unverified.
+            Self::Copilot => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
+                    native_surface: ".agents/skills/<name>/SKILL.md",
+                },
+                mcp: ExtensionPieceSupport::Unverified,
+                plugins: ExtensionPieceSupport::Unverified,
+                verified_version: "GitHub Copilot CLI (docs 2026-12-04)",
+                last_verified: "2026-12-04",
+            },
+            // Amp reads `.agents/skills` and `~/.agents/skills`
+            // (<https://ampcode.com/docs/customize/skills>) and takes MCP
+            // servers with `--mcp-config` (local `amp --help`, checked
+            // 2026-12-04).
+            Self::Amp => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Supported {
+                    native_surface: ".agents/skills/<name>/SKILL.md",
+                },
+                mcp: ExtensionPieceSupport::Supported {
+                    native_surface: "amp --mcp-config",
+                },
+                plugins: ExtensionPieceSupport::Unverified,
+                verified_version: "Amp 0.0.1794369644",
+                last_verified: "2026-12-04",
+            },
+            // Muse accepts one `-c mcpServers.<name>=…` per server and starts
+            // it (measured, `specs/3rd-Party-Agents/Muse.md`); no skill writer.
+            Self::Muse => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Unverified,
+                mcp: ExtensionPieceSupport::Supported {
+                    native_surface: "muse -c mcpServers.<name>=…",
+                },
+                plugins: ExtensionPieceSupport::Unverified,
+                verified_version: "Muse Code 1.4.15",
+                last_verified: "2026-12-04",
+            },
+            // Native-launcher agents Agent Harbor delivers neither piece to
+            // (or, for ZCode and MiniMax Code, delivers MCP only into an
+            // isolated home and refuses a host-home launch, which the facet
+            // cannot express until it gains `partial`): honest-unknown.
+            Self::Opencode
             | Self::Qwen
             | Self::Grok
-            | Self::Amp
-            | Self::Muse
             | Self::Zcode
             | Self::MinimaxCode
-            | AgentSoftware::AntiGravity => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Unverified,
-                mcp: ExtraPieceSupport::Unverified,
-                plugins: ExtraPieceSupport::Unverified,
+            | AgentSoftware::AntiGravity => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Unverified,
+                mcp: ExtensionPieceSupport::Unverified,
+                plugins: ExtensionPieceSupport::Unverified,
                 verified_version: "unverified",
-                last_verified: "2026-07-13",
+                last_verified: "2026-12-04",
             },
-            AgentSoftware::Antigravity => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Unsupported,
-                mcp: ExtraPieceSupport::Supported {
+            // Antigravity reads `.agents/skills` and `~/.gemini/config/skills`
+            // (<https://antigravity.google/docs/skills>, checked 2026-12-04):
+            // the agent can host skills, Agent Harbor writes none yet.
+            AgentSoftware::Antigravity => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Unverified,
+                mcp: ExtensionPieceSupport::Supported {
                     native_surface: "~/.gemini/config/mcp_config.json",
                 },
-                plugins: ExtraPieceSupport::Unsupported,
+                plugins: ExtensionPieceSupport::Unsupported,
                 verified_version: "Antigravity 2.2.1",
                 last_verified: "2026-07-17",
             },
@@ -1225,10 +1309,10 @@ impl AgentSoftware {
             | Self::CloudCodex
             | Self::CloudCopilot
             | Self::CloudCursor
-            | Self::CloudJules => ExtraTranslationCapability {
-                skills: ExtraPieceSupport::Unsupported,
-                mcp: ExtraPieceSupport::Unsupported,
-                plugins: ExtraPieceSupport::Unsupported,
+            | Self::CloudJules => ExtensionTranslationCapability {
+                skills: ExtensionPieceSupport::Unsupported,
+                mcp: ExtensionPieceSupport::Unsupported,
+                plugins: ExtensionPieceSupport::Unsupported,
                 verified_version: "not applicable",
                 last_verified: "2026-07-13",
             },
@@ -1237,17 +1321,17 @@ impl AgentSoftware {
 
     /// The Extras-translation skill facet for this agent (version-aware via
     /// [`extra_translation_capability`](AgentSoftware::extra_translation_capability)).
-    pub fn supports_skills(&self) -> ExtraPieceSupport {
+    pub fn supports_skills(&self) -> ExtensionPieceSupport {
         self.extra_translation_capability().skills
     }
 
     /// The Extras-translation MCP-server facet for this agent.
-    pub fn supports_mcp(&self) -> ExtraPieceSupport {
+    pub fn supports_mcp(&self) -> ExtensionPieceSupport {
         self.extra_translation_capability().mcp
     }
 
     /// The Extras-translation plugin/extension facet for this agent.
-    pub fn supports_plugins(&self) -> ExtraPieceSupport {
+    pub fn supports_plugins(&self) -> ExtensionPieceSupport {
         self.extra_translation_capability().plugins
     }
 
@@ -1595,13 +1679,13 @@ pub struct CredentialSwitchingCapability {
 /// can, the concrete native surface it materializes to.
 ///
 /// Honest-unknown discipline (Agent-Capability-Model): a piece is only
-/// [`Supported`](ExtraPieceSupport::Supported) when a verified materialization
-/// surface exists; [`Unsupported`](ExtraPieceSupport::Unsupported) is a hard
-/// "cannot host"; [`Unverified`](ExtraPieceSupport::Unverified) is an explicit
+/// [`Supported`](ExtensionPieceSupport::Supported) when a verified materialization
+/// surface exists; [`Unsupported`](ExtensionPieceSupport::Unsupported) is a hard
+/// "cannot host"; [`Unverified`](ExtensionPieceSupport::Unverified) is an explicit
 /// "not yet confirmed" that the feasibility gate surfaces rather than
 /// pretending the piece is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtraPieceSupport {
+pub enum ExtensionPieceSupport {
     /// The translator hosts this piece; `native_surface` names where it lands
     /// (e.g. `.claude/skills/<name>/SKILL.md`, `.mcp.json`, `config.toml`).
     Supported {
@@ -1617,17 +1701,17 @@ pub enum ExtraPieceSupport {
     Unverified,
 }
 
-impl ExtraPieceSupport {
+impl ExtensionPieceSupport {
     /// Whether the piece is hosted (has a verified native surface).
     pub fn is_supported(&self) -> bool {
-        matches!(self, ExtraPieceSupport::Supported { .. })
+        matches!(self, ExtensionPieceSupport::Supported { .. })
     }
 
-    /// The native surface name when [`Supported`](ExtraPieceSupport::Supported),
+    /// The native surface name when [`Supported`](ExtensionPieceSupport::Supported),
     /// otherwise `None`.
     pub fn native_surface(&self) -> Option<&'static str> {
         match self {
-            ExtraPieceSupport::Supported { native_surface } => Some(native_surface),
+            ExtensionPieceSupport::Supported { native_surface } => Some(native_surface),
             _ => None,
         }
     }
@@ -1641,13 +1725,13 @@ impl ExtraPieceSupport {
 /// `verified_version` the facets were validated against (mirroring
 /// [`CredentialSwitchingCapability`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtraTranslationCapability {
+pub struct ExtensionTranslationCapability {
     /// Skill-file (`SKILL.md`) hosting facet.
-    pub skills: ExtraPieceSupport,
+    pub skills: ExtensionPieceSupport,
     /// MCP-server hosting facet.
-    pub mcp: ExtraPieceSupport,
+    pub mcp: ExtensionPieceSupport,
     /// Plugin/extension hosting facet.
-    pub plugins: ExtraPieceSupport,
+    pub plugins: ExtensionPieceSupport,
     /// The agent build these facets were verified against.
     pub verified_version: &'static str,
     /// ISO date the facets were last verified.
@@ -2771,6 +2855,26 @@ impl AgentCatalog {
 mod tests {
     use super::*;
 
+    /// Only an agent whose interrupt is known gets keys: Escape for Claude
+    /// Code and Codex ("Esc to interrupt"); every other agent, the generic
+    /// ACP one included, gets none (`specs/REST-Service/API.md` § Interrupt
+    /// the Current Turn).
+    ///
+    /// @tag ah-domain-types agents
+    /// @spec specs/REST-Service/API.md#interrupt-the-current-turn
+    #[test]
+    fn only_agents_with_a_known_interrupt_have_interrupt_keys() {
+        assert_eq!(AgentSoftware::Claude.interrupt_keys(), Some(&b"\x1b"[..]));
+        assert_eq!(AgentSoftware::Codex.interrupt_keys(), Some(&b"\x1b"[..]));
+        for none in [
+            AgentSoftware::Acp,
+            AgentSoftware::Gemini,
+            AgentSoftware::Copilot,
+        ] {
+            assert_eq!(none.interrupt_keys(), None, "{none:?}");
+        }
+    }
+
     #[test]
     fn acp_launch_command_string_round_trips_all_argument_boundaries() {
         let log_path = std::env::temp_dir().join(format!(
@@ -3825,9 +3929,14 @@ mod tests {
             CredentialSwitchStrategy::FailClosed
         );
         assert_eq!(credentials.verified_version, "unclassified");
-        assert_eq!(muse.supports_mcp(), ExtraPieceSupport::Unverified);
-        assert_eq!(muse.supports_skills(), ExtraPieceSupport::Unverified);
-        assert_eq!(muse.supports_plugins(), ExtraPieceSupport::Unverified);
+        assert_eq!(
+            muse.supports_mcp(),
+            ExtensionPieceSupport::Supported {
+                native_surface: "muse -c mcpServers.<name>=…",
+            }
+        );
+        assert_eq!(muse.supports_skills(), ExtensionPieceSupport::Unverified);
+        assert_eq!(muse.supports_plugins(), ExtensionPieceSupport::Unverified);
         let ProviderModel::HostedSubscription { hosts } = muse.provider_model() else {
             panic!("Muse ships its own hosted provider (Meta)");
         };
@@ -3910,9 +4019,9 @@ mod tests {
             CredentialSwitchStrategy::FailClosed
         );
         assert_eq!(credentials.verified_version, "unclassified");
-        assert_eq!(zcode.supports_mcp(), ExtraPieceSupport::Unverified);
-        assert_eq!(zcode.supports_skills(), ExtraPieceSupport::Unverified);
-        assert_eq!(zcode.supports_plugins(), ExtraPieceSupport::Unverified);
+        assert_eq!(zcode.supports_mcp(), ExtensionPieceSupport::Unverified);
+        assert_eq!(zcode.supports_skills(), ExtensionPieceSupport::Unverified);
+        assert_eq!(zcode.supports_plugins(), ExtensionPieceSupport::Unverified);
         let ProviderModel::HostedSubscription { hosts } = zcode.provider_model() else {
             panic!("ZCode ships its own hosted provider (Z.ai)");
         };
@@ -4005,7 +4114,7 @@ mod tests {
             CredentialSwitchStrategy::FailClosed
         );
         assert_eq!(credentials.verified_version, "unclassified");
-        assert_eq!(mcode.supports_mcp(), ExtraPieceSupport::Unverified);
+        assert_eq!(mcode.supports_mcp(), ExtensionPieceSupport::Unverified);
         let ProviderModel::HostedSubscription { hosts } = mcode.provider_model() else {
             panic!("MiniMax Code ships its own hosted provider (MiniMax)");
         };

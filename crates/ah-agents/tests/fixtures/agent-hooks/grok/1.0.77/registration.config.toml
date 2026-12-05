@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[ui]
+permission_mode = "always-approve"
+yolo = true
+
+[hints]
+project_picker_disabled = true
+
+[endpoints]
+models_base_url = "http://127.0.0.1:18931/v1"
+
+[model."grok-4.7"]
+model = "grok-4.7"
+base_url = "http://127.0.0.1:18931/v1"
+api_backend = "responses"
+env_key = "XAI_API_KEY"
+
+[marketplace]
+default_skills_installs_purged = true

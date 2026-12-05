@@ -209,21 +209,28 @@ Serves: HD-AREQ2.
 
 ### Classifying silence
 
-The proxy tracks each session's last LLM exchange. When no new request has
-arrived for `threshold`, it classifies the silence by how that exchange ended:
+The proxy tracks each session's last LLM exchange. When nothing has passed for
+`threshold` (no new request, and no response byte of a request in flight), it
+classifies the silence by how that exchange ended. A session that has sent no
+request yet is measured from the opening of its capture session:
 
-| Class               | Last exchange                                         | Usual meaning                                                                    |
-| ------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `awaiting_upstream` | a request is still in flight, with no response bytes  | the provider or the network hung                                                 |
-| `awaiting_tool`     | the response ended by asking for a tool call          | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
-| `error_returned`    | the proxy returned an error status or a failed stream | the agent gave up after an error (Codex's "at capacity" is one)                  |
-| `turn_ended`        | the response ended the turn normally                  | the agent is waiting for input                                                   |
+| Class                    | Last exchange                                                | Usual meaning                                                                    |
+| ------------------------ | ------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| `awaiting_first_request` | none: the capture session was opened and no request followed | the agent is stuck at startup (a prompt, a login, a crash loop)                  |
+| `awaiting_upstream`      | a request is still in flight, its response unfinished        | the provider or the network hung                                                 |
+| `awaiting_tool`          | the response ended by asking for a tool call                 | the agent is running a tool, or is stuck in one, or behind a confirmation screen |
+| `error_returned`         | the proxy returned an error status or a failed stream        | the agent gave up after an error (Codex's "at capacity" is one)                  |
+| `turn_ended`             | the response ended the turn normally                         | the agent is waiting for input                                                   |
 
 `turn_ended` is a halt only in an unattended session: one started with a task
 or `/goal` (for example by `ah agent start`, or a fleet driver), or one marked
 non-interactive. It is not a halt when a human has typed into the session
 after that turn ended. For that, the recorder's input stream is the source of
-truth.
+truth. `awaiting_first_request`, like `turn_ended`, is a halt only in an
+unattended session.
+
+☐ Not implemented: `awaiting_first_request`
+([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org), H6).
 
 ### Configuration
 
@@ -232,7 +239,7 @@ truth.
 enabled = false            # opt-in
 threshold = "10m"          # humantime; a bare number is refused
 on_silence = "notify"      # "notify" | "investigate"
-unattended_only = true     # suppress turn_ended in attended sessions
+unattended_only = true     # suppress turn_ended and awaiting_first_request in attended sessions
 ```
 
 ### What happens on silence
@@ -326,8 +333,12 @@ The investigator gets read access to:
   repository's open issues.
 
 It runs sandboxed. It has no write access to the stalled session's workspace,
-and none of that session's credentials. It cannot send input to the stalled
-session, resume it or end it.
+and none of that session's credentials: it gets its own managed home and its
+own credential selection, inherits none of the stalled session's credential
+environment, and the stalled session's managed home and the credential store
+are hidden from its sandbox, not merely read-only. A launcher that cannot hide
+them refuses the investigation. It cannot send input to the stalled session,
+resume it or end it.
 
 That last sentence is **enforced, not asserted**, in three independent places:
 
@@ -502,7 +513,7 @@ spec section of the detector that covers it. The list is assembled from
 and this spec. It lives in [Halt-Mechanisms.md](Halt-Mechanisms.md), and an
 accepted `novel` issue adds an entry when its fix lands.
 
-The four silence classes above are **not** entries: a class is what the
+The silence classes above are **not** entries: a class is what the
 cause-agnostic detector could see before anyone knew the cause — the
 investigation's input — and every entry can present as more than one class.
 `Halt-Mechanisms.md` says so, and a verdict naming a `silence.*` id is
@@ -510,15 +521,6 @@ refused with that reason rather than as an unknown id.
 
 ### Coverage notes
 
-- **Credential isolation is by provisioning, not by the filesystem.** The
-  investigation gets its own managed home and its own credential selection,
-  and inherits none of the stalled session's credential environment. It does
-  **not** have the stalled session's credential files hidden from it: the
-  direct launchers expose no path-hiding flag, and a static-mode sandbox seals
-  the tree read-only rather than removing it. "None of that session's
-  credentials" therefore holds for what the investigating agent is _given_ and
-  not for what a determined one could read off disk. Closing that needs a
-  launcher flag for the sandbox's existing blacklist, which is its own change.
 - The investigation tests run on **Linux and macOS**. Measured on `m4`
   (macOS 25.5.0, arm64) at 2026-11-02, every count equal to the Linux one:
   `ah-tui` `silence_investigation.rs` 18 passed (its two `#[cfg(unix)]`
@@ -695,10 +697,11 @@ record` supervises Codex directly — the `rewriting` and
     retryable error with `Retry-After`, and Codex's own retries complete the
     turn that the same overloads end without the proxy.
   - Each non-transient class reaches Codex unchanged and is never retried.
-- **Silence classification**: scenario sessions end in each of the four
+- **Silence classification**: scenario sessions end in each of the five
   classes with a short threshold, and each produces exactly one incident with
   the right class. An attended session whose human types after `turn_ended`
-  produces none.
+  produces none, and neither does an attended session nobody has typed into
+  before its first request.
 - **Investigation**: a scripted investigator stands in for the real agent. The
   tests prove that launch, the read-only boundary (an attempt to send input to
   the stalled session is refused), verdict recording, issue filing into a

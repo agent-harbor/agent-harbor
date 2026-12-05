@@ -39,13 +39,20 @@ every launch in remote mode reads it from there:
 - A launch that finds no token registers the device itself, with the same
   request and into the same store, so a device that never ran `register`
   still ends up with exactly one token. A token the store records as expired
-  (or within five minutes of expiry) is renewed the same way.
+  (or within five minutes of expiry) is renewed: the launch asks the server
+  to renew that token, naming it, and the server issues its successor only
+  when that token was not revoked. A renewal of a revoked token is refused
+  (`403` `llm_proxy_device_token_revoked`) and handled as a refused token
+  below, so a revocation holds whether the launch presents the token to the
+  proxy or tries to renew it first.
 - A token the proxy refuses (revoked with `ah servers proxy tokens revoke`, or
-  expired early on the server) fails the launch with a diagnostic that names
-  the token id and `ah servers proxy register`. It is **not** replaced
-  automatically: an automatic replacement would make revoking a token
-  meaningless, because the next launch would mint a new one over the same
-  user session. The refused token stays in the store, so every later launch
+  expired early on the server), or whose renewal the server refuses, fails the
+  launch with a diagnostic that names the token id and
+  `ah servers proxy register`. It is **not** replaced automatically: an
+  automatic replacement would make revoking a token meaningless, because the
+  next launch would mint a new one over the same user session. The store
+  records the refusal with the token, and no later launch renews or replaces
+  a token recorded as refused, whatever its expiry, so every later launch
   fails the same way until the operator registers again (or, for a revoked
   device, until the device is allowed again and registered).
 - `register` replaces the stored token and revokes the token it replaces, so
@@ -94,7 +101,7 @@ a LAN name, an overlay name, an address), and its CA permits all of them. A
 device accepts the CA when, beyond the fingerprint check:
 
 - it is a CA with a critical name-constraints extension that permits at least
-  one DNS subtree and no subtree of another kind;
+  one DNS subtree and no subtree of a kind other than DNS and iPAddress;
 - the host of the configured proxy URL is permitted: a DNS host equal to (or
   under) a permitted DNS subtree, an IP host as a single-address permitted
   iPAddress subtree;
@@ -113,7 +120,10 @@ device accepts the CA when, beyond the fingerprint check:
 
 _Rationale._ The name constraint protects devices against a **leaked CA
 key**: whoever holds it can impersonate exactly the permitted names to the
-agents that trust the CA. The proxy's own public names are names of the
+agents that trust the CA. It does so only where the agent's verifier applies
+a trust anchor's name constraints, which RFC 5280 leaves optional, so every
+verifier an agent checks the CA with is held to it by the out-of-scope test
+([Remote-LLM-Proxy.md § Key Integration Tests](Remote-LLM-Proxy.md#key-integration-tests)). The proxy's own public names are names of the
 proxy, which a leaked key can already impersonate under the URL host; adding
 the proxy's other names adds no host outside the operator's own service. The
 names a device accepts are the ones the server reports for the proxy (and
@@ -299,8 +309,8 @@ verification.
   with no dialog, and reports a build that may not (Q108).
 - **The local proxy.** On macOS, when the device CA exists, `ah` reads its
   key with the Keychain's dialogs off (a launch shows no prompt) and passes
-  `--device-ca-dir` with `--device-ca-key-fifo`, a pre-filled pipe that
-  carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
+  `--device-ca-dir` with `--device-ca-key-fd`, an inherited pre-filled pipe
+  that carries the key to `raw-tls-mitm-launch` (Q108). The proxy signs with the
   device CA when it permits every routed host, and otherwise warns, names
   the repair command and uses a per-session CA. When the key cannot be
   read, `ah` refuses the launch of an agent that verifies only against the
@@ -1229,56 +1239,49 @@ a Mac that runs the signed copy.** What changes:
 
 - **One reader: `ah`.** `ah` reads the device CA's key, with the dialogs
   off, and hands it to `llm-api-proxy raw-tls-mitm-launch` on a pre-filled
-  named pipe in the launch's output directory (`--device-ca-key-fifo`, the
-  mechanism of the relay's device token,
-  `crates/llm-api-proxy/src/secret_fifo.rs`). The proxy no longer opens the
-  Keychain for it. One approval of the new `ah` is then enough, where
+  pipe the proxy inherits (`--device-ca-key-fd`). The proxy no longer opens
+  the Keychain for it. One approval of the new `ah` is then enough, where
   before the proxy could never be approved at all.
 
   _The hand-off and what it exposes._ The command line carries only the
-  pipe's path, never the key. `ah` creates a fresh `0700` directory in the
-  launch's output directory and the pipe (`0600`) inside, writes one JSON
-  line (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and
-  keeps its own descriptor open so the line stays in the kernel's pipe
-  buffer; nothing is written to disk. The proxy refuses a path that is not
-  a FIFO, a FIFO or directory not owned by its user or with any group or
-  other permission bit, and a FIFO replaced between the check and the
-  open; it opens it with `O_NOFOLLOW`, unlinks it and its directory at
-  once, and reads the line within 10 seconds. Any refusal is the launch's
-  refusal (exit status 78), so `--device-ca-key-fifo` given by hand with
-  another path does nothing else. Between `ah` creating the pipe and the
-  proxy opening it, **another process of the same user can open the pipe
-  by name and read the key first**; the proxy then finds no key and
-  refuses the launch. This is the exposure of the relay's credential pipe,
-  accepted for the same reason: a same-user process can already drive `ah`
-  itself and read the key through it (`specs/Credential-Threat-Model.md`
-  T4b). Other users cannot reach the pipe. The key buffers of the pipe's
-  reader and of `ah`'s copy of the CA are zeroed when dropped; transient
-  copies inside the JSON encoder and decoder are not, and the proxy keeps
-  the key in memory for its lifetime in any case.
+  pipe's path, never the key. `ah` creat _The hand-off._ RLP-AREQ3 rules out any path by which another process of
+  the user can obtain the key, so the key never travels on anything a name
+  can open. `ah` creates an anonymous pipe, writes one JSON line
+  (`{"sha256": …, "key_pem": …}`, at most 8000 bytes) into it, and starts
+  the proxy with the pipe's read end as an inherited descriptor, named on
+  the command line by its number only; it closes the read end in its own
+  process and keeps the write end open until the proxy has read the line,
+  so the line stays in the kernel's pipe buffer and nothing is written to
+  disk. No other process holds the read end or can open it, so the key
+  reaches only the process `ah` started. The proxy refuses a descriptor
+  that is not a pipe, reads the line within 10 seconds and closes it; any
+  refusal is the launch's refusal (exit status 78). The key buffers of the
+  pipe's reader and of `ah`'s copy of the CA are zeroed when dropped;
+  transient copies inside the JSON encoder and decoder are not, and the
+  proxy keeps the key in memory for its lifetime in any case.
 
-- **Fail fast where it matters, say so everywhere.** When the device CA
-  exists but cannot be loaded (its key is refused without a dialog, is
-  missing, or the directory is inconsistent), `ah` decides before the agent
-  is prepared, in well under a second where the store answers at once and
-  within the 10-second bound of a non-interactive keystore call otherwise:
-  - an agent that verifies only against the system trust settings (`agy`)
-    is refused, before it starts: a per-session CA cannot serve it, and it
-    would only fail after it started;
-  - any other agent runs with a per-session CA, which it trusts through
-    its process environment, and `ah` says so on standard error.
+s refused without a dialog, is
+missing, or the directory is inconsistent), `ah` decides before the agent
+is prepared, in well under a second where the store answers at once and
+within the 10-second bound of a non-interactive keystore call otherwise:
 
-  Both messages name the cause and the fix: run `ah health fix-proxy-trust`
-  in a terminal at the Mac's screen (or over Screen Sharing; an SSH session
-  cannot answer the Keychain's dialog) and choose "Always Allow". Refusing
-  every agent was rejected: a fleet Mac would then run nothing after each
-  upgrade until someone came to its screen, although every agent but `agy`
-  works with a per-session CA. The proxy refuses a launch (exit status 78,
-  on standard error, before the agent starts) whose handed-over key does
-  not arrive or does not load; started without one (an `ah` from before
-  this decision) it reads the key itself and falls back to a per-session CA
-  as before. A device CA that does not permit every routed host still gives
-  way to a per-session CA, with a warning.
+- an agent that verifies only against the system trust settings (`agy`)
+  is refused, before it starts: a per-session CA cannot serve it, and it
+  would only fail after it started;
+- any other agent runs with a per-session CA, which it trusts through
+  its process environment, and `ah` says so on standard error.
+
+Both messages name the cause and the fix: run `ah health fix-proxy-trust`
+in a terminal at the Mac's screen (or over Screen Sharing; an SSH session
+cannot answer the Keychain's dialog) and choose "Always Allow". Refusing
+every agent was rejected: a fleet Mac would then run nothing after each
+upgrade until someone came to its screen, although every agent but `agy`
+works with a per-session CA. The proxy refuses a launch (exit status 78,
+on standard error, before the agent starts) whose handed-over key does
+not arrive or does not load; started without one (an `ah` from before
+this decision) it reads the key itself and falls back to a per-session CA
+as before. A device CA that does not permit every routed host still gives
+way to a per-session CA, with a warning.
 
 - **`ah health`** keeps its access-list check, and also reads the device
   CA's key as a launch does (no dialog) when the store binds items to
@@ -1339,7 +1342,7 @@ the current build:
    password); choose "Always Allow". The command must exit `0`.
 6. Repeat step 3 for `claude`, `codex`, `grok` and `opencode`: no notice,
    no dialog; `ps` during a run shows `raw-tls-mitm-launch --device-ca-dir
-… --device-ca-key-fifo …`. `agy` is expected to get past the refusal and
+… --device-ca-key-fd …`. `agy` is expected to get past the refusal and
    then fail against the per-session CA (see "Known limits").
 7. Repeat step 1: the `partition_id` entry must now name the new `ah`'s
    cdhash (`codesign -dvvv "$(readlink -f "$(command -v ah)")"`, the
@@ -1747,8 +1750,8 @@ the last, lowest-priority entry — it is never implicit.
 [§ CA trust and key custody](#-ca-trust-and-key-custody) already describes,
 unchanged: [`remote::state::CaStateDir`] generates, loads, checks and
 rotates it exactly as the fleet or device CA, through the same `CaKeyStore`
-trait (the OS secret store, the systemd credential, or the key-file
-fallback), keyed by its own SHA-256 fingerprint like any other CA under
+trait (the OS secret store or the key-file fallback; the systemd credential
+is the fleet CA's alone, Q62), keyed by its own SHA-256 fingerprint like any other CA under
 service `agent-harbor.llm-proxy-ca` — there is no second, parallel secret
 scheme. The one addition is
 [`CaStateDir::with_scoped_hosts`](../crates/llm-api-proxy/src/remote/state.rs):

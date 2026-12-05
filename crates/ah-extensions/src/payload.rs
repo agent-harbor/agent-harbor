@@ -19,7 +19,7 @@ use ah_config_types::extensions::{
     EXTENSION_MANIFEST_FILENAME, LEGACY_EXTRA_MANIFEST_FILENAME, select_manifest_filename,
 };
 
-use crate::schema::{Extra, ExtraManifest};
+use crate::schema::{Extension, ExtensionManifest};
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -149,9 +149,9 @@ fn check_metadata(metadata: &cap_std::fs::Metadata, directory: bool) -> Result<(
 
 pub(crate) fn open_root(path: &Path) -> Result<Dir> {
     let root = Dir::open_ambient_dir(path, cap_std::ambient_authority())
-        .with_context(|| format!("open Extra root {}", path.display()))?;
+        .with_context(|| format!("open Extension root {}", path.display()))?;
     check_metadata(
-        &root.dir_metadata().context("inspect Extra root handle")?,
+        &root.dir_metadata().context("inspect Extension root handle")?,
         true,
     )?;
     Ok(root)
@@ -211,7 +211,7 @@ pub(crate) fn manifest_filename(root: &Dir) -> Result<Option<&'static str>> {
     let canonical = present(EXTENSION_MANIFEST_FILENAME)?;
     let legacy = present(LEGACY_EXTRA_MANIFEST_FILENAME)?;
     select_manifest_filename(canonical, legacy)
-        .map_err(|ambiguous| crate::ExtraError::Validation(ambiguous.to_string()).into())
+        .map_err(|ambiguous| crate::ExtensionError::Validation(ambiguous.to_string()).into())
 }
 
 /// Read from a held regular-file handle. The bounded read also detects growth
@@ -228,7 +228,7 @@ struct CapturedFile {
 fn read_captured_file(root: &Dir, path: &str, limit: u64) -> Result<CapturedFile> {
     read_file_inner(root, path, limit).map_err(|error| {
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            crate::ExtraError::MissingPayload {
+            crate::ExtensionError::MissingPayload {
                 path: path.into(),
                 source: std::io::Error::new(io.kind(), format!("{error:#}")),
             }
@@ -357,7 +357,7 @@ fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Res
 
 #[derive(Clone)]
 pub(crate) struct PayloadSnapshot {
-    extra: Extra,
+    extra: Extension,
     /// The manifest filename the source tree used. [`Self::materialize`]
     /// writes the manifest back under the same name, so a capture/materialize
     /// round trip (publish, verified fetch, install) never renames it. The
@@ -445,7 +445,7 @@ impl PayloadSnapshot {
     pub(crate) fn capture(path: &Path) -> Result<Self> {
         let root = open_root(path).map_err(|error| {
             if let Some(io) = error.downcast_ref::<std::io::Error>() {
-                crate::ExtraError::Io {
+                crate::ExtensionError::Io {
                     path: path.join(EXTENSION_MANIFEST_FILENAME),
                     source: std::io::Error::new(io.kind(), format!("{error:#}")),
                 }
@@ -463,16 +463,17 @@ impl PayloadSnapshot {
         let manifest_filename = manifest_filename(root)?.unwrap_or(EXTENSION_MANIFEST_FILENAME);
         let manifest_bytes =
             read_file(root, manifest_filename, MAX_MANIFEST_BYTES).map_err(|error| {
-                match error.downcast::<crate::ExtraError>() {
-                    Ok(crate::ExtraError::MissingPayload { path, source }) => {
-                        crate::ExtraError::Io { path, source }.into()
+                match error.downcast::<crate::ExtensionError>() {
+                    Ok(crate::ExtensionError::MissingPayload { path, source }) => {
+                        crate::ExtensionError::Io { path, source }.into()
                     }
                     Ok(other) => other.into(),
                     Err(error) => error,
                 }
             })?;
         let raw = String::from_utf8(manifest_bytes)?;
-        let manifest: ExtraManifest = toml::from_str(&raw).map_err(crate::ExtraError::Parse)?;
+        let manifest: ExtensionManifest =
+            toml::from_str(&raw).map_err(crate::ExtensionError::Parse)?;
         manifest.validate()?;
         let mut capture = Capture::default();
         let mut declarations: Vec<&str> = manifest.skills.iter().map(|s| s.path.as_str()).collect();
@@ -526,13 +527,13 @@ impl PayloadSnapshot {
             if let Some(path) = fragment.payload_path() {
                 capture.file(root, path)?;
                 let text = std::str::from_utf8(&capture.files[path]).map_err(|_| {
-                    crate::ExtraError::Validation(format!(
+                    crate::ExtensionError::Validation(format!(
                         "extra '{}': prompt fragment '{}' file '{path}' is not UTF-8 text",
                         manifest.name, fragment.id
                     ))
                 })?;
                 if text.contains(crate::schema::AH_LIB_INCLUDE_MARKER) {
-                    return Err(crate::ExtraError::Validation(format!(
+                    return Err(crate::ExtensionError::Validation(format!(
                         "extra '{}': prompt fragment '{}' file '{path}' contains an \
                          `<!-- ah-lib:include … -->` marker; include markers are an ah-lib \
                          prompt-asset mechanism and are not expanded in fragment text",
@@ -570,12 +571,13 @@ impl PayloadSnapshot {
             }
         }
         let mut ui_plugin_intents = std::collections::BTreeMap::new();
+        let mut ui_plugin_ids = std::collections::BTreeMap::<String, String>::new();
         for plugin in &manifest.ui_plugins {
             let (parent, name) = parent_dir(root, &plugin.path, false)?;
             capture.tree(&child_dir(&parent, &name)?, &plugin.path)?;
             let manifest_path = format!("{}/ah-plugin.json", plugin.path);
             let bytes = capture.files.get(&manifest_path).ok_or_else(|| {
-                crate::ExtraError::MissingPayload {
+                crate::ExtensionError::MissingPayload {
                     path: manifest_path.clone().into(),
                     source: std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -590,14 +592,26 @@ impl PayloadSnapshot {
                         plugin.path
                     )
                 })?;
-            ensure!(
-                plugin_manifest
-                    .get("id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| !s.is_empty()),
-                "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
-                plugin.path
-            );
+            let plugin_id = plugin_manifest
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ui_plugin '{}' ah-plugin.json is missing a string 'id'",
+                        plugin.path
+                    )
+                })?;
+            // The plugin host runs a plugin under its manifest id, so two UI
+            // plugins of one Extension sharing an id could not both run, and
+            // a grant could not say which one it meant.
+            if let Some((other, _)) = ui_plugin_ids.iter().find(|(_, id)| *id == plugin_id) {
+                bail!(
+                    "ui_plugins '{other}' and '{}' both declare ah-plugin.json id '{plugin_id}'",
+                    plugin.path
+                );
+            }
+            ui_plugin_ids.insert(plugin.path.clone(), plugin_id.to_string());
             // Its intent-form requests (`specs/Intents.md` § Capabilities):
             // captured from these bytes, never reopened from disk, and an
             // unknown form or scope fails the install here.
@@ -716,12 +730,13 @@ impl PayloadSnapshot {
             capture.executables.clear();
         }
         Ok(Self {
-            extra: Extra::from_captured(
+            extra: Extension::from_captured(
                 manifest,
                 raw,
                 address,
                 active_proxy_inspection,
                 ui_plugin_intents,
+                ui_plugin_ids,
             ),
             manifest_filename,
             files: capture.files,
@@ -731,7 +746,7 @@ impl PayloadSnapshot {
         })
     }
 
-    pub(crate) fn extra(&self) -> &Extra {
+    pub(crate) fn extra(&self) -> &Extension {
         &self.extra
     }
 

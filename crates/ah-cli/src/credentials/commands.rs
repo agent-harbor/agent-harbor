@@ -514,6 +514,11 @@ pub enum CredentialCommands {
     },
     /// Lock the vault session (zeroize the cached UMK + keys) (M5).
     Lock,
+    /// The vault passphrase of this device (CRED-AREQ12).
+    Passphrase {
+        #[command(subcommand)]
+        command: PassphraseCommands,
+    },
     /// Zero-knowledge account recovery: Emergency Kit, Shamir social-recovery
     /// shards, and opt-in organizational escrow (M11). Every path is another
     /// parallel wrapping of the UMK — the server never decrypts.
@@ -631,6 +636,16 @@ pub enum CredentialCommands {
         /// adopted, and only its objects are uploaded. Repeatable.
         #[arg(long, value_name = "ACCOUNT")]
         account: Vec<String>,
+        /// Seal a credential of this kind from standard input, then push. For
+        /// `aws-provisioner`: `--account <label>` names the vault credential
+        /// and `--from-stdin` is required; stdin carries one JSON document
+        /// (see `specs/Cloud-VM-AWS-Account-Contract.md`, Credential
+        /// details). The secret is never read from a file or an argument.
+        #[arg(long, value_enum, requires = "from_stdin")]
+        kind: Option<crate::credentials::aws_provisioner_cmd::PushKind>,
+        /// Read the credential's JSON document from standard input.
+        #[arg(long, requires = "kind")]
+        from_stdin: bool,
     },
     /// Pull sealed objects from a server into the local vault — the
     /// discoverable one-command form of `sync --pull` — and add the pulled
@@ -654,6 +669,12 @@ pub enum CredentialCommands {
     /// `SecretTier::TwoFactor` and synced fleet-wide. Never prints a seed/code.
     #[command(name = "2fa", subcommand)]
     Twofa(TwofaCommands),
+    /// The `aws-provisioner` vault credential (an IAM user's access key or a
+    /// Roles Anywhere certificate) from which launches mint short-lived AWS
+    /// sessions: `add`, `show` and `rotate`. `push` and `pull` sync it like any
+    /// sealed vault object. See `specs/Cloud-VM-AWS-Account-Contract.md`.
+    #[command(name = "aws", subcommand)]
+    Aws(crate::credentials::aws_provisioner_cmd::AwsCommands),
     /// Login mailboxes for forwarded provider login mail (Inbound Email M3B):
     /// `setup --mode manual`, `status`, `rotate`, `revoke` and `receive`.
     /// See `specs/Email-Login-Link-Forwarding.md`.
@@ -1064,6 +1085,40 @@ pub enum UnlockMethodCommands {
         /// Vault passphrase to unlock for the re-wrap.
         #[arg(long)]
         passphrase: Option<String>,
+    },
+}
+
+/// `ah credentials passphrase …` — the vault passphrase of this device
+/// (CRED-AREQ12, `specs/CLI/credentials.md` § ah credentials passphrase change).
+#[derive(Debug, Clone, Subcommand)]
+pub enum PassphraseCommands {
+    /// Change the passphrase that protects this device's copy of the vault.
+    ///
+    /// Re-wraps everything on this store the current passphrase protects (the
+    /// vault key, this device's keys, the 2FA factors and the credentials
+    /// encrypted under it) under the new one, all or nothing. The vault's
+    /// contents, its other unlock methods, the server and the other devices
+    /// are not changed. The new passphrase is typed twice without echo, or
+    /// read from a file or stdin; never from an argument. Never writes a
+    /// passphrase source: one that supplied the current passphrase is
+    /// reported as stale.
+    Change {
+        /// The current passphrase (step 1 of the VAULT UNLOCK ORDER; else
+        /// AH_VAULT_PASSPHRASE, AH_VAULT_PASSPHRASE_FILE, the systemd
+        /// credential, the default file without AH_HOME, then the prompt).
+        #[arg(long)]
+        passphrase: Option<String>,
+        /// Read the new passphrase from this file (trailing line terminators
+        /// removed).
+        #[arg(long, value_name = "PATH", conflicts_with = "new_passphrase_stdin")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Read the new passphrase from the first line of stdin (refused on a
+        /// terminal).
+        #[arg(long)]
+        new_passphrase_stdin: bool,
+        /// Print the report as JSON (also accepted before the subcommand).
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1932,7 +1987,21 @@ impl CredentialsArgs {
                 dry_run,
                 include_rotating,
                 account,
+                kind,
+                from_stdin,
             } => {
+                if let (Some(kind), true) = (kind, from_stdin) {
+                    // Seal the credential from stdin first (nothing is sealed
+                    // by a dry run), then push as usual.
+                    crate::credentials::aws_provisioner_cmd::seal_for_push(
+                        &credentials_config,
+                        kind,
+                        &account,
+                        passphrase.clone(),
+                        dry_run,
+                        self.json,
+                    )?;
+                }
                 crate::credentials::sync::run_sync_command(
                     config,
                     &credentials_config,
@@ -1945,7 +2014,9 @@ impl CredentialsArgs {
                         passphrase,
                         json: self.json,
                         include_rotating,
-                        accounts: account,
+                        // With `--kind` the `--account` is the new credential's
+                        // vault label, not a registry account to filter on.
+                        accounts: if kind.is_some() { Vec::new() } else { account },
                     },
                 )
                 .await
@@ -1991,6 +2062,25 @@ impl CredentialsArgs {
                 self.json,
             ),
             CredentialCommands::Lock => run_lock_command(&credentials_config, self.json),
+            CredentialCommands::Passphrase {
+                command:
+                    PassphraseCommands::Change {
+                        passphrase,
+                        new_passphrase_file,
+                        new_passphrase_stdin,
+                        json,
+                    },
+            } => {
+                use crate::credentials::passphrase_change::{
+                    NewPassphraseFrom, run_passphrase_change,
+                };
+                let new_from = match (new_passphrase_file, new_passphrase_stdin) {
+                    (Some(path), _) => NewPassphraseFrom::File(path),
+                    (None, true) => NewPassphraseFrom::Stdin,
+                    (None, false) => NewPassphraseFrom::Prompt,
+                };
+                run_passphrase_change(&credentials_config, passphrase, new_from, self.json || json)
+            }
             CredentialCommands::Recovery { command } => {
                 run_recovery_command(&credentials_config, command, self.json)
             }
@@ -2024,6 +2114,14 @@ impl CredentialsArgs {
             }
             CredentialCommands::Twofa(command) => {
                 run_twofa_command(&credentials_config, command, self.json).await
+            }
+            CredentialCommands::Aws(command) => {
+                crate::credentials::aws_provisioner_cmd::run(
+                    &credentials_config,
+                    command,
+                    self.json,
+                )
+                .await
             }
         }
     }
@@ -4106,6 +4204,9 @@ async fn import_account(
     // Store in registry
     registry.add_account(account.clone()).await?;
     registry.save().await?;
+    // The name is stored again: a removal of it recorded while the vault was
+    // locked must not be sealed over the imported account.
+    vault_bridge::drop_pending_removal(config, &account.name, &account.agent)?;
 
     // Write credential file
     let kdf = if encrypted {

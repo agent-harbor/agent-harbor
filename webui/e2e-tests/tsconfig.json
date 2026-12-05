@@ -25,6 +25,8 @@
     "shf-m15/**/*",
     "webui-term/**/*",
     "sign-in/**/*",
+    "phone-pwa/**/*",
+    "voice-calls/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

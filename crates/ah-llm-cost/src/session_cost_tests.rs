@@ -403,7 +403,8 @@ fn a_session_with_a_clear_and_a_resume_has_one_monotone_total() {
         cost.total(CostChoice::Real),
         CostFigure {
             usd: cost.total(CostChoice::ApiEquivalent).usd,
-            approximate: false
+            approximate: false,
+            plan_estimate: false
         }
     );
     // Every role is counted.
@@ -476,7 +477,8 @@ fn subscription_requests_make_the_real_figure_approximate() {
         cost.total(CostChoice::Real),
         CostFigure {
             usd: 4.0 + 20.0,
-            approximate: true
+            approximate: true,
+            plan_estimate: false
         }
     );
     assert!(!cost.total(CostChoice::ApiEquivalent).approximate);
@@ -487,6 +489,7 @@ fn subscription_requests_make_the_real_figure_approximate() {
             api_equivalent: 10.0,
             real: 10.0,
             without_real: 0,
+            with_plan_estimate: 0,
             requests: 3,
         },
         sessions: 1,
@@ -497,9 +500,185 @@ fn subscription_requests_make_the_real_figure_approximate() {
         lineage,
         Some(CostFigure {
             usd: 34.0,
-            approximate: false
+            approximate: false,
+            plan_estimate: false
         })
     );
+}
+
+// --- Plan cost from the account's estimate (operator decision, 2026-11-23) ----
+
+/// A subscription request of `account` on `model`: `output` output tokens,
+/// served with a Claude plan's window headers.
+fn plan_request(id: &str, account: &str, model: &str, output: u64, fast: bool) -> UsageRecord {
+    let mut usage = tokens_usage([0, 0, 0, 0, output]);
+    if fast {
+        usage["speed"] = json!("fast");
+    }
+    let mut record = anthropic(id, RequestRole::Main, model, usage, (0, 2_000));
+    record.account = Some(account.to_string());
+    record.window_headers = Some(
+        [(
+            "anthropic-ratelimit-unified-7d-utilization".to_string(),
+            json!("0.2"),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    record
+}
+
+/// Claude Max's weekly prior as the listing serves it: K = 775, its 90%
+/// interval, $100 a month over 4.35 weeks.
+fn max_prior() -> PlanEstimate {
+    PlanEstimate {
+        plan: "claude-max".to_string(),
+        window: "weekly".to_string(),
+        k_usd: 775.0,
+        k_interval_90_usd: (520.0, 1316.0),
+        price_per_window_usd: 100.0 / (30.45 / 7.0),
+        state: EstimateState::Prior,
+        unrescaled: true,
+        assumed_tier: false,
+    }
+}
+
+fn estimates_for(account: &str, class: &str, mode: &str, estimate: PlanEstimate) -> PlanEstimates {
+    let mut plans = PlanEstimates::default();
+    plans.insert(
+        PlanSeries {
+            account: account.to_string(),
+            class: class.to_string(),
+            mode: mode.to_string(),
+        },
+        estimate,
+    );
+    plans
+}
+
+/// A subscription request on a priced plan has its plan cost as its real
+/// cost, an estimate (`≈`); the real cost is its share of the window times
+/// the price per window, computed here from the published figures.
+#[test]
+fn a_priced_plan_request_costs_its_share_of_the_window_and_is_marked_an_estimate() {
+    // 1 MTok of Opus 5.5 output: $20 API-equivalent.
+    let record = plan_request("p1", "claude:work", "claude-opus-5-5", 1_000_000, false);
+    let plans = estimates_for("claude:work", "opus", "standard", max_prior());
+    let cost = request_cost_with_plan(&record, &table(), &plans);
+    let per_window = 100.0 / (30.45 / 7.0);
+    assert!(close(cost.api_equivalent.unwrap(), 20.0));
+    assert!(close(cost.real.unwrap(), 20.0 / 775.0 * per_window));
+    assert_eq!(cost.basis, RealCostBasis::PlanEstimate);
+    let plan = cost.plan.as_ref().expect("the estimate is kept");
+    assert!(close(plan.real_interval.0, 20.0 / 1316.0 * per_window));
+    assert!(close(plan.real_interval.1, 20.0 / 520.0 * per_window));
+
+    let mut ledger = UsageLedger::new();
+    ledger.ingest(record);
+    let session = SessionCost::from_ledger_with_plans(&ledger, &table(), &plans);
+    let real = session.total(CostChoice::Real);
+    assert_eq!(real.mark(), CostMark::PlanEstimate);
+    assert_eq!(real.mark().text(), "\u{2248}");
+    assert_eq!(
+        session.total(CostChoice::ApiEquivalent).mark(),
+        CostMark::None
+    );
+    assert_eq!(session.by_basis()[&RealCostBasis::PlanEstimate], 1);
+    let (low, high) = session.real_interval().expect("an interval");
+    assert!(close(low, plan.real_interval.0) && close(high, plan.real_interval.1));
+    let group = &session.by_plan()[&plan.series];
+    assert_eq!(
+        (group.requests, group.estimate.state),
+        (1, EstimateState::Prior)
+    );
+    // The same ledger without estimates keeps the M5 behaviour: `~`.
+    let without = SessionCost::from_ledger(&ledger, &table());
+    assert_eq!(
+        without.total(CostChoice::Real).mark(),
+        CostMark::Approximate
+    );
+    assert!(without.real_interval().is_none());
+}
+
+/// `~` stays for a request with no plan cost: an account with no priced
+/// plan, a class or mode with no estimate, and it wins over `≈` in a figure
+/// that has both.
+#[test]
+fn an_unpriced_plan_request_keeps_the_api_equivalent_in_its_place() {
+    let plans = estimates_for("claude:work", "opus", "standard", max_prior());
+    let other_account = plan_request("u1", "claude:team", "claude-opus-5-5", 1_000_000, false);
+    let fast = plan_request("u2", "claude:work", "claude-opus-5-5", 1_000_000, true);
+    let haiku = plan_request("u3", "claude:work", "claude-haiku-4-5", 1_000_000, false);
+    for record in [&other_account, &fast, &haiku] {
+        let cost = request_cost_with_plan(record, &table(), &plans);
+        assert_eq!(
+            cost.basis,
+            RealCostBasis::PlanWithoutEstimate,
+            "{}",
+            record.request_id
+        );
+        assert_eq!(cost.real, None);
+        assert!(cost.plan.is_none());
+    }
+    let mut ledger = UsageLedger::new();
+    ledger.ingest(plan_request(
+        "p1",
+        "claude:work",
+        "claude-opus-5-5",
+        1_000_000,
+        false,
+    ));
+    ledger.ingest(other_account);
+    let session = SessionCost::from_ledger_with_plans(&ledger, &table(), &plans);
+    let real = session.total(CostChoice::Real);
+    assert!(real.approximate && real.plan_estimate);
+    assert_eq!(real.mark(), CostMark::Approximate);
+    assert_eq!(real.mark().text(), "~");
+    assert_eq!(
+        session.by_account()["claude:team"].figure(CostChoice::Real).mark(),
+        CostMark::Approximate
+    );
+    assert_eq!(
+        session.by_account()["claude:work"].figure(CostChoice::Real).mark(),
+        CostMark::PlanEstimate
+    );
+}
+
+/// An API-key request is never re-priced by an estimate, and a record that
+/// names its account by a registry name finds the estimate through its
+/// alias; a name two accounts share finds neither.
+#[test]
+fn estimates_price_only_subscription_requests_and_follow_aliases() {
+    let mut plans = estimates_for("claude:work", "opus", "standard", max_prior());
+    let mut api_key = simple("claude-opus-5-5", tokens_usage([0, 0, 0, 0, 1_000_000]));
+    api_key.account = Some("claude:work".to_string());
+    let cost = request_cost_with_plan(&api_key, &table(), &plans);
+    assert_eq!((cost.basis, cost.real), (RealCostBasis::ApiKey, Some(20.0)));
+
+    let by_name = plan_request("n1", "work", "claude-opus-5-5", 1_000_000, false);
+    assert!(request_cost_with_plan(&by_name, &table(), &plans).plan.is_none());
+    plans.alias("work", "claude:work");
+    assert_eq!(
+        request_cost_with_plan(&by_name, &table(), &plans).basis,
+        RealCostBasis::PlanEstimate
+    );
+    plans.alias("work", "codex:work");
+    assert!(request_cost_with_plan(&by_name, &table(), &plans).plan.is_none());
+}
+
+/// The popup's words for the three states, and the listing's spelling.
+#[test]
+fn estimate_states_have_the_listings_spelling_and_the_popups_words() {
+    for (state, listed, word) in [
+        (EstimateState::Prior, "prior", "assumed"),
+        (EstimateState::Blended, "blended", "blended"),
+        (EstimateState::Measured, "measured", "measured"),
+    ] {
+        assert_eq!(state.as_str(), listed);
+        assert_eq!(EstimateState::parse(listed), Some(state));
+        assert_eq!(state.popup_word(), word);
+    }
+    assert_eq!(EstimateState::parse("assumed"), None);
 }
 
 // --- LRC-AREQ2 "Spending rate" ------------------------------------------------

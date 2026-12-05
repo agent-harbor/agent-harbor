@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT,
-    MONITOR_PRESENCE_TTL, MONITOR_READER, MonitorPresence,
+    MONITOR_PRESENCE_TTL, MONITOR_READER, MonitorObservation, MonitorPresence, PresenceRecord,
 };
 use chrono::Utc;
 use support::{QueueHarness, TestLog, event, kind};
@@ -163,5 +163,65 @@ async fn the_read_only_presence_never_creates_or_writes_the_database() {
     assert!(
         reader.heartbeat(ORG, SESSION, 0, Utc::now()).await.is_err(),
         "read-only"
+    );
+}
+
+/// `observe` tells the proxy's re-arm (`specs/Agent-Notification-Channel.md`
+/// § "Keeping the monitor armed") apart the three presence states — no
+/// record, a fresh one, and a stale one naming the dead monitor's last
+/// heartbeat — and how far the session's monitors delivered
+/// (`monitor-delivered`), which survives a withdrawal.
+#[tokio::test]
+async fn observe_reports_absent_fresh_and_stale_presence_and_the_delivered_position() {
+    let _log = TestLog::new("monitor-presence-observe");
+    let harness = QueueHarness::default_deny().await;
+    let writer = MonitorPresence::new(harness.store.pool().clone());
+    let reader = MonitorPresence::open_read_only(&harness.database_path())
+        .await
+        .expect("open the presence read-only, as the proxy does");
+    let observe = || async { reader.observe(ORG, SESSION, Utc::now()).await.expect("observe") };
+
+    assert_eq!(
+        observe().await,
+        MonitorObservation {
+            presence: PresenceRecord::Absent,
+            delivered: 0
+        }
+    );
+    writer
+        .heartbeat(ORG, SESSION, 41, ago(Duration::from_secs(1)))
+        .await
+        .expect("heartbeat");
+    assert_eq!(
+        observe().await,
+        MonitorObservation {
+            presence: PresenceRecord::Fresh,
+            delivered: 41
+        }
+    );
+    let dead_at = ago(MONITOR_PRESENCE_TTL + Duration::from_secs(5));
+    writer.heartbeat(ORG, SESSION, 41, dead_at).await.expect("heartbeat");
+    assert_eq!(
+        observe().await,
+        MonitorObservation {
+            presence: PresenceRecord::Stale {
+                updated_at: dead_at.to_rfc3339()
+            },
+            delivered: 41
+        }
+    );
+    assert_eq!(
+        reader.observe(OTHER_ORG, SESSION, Utc::now()).await.expect("observe").presence,
+        PresenceRecord::Absent,
+        "another organization's session of the same id is not this one"
+    );
+    writer.withdraw(ORG, SESSION).await.expect("withdraw");
+    assert_eq!(
+        observe().await,
+        MonitorObservation {
+            presence: PresenceRecord::Absent,
+            delivered: 41
+        },
+        "a withdrawn monitor leaves no presence, and its deliveries stay recorded"
     );
 }

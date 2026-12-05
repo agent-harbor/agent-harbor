@@ -550,13 +550,54 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
-☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
+**Where the owner grant lives.** On a machine, the installer/owner grant is the
+machine owner's own configuration (the user scope); every other configuration
+layer either sets the administrator ceiling (the system scope and the database
+organization, team, workspace and repository scopes) or can approve nothing
+(repository files, the environment, flags). A server organization has no
+configuration layer of its own that may approve: every database scope is an
+administrator ceiling. Its owner grant therefore lives in the **organization's
+owner grants record**, one `extensions`-rooted document per organization in the
+server's database, holding the install record (`extensions.<name>.installed`,
+`.parts`) and the approvals (`extensions.<name>.grants`) of each Extension the
+organization installed. Only the server's install, approve and revoke routes
+write it, each authorized as an organization owner or operator; it is the owner
+layer the runtime grant broker reads for that organization. The organization's
+`extensions` configuration fragment stays the administrator ceiling over it.
+(Operator decision, 2026-11-27.)
+
+The install record also names each UI plugin it installed by its
+`ah-plugin.json` id (`extensions.<name>.installed.ui-plugins`, id → part id).
+That is the **link** from a plugin the plugin host runs to its installed
+Extension, its part and its publisher: a plugin whose id no installed
+Extension of the organization names has no link, and nothing it asks for is
+granted ([Intents](Intents.md) § Capabilities, "Whose grant"). The plugin host
+runs one plugin per id, so an install whose UI plugin's id another installed
+Extension already uses is refused.
+
+_Known limit (manager, 2026-11-27):_ on hosted PostgreSQL the owner grants
+record's table takes the forced tenant floor with no serving authority, like
+the other tables only a single-tenant server uses, because installing an
+Extension on a multi-tenant server is not offered yet. Until it is, a hosted
+organization has no owner layer, so none of its hosted plugins holds a grant
+(issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
+
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
+2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a
 part capability. A part capability is what the part may reach. A connector
 capability names the effect of one call and who may decide it, and comes from a
 closed registry the manifest cannot extend
 ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+A tool entry or rule names a top-level capability of that registry: a family
+capability for a read or local call, a write's named capability for a write.
+The server derives the connector and tool capabilities beneath it from the
+installed connector's name and tool names, so installing a connector adds
+those names but no family, class or bundle (revised 2026-11-27 to the
+operator's answer of that day, relayed by fm-mgr, and on 2026-11-28 to cover
+writes as well;
+[Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 The two are granted separately: a part capability at install, a connector
 capability to an org role or a session.
 
@@ -590,6 +631,13 @@ Constructing an authority does not authenticate an approver or verify a signed
 manifest. Typed part adapters, trusted configuration writes, persisted approval
 provenance, launch projection, and broker enforcement remain EX18 integration
 work; the compatibility `privileged` flag is not an input to this resolver.
+
+A gated executor (a connector that ships route, command or tool maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors))
+requests, besides the names above, `gate.operations`, whose scope is the
+canonical set of operations, tiers and capabilities its maps reach, so that a
+route moved to a more permissive tier changes the envelope that update
+authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
 
 ### Per-plugin update authorization
 
@@ -1161,12 +1209,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1181,6 +1229,22 @@ home) or for a role root keeps the native `.mcp.json` file. In the translator
 this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
+
+Beyond the four columns above (facets re-checked against the configuration
+survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
+Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
+take skills at `.agents/skills/<name>/SKILL.md`, the location each of them
+reads at both the project and the user scope, so the same path is right for a
+workspace root and for a delivery home. Gemini CLI's MCP servers reach it
+through its launcher's `settings.json` `mcpServers`, Amp's through
+`amp --mcp-config` and Muse's through `muse -c mcpServers.<name>=…`. Goose,
+Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
+host skills, but Agent Harbor writes none for them yet, so their skill facet is
+_unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
+the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
+MiniMax Code. The authoritative table is
+`AgentSoftware::extra_translation_capability` in `crates/ah-domain-types`,
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`.
 
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
@@ -1439,11 +1503,11 @@ written. An Extension with several packs needs each pack's approval; one
 request per pack.
 
 **Promotion to the organization's set.** The organization's set is the
-signed, versioned registry at `<workspace>/.ah/org/extras` that
-`ah extensions install --marketplace .ah/org/extras` already reads:
+signed, versioned registry at `<workspace>/.ah/org/extensions` that
+`ah extensions install --marketplace .ah/org/extensions` already reads:
 
 ```text
-.ah/org/extras/
+.ah/org/extensions/
 ├── publishers.toml                       # trust anchor (Registry)
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
@@ -1481,7 +1545,7 @@ history file held from the presence check to the history line, so two
 promotions of the same version racing each other write it once: the second
 finds the first one's artifact and adds no second record.
 
-`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extensions/publish`
 with `orgInternal`, which routes a site-pack Extension here) writes the set
 only when a person holding `org.change` approved each pack's exact version for
 that set: an approval request of step kind `site_pack_promotion`, category
@@ -1504,7 +1568,7 @@ person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
 
 **Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
---marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+--marketplace <REGISTRY>` (or `POST /api/v1/extensions/publish` with
 `marketplace`) sends an Extension outward only when both hold:
 
 1. each pack's exact version was **reviewed**: the set holds these bytes and
@@ -1544,7 +1608,7 @@ approval only adds the local decision; no second history line is written).
 
 **What the gates do not cover.** The gates are the paths Agent Harbor
 offers. `.ah/org/` is a directory in the organization's repository, so a
-commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+commit that writes `.ah/org/extensions` by hand, or an org sync pulling one, is an
 `org.change` edit governed by the review of that commit
 ([Organizational-Context → Gated org changes](Organizational-Context.md)),
 not by these approval requests; such a version has no line in
@@ -2127,6 +2191,17 @@ domain-fronting, a shared-CDN edge IP reused by an unintended origin (the
 shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
+
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
 
 ## Cross-References
 

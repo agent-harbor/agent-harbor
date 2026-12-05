@@ -15,7 +15,7 @@ the same refresher with Gemini CLI's client, the placeholder shape
 `gemini-google`, the token-info answer on `oauth2.googleapis.com`, checked
 against the real Gemini CLI 0.64.0 and 0.40.1.
 ☐ The replay of a request after a refreshed `401`
-([§ Serving without custody](#serving-without-custody), the *When.* item).
+([§ Serving without custody](#serving-without-custody), the _When._ item).
 
 **Problem.** agy (the AntiGravity CLI) signs in with a Google account. Its
 login carries a Google OAuth refresh token, so the proxy's rotating-credential
@@ -255,11 +255,11 @@ placeholder `StoredToken`:
   the managed home has meanwhile gained and never moving the login file or
   the markers.
 - **The OS keyring.** agy reads the OS keyring before its token file unless
-  a keyring-unavailable marker is less than an hour old, so the fresh
-  markers keep it on the placeholder (the existing rule of AntiGravity.md
-  § Known limitations applies: a session that outlives the marker's hour may
-  read a keyring login of the device's own, which the proxy then replaces on
-  every Cloud Code request).
+  a keyring-unavailable marker is less than an hour old. The launch keeps
+  the markers fresh for as long as the session runs
+  ([AntiGravity.md § Launching a stored account](3rd-Party-Agents/AntiGravity.md#launching-a-stored-account-ah-agy---account-name)),
+  so agy stays on the placeholder for the whole session and never reads a
+  keyring login of the device's own.
 - **agy never refreshes during a session.** agy refreshes only when its
   token's `expiry` has passed (observed with agy 1.4.5: a Cloud Code `401`
   answered to an unexpired token is reported as an error, not refreshed),

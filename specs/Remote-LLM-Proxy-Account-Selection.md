@@ -18,6 +18,9 @@ the portable policy and its enforcement, runtime switching and wait-out in
 and the roll-over past every limited account (Q94).
 ✓ A wait-out the agent's hold cannot serve switches to a permitted
 alternate, and every `429` passed on is counted by cause (Q114).
+☐ With no permitted alternate, the device's daemon parks the session
+until the reset on the proxy's `park` intent
+([issue](../issues/2026-11-30-rar-areq8s-park-until-reset-is-delivered-neither-in-remote-mode-nor-for-daemon-executed-tasks-while-its-sections-are-marked-implemented.org)).
 ✓ Account health (Q95): a `401` marks an account unhealthy only when it
 persists or a second channel confirms it; in `serve-remote` and in the
 device's local switcher ([§ Local mode](#local-mode)); the second channel itself is a
@@ -42,6 +45,7 @@ takes, besides `ah_session_id` and `agent`:
 | `account`                  | `--account`: an account of the proxy host's registry. Optional                                                                                                                                                                                                                                                 |
 | `associated_account`       | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint                                                                                                                                                                   |
 | `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
+| `forked_from`              | The parent's AH session id when the session is a fork child (a process fork, an in-place `--btw` fork, an ACP `session/fork`). Optional                                                                                                                                                                        |
 | `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
@@ -85,8 +89,8 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
 [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
 opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
-only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
-the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+with its listing only to an `entitlement_aware` device; what an older device receives is in
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement). A host that does not advertise the capability does not gate.
 
 ## Which account a session gets
 
@@ -122,7 +126,9 @@ In order; the first that applies wins:
    After it, for a request that names `continues_native_session`, **the
    proxy's conversation record** for `(agent, conversation id)`
    ([§ Affinity](#affinity), decision Q119), under the same conditions
-   (`native_session_affinity`).
+   (`native_session_affinity`). After that, for a request that names
+   `forked_from`, **the parent's affinity record** for `(agent, forked_from)`,
+   under the same conditions (`session_affinity`).
 3. **The device's `associated_account` hint**, under the same conditions.
 
    A hint of steps 2 and 3 starts a **new** session on its account, except
@@ -145,10 +151,17 @@ In order; the first that applies wins:
      policy (`filter_candidates_by_repo_policy`) and without the accounts
      the limit book holds as limited ([§ Telemetry](#telemetry-and-health));
    - each candidate's `concurrent_sessions` is its **live load**: the open
-     capture sessions of every device bound to it and used within the last
-     30 minutes, the session being opened excluded. Unnamed openings are
-     serialized from their selection to their issue, so concurrent openings
-     count each other and the cap holds under concurrency;
+     capture sessions of every device bound to it whose last inference
+     request is less than 3 hours old, or, with no inference request yet,
+     issued less than 30 minutes ago (proposed), the session being opened
+     excluded ([Credentials-Management.md `MAS-AREQ10`](Credentials-Management.md#added-requirement-live-load-counts-a-session-until-3-hours-after-its-last-inference-mas-areq10-statusapproved),
+     the operator's decision of 2026-12-01; until EWS14 ships, any request
+     within the last 30 minutes counts). Unnamed openings are
+     serialized from their selection to their issue, and every move of a
+     live session (a runtime switch's choice of alternate and its re-bind, a
+     lost-account move, an operator switch) takes the same turn, so
+     concurrent openings and moves count each other and neither the cap nor
+     the alternates' admission is overrun under concurrency;
    - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
      per-account cap `[credentials.selection] max-concurrent-per-account`
      of the proxy host's configuration (default 2, as locally), the
@@ -372,7 +385,11 @@ re-binds it. The binding is durable on the proxy host:
 - `capture-sessions/<id>/session.json` records the bound `account`, its
   `account_source` and the session's `llm_policy`, rewritten atomically on a
   switch, so a restarted proxy reloads the session on the same account under
-  the same policy.
+  the same policy. The AH-session affinity record below is the binding's
+  authority and `session.json` follows it: a switch writes the affinity
+  record first and `session.json` after, and a capture session reloaded
+  with a `session.json` account that differs from its affinity record's is
+  bound to the affinity record's account.
 - `session-affinity/<sha256("<agent>:<ah_session_id>")>.json` (`0600`)
   records the session's current account per AH session id, across capture
   sessions and devices. A relay that opens a new capture session after its
@@ -404,8 +421,11 @@ U`, `codex exec fork U`) is a new AH session that no AH-session record or
   how a Manager host keeps a baseline and every fork of it on one account
   without naming it: the forks follow whatever account the baseline got; a
   launch that must use one account regardless names it with `--account`.
-- A fork child has a new session id. Its device row inherits the parent's
-  `associated_account` (RAR4), which the device sends as the hint (step 3).
+- A fork child has a new session id. Its opening names the parent's AH
+  session id as `forked_from`, so it lands on the account the parent's
+  affinity record holds now, after any runtime switch (step 2). Its device
+  row inherits the parent's `associated_account` (RAR4), which the device
+  sends as the hint (step 3) for a parent the proxy has no record of.
 - `capture-sessions/<id>/events.jsonl` (`0600`) logs `account_selected`,
   `account_switched`, `waiting_for_limit_reset` and `limit_wait_completed`
   with the accounts, the reason and the reset time: switches are reported
@@ -526,19 +546,19 @@ reset). It then decides with `decide_rate_limit_action`:
 - **wait out, hold:** the request is held for $\Delta t$ and replayed on the
   same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
   at most the hold limit in total per request;
-- **wait out, park:** the proxy cannot park the device's session `Dormant`
-  (it has no access to the device's daemon). A wait-out whose hold cannot be
-  served (the request's holds so far plus $\Delta t$ exceed the hold limit)
-  therefore **switches** when a permitted alternate exists, as a far reset
-  does (`account_switched`, reason `rate_limit`; decision Q114), whatever
-  $\Delta t$ is against $N$. Only with no permitted alternate (a named
-  session has none) does the proxy pass the provider's `429` on, with its
-  `Retry-After` (`waiting_for_limit_reset` with its cause, and the
-  `passed_on` counter of
-  [Remote-LLM-Proxy.md § Switching counters](Remote-LLM-Proxy.md#switching-counters));
-  the device's agent sees the limit. A near reset is thus kept on the
-  account only while the agent's hold can absorb it: for Claude Code, whose
-  hold limit is 328 s, a reset between 328 s and $N$ away switches;
+- **wait out, park:** a wait-out the hold cannot serve (the request's holds
+  so far plus $\Delta t$ exceed the hold limit), with no permitted alternate
+  (a named session has none), is answered with `waiting_for_limit_reset`
+  carrying a `park` intent (`reset_at_ms`, the binding generation); the
+  device's daemon parks the session `Dormant` and resumes it at the reset on
+  the same account through the `Dormant` delivery path, and a repeated intent
+  for the same generation changes nothing. With a permitted alternate the
+  session switches, as a far reset does (`account_switched`, reason
+  `rate_limit`; decision Q114), whatever $\Delta t$ is against $N$. A near
+  reset is thus kept on the account only while the agent's hold can absorb
+  it: for Claude Code, whose hold limit is 328 s, a reset between 328 s and
+  $N$ away switches when an alternate is permitted, and parks the session
+  otherwise;
 - **switch:** the capture session and its affinity record are re-bound to
   the alternate (`account_switched`), and the request is replayed at once
   with the alternate's credential; every connection of the session uses it
@@ -802,9 +822,10 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (Q94): it is left out of the earliest release. A named session is never
   switched.
 - **Removed or inactive** (not a health state, decision Q118): an account
-  the operator removed from the pool, or that is not active, serves nothing
-  at all; an unnamed session bound to it is moved when its next `CONNECT`
-  resolves it, before anything reaches the provider
+  the operator removed from the pool, or that is not active, is given to no
+  new `CONNECT`; an unnamed session bound to it is moved when its next
+  `CONNECT` resolves it, before anything reaches the provider, and a tunnel
+  already open keeps its credential until it closes
   ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
   An unhealthy account's `CONNECT` is still answered, and its session moves
   at its first request, as above.
@@ -844,9 +865,9 @@ Q116), and, on its **first** occurrence:
   account onto one its organization refuses) is detoured once more, within
   the replay bound, with reason `organization_refused`; the session stays
   on its own account. With no alternate (a named session, a single
-  permitted account) the refusal goes to the agent: the proxy cannot park
-  the device's session (decision Q37), and the mark is what the operator
-  acts on. A refusal of a WebSocket upgrade reaches the agent too: an
+  permitted account) the refusal goes to the agent: a refusal has no reset
+  to park the session until (decision Q37), and the mark is what the
+  operator acts on. A refusal of a WebSocket upgrade reaches the agent too: an
   upgrade is neither recognised nor replayed. In a session whose credential shim carries the
   switch ([Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)),
   the switch is ordered through the shim and the agent retries on the
@@ -1313,8 +1334,10 @@ The index of every decision is in
 - **Q37. Runtime switching and wait-out replay on the proxy.** _Resolved:_
   the local decision rule (`decide_rate_limit_action`) with the proxy host's
   threshold; a hold replays on the same account, a switch re-binds the
-  capture session durably and replays; a park passes the `429` on because
-  the proxy cannot reach the device's daemon; named sessions never switch.
+  capture session durably and replays; a park is carried out by the
+  device's daemon on the proxy's `park` intent
+  ([§ Runtime switching and wait-out](#runtime-switching-and-wait-out));
+  named sessions never switch.
   _Amended by Q114 (2026-11-04):_ a park is taken only when no permitted
   alternate exists; with one, a wait-out the hold limit cannot serve
   switches instead.
@@ -1397,15 +1420,14 @@ The index of every decision is in
   the status document and `llm-api-proxy --version` name the build (its
   version, and its source commit when the build was given one), so an
   operator can tell a proxy host that predates a fix.
-  A named session keeps Q37: it never switches. Local mode is unchanged,
-  since it can park the session `Dormant`. Rationale: RAR-AREQ8's wait-out
-  keeps the account's warm prompt cache for a wait the agent survives;
-  remote mode cannot park the device's session, so a wait longer than the
-  hold showed the agent the limit (Claude Code ends its turn on it) while
-  free accounts sat idle, contradicting Q98's "remote mode keeps Q94's
-  roll-over, which already serves the request on a free account before the
-  agent sees the `429`". A cold prompt cache on the alternate costs less
-  than a turn the agent abandons.
+  A named session keeps Q37: it never switches. Local mode is unchanged.
+  Rationale: RAR-AREQ8's wait-out keeps the account's warm prompt cache for
+  a wait the agent survives; a wait longer than the hold ends the agent's
+  turn on the limit (Claude Code ends it) while free accounts sit idle,
+  contradicting Q98's "remote mode keeps Q94's roll-over, which already
+  serves the request on a free account before the agent sees the `429`". A
+  cold prompt cache on the alternate costs less than a turn the agent
+  abandons.
 - **Q116. A fault body is classified on its decoded content.** _Resolved
   (2026-11-07, fleet issue
   [2026-11-07 an organization that disabled Claude Code subscription access](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org),

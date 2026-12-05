@@ -1,0 +1,54 @@
+#+TITLE: The landing queue's git ls-remote calls time out for hours while the same calls by hand answer in a second
+
+* Issue
+  :PROPERTIES:
+  :status: open (for the landing queue's owner; found 2026-11-27 by call-surfaces@voice-mgr while waiting on a landing)
+  :recorded: 2026-11-27
+  :observed_in: =scripts/land_queue.py= as the service =agent-harbor-land-queue.service= runs it on nixos-ci-bare-004 (pid 1119835, running since 2026-11-27T17:43:12Z); journal and =land_queue.py status= read-only from nixos-ci-bare-001
+  :area: =scripts/land_queue.py= (the lease renewal; the hold's listing and push), the service's environment on its gate host
+  :END:
+
+* Observed
+
+  - =land_queue.py status= at 20:20 (local, +0200): "heartbeat 39 min ago:
+    STALE, the queue may be down"; depth 29 ready candidates; last landing
+    =vuc-plan-d2@8d1ee6326d93= at 2026-11-27T13:07:28Z. Nothing has landed
+    since, about seven hours.
+  - The journal (=journalctl --user -u agent-harbor-land-queue.service=),
+    from 19:48 to at least 20:19, repeats every one to two minutes:
+    - =lease renewal failed: git ls-remote -- origin
+      refs/landing/agent-harbor/lease timed out after 120 s in
+      /home/zahary/ah-land-queue/.repro/records=;
+    - =hold: cannot list the holds: git ls-remote origin
+      refs/landing/hold/nixos-ci-bare-004/* timed out after 30 s in
+      /home/zahary/ah-land-queue/agent-harbor=;
+    - a new =hold: push of 0a98ff97…= after each failed listing;
+    - at 20:14, "its streak reached the cap of 30 min; no hold for 10 min",
+      then a failed push deleting the hold ref.
+  - The batch it gates since 19:43 is =session-migration@a6fef0a1e5e1,
+    hub-perf-f10@eae408d6de33, hub-perf-ingest@7cca782cf0f0,
+    notif-routing-a10-spec@2b9e27211= on =0a98ff974557=.
+  - By hand, on the same host, in the same two checkouts, at 19:58 and
+    again around 20:22: =git ls-remote origin "refs/landing/hold/nixos-ci-bare-004/*"=
+    and =git ls-remote origin refs/heads/agents= each answered in about 1 s;
+    =curl https://github.com= answered 200 in 0.23 s. The remotes are the
+    plain https URLs of =agent-harbor/agent-harbor= and
+    =agent-harbor/agent-harbor-manifests=.
+  - The host's load fell from about 110 to about 40 over the same time, so
+    load does not explain it.
+
+* Expected
+
+  The service's =ls-remote= calls answer as the same calls by hand do, or
+  the queue says why they cannot (an environment difference, a credential
+  prompt, a stuck connection) instead of retrying the same timeout for
+  hours. A stale heartbeat of this length should also reach the queue's
+  owner, not only the readers of =land_queue.py status=.
+
+* Not done
+
+  Nothing was restarted, signalled or changed (AGENTS.md, "Never restart or
+  signal the service"). What differs in the service's environment (its
+  =GIT_*= variables, a credential helper, a proxy, its file descriptors or
+  connections) was not looked at, since it needs the service's own
+  process.

@@ -54,14 +54,24 @@ work requires
 
 - Each ready work item belongs to the pool of its requirements. Work without
   requirements belongs to the pool `any`.
-- An executor counts in every pool whose requirements it satisfies. Its spare
-  capacity is split across pools in proportion to their ready work, so one host
-  is never counted twice towards the fleet total.
-- Inference is fleet-wide. An account serves a session whatever executor the
-  session runs on
-  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). Inference supply is therefore
-  computed once, and each pool's share is proportional to its running and ready
-  work.
+- An executor counts in every pool whose requirements it satisfies. The
+  executors' spare capacity is assigned to pools so that it covers as much of
+  the pools' ready work as the requirements allow (a maximum flow from each
+  executor's spare to the ready work of the pools it satisfies), so work that
+  any host can run does not take a capacity that only some hosts have. Spare
+  left once the ready work is covered goes to `any`. One host is never counted
+  twice towards the fleet total (☐ Proposed 2026-11-30).
+- Inference is fleet-wide across executors: an account serves a session
+  whatever executor the session runs on
+  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md)). It is not fungible across
+  agent families: an account serves only work that may run on its agent
+  family, the agent the work pins or else its workspace's default agents
+  ([Model-Selection.md](../Model-Selection.md)). Inference supply is assigned
+  to running and ready work the way spare compute is, as a maximum flow from
+  each account to the work it may serve, and a pool's `I` is what reaches its
+  work. Quota no work may use is not supply; it is the family's surplus,
+  which [`inference.widen_agents`](Inference-Remedies.md#4-widen-agents) can
+  open to other work (☐ Proposed 2026-11-30).
 - _Amended 2026-11-24:_ operator capacity is fleet-wide for the same reason: the
   operator answers a session whatever executor it runs on. It is computed once
   and shared across pools like inference.
@@ -101,8 +111,14 @@ spare_cpu      = max(0, cores × (1 − min_headroom) − busy_cores)
 spare_sessions = min(floor(spare_cpu    / cpu_per_session),
                      floor(spare_memory / memory_per_session),
                      free_slots)                      (only when a cap is configured)
-C_executor     = running_sessions + spare_sessions
+C_executor     = working_sessions + spare_sessions
 ```
+
+- `working_sessions` are the executor's sessions that are not waiting on the
+  operator. A waiting session uses almost no CPU, so its idle cores are already
+  in `spare_cpu`; its memory and slot are already out of `spare_memory` and
+  `free_slots`. Counting it again would let `C` exceed what the executor can
+  run (☐ Proposed 2026-11-30).
 
 - `busy_cores` and `min_headroom` (`fleet.capacity.min-headroom`) are Signal 1's
   measure and threshold. The model defines no CPU measure of its own: it keeps
@@ -116,7 +132,7 @@ C_executor     = running_sessions + spare_sessions
   each one added (`fleet.balance.footprint-window`, default 7 days). An executor with
   fewer than 5 observed sessions uses the fleet median, and the fleet uses the
   priors `1.0` core and `4 GiB`.
-- A `full` executor contributes its running sessions and no spare. An `unknown`
+- A `full` executor contributes its working sessions and no spare. An `unknown`
   executor contributes nothing and is listed under `unknown`.
 
 ### Inference supply `I`
@@ -125,7 +141,8 @@ For each account in rotation, from its limit windows
 ([Fleet-Capacity.md → Signal 2](../Fleet-Capacity.md#signal-2-token-surplus)):
 
 ```text
-sessions_w = remaining_w / (burn_per_session_w × min(H, resets_in_w))
+sessions_w = min over the periods k of window w that overlap the horizon of
+               quota_k / (burn_per_session_w × overlap_k)
 I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
 ```
 
@@ -136,17 +153,22 @@ I_account  = min(max_concurrent_per_account, min over windows w of sessions_w)
   `fleet.balance.footprint-window`. Without observations it uses the plan prior
   from `plan-capacity-priors.toml`
   ([Account-Limits-Dashboard.md → AL-AREQ12](../Account-Limits-Dashboard.md#al-areq12-what-each-plan-is-worth-from-the-operators-own-traffic)).
-- A window that resets before the horizon ends limits only the time until its
-  reset, which is why `resets_in_w` enters the formula. After the reset the
-  account's capacity is unbounded until the next window binds.
+- The current period has `quota_k = remaining_w` and `overlap_k =
+min(H, resets_in_w)`; each later period that starts before the horizon ends
+  has `quota_k = 1` and the hours of it inside the horizon. A session counts
+  only if it can run for the whole horizon, so every period it crosses must
+  hold it. A period with no overlap (a window resetting at the evaluation
+  instant) is skipped (☐ Proposed 2026-11-30).
 - `max_concurrent_per_account` is the selection policy's per-account cap
   ([Credentials-Management.md → Multi-Account Selection Policy](../Credentials-Management.md#multi-account-selection-policy)).
 - An `exhausted` account contributes nothing. An `unknown` account contributes
   nothing and is listed under `unknown`. The fleet manager probes it before
   relying on it ([Fleet-Capacity.md → Know the quota before using it](../Fleet-Capacity.md#know-the-quota-before-using-it)).
 
-`I` is the sum over accounts. The breakdown keeps one row per account so that the
-CLI and the remedies can name the accounts that matter.
+`I` is the sum over the pools of what the accounts give their work ([Capacity
+pools](#capacity-pools)). The breakdown keeps one row per account, with its
+agent family, so that the CLI and the remedies can name the accounts that
+matter.
 
 ### Backlog supply `B`
 
@@ -187,6 +209,10 @@ O     = O_fit                                                  unless the verdic
 O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
 ```
 
+`present_latency_p50` is the verdict's median present latency. When the verdict
+is `overwhelmed` without one (fewer than 3 responses in the last 2 h, or a
+median that is not positive), no cap applies and `O = O_fit`.
+
 - `a` is the operator's handling time plus the active time in surfaces
   attributed to a session ([Operator-Capacity.md → S3, S4](Operator-Capacity.md#s3-handling-time)),
   summed over `fleet.balance.footprint-window` and divided by the session-hours
@@ -214,10 +240,17 @@ O     = min(O_fit, demand × target_response / present_latency_p50)   when it is
   the target. It is a first-order estimate (latency grows faster than
   linearly near saturation), to be calibrated from the history.
 - `O` is fleet-wide; each pool's share is proportional to its running and
-  ready work, as for inference. With several people answering a workspace's
-  items, `O` is the sum of each person's `A_H / a`, each from that person's
-  own signals or priors (Open question 5 of
-  [Fleet-Balance.md](Fleet-Balance.md#open-questions)).
+  ready work, as for inference.
+- **Several people.** With several people answering a workspace's items, `O`
+  is the largest decision load the people can serve when each waiting item
+  can go only to the people eligible to answer it (its route and the grants
+  it needs), each person's capacity being their own `A_H / a` from their own
+  signals or priors; when anyone may answer anything this is the sum. Two
+  people of ten sessions each give `O = 20` only when either may answer every
+  item; when every waiting item can go to one of them, `O = 10`. An item
+  counts against the person who answers it. The hub shows one supply for the
+  workspace, and each person sees their own supply only on their own
+  surfaces.
 - An `unknown` verdict makes `O` unknown, listed under `unknown.operator`;
   it is never counted as zero supply.
 - **No upper bound.** A fleet whose questions are all answered by the manager
@@ -237,6 +270,12 @@ the same for three or four resources):
 | `<resource>` | One resource is the strict minimum and the others exceed `T × (1 + tolerance)`. That resource is the **binding resource**              |
 | `<r1>+<r2>…` | Two or three resources are within the tolerance of `T` and at least one other exceeds it: all of them bind                             |
 | `unknown`    | More than `fleet.balance.unknown-limit` (default 30%) of the executors or accounts are `unknown`, or the operator verdict is `unknown` |
+
+An `unknown` pool has no binding resource and raises no deficit. It is raised
+as a level-triggered condition keyed `balance:unknown:<pool>`, naming the
+executors and accounts that are `unknown` or offline, so that the remedies that
+recover them ([Compute-Remedies.md → Revive](Compute-Remedies.md#2-revive))
+have a condition to answer (☐ Proposed 2026-11-30).
 
 A state is reported once it has held for `fleet.balance.window` (default 30
 minutes). Until then the previous state stands. This prevents a burst of
@@ -579,9 +618,13 @@ Per [Designing Automated Tests](../../docs/contributors/Designing-Automated-Test
 - **Operator supply.** `O` over synthetic `a`, presence forecasts and
   latencies: a horizon over the night lowers `A_H`; an `overwhelmed` verdict
   applies the latency cap; manager-answered items do not raise `a`; the cap
-  at `max-sessions` sets `capped`.
-- **Pools.** An executor satisfying two pools is split by ready work and never
-  counted twice. A pool with ready work and no executors reports a compute
+  at `max-sessions` sets `capped`; two people of ten sessions each give
+  `O = 20` when either may answer every item and `O = 10` when every waiting
+  item may go to only one of them.
+- **Pools.** An executor satisfying two pools is never counted twice. With a
+  Mac whose 2 spare sessions could serve `any` or `macos`, 10 ready `any`
+  items, ample Linux spare and 2 ready macOS items, the Mac's spare goes to
+  macOS and macOS has no compute deficit. A pool with ready work and no executors reports a compute
   deficit equal to its demand.
 - **State.** Every boundary of `tolerance`, the `window` hysteresis with a test
   clock, and `unknown-limit`.

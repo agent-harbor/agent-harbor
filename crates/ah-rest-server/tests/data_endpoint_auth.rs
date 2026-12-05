@@ -156,6 +156,7 @@ async fn start_server() -> RunningServer {
     let ui_auth = Arc::clone(&state.ui_auth);
     let sdk_tokens = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
+    let index_state = state.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let base = format!("http://{}", bound.local_addr());
@@ -186,6 +187,15 @@ async fn start_server() -> RunningServer {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // The session index opens in the background as the server starts, and a
+    // data read before it is ready is answered `503` ("the session index is
+    // still opening") by design (specs/Encrypted-Chat-History-Database.md,
+    // "The migration never blocks the server", step 1). These tests are about
+    // the reads, so they start once the store is ready.
+    ah_rest_server::session_index::index_store_when_ready(&index_state, Duration::from_secs(60))
+        .await
+        .expect("the session index opens");
 
     RunningServer {
         base,
@@ -773,7 +783,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

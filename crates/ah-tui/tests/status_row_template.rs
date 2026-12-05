@@ -9,12 +9,14 @@
 //! through `ah_tui::settings::status_bar_layout`), renders the session viewer
 //! through its real renderers into a `TestBackend` and asserts the exact
 //! status row: custom order, the spacer, omitted widgets, an unknown name
-//! (the default template and a notice naming it), a duplicate name, a
-//! drop-order override at 80 and 120 columns, and that the default templates
-//! still render the rows they rendered before templates existed.
+//! (the default template and a notice naming it), a duplicate name, the
+//! widgets' priorities (SVSB-AREQ15: the defaults, a user template's own,
+//! equal priorities, and the retired `tiers` and `drop-order` keys ignored),
+//! and that the default templates still render the rows they rendered before
+//! templates existed.
 //!
 //! Nothing is mocked. The stand-ins are the terminal (a `TestBackend`
-//! instead of a TTY) and the contributed widget of the drop-order tests,
+//! instead of a TTY) and the contributed widget of the narrowing test,
 //! whose content is applied to the real `ContributedWidgets` model as the
 //! plugin host's messages would be; the plugin host itself is exercised by
 //! `status_row_contributed_widgets.rs`.
@@ -113,7 +115,7 @@ fn native(mode: SessionViewerMode, width: u16, layout: StatusBarLayout) -> Sessi
         reclaimable_reportable: true,
     });
     vm.set_footer_cost(Some(CostSegment {
-        approximate: false,
+        mark: ah_llm_cost::session_cost::CostMark::None,
         total: COST.to_string(),
         rate: RATE.to_string(),
     }));
@@ -197,17 +199,20 @@ fn post_record_row(table: &str, width: u16) -> String {
     .0
 }
 
-/// The default templates render the three groups of SVSB-AREQ14: the
-/// global shortcuts left, every built-in indicator centred in the WebUI's
-/// order (spend, context, halts prevented, changes recorded), the
-/// contextual shortcuts right, in the post-record viewer at 120 columns and
-/// the live recorder at 140.
+/// The default templates render the layout of SVSB-AREQ14 (M16, the
+/// operator's decision of 2026-12-02): the leader caption first in the live
+/// recorder, the shortcuts after it on the left (the post-record viewer's
+/// switch affordance docked after All shortcuts), every built-in indicator
+/// at the right gutter in the WebUI's order (spend, context, halts
+/// prevented, changes recorded), nothing centred; in the post-record viewer
+/// at 120 columns and the live recorder at 160. A user template with two
+/// spacers, such as the previous default, still centres its middle group.
 #[test]
-fn the_default_templates_render_the_rows_they_always_did() {
-    let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+fn the_default_templates_render_the_m16_layout_and_two_spacers_still_centre() {
+    let right = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
     assert_eq!(
         post_record_row("", 120),
-        laid_out3(120, HELP, &centre, SWITCH)
+        laid_out(120, &format!("{HELP}  {SWITCH}"), &right)
     );
     let mut live = native(
         SessionViewerMode::LiveRecording,
@@ -216,7 +221,13 @@ fn the_default_templates_render_the_rows_they_always_did() {
     );
     assert_eq!(
         row(&mut live, 160).0,
-        laid_out3(160, LIVE_SHORTCUTS, &centre, CAPTION)
+        laid_out(160, &format!("{CAPTION}  {LIVE_SHORTCUTS}"), &right)
+    );
+    let previous = "template = \"{help} {spacer} {model} {cost} {cost-rate} {context} {halts} \
+                    {changes} {shared} {spacer} {tools} {switch} {leader}\"";
+    assert_eq!(
+        post_record_row(previous, 120),
+        laid_out3(120, HELP, &right, SWITCH)
     );
 }
 
@@ -314,10 +325,10 @@ fn an_unknown_widget_rejects_the_template_and_names_it() {
         // The rest of the row is the default template's, laid out in the
         // room the notice leaves (each side keeps its gutter).
         let rest = &row[prefix.len()..];
-        let centre = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
+        let right = [COST, RATE, CONTEXT, HALTS, CHANGES].join(DOT);
         assert_eq!(
             rest,
-            laid_out3(rest.width() as u16, HELP, &centre, SWITCH),
+            laid_out(rest.width() as u16, &format!("{HELP}  {SWITCH}"), &right),
             "{row:?}"
         );
     }
@@ -383,7 +394,7 @@ fn the_activity_view_lays_out_its_template() {
 }
 
 // ---------------------------------------------------------------------------
-// The drop order (§ "When the row is too narrow", `tui.status-bar.drop-order`)
+// A contributed widget on a narrow row (§ "When the row is too narrow")
 // ---------------------------------------------------------------------------
 
 /// A contributed widget's forms: 90, 23 and 3 columns.
@@ -394,7 +405,7 @@ fn deploy_long() -> String {
     long
 }
 
-/// The template of the drop-order tests: every built-in of the post-record
+/// The template of the narrowing test: every built-in of the post-record
 /// viewer and a contributed widget.
 const DEPLOY_TEMPLATE: &str =
     "template = \"{halts} {changes} {cost} {cost-rate} {ops.deploy} {spacer} {context} {switch}\"";
@@ -434,17 +445,12 @@ fn deploy_row(table: &str, width: u16) -> String {
     row(&mut vm, width).0
 }
 
-/// Without a drop order, at 120 columns the row first takes steps 1 to 5
-/// (the switch's short form, the compact halts and changes, the changes
-/// without their size), then the contributed widget its shorter form
-/// (step 6); at 82 the same row fits. With `drop-order = ["cost-rate",
-/// "ops.deploy", "cost"]` the widgets it does not list go first, in the
-/// default order (SVSB-AREQ14: the shortcuts by tier, then the indicators):
-/// at 120 the switch affordance, the changes and the halts drop and the
-/// widget keeps its full form; at 80 `N% ctx` and the spending rate (the
-/// first listed) drop too, then the widget shortens.
+/// At 120 columns the row first takes steps 1 to 5 (the switch's short
+/// form, the compact halts and changes, the changes without their size),
+/// then the contributed widget its shorter form (step 6); at 82 the same row
+/// fits, and at 200 nothing gives up its space.
 #[test]
-fn a_drop_order_override_at_80_and_120_columns() {
+fn a_contributed_widget_shortens_before_any_widget_drops() {
     let default_row = |width| {
         laid_out(
             width,
@@ -454,31 +460,16 @@ fn a_drop_order_override_at_80_and_120_columns() {
     };
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 120), default_row(120));
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 82), default_row(82));
-
-    let table =
-        format!("{DEPLOY_TEMPLATE}\ndrop-order = [\"cost-rate\", \"ops.deploy\", \"cost\"]");
-    assert_eq!(
-        deploy_row(&table, 120),
-        laid_out(120, &[COST, RATE, &deploy_long()].join(DOT), CONTEXT),
-        "the switch, the changes and the halts, unlisted, drop first; the widget keeps its form"
-    );
-    assert_eq!(
-        deploy_row(&table, 80),
-        laid_out(80, &[COST, DEPLOY_SHORT].join(DOT), ""),
-        "then `N% ctx` and the spending rate, the first listed; then the widget shortens"
-    );
-    // At the full width nothing gives up its space, with or without it.
     let full = laid_out(
         200,
         &[HALTS, CHANGES, COST, RATE, &deploy_long()].join(DOT),
         &format!("{CONTEXT}  {SWITCH}"),
     );
     assert_eq!(deploy_row(DEPLOY_TEMPLATE, 200), full);
-    assert_eq!(deploy_row(&table, 200), full);
 }
 
 // ---------------------------------------------------------------------------
-// The tiers (SVSB-AREQ14, `tui.status-bar.tiers`)
+// The priorities (SVSB-AREQ15)
 // ---------------------------------------------------------------------------
 
 const BELL: &str = "\u{1f514} 3";
@@ -499,92 +490,195 @@ fn live_row_with_inbox(table: &str, width: u16) -> String {
     row(&mut vm, width).0
 }
 
-/// [`laid_out3`] as the cells show it: the bell is two columns wide, its
-/// second cell a blank symbol of its own.
-fn cells3(width: u16, left: &[&str], centre: &[&str], right: &str) -> String {
-    laid_out3(width, &left.join(DOT), &centre.join(DOT), right).replace('\u{1f514}', "\u{1f514} ")
+/// The live recorder's default row with an inbox (§ Layout, M16) as the
+/// cells show it: `caption` (none once the last leader command is gone) docked
+/// before the `left` shortcuts, the `right` indicators at the right gutter;
+/// the bell is two columns wide, its second cell a blank symbol of its own.
+fn cells2(width: u16, caption: &str, left: &[&str], right: &[&str]) -> String {
+    let left = left.join(DOT);
+    let left = if caption.is_empty() {
+        left
+    } else {
+        format!("{caption}  {left}")
+    };
+    laid_out(width, &left, &right.join(DOT)).replace('\u{1f514}', "\u{1f514} ")
 }
 
-/// Each tier in its turn, the default tiers (SVSB-AREQ14): at 200 columns
-/// the three groups are whole; at 120 the labels have shortened and New
-/// conversation (tier 3) has dropped; at 80 All shortcuts (tier 2) has
-/// dropped too, and the caption with it, the last leader command gone (the
-/// live row has no switch, SVSB-AREQ4). The
-/// tier-1 shortcuts (the bell, Next in inbox) and every indicator stay; the
-/// indicators are centred in the free room at each width.
+/// The default priorities in their turn (SVSB-AREQ15): at 200 columns the
+/// row is whole; at 120 the labels have shortened and New conversation (20)
+/// has dropped; at 80 All shortcuts (40) has dropped too, and the caption
+/// with it, the last leader command gone (the live row has no switch,
+/// SVSB-AREQ4). The inbox widgets (90, 95) and every indicator stay; the
+/// indicators end at the right gutter at each width (M16).
 #[test]
-fn each_tier_drops_in_its_turn_at_80_120_and_200_columns() {
+fn the_default_priorities_drop_in_their_turn_at_80_120_and_200_columns() {
     let centre_full = [COST, RATE, CONTEXT, HALTS, CHANGES];
     let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
     assert_eq!(
         live_row_with_inbox("", 200),
-        cells3(200, &[BELL, NEXT, NEW, HELP], &centre_full, CAPTION),
-        "tiers 1, 2 and 3"
+        cells2(200, CAPTION, &[NEW, HELP, BELL, NEXT], &centre_full),
+        "nothing dropped"
     );
     assert_eq!(
         live_row_with_inbox("", 120),
-        cells3(120, &[BELL, NEXT, HELP], &centre_compact, CAPTION_SHORT),
-        "tier 3 dropped"
+        cells2(120, CAPTION_SHORT, &[HELP, BELL, NEXT], &centre_compact),
+        "New conversation dropped"
     );
     assert_eq!(
         live_row_with_inbox("", 80),
-        cells3(80, &[BELL, NEXT], &centre_compact, ""),
-        "tiers 3 and 2 dropped, the caption with the last leader command"
+        cells2(80, "", &[BELL, NEXT], &centre_compact),
+        "All shortcuts dropped too, the caption with the last leader command"
     );
 }
 
-/// `tiers = { help = 3, new = 2 }` swaps the two: at 120 All shortcuts
-/// drops (then the switch, tier 2 contextual) and New conversation stays; at
-/// 80 both are gone as by default, and at 200 nothing drops.
-#[test]
-fn a_tier_override_changes_which_shortcut_drops_first() {
-    let table = "tiers = { help = 3, new = 2 }";
-    let centre_compact = [COST, RATE, CONTEXT, HALTS_SHORT, CHANGES_COMPACT_NO_DISK];
-    assert_eq!(
-        live_row_with_inbox(table, 200),
-        cells3(
-            200,
-            &[BELL, NEXT, NEW, HELP],
-            &[COST, RATE, CONTEXT, HALTS, CHANGES],
-            CAPTION
-        )
-    );
-    assert_eq!(
-        live_row_with_inbox(table, 120),
-        cells3(120, &[BELL, NEXT, NEW], &centre_compact, CAPTION_SHORT),
-        "All shortcuts, now tier 3, drops before New conversation"
-    );
-    assert_eq!(
-        live_row_with_inbox(table, 80),
-        cells3(80, &[BELL, NEXT], &centre_compact, "")
-    );
+/// Which of the live row's labels a rendered row still shows, by the
+/// widget they belong to, in the default priority order of SVSB § "When the
+/// row is too narrow" (the halts and changes in any of their forms).
+fn shown_widgets(row: &str) -> Vec<&'static str> {
+    [
+        ("new", "New conversation"),
+        ("help", "All shortcuts"),
+        ("cost-rate", "/h"),
+        ("changes", " changes"),
+        ("halts", " halts"),
+        ("cost", COST),
+        ("context", "% ctx"),
+        ("next", "Next in inbox"),
+        ("inbox", "\u{1f514}"),
+    ]
+    .into_iter()
+    .filter(|(_, label)| row.contains(label))
+    .map(|(name, _)| name)
+    .collect()
 }
 
-/// `drop-order` wins over the tiers for the widgets it lists: with
-/// `drop-order = ["help"]` All shortcuts drops after every unlisted widget,
-/// so at 80 columns the spending rate, the changes and the halts go before
-/// it, and the caption stays with it.
+/// M16: the default priorities reproduce the drop order the row had before
+/// SVSB-AREQ15. Narrowing the live row with an inbox one column at a time,
+/// the widgets give up their space in the order of the default-priority
+/// table: New conversation (20), All shortcuts (40, the caption with it),
+/// the spending rate (50), the changes (65), the halts (70), the cost (80),
+/// `N% ctx` (85), Next in inbox (90) and the bell (95).
 #[test]
-fn the_drop_order_wins_over_the_tiers() {
-    let table = "tiers = { help = 3 }\ndrop-order = [\"help\"]";
+fn m16_default_priorities_reproduce_the_drop_order() {
+    let mut dropped: Vec<&'static str> = Vec::new();
+    // Every widget is shown at 160 columns (and at 200, see
+    // `the_default_priorities_drop_in_their_turn_at_80_120_and_200_columns`);
+    // the scan runs down to one column, where nothing fits.
+    let mut previous = shown_widgets(&live_row_with_inbox("", 160));
+    assert_eq!(previous.len(), 9, "every widget is shown at 160 columns");
+    for width in (1..160).rev() {
+        let now = shown_widgets(&live_row_with_inbox("", width));
+        for name in &previous {
+            if !now.contains(name) {
+                dropped.push(name);
+            }
+        }
+        assert!(
+            now.iter().all(|name| previous.contains(name)),
+            "{width}: no widget returns"
+        );
+        previous = now;
+    }
     assert_eq!(
-        live_row_with_inbox(table, 80),
-        cells3(80, &[BELL, NEXT, HELP], &[COST, CONTEXT], CAPTION_SHORT)
-    );
-}
-
-/// The tiers are read from the user file; an entry that names no shortcut
-/// widget or is not 1 to 3 is left out (`ah config` reports it).
-#[test]
-fn the_tiers_are_read_from_the_user_file() {
-    let layout = layout("tiers = { tools = 2, help = 3, cost = 1, next = 7, \"ops.deploy\" = 3 }");
-    let tiers = layout.tiers.expect("tiers");
-    assert_eq!(
-        tiers.into_iter().collect::<Vec<_>>(),
+        dropped,
         [
-            ("help".to_string(), 3),
-            ("ops.deploy".to_string(), 3),
-            ("tools".to_string(), 2)
+            "new",
+            "help",
+            "cost-rate",
+            "changes",
+            "halts",
+            "cost",
+            "context",
+            "next",
+            "inbox"
         ]
     );
+}
+
+/// M16 (SVSB-AREQ15): a user template's priorities win over the defaults.
+/// `{help:99} {cost} {spacer} {context:1} {switch}` gives up `N% ctx` first,
+/// then the switch affordance (35), then the cost (80), and keeps
+/// `? All shortcuts` longest, where the defaults would give up the switch
+/// and All shortcuts before any indicator.
+#[test]
+fn m16_a_user_template_overrides_the_default_priorities() {
+    let table = "template = \"{help:99} {cost} {spacer} {context:1} {switch}\"";
+    let full = laid_out(80, &[HELP, COST].join(DOT), &format!("{CONTEXT}  {SWITCH}"));
+    assert_eq!(post_record_row(table, 80), full, "everything fits at 80");
+    // Shorten the switch first (step 2), then give up whole widgets.
+    let width = |left: &str, right: &str| (2 + left.width() + 2 + right.width()) as u16;
+    let short = width(
+        &[HELP, COST].join(DOT),
+        &format!("{CONTEXT}  {SWITCH_SHORT}"),
+    );
+    assert_eq!(
+        post_record_row(table, short),
+        laid_out(
+            short,
+            &[HELP, COST].join(DOT),
+            &format!("{CONTEXT}  {SWITCH_SHORT}")
+        )
+    );
+    let without_context = width(&[HELP, COST].join(DOT), SWITCH_SHORT);
+    assert_eq!(
+        post_record_row(table, without_context),
+        laid_out(without_context, &[HELP, COST].join(DOT), SWITCH_SHORT),
+        "`N% ctx`, priority 1, drops first"
+    );
+    assert_eq!(
+        post_record_row(table, without_context - 1),
+        laid_out(without_context - 1, &[HELP, COST].join(DOT), ""),
+        "then the switch affordance (35)"
+    );
+    let help_only = (2 + HELP.width()) as u16;
+    assert_eq!(
+        post_record_row(table, help_only),
+        laid_out(help_only, HELP, ""),
+        "then the cost (80); All shortcuts (99) stays"
+    );
+    // The defaults on the same template give up the switch and All
+    // shortcuts before any indicator.
+    let defaults = "template = \"{help} {cost} {spacer} {context} {switch}\"";
+    assert_eq!(
+        post_record_row(defaults, without_context - 1),
+        laid_out(without_context - 1, COST, CONTEXT)
+    );
+}
+
+/// M16 (SVSB-AREQ15): of two widgets with the same priority the rightmost
+/// gives up its space first.
+#[test]
+fn m16_equal_priorities_drop_the_rightmost_first() {
+    // Neither widget has a compact form, so no shortening step intervenes.
+    let table = "template = \"{cost:50} {cost-rate:50} {spacer} {context}\"";
+    let both = laid_out(60, &[COST, RATE].join(DOT), CONTEXT);
+    assert_eq!(post_record_row(table, 60), both);
+    let width = (2 + COST.width() + 2 + CONTEXT.width()) as u16;
+    assert_eq!(
+        post_record_row(table, width),
+        laid_out(width, COST, CONTEXT),
+        "the spending rate, right of the cost, drops first"
+    );
+    // Vacuity guard: with the cost lower, the cost drops instead.
+    let lower = "template = \"{cost:49} {cost-rate:50} {spacer} {context}\"";
+    let width = (2 + RATE.width() + 2 + CONTEXT.width()) as u16;
+    assert_eq!(
+        post_record_row(lower, width),
+        laid_out(width, RATE, CONTEXT)
+    );
+}
+
+/// M16 (SVSB-AREQ15): the retired `tiers` and `drop-order` keys are not
+/// read: a user file that still has them lays the row out as the defaults
+/// do (`ah config` reports them as faults).
+#[test]
+fn m16_the_viewer_ignores_the_retired_tiers_and_drop_order() {
+    let retired = "tiers = { help = 3, new = 2 }\ndrop-order = [\"help\"]";
+    for width in [80, 120, 200] {
+        assert_eq!(
+            live_row_with_inbox(retired, width),
+            live_row_with_inbox("", width),
+            "{width} columns"
+        );
+    }
 }

@@ -270,6 +270,16 @@ about that probe removes the variable from the daemon it starts. A test
 that names a port with `--rest-port` removes it too, because `AH_REST_PORT`
 outranks the flag.
 
+The managed configuration layer is test-runner state of the same kind:
+`scripts/run-test-suite.sh` exports `AH_MANAGED_CONFIG`, when it is unset,
+naming a file in the run's temp root that nothing creates, so no test process
+loads the host's per-account managed file
+([Configuration.md § "The managed layer"](Configuration.md#the-managed-layer));
+a value the caller set is kept; one an enclosing run's default left is
+replaced, as for `AH_HOME` and the socket paths. A test of the default
+per-account derivation unsets the variable itself and points the system file
+into a temporary tree.
+
 ## State roots
 
 Serves: DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5.
@@ -348,8 +358,8 @@ through the AH server
 ([Platform-Login-and-Credential-Sync.md § Device Enrollment and Trust](Platform-Login-and-Credential-Sync.md#device-enrollment-and-trust),
 [§ Sync Protocol](Platform-Login-and-Credential-Sync.md#sync-protocol),
 [`ah credentials sync`](CLI/credentials.md#ah-credentials-sync--push--pull)),
-exactly as another machine would: the server orders writes per object and
-resolves concurrent writes from the signed freshness envelope. The sync
+exactly as another machine would: the server orders writes per object, and
+the client whose write lost resolves the conflict. The sync
 policy is per credential kind and applies unchanged between channels
 ([Credential-Automation.md § Credential Kinds and Multi-Executor Sync Strategy](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
 shareable kinds sync by default, while a rotating OAuth login

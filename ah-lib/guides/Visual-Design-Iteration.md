@@ -166,3 +166,11 @@ Stop visual iteration when:
 - The review sub-agent's summary contains only minor or subjective notes.
 - Automated screenshot capture and relevant UI tests are committed with the
   implementation.
+
+Also stop when a round resolves none of the previous round's concrete notes, or
+when only notes remain that the reviewer raised and then reversed: present the
+best version with its remaining notes and let the developer decide.
+
+The agentic design campaign also caps review rounds per concept (`--max-rounds`,
+[`workflows/design/campaign.md`](../workflows/design/campaign.md)), for a reviewer that
+never converges.

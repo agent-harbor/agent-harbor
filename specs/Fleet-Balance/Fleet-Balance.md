@@ -578,11 +578,3 @@ and **Workspace Knowledge Base**.
    question is revisited when measurements of per-session storage and memory
    by project class exist. Nothing records them today, and recording them
    needs its own approved proposal.
-5. **Operator capacity with several people.** [Balance-Model.md → Operator
-   supply](Balance-Model.md#operator-supply-o) sums each answering person's
-   supply. Which items count against which person (the one they are routed
-   to, or whoever answers) and whether a team sees one square or one per
-   person are open. **Proposed answer (2026-11-24, awaiting the operator):**
-   items count against the person who answers them, the hub shows one square
-   for the workspace, and each person sees their own supply only on their
-   own surfaces.

@@ -1181,6 +1181,12 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
         request_id: None,
         manager: None,
         manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -1192,6 +1198,7 @@ fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
         degraded: Vec::new(),
         backfill: None,
         unknown: 0,
+        cursor: None,
     }
 }
 
@@ -2233,6 +2240,77 @@ async fn test_wait_state_backfill_progress_and_no_lost_live_event() {
     assert_eq!(listed, expected);
 }
 
+/// PIN 25.3 (rolled back 2026-11-30): the wait-state backfill is paced like
+/// the recordings' backfill, and takes the active sessions first. On the
+/// first start of a hub whose sessions have no rows yet (~29.5k on
+/// production), an unpaced backfill replayed every history back to back.
+///
+/// A running session older than eight ended ones is in the first pass: the
+/// rows the inbox and the cards need are built first. And the pass rests
+/// after every session it reads.
+///
+/// Revert checks: order the first pick by `started_at` alone (the
+/// `missing_or_stale` query only) and the running session waits behind the
+/// eight newer ended ones; drop the rest and `rested` is 0.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/Session-Activity-States.md#the-wait-state-is-kept-per-session
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wait_state_backfill_is_paced_and_takes_active_sessions_first() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (state, aborts) = wait_state_server(dir.path(), false).await;
+    // The test drives the backfill itself.
+    stop_background(aborts);
+    let pool = state.db.pool();
+    let source = crate::wait_state::history_source(&state).expect("a history source");
+    let unhooked = ah_local_db::SessionEventStore::new(pool);
+    let session = |id: &'static str, status: &'static str, minute: usize| async move {
+        sqlx::query("INSERT INTO sessions (id, org_id, status, started_at) VALUES (?, ?, ?, ?)")
+            .bind(id)
+            .bind(ah_local_db::DEFAULT_TENANT_ID)
+            .bind(status)
+            .bind(format!("2026-11-18T00:{minute:02}:00.000Z"))
+            .execute(pool)
+            .await
+            .expect("insert a session");
+    };
+    // The oldest session is the running one; ten newer ones ended.
+    session("paced-running", "running", 0).await;
+    store_event(&unhooked, "paced-running", parked(1)).await;
+    const ENDED: [&str; 10] = [
+        "paced-ended-0",
+        "paced-ended-1",
+        "paced-ended-2",
+        "paced-ended-3",
+        "paced-ended-4",
+        "paced-ended-5",
+        "paced-ended-6",
+        "paced-ended-7",
+        "paced-ended-8",
+        "paced-ended-9",
+    ];
+    for (index, id) in ENDED.into_iter().enumerate() {
+        session(id, "completed", 10 + index).await;
+        store_event(&unhooked, id, parked(1)).await;
+    }
+
+    let mut skipped = std::collections::HashSet::new();
+    let first = crate::wait_state::backfill_pass(pool, &source, &mut skipped)
+        .await
+        .expect("a pass");
+    assert_eq!(first.built, crate::wait_state::BACKFILL_BATCH, "{first:?}");
+    assert!(
+        wait_row(&state, "paced-running").await.is_some(),
+        "the active session is in the first pass, though it is the oldest"
+    );
+    assert_eq!(
+        first.rested,
+        first.built + first.overtaken + first.unreadable,
+        "a rest after every session read: {first:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // What the evaluation scheduler reads (FM25 S2)
 
@@ -2594,4 +2672,112 @@ async fn test_list_and_detail_agree_on_a_login_waits_source() {
         in_list.activity.awaiting_input_source.as_deref(),
         Some("login-req-1")
     );
+}
+
+/// Every wait that names a request carries it as the item's `requestId`
+/// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
+/// daemon", "What an item carries"): a login request and an approval
+/// request as well as a question, so a card or a scheduler can answer the
+/// request it shows.
+#[test]
+fn a_login_or_approval_wait_carries_its_request() {
+    let login = WaitFold::of(&[SessionEvent::login_required(
+        "login-7",
+        "anthropic",
+        "claude",
+        at(10),
+    )]);
+    let waiting = login.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-7"));
+
+    let approval = WaitFold::of(&[SessionEvent::approval_required(
+        "approval-3",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    )]);
+    let waiting = approval.waiting().expect("an approval wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::ApprovalRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("approval-3"));
+
+    // A question that arrives while the login is pending does not take its
+    // place on the login item.
+    let both = WaitFold::of(&[
+        SessionEvent::login_required("login-8", "anthropic", "claude", at(10)),
+        question(11, "Rebase?"),
+    ]);
+    let waiting = both.waiting().expect("a login wait");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::LoginRequest);
+    assert_eq!(waiting.request_id.as_deref(), Some("login-8"));
+
+    // A question's request is kept, as before.
+    let asked = WaitFold::of(&[question(10, "Rebase?")]);
+    let waiting = asked.waiting().expect("a question");
+    assert!(waiting.request_id.is_some(), "{waiting:?}");
+}
+
+/// An ended turn carries the agent's last message of the turn, which the
+/// inbox page's ended-turn card shows (`specs/WebUI-PRD.md` WINBOX-AREQ2,
+/// `specs/REST-Service/API.md` § Inbox, `lastMessage`).
+#[test]
+fn an_ended_turn_carries_the_agent_s_last_message_of_the_turn() {
+    let said = |text: &str, offset| SessionEvent::thought(text.to_string(), None, at(offset));
+    let thinking = |text: &str, offset| {
+        SessionEvent::thought(
+            text.to_string(),
+            Some("session-file:thinking".to_string()),
+            at(offset),
+        )
+    };
+
+    // The last message the agent said, not its thinking after it.
+    let fold = WaitFold::of(&[
+        said("Looking at the tests.", 1),
+        said("Done: the branch is pushed.", 2),
+        thinking("Should I also update the docs?", 3),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.kind, ah_inbox::InboxItemKind::EndedTurn);
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: the branch is pushed.")
+    );
+
+    // A message of an earlier turn is not this turn's: the user's input
+    // started a new one.
+    let fold = WaitFold::of(&[
+        said("First turn's answer.", 1),
+        parked(2),
+        SessionEvent::user_input("Go on.".to_string(), "text", None, None, at(3)),
+        parked(4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(waiting.last_message, None, "{waiting:?}");
+
+    // The final message recorded after the stop hook's park still reaches
+    // the ended turn; a message of only whitespace does not replace it.
+    let fold = WaitFold::of(&[
+        said("Working on it.", 1),
+        parked(2),
+        said("Done: all tests pass.", 3),
+        said("   ", 4),
+    ]);
+    let waiting = fold.waiting().expect("an ended turn");
+    assert_eq!(
+        waiting.last_message.as_deref(),
+        Some("Done: all tests pass.")
+    );
+
+    // A long message is bounded, on a character boundary.
+    let long = "é".repeat(LAST_MESSAGE_MAX_CHARS + 50);
+    let fold = WaitFold::of(&[said(&long, 1), parked(2)]);
+    let kept = fold.waiting().expect("an ended turn").last_message.clone().expect("kept");
+    assert!(
+        kept.chars().count() <= LAST_MESSAGE_MAX_CHARS + 1,
+        "{}",
+        kept.chars().count()
+    );
+    assert!(kept.ends_with('…'), "marked as cut");
 }

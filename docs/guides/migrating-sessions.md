@@ -36,8 +36,10 @@ Each of these resolves to the same conversation:
 - `…/brain/<id>/.system_generated/logs/transcript_full.jsonl` or
   `transcript.jsonl`.
 
-`ah` always reads `transcript_full.jsonl` when it exists. `transcript.jsonl`
-cuts long fields short, so falling back to it prints a lossy-input warning.
+`ah` reads the most complete copy: `transcript_full.jsonl`, else the
+conversation store (`conversations/<id>.db`, then `.pb`), else
+`transcript.jsonl`. `transcript.jsonl` cuts long fields short, so falling back
+to it prints a lossy-input warning.
 Pass `--require-full` to make that fallback an error instead.
 
 If the ID is not found, or is found in more than one data root, the error
@@ -45,8 +47,9 @@ lists the roots it searched or the matches it found.
 
 ## What `migrate` does
 
-1. **Resolves the source** as described above. A SQLite database or other
-   non-transcript input is refused before it is parsed.
+1. **Resolves the source** as described above. A file given as a transcript
+   that is not one (another program's SQLite file, or a first line that is not
+   a JSON object) is refused before it is parsed.
 2. **Takes the session ID and the working directory from the source.** The
    ID is the conversation's own UUID. The working directory is the workspace
    recorded in the conversation database. `ah` never uses the directory you
@@ -88,13 +91,16 @@ Add `--json` for the same information as one JSON object.
 ## What is re-armed
 
 AntiGravity can run work on a schedule. A **recurring schedule** (a
-`schedule` call with a cron expression) that was still running is re-armed
-in Claude Code. `ah` writes a re-arm prompt that asks Claude Code to create
-the job again with `CronCreate`, with the same cron expression and prompt.
-The prompt also notes that Claude Code's recurring jobs expire after 7 days.
+`schedule` call with a cron expression) that was still running is handed to
+Claude Code to re-create: `ah` writes a re-arm prompt that asks Claude Code to
+create the job again with `CronCreate`, with the same cron expression and
+prompt. The prompt also notes that Claude Code's recurring jobs expire after
+7 days.
 
 The prompt is appended to the printed resume command, so it runs as your
-first message in the resumed session. `--rearm-prompt-file <path>` also
+first message in the resumed session. `ah` does not see whether the job was
+created: check it in the session, and run the resume command with the prompt
+only once, since each run asks for the jobs again. `--rearm-prompt-file <path>` also
 writes it to a file. It is never put into the session file, and `ah` never
 writes Claude Code's `scheduled_tasks.json`.
 
@@ -135,7 +141,8 @@ process holds. If it finds either, it prints a `WARNING` and reports
 does not count.
 
 `ah` never stops the source for you. Stop it before you use the copy for
-anything but reading.
+anything but reading: a live source still runs its recurring schedules, and
+the printed resume command re-arms them in the copy too.
 
 ## Checking that the copy resumes (`--verify`)
 
@@ -150,8 +157,9 @@ claude -p --resume <id> --fork-session --no-session-persistence <probe>
 in the session's working directory, against a temporary copy of the session
 store. The check passes only if `claude` exits successfully **and** the
 request it builds contains both the first and the last message of the
-session. A session that `claude` cannot find, or that it only partly loads,
-fails the check, and so does a `claude` that has not finished after 180
+session. It is a resume test, not a message-by-message comparison. A
+session that `claude` cannot find, or whose start or end it drops, fails the
+check, and so does a `claude` that has not finished after 180
 seconds: it is stopped and the session is reported as not verified. A failed
 check installs nothing.
 

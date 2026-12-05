@@ -180,13 +180,16 @@ The anti-detection configuration is in `live-test-utils.ts`:
 
 ```typescript
 // Anti-detection browser launch args
-const args = [
+const ANTI_DETECTION_ARGS = [
   '--disable-blink-features=AutomationControlled',
-  '--disable-dev-shm-usage',
-  '--no-sandbox',
-  // ... more flags
+  '--disable-features=AutomationControlled',
+  '--no-first-run',
+  '--disable-infobars',
 ];
 ```
+
+None of them weakens Chromium's sandbox: a live run opens a logged-in
+profile, so it never passes `--no-sandbox`.
 
 ## Troubleshooting
 
@@ -277,7 +280,7 @@ await input.pressSequentially('test message', { delay: 30 });
 
 Live tests can run in CI with these considerations:
 
-1. **Authentication**: Store authenticated profile in CI secrets/artifacts
+1. **Authentication**: An authenticated profile holds live session cookies, so it is a secret. Keep it encrypted, with the key in an environment secret. Restore it only in a job that pull requests from forks cannot start (manual dispatch, or a protected branch with an environment that requires approval). Never put it in `actions/cache` or in an artifact: any workflow run that can restore the cache key or download the artifact can read it.
 2. **Rate Limits**: Use separate test accounts with appropriate rate limits
 3. **Parallel Execution**: Run each service's tests in parallel jobs
 4. **Test Isolation**: Each service test is independent
@@ -287,16 +290,21 @@ Example CI configuration:
 
 ```yaml
 test-live:
+  if: github.event_name == 'workflow_dispatch'
   runs-on: ubuntu-latest
+  environment: live-tests # holds BROWSER_PROFILE_KEY; requires approval
   strategy:
     matrix:
       service: [chatgpt, claude, gemini, grok, deepseek, kimi, chatzai]
   steps:
     - name: Restore browser profile
-      uses: actions/cache@v3
-      with:
-        path: ~/.local/share/agent-browser-profiles/default
-        key: browser-profile-${{ matrix.service }}
+      env:
+        BROWSER_PROFILE_KEY: ${{ secrets.BROWSER_PROFILE_KEY }}
+      run: |
+        mkdir -p ~/.local/share/agent-browser-profiles/default
+        # The encrypted archive is fetched from the store the environment names.
+        age --decrypt -i <(printf '%s' "$BROWSER_PROFILE_KEY") profile.tar.age |
+          tar -x -C ~/.local/share/agent-browser-profiles/default
 
     - name: Run live tests (read-only)
       run: yarn test src/main/browser-automation/adapters/__tests__/live-${{ matrix.service }}.test.ts

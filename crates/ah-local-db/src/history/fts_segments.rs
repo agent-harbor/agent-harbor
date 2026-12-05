@@ -47,7 +47,7 @@
 //! The tables are created for the store's features; a change of features
 //! rebuilds the affected tables ([`super::Fts5HistoryStore::apply_index_features`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{AnyConnection, Row as _};
 
@@ -74,7 +74,10 @@ const META_VOCAB_MIRRORED: &str = "segment-vocab-mirrored";
 /// Rows per multi-row vocabulary insert (two binds each).
 const VOCAB_INSERT_CHUNK: usize = 400;
 
-/// The segment table: always present.
+/// The segment table: always present. `format` is the segment format the
+/// segment's word rows are in ([`super::segments::SEGMENT_FORMAT`], or the
+/// previous one while a store is upgraded, `super::fts_segment_upgrade`);
+/// every write states it.
 pub(crate) const SEGMENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS history_segments (
         seg         INTEGER PRIMARY KEY,
         session_id  TEXT NOT NULL,
@@ -82,6 +85,7 @@ pub(crate) const SEGMENTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS history_segm
         source      TEXT NOT NULL,
         turn_start  INTEGER NOT NULL,
         turn_end    INTEGER NOT NULL,
+        format      INTEGER NOT NULL DEFAULT 3,
         UNIQUE (session_id, turn_start)
     )";
 
@@ -191,20 +195,31 @@ async fn index_text(
     text: &SegmentText,
     words: &[(TextClass, SegmentText)],
 ) -> ChatHistoryResult<()> {
+    insert_word_rows(conn, seg, words).await?;
+    if features.full_trigrams {
+        sqlx::query("INSERT INTO history_subs (rowid, title, body) VALUES (?, ?, ?)")
+            .bind(seg)
+            .bind(&text.title)
+            .bind(&text.body)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Insert the word-table rows `words` (a segment's text per class) of the
+/// segment `seg`.
+pub(crate) async fn insert_word_rows(
+    conn: &mut AnyConnection,
+    seg: i64,
+    words: &[(TextClass, SegmentText)],
+) -> ChatHistoryResult<()> {
     for (class, row) in words {
         sqlx::query("INSERT INTO history_words (rowid, title, body, parts) VALUES (?, ?, ?, ?)")
             .bind(word_rowid(seg, *class))
             .bind(&row.title)
             .bind(&row.body)
             .bind(&row.parts)
-            .execute(&mut *conn)
-            .await?;
-    }
-    if features.full_trigrams {
-        sqlx::query("INSERT INTO history_subs (rowid, title, body) VALUES (?, ?, ?)")
-            .bind(seg)
-            .bind(&text.title)
-            .bind(&text.body)
             .execute(&mut *conn)
             .await?;
     }
@@ -263,18 +278,26 @@ pub(crate) async fn insert_segments(
     kinds: &[IndexedTurnKind],
     ranges: &[SegmentRange],
 ) -> ChatHistoryResult<usize> {
+    // A range left as it is keeps its format: a record still in the previous
+    // format is rebuilt first, so it is never split across the two.
+    if super::fts_segment_upgrade::is_previous(conn, session_id).await? {
+        super::fts_segment_upgrade::upgrade_record(conn, features, session_id, title, turns, kinds)
+            .await?;
+    }
     let mut added = 0usize;
     let mut vocabulary = BTreeSet::new();
     for range in ranges {
         let inserted = sqlx::query(
             "INSERT OR IGNORE INTO history_segments \
-                 (session_id, org_id, source, turn_start, turn_end) VALUES (?, ?, ?, ?, ?)",
+                 (session_id, org_id, source, turn_start, turn_end, format) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(org_id)
         .bind(source)
         .bind(i64::from(range.start))
         .bind(i64::from(range.end))
+        .bind(i64::from(super::segments::SEGMENT_FORMAT))
         .execute(&mut *conn)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -316,8 +339,24 @@ pub(crate) async fn delete_segments(
     remove: impl Fn(SegmentRange) -> bool,
     limit: usize,
 ) -> ChatHistoryResult<usize> {
+    let rows = segment_rows(conn, session_id).await?;
+    // A record still in the previous format: removing every one of its
+    // segments needs no rebuild (its previous word rows are left for the
+    // upgrade to drop, `super::fts_segment_upgrade`); removing some of them
+    // rebuilds it first, so it is never split across the two formats.
+    let mut previous = super::fts_segment_upgrade::is_previous(conn, session_id).await?;
+    if previous {
+        let all = limit >= rows.len() && rows.iter().all(|(_, range)| remove(*range));
+        if !all {
+            super::fts_segment_upgrade::upgrade_record(
+                conn, features, session_id, title, turns, kinds,
+            )
+            .await?;
+            previous = false;
+        }
+    }
     let mut removed = 0usize;
-    for (seg, range) in segment_rows(conn, session_id).await? {
+    for (seg, range) in rows {
         if removed >= limit {
             break;
         }
@@ -325,7 +364,13 @@ pub(crate) async fn delete_segments(
             continue;
         }
         let text = render_segment(title, turns, range, features);
-        let words = render_segment_words(title, turns, kinds, range, features);
+        let words = if previous {
+            // Its word rows are the previous table's: only the full-trigram
+            // row, the same in both formats, is removed.
+            Vec::new()
+        } else {
+            render_segment_words(title, turns, kinds, range, features)
+        };
         unindex_text(conn, features, seg, &text, &words).await?;
         sqlx::query("DELETE FROM history_segments WHERE seg = ?")
             .bind(seg)
@@ -403,17 +448,6 @@ pub(crate) async fn reset_vocabulary_mirror(conn: &mut AnyConnection) -> ChatHis
         .execute(&mut *conn)
         .await?;
     Ok(())
-}
-
-/// The segment of a row of `table`, as SQL over its `rowid`: the word table
-/// keeps a row per class of a segment ([`WORD_ROW_SEGMENT`]), the others one
-/// row per segment.
-fn row_segment(table: &str) -> &'static str {
-    if table == "history_words" {
-        WORD_ROW_SEGMENT
-    } else {
-        "rowid"
-    }
 }
 
 /// The vocabulary terms of `org_id` that hold `word` as a substring, at most
@@ -530,22 +564,123 @@ pub(crate) async fn trigram_sessions(
 
 /// The records (any tenant) whose segments hold `word` as a word of the word
 /// table: the chat-history search's word rule over coding sessions, and its
-/// trigram rule's stand-in without `full-trigrams`.
+/// trigram rule's stand-in without `full-trigrams`. With `previous` (an
+/// upgrade from the previous segment format is in progress), the previous
+/// format's word table too, for the segments still in it
+/// (`super::fts_segment_upgrade`); the caller reads both in one snapshot.
 pub(crate) async fn word_sessions(
     conn: &mut AnyConnection,
     word: &str,
+    previous: bool,
 ) -> ChatHistoryResult<BTreeSet<String>> {
-    let rows = sqlx::query(&format!(
-        "SELECT DISTINCT session_id FROM history_segments \
-         WHERE source IN ('session-history', 'llm-chat-history') \
-           AND seg IN (SELECT {WORD_ROW_SEGMENT} FROM history_words WHERE history_words MATCH ?)"
-    ))
-    .bind(fts_string(word))
-    .fetch_all(&mut *conn)
-    .await?;
-    rows.iter()
-        .map(|row| row.try_get::<String, _>("session_id").map_err(Into::into))
-        .collect()
+    let mut out = BTreeSet::new();
+    for (table, segment, format) in word_tables(previous) {
+        let rows = sqlx::query(&format!(
+            "SELECT DISTINCT session_id FROM history_segments \
+             WHERE source IN ('session-history', 'llm-chat-history') AND format = {format} \
+               AND seg IN (SELECT {segment} FROM {table} WHERE {table} MATCH ?)"
+        ))
+        .bind(fts_string(word))
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &rows {
+            out.insert(row.try_get::<String, _>("session_id")?);
+        }
+    }
+    Ok(out)
+}
+
+/// The weight of a segment's title against its body (and identifier parts)
+/// in the word and trigram tables' `bm25()`: 3, the weight the decrypted
+/// BM25 ranker gave a title.
+pub(crate) const TITLE_BM25_WEIGHT: f64 = 3.0;
+
+/// The weight of a substring-only match (the trigram table) against a word
+/// match (the word table) in a record's score.
+pub(crate) const SUBSTRING_SCORE_WEIGHT: f64 = 0.5;
+
+/// Each record (chat or coding session) whose segments hold `term`, with its
+/// best FTS5 `bm25()` over those segments, negated so that a higher score is
+/// a better match (FTS5's `bm25()` is lower for a better one,
+/// <https://www.sqlite.org/fts5.html#the_bm25_function>). The term is quoted,
+/// so it matches as a phrase of the table's tokens: in the word table its
+/// stemmed words, in the trigram table a contiguous substring.
+///
+/// `tables` are the tables to read with the SQL of each row's segment and the
+/// format of the segments it holds rows for ([`word_tables`], or the trigram
+/// table alone). A record's segments are in one format at a time, so a record
+/// is scored from one table.
+async fn best_scores(
+    conn: &mut AnyConnection,
+    tables: &[(&str, &str, Option<u32>)],
+    term: &str,
+) -> ChatHistoryResult<BTreeMap<String, f64>> {
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    for (table, segment, format) in tables {
+        let format_rule =
+            format.map(|format| format!(" AND s.format = {format}")).unwrap_or_default();
+        // `bm25()` runs only in a query over the FTS5 table itself, so the
+        // matches are materialized before the join and the aggregate (a
+        // flattened subquery fails with "unable to use function bm25 in the
+        // requested context"; <https://www.sqlite.org/lang_with.html#materialization_hints>).
+        let rows = sqlx::query(&format!(
+            "WITH m AS MATERIALIZED (SELECT {segment} AS seg, \
+                    bm25({table}, {TITLE_BM25_WEIGHT:.1}, 1.0, 1.0) AS rank \
+                FROM {table} WHERE {table} MATCH ?) \
+             SELECT s.session_id AS session_id, MIN(m.rank) AS best \
+             FROM m JOIN history_segments s ON s.seg = m.seg \
+             WHERE s.source IN ('session-history', 'llm-chat-history'){format_rule} \
+             GROUP BY s.session_id"
+        ))
+        .bind(fts_string(term))
+        .fetch_all(&mut *conn)
+        .await?;
+        for row in &rows {
+            let id: String = row.try_get("session_id")?;
+            let best: f64 = row.try_get("best")?;
+            let score = -best;
+            out.entry(id).and_modify(|kept| *kept = kept.max(score)).or_insert(score);
+        }
+    }
+    Ok(out)
+}
+
+/// [`best_scores`] of `term` in the trigram table, at
+/// [`SUBSTRING_SCORE_WEIGHT`]: the records holding it as a substring. None
+/// without `full-trigrams` or for a term under three characters, which the
+/// trigram table cannot match.
+async fn substring_scores(
+    conn: &mut AnyConnection,
+    features: HistoryIndexFeatures,
+    term: &str,
+) -> ChatHistoryResult<BTreeMap<String, f64>> {
+    if !features.full_trigrams || term.chars().count() < 3 {
+        return Ok(BTreeMap::new());
+    }
+    let mut scores = best_scores(conn, &[("history_subs", "rowid", None)], term).await?;
+    for score in scores.values_mut() {
+        *score *= SUBSTRING_SCORE_WEIGHT;
+    }
+    Ok(scores)
+}
+
+/// The word tables a read consults: the current one, its rows' segment (as
+/// SQL over `rowid`) and the format of the segments it holds rows for, and
+/// with `previous` the previous format's table (one row per segment).
+fn word_tables(previous: bool) -> Vec<(&'static str, &'static str, u32)> {
+    let mut tables = vec![(
+        "history_words",
+        WORD_ROW_SEGMENT,
+        super::segments::SEGMENT_FORMAT,
+    )];
+    if previous {
+        tables.push((
+            super::fts_segment_upgrade::PREVIOUS_WORDS,
+            "rowid",
+            super::fts_segment_upgrade::PREVIOUS_FORMAT,
+        ));
+    }
+    tables
 }
 
 #[cfg(test)]
@@ -602,9 +737,17 @@ pub struct SegmentIndexReport {
     /// Coding records whose token rows the rebuild removed (a store from
     /// before the segment index).
     pub token_rows_retired: u64,
+    /// Whether the store is being upgraded from the previous segment format:
+    /// it serves now, and its records are rebuilt by
+    /// [`super::Fts5HistoryStore::finish_segment_upgrade`]
+    /// (`super::fts_segment_upgrade`).
+    pub upgrading: bool,
 }
 
-async fn meta_get(conn: &mut AnyConnection, key: &str) -> ChatHistoryResult<Option<String>> {
+pub(crate) async fn meta_get(
+    conn: &mut AnyConnection,
+    key: &str,
+) -> ChatHistoryResult<Option<String>> {
     Ok(sqlx::query("SELECT value FROM history_meta WHERE key = ?")
         .bind(key)
         .fetch_optional(&mut *conn)
@@ -613,7 +756,11 @@ async fn meta_get(conn: &mut AnyConnection, key: &str) -> ChatHistoryResult<Opti
         .transpose()?)
 }
 
-async fn meta_set(conn: &mut AnyConnection, key: &str, value: &str) -> ChatHistoryResult<()> {
+pub(crate) async fn meta_set(
+    conn: &mut AnyConnection,
+    key: &str,
+    value: &str,
+) -> ChatHistoryResult<()> {
     sqlx::query(
         "INSERT INTO history_meta (key, value) VALUES (?, ?) \
          ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -659,19 +806,56 @@ impl super::Fts5HistoryStore {
         &self,
         wanted: Option<HistoryIndexFeatures>,
     ) -> ChatHistoryResult<SegmentIndexReport> {
-        let (recorded, resuming) = {
+        let (recorded, resuming, upgrading) = {
             let mut conn = self.pool.acquire().await?;
             let recorded = meta_get(&mut conn, META_SEGMENT_INDEX).await?;
             let resuming = meta_get(&mut conn, META_REBUILD_CURSOR).await?.is_some();
-            (recorded.as_deref().and_then(parse_meta), resuming)
+            let upgrading = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
+            (
+                recorded.as_deref().and_then(parse_meta),
+                resuming,
+                upgrading,
+            )
         };
         let current = recorded
             .filter(|(format, _)| *format == super::segments::SEGMENT_FORMAT)
             .map(|(_, features)| features);
+        let previous = recorded
+            .filter(|(format, _)| *format == super::fts_segment_upgrade::PREVIOUS_FORMAT)
+            .map(|(_, features)| features);
+        // The previous segment format with the features wanted: served at
+        // once, its records rebuilt in the background
+        // (`super::fts_segment_upgrade`; spec "A segment-format upgrade keeps
+        // search available").
+        if let (Some(features), false) = (previous, resuming) {
+            if wanted.is_none_or(|wanted| wanted == features) {
+                let mut tx = crate::chat_history::ImmediateTx::begin(&self.pool).await?;
+                let result = Box::pin(super::fts_segment_upgrade::begin_upgrade(
+                    tx.conn(),
+                    features,
+                ))
+                .await;
+                tx.finish(result).await?;
+                self.set_index_features(features);
+                return Ok(SegmentIndexReport {
+                    upgrading: true,
+                    ..SegmentIndexReport::default()
+                });
+            }
+        }
         match (current, resuming) {
             // A rebuild to the recorded features was interrupted: finish it
             // first, then honour `wanted`.
             (Some(features), true) => {
+                {
+                    // Begun by a build whose segments carried no format.
+                    let mut conn = self.pool.acquire().await?;
+                    super::fts_segment_upgrade::ensure_format_column(
+                        &mut conn,
+                        super::segments::SEGMENT_FORMAT,
+                    )
+                    .await?;
+                }
                 let mut report = Box::pin(self.reindex_records(features)).await?;
                 if wanted.is_some_and(|wanted| wanted != features) {
                     let next =
@@ -686,8 +870,19 @@ impl super::Fts5HistoryStore {
                 for statement in schema_for(features) {
                     sqlx::query(statement).execute(&self.pool).await?;
                 }
+                // A store written before segments carried their format holds
+                // the current format only (an upgrade adds the column first).
+                let mut conn = self.pool.acquire().await?;
+                super::fts_segment_upgrade::ensure_format_column(
+                    &mut conn,
+                    super::segments::SEGMENT_FORMAT,
+                )
+                .await?;
                 self.set_index_features(features);
-                Ok(SegmentIndexReport::default())
+                Ok(SegmentIndexReport {
+                    upgrading,
+                    ..SegmentIndexReport::default()
+                })
             }
             // Other features, another format, or no segment index yet (a new
             // store, or one whose coding sessions still have token rows).
@@ -709,6 +904,7 @@ impl super::Fts5HistoryStore {
             // tables the segments replace (operator decision 2026-11-25:
             // one kind of index for coding sessions and chat history).
             let legacy = legacy_token_records(tx.conn()).await?;
+            super::fts_segment_upgrade::drop_previous_tables(tx.conn()).await?;
             for table in [
                 "history_words",
                 "history_subs",
@@ -926,6 +1122,11 @@ fn conversation_key(id: &str) -> String {
 /// The prefix of an adapter conversation's segment key.
 const CONVERSATION_KEY_PREFIX: &str = "conversation:";
 
+/// The adapter conversation id a segment key names, if it names one.
+pub(crate) fn conversation_id_of_key(key: &str) -> Option<&str> {
+    key.strip_prefix(CONVERSATION_KEY_PREFIX)
+}
+
 /// Index the adapter conversation `id` (`source`, tenant zero's) as one
 /// segment of `title` and `body` (its searchable body, as `conversations`
 /// stores it).
@@ -940,11 +1141,13 @@ pub(crate) async fn index_conversation(
     let key = conversation_key(id);
     sqlx::query(
         "INSERT OR IGNORE INTO history_segments \
-             (session_id, org_id, source, turn_start, turn_end) VALUES (?, ?, ?, 0, 0)",
+             (session_id, org_id, source, turn_start, turn_end, format) \
+             VALUES (?, ?, ?, 0, 0, ?)",
     )
     .bind(&key)
     .bind(crate::DEFAULT_TENANT_ID)
     .bind(source)
+    .bind(i64::from(super::segments::SEGMENT_FORMAT))
     .execute(&mut *conn)
     .await?;
     let seg: i64 =
@@ -977,9 +1180,17 @@ pub(crate) async fn drop_conversation(
     body: &str,
 ) -> ChatHistoryResult<()> {
     let key = conversation_key(id);
+    // Its one segment goes whole, so one still in the previous format is not
+    // rebuilt first: only its full-trigram row, the same in both formats, is
+    // removed (`super::fts_segment_upgrade`).
+    let previous = super::fts_segment_upgrade::is_previous(conn, &key).await?;
     for (seg, _) in segment_rows(conn, &key).await? {
         let text = super::segments::render_text(title, body, features);
-        let words = [(TextClass::Authored, text.clone())];
+        let words = if previous {
+            Vec::new()
+        } else {
+            vec![(TextClass::Authored, text.clone())]
+        };
         unindex_text(conn, features, seg, &text, &words).await?;
         sqlx::query("DELETE FROM history_segments WHERE seg = ?")
             .bind(seg)
@@ -1001,22 +1212,43 @@ pub(crate) async fn conversation_candidates(
     substring_expression: Option<&str>,
 ) -> ChatHistoryResult<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    let mut lookups = vec![("history_words", words_expression)];
+    // One snapshot for every table read, so a batch of an upgrade from the
+    // previous format that commits meanwhile hides no conversation from
+    // both (`super::fts_segment_upgrade`).
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+    let previous = super::fts_segment_upgrade::upgrade_open(&mut tx).await?;
+    // The word tables, each over the segments of its format (a word-table
+    // row's segment is `rowid / 4` in the current format, its rowid in the
+    // previous one); the full-trigram table is the same in both formats,
+    // one row per segment.
+    let mut lookups: Vec<(String, &str)> = word_tables(previous)
+        .into_iter()
+        .map(|(table, segment, format)| {
+            (
+                format!(
+                    "format = {format} AND seg IN \
+                     (SELECT {segment} FROM {table} WHERE {table} MATCH ?)"
+                ),
+                words_expression,
+            )
+        })
+        .collect();
     if let (true, Some(expression)) = (features.full_trigrams, substring_expression) {
-        lookups.push(("history_subs", expression));
+        lookups.push((
+            "seg IN (SELECT rowid FROM history_subs WHERE history_subs MATCH ?)".to_string(),
+            expression,
+        ));
     }
     let placeholders = vec!["?"; sources.len()].join(", ");
-    for (table, expression) in lookups {
+    for (rule, expression) in lookups {
         let sql = format!(
-            "SELECT session_id FROM history_segments WHERE source IN ({placeholders}) \
-               AND seg IN (SELECT {} FROM {table} WHERE {table} MATCH ?)",
-            row_segment(table)
+            "SELECT session_id FROM history_segments WHERE source IN ({placeholders}) AND {rule}"
         );
         let mut query = sqlx::query(&sql);
         for source in sources {
             query = query.bind(source.as_str());
         }
-        for row in query.bind(expression).fetch_all(&mut *conn).await? {
+        for row in query.bind(expression).fetch_all(&mut *tx).await? {
             let key: String = row.try_get("session_id")?;
             if let Some(id) = key.strip_prefix(CONVERSATION_KEY_PREFIX) {
                 out.insert(id.to_string());
@@ -1118,7 +1350,10 @@ impl super::Fts5HistoryStore {
         trigrams: &[String],
     ) -> ChatHistoryResult<BTreeSet<String>> {
         let features = self.index_features();
-        let mut conn = self.pool.acquire().await?;
+        let mut pooled = self.pool.acquire().await?;
+        // One snapshot for every read (see [`conversation_candidates`]).
+        let mut conn = sqlx::Connection::begin(&mut *pooled).await?;
+        let previous = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
         let mut intersection: Option<BTreeSet<String>> = None;
         let narrow = |intersection: &mut Option<BTreeSet<String>>, set: BTreeSet<String>| {
             *intersection = Some(match intersection.take() {
@@ -1136,64 +1371,62 @@ impl super::Fts5HistoryStore {
             }
         } else {
             for word in words {
-                let set = word_sessions(&mut conn, word).await?;
+                let set = word_sessions(&mut conn, word, previous).await?;
                 narrow(&mut intersection, set);
                 if intersection.as_ref().is_some_and(BTreeSet::is_empty) {
                     break;
                 }
             }
         }
-        let found = intersection.unwrap_or_default();
-        // The segments index the text as written, stop words and all, while
-        // the token rule counts only the words the blind index keeps (no
-        // stop words, the caps): each candidate is checked against the
-        // tokens its payload yields, so the candidate set is the rule's,
-        // token for token, and the chat-history ranking over it is the SDS8
-        // store's.
-        let mut kept = BTreeSet::new();
-        for session_id in found {
-            let row = sqlx::query("SELECT payload_frame FROM chat_sessions WHERE session_id = ?")
-                .bind(&session_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-            let Some(row) = row else {
-                continue;
-            };
-            let frame: Vec<u8> = row.try_get("payload_frame")?;
-            let payload: crate::chat_history::ChatConversationPayload =
-                serde_json::from_slice(&crate::chat_history::decompress_framed(&frame)?)?;
-            if meets_token_rule(&payload, words, trigrams) {
-                kept.insert(session_id);
+        // SDS30 (SDS-AREQ13): the candidates are the segment index's, with
+        // no second check against the blind index's tokens (its stop words
+        // and per-session caps), so every indexed word is searchable and no
+        // payload is decompressed to choose candidates.
+        Ok(intersection.unwrap_or_default())
+    }
+
+    /// The records a chat-history search finds, each with its score, read
+    /// from the segment index alone (`specs/Encrypted-Chat-History-Database.md`
+    /// § "One ranking for chat-history and coding-session search").
+    ///
+    /// Every word of `words` must be found in a record: as a word of the
+    /// stemmed word table, else (with `full-trigrams`, a word of three or more
+    /// characters) as a contiguous substring of the trigram table. A record
+    /// missing one is not found. With no word (`words` empty: stop words or
+    /// one-letter words only), `whole_query` must be such a substring.
+    ///
+    /// A record's score is the sum over the words of its best `bm25()` over
+    /// its segments ([`best_scores`]): the word table's, else the trigram
+    /// table's at [`SUBSTRING_SCORE_WEIGHT`].
+    pub(crate) async fn index_scores(
+        &self,
+        words: &[String],
+        whole_query: &str,
+    ) -> ChatHistoryResult<BTreeMap<String, f64>> {
+        let features = self.index_features();
+        let mut pooled = self.pool.acquire().await?;
+        // One snapshot for every read (see [`conversation_candidates`]).
+        let mut conn = sqlx::Connection::begin(&mut *pooled).await?;
+        let previous = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
+        let word_tables: Vec<(&str, &str, Option<u32>)> = word_tables(previous)
+            .into_iter()
+            .map(|(table, segment, format)| (table, segment, Some(format)))
+            .collect();
+        if words.is_empty() {
+            return substring_scores(&mut conn, features, &whole_query.trim().to_lowercase()).await;
+        }
+        let mut total: Option<BTreeMap<String, f64>> = None;
+        for word in words {
+            let mut scores = best_scores(&mut conn, &word_tables, word).await?;
+            // A record that holds the word only inside longer words.
+            for (id, score) in substring_scores(&mut conn, features, word).await? {
+                scores.entry(id).or_insert(score);
+            }
+            total = Some(crate::chat_history::add_word_scores(total.take(), scores));
+            if total.as_ref().is_some_and(BTreeMap::is_empty) {
+                break;
             }
         }
-        Ok(kept)
+        Ok(total.unwrap_or_default())
     }
-}
-
-/// Whether the blind-index tokens of `payload`
-/// (`chat_history::for_each_session_token`) hold every one of `words`, or
-/// every one of `trigrams` (the token rule of a chat-history search).
-fn meets_token_rule(
-    payload: &crate::chat_history::ChatConversationPayload,
-    words: &[String],
-    trigrams: &[String],
-) -> bool {
-    use crate::chat_history::BlindTokenKind;
-    let mut held_words: BTreeSet<String> = BTreeSet::new();
-    let mut held_trigrams: BTreeSet<String> = BTreeSet::new();
-    crate::chat_history::for_each_session_token(
-        &payload.title,
-        payload.turns.iter().map(|turn| turn.content.as_str()),
-        |kind, token| match kind {
-            BlindTokenKind::Word => {
-                held_words.insert(token.to_string());
-            }
-            BlindTokenKind::Trigram => {
-                held_trigrams.insert(token.to_string());
-            }
-            _ => {}
-        },
-    );
-    (!words.is_empty() && words.iter().all(|word| held_words.contains(word)))
-        || (!trigrams.is_empty() && trigrams.iter().all(|gram| held_trigrams.contains(gram)))
 }

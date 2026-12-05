@@ -1065,8 +1065,8 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
         "claude-code 2.1.139 is below the verified range"
     );
     assert!(
-        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.313", None).is_none(),
-        "claude-code 2.1.313 is above the verified range"
+        launcher_spec(dir.path(), AgentType::ClaudeCode, "2.1.333", None).is_none(),
+        "claude-code 2.1.333 is above the verified range"
     );
     assert!(
         launcher_spec(dir.path(), AgentType::Codex, "0.162.1", None).is_none(),
@@ -1087,7 +1087,7 @@ async fn test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly() {
             "the requesting agent reports a version outside the range",
             Some(verified()),
             first_turn(true, main_loop_tools(Some(monitor_tool(true)))),
-            claude_user_agent("2.1.313"),
+            claude_user_agent("2.1.333"),
         ),
         (
             "the request does not declare the stream-watching tool",
@@ -1907,5 +1907,417 @@ async fn test_managed_proxy_consults_each_sessions_own_organization() {
         upstream.requests().len(),
         1,
         "only A's request reached the provider"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Keeping the monitor armed: proxy re-arm after expiry (FM2, FM-AREQ14)
+// ---------------------------------------------------------------------------
+//
+// `specs/Agent-Notification-Channel.md` § "Keeping the monitor armed: proxy
+// re-arm after expiry". The end-of-watch notices are the shapes claude-code
+// 2.1.300 composes (read from its shipped bundle): a bounded watch's expiry is
+// a housekeeping event naming only the task (`<task-id>`, no `<status>`, no
+// `<tool-use-id>`), whose task id the harness gave in the tool result
+// ("Monitor started (task <id>, …"); a stop or exit carries the task's
+// `<tool-use-id>` and an ending `<status>`. The daemon database is a real one
+// migrated by the real schema, written as the session's own monitor writes it.
+
+/// The harness's answer to a bounded `Monitor` call, as claude-code 2.1.300
+/// words it.
+fn bounded_monitor_started(task: &str) -> String {
+    format!(
+        "Monitor started (task {task}, expires in 10m unless the source ends first; you get one \
+         notice at expiry \u{2014} re-arm if you still need the watch). You will be notified on \
+         each event. Keep working \u{2014} do not poll or sleep. Events may arrive while you are \
+         waiting for the user \u{2014} an event is not their reply."
+    )
+}
+
+/// The housekeeping notice claude-code 2.1.300 sends when a bounded watch
+/// reaches its deadline, just before it stops the task.
+fn expiry_notice(task: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<summary>Monitor event: \
+         \"{MONITOR_DESCRIPTION}\"</summary>\n<event>[Monitor expired after 10m with 3 events \
+         delivered. Re-arm it if you still need the watch.]</event>\n</task-notification>"
+    )
+}
+
+/// The notice of a task that stopped, naming its tool use.
+fn stopped_notice(task: &str, tool_use_id: &str) -> String {
+    format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{tool_use_id}</tool-use-id>\
+         \n<status>stopped</status>\n<summary>Task \"{MONITOR_DESCRIPTION}\" was \
+         stopped</summary>\n</task-notification>"
+    )
+}
+
+fn user_text(text: &str) -> Value {
+    json!({"role": "user", "content": [{"type": "text", "text": text}]})
+}
+
+fn assistant_text(text: &str) -> Value {
+    json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
+}
+
+fn tool_result_turn(tool_use_id: &Value, result: &str) -> Value {
+    json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tool_use_id, "content": result}
+    ]})
+}
+
+/// The marker a response carries, if any.
+fn synthesized_marker(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get(SYNTHESIZED_RESPONSE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+/// A daemon database migrated by the real schema, and the session's own
+/// monitor's presence writer on it.
+async fn presence_database(dir: &Path) -> (PathBuf, ah_notification_routing::MonitorPresence) {
+    let database = dir.join("daemon.sqlite");
+    let store = ah_notification_routing::NotificationStore::open_at_url(&format!(
+        "sqlite:{}",
+        database.display()
+    ))
+    .await
+    .expect("migrate the notification schema");
+    (
+        database,
+        ah_notification_routing::MonitorPresence::new(store.pool().clone()),
+    )
+}
+
+/// One conversation of the session's own main loop, sent through the proxy as
+/// Claude Code sends it (streaming, the bounded `Monitor` declared), keeping the
+/// history the harness keeps — the synthesized turns included.
+struct MainLoop<'a> {
+    session: &'a ProxiedSession,
+    messages: Vec<Value>,
+}
+
+impl MainLoop<'_> {
+    fn request(&self) -> Value {
+        main_loop_request(
+            true,
+            main_loop_tools(Some(monitor_tool(false))),
+            self.messages.clone(),
+        )
+    }
+
+    /// Send the conversation as it stands; the assembled message of a
+    /// synthesized answer, with its marker.
+    async fn send(&self) -> (Option<String>, Option<Value>) {
+        let response = self.session.send(&self.request(), &claude_user_agent(CLAUDE_VERSION)).await;
+        assert_eq!(response.status(), 200);
+        let marker = synthesized_marker(&response);
+        let body = response.text().await.expect("body");
+        let message = marker.as_ref().map(|_| {
+            assemble_anthropic_stream(&body)
+                .unwrap_or_else(|error| panic!("invalid Anthropic SSE: {error}\n{body}"))
+        });
+        (marker, message)
+    }
+}
+
+/// The proxy re-arms an ended watch, and only within its bounds:
+///
+/// - keyed on the end-of-watch notice of a `toolu_agentharbor_monitor_` watch
+///   (the bounded watch's expiry, which names only its task), a request that
+///   continues a tool loop defers the re-arm, and the next request that starts
+///   a turn gets `toolu_agentharbor_monitor_rearm_1` calling the bound command
+///   with `--since` the last event the monitor delivered, marked
+///   `monitor-rearm`, recorded in the ledger and never forwarded;
+/// - the same request again is forwarded: one re-arm per ended watch;
+/// - the re-arm's own result is folded out of what the provider is sent;
+/// - when that watch stops too (`<status>stopped</status>` naming its tool
+///   use), no second re-arm comes within `monitor-rearm-min-interval`; after
+///   it, `..._rearm_2` with the new `--since`;
+/// - past `monitor-rearm-max` there is no further re-arm;
+/// - keyed on a stale presence record: a session whose Request #1 found its
+///   monitor attached is not bootstrapped and not re-armed while the heartbeat
+///   is fresh, and is re-armed once the record goes stale.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds() {
+    use ah_domain_types::monitor_bootstrap::{
+        MonitorRearmBounds, SYNTHESIZED_MONITOR_REARM, SYNTHETIC_REARM_TOOL_USE_ID_PREFIX,
+    };
+    use ah_notification_routing::MONITOR_PRESENCE_TTL;
+    let mut log = TestLog::new("proxy_rearms_an_ended_watch_at_a_turn_start_within_its_bounds");
+    const MIN_INTERVAL: Duration = Duration::from_secs(2);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (database, presence) = presence_database(dir.path()).await;
+    let mut spec = launcher_spec(
+        dir.path(),
+        AgentType::ClaudeCode,
+        CLAUDE_VERSION,
+        Some(database.clone()),
+    )
+    .expect("verified");
+    spec.rearm = MonitorRearmBounds {
+        min_interval_secs: MIN_INTERVAL.as_secs(),
+        max: 3,
+    };
+    let ledger = spec.ledger.clone().expect("ledger");
+    let session = ProxiedSession::start(Some(bootstrap_for(spec.clone()))).await;
+    let mut main = MainLoop {
+        session: &session,
+        messages: vec![user_text("Fix the failing test.")],
+    };
+    let forwarded = |count: usize, case: &str| {
+        assert_eq!(session.upstream.requests().len(), count, "{case}");
+    };
+
+    // ---- the bootstrap, and its watch running ----
+    let (marker, bootstrap) = main.send().await;
+    assert_eq!(marker.as_deref(), Some(SYNTHESIZED_MONITOR_BOOTSTRAP));
+    let bootstrap = bootstrap.expect("the bootstrap turn");
+    let bootstrap_id = synthesized_tool_use(&bootstrap)["id"].clone();
+    main.messages
+        .push(json!({"role": "assistant", "content": bootstrap["content"].clone()}));
+    main.messages.push(tool_result_turn(
+        &bootstrap_id,
+        &bounded_monitor_started("bwatch1"),
+    ));
+    presence
+        .heartbeat(ORG, SESSION, 41, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "the bootstrap's result goes upstream"
+    );
+    forwarded(1, "the bootstrap's result");
+    main.messages.push(assistant_text("Looking at the test."));
+    main.messages.push(user_text("Carry on."));
+    assert_eq!(main.send().await.0, None, "a running watch is not re-armed");
+    forwarded(2, "a turn start while the watch runs");
+
+    // ---- the watch expires during a tool loop: the re-arm defers ----
+    // The expired monitor's stream ends, and it withdraws its presence; what
+    // it delivered stays recorded (`monitor-delivered`).
+    presence.withdraw(ORG, SESSION).await.expect("withdraw");
+    main.messages.push(json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_bash_1", "name": "Bash", "input": {"command": "cargo test"}}
+    ]}));
+    main.messages.push(json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "1 failed"},
+        {"type": "text", "text": expiry_notice("bwatch1")}
+    ]}));
+    log.record(format!("tool-loop request: {}", main.request()));
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "a request continuing a tool loop never gets the re-arm, even carrying the notice"
+    );
+    forwarded(3, "the deferred request is forwarded");
+
+    // ---- the next turn start is answered with the re-arm ----
+    main.messages.push(assistant_text("The test still fails."));
+    main.messages.push(user_text("Look again."));
+    let (marker, rearm) = main.send().await;
+    log.record(format!("re-arm 1: {marker:?} {rearm:?}"));
+    assert_eq!(marker.as_deref(), Some(SYNTHESIZED_MONITOR_REARM));
+    forwarded(3, "the re-armed request never reaches the provider");
+    let rearm = rearm.expect("the re-arm turn");
+    let call = synthesized_tool_use(&rearm).clone();
+    assert_eq!(
+        call["id"],
+        json!(format!("{SYNTHETIC_REARM_TOOL_USE_ID_PREFIX}1")),
+        "{rearm}"
+    );
+    assert!(
+        call["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with(SYNTHETIC_TOOL_USE_ID_PREFIX)),
+        "a re-arm is keyed like the bootstrap"
+    );
+    assert_eq!(call["name"], "Monitor");
+    assert_eq!(
+        call["input"]["command"],
+        json!(format!("{} --since 41", spec.command)),
+        "the bound command, from the last event the monitor delivered"
+    );
+    assert_input_satisfies_schema(&call["input"], &monitor_tool(false));
+    assert_eq!(rearm["content"][0]["text"], json!(ANC_AREQ6_BOOTSTRAP_TEXT));
+    let records = ledger_records(&ledger);
+    let record = records.last().expect("the re-arm is recorded");
+    assert_eq!(record["kind"], "monitor_rearm", "{records:?}");
+    assert_eq!(record["tool_use_id"], call["id"]);
+    assert_eq!(record["since"], 41);
+    assert!(record["provider_original"].is_null());
+
+    // ---- the re-arm runs, and is folded out of the provider's request ----
+    main.messages
+        .push(json!({"role": "assistant", "content": rearm["content"].clone()}));
+    main.messages.push(tool_result_turn(
+        &call["id"],
+        &bounded_monitor_started("bwatch2"),
+    ));
+    presence
+        .heartbeat(ORG, SESSION, 57, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+    assert_eq!(main.send().await.0, None);
+    forwarded(4, "the re-arm's result goes upstream");
+    let upstream = upstream_text(session.upstream.requests().last().expect("forwarded"));
+    assert!(
+        !upstream.contains(SYNTHETIC_TOOL_USE_ID_PREFIX) && upstream.contains("--since 41"),
+        "the provider sees the folded note, never the synthesized call: {upstream}"
+    );
+
+    // ---- the second watch stops at once: the minimum interval holds ----
+    presence.withdraw(ORG, SESSION).await.expect("withdraw");
+    main.messages.push(assistant_text("Watching again."));
+    main.messages.push(user_text(&stopped_notice(
+        "bwatch2",
+        call["id"].as_str().expect("id"),
+    )));
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "no second re-arm within monitor-rearm-min-interval"
+    );
+    forwarded(5, "the request inside the interval");
+    tokio::time::sleep(MIN_INTERVAL + Duration::from_millis(200)).await;
+    let (marker, second) = main.send().await;
+    assert_eq!(
+        marker.as_deref(),
+        Some(SYNTHESIZED_MONITOR_REARM),
+        "after the interval"
+    );
+    let second = second.expect("the second re-arm");
+    let second_call = synthesized_tool_use(&second).clone();
+    assert_eq!(
+        second_call["id"],
+        json!(format!("{SYNTHETIC_REARM_TOOL_USE_ID_PREFIX}2"))
+    );
+    assert_eq!(
+        second_call["input"]["command"],
+        json!(format!("{} --since 57", spec.command))
+    );
+    forwarded(5, "the second re-arm is not forwarded");
+
+    // ---- the same ended watch is re-armed once ----
+    // Past the interval and under the maximum, so only the one-per-ended-watch
+    // bound can refuse it.
+    tokio::time::sleep(MIN_INTERVAL + Duration::from_millis(200)).await;
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "the same request again is forwarded: one re-arm per ended watch"
+    );
+    forwarded(6, "the repeated request");
+
+    // ---- a third watch, and past monitor-rearm-max there is none ----
+    let mut ended = second_call;
+    for (n, task) in [(3, "bwatch3"), (4, "bwatch4")] {
+        main.messages.push(json!({"role": "assistant", "content": [
+            {"type": "text", "text": ANC_AREQ6_BOOTSTRAP_TEXT}, ended.clone()
+        ]}));
+        main.messages.push(tool_result_turn(
+            &ended["id"],
+            &bounded_monitor_started(task),
+        ));
+        assert_eq!(main.send().await.0, None, "watch {task} starts");
+        main.messages.push(assistant_text("Watching."));
+        main.messages.push(user_text(&expiry_notice(task)));
+        tokio::time::sleep(MIN_INTERVAL + Duration::from_millis(200)).await;
+        let (marker, next) = main.send().await;
+        if n == 3 {
+            assert_eq!(
+                marker.as_deref(),
+                Some(SYNTHESIZED_MONITOR_REARM),
+                "re-arm 3"
+            );
+            ended = synthesized_tool_use(&next.expect("re-arm 3")).clone();
+            assert_eq!(
+                ended["id"],
+                json!(format!("{SYNTHETIC_REARM_TOOL_USE_ID_PREFIX}3"))
+            );
+        } else {
+            assert_eq!(
+                marker, None,
+                "monitor-rearm-max (3) re-arms were made; the fourth ended watch is not re-armed"
+            );
+        }
+    }
+    forwarded(9, "past the maximum every request is forwarded");
+    let rearms = ledger_records(&ledger)
+        .into_iter()
+        .filter(|record| record["kind"] == "monitor_rearm")
+        .count();
+    assert_eq!(rearms, 3, "three re-arms recorded");
+
+    // ---- keyed on a stale presence record ----
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (database, presence) = presence_database(dir.path()).await;
+    presence
+        .heartbeat(ORG, SESSION, 12, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+    let mut spec = launcher_spec(
+        dir.path(),
+        AgentType::ClaudeCode,
+        CLAUDE_VERSION,
+        Some(database),
+    )
+    .expect("verified");
+    spec.rearm = MonitorRearmBounds {
+        min_interval_secs: MIN_INTERVAL.as_secs(),
+        max: 5,
+    };
+    let session = ProxiedSession::start(Some(bootstrap_for(spec.clone()))).await;
+    let mut main = MainLoop {
+        session: &session,
+        messages: vec![user_text("Fix the failing test.")],
+    };
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "an attached monitor suppresses the bootstrap and closes the latch"
+    );
+    main.messages.push(assistant_text("Looking."));
+    main.messages.push(user_text("Carry on."));
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "a fresh heartbeat is not re-armed"
+    );
+    let dead_at = chrono::Utc::now()
+        - chrono::Duration::from_std(MONITOR_PRESENCE_TTL + Duration::from_secs(5)).expect("age");
+    presence.heartbeat(ORG, SESSION, 12, dead_at).await.expect("stale heartbeat");
+    main.messages.push(assistant_text("Still looking."));
+    main.messages.push(user_text("And now?"));
+    let (marker, rearm) = main.send().await;
+    log.record(format!("presence re-arm: {marker:?} {rearm:?}"));
+    assert_eq!(
+        marker.as_deref(),
+        Some(SYNTHESIZED_MONITOR_REARM),
+        "a stale presence record, with no watch of its own running, is re-armed"
+    );
+    let call = synthesized_tool_use(rearm.as_ref().expect("re-arm")).clone();
+    assert_eq!(
+        call["id"],
+        json!(format!("{SYNTHETIC_REARM_TOOL_USE_ID_PREFIX}1"))
+    );
+    assert_eq!(
+        call["input"]["command"],
+        json!(format!("{} --since 12", spec.command))
+    );
+    assert_eq!(session.upstream.requests().len(), 2);
+    // Past the interval, so only the one-per-ended-watch bound can refuse it.
+    tokio::time::sleep(MIN_INTERVAL + Duration::from_millis(200)).await;
+    assert_eq!(
+        main.send().await.0,
+        None,
+        "the same dead monitor is re-armed once"
     );
 }

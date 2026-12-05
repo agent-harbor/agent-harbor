@@ -1557,6 +1557,104 @@ pub(crate) fn ahr_events_to_timeline_with_coverage(
     Ok((timeline, identity, coverage))
 }
 
+/// Where an AHR recording's **latest completed turn** ends, the cut a seed
+/// takes (`specs/Persistent-Agents.md` § Seeding a session, "The cut, the
+/// task and the loss notice"): the prefix ending at the last agent message
+/// that follows a user input with no tool call of that turn still open.
+///
+/// A turn runs from one user input to the next. Its last agent message ends
+/// it as a completed turn when no call the turn opened is still open there
+/// and the turn opens no call after it; a turn that ends with an open call or
+/// with no agent message after its last call is in flight, and is left out
+/// with everything after the previous completed turn. A later user input
+/// with no answer yet is left out too. Thinking is not an agent message.
+///
+/// Events are decoded with the reader every import uses
+/// ([`ahr_events_to_timeline_with_coverage`]), so a call and its result are
+/// paired by `tool_execution_id` exactly as the import pairs them.
+///
+/// Returns `(end, event_idx)`: the cut is `events[..end]`, and `event_idx`
+/// is its highest agent-event sequence, the seed's covered sequence. `None`
+/// for a recording with no completed turn.
+///
+/// # Errors
+///
+/// An agent-event payload the reader cannot decode.
+pub(crate) fn latest_completed_turn_cut(events: &[AhrEvent]) -> Result<Option<(usize, u64)>> {
+    // The candidate end of the turn being read: the position and sequence of
+    // its last agent message, valid only while no call opened after it.
+    let mut candidate: Option<(usize, u64)> = None;
+    let mut completed: Option<(usize, u64)> = None;
+    let mut in_turn = false;
+    let mut open_calls: HashSet<String> = HashSet::new();
+    // Calls without a `tool_execution_id` cannot be paired; one counts as
+    // open until the turn ends.
+    let mut unnamed_open_calls = 0usize;
+    let settle = |candidate: Option<(usize, u64)>,
+                  open: &HashSet<String>,
+                  unnamed: usize,
+                  completed: &mut Option<(usize, u64)>| {
+        if let Some(end) = candidate.filter(|_| open.is_empty() && unnamed == 0) {
+            *completed = Some(end);
+        }
+    };
+    for (index, event) in events.iter().enumerate() {
+        let AhrEvent::AgentEvent {
+            event_idx,
+            event_kind_tag,
+            payload,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let decoded = match ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? {
+            DecodedAhrPayload::Kind(kind) => kind,
+            DecodedAhrPayload::ToolUse { execution_id, .. } => {
+                if in_turn {
+                    if execution_id.is_empty() {
+                        unnamed_open_calls += 1;
+                    } else {
+                        open_calls.insert(execution_id);
+                    }
+                    // A call after the candidate means the turn went on.
+                    candidate = None;
+                }
+                continue;
+            }
+            DecodedAhrPayload::RawNativeRecord | DecodedAhrPayload::NotImported(_) => continue,
+        };
+        if let Some(call) = decoded.tool_result_call_id() {
+            open_calls.remove(call);
+            continue;
+        }
+        match decoded {
+            ObservedEventKind::UserMessage { .. } => {
+                if in_turn {
+                    settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+                }
+                in_turn = true;
+                candidate = None;
+                open_calls.clear();
+                unnamed_open_calls = 0;
+            }
+            ObservedEventKind::AgentMessage {
+                is_thinking: false, ..
+            } if in_turn => {
+                // An answer given while a call is still open does not end
+                // the turn.
+                candidate = (open_calls.is_empty() && unnamed_open_calls == 0)
+                    .then(|| (index + 1, u64::from(*event_idx)));
+            }
+            _ => {}
+        }
+    }
+    if in_turn {
+        settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+    }
+    Ok(completed)
+}
+
 /// What one AHR agent-event payload is to the timeline.
 enum DecodedAhrPayload {
     /// A timeline event.
@@ -1783,6 +1881,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         // The derived prevented-halts level (PHM-AREQ1), not a timeline item.
@@ -3889,7 +3989,7 @@ impl SessionFileAgent {
         }
     }
 
-    fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
+    pub(crate) fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
         match agent_type {
             AgentType::ClaudeCode => Some(SessionFileAgent::ClaudeCode),
             AgentType::Codex => Some(SessionFileAgent::Codex),

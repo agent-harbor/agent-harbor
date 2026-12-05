@@ -1,0 +1,95 @@
+#+TITLE: Four webhook adapters test their signature check only against their own signing helper, with no known-answer vector
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 7a089ee96
+  :area: crates/ah-bot-manager/src/adapters/github, crates/ah-bot-manager/src/adapters/gitlab, crates/ah-bot-manager/src/adapters/linear, crates/ah-bot-manager/src/adapters/whatsapp, docs/contributors/Designing-Automated-Tests.md
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-docs-contributors-part-1, batch d004), checked 2026-11-30
+  :END:
+
+* Observed
+
+  The GitHub, GitLab (modern =webhook-signature= scheme), Linear and
+  WhatsApp adapters sign their test fixtures with their own
+  =compute_signature= and check them with their own =verify_signature=
+  (for example =github/tests.rs=: =let sig = compute_signature(secret,
+  body);=). None of their tests holds a signature computed outside the
+  adapter: no documented vector, no captured delivery. A mistake shared by
+  the helper and the verifier (the signed-input string, the header
+  prefix, hex versus base64, the timestamp format) passes every test while
+  real deliveries fail verification.
+
+  The Slack adapter shows the intended form: =slack/tests.rs= "checks the
+  =verify_signature= impl against Slack's documented vector", with
+  =DOC_SECRET= and =DOC_EXPECTED= constants.
+
+  Until this batch, =docs/contributors/Designing-Automated-Tests.md= told
+  contributors to do exactly this: "Use the adapter's own
+  =verify_signature= method to _generate_ the test fixture's signature
+  ... This guarantees test fixtures stay in lock-step with the real
+  verification path."
+
+* Expected
+
+  =docs/contributors/Designing-Automated-Tests.md= § Mocking Third-Party
+  External Services → Anti-patterns, as amended in this batch (commit
+  =7e2782ba2=): "The adapter's signing helper (=compute_signature=) is
+  pinned by known-answer tests: fixed vectors from the platform's
+  documentation, or captured real deliveries, each with its exact signed
+  bytes, secret and expected signature. The production verifier accepts
+  those and rejects the same delivery with a modified body, a wrong secret
+  and, where the platform defines one, a stale timestamp. Once pinned, the
+  helper signs the other fixtures".
+
+* Evidence
+
+  Demonstrated by a search of the code at =7a089ee96= (=agents=). Nothing
+  was built or run.
+
+  #+begin_example
+  $ git grep -nE '"(sha256=|v0=|v1=)?[0-9a-f]{64}"' -- crates
+  crates/ah-bot-manager/src/adapters/slack/tests.rs:30:const DOC_EXPECTED: &str = "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503";
+  $ for a in github gitlab linear slack whatsapp; do grep -n -iE 'DOC_|known|documented|vector' crates/ah-bot-manager/src/adapters/$a/tests.rs | head -3; done
+  (output abbreviated to the matched phrases, per adapter)
+  github: "Sanity: TTL constant matches GitHub's documented 1-hour token", "the signature constant matches GitHub's documented header" (no vector)
+  gitlab: "DEFAULT_THREAD_BUDGET is the documented cap" (no vector)
+  linear: "Any of Linear's documented IPs round-trips" (no vector)
+  slack:  "checks the `verify_signature` impl against Slack's documented vector", DOC_SECRET, DOC_EXPECTED
+  whatsapp: (no hit)
+  $ grep -n "compute_signature" crates/ah-bot-manager/src/adapters/{github,linear,whatsapp}/tests.rs
+  github/tests.rs:204:    let sig = compute_signature(secret, body);
+  linear/tests.rs:366:    let sig = compute_signature(secret, body);
+  whatsapp/tests.rs:46:    let sig = compute_signature(TEST_APP_SECRET, &body);
+  #+end_example
+
+  The GitLab legacy =X-Gitlab-Token= scheme is a byte compare of a shared
+  token and needs no vector; its modern scheme is
+  =HMAC-SHA256(secret, "t=<unix_ts>." + body)= and does.
+
+  An independent checker upheld the review's claim about the guide
+  (design, medium) and found no known-answer vectors in the adapters'
+  signature modules; the per-adapter search above is this filing's.
+
+  Searched =issues/= and the full history of =issues/= (=git log -i -S= for
+  =verify_signature=, =compute_signature=, =known-answer=): no record.
+
+* Related
+
+  - =issues/2026-11-30-fm11s-issue-assignment-and-label-triggers-cite-spec-sections-that-do-not-exist-so-who-may-start-work-by-label-is-unspecified.org=
+    (FM11's planned verification signs with the adapter's own logic).
+
+* Confirmation
+
+  The search above demonstrates the missing tests. The fix is the tests
+  themselves: one known-answer test per adapter, in its =tests.rs=, from
+  the platform's published example (GitHub documents a secret, payload
+  and =sha256== signature for =X-Hub-Signature-256=; Meta documents the
+  =X-Hub-Signature-256= scheme WhatsApp uses) or from a captured delivery,
+  asserting that =verify_signature= accepts it and rejects it with one
+  byte of the body changed and with another secret. The record closes
+  when each of the four adapters has one; a test that fails then is a
+  real verification bug.

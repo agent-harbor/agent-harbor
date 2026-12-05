@@ -182,3 +182,51 @@
       description: the same fixture runs under rigid/smart/agentic/program and produces a comparable results summary; the harness drives only through ah commands
       status: passing
       file: packages/loop-driver/tests/loop-ab-harness.test.ts
+
+** M7: The relaunch watchdog relaunches on any exit while the campaign is incomplete
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :complexity: medium
+   :END:
+
+   The design is
+   [[file:../specs/Long-Horizon-Task-Execution.md::Relaunch Watchdog][Long-Horizon-Task-Execution.md § Relaunch Watchdog]].
+   Today =implement::launch_agentic_supervisor= returns on a clean exit
+   without asking the probe, relaunches only after an unclean exit, and
+   records nothing in the ledger. =ah-lib/loops/agentic/implement.ts= passes
+   =maxRelaunches: 0= and =completionProbe: none=, so =ah implement --loop
+   agentic= has no watchdog at all. The agentic refine campaigns
+   (=crates/ah-cli/src/spec.rs= =agentic_completion_probe=,
+   =ah-lib/loops/refinement.ts= =completionProbeFor=) wire no probe either,
+   so a clean exit there ends the campaign before its gate passes.
+   =ah-workflow-commands.milestones.org= M9 describes those two choices as
+   "pure crash-resume"; this milestone replaces them.
+
+*** Deliverables
+    - [ ] =launch_agentic_supervisor= asks the campaign-complete probe after every supervisor exit, clean or not, and relaunches while the probe reports incomplete, up to =max_relaunches=; a launch with no probe keeps today's behaviour (a clean exit ends it)
+    - [ ] An exit the operator caused (the campaign cancelled, =ah= itself interrupted) is not relaunched
+    - [ ] An exit while the campaign's task holds a pending feedback request the supervisor raised is a wait: the watchdog relaunches when the request leaves =pending=, the relaunch does not count against =max_relaunches=, and the ledger records the wait with the request id
+    - [ ] A milestones-file completion probe for =ah implement --loop agentic=: complete when every milestone the campaign was given is =completed=; =implement.ts= sends it and defaults =maxRelaunches= to 3, with =--max-relaunches 0= disabling the watchdog
+    - [ ] The agentic refine campaigns (=ah spec refine=, =ah research refine=, =ah plan refine=) send their ledger probe: the gate passed under =--until-converged=, the round cap reached under =--rounds N=; =agentic_completion_probe= and =completionProbeFor('agentic', …)= change with their tests
+    - [ ] Each relaunch is recorded in the campaign's ledger (the milestones file for =ah implement=, the refinement or coverage ledger for a refine campaign) with the exit status that caused it and the attempt number
+    - [ ] When the budget is spent, the command exits non-zero naming the last exit status and the number of relaunches
+    - [ ] The comments in =implement.ts=, =utils.ts= (=SupervisorCompletionProbe=), =implement.rs= and =spec.rs= that call the watchdog crash-resume only are rewritten to the new contract
+
+*** Verification
+    - test_name: hands the watchdog a completion probe and the default relaunch budget
+      description: the agentic implement loop's launch request carries a completion probe naming the milestones file and maxRelaunches 3 when no --max-relaunches is given; control: --max-relaunches 5 is carried through. Committed as an expected failure (it.fails) until the loop is changed; the marker is removed with the fix
+      status: failing
+      file: ah-lib/tests/agentic-implement-relaunch.test.ts
+    - test_name: watchdog_relaunches_a_clean_exit_while_incomplete
+      description: with a stand-in supervisor that exits 0, the watchdog relaunches it while the probe reports incomplete and stops once it reports complete; with no probe a clean exit ends the launch after one run; an unclean exit with the probe incomplete is relaunched up to max_relaunches and then fails naming the status; each relaunch appears in the ledger with its exit status
+      status: pending
+      file: crates/ah-cli/src/implement.rs
+    - test_name: watchdog_waits_for_a_pending_feedback_request
+      description: a stand-in supervisor raises a feedback request and exits 0 with the probe incomplete; the watchdog does not relaunch while the request is pending, relaunches once it is answered, and the relaunch budget is unchanged; control: the same exit with no pending request is relaunched at once and counts against max_relaunches
+      status: pending
+      file: crates/ah-cli/src/implement.rs
+    - test_name: agentic_refine_relaunches_until_the_gate
+      description: an agentic spec refine whose supervisor exits cleanly before the ledger gate passes is relaunched and resumes from the ledger; once the gate passes a clean exit ends the command
+      status: pending
+      file: crates/ah-cli/src/spec.rs

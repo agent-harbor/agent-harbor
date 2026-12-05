@@ -21,17 +21,19 @@ initiative's authoritative requirements and routes to the detail specs:
 
 ## Implementation Status
 
-| Component                                                          | Status | Notes                                                                                                                                                                                                                                                                                                                                                             |
-| ------------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native local sandboxes (Linux, macOS, Windows)                     | ✓      | [`sandbox-core`](../crates/sandbox-core), [`ah-sandbox-macos`](../crates/ah-sandbox-macos), [`ah-sandbox-windows`](../crates/ah-sandbox-windows)                                                                                                                                                                                                                  |
-| `devcontainer` and `vm` kinds for agent launches                   | ✓      | `ah agent start` and the direct launchers only                                                                                                                                                                                                                                                                                                                    |
-| Kind selection consistent across commands                          | ⚠     | See [Current selection](#current-selection-per-command)                                                                                                                                                                                                                                                                                                           |
-| `[[sandbox-profile]]` config entries                               | ⚠     | Deprecated; read by the catalog as the keyed form with a warning                                                                                                                                                                                                                                                                                                  |
-| `SandboxSpec` domain type, profile catalog and resolver            | ✓      | [`ah-domain-types::sandbox`](../crates/ah-domain-types/src/sandbox.rs), [`ah-config-types::sandbox_profiles`](../crates/ah-config-types/src/sandbox_profiles.rs) (SBP-M1, SBP-M2); no launch path calls the resolver yet                                                                                                                                          |
-| Shared selection flags, launch paths on the resolver               | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                               |
-| `third_party_native_minimal_v1`: artifact, gate, Linux realization | ✓      | [`conformance.rs`](../crates/ah-sandbox/src/conformance.rs), [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so the profile refuses to establish rather than run with a weaker boundary |
-| `third_party_native_minimal_v1`: launcher routing                  | ☐      | No launcher calls `route_third_party_grant` or `establish` yet, so native routing of third-party grants is unreachable (fail-closed)                                                                                                                                                                                                                              |
-| `third_party_native_minimal_v1`: macOS and Windows                 | 🚧     | The gate is implemented for all three platforms, but no Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing stays disabled there. That is the fail-closed behaviour the gate specifies                                                                            |
+| Component                                                                       | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native local sandboxes (Linux, macOS, Windows)                                  | ✓      | [`sandbox-core`](../crates/sandbox-core), [`ah-sandbox-macos`](../crates/ah-sandbox-macos), [`ah-sandbox-windows`](../crates/ah-sandbox-windows)                                                                                                                                                                                                                                                                                                                                                               |
+| `devcontainer` and `vm` kinds for agent launches                                | ✓      | `ah agent start` and the direct launchers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Kind selection consistent across commands                                       | ⚠     | See [Current selection](#current-selection-per-command)                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `[[sandbox-profile]]` config entries                                            | ⚠     | Deprecated; read by the catalog as the keyed form with a warning                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `SandboxSpec` domain type, profile catalog and resolver                         | ✓      | [`ah-domain-types::sandbox`](../crates/ah-domain-types/src/sandbox.rs), [`ah-config-types::sandbox_profiles`](../crates/ah-config-types/src/sandbox_profiles.rs) (SBP-M1, SBP-M2); no launch path calls the resolver yet                                                                                                                                                                                                                                                                                       |
+| Shared selection flags, launch paths on the resolver                            | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `third_party_native_minimal_v1`: artifact, gate, Linux realization              | ✓      | [`conformance.rs`](../crates/ah-sandbox/src/conformance.rs), [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so the profile refuses to establish rather than run with a weaker boundary                                                                                                                                              |
+| `third_party_native_minimal_v1`: launcher routing                               | ☐      | No launcher calls `route_third_party_grant` or `establish` yet, so native routing of third-party grants is unreachable (fail-closed)                                                                                                                                                                                                                                                                                                                                                                           |
+| `third_party_native_minimal_v2`: artifact, gate, router rule, Linux realization | ✓      | Department SaaS Connectors M8 slice D: [`ThirdPartyProfile` and the `_v2` constants](../crates/ah-sandbox/src/conformance.rs), `select_third_party_confinement` in [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), `third_party_confinement_profile_floor` in [`policy_floor.rs`](../crates/ah-config-types/src/policy_floor.rs), `ProfileRequest::with_connector_listener_tcp_port` and the `confined-v2` probe role in [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile) |
+| `third_party_native_minimal_v2`: applied to an approved call                    | ☐      | No approved-call executor applies it yet (M8 slice I); it is never a configured profile                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `third_party_native_minimal_v1`: macOS and Windows                              | 🚧     | The gate is implemented for all three platforms, but no Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing stays disabled there. That is the fail-closed behaviour the gate specifies                                                                                                                                                                                                                         |
 
 Known gaps in the Linux realization, stated here rather than left to be discovered:
 
@@ -168,8 +170,12 @@ whose sets also differ per command.
 
 ## Named, versioned confinement profiles
 
-- `third_party_native_minimal_v1`: the **only** profile a third-party BYOS grant may use
-  for local/native execution. The generic `local`, `devcontainer`, and `disabled` profiles
+- `third_party_native_minimal_v1`: with `third_party_native_minimal_v2`, one of the
+  **only** two profiles a third-party BYOS grant may use for local/native execution:
+  `_v1` for every session under the grant, and `_v2` only for the confinement of an
+  approved department SaaS connector call under the router's rule in the note below
+  (Department SaaS Connectors M8, approved 2026-11-29 by operator (relayed by
+  fm-mgr)). The generic `local`, `devcontainer`, and `disabled` profiles
   are **explicitly rejected** for third-party grants (they permit host-home mounts, ambient
   network, or ptrace and are therefore not a sufficient boundary for untrusted-site-driven
   prompts). This is a **named, versioned** profile with **exact per-OS implementations** and
@@ -191,6 +197,51 @@ whose sets also differ per command.
     in [Extensions milestones](../milestones/2026-09-25-Extensions.milestones.org). The full brokered-egress tier
     remains the transparent **SNI-inspecting proxy** in the netns, which closes the residual
     (DNS-based filtering does not verify the TLS SNI actually sent).
+    _(Department SaaS Connectors M8, agent-proposed 2026-11-28, approved 2026-11-29
+    by operator (relayed by fm-mgr). ✓ Built 2026-12-04 (M8 slice D): the `_v2`
+    Linux realization, its conformance probe and artifact test, the router's
+    selection rule and exact `profile_name` match, and the policy floor's
+    per-confinement pin; ☐ no approved call runs under `_v2` yet (slice I). Operator decisions of 2026-11-27 (relayed by
+    fm-mgr): "a second outbound port in the third-party profile for the connector
+    listener"; and of 2026-11-28 (relayed by fm-mgr): the widened profile is a new
+    version with its own conformance artifact, and `_v1` stays as it is; and, also of
+    2026-11-28 (relayed by fm-mgr): under a third-party grant the session's own connector
+    credentials are bound nowhere, and only approved connector calls use the second
+    port.)_ The Linux
+    realization grants a confined process exactly one outbound TCP connect port today,
+    the provider credential broker's (`ProfileRequest::broker_tcp_port` in
+    `sandbox-third-party-profile`; `None` grants none). That stays
+    `third_party_native_minimal_v1`, unchanged. This amendment adds a second named,
+    versioned profile, **`third_party_native_minimal_v2`**: every requirement of this
+    list, plus exactly one more outbound TCP connect port, the listener of the
+    connector broker service. Both ports are listeners of the broker service account;
+    no other port, host or address becomes reachable. `_v2` has its own conformance
+    artifact (`"profile_name": "third_party_native_minimal_v2"`), whose probe proves the
+    same denials with both ports granted and that a connect to any third port is
+    refused. The grant router chooses between the two:
+    - it selects `_v2` only for the confinement of an approved department SaaS connector
+      call of a third-party-grant session that binds at least one connector credential,
+      and `_v1` for every third-party-grant session itself, whatever connectors it
+      enables: the session's agent, tools and connector servers never reach the
+      connector listener, and its connector servers run without credentials; the
+      selection follows the session's frozen binding list and whether the confinement is
+      an approved call's, not configuration;
+    - its exact match on `profile_name` (condition 2 of the gate below) means a `_v1`
+      artifact never satisfies a `_v2` selection and a `_v2` artifact never satisfies a
+      `_v1` one; an approved call that needs `_v2` on a host without a passing, matching
+      `_v2` artifact is refused before anything is sent, and is never run under `_v1` or
+      outside the confinement;
+    - `[sandbox-conformance.profile-aliases]` maps a generic kind to a `_v1` version
+      only; nothing in configuration selects `_v2`.
+
+    The connector listener's own rules (frozen bindings, the destination lock, one
+    approved call's placeholders only) are in
+    [Third-Party-Web-Integration.md → Department SaaS connector hosts through the out-of-uid broker](../platform/specs/Third-Party-Web-Integration.md#department-saas-connector-hosts-through-the-out-of-uid-broker),
+    rules 5 and 7, which are the governing text and are approved with this note. This
+    list's opening sentence names both profiles, `_v2` only for approved connector calls
+    under the router's rule above, and the gate's sentence on generic aliases keeps naming
+    `_v1`.
+
   - **No inherited credentials or ambient authority**; **no cross-process reach** — no
     `ptrace`, no shared PID/IPC/mount namespace with host or broker, no host clipboard,
     keychain/keyring, ssh-agent socket, or host D-Bus.

@@ -7,25 +7,123 @@
 //! changed, and its terms feed the vocabulary) and as heading-aware chunks in
 //! `chunks`, which are what keyword and vector search rank
 //! ([`crate::chunking`], SI-AREQ3). `chunks_fts` is an FTS5 table whose rowid
-//! is the chunk's rowid. The schema version is SQLite's `user_version`
-//! ([`SCHEMA_VERSION`]); an index written before chunking is chunked again
-//! from the content it stores when it is opened.
+//! is the chunk's rowid. A chunk's vector is stored with the model id and
+//! dimension that produced it, and only vectors of the attached provider's
+//! model are compared (SI-AREQ2). The schema version is SQLite's
+//! `user_version` ([`SCHEMA_VERSION`]); an index written before chunking is
+//! chunked again from the content it stores when it is opened.
 
 use crate::chunking::{ChunkConfig, Markup, Section, chunk_document};
 use crate::{
-    DocType, DocumentMeta, MatchType, QueryOptions, RankedResult, Result, SearchMode,
-    SemanticIndex, SemanticIndexError, embedding::EmbeddingProvider,
+    DocType, DocumentMeta, KeywordOnly, MatchType, QueryOptions, QueryReport, RankedResult,
+    RefreshReport, Result, SearchMode, SemanticIndex, SemanticIndexError, VectorCoverage,
+    embedding::EmbeddingProvider,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tracing::debug;
 
 /// The schema this code reads and writes (`PRAGMA user_version`).
-/// 0 and 1: whole documents in `docs_fts`. 2: chunks.
-pub const SCHEMA_VERSION: i64 = 2;
+/// 0 and 1: whole documents in `docs_fts`. 2: chunks. 3: each vector's model
+/// and dimension, and each document's chunking.
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Chunks embedded per provider call when vectors are brought up to date.
+const EMBED_BATCH: usize = 64;
+
+/// The weights of the keyword and vector rankings in hybrid fusion
+/// (`bm25-weight` and `vector-weight` of the configuration). Equal by
+/// default: with convex fusion that is the only pair measured on the
+/// evaluation set of SI-AREQ5 that keeps every query class at or above the
+/// keyword baseline (`specs/Semantic-Index.md`, Retrieval Evaluation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionWeights {
+    pub bm25: f64,
+    pub vector: f64,
+}
+
+impl Default for FusionWeights {
+    fn default() -> Self {
+        Self {
+            bm25: 0.5,
+            vector: 0.5,
+        }
+    }
+}
+
+impl FusionWeights {
+    /// Check that the weights are finite, not negative and not both zero.
+    ///
+    /// # Errors
+    ///
+    /// They are not.
+    pub fn validate(&self) -> Result<()> {
+        let ok = |w: f64| w.is_finite() && w >= 0.0;
+        if !ok(self.bm25) || !ok(self.vector) || self.bm25 + self.vector == 0.0 {
+            return Err(SemanticIndexError::Other(format!(
+                "bm25-weight ({}) and vector-weight ({}) must be non-negative and not both zero",
+                self.bm25, self.vector
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Embed `texts` in batches of [`EMBED_BATCH`], checking that the provider
+/// answers one vector of its dimension per text.
+fn embed_all(provider: &dyn EmbeddingProvider, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+    let mut vectors = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
+        let got = provider.embed_batch(batch)?;
+        if got.len() != batch.len() || got.iter().any(|v| v.len() != provider.dimension()) {
+            return Err(SemanticIndexError::Other(format!(
+                "{} returned {} vectors for {} texts, or a vector not of dimension {}",
+                provider.model_id(),
+                got.len(),
+                batch.len(),
+                provider.dimension()
+            )));
+        }
+        vectors.extend(got);
+    }
+    Ok(vectors)
+}
+
+/// Each text's vector, or why the provider refused that text
+/// ([`SemanticIndexError::EmbeddingRejected`]). A batch the provider refuses
+/// is retried one text at a time, so one chunk longer than the model accepts
+/// does not cost its neighbours their vectors.
+///
+/// # Errors
+///
+/// The provider failed for another reason (it is unreachable, or answered
+/// wrongly): no vector would come, so nothing is retried.
+fn embed_each(
+    provider: &dyn EmbeddingProvider,
+    texts: &[&str],
+) -> Result<Vec<std::result::Result<Vec<f32>, String>>> {
+    let mut outcomes = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(EMBED_BATCH) {
+        match embed_all(provider, batch) {
+            Ok(vectors) => outcomes.extend(vectors.into_iter().map(Ok)),
+            Err(SemanticIndexError::EmbeddingRejected(_)) if batch.len() > 1 => {
+                for text in batch {
+                    match embed_all(provider, &[text]) {
+                        Ok(mut vector) => outcomes.push(Ok(vector.remove(0))),
+                        Err(SemanticIndexError::EmbeddingRejected(why)) => outcomes.push(Err(why)),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(SemanticIndexError::EmbeddingRejected(why)) => outcomes.push(Err(why)),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(outcomes)
+}
 
 /// How many chunks each search leg asks for per requested result. Several
 /// windows of one long section, or several leg hits on one section, collapse
@@ -63,17 +161,100 @@ fn reciprocal_rank_fusion<K: Clone + Ord>(
     bm25_results: &[(K, f64)],
     vec_results: &[(K, f64)],
     k: u32,
+    weights: FusionWeights,
 ) -> Vec<(K, f64)> {
     let mut scores: BTreeMap<K, f64> = BTreeMap::new();
-    for list in [bm25_results, vec_results] {
+    for (list, weight) in [(bm25_results, weights.bm25), (vec_results, weights.vector)] {
         for (rank, (id, _)) in list.iter().enumerate() {
-            *scores.entry(id.clone()).or_default() += 1.0 / (k as f64 + rank as f64 + 1.0);
+            *scores.entry(id.clone()).or_default() += weight / (k as f64 + rank as f64 + 1.0);
         }
     }
     let mut results: Vec<_> = scores.into_iter().collect();
     // Stable: ties keep key order.
     results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     results
+}
+
+/// How hybrid search merges the keyword and vector rankings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FusionMethod {
+    /// Reciprocal rank fusion: a chunk at rank `r` (from 0) of a leg adds
+    /// `weight / (61 + r)`. Ranks only, so a keyword hit far ahead of the
+    /// rest counts no more than a narrow one; on the evaluation set it buried
+    /// identifiers under chunks that merely cite them. Kept for comparison.
+    Rrf,
+    /// A convex combination of each leg's scores, min-max normalised over
+    /// the leg's candidates; a chunk absent from a leg scores 0 there. A
+    /// keyword hit far ahead of the rest keeps that lead, which ranks
+    /// discard (Bruch, Gai and Ingber, "An Analysis of Fusion Functions for
+    /// Hybrid Retrieval", ACM TOIS 2023, <https://arxiv.org/abs/2210.11934>).
+    /// The default.
+    #[default]
+    Convex,
+}
+
+/// The convex combination of [`FusionMethod::Convex`], best first; equal
+/// scores in key order.
+fn convex_fusion<K: Clone + Ord>(
+    bm25_results: &[(K, f64)],
+    vec_results: &[(K, f64)],
+    weights: FusionWeights,
+) -> Vec<(K, f64)> {
+    let mut scores: BTreeMap<K, f64> = BTreeMap::new();
+    for (list, weight) in [(bm25_results, weights.bm25), (vec_results, weights.vector)] {
+        let max = list.iter().map(|(_, s)| *s).fold(f64::NEG_INFINITY, f64::max);
+        let min = list.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
+        for (id, score) in list {
+            // One candidate, or all equal: each is the leg's best.
+            let normalised = if max > min {
+                (score - min) / (max - min)
+            } else {
+                1.0
+            };
+            *scores.entry(id.clone()).or_default() += weight * normalised;
+        }
+    }
+    let mut results: Vec<_> = scores.into_iter().collect();
+    results.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    results
+}
+
+/// One index's candidates for a query, before fusion.
+struct Candidates {
+    bm25: Vec<(i64, f64)>,
+    vector: Vec<(i64, f64)>,
+    /// Why vector ranking was asked for and cannot run in this index.
+    keyword_only: Option<KeywordOnly>,
+    vectors: Option<VectorCoverage>,
+}
+
+/// The query's vector for each model, embedded once however many indexes
+/// rank by it.
+#[derive(Default)]
+struct QueryVectors {
+    by_model: Mutex<HashMap<String, std::result::Result<Vec<f32>, String>>>,
+}
+
+impl QueryVectors {
+    fn get(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        text: &str,
+    ) -> std::result::Result<Vec<f32>, String> {
+        let mut by_model = self.by_model.lock().unwrap();
+        by_model
+            .entry(provider.model_id().to_string())
+            .or_insert_with(|| provider.embed(text).map_err(|e| e.to_string()))
+            .clone()
+    }
+}
+
+/// A query ranked over several indexes: each result, keyword-only reason
+/// and vector coverage with the position of its index.
+pub(crate) struct Ranking {
+    pub results: Vec<(usize, RankedResult)>,
+    pub keyword_only: Vec<(usize, KeywordOnly)>,
+    pub vectors: Vec<(usize, VectorCoverage)>,
 }
 
 /// Serialize an f32 slice to a byte vector (little-endian).
@@ -130,8 +311,11 @@ pub struct SqliteSemanticIndex {
     conn: Mutex<Connection>,
     #[allow(dead_code)] // Used for future DB path references
     db_path: PathBuf,
-    embedding_provider: Option<Box<dyn EmbeddingProvider>>,
+    /// Shared, so that the indexes of a workspace load one model.
+    embedding_provider: Option<Arc<dyn EmbeddingProvider>>,
     chunking: ChunkConfig,
+    fusion: FusionWeights,
+    fusion_method: FusionMethod,
 }
 
 impl SqliteSemanticIndex {
@@ -164,13 +348,186 @@ impl SqliteSemanticIndex {
             db_path,
             embedding_provider: None,
             chunking,
+            fusion: FusionWeights::default(),
+            fusion_method: FusionMethod::default(),
         })
     }
 
     /// Attach an embedding provider to enable vector search and hybrid mode.
-    pub fn with_embeddings(mut self, provider: Box<dyn EmbeddingProvider>) -> Self {
+    pub fn with_embeddings(self, provider: Box<dyn EmbeddingProvider>) -> Self {
+        self.with_shared_embeddings(Arc::from(provider))
+    }
+
+    /// Attach a provider that other indexes use too, such as the one
+    /// provider of the indexes of a workspace ([`crate::workspace`]): the
+    /// model is loaded once.
+    pub fn with_shared_embeddings(mut self, provider: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedding_provider = Some(provider);
         self
+    }
+
+    /// The fusion this index was opened with.
+    pub fn fusion(&self) -> (FusionWeights, FusionMethod) {
+        (self.fusion, self.fusion_method)
+    }
+
+    /// Whether the index has no chunk, so a query has nothing to rank in it.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn is_empty(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let any: Option<i64> = conn
+            .query_row("SELECT rowid FROM chunks LIMIT 1", [], |r| r.get(0))
+            .optional()?;
+        Ok(any.is_none())
+    }
+
+    /// Fuse keyword and vector rankings with `weights`.
+    ///
+    /// # Errors
+    ///
+    /// `weights` are invalid ([`FusionWeights::validate`]).
+    pub fn with_fusion_weights(mut self, weights: FusionWeights) -> Result<Self> {
+        weights.validate()?;
+        self.fusion = weights;
+        Ok(self)
+    }
+
+    /// Merge the rankings of hybrid search with `method`.
+    pub fn with_fusion_method(mut self, method: FusionMethod) -> Self {
+        self.fusion_method = method;
+        self
+    }
+
+    /// The model id of the attached provider, if any.
+    pub fn embedding_model(&self) -> Option<&str> {
+        self.embedding_provider.as_deref().map(EmbeddingProvider::model_id)
+    }
+
+    /// How many chunks have a vector of the attached provider's model, out
+    /// of all chunks; `None` without a provider.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn vector_coverage(&self) -> Result<Option<VectorCoverage>> {
+        let conn = self.conn.lock().unwrap();
+        self.coverage_in(&conn)
+    }
+
+    fn coverage_in(&self, conn: &Connection) -> Result<Option<VectorCoverage>> {
+        let Some(provider) = self.embedding_provider.as_deref() else {
+            return Ok(None);
+        };
+        let (embedded, rejected, chunks, rejection): (i64, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(*) FILTER (WHERE embedding IS NOT NULL AND embedding_model = ?1
+                                         AND embedding_dim = ?2),
+                        COUNT(*) FILTER (WHERE embedding IS NULL AND embedding_error IS NOT NULL
+                                         AND embedding_model = ?1 AND embedding_dim = ?2),
+                        COUNT(*),
+                        MIN(CASE WHEN embedding IS NULL AND embedding_model = ?1
+                                      AND embedding_dim = ?2 THEN embedding_error END)
+                 FROM chunks",
+                params![provider.model_id(), provider.dimension() as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        Ok(Some(VectorCoverage {
+            model: provider.model_id().to_string(),
+            embedded: embedded as usize,
+            chunks: chunks as usize,
+            rejected: rejected as usize,
+            rejection,
+        }))
+    }
+
+    /// Give every chunk that has no vector of the attached provider's model
+    /// one: chunks indexed without a provider or while it failed, and every
+    /// chunk after the configured model changed (SI-AREQ2), and chunks the
+    /// provider refused before, which are tried again. A chunk the provider
+    /// refuses keeps the reason, so the coverage reports it (SI-AREQ1: no
+    /// chunk is left without a vector silently). Does nothing without a
+    /// provider. Each batch is stored as soon as it is embedded, so an
+    /// interrupted refresh keeps its progress.
+    ///
+    /// # Errors
+    ///
+    /// The provider fails (the vectors stored before the failure stay), or
+    /// the database cannot be written.
+    pub fn refresh_embeddings(&self) -> Result<RefreshReport> {
+        let Some(provider) = self.embedding_provider.as_deref() else {
+            return Ok(RefreshReport::default());
+        };
+        let conn = self.conn.lock().unwrap();
+        let model = provider.model_id();
+        let dim = provider.dimension() as i64;
+        let stale: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT rowid, content FROM chunks
+                 WHERE embedding IS NULL OR embedding_model IS NOT ?1 OR embedding_dim IS NOT ?2
+                 ORDER BY rowid",
+            )?;
+            let rows = stmt
+                .query_map(params![model, dim], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        let mut report = RefreshReport::default();
+        for batch in stale.chunks(EMBED_BATCH) {
+            let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+            let outcomes = embed_each(provider, &texts)?;
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE chunks SET embedding = ?1, embedding_model = ?2, embedding_dim = ?3,
+                                       embedding_error = ?4
+                     WHERE rowid = ?5",
+                )?;
+                for ((rowid, _), outcome) in batch.iter().zip(outcomes) {
+                    match outcome {
+                        Ok(vector) => {
+                            stmt.execute(params![
+                                embedding_to_blob(&vector),
+                                model,
+                                dim,
+                                None::<String>,
+                                rowid
+                            ])?;
+                            report.embedded += 1;
+                        }
+                        Err(why) => {
+                            stmt.execute(params![None::<Vec<u8>>, model, dim, why, rowid])?;
+                            report.rejected += 1;
+                            report.rejection.get_or_insert(why);
+                        }
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        debug!(
+            embedded = report.embedded,
+            rejected = report.rejected,
+            model,
+            "Refreshed embeddings"
+        );
+        Ok(report)
+    }
+
+    /// The ids of every indexed document, in id order.
+    ///
+    /// # Errors
+    ///
+    /// The database cannot be read.
+    pub fn document_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM documents ORDER BY id")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        Ok(ids)
     }
 
     /// Chunk documents indexed from now on with `config`.
@@ -206,7 +563,8 @@ impl SqliteSemanticIndex {
                 content_hash TEXT NOT NULL,
                 last_modified TEXT NOT NULL,
                 tags         TEXT,
-                indexed_at   TEXT NOT NULL DEFAULT (datetime('now'))
+                indexed_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                chunking     TEXT
             );
             CREATE TABLE IF NOT EXISTS chunks (
                 rowid        INTEGER PRIMARY KEY,
@@ -217,6 +575,9 @@ impl SqliteSemanticIndex {
                 heading_path TEXT,
                 content      TEXT NOT NULL,
                 embedding    BLOB,
+                embedding_model TEXT,
+                embedding_dim   INTEGER,
+                embedding_error TEXT,
                 UNIQUE (doc_id, ordinal)
             );
             CREATE INDEX IF NOT EXISTS chunks_by_doc ON chunks (doc_id);
@@ -231,8 +592,33 @@ impl SqliteSemanticIndex {
             );",
         )?;
 
-        if version < SCHEMA_VERSION {
+        // Columns of schema 3 on tables an older version created.
+        Self::ensure_column(conn, "documents", "chunking", "TEXT")?;
+        Self::ensure_column(conn, "chunks", "embedding_model", "TEXT")?;
+        Self::ensure_column(conn, "chunks", "embedding_dim", "INTEGER")?;
+        Self::ensure_column(conn, "chunks", "embedding_error", "TEXT")?;
+        if version < 2 {
             Self::migrate_to_chunks(conn, chunking)?;
+        }
+        if version < SCHEMA_VERSION {
+            conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
+        Ok(())
+    }
+
+    /// Add `column` to `table` unless it is there. A vector stored before
+    /// schema 3 has no model, so it is never compared, and the next
+    /// [`SqliteSemanticIndex::refresh_embeddings`] replaces it.
+    fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+        let present = {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            names.iter().any(|n| n == column)
+        };
+        if !present {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
         }
         Ok(())
     }
@@ -269,9 +655,7 @@ impl SqliteSemanticIndex {
                 tags.as_deref().unwrap_or("[]"),
             )?;
         }
-        tx.execute_batch(&format!(
-            "DROP TABLE IF EXISTS docs_fts; PRAGMA user_version = {SCHEMA_VERSION};"
-        ))?;
+        tx.execute_batch("DROP TABLE IF EXISTS docs_fts;")?;
         tx.commit()?;
         if !pending.is_empty() {
             debug!(
@@ -297,21 +681,51 @@ impl SqliteSemanticIndex {
         tags_json: &str,
     ) -> Result<()> {
         let chunks = chunk_document(Markup::of_path(source_path), content, chunking)?;
+        // One provider call per batch of chunks. A chunk the provider refuses
+        // keeps the reason (`embed_each`); a provider that fails altogether
+        // leaves the document without vectors (it is still found by
+        // keywords), and the next `refresh_embeddings` tries again, and
+        // reports what it could not do.
+        type Stored = (Option<Vec<u8>>, Option<String>);
+        let stored: Vec<Stored> = match provider {
+            None => vec![(None, None); chunks.len()],
+            Some(p) => {
+                let texts: Vec<&str> = chunks.iter().map(|c| c.text.as_str()).collect();
+                match embed_each(p, &texts) {
+                    Ok(outcomes) => outcomes
+                        .into_iter()
+                        .map(|o| match o {
+                            Ok(vector) => (Some(embedding_to_blob(&vector)), None),
+                            Err(why) => (None, Some(why)),
+                        })
+                        .collect(),
+                    Err(e) => {
+                        tracing::warn!(id = %doc_id, error = %e, "Failed to compute embeddings, skipping");
+                        vec![(None, None); chunks.len()]
+                    }
+                }
+            }
+        };
+        let (model, dim) = match provider {
+            Some(p) => (Some(p.model_id()), Some(p.dimension() as i64)),
+            None => (None, None),
+        };
         let mut insert_chunk = conn.prepare(
-            "INSERT INTO chunks (doc_id, ordinal, heading, anchor, heading_path, content, embedding)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO chunks (doc_id, ordinal, heading, anchor, heading_path, content,
+                                 embedding, embedding_model, embedding_dim, embedding_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         let mut insert_fts = conn.prepare(
             "INSERT INTO chunks_fts (rowid, title, headings, content, tags) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for (ordinal, chunk) in chunks.iter().enumerate() {
-            let embedding = provider.and_then(|p| match p.embed(&chunk.text) {
-                Ok(vec) => Some(embedding_to_blob(&vec)),
-                Err(e) => {
-                    tracing::warn!(id = %doc_id, ordinal, error = %e, "Failed to compute embedding, skipping");
-                    None
-                }
-            });
+        for (ordinal, (chunk, (embedding, error))) in chunks.iter().zip(stored).enumerate() {
+            // A refused chunk records the model that refused it, so the
+            // coverage of that model counts it.
+            let (model, dim) = if embedding.is_some() || error.is_some() {
+                (model, dim)
+            } else {
+                (None, None)
+            };
             let section = chunk.section.as_ref();
             let heading_path =
                 section.map(|s| serde_json::to_string(&s.heading_path)).transpose()?;
@@ -323,6 +737,9 @@ impl SqliteSemanticIndex {
                 heading_path,
                 chunk.text,
                 embedding,
+                model,
+                dim,
+                error,
             ])?;
             let rowid = conn.last_insert_rowid();
             // The heading path is searchable on every window of a section,
@@ -460,20 +877,24 @@ impl SqliteSemanticIndex {
     /// pairs sorted by cosine similarity.
     fn vector_search(
         conn: &Connection,
+        provider: &dyn EmbeddingProvider,
         query_embedding: &[f32],
         options: &QueryOptions,
         limit: usize,
     ) -> Result<Vec<(i64, f64)>> {
+        // Only vectors of the provider's model and dimension: a vector of
+        // another model is in another space, and its cosine means nothing.
         let sql = format!(
             "SELECT c.rowid, c.embedding FROM chunks c JOIN documents d ON d.id = c.doc_id
-             WHERE c.embedding IS NOT NULL{}",
+             WHERE c.embedding IS NOT NULL AND c.embedding_model = ?1 AND c.embedding_dim = ?2{}",
             doc_type_filter(options)
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut scored: Vec<(i64, f64)> = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?
+            .query_map(
+                params![provider.model_id(), provider.dimension() as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )?
             .filter_map(|r| r.ok())
             .map(|(id, blob)| {
                 let sim = cosine_similarity(query_embedding, &blob_to_embedding(&blob)) as f64;
@@ -488,17 +909,151 @@ impl SqliteSemanticIndex {
         Ok(scored)
     }
 
+    /// This index's candidates for `text` (Query Flow, steps 1 and 2): its
+    /// best `per_leg` chunks by keywords, and by vectors when they were asked
+    /// for and can be ranked here, or else the reason they cannot.
+    fn candidates(
+        &self,
+        text: &str,
+        options: &QueryOptions,
+        per_leg: usize,
+        query_vectors: &QueryVectors,
+    ) -> Result<Candidates> {
+        let conn = self.conn.lock().unwrap();
+        let vectors = self.coverage_in(&conn)?;
+        let mut keyword_only = None;
+        let mut vector = vec![];
+        if options.mode != SearchMode::Keyword {
+            match (self.embedding_provider.as_deref(), &vectors) {
+                (None, _) => keyword_only = Some(KeywordOnly::NoProvider),
+                (Some(provider), Some(coverage)) if coverage.embedded == 0 => {
+                    keyword_only = Some(KeywordOnly::NoVectors {
+                        model: provider.model_id().to_string(),
+                    });
+                }
+                (Some(provider), _) => match query_vectors.get(provider, text) {
+                    Ok(query) => {
+                        vector = Self::vector_search(&conn, provider, &query, options, per_leg)?;
+                    }
+                    Err(error) => keyword_only = Some(KeywordOnly::ProviderFailed { error }),
+                },
+            }
+        }
+        // Always: when vectors cannot rank in one index, every index of the
+        // query ranks by keywords.
+        let bm25 = Self::bm25_search(&conn, text, options, per_leg)?;
+        Ok(Candidates {
+            bm25,
+            vector,
+            keyword_only,
+            vectors,
+        })
+    }
+
+    /// Rank `text` over `indexes` as one corpus (Query Flow; Workspace
+    /// Search in `specs/Semantic-Index.md`): the candidates of every index
+    /// are fused as one list, so each leg's scores are normalised over all
+    /// of them and the results are the best sections whatever their index.
+    /// Vectors rank only when they can in every index; otherwise every index
+    /// ranks by keywords and each that could not says why (SI-AREQ1). A
+    /// single index is the case of one.
+    pub(crate) fn rank_many(
+        indexes: &[&SqliteSemanticIndex],
+        text: &str,
+        options: &QueryOptions,
+        weights: FusionWeights,
+        method: FusionMethod,
+    ) -> Result<Ranking> {
+        let limit = options.limit.unwrap_or(10);
+        let per_leg = limit.saturating_mul(CANDIDATES_PER_RESULT);
+        let query_vectors = QueryVectors::default();
+        let mut bm25 = vec![];
+        let mut vector = vec![];
+        let mut keyword_only = vec![];
+        let mut vectors = vec![];
+        for (i, index) in indexes.iter().enumerate() {
+            let candidates = index.candidates(text, options, per_leg, &query_vectors)?;
+            bm25.extend(candidates.bm25.into_iter().map(|(row, score)| ((i, row), score)));
+            vector.extend(candidates.vector.into_iter().map(|(row, score)| ((i, row), score)));
+            if let Some(reason) = candidates.keyword_only {
+                debug!(%reason, index = i, "Ranking by keywords only");
+                keyword_only.push((i, reason));
+            }
+            if let Some(coverage) = candidates.vectors {
+                vectors.push((i, coverage));
+            }
+        }
+        let mode = if keyword_only.is_empty() {
+            options.mode
+        } else {
+            SearchMode::Keyword
+        };
+
+        // Best first; equal scores in key order, which within one index is
+        // the order of its own legs.
+        let best_first = |a: &((usize, i64), f64), b: &((usize, i64), f64)| {
+            b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0))
+        };
+        bm25.sort_by(best_first);
+        vector.sort_by(best_first);
+        let (fused, match_type) = match mode {
+            SearchMode::Keyword => (bm25, MatchType::Keyword),
+            SearchMode::Semantic => (vector, MatchType::Semantic),
+            SearchMode::Hybrid => (
+                match method {
+                    FusionMethod::Rrf => reciprocal_rank_fusion(&bm25, &vector, 60, weights),
+                    FusionMethod::Convex => convex_fusion(&bm25, &vector, weights),
+                },
+                MatchType::Hybrid,
+            ),
+        };
+
+        // Each index turns its chunks into sections; the sections are then
+        // put back in the order of the fused list.
+        let scale = fused.iter().map(|(_, score)| *score).reduce(f64::max).unwrap_or(1.0);
+        let position: HashMap<(usize, i64), usize> =
+            fused.iter().enumerate().map(|(pos, (key, _))| (*key, pos)).collect();
+        let mut results = vec![];
+        for (i, index) in indexes.iter().enumerate() {
+            let own: Vec<(i64, f64)> = fused
+                .iter()
+                .filter(|((j, _), _)| *j == i)
+                .map(|((_, row), score)| (*row, *score))
+                .collect();
+            if own.is_empty() {
+                continue;
+            }
+            let conn = index.conn.lock().unwrap();
+            for (row, result) in
+                Self::build_ranked_results(&conn, &own, text, match_type, limit, scale)?
+            {
+                results.push((position[&(i, row)], i, result));
+            }
+        }
+        results.sort_by_key(|(pos, _, _)| *pos);
+        results.truncate(limit);
+        if let Some(min_score) = options.min_score {
+            results.retain(|(_, _, r)| r.score >= min_score);
+        }
+        Ok(Ranking {
+            results: results.into_iter().map(|(_, i, result)| (i, result)).collect(),
+            keyword_only,
+            vectors,
+        })
+    }
+
     /// Build `RankedResult`s from ranked (chunk rowid, score) pairs: one per
-    /// section, at the rank of its best chunk, at most `limit`.
+    /// section, at the rank of its best chunk, at most `limit`, each with
+    /// that chunk. Scores are divided by `scale`, the best fused score of the
+    /// query, so they run from 0.0 to 1.0 across every index it ranked.
     fn build_ranked_results(
         conn: &Connection,
         id_scores: &[(i64, f64)],
         query_text: &str,
         match_type: MatchType,
         limit: usize,
-    ) -> Result<Vec<RankedResult>> {
-        // Normalize scores to 0.0-1.0
-        let max_score = id_scores.iter().map(|(_, s)| *s).reduce(f64::max).unwrap_or(1.0);
+        scale: f64,
+    ) -> Result<Vec<(i64, RankedResult)>> {
         let mut stmt = conn.prepare(
             "SELECT d.id, d.source_path, d.doc_type, d.title, d.last_modified, d.tags,
                     c.heading, c.anchor, c.heading_path, c.content
@@ -564,24 +1119,23 @@ impl SqliteSemanticIndex {
                 }),
                 _ => None,
             };
-            results.push(RankedResult {
-                document: DocumentMeta {
-                    id,
-                    source_path,
-                    doc_type: Self::str_to_doc_type(&doc_type),
-                    title,
-                    last_modified,
-                    tags: tags.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            results.push((
+                *rowid,
+                RankedResult {
+                    document: DocumentMeta {
+                        id,
+                        source_path,
+                        doc_type: Self::str_to_doc_type(&doc_type),
+                        title,
+                        last_modified,
+                        tags: tags.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+                    },
+                    score: if scale > 0.0 { score / scale } else { *score },
+                    snippet: Self::extract_snippet(&content, query_text, 150),
+                    match_type,
+                    section,
                 },
-                score: if max_score > 0.0 {
-                    score / max_score
-                } else {
-                    *score
-                },
-                snippet: Self::extract_snippet(&content, query_text, 150),
-                match_type,
-                section,
-            });
+            ));
         }
         Ok(results)
     }
@@ -629,8 +1183,8 @@ impl SemanticIndex for SqliteSemanticIndex {
         let tx = conn.unchecked_transaction()?;
         Self::delete_chunks(&tx, &meta.id)?;
         tx.execute(
-            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO documents (id, source_path, doc_type, title, content, content_hash, last_modified, tags, chunking)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 meta.id,
                 meta.source_path,
@@ -640,6 +1194,7 @@ impl SemanticIndex for SqliteSemanticIndex {
                 hash,
                 meta.last_modified,
                 tags_json,
+                serde_json::to_string(&self.chunking)?,
             ],
         )?;
         Self::insert_chunks(
@@ -660,66 +1215,21 @@ impl SemanticIndex for SqliteSemanticIndex {
     }
 
     async fn query(&self, text: &str, options: &QueryOptions) -> Result<Vec<RankedResult>> {
-        let conn = self.conn.lock().unwrap();
-        let limit = options.limit.unwrap_or(10);
-        let candidates = limit.saturating_mul(CANDIDATES_PER_RESULT);
+        Ok(self.query_with_report(text, options).await?.results)
+    }
 
-        // Determine effective mode: fall back to Keyword if no embedding provider
-        let effective_mode = match options.mode {
-            SearchMode::Hybrid | SearchMode::Semantic if self.embedding_provider.is_none() => {
-                debug!("No embedding provider configured, falling back to keyword search");
-                SearchMode::Keyword
-            }
-            other => other,
-        };
+    fn has_embedding_provider(&self) -> bool {
+        self.embedding_provider.is_some()
+    }
 
-        // --- BM25 keyword search ---
-        let bm25_results = if matches!(effective_mode, SearchMode::Keyword | SearchMode::Hybrid) {
-            Self::bm25_search(&conn, text, options, candidates)?
-        } else {
-            vec![]
-        };
-
-        // --- Vector search ---
-        let vec_results = match (&self.embedding_provider, effective_mode) {
-            (Some(provider), SearchMode::Semantic | SearchMode::Hybrid) => {
-                match provider.embed(text) {
-                    Ok(query_embedding) => {
-                        Self::vector_search(&conn, &query_embedding, options, candidates)?
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Query embedding failed, using BM25 only");
-                        vec![]
-                    }
-                }
-            }
-            _ => vec![],
-        };
-
-        // --- Combine results based on mode ---
-        let mut ranked = match effective_mode {
-            SearchMode::Keyword => {
-                Self::build_ranked_results(&conn, &bm25_results, text, MatchType::Keyword, limit)?
-            }
-            SearchMode::Semantic => {
-                Self::build_ranked_results(&conn, &vec_results, text, MatchType::Semantic, limit)?
-            }
-            SearchMode::Hybrid if vec_results.is_empty() => {
-                // Fallback: vector search returned nothing, use BM25 only
-                Self::build_ranked_results(&conn, &bm25_results, text, MatchType::Keyword, limit)?
-            }
-            SearchMode::Hybrid => {
-                let fused = reciprocal_rank_fusion(&bm25_results, &vec_results, 60);
-                Self::build_ranked_results(&conn, &fused, text, MatchType::Hybrid, limit)?
-            }
-        };
-
-        // Apply min_score filter
-        if let Some(min_score) = options.min_score {
-            ranked.retain(|r| r.score >= min_score);
-        }
-
-        Ok(ranked)
+    async fn query_with_report(&self, text: &str, options: &QueryOptions) -> Result<QueryReport> {
+        let (weights, method) = self.fusion();
+        let ranking = Self::rank_many(&[self], text, options, weights, method)?;
+        Ok(QueryReport {
+            results: ranking.results.into_iter().map(|(_, result)| result).collect(),
+            keyword_only: ranking.keyword_only.into_iter().next().map(|(_, reason)| reason),
+            vectors: ranking.vectors.into_iter().next().map(|(_, coverage)| coverage),
+        })
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
@@ -735,18 +1245,22 @@ impl SemanticIndex for SqliteSemanticIndex {
     async fn update(&self, meta: &DocumentMeta, content: &str) -> Result<bool> {
         let new_hash = Self::content_hash(content);
 
-        let existing_hash = {
+        // Unchanged only when the content and the chunking it was cut with
+        // are both the same; vectors of another model are the business of
+        // `refresh_embeddings`, which keeps the chunks.
+        let chunking = serde_json::to_string(&self.chunking)?;
+        let existing: Option<(String, Option<String>)> = {
             let conn = self.conn.lock().unwrap();
             conn.query_row(
-                "SELECT content_hash FROM documents WHERE id = ?1",
+                "SELECT content_hash, chunking FROM documents WHERE id = ?1",
                 params![meta.id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .ok()
+            .optional()?
         };
 
-        if existing_hash.as_deref() == Some(&new_hash) {
-            return Ok(false); // Content unchanged
+        if existing == Some((new_hash, Some(chunking))) {
+            return Ok(false); // Content and chunking unchanged
         }
 
         self.index_document(meta, content).await?;
@@ -977,7 +1491,15 @@ mod tests {
             ("doc_a".to_string(), 0.80),
         ];
 
-        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+        let fused = reciprocal_rank_fusion(
+            &bm25,
+            &vec_results,
+            60,
+            FusionWeights {
+                bm25: 1.0,
+                vector: 1.0,
+            },
+        );
 
         // doc_a: rank 0 in BM25 (1/61) + rank 2 in vec (1/63)
         // doc_b: rank 1 in BM25 (1/62) + rank 0 in vec (1/61)
@@ -996,7 +1518,15 @@ mod tests {
         let bm25 = vec![("doc_a".to_string(), 10.0), ("doc_b".to_string(), 8.0)];
         let vec_results = vec![("doc_c".to_string(), 0.9), ("doc_d".to_string(), 0.8)];
 
-        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+        let fused = reciprocal_rank_fusion(
+            &bm25,
+            &vec_results,
+            60,
+            FusionWeights {
+                bm25: 1.0,
+                vector: 1.0,
+            },
+        );
         assert_eq!(fused.len(), 4, "All 4 docs should appear");
         // With disjoint lists, rank-0 items from each list tie (1/61 each)
         // They should both be at top but order among ties is unspecified
@@ -1009,7 +1539,15 @@ mod tests {
     fn test_reciprocal_rank_fusion_empty() {
         let bm25: Vec<(String, f64)> = vec![];
         let vec_results: Vec<(String, f64)> = vec![];
-        let fused = reciprocal_rank_fusion(&bm25, &vec_results, 60);
+        let fused = reciprocal_rank_fusion(
+            &bm25,
+            &vec_results,
+            60,
+            FusionWeights {
+                bm25: 1.0,
+                vector: 1.0,
+            },
+        );
         assert!(fused.is_empty(), "Empty inputs should produce empty output");
     }
 
@@ -1084,7 +1622,7 @@ mod tests {
         let idx = SqliteSemanticIndex::open(tmp.path())
             .await
             .unwrap()
-            .with_embeddings(Box::new(FastEmbedProvider::new().unwrap()));
+            .with_embeddings(Box::new(FastEmbedProvider::default_model().unwrap()));
 
         // Index documents
         idx.index_document(
@@ -1147,7 +1685,7 @@ mod tests {
         let idx = SqliteSemanticIndex::open(tmp.path())
             .await
             .unwrap()
-            .with_embeddings(Box::new(FastEmbedProvider::new().unwrap()));
+            .with_embeddings(Box::new(FastEmbedProvider::default_model().unwrap()));
 
         idx.index_document(
             &sample_meta("agentharborfs.md", "AgentHarborFS", DocType::Spec),
@@ -1243,5 +1781,37 @@ mod tests {
         let content = format!("{} needle here", "İ".repeat(30));
         let snippet = SqliteSemanticIndex::extract_snippet(&content, "NEEDLE", 8);
         assert!(snippet.contains("needle"), "{snippet}");
+    }
+
+    /// Why score fusion is the default: a keyword hit far ahead of the rest
+    /// keeps its lead, where rank fusion lets chunks that are middling in both
+    /// lists overtake it (measured on the evaluation set, SI-AREQ5).
+    #[test]
+    fn convex_fusion_keeps_a_strong_keyword_lead_that_rank_fusion_loses() {
+        let weights = FusionWeights {
+            bm25: 0.5,
+            vector: 0.5,
+        };
+        // "def" defines the identifier: far ahead by keywords, third by
+        // vectors. "cite1" and "cite2" only cite it, and lead by vectors.
+        let bm25 = vec![
+            ("def", 20.0),
+            ("cite1", 2.0),
+            ("cite2", 1.9),
+            ("other", 1.0),
+        ];
+        let vectors = vec![
+            ("cite1", 0.62),
+            ("cite2", 0.61),
+            ("def", 0.55),
+            ("noise", 0.20),
+        ];
+        let convex = convex_fusion(&bm25, &vectors, weights);
+        assert_eq!(convex[0].0, "def", "{convex:?}");
+        let rrf = reciprocal_rank_fusion(&bm25, &vectors, 60, weights);
+        assert_ne!(rrf[0].0, "def", "rank fusion loses the lead: {rrf:?}");
+        // A leg of one candidate, or of equal scores, normalises to 1.
+        let one = convex_fusion(&[("a", 3.0)], &[], weights);
+        assert_eq!(one, vec![("a", 0.5)]);
     }
 }

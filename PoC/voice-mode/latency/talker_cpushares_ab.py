@@ -7,6 +7,10 @@ MiniCPM-o speak faster than real time while CI loads the host?
     python3 talker_cpushares_ab.py --export results/2026-11-26-gpu2-talker-cpushares-ab
     python3 check_talker_ab_results.py results/2026-11-26-gpu2-talker-cpushares-ab.json
 
+    # the re-run with the first-delta fix (talker_first_delta_ab_prereg.json)
+    python3 talker_cpushares_ab.py --prereg PoC/voice-mode/latency/talker_first_delta_ab_prereg.json \
+        --export results/<date>-gpu2-talker-first-delta-ab --prereg-commit <sha>
+
 The plan is ~/.local/state/voice-mgr/vuc-minicpm-speed-2026-11-26.md
 ("Measurement plan", runs A and B); everything the run may vary is
 pre-registered in talker_cpushares_ab_prereg.json, which this script reads
@@ -35,6 +39,17 @@ and the script leaves it at 8192 when it ends, also on an error. It never
 takes, writes or releases ~/vuc-work.noindex/gpu2-lock: the driver holds it,
 and the script only checks that before every block.
 
+The re-run (talker_first_delta_ab_prereg.json, selected with --prereg)
+repeats the same blocks against the talker with the first-delta fix
+(talker/README.md, "The first delta after the trim"), checks before every
+block that GET /health reports the registered first-delta minimum, reports
+each reply's first-delta audio, and adds the registered high-load block:
+after block 8 it reads gpu-server-002's load1 every `poll_s` seconds until
+it reaches `load1_min` or `wait_max_s` has passed, then runs one more
+block of arm B either way, recording which. That block is judged
+separately, by the same bar; the main verdict is still B's 20 replies in
+blocks 1-8. The bench creates no load of its own.
+
 Nothing is played aloud and no microphone is opened; reply audio is counted,
 not stored.
 
@@ -61,8 +76,15 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "keys"))
+from inference_node_key import auth_headers  # noqa: E402
+
 PREREG = HERE / "talker_cpushares_ab_prereg.json"
 PREREG_REL = "PoC/voice-mode/latency/talker_cpushares_ab_prereg.json"
+PREREG_FIRST_DELTA = HERE / "talker_first_delta_ab_prereg.json"
+PREREG_FIRST_DELTA_REL = "PoC/voice-mode/latency/talker_first_delta_ab_prereg.json"
+# The pre-registrations this script runs, by their repo-relative path (what an export records).
+PREREG_FILES = {PREREG_REL: PREREG, PREREG_FIRST_DELTA_REL: PREREG_FIRST_DELTA}
 FIRST_AUDIO = HERE / "first_audio.py"
 LOCK = Path.home() / "vuc-work.noindex" / "gpu2-lock"
 LOCK_OWNER = Path.home() / "vuc-work.noindex" / "gpu2-lock.owner"
@@ -98,6 +120,21 @@ def fixture_prompts(path: Path = FIRST_AUDIO) -> tuple[list[str], str]:
     if "PROMPTS" not in found or "INSTRUCTIONS" not in found:
         raise ValueError(f"{path}: PROMPTS or INSTRUCTIONS not found")
     return list(found["PROMPTS"]), found["INSTRUCTIONS"]
+
+
+def prereg_rel(doc: dict) -> str:
+    """The repo-relative path of the pre-registration an export ran under
+    (the first A/B's exports predate the field)."""
+    return doc.get("prereg_path", PREREG_REL)
+
+
+def high_load_plan(prereg: dict) -> dict | None:
+    """The registered high-load block, as plan_blocks() gives a block, or None."""
+    hl = prereg.get("high_load")
+    if not hl:
+        return None
+    return {"block": hl["block"], "arm": hl["arm"], "cpu_shares": prereg["arms"][hl["arm"]]["cpu_shares"],
+            "prompt_indices": list(hl["prompt_indices"])}
 
 
 def plan_blocks(prereg: dict) -> list[dict]:
@@ -230,12 +267,13 @@ def bootstrap_diff(a: list[float], b: list[float], p: float, resamples: int, see
 # --------------------------------------------------------------------------
 
 
-def reply_rows(doc: dict) -> list[dict]:
-    """One row per measured reply, recomputed from the raw log lines and the
-    client's chunk arrivals."""
+def reply_rows(doc: dict, blocks: list[dict] | None = None) -> list[dict]:
+    """One row per measured reply of `blocks` (default: the registered
+    blocks, without the high-load one), recomputed from the raw log lines
+    and the client's chunk arrivals."""
     log = parse_talker_log(doc["log_lines"])
     rows = []
-    for blk in doc["blocks"]:
+    for blk in doc["blocks"] if blocks is None else blocks:
         for r in blk["replies"]:
             entry = log.get(r["rid"])
             stalls, stall_s = client_stalls(r["chunks"])
@@ -245,6 +283,7 @@ def reply_rows(doc: dict) -> list[dict]:
             row = {"block": blk["block"], "arm": blk["arm"], "prompt_index": r["prompt_index"], "rid": r["rid"],
                    "client_status": r["status"], "stalls": stalls, "stall_s": stall_s,
                    "first_delta": first_delta, "audio_client": round(audio_client, 4),
+                   "first_delta_audio": r["chunks"][0][1] if r["chunks"] else None,
                    "rtf_client": round(audio_client / span, 4) if span and span > 0 else None,
                    "logged": entry is not None}
             if entry:
@@ -323,8 +362,39 @@ def summarize(doc: dict, prereg: dict) -> dict:
         comparison = {"median": bootstrap_diff(a, b, 0.5, cmp["resamples"], cmp["seed"]),
                       "p10": bootstrap_diff(a, b, 0.1, cmp["resamples"], cmp["seed"]),
                       "block_pair_mean_diffs": pairs}
-    return {"arms": arms, "blocks": brows, "comparison": comparison,
-            "load1_all": describe(_load_values(doc["blocks"]))}
+    out = {"arms": arms, "blocks": brows, "comparison": comparison,
+           "load1_all": describe(_load_values(doc["blocks"]))}
+    if prereg["metrics"].get("first_delta_audio"):
+        for arm in arms:
+            arms[arm]["first_delta_audio"] = describe([r["first_delta_audio"] for r in rows if r["arm"] == arm])
+    if high_load_plan(prereg):
+        out["high_load"] = summarize_high_load(doc)
+    return out
+
+
+def high_load_rows(doc: dict) -> list[dict]:
+    hl = doc.get("high_load") or {}
+    return reply_rows(doc, [hl["block"]]) if hl.get("block") else []
+
+
+def summarize_high_load(doc: dict) -> dict:
+    """The high-load block: whether load1 reached the registered level
+    before it, how long the wait was, and the block's replies."""
+    hl = doc.get("high_load") or {}
+    wait = hl.get("wait") or {}
+    rows = high_load_rows(doc)
+    blk = hl.get("block")
+    return {"reached": bool(wait.get("reached")), "waited_s": wait.get("waited_s"),
+            "load1_wait": describe([x[1] for x in wait.get("samples") or []]),
+            "replies": len(rows), "completed": sum(1 for r in rows if r.get("status") == "completed"),
+            "logged": sum(1 for r in rows if r["logged"]), "rtf_undefined": sum(1 for r in rows if r.get("rtf") is None),
+            "rtf": describe([r["rtf"] for r in rows if r.get("rtf") is not None]),
+            "rtf_client": describe([r["rtf_client"] for r in rows]),
+            "first_audio": describe([r.get("first_audio") for r in rows]),
+            "first_delta": describe([r["first_delta"] for r in rows]),
+            "first_delta_audio": describe([r["first_delta_audio"] for r in rows]),
+            "stalls": sum(r["stalls"] for r in rows), "stall_s": round(sum(r["stall_s"] for r in rows), 4),
+            "load1": describe([s[1] for s in blk["load_samples"]]) if blk else None}
 
 
 def verdict(summary: dict, prereg: dict) -> dict:
@@ -343,8 +413,23 @@ def verdict(summary: dict, prereg: dict) -> dict:
     if b["stalls"] > bar["stalls_max"]:
         reasons.append(f"B has {b['stalls']} stalls (max {bar['stalls_max']})")
     d = prereg["follow_up_d"]["rtf_p10_below"]
-    return {"pass": not reasons, "reasons": reasons, "b_rtf_p10": p10,
-            "d_indicated": p10 is None or p10 < d}
+    out = {"pass": not reasons, "reasons": reasons, "b_rtf_p10": p10, "d_indicated": p10 is None or p10 < d}
+    plan = high_load_plan(prereg)
+    if plan:
+        h = summary["high_load"]
+        n = len(plan["prompt_indices"])
+        hr = []
+        if h["replies"] != n or h["completed"] != n:
+            hr.append(f"the high-load block completed {h['completed']} of {h['replies']} replies (registered {n})")
+        if h["rtf_undefined"]:
+            hr.append(f"the high-load block has {h['rtf_undefined']} replies without a real-time factor")
+        hp10 = h["rtf"]["p10"] if h["rtf"] else None
+        if hp10 is None or hp10 < bar["rtf_p10_min"]:
+            hr.append(f"high-load p10 rtf {hp10} < {bar['rtf_p10_min']}")
+        if h["stalls"] > bar["stalls_max"]:
+            hr.append(f"the high-load block has {h['stalls']} stalls (max {bar['stalls_max']})")
+        out["high_load"] = {"pass": not hr, "reasons": hr, "rtf_p10": hp10, "reached": h["reached"]}
+    return out
 
 
 def validity(doc: dict, prereg: dict) -> list[str]:
@@ -354,8 +439,34 @@ def validity(doc: dict, prereg: dict) -> list[str]:
     if len(doc["blocks"]) != len(planned):
         problems.append(f"{len(doc['blocks'])} blocks, registered {len(planned)}")
     ids = {doc["container_start"]["id"]}
-    for blk, plan in zip(doc["blocks"], planned, strict=False):
+    pairs = list(zip(doc["blocks"], planned, strict=False))
+    hplan = high_load_plan(prereg)
+    if hplan:
+        hl = doc.get("high_load") or {}
+        if not hl.get("block"):
+            problems.append("no high-load block")
+        else:
+            pairs.append((hl["block"], hplan))
+            wait = hl.get("wait") or {}
+            samples = wait.get("samples") or []
+            reg = prereg["high_load"]
+            if not samples:
+                problems.append("high-load block: no load1 samples from the wait")
+            elif wait.get("reached"):
+                if samples[-1][1] < reg["load1_min"]:
+                    problems.append(f"high-load block: reached, but the last load1 is {samples[-1][1]}")
+            elif (wait.get("waited_s") or 0) < reg["wait_max_s"]:
+                problems.append(f"high-load block: started after {wait.get('waited_s')} s without reaching "
+                                f"load1 {reg['load1_min']}, registered wait {reg['wait_max_s']} s")
+            elif any(x[1] >= reg["load1_min"] for x in samples):
+                problems.append("high-load block: the wait saw the registered load1 but did not start")
+    want = prereg["talker"].get("health_settings") or {}
+    for blk, plan in pairs:
         tag = f"block {blk['block']}"
+        settings = blk["health_before"].get("settings") or {}
+        for k, v in want.items():
+            if settings.get(k) != v:
+                problems.append(f"{tag}: health settings {k} {settings.get(k)!r}, registered {v!r}")
         if blk["arm"] != plan["arm"] or blk["block"] != plan["block"]:
             problems.append(f"{tag}: arm {blk['arm']}, registered {plan['arm']}")
         if blk["shares_inspected"] != plan["cpu_shares"]:
@@ -403,19 +514,25 @@ def render_md(doc: dict) -> str:
     A, B = s["arms"]["A"], s["arms"]["B"]
     cmp = s["comparison"] or {}
     lines = [
-        "# gpu-server-002 talker: --cpu-shares 1024 (A) against 8192 (B), under CI load",
+        "# " + pre.get("title", "gpu-server-002 talker: --cpu-shares 1024 (A) against 8192 (B), under CI load"),
         "",
         f"- **Verdict: {'PASS' if v['pass'] else 'FAIL'}** against the pre-registered bar: "
         f"{pre['pass_bar']['text']}.",
     ]
     lines += [f"  - {r}" for r in v["reasons"]]
+    if "high_load" in v:
+        hv, hs = v["high_load"], s["high_load"]
+        lines.append(f"- **High-load block: {'PASS' if hv['pass'] else 'FAIL'}** by the same bar, judged "
+                     f"separately; load1 {'reached' if hs['reached'] else 'did not reach'} "
+                     f"{pre['high_load']['load1_min']} before it (waited {_f(hs['waited_s'], 0)} s).")
+        lines += [f"  - {r}" for r in hv["reasons"]]
     lines += [
         f"- D (the chunk schedule) indicated: {'yes' if v['d_indicated'] else 'no'} "
         f"(B's p10 rtf {_f(v['b_rtf_p10'])}, the registered trigger is below "
         f"{pre['follow_up_d']['rtf_p10_below']}); reported, not built.",
         f"- Valid: {'yes' if not doc['validity'] else 'no'}"
         + ("" if not doc["validity"] else ": " + "; ".join(doc["validity"])),
-        f"- Pre-registration: `{PREREG_REL}`, commit {doc['prereg_commit']}, sha256 {doc['prereg_sha256'][:12]}.",
+        f"- Pre-registration: `{prereg_rel(doc)}`, commit {doc['prereg_commit']}, sha256 {doc['prereg_sha256'][:12]}.",
         f"- Run: {doc['started']} to {doc['ended']}, client {doc['client_host']}, talker "
         f"{pre['talker']['host']} (sources {', '.join(f'{k} {h}' for k, h in pre['talker']['sources'].items())}, "
         f"TALKER_PROFILE=1), container {doc['container_start']['id'][:12]} started "
@@ -435,6 +552,10 @@ def render_md(doc: dict) -> str:
         f"| first audio, talker log, s | {_d(A['first_audio'])} | {_d(B['first_audio'])} |",
         f"| first audio delta, client, s | {_d(A['first_delta'])} | {_d(B['first_delta'])} |",
         f"| reply audio, s | {_d(A['audio'])} | {_d(B['audio'])} |",
+    ]
+    if "first_delta_audio" in A:
+        lines.append(f"| first delta audio, s | {_d(A['first_delta_audio'])} | {_d(B['first_delta_audio'])} |")
+    lines += [
         f"| stalls (s) | {A['stalls']} ({_f(A['stall_s'])}) | {B['stalls']} ({_f(B['stall_s'])}) |",
         f"| load1 during the arm's blocks | {_d(A['load1'], 1)} | {_d(B['load1'], 1)} |",
         f"| talker CPU, s | {_f(A['usage_s'], 1)} | {_f(B['usage_s'], 1)} |",
@@ -485,10 +606,24 @@ def render_md(doc: dict) -> str:
         "| block | arm | prompt | first audio s | done s | audio s | rtf | client rtf | stalls |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for r in reply_rows(doc):
+    for r in reply_rows(doc) + (high_load_rows(doc) if "high_load" in s else []):
         lines.append(f"| {r['block']} | {r['arm']} | {r['prompt_index']} | {_f(r.get('first_audio'))} | "
                      f"{_f(r.get('done'))} | {_f(r.get('audio'))} | {_f(r.get('rtf'))} | {_f(r['rtf_client'])} | "
                      f"{r['stalls']} |")
+    if "high_load" in s:
+        h = s["high_load"]
+        lines += [
+            "",
+            "## The high-load block",
+            "",
+            f"- Registered: {pre['high_load']['text']}",
+            f"- load1 while waiting: {_d(h['load1_wait'], 1)}; reached {pre['high_load']['load1_min']}: "
+            f"{'yes' if h['reached'] else 'no'}; waited {_f(h['waited_s'], 0)} s.",
+            f"- load1 during the block: {_d(h['load1'], 1)}.",
+            f"- replies completed {h['completed']} of {h['replies']}; rtf {_d(h['rtf'])}; client rtf "
+            f"{_d(h['rtf_client'])}; first audio {_d(h['first_audio'])} s; first delta audio "
+            f"{_d(h['first_delta_audio'])} s; stalls {h['stalls']} ({_f(h['stall_s'])} s).",
+        ]
     lines += ["", GENERATED_END, ""]
     return "\n".join(lines)
 
@@ -568,7 +703,8 @@ def lock_held_by_driver() -> tuple[bool, str]:
 
 
 def health(url: str) -> dict:
-    with urllib.request.urlopen(url, timeout=10) as r:
+    # The inference node's key, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    with urllib.request.urlopen(urllib.request.Request(url, headers=auth_headers(url)), timeout=10) as r:
         return json.loads(r.read())
 
 
@@ -642,7 +778,9 @@ async def run_block(args, plan: dict, prompts: list[str], instructions: str, war
     sampler = asyncio.create_task(sample_load(args.host, samples))
     await asyncio.sleep(0.5)
     blk["cgroup_start"] = probe(args.host)
-    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30) as ws:
+    # The inference node's key on the upgrade, when this host has one (IN-AREQ9; keys/inference_node_key.py).
+    async with websockets.connect(args.talker, max_size=32 * 1024 * 1024, open_timeout=30,
+                                  additional_headers=auth_headers(args.talker)) as ws:
         events: asyncio.Queue = asyncio.Queue()
 
         async def read():
@@ -680,17 +818,47 @@ async def run_block(args, plan: dict, prompts: list[str], instructions: str, war
     return blk
 
 
+def load1(host: str) -> float:
+    """gpu-server-002's 1-minute load average (read-only)."""
+    return float(ssh(host, "cut -d' ' -f1 /proc/loadavg").split()[0])
+
+
+async def wait_for_load(host: str, reg: dict) -> dict:
+    """The registered wait before the high-load block: load1 every `poll_s`
+    seconds until it reaches `load1_min` or `wait_max_s` has passed."""
+    t0 = time.time()
+    samples, reached = [], False
+    while True:
+        value = load1(host)
+        samples.append([round(time.time(), 3), value])
+        print(f"  high-load wait: load1 {value} after {time.time() - t0:.0f} s", flush=True)
+        if value >= reg["load1_min"]:
+            reached = True
+            break
+        if time.time() - t0 >= reg["wait_max_s"]:
+            break
+        await asyncio.sleep(reg["poll_s"])
+    return {"started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t0)), "samples": samples,
+            "reached": reached, "waited_s": round(time.time() - t0, 1)}
+
+
 async def run(args) -> dict:
-    prereg, sha = load_prereg()
+    prereg, sha = load_prereg(PREREG_FILES[args.prereg])
     prompts, instructions = fixture_prompts()
     plan = plan_blocks(prereg)
     start = probe(args.host)
     doc = {"schema": SCHEMA, "prereg": prereg, "prereg_sha256": sha, "prereg_commit": args.prereg_commit,
+           "prereg_path": args.prereg,
            "client_host": args.client_host, "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
            "container_start": start, "blocks": []}
     try:
         for p in plan:
             doc["blocks"].append(await run_block(args, p, prompts, instructions, prereg["prompts"]["warmup"]))
+        hplan = high_load_plan(prereg)
+        if hplan:
+            doc["high_load"] = {"wait": await wait_for_load(args.host, prereg["high_load"])}
+            doc["high_load"]["block"] = await run_block(args, hplan, prompts, instructions,
+                                                        prereg["prompts"]["warmup"])
     finally:
         doc["final"] = set_shares(args.host, FINAL_SHARES)
         doc["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -713,6 +881,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--export", type=Path, required=True, help="results/<stem>: writes <stem>.json and <stem>.md")
     ap.add_argument("--prereg-commit", required=True, help="the commit that registered the prereg")
+    ap.add_argument("--prereg", default=PREREG_REL, choices=sorted(PREREG_FILES),
+                    help="the pre-registration to run (repo-relative path; default the first A/B's)")
     ap.add_argument("--talker", default="ws://gpu-server-002.home.arpa:8770/v1/realtime")
     ap.add_argument("--health", default="http://gpu-server-002.home.arpa:8770/health")
     ap.add_argument("--host", default="gpu-server-002")

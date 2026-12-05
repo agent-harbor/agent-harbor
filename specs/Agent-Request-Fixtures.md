@@ -177,7 +177,14 @@ canonical tool definitions collapse to a single archive.
   its canonical `tools.json` differs from the previous kept version's, pruning
   the redundant corpus + archive dirs. The dedup uses the one Rust canonicalization function
   (there is no bash `canon_tools()`).
-- **Coverage gate.** `scripts/check-agent-archive-coverage.py` enforces three
+- **Observation record.** A version that resolves to an older archive is
+  _unchanged_ only if it was observed. Every capture run therefore records, per
+  version it ran, in the committed `agent-requests/<agent>/observations.json`:
+  the version, the digest of the agent binary, the adapter and wire it ran
+  through, the outcome (`captured`, or the failure), and the digest of the
+  canonical `tools.json` it produced. A version whose latest record is not
+  `captured` is _unknown_, never _unchanged_, whatever archive it resolves to.
+- **Coverage gate.** `scripts/check-agent-archive-coverage.py` enforces four
   change-point invariants over the Nix window order plus the committed archives:
   (a) **resolvability** — every in-window version resolves to some archived
   version `<=` it (so the earliest in-window version must have its own baseline
@@ -187,8 +194,10 @@ canonical tool definitions collapse to a single archive.
   entry on a documented allowlist. The allowlist carries intentional NON-WINDOW
   capability-evidence fixtures (e.g. the `-acp` adapter captures, OpenCode's
   `question`-tool history, and the `gemini-cli/0.40.1` survey fixture) consumed
-  by the version-aware question-capability registry tests. `cursor` stays exempt
-  (client-side tool schema; no wire-logged `tools` request).
+  by the version-aware question-capability registry tests; and (d) **observed** —
+  every in-window version has a `captured` observation record whose `tools.json`
+  digest equals that of the archive it resolves to. `cursor` stays exempt from
+  (a), (b) and (d) (client-side tool schema; no wire-logged `tools` request).
 
 ## Relationship to Agent Question Automation
 

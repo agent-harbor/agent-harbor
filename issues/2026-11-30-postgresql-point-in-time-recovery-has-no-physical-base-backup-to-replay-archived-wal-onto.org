@@ -1,0 +1,107 @@
+#+TITLE: PostgreSQL point-in-time recovery has no physical base backup to replay archived WAL onto
+
+* Issue
+  :PROPERTIES:
+  :status: provisional (gap read from the scripts; the restore test below is not written)
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 2ae42b5d7a (reading)
+  :area: deploy/postgres/BACKUP-SETUP.md (Base Backups and WAL); docs/PostgreSQL-Backup-Recovery.md (PITR); scripts/pg-backup.sh; scripts/pg-restore.sh (=restore_pitr=); scripts/archive-wal.sh; deploy/postgres backup CronJobs
+  :kind: missing-feature
+  :severity: high
+  :source: spec-review campaign 2026-11 (batch d032, F25, cluster cov-agent-harbor-misc-s1), operator decision 2026-11-30 (Q-937)
+  :END:
+
+* Observed
+
+  Read, not run.
+
+  The deployment archives WAL (=wal_level=replica=, =archive_mode=on=,
+  =archive_timeout=300=), but its only backups are =pg_dump= SQL dumps
+  (=pg-backup.sh --type=full|tenant=, =agent_harbor_full_*.sql.zst=).
+  PostgreSQL replays archived WAL only onto a physical base backup, so no
+  procedure can recover anything written after the last dump.
+  =scripts/pg-restore.sh= =restore_pitr()= says "PITR must be performed
+  manually" and "Restore the base backup (use --type=full)", i.e. a dump.
+  =scripts/archive-wal.sh= deletes archived WAL by age
+  (=WAL_RETENTION_DAYS=), and the documented bucket lifecycle expires every
+  object after 30 days, so WAL a retained base backup needs can be gone.
+
+* Expected
+
+  =deploy/postgres/BACKUP-SETUP.md= § "Base Backups and WAL": a daily
+  =pg_basebackup -D - -Ft -X none= with its label, start and stop LSN and
+  timeline stored beside it; WAL retained from the start LSN of the oldest
+  retained base backup, never by age alone; SQL dumps kept as exports only;
+  a restore test that unpacks the newest base backup into an empty data
+  directory, replays to a =recovery_target_time= after it, and finds a row
+  written after the base backup. =docs/PostgreSQL-Backup-Recovery.md= §
+  PITR restores a base backup, never a dump, and starts targeted recovery
+  with =recovery.signal=.
+
+* Evidence
+
+  Inferred from reading the scripts and documents quoted under Observed at the
+  commit in =:observed_in:=; nothing was run.
+
+* Suggested direction
+
+  1. A base-backup job (script and CronJob/timer) with =pg_basebackup=, or
+     WAL-G or pgBackRest if the operator accepts the dependency (the
+     second choice the decision left open), writing the backup and its
+     label, LSNs and timeline, and uploading them.
+  2. Retention by chain: remove the age-based deletion from
+     =scripts/archive-wal.sh=; a pruning step that deletes a base backup
+     and the WAL before the next one; scope the bucket lifecycle to SQL
+     dumps.
+  3. =scripts/pg-restore.sh= =--type=pitr=: unpack a base backup into an
+     empty =PGDATA=, set =restore_command= and the target, write
+     =recovery.signal=.
+  4. Test: start PostgreSQL with archiving, take a base backup, write a
+     marker row, force a WAL switch, restore into a fresh data directory
+     to a time after the marker, and assert the row is there. Control: a
+     restore of the SQL dump taken before the marker lacks the row.
+
+* Related
+
+  =deploy/postgres/BACKUP-SETUP.md= § "Base Backups and WAL";
+  =docs/PostgreSQL-Backup-Recovery.md= § PITR.
+
+* Confirmation
+
+  Not yet confirmed by a test; the test is step 4 above.
+
+* Update, 2026-12-05: the bucket layout and the base-backup role are specified
+
+  Two further gaps, read from the documents (nothing was run), by spec-review
+  batch r20d001 (cluster cov-agent-harbor-misc-s1) at agent-harbor =e96533a73b=:
+
+  - The lifecycle rule of =deploy/postgres/BACKUP-SETUP.md= § "4. Create S3
+    Bucket" had no =Filter=, so it applied to the whole bucket, and
+    =scripts/pg-backup.sh= (=remote_path="${AWS_S3_BUCKET}/${BACKUP_DATE}/..."=,
+    with the Secret's =AWS_S3_BUCKET=s3://agent-harbor-backups=) and
+    =scripts/archive-wal.sh= (=s3://agent-harbor-backups/wal_archive=, per
+    =deploy/postgres/postgresql-wal-archiving.conf=) shared the bucket, so
+    archived WAL expired after 30 days. =docs/PostgreSQL-Backup-Recovery.md=
+    carried a second bucket-wide rule and a manual cleanup over the whole
+    bucket.
+  - The setup's only database role, =backup_user=, has =CONNECT=, =USAGE= and
+    =SELECT=. =pg_basebackup= needs =REPLICATION= and a =pg_hba.conf=
+    replication entry.
+
+  The specification now says (commits =27fab39a9d= and =5c1abad6b3= on
+  =spec-review/r20d001=): dumps under =dumps/=, base backups under =base/=, WAL
+  under =wal_archive/=, the lifecycle rule filtered to =dumps/=; the base backup
+  runs as its own =LOGIN REPLICATION= role with a replication-only
+  =pg_hba.conf= entry and its own Secret. The fix therefore also owes:
+
+  5. =deploy/kubernetes/postgres-backup-cronjob.yaml=: the header's example
+     Secret sets =AWS_S3_BUCKET=s3://agent-harbor-backups/dumps=.
+  6. The base-backup job of step 1 runs as =basebackup_user= from its own
+     Secret, and the setup creates that role and its =pg_hba.conf= line.
+  7. Step 4's test runs the base backup with exactly those credentials, and
+     a second assertion lists =wal_archive/= after the lifecycle rule has
+     been applied with a 0-day expiry to a test bucket and finds the
+     segments still present.
+  8. The pruning step of step 2 runs as the chain-pruner identity of
+     § "4. Create S3 Bucket" (=s3:DeleteObject= on =base/= and
+     =wal_archive/= only), not as the backup writer.

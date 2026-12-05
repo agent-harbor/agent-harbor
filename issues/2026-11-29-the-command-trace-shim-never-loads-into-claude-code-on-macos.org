@@ -1,0 +1,89 @@
+#+TITLE: The command-trace shim never loads into Claude Code on macOS, so none of its commands is monitored
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 0949f7841e4c
+  :area: crates/exec-image-compat, crates/ah-tui/src/record.rs, specs/Command-Execution-Tracing.md, specs/Agent-Anti-Halting.md
+  :observed_on: agent-harbor 0.6.16 (Nix package) on m1-mini, macOS 26.5 (Darwin 25.5.0), Claude Code 2.1.312 and 2.1.322 (nixpkgs =claude-code=); the code is unchanged at =origin/agents= =0949f7841e4c=
+  :END:
+
+* Observed
+
+  Claude Code's macOS executable (=claude-code-2.1.322/bin/.claude-wrapped=, the
+  same for 2.1.312) is a Mach-O signed with the hardened runtime and without
+  =com.apple.security.cs.allow-dyld-environment-variables=:
+
+  #+begin_example
+  $ codesign -dv .../claude-code-2.1.322/bin/.claude-wrapped
+  Identifier=com.anthropic.claude-code
+  CodeDirectory v=20500 size=631333 flags=0x10000(runtime) hashes=19718+7 location=embedded
+  $ codesign -d --entitlements - .../claude-code-2.1.322/bin/.claude-wrapped | grep Key
+  	[Key] com.apple.security.automation.apple-events
+  	[Key] com.apple.security.cs.allow-jit
+  	[Key] com.apple.security.cs.allow-unsigned-executable-memory
+  	[Key] com.apple.security.cs.disable-library-validation
+  	[Key] com.apple.security.device.audio-input
+  #+end_example
+
+  dyld therefore drops =DYLD_INSERT_LIBRARIES= for it. In a live =ah claude=
+  session on m1-mini the variable is in the Claude Code process's environment,
+  but the shim is mapped into its two ancestors and not into it:
+
+  #+begin_example
+  pid    image                         libah_command_trace_shim.dylib mapped (lsof)
+  95956  ah claude --no-record ...     1
+  96364  llm-api-proxy raw-tls-mitm-launch ...  1
+  96411  claude (.claude-wrapped)      0
+  #+end_example
+
+  So no command Claude Code runs is reported: its Bash tool's =/bin/zsh -c …=
+  shells are never started by a traced process. The recorder nevertheless logs
+  =monitoring the session's live commands= and no "cannot observe this agent's
+  commands" warning, and every tool call of the session is flushed
+  =without snapshot= (session =11aba90e-41e4-4209-8e9f-fb5b1b050a9c=,
+  =~/Library/Logs/agent-harbor.log=, 2026-11-27 12:04–12:33Z). The false
+  =thinking.stall= of that session was this defect's consequence; HMSG5 made
+  the agent's own command tool calls count as command runs for that detector,
+  which does not restore anything else the shim provides.
+
+* Expected
+
+  specs/Agent-Anti-Halting.md § "Shim safety" and specs/Command-Execution-Tracing.md
+  § 7 say an image whose insertion dyld ignores runs untraced, and the recorder
+  says when the monitor cannot observe the agent's commands
+  (=record.rs=: "The live anti-halting monitor cannot observe this agent's
+  commands …"). =exec_image_compat::insertion_verdict= knows the set-ID,
+  =SF_RESTRICTED= and =__RESTRICT= cases and not the hardened runtime without
+  the DYLD-environment entitlement, so neither the warning nor any fallback
+  happens, and hung Claude Code commands on macOS are never detected
+  (AAH-AREQ2).
+
+* Evidence
+
+  The =codesign= and =lsof -p <pid> | grep -c libah_command_trace_shim= output
+  above, on m1-mini, 2026-11-29, against a running =ah claude= session; the
+  recorder log lines named in Observed.
+
+* Suggested direction
+
+  Two halves. Recognising the case is local: =insertion_verdict= reads the code
+  directory's =CS_RUNTIME= flag and the entitlements blob, and reports an
+  ignored insertion unless =com.apple.security.cs.allow-dyld-environment-variables=
+  is granted, so the recorder warns as it does for the other untraced images.
+  Observing the commands anyway needs a different interposition point, since
+  Claude Code cannot be changed: its Bash tool runs the user's =SHELL=, so the
+  launcher could point =SHELL= at a shim-ready shell (the =sandbox-tools= set
+  has =bash= but no =zsh=). That is a design decision for
+  Command-Execution-Tracing.md, not a local fix.
+
+* Related
+
+  - specs/Command-Execution-Tracing.md § 7 "No Propagation Into Images That
+    Cannot Load the Shim (macOS)" (=insertion_verdict=, in
+    =crates/exec-image-compat/src/lib.rs=).
+  - milestones/harness-messages.milestones.org HMSG5, which made the agent's own
+    command tool calls count as command runs for the thinking-stall detector
+    (specs/Agent-Anti-Halting.md § "How it is wired, and what "meaningful
+    progress" means here"); that covers the false =thinking.stall= only.

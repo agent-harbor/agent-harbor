@@ -29,6 +29,13 @@
 //!   subscribers share it ([`HubRelay::subscribe`]); it closes with its last
 //!   subscriber. Each subscriber gets the daemon's own refresh and sync
 //!   events merged in by the route.
+//! * **One snapshot read** for subscribers that arrive together (RA-M3 of
+//!   `milestones/2026-11-25-Single-Instance-Work.milestones.org`): a new
+//!   subscriber's first snapshot is a hub list read, and fifty wrappers
+//!   relaunched at once would make fifty of them. Subscribers of one query
+//!   share one read in flight, and a subscriber arriving within
+//!   [`SNAPSHOT_REUSE`] of a read, with no frame broadcast since it began,
+//!   is given that read's snapshot ([`SharedStream::snapshot`]).
 //!
 //! The local copy ([`DaemonLocalCopy`]) is the daemon's own store: this
 //! device's rows merged with the rows the AL16 pull brought, rendered by the
@@ -68,6 +75,13 @@ const FAN_OUT_CAPACITY: usize = 256;
 /// The WebUI, the Electron app and the CLI each use one or two.
 pub(crate) const MAX_SHARED_STREAMS: usize = 32;
 
+/// How long a shared stream's snapshot read is given to the subscribers
+/// that arrive after it, while no frame has been broadcast since the read
+/// began ([`SharedStream::snapshot`]). Short: a snapshot is the subscriber's
+/// whole picture, and the hub's view moves on its own clock (an account's
+/// window resets) without a frame; a few seconds cover a relaunch burst.
+pub(crate) const SNAPSHOT_REUSE: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What the daemon runtime gives the REST server to relay its reads
 /// (`ServerConfig::account_limits_hub`). The relay itself is built on first
 /// use, over the server's own database.
@@ -99,19 +113,27 @@ impl HubRelaySetup {
 
     /// The relay of the server `state`.
     pub(crate) fn relay(&self, state: &AppState) -> Arc<HubRelay> {
+        self.relay_over(|| {
+            DaemonLocalCopy::new(
+                Arc::clone(&state.db),
+                state.config.credential_registry.clone(),
+                state.config.account_limits_device_id.clone(),
+                state.config.account_limits_manual_refresh.clone(),
+                state.config.account_limits_sync.clone(),
+            )
+        })
+    }
+
+    /// The relay, built over `local()` by whoever asks first: a request of the
+    /// REST server or [`Self::wake_source`], which share the one relay (and so
+    /// its one upstream stream per query).
+    fn relay_over(&self, local: impl FnOnce() -> DaemonLocalCopy) -> Arc<HubRelay> {
         self.built
             .get_or_init(|| {
-                let local = DaemonLocalCopy::new(
-                    Arc::clone(&state.db),
-                    state.config.credential_registry.clone(),
-                    state.config.account_limits_device_id.clone(),
-                    state.config.account_limits_manual_refresh.clone(),
-                    state.config.account_limits_sync.clone(),
-                );
                 Arc::new(HubRelay {
                     reader: HubViewReader::new(
                         Arc::clone(&self.resolver),
-                        Arc::new(local),
+                        Arc::new(local()),
                         Arc::clone(&self.clock),
                     ),
                     streams: Mutex::new(HashMap::new()),
@@ -119,12 +141,177 @@ impl HubRelaySetup {
             })
             .clone()
     }
+
+    /// The sync worker's wake source: the relay's own shared stream of the
+    /// unfiltered query, joined like any other subscriber, so the daemon holds
+    /// ONE connection to the hub for the worker, the WebUI and the CLI alike
+    /// (a reader with another query opens its own, as before). The relay is
+    /// built over `local` if no request has built it yet.
+    ///
+    /// A `window_updated` frame becomes a `Changed` wake, a hub view `Live`
+    /// (the first one, and again after an outage), anything else `Lost`
+    /// ([`super::sync::HubWakeItem`]). The task ends when the worker's handle
+    /// is dropped.
+    pub fn wake_source(&self, local: DaemonLocalCopy) -> super::sync::HubWake {
+        let relay = self.relay_over(|| local);
+        let (sender, receiver) = tokio::sync::mpsc::channel(WAKE_QUEUE);
+        tokio::spawn(wake_bridge(relay, sender));
+        super::sync::HubWake::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(
+            receiver,
+        )))
+    }
+}
+
+/// How many wake items may wait for the worker: a burst of events is one pull
+/// anyway, and a full queue drops the wake that would add nothing.
+const WAKE_QUEUE: usize = 16;
+
+/// How long the bridge waits before it joins the relay again after it failed
+/// or its stream closed.
+const WAKE_REJOIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a frame of the relay's stream tells the sync worker, if anything.
+pub(crate) fn wake_item(frame: &StreamFrame) -> Option<super::sync::HubWakeItem> {
+    use super::sync::HubWakeItem;
+    match frame {
+        StreamFrame::WindowUpdated(_) => Some(HubWakeItem::Changed),
+        StreamFrame::View(view) => Some(if view.is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        }),
+        StreamFrame::Snapshot(snapshot) => Some(if snapshot.view().is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        }),
+        _ => None,
+    }
+}
+
+/// Join the relay's unfiltered stream and pass the worker what it says, until
+/// the worker is gone. A change of liveness is sent once, not per frame.
+async fn wake_bridge(
+    relay: Arc<HubRelay>,
+    sender: tokio::sync::mpsc::Sender<super::sync::HubWakeItem>,
+) {
+    use super::sync::HubWakeItem;
+    let query = AccountLimitsQuery::default();
+    loop {
+        if sender.is_closed() {
+            return;
+        }
+        let joined = relay.subscribe(&query).await;
+        let Ok((shared, mut frames, snapshot)) = joined else {
+            // No hub configured, or too many streams: look again later.
+            tokio::time::sleep(WAKE_REJOIN).await;
+            continue;
+        };
+        let mut live = false;
+        let first = if snapshot.view().is_hub() {
+            HubWakeItem::Live
+        } else {
+            HubWakeItem::Lost
+        };
+        if first == HubWakeItem::Live {
+            live = true;
+            if sender.send(HubWakeItem::Live).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            let item = match frames.recv().await {
+                Ok(frame) => wake_item(&frame),
+                // A lagging bridge missed frames: one pull covers them.
+                Err(broadcast::error::RecvError::Lagged(_)) => Some(HubWakeItem::Changed),
+                Err(broadcast::error::RecvError::Closed) => break,
+            };
+            let Some(item) = item else { continue };
+            match item {
+                HubWakeItem::Live if live => continue,
+                HubWakeItem::Lost if !live => continue,
+                HubWakeItem::Live => live = true,
+                HubWakeItem::Lost => live = false,
+                HubWakeItem::Changed => {}
+            }
+            // A full queue holds wakes that already say "pull"; a closed one
+            // is the worker gone.
+            match sender.try_send(item) {
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    if item != HubWakeItem::Changed && sender.send(item).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(()) => {}
+            }
+        }
+        drop(shared);
+        if live && sender.send(HubWakeItem::Lost).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(WAKE_REJOIN).await;
+    }
 }
 
 /// One upstream stream and its subscribers.
 pub(crate) struct SharedStream {
     frames: broadcast::Sender<StreamFrame>,
     task: tokio::task::JoinHandle<()>,
+    /// How many frames the upstream task has broadcast: a snapshot read
+    /// that began at another count may predate a frame a new subscriber,
+    /// subscribed after that frame, never receives.
+    broadcast: Arc<std::sync::atomic::AtomicU64>,
+    /// The last snapshot read, held across the read so concurrent new
+    /// subscribers wait for it rather than read again.
+    snapshot: tokio::sync::Mutex<Option<KeptSnapshot>>,
+}
+
+/// A snapshot read and what it is current for.
+struct KeptSnapshot {
+    /// When the read began.
+    began: tokio::time::Instant,
+    /// [`SharedStream::broadcast`] when the read began.
+    frames_before: u64,
+    snapshot: ah_account_limits_hub::Viewed<AccountLimitsList>,
+}
+
+impl SharedStream {
+    /// The snapshot for a subscriber already subscribed to this stream's
+    /// frames: the last read's while it is current, else a new read by
+    /// `read`, shared with the subscribers waiting on it.
+    ///
+    /// Current means begun under [`SNAPSHOT_REUSE`] ago with no frame
+    /// broadcast since it began. Then the subscriber misses nothing: every
+    /// change after the read began is a frame broadcast after it subscribed.
+    /// A read that fails is not kept; the next subscriber reads again.
+    async fn snapshot<F, Fut>(
+        &self,
+        read: F,
+    ) -> Result<ah_account_limits_hub::Viewed<AccountLimitsList>, ServerError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<
+                Output = Result<ah_account_limits_hub::Viewed<AccountLimitsList>, ServerError>,
+            >,
+    {
+        use std::sync::atomic::Ordering;
+        let mut kept = self.snapshot.lock().await;
+        let frames_now = self.broadcast.load(Ordering::Acquire);
+        if let Some(kept) = kept.as_ref() {
+            if kept.frames_before == frames_now && kept.began.elapsed() < SNAPSHOT_REUSE {
+                return Ok(kept.snapshot.clone());
+            }
+        }
+        let began = tokio::time::Instant::now();
+        let snapshot = read().await?;
+        *kept = Some(KeptSnapshot {
+            began,
+            frames_before: frames_now,
+            snapshot: snapshot.clone(),
+        });
+        Ok(snapshot)
+    }
 }
 
 impl Drop for SharedStream {
@@ -182,15 +369,26 @@ impl HubRelay {
                 None => {
                     let (frames, _) = broadcast::channel(FAN_OUT_CAPACITY);
                     let sender = frames.clone();
+                    let broadcast = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let counted = Arc::clone(&broadcast);
                     let mut upstream = self.reader.events(query.clone(), ReadMode::Hub);
                     let task = tokio::spawn(async move {
                         while let Some(frame) = upstream.next().await {
+                            // Counted before it is sent: a kept snapshot is
+                            // stale from the moment a subscriber could miss
+                            // the frame (SharedStream::snapshot).
+                            counted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                             // No subscriber between two frames is no error:
                             // the stream closes with the last one.
                             let _ = sender.send(frame);
                         }
                     });
-                    let shared = Arc::new(SharedStream { frames, task });
+                    let shared = Arc::new(SharedStream {
+                        frames,
+                        task,
+                        broadcast,
+                        snapshot: tokio::sync::Mutex::new(None),
+                    });
                     streams.insert(key, Arc::downgrade(&shared));
                     shared
                 }
@@ -199,7 +397,11 @@ impl HubRelay {
         // Subscribed before the snapshot is read, so nothing between the two
         // is lost (a frame repeated after it is harmless).
         let frames = shared.frames.subscribe();
-        let snapshot = self.reader.list(&query, ReadMode::Hub).await.map_err(read_error)?;
+        let snapshot = shared
+            .snapshot(|| async {
+                self.reader.list(&query, ReadMode::Hub).await.map_err(read_error)
+            })
+            .await?;
         Ok((shared, frames, snapshot))
     }
 }
@@ -489,8 +691,15 @@ mod tests {
 
     use super::*;
     use ah_account_limits_hub::{HubChoice, HubResolution, ReaderSettings};
+    use ah_rest_api_contract::AccountLimitsView;
 
-    struct EmptyCopy;
+    /// The daemon's store, empty; it counts its list reads, each taking
+    /// `read_takes` (so concurrent subscribers overlap in one).
+    #[derive(Default)]
+    struct EmptyCopy {
+        lists: std::sync::atomic::AtomicUsize,
+        read_takes: std::time::Duration,
+    }
 
     #[async_trait]
     impl LocalCopy for EmptyCopy {
@@ -499,6 +708,8 @@ mod tests {
             _: &AccountLimitsQuery,
             _: CopyScope,
         ) -> Result<AccountLimitsList, LocalError> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.read_takes).await;
             Ok(AccountLimitsList {
                 now_ms: 1,
                 accounts: Vec::new(),
@@ -526,13 +737,17 @@ mod tests {
     }
 
     fn relay() -> HubRelay {
+        relay_over(Arc::new(EmptyCopy::default()))
+    }
+
+    fn relay_over(copy: Arc<EmptyCopy>) -> HubRelay {
         HubRelay {
             reader: HubViewReader::new(
                 Arc::new(|| HubResolution {
                     choice: HubChoice::NotConfigured,
                     settings: ReaderSettings::default(),
                 }),
-                Arc::new(EmptyCopy),
+                copy,
                 Arc::new(|| 1),
             ),
             streams: Mutex::new(HashMap::new()),
@@ -623,5 +838,150 @@ mod tests {
             .subscribe(&query(MAX_SHARED_STREAMS))
             .await
             .expect("a closed stream frees its place");
+    }
+
+    /// RA-M3: fifty subscribers of one query arriving at once (a fleet's
+    /// wrappers relaunched together) make one snapshot read between them,
+    /// not fifty; a subscriber after [`SNAPSHOT_REUSE`] makes one more. The
+    /// reader here has no hub, so its snapshot reads are the store's list
+    /// reads; the upstream stream makes its own, counted apart.
+    #[tokio::test(start_paused = true)]
+    async fn subscribers_arriving_together_share_one_snapshot_read() {
+        use std::sync::atomic::Ordering;
+        let copy = Arc::new(EmptyCopy {
+            read_takes: std::time::Duration::from_millis(200),
+            ..EmptyCopy::default()
+        });
+        let relay = Arc::new(relay_over(Arc::clone(&copy)));
+        let query = AccountLimitsQuery::default();
+        // The upstream stream, opened and settled first, so the reads
+        // counted below are the subscribers' snapshots alone.
+        let first = relay.subscribe(&query).await.expect("open");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let settled = copy.lists.load(Ordering::SeqCst);
+        tokio::time::sleep(SNAPSHOT_REUSE).await;
+        assert_eq!(
+            copy.lists.load(Ordering::SeqCst),
+            settled,
+            "the stream is quiet"
+        );
+
+        let fifty: Vec<_> = (0..50)
+            .map(|_| {
+                let (relay, query) = (Arc::clone(&relay), query.clone());
+                tokio::spawn(async move { relay.subscribe(&query).await.map(|_| ()) })
+            })
+            .collect();
+        for subscriber in fifty {
+            subscriber.await.expect("joined").expect("subscribed");
+        }
+        assert_eq!(
+            copy.lists.load(Ordering::SeqCst) - settled,
+            1,
+            "fifty subscribers arriving together, one snapshot read"
+        );
+
+        tokio::time::sleep(SNAPSHOT_REUSE).await;
+        relay.subscribe(&query).await.expect("subscribed");
+        assert_eq!(
+            copy.lists.load(Ordering::SeqCst) - settled,
+            2,
+            "a subscriber after the reuse window reads again"
+        );
+        drop(first);
+    }
+
+    /// A kept snapshot is given only while no frame was broadcast since its
+    /// read began: a subscriber that joined after a frame would otherwise
+    /// hold a snapshot from before it and never receive it.
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_since_the_read_makes_the_next_subscriber_read_again() {
+        let stream = SharedStream {
+            frames: broadcast::channel(4).0,
+            task: tokio::spawn(async {}),
+            broadcast: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            snapshot: tokio::sync::Mutex::new(None),
+        };
+        let reader = relay();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            reader
+                .reader()
+                .list(&AccountLimitsQuery::default(), ReadMode::Hub)
+                .await
+                .map_err(read_error)
+        };
+        stream.snapshot(read).await.expect("read");
+        stream.snapshot(read).await.expect("kept");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "current: kept"
+        );
+        stream.broadcast.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        stream.snapshot(read).await.expect("read again");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a frame since: read again"
+        );
+    }
+
+    /// OBS-M16 (g), AD-AREQ9: the sync worker's wake bridge joins the relay's
+    /// shared stream of the unfiltered query, so a reader of the same query
+    /// (the WebUI's, the CLI's) and the worker are one upstream connection, not
+    /// two. A reader with a filter is a second stream, as before.
+    #[tokio::test]
+    async fn the_sync_workers_bridge_and_a_reader_share_one_hub_stream() {
+        let relay = Arc::new(relay());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(16);
+        let bridge = tokio::spawn(wake_bridge(Arc::clone(&relay), sender));
+        // The bridge has joined (its first item is the view of its snapshot:
+        // this reader has no hub, so the worker is told `Lost`... which is
+        // not sent as a change; wait for the stream to be registered).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let live_streams = |relay: &HubRelay| {
+            relay
+                .streams
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .values()
+                .filter(|stream| stream.strong_count() > 0)
+                .count()
+        };
+        while live_streams(&relay) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(live_streams(&relay), 1, "the bridge holds the one stream");
+        let (reader, _frames, _snapshot) = relay
+            .subscribe(&AccountLimitsQuery::default())
+            .await
+            .expect("a reader of the unfiltered query");
+        assert_eq!(live_streams(&relay), 1, "the reader joins it: still one");
+        let (filtered, ..) = relay.subscribe(&query(1)).await.expect("a filtered reader");
+        assert_eq!(
+            live_streams(&relay),
+            2,
+            "a filtered query is its own stream"
+        );
+        drop((reader, filtered));
+        bridge.abort();
+    }
+
+    /// A frame of the relay's stream is a wake of the sync worker: a window
+    /// event wakes a pull, a hub view means live, any other view lost; the
+    /// other events say nothing the worker needs.
+    #[test]
+    fn frames_become_wakes_of_the_sync_worker() {
+        use super::super::sync::HubWakeItem;
+        let hub = AccountLimitsView::hub(5);
+        let mut local = AccountLimitsView::hub(5);
+        local.origin = ah_rest_api_contract::view_origin::LOCAL_FALLBACK.to_string();
+        assert_eq!(wake_item(&StreamFrame::View(hub)), Some(HubWakeItem::Live));
+        assert_eq!(
+            wake_item(&StreamFrame::View(local)),
+            Some(HubWakeItem::Lost)
+        );
     }
 }

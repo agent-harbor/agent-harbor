@@ -8337,6 +8337,7 @@ async fn test_mcp_config_tilde_expansion() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8353,6 +8354,8 @@ async fn test_mcp_config_tilde_expansion() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -8495,6 +8498,7 @@ async fn test_mcp_config_absolute_path() {
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -8511,6 +8515,8 @@ async fn test_mcp_config_absolute_path() {
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -12283,6 +12289,7 @@ fn vm_orch_test_args(
         attach: false,
         attach_split: None,
         role: None,
+        labels: Vec::new(),
         prompt_snapshot: None,
         resolved_prompt: Default::default(),
         output_format: OutputFormat::Text,
@@ -12299,6 +12306,8 @@ fn vm_orch_test_args(
         cwd: None,
         collect_output_files: Vec::new(),
         resume_session_file: None,
+        resume_recover_cwd: None,
+        seed_dir: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -12585,6 +12594,152 @@ async fn direct_remote_refuses_unrepresentable_isolation_before_task_creation() 
     assert_eq!(rejected, 10);
 }
 
+/// The Direct API request carries the launch's Extension selection.
+#[test]
+#[serial_test::parallel(env)]
+fn direct_remote_task_request_carries_the_extension_selection() {
+    // Department SaaS Connectors M8 (platform TPWI rule 11, decision 13): the
+    // Direct API request delivers the launch's selection as its `extensions`; one
+    // with no selection sends none, as before.
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.prompt = Some("do the thing".to_string());
+    assert_eq!(
+        args.build_direct_remote_task_request().unwrap().extensions,
+        None
+    );
+
+    args.with_extras = vec![
+        "repo-stats@1.2.0:window=30d".to_string(),
+        "figma".to_string(),
+    ];
+    args.without_extras = vec!["spec-review".to_string()];
+    args.role_with_extras = vec!["reviewer:gamma:depth=2".to_string()];
+    args.role_without_extras = vec!["reviewer:delta".to_string()];
+    let extras = args
+        .build_direct_remote_task_request()
+        .unwrap()
+        .extensions
+        .expect("the selection is delivered");
+    let mut pinned =
+        ah_rest_api_contract::ExtensionsWithEntry::from("repo-stats@1.2.0".to_string());
+    pinned.options = Some([("window".to_string(), "30d".to_string())].into_iter().collect());
+    let mut gamma = ah_rest_api_contract::ExtensionsWithEntry::name("gamma");
+    gamma.options = Some([("depth".to_string(), "2".to_string())].into_iter().collect());
+    assert_eq!(
+        extras,
+        ah_rest_api_contract::ExtensionsRequest {
+            with: vec![
+                pinned,
+                ah_rest_api_contract::ExtensionsWithEntry::name("figma")
+            ],
+            without: vec!["spec-review".to_string()],
+            roles: [(
+                "reviewer".to_string(),
+                ah_rest_api_contract::RoleExtensionsRequest {
+                    with: vec![gamma],
+                    without: vec!["delta".to_string()],
+                },
+            )]
+            .into_iter()
+            .collect(),
+        }
+    );
+}
+
+/// A selector that cannot be put into the request refuses the launch before
+/// anything reaches the server, naming it, rather than being dropped.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn direct_remote_refuses_an_undeliverable_selection_before_task_creation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+    for (with, role_with) in [
+        (vec!["repo-stats:no-equals-sign".to_string()], Vec::new()),
+        (Vec::new(), vec!["no-role-separator".to_string()]),
+    ] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = with;
+        args.role_with_extras = role_with;
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("an undeliverable selection is refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot be delivered") && message.contains("not started without it"),
+            "{message}"
+        );
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reaches the server");
+}
+
+/// Decision 18 (D2): a session under a third-party grant is not handed off to
+/// a remote REST target. Under `AH_THIRD_PARTY_GRANT` a Direct API start is
+/// refused before the server is contacted, naming the grant and the rule,
+/// whether or not it names `--executor`: platform TPWI rule 11 lists
+/// `ah agent start --executor` among the hand-offs that refuse. The negative
+/// control: with no grant, both starts are sent.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn direct_remote_under_a_third_party_grant_is_refused_with_or_without_an_executor() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _guard = DIRECT_REMOTE_ENV_LOCK.lock().await;
+    let hits = std::sync::Arc::new(AtomicUsize::new(0));
+    let base = spawn_create_task_probe_server(hits.clone()).await;
+
+    for executor in [None, Some("exec-1")] {
+        let mut args = vm_orch_test_args("local", "auto", "auto");
+        // The server target, as `--server` names it: a launch without one is
+        // a local launch, which resolves the selection here instead.
+        args.server = Some(base.clone());
+        args.prompt = Some("do the thing".to_string());
+        args.with_extras = vec!["repo-stats".to_string()];
+        args.executor = executor.map(str::to_string);
+
+        // SAFETY: env access is serialized by `serial(env)` and the lock.
+        unsafe {
+            std::env::set_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV, "1");
+        }
+        let before = hits.load(Ordering::SeqCst);
+        let error = args
+            .dispatch_direct_remote(&base)
+            .await
+            .expect_err("a remote REST target is refused under the grant");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("third-party grant") && message.contains("decision 18"),
+            "executor {executor:?}: {message}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "executor {executor:?}: nothing reaches the server"
+        );
+
+        // Negative control: the same start with no grant is sent.
+        // SAFETY: still serialized.
+        unsafe {
+            std::env::remove_var(ah_config_types::session_trust::THIRD_PARTY_GRANT_ENV);
+        }
+        args.dispatch_direct_remote(&base).await.unwrap_or_else(|error| {
+            panic!("executor {executor:?}: sent without a grant: {error:#}")
+        });
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before + 1,
+            "executor {executor:?}: the request is sent without a grant"
+        );
+    }
+}
+
 /// Omitting this field lets the remote executor default to in-place writes
 /// even when the caller selected an isolated working copy.
 #[test]
@@ -12606,6 +12761,63 @@ fn direct_remote_preserves_working_copy_isolation() {
             &format!("mode={mode:?} wire={:?}", request.working_copy_mode),
         );
         assert_eq!(request.working_copy_mode.as_deref(), Some(wire_mode));
+    }
+}
+
+/// FM23: `--label k=v` is carried on the task request of a server launch, and
+/// a launch on this machine refuses it instead of dropping it.
+#[test]
+#[serial_test::parallel(env)]
+fn launch_labels_ride_the_direct_remote_request_and_local_launches_refuse_them() {
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.labels = vec![
+        "ah.conversation=conv-9".to_string(),
+        "campaign=fm23".to_string(),
+    ];
+    args.server = Some("http://127.0.0.1:1".to_string());
+    let request = args.build_direct_remote_task_request().unwrap();
+    assert_eq!(
+        request.labels.get("ah.conversation").map(String::as_str),
+        Some("conv-9")
+    );
+    assert_eq!(
+        request.labels.get("campaign").map(String::as_str),
+        Some("fm23")
+    );
+
+    args.labels = vec!["no-equals".to_string()];
+    let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+    assert!(error.contains("k=v"), "{error}");
+    for bad in [
+        "=v",
+        "a b=c",
+        "ah.manager.role=x",
+        "ah.workspace.id=1",
+        "AH.Launch.slot=1",
+        "agentHarbor.budget=1",
+    ] {
+        args.labels = vec![bad.to_string()];
+        let error = args.build_direct_remote_task_request().unwrap_err().to_string();
+        assert!(
+            error.contains(bad.split('=').next().unwrap()) || error.contains("k=v"),
+            "{bad}: {error}"
+        );
+    }
+    args.labels = vec!["a=1".to_string(), "a=2".to_string()];
+    assert!(
+        args.build_direct_remote_task_request().is_err(),
+        "conflicting duplicate"
+    );
+
+    // No server named: nothing could carry the label.
+    args.labels = vec!["a=b".to_string()];
+    args.server = None;
+    if args.direct_remote_base_url().is_none() {
+        let error = args.validate_args().unwrap_err().to_string();
+        assert!(
+            error.contains("--label") && error.contains("server"),
+            "{error}"
+        );
     }
 }
 
@@ -14365,7 +14577,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),
-        VersionProbeBehaviour::Reports("2.1.313"),
+        VersionProbeBehaviour::Reports("2.1.333"),
         VersionProbeBehaviour::Fails,
     ] {
         let agent = VersionProbeAgent::new(behaviour);
@@ -18555,36 +18767,92 @@ fn test_session_supervision_cursor_cli_keeps_its_exported_key_at_a_custom_endpoi
 }
 
 /// `--acp-stdio` hands an ACP agent's stdio to the launch's caller: it is
-/// refused without an ACP agent to hand over, with a prompt (the caller
-/// sends its own), and where the caller's pipes cannot reach (a server, a
+/// refused without an ACP agent to hand over, with a prompt or a model (the
+/// caller sends its own prompts and chooses its own models), and where the caller's pipes cannot reach (a server, a
 /// devcontainer or VM).
 #[test]
 fn acp_stdio_is_for_a_local_promptless_acp_launch_only() {
     let cmd = Some("claude-code-acp");
     assert!(
-        acp_stdio_launch_check(false, false, AgentSoftware::Codex, None, true, true, true).is_ok()
+        acp_stdio_launch_check(
+            false,
+            false,
+            AgentSoftware::Codex,
+            None,
+            true,
+            true,
+            true,
+            true
+        )
+        .is_ok()
     );
     assert!(
-        acp_stdio_launch_check(true, false, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+        acp_stdio_launch_check(
+            true,
+            false,
+            AgentSoftware::Acp,
+            cmd,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_ok()
     );
     // The long-lived ACP host's launch (feed role host) needs it.
     assert!(
-        acp_stdio_launch_check(true, true, AgentSoftware::Acp, cmd, false, false, false).is_ok()
+        acp_stdio_launch_check(
+            true,
+            true,
+            AgentSoftware::Acp,
+            cmd,
+            false,
+            false,
+            false,
+            false
+        )
+        .is_ok()
     );
-    let error = acp_stdio_launch_check(false, true, AgentSoftware::Acp, cmd, false, false, false)
-        .expect_err("role host without --acp-stdio");
+    let error = acp_stdio_launch_check(
+        false,
+        true,
+        AgentSoftware::Acp,
+        cmd,
+        false,
+        false,
+        false,
+        false,
+    )
+    .expect_err("role host without --acp-stdio");
     assert!(error.to_string().contains("--acp-stdio"), "{error}");
-    for (agent, acp_cmd, prompt, server, container) in [
-        (AgentSoftware::Claude, cmd, false, false, false),
-        (AgentSoftware::Acp, None, false, false, false),
-        (AgentSoftware::Acp, cmd, true, false, false),
-        (AgentSoftware::Acp, cmd, false, true, false),
-        (AgentSoftware::Acp, cmd, false, false, true),
+    for (agent, acp_cmd, prompt, model, server, container) in [
+        (AgentSoftware::Claude, cmd, false, false, false, false),
+        (AgentSoftware::Acp, None, false, false, false, false),
+        (AgentSoftware::Acp, cmd, true, false, false, false),
+        (AgentSoftware::Acp, cmd, false, true, false, false),
+        (AgentSoftware::Acp, cmd, false, false, true, false),
+        (AgentSoftware::Acp, cmd, false, false, false, true),
     ] {
-        let error = acp_stdio_launch_check(true, false, agent, acp_cmd, prompt, server, container)
-            .expect_err("refused");
+        let error = acp_stdio_launch_check(
+            true, false, agent, acp_cmd, prompt, model, server, container,
+        )
+        .expect_err("refused");
         assert!(error.to_string().contains("--acp-stdio"), "{error}");
     }
+    // A model is dropped by the bridge, so it is refused by name, not
+    // silently ignored.
+    let error = acp_stdio_launch_check(
+        true,
+        false,
+        AgentSoftware::Acp,
+        cmd,
+        false,
+        true,
+        false,
+        false,
+    )
+    .expect_err("--model refused");
+    assert!(error.to_string().contains("--model"), "{error}");
 }
 
 /// `--blacklist` and `--mount-ro` (the REST server's launch surface for a task's
@@ -18682,4 +18950,219 @@ fn the_sandbox_binds_the_data_sources_the_read_only_workspace_and_every_mount_ro
         data,
         "no --mount-ro, as before"
     );
+}
+
+/// `ah agent start` hands the proxy the re-arm bounds the session's
+/// repository configures (`[notifications] monitor-rearm-min-interval` and
+/// `monitor-rearm-max`, `specs/Configuration.md` § "`[notifications]`
+/// Section"), resolved through the real configuration loader from real
+/// files: the defaults when no layer sets them, a repository's values over
+/// the user's, and the defaults when the key holds `ah task`'s scalar toggle
+/// instead of the table (also over a lower layer's table) or the
+/// configuration does not load at all. A malformed value follows the `slow-threshold` rule
+/// (operator ruling 2026-11-29): it is reported against the layer that set
+/// it rather than silently replaced, so the launch is refused with an error
+/// naming the key and that layer, and a typo never restores the default
+/// while the file says otherwise — also when a higher layer overrides it, and
+/// when the value's type is one the schema rejects (which drops the layer).
+#[test]
+#[serial_test::serial(env)]
+fn the_launch_resolves_the_monitor_rearm_bounds_from_the_repository_config() {
+    use ah_domain_types::monitor_bootstrap::MonitorRearmBounds;
+    let _env = crate::test_env::EnvSnapshot::take();
+    let ah_home = tempfile::TempDir::new().expect("ah home");
+    let repo = tempfile::TempDir::new().expect("repo");
+    std::env::set_var("AH_HOME", ah_home.path());
+    for (key, _) in std::env::vars() {
+        if key.starts_with("AH_NOTIFICATIONS") {
+            std::env::remove_var(key);
+        }
+    }
+    let repo_config = repo.path().join(".agents").join("config.toml");
+    std::fs::create_dir_all(repo_config.parent().expect("parent")).expect("mkdir");
+    let repo_root = repo.path().to_str().expect("utf-8 path");
+    let bounds_for = |user: &str, repository: &str| {
+        std::fs::write(ah_home.path().join("config.toml"), user).expect("user config");
+        std::fs::write(&repo_config, repository).expect("repo config");
+        configured_monitor_rearm_bounds(Some(repo_root))
+    };
+    let refusal_for = |user: &str, repository: &str| match bounds_for(user, repository) {
+        Ok(bounds) => panic!("a malformed value must refuse the launch, got {bounds:?}"),
+        Err(error) => format!("{error:#}"),
+    };
+
+    assert_eq!(
+        bounds_for("", "").expect("no layer sets them"),
+        MonitorRearmBounds::default()
+    );
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 9\nmonitor-rearm-min-interval = \"1h\"\n",
+            "[notifications]\nmonitor-rearm-max = 3\nmonitor-rearm-min-interval = \"90s\"\n",
+        )
+        .expect("valid values"),
+        MonitorRearmBounds {
+            min_interval_secs: 90,
+            max: 3
+        },
+        "the repository's values win over the user's"
+    );
+    assert_eq!(
+        bounds_for(
+            "",
+            "[notifications]\nmonitor-rearm-max = \"0\"\nmonitor-rearm-min-interval = 0\n"
+        )
+        .expect("zero is honoured"),
+        MonitorRearmBounds {
+            min_interval_secs: 0,
+            max: 0
+        },
+        "a maximum of 0 turns re-arm off, and an interval of 0 leaves the other bounds"
+    );
+
+    let interval = refusal_for(
+        "",
+        "[notifications]\nmonitor-rearm-max = 0\nmonitor-rearm-min-interval = \"5 min\"\n",
+    );
+    assert!(
+        interval.contains("[notifications] monitor-rearm-min-interval")
+            && interval.contains("the repo configuration layer")
+            && interval.contains("5 min"),
+        "the refusal names the key, the layer that set it and the value: {interval}"
+    );
+    let max = refusal_for("[notifications]\nmonitor-rearm-max = \"-1\"\n", "");
+    assert!(
+        max.contains("[notifications] monitor-rearm-max")
+            && max.contains("the user configuration layer"),
+        "the refusal names the key and the layer that set it: {max}"
+    );
+    let overridden = refusal_for(
+        "[notifications]\nmonitor-rearm-max = \"many\"\n",
+        "[notifications]\nmonitor-rearm-max = 4\n",
+    );
+    assert!(
+        overridden.contains("the user configuration layer"),
+        "a malformed value is reported even where a higher layer overrides it: {overridden}"
+    );
+    // A value of a type the schema rejects drops its whole layer in
+    // config-core, so it never reaches the provenance; it is still refused.
+    for (repository, key) in [
+        (
+            "[notifications]\nmonitor-rearm-max = -3\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-max = true\n",
+            "[notifications] monitor-rearm-max",
+        ),
+        (
+            "[notifications]\nmonitor-rearm-min-interval = 1.5\n",
+            "[notifications] monitor-rearm-min-interval",
+        ),
+    ] {
+        let refusal = refusal_for("", repository);
+        assert!(
+            refusal.contains(key) && refusal.contains("the repo configuration layer"),
+            "a value the schema rejects is refused naming the key and the layer: {refusal}"
+        );
+    }
+
+    assert_eq!(
+        bounds_for(
+            "[notifications]\nmonitor-rearm-max = 5\n",
+            "notifications = true\n"
+        )
+        .expect("the toggle is not the table"),
+        MonitorRearmBounds::default(),
+        "ah task's scalar toggle, winning over the user's table, is not the [notifications] table"
+    );
+    assert_eq!(
+        bounds_for("", "notifications = \"no\"\n").expect("not a malformed re-arm value"),
+        MonitorRearmBounds::default(),
+        "a configuration that does not load (the string toggle fails ah-cli's typed \
+         configuration) keeps the defaults rather than refusing the launch"
+    );
+}
+
+/// A seeded launch (`ah session new --seed-from`, `crate::session_seed`)
+/// composes its role and task into its first turn, as a fresh launch does,
+/// although it resumes a session file: the seed carries only the parent's
+/// history. A plain continuation over the same file (no seed directory)
+/// keeps its prompt as given, because its restored session already holds
+/// its first turn. Codex has no system-prompt channel, so the role rides
+/// the first turn, which makes the composition visible in the prompt.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn test_a_seeded_launch_composes_its_role_and_task_first_turn() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    let _profile = crate::test_env::TestUserProfile::enter();
+    use super::super::account_resolution::ResolvedCredentials;
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let work = tempfile::tempdir().unwrap();
+    let cwd = dunce::canonicalize(work.path()).unwrap();
+    let seed_dir = cwd.join(".ah-seed-test");
+    let rollout = seed_dir
+        .join("sessions/2026/11/29")
+        .join("rollout-2026-11-29T00-00-00-0199f1c2-0000-7000-8000-000000000002.jsonl");
+    std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+    std::fs::write(&rollout, b"{}\n").unwrap();
+    let parse = || {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--home-isolation",
+            "host",
+            "--role",
+            "reviewer",
+            "--prompt",
+            "SEED-TASK",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--resume-session-file",
+            rollout.to_str().unwrap(),
+        ])
+        .args
+    };
+
+    let mut seeded = parse();
+    seeded.seed_dir = Some(seed_dir.clone());
+    let expected = seeded
+        .resolve_prompt_snapshot()
+        .unwrap()
+        .expect("the reviewer role resolves")
+        .compose_first_turn_for(AgentSoftware::Codex, "SEED-TASK")
+        .unwrap();
+    assert_ne!(expected, "SEED-TASK", "the role rides Codex's first turn");
+    let config = seeded
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some(expected.as_str()));
+    assert!(config.prompt.as_deref().unwrap().contains("Adversarial Code Reviewer"));
+    assert!(
+        config.resumed_session_file.is_some(),
+        "the seed is still carried"
+    );
+
+    // Negative control: a continuation over the same file is unchanged.
+    let continuation = parse();
+    let config = continuation
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap();
+    assert_eq!(config.prompt.as_deref(), Some("SEED-TASK"));
 }

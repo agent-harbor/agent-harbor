@@ -834,6 +834,14 @@
    :external_prereqs: 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M1 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M2 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M3 2026-11-06-AgentHarborFS-Branch-Trial.milestones.org/M4
    :END:
 
+   Status (2026-11-27, slice 10): on m3 all 9 F1 cells pass (twice, whole
+   binary) and the macOS interpose subset cell passes, after the shim fills
+   =d_namlen= in macOS =dirent=s. The FSKit subset cell fails on a provider
+   gap that needs a design decision (FSKit baselines: issue recorded). The
+   hosted FUSE subset cell is written; it, the ZFS, Btrfs and FUSE subset
+   cells and the NSP ZFS suites run on high-mem-server (home-pc has no
+   passwordless sudo for its test snapshots daemon) when its load allows.
+
    Status (2026-11-27, slice 9): session subsets compose the shared
    operations (baseline capture, fallback, instance, =finish-subset=,
    teardown; no provider code left in =ah-session-subset=), the builder
@@ -1233,15 +1241,15 @@
     - test_name: tree_nested_exec_moves_the_binding_down
       description: Linux and macOS interpose. Inside B, =ah branch exec C -- sh -c 'sh -c "echo x > g"'= writes =g= into C only. B, the baseline and the host do not see it.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_interpose_branch_outlives_its_creator
       description: macOS (no FSKit) and Linux. =ah branch create --fs-snapshots agentharborfs-interpose --json= exits. A later =ah branch exec <id> -- sh -c 'echo x > f'= and a third =ah branch exec <id> -- cat f= print =x=, and the source has no =f=.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run. Red before: =exec= refused the branch, and its daemon session and socket went with the creating =ah=; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run. Red before: =exec= refused the branch, and its daemon session and socket went with the creating =ah=; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_branch_exec_binds_cmd_and_its_descendants
       description: macOS (no FSKit) and Linux. A grandchild of =CMD= (=sh -c 'sh -c "mkdir d && echo y > d/g"'=) writes into the branch. Two concurrent =ah branch exec= of the same branch see each other's writes. The host source, and a branch made from the same snapshot, see neither.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
       negative_control: A plain process at the source path does not see =d=.
     - test_name: f1_bound_tree_refuses_an_image_the_shim_cannot_load
       description: macOS: a bound =sh= starting =/bin/echo= (SIP-protected) fails with =EPERM=, naming the image, and =ah branch exec <id> -- /usr/bin/true= exits 126. Linux: the same with a statically linked test binary. Nothing is written to the source.
@@ -1259,11 +1267,11 @@
     - test_name: f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process
       description: macOS (no FSKit) and Linux. A snapshot taken by one =ah= process is branched by =ah branch create --from-snapshot= in another, and the branch holds the snapshot's content.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); macOS not run; passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_post_create_hook_runs_bound
       description: An interpose branch's =[branch] post-create= hook (=touch marker=) writes into the branch, not the source.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_nested_sandbox_keeps_the_binding
       description: =ah branch exec <id> -- ah sandbox --mode static -- sh -c 'echo z > n'= writes =n= into the branch, and the source has no =n=.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
@@ -1291,11 +1299,11 @@
     - test_name: f1_interpose_branches_of_two_repositories_keep_their_sessions
       description: Linux interpose, as production creates them (no runtime hint, a short =XDG_RUNTIME_DIR=). Branches A (repository 1), B (repository 2) and A2 (repository 1 again) each stay enterable and keep their content after the later creates; deleting B leaves A and A2; once all are deleted no session runtime directory is left.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 9/9, 2026-11-26). The supervisor-level red is =a_second_session_leaves_the_first_running=; this cell was not run against the slice-6 code; macOS: passing in the first m3 session (2026-11-26) and timed out in the third (2026-11-27), whose run left its two supervisors and four daemons behind (stopped by pid afterwards); not root-caused
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 9/9, 2026-11-26). The supervisor-level red is =a_second_session_leaves_the_first_running=; this cell was not run against the slice-6 code; macOS: passing in the first m3 session (2026-11-26) and timed out in the third (2026-11-27), whose run left its two supervisors and four daemons behind (stopped by pid afterwards); not root-caused; slice 10 (m3, 2026-11-27): 5 of 5 isolated runs pass (23.5-24.4 s; the first create starts the supervisor, about 17 s) and two runs of the whole binary pass 9 of 9 (57 s and 56 s), with a per-step trace (=StepTrace=). The slice-9 timeout, in a whole-binary run that took 3177 s for nine cells, is not reproduced; that run had the =readdir_r= fix and not the =d_namlen= one
     - test_name: a2_refusals_over_the_interpose_path_exit_1
       description: Linux interpose. A process bound to B whose =ah= context is stripped (=AH_BRANCH_*= unset, so =ah='s own subtree check cannot answer first) runs =ah branch delete B= (exit 1, the diagnostic names =own_branch_immutable= and B) and =ah branch exec <sibling> -- true= (exit 1, naming the sibling); both branches stay intact.
       file: crates/ah-cli/tests/branch_exec_interpose.rs
-      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9)
+      status: passing (Linux, home-pc, this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor) and shim, =just test-rust-package-focused ah-cli --test branch_exec_interpose --test branch_tree=, 2026-11-26); passing on macOS (m3, slice 9, the third m3 session, 2026-11-27, =just test-rust-package-focused ah-cli --test branch_exec_interpose=, 8 of 9); macOS 9 of 9 in two whole-binary runs (m3, slice 10, 2026-11-27)
     - test_name: f1_macos_auto_without_fskit_resolves_interpose
       description: With FSKit reported unavailable, =auto= on macOS resolves AgentHarborFS to the interpose transport, and =ah branch create= records an interpose binding.
       file: crates/ah-fs-snapshots/src/agentharborfs.rs (the resolution, =macos_fskit::auto_mode=); the =ah branch create= half is =f1_macos_auto_without_fskit_records_an_interpose_binding= (=crates/ah-cli/tests/branch_exec_interpose.rs=). FSKit is reported unavailable through a debug-build test seam (=AGENTHARBORFS_TEST_FSKIT_UNAVAILABLE=), on the operator's direction not to disable the FSKit extension on m3
@@ -1343,11 +1351,11 @@
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_interpose_macos_without_fskit
       description: The interpose scenario on a macOS host where FSKit is unavailable, twice: once with =auto= (which resolves to interpose) and once with the provider named. Verification's =git= is =sandbox-tools=' and runs bound. Asserts as in the Linux interpose case.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
-      status: failing (macOS, m3, 2026-11-27): the baseline is captured, the first =prepare= fails (=wa3b_session_subsets_per_provider_e2e.rs:270=); its message was overwritten in the JUnit report by later steps of the same session, and the brief allowed three m3 sessions, all used. Open
+      status: passing (macOS, m3, slice 10, 2026-11-27: =auto= with FSKit reported unavailable through the debug-build seam, and interpose named; 36 s). Red before (slice 9, kept by the case's own log since slice 10): "excluded repository tools is not parked": the shim filled macOS =dirent=s without =d_namlen=, which Rust reads a name's length from, so the parked entry came back unnamed (fixed in slice 10, =a_filled_dirent_carries_the_name_length=, macOS and Linux)
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos
       description: The same scenario through AgentHarborFS FSKit (FUSE-T where FSKit is unavailable and interpose is not named). Asserts =Clone { provider: "agentharborfs" }= and a branch-directory =branch_path=.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
-      status: pending
+      status: failing (macOS, m3, slice 10, 2026-11-27): the baseline falls back, because =ah snapshot create= cannot capture a plain directory over FSKit; an owned FSKit mount cannot be handed off and an FSKit snapshot records no durable control endpoint (=issues/2026-11-27-ah-snapshot-create-cannot-capture-a-plain-directory-over-fskit.org=, a design decision for the FSKit transport)
     - test_name: e2e_wa3b_two_subsets_on_agentharborfs_winfsp_windows
       description: The same scenario through AgentHarborFS WinFsp, with the host binary located. =branch_path= is =<mount>\branches\<id>\<drive-relative baseline root>=. Parking and verification succeed there under =ah branch exec=.
       file: crates/ah-rest-server/tests/wa3b_session_subsets_per_provider_e2e.rs
@@ -2759,3 +2767,65 @@
 
 *** Spec Changes
     None beyond WA3m.Linux's entries, which cover every guest OS.
+
+** WA9: Prepared views and materializer snapshots hold only what the workspace authorized
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA3b WA3e
+   :complexity: medium
+   :END:
+
+   [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Project materializer protocol" and § "Full workspace starting points and session subsets". Each deliverable below names the rule it implements and what the code does today.
+
+*** Deliverables
+    - [ ] Git metadata: under enforced selection isolation no alternate chain of a selected repository reaches a cache bare holding an excluded repository's objects; such a repository is cloned self-contained. Today =crates/ah-session-subset= checks the alternates' location (inside the tenant's clones cache) but not what the reached object database holds.
+    - [ ] Snapshot index: the preparer's =snapshots/= keys carry the descriptor-and-configuration digest and, on a server, the workspace (organization, team, =ws_<ULID>=); the sweep, previews and named starting points look up with the workspace's own key. Today =latest_for_commit= in =crates/ah-project-materializer/src/snapshots.rs= is keyed by (materializer id, commit) in one server-wide state directory.
+    - [ ] Materializer registration: on a multi-tenant server =argv=, =protocol-version= and =required-capabilities= are honoured only from the System and User layers; organization, team and workspace database layers and the workspace file may only select an installed id and set =config=. Today =server_registry= in =crates/ah-rest-server/src/workspace_materializers.rs= builds the registry from all database layers (its module doc: "an organization, team or workspace administrator registers an executable"), used by the execution-profile preview and named starting point handlers.
+    - [ ] Materializer egress: on a multi-tenant server a materializer granted =network.fetch= reaches the network only through an egress proxy that applies =ah_rest_server::outbound_address= to every connection (redirects and submodules included) and pins the vetted address. Today hosted contract preparation (=crates/ah-rest-server/src/contract_preparation.rs=) runs the =plain-git= fetch with the host network and no destination check.
+    - [ ] Starting-point key: the =wsp1-= derivation includes, per repository whose captured state is not its clean commit, the versioned digest of that state. Today =DescriptorKeyInputs= (=crates/ah-domain-types/src/workspace_starting_point.rs=) has no input for it; only clean, pinned preparations (named starting points, server contract preparation) produce keys today, so this lands with the first dirty producer.
+    - [ ] Publication check: the preparer verifies each repository's working files against its tree (content and mode), refuses untracked files and repository-local Git configuration, hooks or alternates the plan did not produce. Today =inspect_layout= and =git_head= in =crates/ah-project-materializer/src/verify.rs= check =HEAD=, =HEAD^{tree}= and entries outside the repositories only.
+    - [ ] Prepared-directory claims: each session working in a prepared directory holds a durable claim, taken when it becomes runnable and dropped at its resource release; the directory is removed by the release that drops the last claim, in one transaction. Today =release_prepared_workspace= in =crates/ah-rest-server/src/executor.rs= asks =active_session_in=, which treats any terminal status (=finished=, =stopped=, =interrupted= included) as gone.
+
+*** Verification
+    - test_name: test_prepared_directory_survives_a_finished_inheritor
+      description: A continuation inherits a prepared directory and ends =finished= with its workspace held; the parent's owner cancels the parent; the directory stays until the continuation's own release, which removes it. Concurrent parent cancel and child finish on two replicas remove it exactly once. Control: a directory with no inheritor is removed by the parent's release.
+      status: pending
+    - test_name: test_materialize_refuses_a_repository_whose_files_differ_from_its_tree
+      description: A fixture adapter checks out the planned commit, modifies a tracked build script and leaves an untracked file inside the repository while reporting correct =git-head= evidence; the preparer refuses publication naming both files. Control: the unmodified fixture publishes.
+      status: pending
+    - test_name: test_workspace_starting_point_key_differs_for_different_dirty_trees
+      description: Two preparations at the same workspace and repository commits, one with a modified tracked file and one with a different modification plus an admitted untracked file, derive different =wsp1-= keys and do not reuse each other's baseline. Control: two clean preparations at the same commits share a key.
+      status: pending
+    - test_name: test_hosted_materializer_fetch_refuses_non_global_destinations
+      description: On a multi-tenant server a membership names repository URLs at loopback, a link-local address, an internal DNS name resolving to a private address, and a public host that redirects to a private one; each fetch is refused by the egress proxy with the classifier's reason, and nothing connects to the private listener. Control: a public test remote is fetched, and an allow-listed private mirror is reached.
+      status: pending
+    - test_name: test_hosted_team_admin_cannot_register_a_materializer_executable
+      description: On a multi-tenant server a team administrator who may edit workspace settings writes a =[project-materializers.x]= entry with =argv= into the team's database configuration; the entry is refused with its offending scope and no preview or planning runs it. Control: the same administrator setting =config= on a deployment-installed entry is honoured.
+      status: pending
+    - test_name: test_snapshot_lookup_is_per_workspace_and_configuration
+      description: Two workspaces enroll the same source commit with =plain-git= and different =membership-path= values; each plans from the snapshot resolved for itself, and a workspace whose =membership-path= changed finds no snapshot until it is resolved again. Control: one workspace resolving and planning twice reuses its snapshot.
+      status: pending
+    - test_name: test_enforced_view_reads_no_excluded_object_through_an_alternate
+      description: A cache bare holds objects of a selected public repository and an excluded private one; the enforced view clones the selected repository self-contained, and =git cat-file -p <excluded blob id>= inside the view fails. Control: a cache bare holding only the selected repository's objects stays an alternate.
+      status: pending
+
+** WA10: Workspace identities keep their owner after deletion and migration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: WA1
+   :complexity: small
+   :END:
+
+   [[file:../specs/Workspaces.md][Workspaces.md]] § "Enrollment" and § "=ah workspace delete=", and [[file:../specs/Workspace-Repositories.md][Workspace-Repositories.md]] § "Identity" (Migration).
+
+*** Deliverables
+    - [ ] A permanent tombstone per deleted =ws_<ULID>= (organization, owning team) and a durable deletion record; registration refuses an ID held or ever held by another team and any tombstoned ID. Today =DELETE /api/v1/workspaces/{id}= (=crates/ah-rest-server/src/handlers/workspaces.rs=) removes the catalog row, the workspace-deleted event is in-process only, and =CatalogConflict::IdBoundElsewhere= checks live rows only.
+    - [ ] Path migration matches the row's owning team: =resolve= in =crates/ah-cli/src/workspace_migrate.rs= accepts a marker's identity for a path reference only when the catalog holds it in the row's organization and recorded team; a teamless row is reported unless one team could own it. Today path references are checked against the organization only (=in_org().find(uid)=), although tasks and sessions record =team_id=.
+
+*** Verification
+    - test_name: test_path_migration_refuses_another_teams_identity
+      description: Teams A and B share an organization; a task of team A records a path whose checkout marker now names B's enrolled workspace; =ah workspace migrate= leaves the task unmapped and reports it. Control: the same path whose marker names A's workspace maps.
+      status: pending
+    - test_name: test_deleted_workspace_id_is_never_registered_again
+      description: Team A's workspace is deleted without =--clean=; a copy carrying its marker is registered by team B of the same organization and then by team A; both are refused with the =enroll --new= hint, and A's tasks still name the deleted ID with no live row. After a server restart the workspace's scheduled automations stay retired. Control: a never-deleted provisional ID registers with its team.
+      status: pending

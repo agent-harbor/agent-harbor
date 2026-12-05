@@ -406,7 +406,9 @@ pub fn leader_caption_key(keymap: &KeymapConfig, form: LeaderForm) -> Option<Str
 /// attached (`inbox_count`; LRK-AREQ7, no leader), New conversation and All
 /// shortcuts by their post-leader keys (`keys:new-conversation`'s `n`, `?`,
 /// which opens the command palette after the leader), and the leader the
-/// caption names. Every key is the user's binding.
+/// caption names. Every key is the user's binding. The `tools` chips depend
+/// on the session's configured tools, which the caller adds
+/// ([`live_tool_chips`]).
 pub fn live_status_shortcuts(
     keymap: &KeymapConfig,
     form: LeaderForm,
@@ -427,7 +429,41 @@ pub fn live_status_shortcuts(
         )),
         help: Some(ShortcutKey::after_leader(HELP_KEY)),
         leader: leader_label(keymap, form),
+        tools: Vec::new(),
     }
+}
+
+/// The `tools` widget's chips in the live recorder's views (SVSB-AREQ13):
+/// one per tool of `configured`, in its order, each with its follower as the
+/// leader-mode row names it ([`command_key_label`]: the user's
+/// `keys:open-workspace-*`, `t`, `g`, `e` by default), typed after the
+/// leader. A tool whose follower the user unbound keeps its chip, with its
+/// label alone.
+pub fn live_tool_chips(
+    keymap: &KeymapConfig,
+    configured: &[WorkspaceTool],
+) -> Vec<crate::view::status_bar::ToolChip> {
+    use crate::view::status_bar::{ShortcutKey, ToolChip};
+    configured
+        .iter()
+        .map(|&tool| ToolChip {
+            tool,
+            key: ShortcutKey::after_leader(
+                command_key_label(keymap, tool.open_operation()).unwrap_or_default(),
+            ),
+        })
+        .collect()
+}
+
+/// The `tools` widget's chips in a viewer without the live recorder's leader
+/// (the post-record viewer, the `.ahr` replay viewer, whose leader opens only
+/// its popups, LRK-AREQ9): one per tool of `configured`, with no key
+/// (`Shell  Changes  Editor`, SVSB-AREQ13); they are clicked.
+pub fn keyless_tool_chips(configured: &[WorkspaceTool]) -> Vec<crate::view::status_bar::ToolChip> {
+    configured
+        .iter()
+        .map(|&tool| crate::view::status_bar::ToolChip::keyless(tool))
+        .collect()
 }
 
 /// The `.ahr` replay viewer's shortcut widgets (SVSB-AREQ14): All shortcuts
@@ -570,6 +606,11 @@ pub struct LiveCommandAvailability {
     /// segment's popup exists: `keys:show-account-popup`
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ7).
     pub account_popup: bool,
+    /// New conversation can act here: the session runs inside Agent Harbor's
+    /// own multiplexer and records filesystem snapshots
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ18):
+    /// `keys:new-conversation`.
+    pub new_conversation: bool,
 }
 
 impl LiveCommandAvailability {
@@ -579,6 +620,7 @@ impl LiveCommandAvailability {
             KeyboardOperation::ShowAccountPopup => self.account_popup,
             KeyboardOperation::ShowRecordedChanges => self.recorded_changes,
             KeyboardOperation::InboxNext | KeyboardOperation::InboxPrev => self.inbox,
+            KeyboardOperation::NewConversation => self.new_conversation,
             _ => true,
         }
     }
@@ -1002,13 +1044,40 @@ mod tests {
         inbox: true,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
     /// A session that takes snapshots, without an inbox.
     const NO_INBOX: LiveCommandAvailability = LiveCommandAvailability {
         inbox: false,
         recorded_changes: true,
         account_popup: true,
+        new_conversation: true,
     };
+
+    /// M16 (SVSB-AREQ18): New conversation is listed only where it is
+    /// offered, and its absence changes no other row.
+    #[test]
+    fn the_palette_lists_new_conversation_only_where_it_is_offered() {
+        let keymap = KeymapConfig::default();
+        let with = palette_entries(&keymap, ALL, LeaderForm::Plain);
+        let without = palette_entries(
+            &keymap,
+            LiveCommandAvailability {
+                new_conversation: false,
+                ..ALL
+            },
+            LeaderForm::Plain,
+        );
+        let ops = |entries: &[PaletteEntry]| -> Vec<KeyboardOperation> {
+            entries.iter().map(|e| e.operation).collect()
+        };
+        let (with, without) = (ops(&with), ops(&without));
+        let new = KeyboardOperation::NewConversation;
+        assert!(with.contains(&new), "listed where it is offered");
+        assert!(!without.contains(&new), "not listed where it is not");
+        let others: Vec<_> = with.iter().copied().filter(|op| *op != new).collect();
+        assert_eq!(without, others);
+    }
 
     /// The palette lists every command once, and the inbox commands only while
     /// an inbox is available, with their bare keys.
@@ -1066,6 +1135,7 @@ mod tests {
             inbox: false,
             recorded_changes: false,
             account_popup: true,
+            new_conversation: true,
         };
         assert!(!lists_it(no_snapshots));
         assert_eq!(

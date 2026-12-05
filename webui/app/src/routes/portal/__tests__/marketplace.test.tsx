@@ -10,7 +10,7 @@
  * `@agent-harbor/platform-contract/marketplace` seam (aliased to the platform
  * submodule in vitest.config.ts), like `settings.test.tsx`. The org id comes
  * from the platform context and both parts' live services are the `apiClient`;
- * here both are mocked, so the test pins the wiring (the framework's Extras
+ * here both are mocked, so the test pins the wiring (the framework's Extensions
  * calls, the org id reaching the entitlement reads, the billing gate) without a
  * backend.
  */
@@ -46,17 +46,18 @@ vi.mock('~/contexts/PlatformContext', () => ({
 
 const api = vi.hoisted(() => ({
   browseMarketplace: vi.fn(),
-  listExtras: vi.fn(),
-  addExtra: vi.fn(),
-  setExtraDefaults: vi.fn(),
+  listExtensions: vi.fn(),
+  planExtensionInstall: vi.fn(),
+  installExtension: vi.fn(),
+  setExtensionDefaults: vi.fn(),
   reloadConfig: vi.fn(),
-  listExtraCatalog: vi.fn(),
+  listExtensionCatalog: vi.fn(),
   getEntitlement: vi.fn(),
-  createExtraCheckout: vi.fn(),
+  createExtensionCheckout: vi.fn(),
 }));
 vi.mock('~/lib/api', () => ({ apiClient: api }));
 
-import { MARKETPLACE_CATALOG } from '~/stand-ins/marketplace';
+import { MARKETPLACE_CATALOG, planOf } from '~/stand-ins/marketplace';
 import MarketplaceRoute from '../marketplace';
 
 const PAID_SKU = {
@@ -79,11 +80,20 @@ describe('PM2: /portal/marketplace route shell', () => {
       orgRole: 'owner',
     };
     api.browseMarketplace.mockResolvedValue(MARKETPLACE_CATALOG);
-    api.listExtras.mockResolvedValue({ default: [], installed: [], clamped: [] });
-    api.addExtra.mockResolvedValue({ scope: 'user', reference: 'repo-stats', default: [] });
-    api.setExtraDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
+    api.listExtensions.mockResolvedValue({ default: [], installed: [], clamped: [] });
+    api.planExtensionInstall.mockImplementation(async ({ name }: { name: string }) => planOf(name));
+    api.installExtension.mockResolvedValue({
+      extension: 'repo-stats',
+      version: '1.1.0',
+      revision: 'blake3:repo-stats',
+      publisher: 'metacraft',
+      parts: [],
+      stagedPlugins: ['repo-stats-panel'],
+      default: [],
+    });
+    api.setExtensionDefaults.mockResolvedValue({ scope: 'user', enabled: [] });
     api.reloadConfig.mockResolvedValue({});
-    api.listExtraCatalog.mockResolvedValue([PAID_SKU]);
+    api.listExtensionCatalog.mockResolvedValue([PAID_SKU]);
     api.getEntitlement.mockResolvedValue({
       sku: PAID_SKU.id,
       entitled: true,
@@ -96,23 +106,30 @@ describe('PM2: /portal/marketplace route shell', () => {
     vi.clearAllMocks();
   });
 
-  it('renders the OSS framework’s catalog from the live Extras calls', async () => {
+  it('renders the OSS framework’s catalog from the live Extensions calls', async () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(await screen.findByText('Figma Wireframing')).toBeTruthy();
     expect(api.browseMarketplace).toHaveBeenCalled();
-    expect(api.listExtras).toHaveBeenCalled();
+    expect(api.listExtensions).toHaveBeenCalled();
   });
 
-  it('installs an Extra through the framework', async () => {
+  it('installs an Extension through the framework and its approval screen', async () => {
     render(() => <MarketplaceRoute />);
     fireEvent.click(await screen.findByRole('button', { name: 'Install repo-stats' }));
-    await waitFor(() => expect(api.addExtra).toHaveBeenCalledWith({ name: 'repo-stats' }));
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Install repo-stats with these approvals' }),
+    );
+    await waitFor(() =>
+      expect(api.installExtension).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'repo-stats@1.1.0', marketplace: '/srv/market' }),
+      ),
+    );
   });
 
   it('gates the paid part on billing and reads the entitlements of the user’s organization', async () => {
     render(() => <MarketplaceRoute />);
-    expect(await screen.findByTestId('paid-extras-section')).toBeTruthy();
+    expect(await screen.findByTestId('paid-extensions-section')).toBeTruthy();
     expect(gate.features).toContain('billing');
     expect(api.getEntitlement).toHaveBeenCalledWith('org-1', PAID_SKU.id);
     expect(await screen.findByTestId('cta-entitled')).toBeTruthy();
@@ -123,7 +140,7 @@ describe('PM2: /portal/marketplace route shell', () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
     expect(screen.getByTestId('upgrade-cta')).toBeTruthy();
-    expect(api.listExtraCatalog).not.toHaveBeenCalled();
+    expect(api.listExtensionCatalog).not.toHaveBeenCalled();
   });
 
   it('shows the "no organization" notice in place of the paid part for a user outside any organization', async () => {
@@ -131,6 +148,6 @@ describe('PM2: /portal/marketplace route shell', () => {
     render(() => <MarketplaceRoute />);
     expect(await screen.findByTestId('portal-no-organization')).toBeTruthy();
     expect(await screen.findByTestId('marketplace-framework')).toBeTruthy();
-    expect(api.listExtraCatalog).not.toHaveBeenCalled();
+    expect(api.listExtensionCatalog).not.toHaveBeenCalled();
   });
 });

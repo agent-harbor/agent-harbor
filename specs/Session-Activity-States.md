@@ -128,14 +128,12 @@ follows it decides.
 
 On a single-user server (a workstation's daemon or a hub), the session view
 (the REST session list and detail, `ah session list` / `show`) and the inbox
-read this rule from one fold over the session's timeline
-(`crates/ah-rest-server/src/inbox.rs`, `WaitFold`), so a session stopped on a
-question is waiting in all of them or in none. Two exceptions remain: the
-session list replays only a recording's session-info events, so for a
-recorder that publishes no state, user input after a question releases it in
-the detail and the inbox but not in the list; and a multi-tenant server's
-session list carries none of these fields (§ Where the state is computed and
-how it travels). A question on a session that will not be resumed stays an inbox
+copy this rule's result from the session's one persisted wait-state row, the
+fold over its timeline (`WaitFold`;
+[§ The wait state is kept per session](#the-wait-state-is-kept-per-session)),
+so a session stopped on a question is waiting in all of them or in none,
+whatever its recorder publishes. A multi-tenant server keeps no such rows,
+and its session list carries none of these fields (same section). A question on a session that will not be resumed stays an inbox
 item until the session is deleted
 ([NI-OD6](#ni-od6-dismissing-a-question-whose-session-will-not-be-resumed)).
 
@@ -777,13 +775,24 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   recording also needs the ledger rebuilt from it (T10) before its classes
   are known.
 
+  They stay known only while the watcher keeps following. A watcher that
+  fails closed after following the main transcript (a second launch-valid
+  session it cannot attribute, a source whose ownership changed, a lost
+  lease or root, a resumed transcript rewritten under it) stops reading it,
+  so the ledger's last counts would go stale: the classes return to
+  unobservable from then on, and are never reported at those counts. They
+  do not become known again while the agent runs: the lines the watcher no
+  longer reads could open or end any task. Once the agent has exited they
+  are known and empty, as T6 says, whichever came first.
+
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
   > counts zero and nothing unobservable, while their screens showed
   > Monitors, shells, sub-agents and a pending wakeup. They were resumed
   > launches (`ah claude -- --resume <id>`) on builds that left the resumed
   > transcript in the watcher's baseline, so no line reached the ledger
-  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > (issue 2026-11-11, ledger-sourced sessions report no background work
+  > their screens show; closed by 45ac9ee5b9).
   > c628f94e5b6 hands the resumed transcript to the watcher; this rule
   > closes the fail-open state wherever the watcher still follows none.
   > A live upgrade's resume is confirmed on this record unchanged
@@ -1097,8 +1106,10 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   each direct session's origin uploads, through the same fold. The list
   reads them from the summary the server keeps as the recording is written
   ([§ Recording summaries are kept as recordings are written](#recording-summaries-are-kept-as-recordings-are-written));
-  the detail still folds the recording. (The session list of a
-  multi-tenant server replays no recordings and carries none of them.)
+  the detail copies the session's wait-state row
+  ([§ The wait state is kept per session](#the-wait-state-is-kept-per-session)).
+  (The session list of a multi-tenant server replays no recordings and
+  carries none of them.)
 
 - **Hub registration.** A session registered with the hub carries its last
   `state` (coordinated with the hub-session-identity work), so a

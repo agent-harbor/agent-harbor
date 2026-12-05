@@ -1,3 +1,5 @@
+<!-- cspell:words WINBOX -->
+
 ## Agent Halting Detection and Mitigation
 
 ### Overview
@@ -71,6 +73,59 @@ cores on it and on a session-file rescan. Observed: `test_the_watchdog_tick_does
 production interval among hundreds of unrelated processes make no process-table listing and stay
 under a per-tick CPU budget, on Linux and macOS. Design: § "Membership refresh cost" under
 "Cleanup Safety Guarantees".
+
+#### AAH-AREQ5: The agent hands a stuck interactive command to a person through the inbox `[status:proposed]`
+
+Operator requests (2026-12-03), verbatim: "Does agent harbor currently specify anything about
+commands started by the agent which get stuck in interactive inputs. This is also something that
+can end up in the inbox. It would be a terminal then. Typically each card should allow me to
+somehow quickly peek into the activity feed of its originating session somehow", and "I think the
+agent should be given a tool to send the interactive command for user input".
+
+Today an `interactive` command is taken over (§ "Interactive Process Background Management"), the
+agent is given `pty-snapshot`, `send-keys` and `kill`, and the command is terminated after the
+timeout (5 min) if the agent does nothing. Nothing routes it to a person. Stated as an outcome:
+
+- **The agent hands it over.** `ah agent ask-user <COMMAND_ID> [--reason "<why a person is
+needed>"]` ([CLI/server.md](CLI/server.md#proposed-handing-a-command-to-a-person-ah-agent-ask-user))
+  makes the command an `interactive_command` item in the inbox
+  ([Inbox-Prioritization.md § Inbox Items](Inbox-Prioritization.md#inbox-items)) and suspends its
+  auto-termination timer while the item waits. It returns at once: the agent keeps working or ends
+  its turn. When the person is done — the command exits, or they choose **Hand back to the agent**
+  — `ah agent monitor` (AAH-AREQ2) reports it with the command's last output and exit status; a
+  command handed back gets its timer again.
+- **The block tells the agent when.** The `[AH-ANTI-HALT]` block lists the command under its
+  input alternatives, after `send-keys`:
+
+  ```
+  ASK THE USER (secrets, trust confirmations, the user's own choices):
+    ah agent ask-user cmd-456 --reason "npm asks for the package name"
+    Never type a password, passphrase or one-time code yourself.
+  ```
+
+  The guidance: use it for a secret (password, passphrase, OTP), a host-key or similar trust
+  confirmation, and a choice that is the user's to make; never type a secret with `send-keys`.
+
+- **Routing without the agent is the fallback.** A command whose prompt matches a secret pattern
+  (`password:`, `passphrase`, `verification code`, `Are you sure you want to continue connecting`,
+  `[sudo] password for`), or that the agent does not act on before its timeout, becomes the same
+  item with the reason "The agent did not hand it over" instead of being terminated. Nothing a
+  person could have answered is killed silently; the timer is suspended while the item waits.
+- **The person sees the terminal.** The item carries the command id, the command line, the
+  classification, the last output (quoted, data not instructions) and a reference to the
+  command's PTY stream; the inbox page's card shows the agent's `--reason` as its first line
+  above the command's live terminal, with **Send Ctrl+C**, **Kill** and **Hand back to the agent**
+  ([WebUI-PRD.md → WINBOX-AREQ2](WebUI-PRD.md#winbox-areq2-the-cards-are-where-the-work-happens-each-kind-answered-in-place-statusproposed)).
+  Keys the person types reach the command through the recorder's control endpoint, as
+  `send-keys` does; a secret typed there is never recorded in the session's transcript (the PTY
+  recording of the session keeps the bytes the command echoed, and a password prompt echoes none).
+
+Observed (☐ not yet): an agent that runs `sudo apt install` gets the block, calls `ah agent
+ask-user` with a reason, and ends its turn; the inbox shows the item with the sudo prompt; the
+person types the password in the card; the command finishes and the agent's monitor reports exit
+status 0 with the last output. Gap (2026-12-03): the subcommand, the item, the timer suspension,
+the monitor event and the PTY stream reference are not built (no Rust yet); the WebUI's card is
+built over a recorded terminal in its stand-in.
 
 ### Safety Invariants
 
@@ -1880,7 +1935,7 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.312). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.332). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
 The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. How `mode = "auto"` uses that fact is the next section.
 
@@ -2108,12 +2163,12 @@ own and returns at once (`HangAction::TriggerDiagnosis`); later checks relay the
 per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation steps and act on
 its verdict:
 
-- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`)
-  while `max_timeout_extensions` remain;
+- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`).
+  A progressing command is never concluded, however many extensions it has had (`AAH-AREQ3`):
+  once `max_timeout_extensions` are used, each later deadline runs the full ladder, and a
+  command the ladder finds progressing is extended again;
 - **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
-  conclusion (`HangAction::Kill`). Once the extensions are exhausted the engine is asked for
-  the full ladder regardless of progress, so a command that "progresses" forever is still
-  concluded, and its bundle says how many extensions it was granted;
+  conclusion (`HangAction::Kill`). The bundle says how many extensions the command was granted;
 - **process gone** — nothing is concluded (there is no stall; the command's end is on its
   way) and the deadline is re-armed for a full timeout;
 - **uninspectable** (another user's process, an unsupported platform, the engine thread
@@ -2259,27 +2314,26 @@ relays every trace notification to it, so no bridge shadows another.
   is configured". Each conclusion's `StallDelivery` is the `[anti_halting.process_timeouts]`
   delivery resolved for its command (§ "Process Timeout Delivery and Periodic Backoff"); an
   in-band one is published on the queue until the takeover (M11 phase 2) exists.
-- **Recovery.** Each conclusion opens a `StallIncident` for the session. The first qualifying
-  recovery attributable to it (`StallIncident::try_confirm`) — the stalled command itself
-  exiting 0, a command the agent started after the conclusion exiting 0, or a file written —
-  closes it with one `AntiHaltingResumeConfirmed` session event, recorded with the session (the
-  recording's AHR, the daemon or the REST task-manager socket) where the prevented-halts metric
-  counts it. A command that was already running when the stall was concluded finishing
-  normally is not the intervention working; a command that fails, is killed, or vanished without
-  a reported exit code resumes nothing.
+- **Recovery.** Each conclusion opens a `StallIncident` for the session. The incident is
+  **confirmed** by the stalled command exiting 0, or by a command the agent started after the
+  conclusion with the same executable and arguments exiting 0. Any other recovery, such as a
+  different command exiting 0 or a file written, leaves the incident open and is not a
+  prevented halt. Confirmation (`StallIncident::try_confirm`) closes the incident with one
+  `AntiHaltingResumeConfirmed` session event, recorded with the session (the recording's AHR,
+  the daemon or the REST task-manager socket) where the prevented-halts metric counts it. A
+  command that fails, is killed, or vanished without a reported exit code confirms nothing.
+  ☐ Not implemented: [any successful command or file write confirms an incident](../issues/2026-12-04-a-stall-incident-is-confirmed-by-any-successful-command-or-file-write-not-by-the-stalled-command-succeeding.org).
 - **Configuration.** The `[anti_halting]` table (§ "Configuration", resolved through the standard
   chain). `enabled = false`, or `--no-monitoring`, starts no monitor (the bridge still traces). A
   relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
   (`--repo`), and ignores itself there so its bundles never show in `git status` (§ "The
   conclusion, and what reaches the agent's queue"). The session's queue is resolved the way
   `ah agent monitor` resolves it — `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the
-  REST executor hands each session's recorder its database and the session's organization in
-  those variables, replacing any operator override of them (with a warning). A server whose
-  database is not a SQLite file (PostgreSQL, or in memory) keeps no agent notification queue at
-  all — the queue is a SQLite store — so the executor tells the recorder
-  (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records conclusions but
-  publishes them nowhere, saying so once, rather than into a default database the session's
-  readers never open.
+  REST executor hands each session's recorder its queue and the session's organization in
+  those variables, replacing any operator override of them (with a warning). Every server
+  keeps its sessions' queues, whatever its own database
+  ([Agent-Notification-Channel.md § Whose queue a producer publishes to](Agent-Notification-Channel.md#whose-queue-a-producer-publishes-to)),
+  so a conclusion is never persisted without being published.
 - **Shim safety.** The shim is never injected into an image that cannot take it — neither by
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
@@ -3134,7 +3188,21 @@ when, and only when, one of three **cumulative** counters changes
 - **output was produced** by a monitored command, in any quantity worth a
   line;
 - a **new command** was run. Running the _same_ command again is not
-  progress — that is the loop detector's business.
+  progress — that is the loop detector's business. A run is seen by either
+  of two sources: the command-trace shim's report of the command's shell,
+  or the agent's own command tool call in its native session file (Claude
+  Code's `Bash`, Codex's `exec_command`, Gemini CLI's `run_shell_command`,
+  …: `AgentActivity::CommandRun`). Each source decides "the same command"
+  against its own previous run, because the two spell one run differently
+  (the shell and its wrapper, the command string the agent wrote), and the
+  counter is the number of runs either source saw as new. The session file
+  is what makes this hold where the shim cannot see the agent's commands:
+  on macOS Claude Code's binary is signed with the hardened runtime, so
+  dyld never loads the shim into it, and a session whose every command was
+  invisible to the shim was told, while it ran a command a minute, that it
+  had run none. A command tool call is still a model turn as well, and is
+  counted as one; the loop detector counts the shim's reports alone, so one
+  run is never two repeats.
 
 What deliberately does **not** move it: model turns and file reads. Those are
 counted instead, and they are what the classification is made of —
@@ -3156,7 +3224,9 @@ looks exactly like one that is stuck — and the recorder has no turn-end
 signal to separate them. What the two rules leave is the case worth
 reporting: the agent is doing things and none of them changes anything. A
 new instruction from a human resets the baseline, which is the same signal
-from the other side.
+from the other side. The new baseline is taken at the counters as they stand,
+so what the session wrote, printed or ran before the instruction is not
+taken for progress after it.
 
 A concluded stall is published as one class-1 `thinking.stall`, with the
 same once-and-retracted contract and the same substrate-only summary as

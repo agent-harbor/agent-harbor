@@ -17,7 +17,7 @@
 //! credentials are sealed is not part of this listing.
 
 use ah_extensions::builtin::{CategorizedExtension, ExtensionSource, InstalledWithBuiltins};
-use ah_extensions::schema::{ConnectorPolicy, Credential, ExtraManifest};
+use ah_extensions::schema::{ConnectorPolicy, Credential, ExtensionManifest};
 use ah_rest_api_contract::connector_catalog::{
     ConnectorAccessModeNode, ConnectorCatalogExtension, ConnectorCatalogResponse,
     ConnectorDeclaredCredentialNode, ConnectorPolicyNode, ConnectorWriteGatedToolNode,
@@ -57,7 +57,7 @@ fn option_reference(argument: &str) -> Option<&str> {
 /// `manifest` that takes a `--mode` argument: a literal argument is a fixed
 /// mode; a `${options.<key>}` argument is selectable, defaulting to the
 /// option's default, with the option's `enum` values as the choices.
-pub fn access_mode(manifest: &ExtraManifest) -> Option<ConnectorAccessModeNode> {
+pub fn access_mode(manifest: &ExtensionManifest) -> Option<ConnectorAccessModeNode> {
     let argument = manifest
         .mcp_servers
         .iter()
@@ -120,7 +120,7 @@ fn declared_credential_node(credential: &Credential) -> ConnectorDeclaredCredent
 /// The wire entry of a connector or preset Extension.
 pub fn connector_extension(
     name: &str,
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     source: &ExtensionSource,
 ) -> ConnectorCatalogExtension {
     ConnectorCatalogExtension {
@@ -146,7 +146,7 @@ pub fn connector_extension(
 /// `credentials` as wire nodes when `manifest` is a connector (it has a
 /// `[connector_policy]`), else none.
 fn declared_credentials(
-    manifest: &ExtraManifest,
+    manifest: &ExtensionManifest,
     credentials: &[Credential],
 ) -> Vec<ConnectorDeclaredCredentialNode> {
     if manifest.connector_policy.is_none() {
@@ -184,14 +184,20 @@ pub fn connector_catalog(
 /// chain. `GET /api/v1/extensions` lists from it and the capability registry
 /// is built from it, so both see the same connectors.
 pub fn served_extension_store() -> InstalledWithBuiltins {
-    InstalledWithBuiltins::with_default_ah_lib(crate::ah_extras::store::extras_store_roots())
+    InstalledWithBuiltins::with_default_ah_lib(ah_extensions::store::extensions_store_roots())
 }
 
 /// The capability registry (APR-AREQ7) of a server whose connectors are the
 /// `saas-connector` Extensions of `store`: the step capabilities and the
 /// connector entries of `specs/Department-SaaS-Connectors.md` § "The
 /// connector entries of the registry", with the tiers and trigger operations
-/// those connectors give them ([`ah_extensions::connector_capability`]).
+/// those connectors give them, and the capability sets of § "Capability sets:
+/// families, connectors and tools": every top-level capability with its
+/// members, and the connector and tool capabilities the installed connectors
+/// derive beneath it
+/// ([`ah_extensions::connector_capability::capability_set_registry`]). Policy
+/// keys, `GET /api/v1/capabilities` and every resolution of a connector call
+/// read this one registry, so each knows every set.
 ///
 /// The connectors are listed exactly as [`connector_catalog`] lists them. A
 /// connector whose manifest cannot be read is in the listing's `problems` and
@@ -203,17 +209,148 @@ pub fn served_extension_store() -> InstalledWithBuiltins {
 pub fn capability_registry(
     store: &InstalledWithBuiltins,
 ) -> Result<ah_rest_api_contract::CapabilityRegistry, String> {
-    let listing = store.layered().list_by_category(ah_extensions::SAAS_CONNECTOR_CATEGORY);
-    ah_extensions::connector_capability::connector_capability_registry(
-        listing.entries.iter().map(|entry| &entry.manifest),
-    )
+    registry_of_listing(&connector_listing(store))
 }
 
-/// [`capability_registry`] over [`served_extension_store`], read off the
-/// async runtime (discovering the built-ins reads the ah-lib chain).
-pub async fn load_capability_registry() -> anyhow::Result<ah_rest_api_contract::CapabilityRegistry>
-{
-    tokio::task::spawn_blocking(|| capability_registry(&served_extension_store()))
+/// The `saas-connector` Extensions `store` serves, as [`connector_catalog`]
+/// lists them.
+fn connector_listing(store: &InstalledWithBuiltins) -> Vec<ExtensionManifest> {
+    store
+        .layered()
+        .list_by_category(ah_extensions::SAAS_CONNECTOR_CATEGORY)
+        .entries
+        .into_iter()
+        .map(|entry| entry.manifest)
+        .collect()
+}
+
+/// [`capability_registry`] of the connectors `listing`.
+fn registry_of_listing(
+    listing: &[ExtensionManifest],
+) -> Result<ah_rest_api_contract::CapabilityRegistry, String> {
+    ah_extensions::connector_capability::capability_set_registry(listing.iter())
+}
+
+/// What the registry is derived from, compared to tell whether the store
+/// changed: each served connector's manifest, as it was read. A manifest
+/// that cannot be encoded counts by its name alone.
+fn listing_fingerprint(listing: &[ExtensionManifest]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for manifest in listing {
+        manifest.name.hash(&mut hasher);
+        serde_json::to_string(manifest).unwrap_or_default().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// The server's capability registry, kept in step with the Extension store
+/// it serves (`specs/Department-SaaS-Connectors.md` § "Capability sets", "How
+/// the sets are derived": the server derives the sets "at start [...] and
+/// again whenever the store changes, before it serves a call of a changed
+/// connector").
+///
+/// [`Self::refreshed`] lists the served store, and when its connectors differ
+/// from those the registry was built from (a connector installed, removed,
+/// replaced or upgraded since), rebuilds the registry before answering. The
+/// routes that resolve a connector call, the session's effective policy,
+/// the capability listing and a policy write read it through
+/// [`Self::refreshed`]; a step capability's resolution, which no connector
+/// changes, reads [`Self::current`]. A connector installed between the
+/// rebuild and a read of its rule (a race) is still unknown to the registry,
+/// and its call is refused, not resolved.
+///
+/// A registry that cannot be rebuilt (the connector table and the generic
+/// layer disagree) keeps the last one and logs why: a defect to fix, and
+/// the calls of the changed connector stay refused meanwhile.
+pub struct ServedCapabilityRegistry {
+    state: std::sync::RwLock<ServedState>,
+    /// Whether it follows the served store; a fixed registry never changes.
+    follows_store: bool,
+}
+
+struct ServedState {
+    registry: std::sync::Arc<ah_rest_api_contract::CapabilityRegistry>,
+    /// The fingerprint of the listing it was built from.
+    fingerprint: Option<u64>,
+}
+
+impl ServedCapabilityRegistry {
+    /// A registry that is never rebuilt: one a caller built itself (a test,
+    /// or a process with no store to follow).
+    pub fn fixed(registry: ah_rest_api_contract::CapabilityRegistry) -> Self {
+        Self {
+            state: std::sync::RwLock::new(ServedState {
+                registry: std::sync::Arc::new(registry),
+                fingerprint: None,
+            }),
+            follows_store: false,
+        }
+    }
+
+    /// The registry of the connectors [`served_extension_store`] serves now,
+    /// rebuilt by [`Self::refreshed`] when they change.
+    pub fn following_served_store() -> Result<Self, String> {
+        let listing = connector_listing(&served_extension_store());
+        let registry = registry_of_listing(&listing)?;
+        Ok(Self {
+            state: std::sync::RwLock::new(ServedState {
+                registry: std::sync::Arc::new(registry),
+                fingerprint: Some(listing_fingerprint(&listing)),
+            }),
+            follows_store: true,
+        })
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, ServedState> {
+        // A poisoned lock only means a panic elsewhere; the state is whole.
+        self.state.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The registry as last built, without looking at the store.
+    pub fn current(&self) -> std::sync::Arc<ah_rest_api_contract::CapabilityRegistry> {
+        std::sync::Arc::clone(&self.read().registry)
+    }
+
+    /// The registry of the connectors the store serves now: rebuilt first
+    /// when they changed since it was built (type docs).
+    pub fn refreshed(&self) -> std::sync::Arc<ah_rest_api_contract::CapabilityRegistry> {
+        if !self.follows_store {
+            return self.current();
+        }
+        let listing = connector_listing(&served_extension_store());
+        let fingerprint = listing_fingerprint(&listing);
+        if self.read().fingerprint == Some(fingerprint) {
+            return self.current();
+        }
+        match registry_of_listing(&listing) {
+            Ok(registry) => {
+                let registry = std::sync::Arc::new(registry);
+                let mut state =
+                    self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.registry = std::sync::Arc::clone(&registry);
+                state.fingerprint = Some(fingerprint);
+                tracing::info!(
+                    "the served connectors changed; the capability registry was rebuilt"
+                );
+                registry
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "the served connectors changed but the capability registry cannot be \
+                     rebuilt; the last one is kept"
+                );
+                self.current()
+            }
+        }
+    }
+}
+
+/// [`ServedCapabilityRegistry::following_served_store`], read off the async
+/// runtime (discovering the built-ins reads the ah-lib chain).
+pub async fn load_capability_registry() -> anyhow::Result<ServedCapabilityRegistry> {
+    tokio::task::spawn_blocking(ServedCapabilityRegistry::following_served_store)
         .await
         .map_err(|error| anyhow::anyhow!("loading the connector capabilities failed: {error}"))?
         .map_err(|error| {
@@ -225,7 +362,7 @@ pub async fn load_capability_registry() -> anyhow::Result<ah_rest_api_contract::
 mod tests {
     use super::*;
 
-    fn manifest(toml_text: &str) -> ExtraManifest {
+    fn manifest(toml_text: &str) -> ExtensionManifest {
         toml::from_str(toml_text).expect("manifest parses")
     }
 

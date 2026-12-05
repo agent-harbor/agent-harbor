@@ -1,0 +1,52 @@
+#+TITLE: The unified E2E acceptance test checks the deprecated task diff instead of the session diffs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: tests/unified-e2e/tests/ultimate_e2e.rs (Layer 8)
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  ultimate_e2e.rs verifies Layer 8 through GET /api/v1/tasks/{id}/diff, which
+  specs/REST-Service/API.md marks deprecated (a git diff of the on-disk
+  workspace, ill-defined for multi-branch tasks, missing committed work and
+  counting pre-existing changes) and slated for removal. No call to the
+  snapshot-backed GET /api/v1/sessions/{id}/diff appears in the test.
+
+* Expected
+
+  tests/unified-e2e/Unified-E2E-Test-Design.md § Layer 8: Session Diff: the
+  test checks the session diffs of the M0 and M1 implementation sessions (each
+  adds its own files, M1 does not repeat M0's, linesAdded > 0); the deprecated
+  task diff is not part of the acceptance oracle.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader did not uphold the original finding (the task-diff
+  weakness is already recorded in API.md and the endpoint is deprecated); the
+  remaining defect is that the acceptance test depends on that endpoint. The
+  design was changed in 30cd1cc28 (branch campaign/spec-review-d032).
+
+  #+begin_example
+  $ git show 1a3df2db91e3:tests/unified-e2e/tests/ultimate_e2e.rs | grep -n -e '/tasks/{}/diff' -e 'sessions/{}/diff'
+  1592:        .get(format!("{}/tasks/{}/diff", api_url, task_id))
+  #+end_example
+
+* Related
+
+  - specs/REST-Service/API.md, conceptual note on diffs before GET
+    /api/v1/tasks/{id}/diff.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The fix replaces the Layer 8
+  block of ultimate_e2e.rs; the test then is its own regression test. It needs
+  the full unified E2E environment (server, proxy, three executors), so it was
+  not run here.

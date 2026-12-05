@@ -214,7 +214,7 @@ function setupMocks(
     interaction: () => ({}),
     submit: vi.fn(),
     removeDraft: vi.fn(),
-    launchExtras: () => [],
+    launchExtensions: () => [],
     launchFleet: () => undefined,
     launchAccounts: () => undefined,
     applyLaunchOptions: vi.fn(),
@@ -333,14 +333,15 @@ describe('M13: Accessibility Tests', () => {
 
       // Verify keyboard-selected card has a visible indicator: the brand
       // border and tint of the selected frame (no left-edge bar), in both
-      // themes (DASH-24), and the 2 px brand ring on keyboard focus.
+      // themes (DASH-24), and the Design System focus ring on keyboard focus
+      // (the `focus-ring` utility: --focus-ring-width in --border-active).
       const classes = card.className.split(/\s+/);
       expect(classes).toContain('border-brand');
       expect(classes).toContain('bg-brand/[0.06]');
-      expect(classes).toContain('focus-visible:ring-brand');
+      expect(classes).toContain('focus-ring');
 
       // Verify focus ring exists for keyboard navigation
-      // CSS should include focus-visible:ring for keyboard focus
+      // CSS should include the focus-ring utility for keyboard focus
       card.focus();
       expect(document.activeElement).toBe(card);
 

@@ -483,8 +483,9 @@ declare const ah: {
 `requestHumanAttention` rejects with an `Error` whose `code` is
 `HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
 (`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
-request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
-the calling `ah` does not answer handoff requests), `HANDOFF_RATE_LIMITED`
+request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, the
+calling `ah` does not answer handoff requests, or the deployment defines no
+person credential that could answer it; nothing was raised), `HANDOFF_RATE_LIMITED`
 (inside an agent session, the session's bound of handoffs is reached, see
 [Bounds](#handing-the-page-to-a-person); nothing was raised) or
 `INVALID_ARGUMENT`.
@@ -648,7 +649,7 @@ browser-profile:<name>`), which puts it in the session's capability token.
   record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
   `public` or `none`; absent or malformed in a daemon-hosted run, the host
   allows none). The launch can run the sandbox with less network than the
-  stored request: a third-party Extra set clamps it off, or, on Linux, an
+  stored request: a third-party Extension set clamps it off, or, on Linux, an
   egress allowlist restricts it to named hosts, which the browser's
   `public`-or-`none` network cannot express, so it is none for the browser.
   A direct launch passes that narrowed value when it asks for its session.
@@ -684,13 +685,16 @@ browser-profile:<name>`), which puts it in the session's capability token.
   loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
   link-local, multicast, broadcast and reserved addresses, their
   IPv4-mapped, compatible and NAT64 forms, and every address of this host's
-  own interfaces, unless the profile's own site modes name the site (an
-  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
-  the host; `default` does not count): an operator who means a profile for
-  an intranet or fixture site names it there, in the profile's
-  `metadata.json`, which no session can write. An entry names a whole
-  site: the site may be reached on any of its ports but the refused ones
-  below. Whatever the site modes say,
+  own interfaces, unless the profile's own site modes name the host itself
+  (an explicit `siteModes.sites` entry of mode `agent` or `read-only` whose
+  `site` is that host and which carries no `source`; `default` does not
+  count): an operator who means a profile for an intranet or fixture site
+  names each such host there, in the profile's `metadata.json`, which no
+  session can write. A mode is a permission to act on a site, not to reach
+  this host's networks: a domain entry gives its subdomains its mode, never
+  the exception, and an entry a site pack wrote (`source`) never carries it.
+  A host the exception admits may be reached on any of its ports but the
+  refused ones below. Whatever the site modes say,
   the daemon's own ports (its REST port, which takes the unauthenticated
   single-user path on loopback, and its session listener;
   `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
@@ -785,8 +789,10 @@ name="ah-view-ticket">`, sixty seconds, one socket, that notification
   process. No credential, an agent's session or SDK token, an invalid UI
   token, or the cookie on a cross-site request is refused (`403`) and
   audited (`ah_audit` event `person_answer_refused`), and the request stays
-  open. A multi-tenant deployment defines no person credential for handoffs
-  and refuses every such answer.
+  open. A multi-tenant deployment defines no person credential for handoffs,
+  so a handoff there is not raised: `requestHumanAttention` rejects at once
+  with `HANDOFF_UNAVAILABLE` instead of parking the script until
+  `HANDOFF_TIMEOUT`.
 
 What the person's answer is bound to: the view's URL is the handoff's
 secret. It goes to the script's host and to the person's delivery
@@ -913,7 +919,7 @@ in this order, and the first check that fails sends the page to the person
    outward step taken to act on the site.
 2. **An agent session** (`no_session`). A person's `ah browser` at the
    terminal has no session and so no grant: the person solves it.
-3. **A provider** (`no_provider`, `provider_unavailable`). `[captcha-solver]`
+3. **A provider** (`no_provider`, `provider_unavailable`, `provider_suspended`). `[captcha-solver]`
    of the user's or organization's configuration
    ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section));
    none is configured by default. Its secret is a vault service credential
@@ -934,14 +940,24 @@ in this order, and the first check that fails sends the page to the person
    grant with amount caps does not cover a solve either: a captcha states no
    amount before the provider answers; the provider's monthly cap bounds the
    spend.
-5. **The monthly cap** (`cap_reached`). The provider's spend this calendar
-   month (UTC) plus `max-cost-per-solve-minor` must not pass
-   `monthly-cap-minor`. The check and the reservation of that amount are one
-   step under an exclusive lock on the spend ledger beside the daemon's
-   database (`browser-captcha-spend.json`, owner-only, per provider and
-   currency, per month), so concurrent runs cannot overshoot; a ledger that
-   cannot be read refuses rather than starts empty. A refusal is audited as
-   `captcha_spend_cap_reached`.
+5. **The monthly caps** (`cap_reached`, `cap_unavailable`). An
+   organization may set a monthly cap for itself and one for each of its
+   members, and a user may set one for themselves
+   ([Configuration.md § `[captcha-solver]`](../Configuration.md#captcha-solver-section)),
+   and a provider has at least one. The requesting user's cap is the lower of
+   their own cap and the organization's per-member cap, whichever of them are
+   set. For each cap, the provider's spend this calendar month (UTC) under
+   that cap, plus `max-cost-per-solve-minor`, must not pass it. The check and the reservation are one transaction on the
+   captcha ledger on the server that holds the session's grant (per provider,
+   currency and month, for the organization and for each of its users), which
+   every daemon of the organization spends through. A solve is reserved only
+   when it fits both the organization's cap and the requesting user's cap,
+   whichever of them are set, so concurrent runs on any number of machines
+   cannot overshoot either. A daemon that cannot reach the server refuses
+   (`cap_unavailable`) rather than spend unreserved, and a ledger that cannot
+   be read refuses rather than starts empty. A refusal is audited as
+   `captcha_spend_cap_reached`, naming the cap it would pass. ☐ Planned:
+   [AQ12](../../milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org).
 
 **What goes to the provider is the page's.** The Electron host, not the
 script, gives the page URL (the top-level page's). A token captcha's
@@ -969,7 +985,11 @@ provider that fails (`solver_failed`, audited as `captcha_solve_failed`)
 sends the page to the person; the cost it reports is counted, and when it
 reports none (a timeout, a broken connection) the whole reservation stays
 counted, as it does when the run ends mid-solve: the ledger errs on the side
-of spending less. The secret and the solution are never logged; the script
+of spending less. Approved — Zahary Karadjov, 2026-12-03: a reported cost above `max-cost-per-solve-minor`,
+of a solve or of a failure, is counted as charged, audited as
+`captcha_overcharged`, and suspends the provider for the organization: every
+later captcha of the month goes to the person (`provider_suspended`) until an
+administrator of the organization re-enables it, which is audited too. The secret and the solution are never logged; the script
 receives the solution, nothing else does.
 
 **The generic HTTP wire format** (`adapter = "http"`, the only adapter Agent
@@ -989,9 +1009,12 @@ Content-Type: application/json
 A `2xx` answer is `{ "solution": "<at most 64 KiB>", "cost_minor": <integer> }`
 (`cost_minor` in the configured currency); any other is a failure,
 `{ "error": "…", "cost_minor": <integer, if charged> }`. An answer above
-1 MiB, or without both fields, is a failure. The code is
+1 MiB, or without both fields, is a failure. `cost_minor` is a non-negative
+integer; a value that is not one counts as no report, so the whole
+reservation stays counted, and a value above `max-cost-per-solve-minor` is
+an overcharge (above). The code is
 `crates/ah-cli/src/browser_captcha.rs` (the provider interface
-`CaptchaSolverProvider`, `HttpCaptchaProvider`, the ledger and the decision).
+`CaptchaSolverProvider`, `HttpCaptchaProvider` and the decision; the ledger is the server's).
 
 ### The real-site suite
 
@@ -1724,9 +1747,13 @@ script }` and an empty `script`).
   to a host outside the pack's domains, so a peer connection's TCP reaches
   no host outside them. The run has the profile's session to itself: it is
   refused (`PROFILE_BUSY`) while another instance is open on the session,
-  and no instance opens on the session (`PROFILE_BUSY`) until it ends. The
-  policy is cleared when the run ends, however it ends, and the run's timeout
-  covers its setup, so a hung page cannot keep the profile held.
+  and no instance opens on the session (`PROFILE_BUSY`) until it ends. When
+  the run ends, however it ends, the host first ends what the run left
+  running: every page and popup of the session is sent to `about:blank`
+  (popups are closed), which stops the page's timers, workers and pending
+  requests, and every service worker registered during the run is
+  unregistered. Only then is the policy cleared. The run's timeout covers its
+  setup and this teardown, so a hung page cannot keep the profile held.
 - **What else the run sees.** Before the script runs, a page or popup an
   earlier command left on a host outside the pack's domains is sent to
   `about:blank` (popups are closed). During the run `browser.cookies()` and
@@ -1745,8 +1772,8 @@ script }` and an empty `script`).
   (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`).
 - **Durable instances.** A pack's run on a durable instance carries the same
   option through the instance's host. The confinement belongs to the run, not
-  to the instance: the next command that is not a pack's run follows the
-  profile's modes again.
+  to the instance: the next command that is not a pack's run starts on
+  `about:blank` and follows the profile's modes again.
 
 ### Integration with the rest of the platform
 

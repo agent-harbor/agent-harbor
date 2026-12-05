@@ -1,12 +1,16 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **The workspace feed's commit producer** (`specs/Coordinator-Agent.md`
-//! § "What it is fed"; campaign milestone EP17).
+//! **The workspace feed's commit producer** (`specs/Workspace-Feed.md`
+//! § "What the feed carries"; campaign milestone EP17; RSF-M2).
 //!
-//! On a periodic sweep the server fetches the branches a workspace declares
-//! for each of its repositories, and records into the workspace's log
-//! ([`ah_local_db::workspace_feed`]):
+//! The producer is a **consumer of the repository state fetcher**
+//! ([`ah_repository_fetcher`], `specs/Repository-State-Fetcher.md`): it runs
+//! no `git fetch` or `git ls-remote` of its own. The fetcher's rounds fetch
+//! every branch of each enrolled workspace's repositories into its mirrors
+//! and publish a model of each remote; the producer compares the branches a
+//! workspace declares for a repository with the tips it last recorded, and
+//! records into the workspace's log ([`ah_local_db::workspace_feed`]):
 //!
 //! * each **ref update** — a tracked branch created, advanced (a push; a
 //!   force-push is flagged) or deleted — exactly once;
@@ -19,6 +23,16 @@
 //!   `specs/Glossary.md`; a file added under `specs/`. A change that is never
 //!   committed is never an event.
 //!
+//! # When it records
+//!
+//! The consumer task ([`spawn_commit_sweep`]) records from the fetcher's
+//! model at once, whenever the fetcher reports that a declared repository's
+//! remote changed (`RemoteChanged`), and again every interval (the server
+//! uses `repository-fetcher.interval`) and when those notifications lagged:
+//! notifications are not durable, so the producer's own memory below is what
+//! makes it miss nothing. [`CommitProducer::sweep`] asks the fetcher for a
+//! round of each remote first, for a caller outside that task.
+//!
 //! # Exactly once, across restarts and force-pushes
 //!
 //! The producer's memory is the database, not the process: the last tip it
@@ -26,91 +40,41 @@
 //! commits, what they derive and the ref event — is appended in the same
 //! transaction that moves that tip, guarded by the tip it expected
 //! ([`WorkspaceFeedStore::record_ref_update`]), so a crash before the commit
-//! records it on the next sweep and a racing replica's duplicate is refused.
+//! records it on the next pass and a racing replica's duplicate is refused.
 //! A commit's events carry its identity as their dedup key, so a commit that
 //! becomes reachable again — through a second branch, or after a force-push
 //! moves a branch back over it — is never recorded twice.
 //!
-//! "Newly reachable" is `git rev-list <new tip> --not <every recorded tip>`:
-//! what the update made reachable that no tracked branch already reached.
+//! "Newly reachable" is `git rev-list <new tip> --not <every recorded tip>`,
+//! read in the fetcher's mirror through its [`MirrorReader`]: what the update
+//! made reachable that no tracked branch already reached. The fetcher prunes
+//! a branch the remote rewrites or deletes, and its mirror maintenance then
+//! lets Git drop what no ref reaches, so the producer **keeps** every tip it
+//! records in the mirror ([`FEED_CONSUMER`], one key per branch, the
+//! previous tip released): a tip a force-push abandoned is still there as a
+//! boundary of the update that abandons it.
 //!
-//! The first sweep of a repository takes a **baseline** (records its tips and
-//! appends nothing): history that existed before the repository was tracked
-//! is not news.
+//! The first recording of a repository takes a **baseline** (records its
+//! tips and appends nothing): history that existed before the repository was
+//! tracked is not news.
 //!
-//! # Git
+//! # Whose credentials, whose network
 //!
-//! Each repository is fetched into a bare cache of the producer's own
-//! (`<cache root>/<hash>.git`), with argv only (no shell), `--` before the
-//! URL, no inherited `GIT_*` redirection, no credential prompts and automatic
-//! garbage collection off (an old tip a force-push abandoned must stay
-//! available as a `--not` boundary). The cache is a performance aid: deleting
-//! it costs a re-fetch, and an abandoned tip the remote no longer has is then
-//! skipped as a boundary (its commits stay deduplicated by identity).
-//!
-//! ## Whose credentials
-//!
-//! A single-tenant server ([`RepositoryUrlPolicy::AnyUrl`]) fetches as its
-//! operator: Git runs in the server account's environment, with its
-//! configuration, credential helpers, `~/.netrc`, SSH identities and agent,
-//! because the repositories are the operator's own.
-//!
-//! A multi-tenant server ([`RepositoryUrlPolicy::NetworkOnly`]) fetches URLs
-//! its tenants declare, so it must never lend them the server account's
-//! credentials: a tenant naming a private repository the server can read
-//! would otherwise receive its history in their log. **Every** Git process of
-//! its sweep — the cache's `init`, `ls-remote`, `fetch` and the local reads —
-//! runs from an empty environment that inherits only
-//! [`ANONYMOUS_GIT_PASSED_VARIABLES`] (`PATH`, the locale, TLS trust anchors,
-//! the egress proxy), with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty,
-//! private directory removed after the sweep, no system or global Git
-//! configuration (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`),
-//! `credential.helper` and `http.extraHeader` reset, `http.emptyAuth` off and
-//! no Kerberos ticket cache, no askpass program and no prompt, no SSH agent,
-//! and an SSH command that offers no identity and trusts no host key
-//! ([`ANONYMOUS_GIT_SSH_COMMAND`]). The transport allow-list is still applied
-//! with `-c` and `GIT_ALLOW_PROTOCOL`, and it admits https, http and git only:
-//! SSH always authenticates, so an anonymous SSH fetch could reach nothing.
-//! Such a server therefore sweeps public repositories only. A repository that
-//! needs a credential fails visibly: the sweep logs it and reports it as
-//! unreachable, with Git's reason, and records nothing for it. Scoped
-//! repository credentials, released for one tenant's repository by the
-//! admission path planned with Workspace-and-Execution-Profiles WA5, will
-//! make private repositories reachable; until then nothing releases one to
-//! the sweep.
-//!
-//! ## Whose network
-//!
-//! A single-tenant server fetches its operator's repositories from wherever
-//! they are, with Git's own redirect handling.
-//!
-//! A multi-tenant server must not lend its tenants its network position
-//! either (`specs/Hosted-Tenant-Isolation.md` § "The server's network
-//! position"): a tenant URL naming a loopback service, an internal anonymous
-//! Git server or the cloud metadata address would otherwise be fetched from
-//! inside the server's network (SSRF). Before the network commands of a
-//! repository's sweep run, its host is resolved **once**, through the
-//! producer's [`HostResolver`] (the system resolver unless
-//! [`CommitProducer::with_resolver`] says otherwise), and every address is
-//! vetted by the server's outbound address policy
-//! ([`crate::outbound_address::vet_host`]): a non-global address that the
-//! operator's allow-list ([`FETCH_ALLOW_KEY`],
-//! [`CommitProducer::with_fetch_allow_list`]) does not admit makes the
-//! repository unreachable, with the host, the address and its class in the
-//! reason the sweep logs and reports; no request is sent and nothing is
-//! recorded. Both network commands (`ls-remote`, `fetch`) are then pinned to
-//! the vetted addresses, so a DNS answer that changes after the check (DNS
-//! rebinding) cannot reach a refused address: `http.curloptResolve` for
-//! `http`/`https` (Git 2.34 or later, [`MIN_PINNING_GIT`], checked once per
-//! producer: an older Git would ignore the option silently, so it fetches
-//! nothing), the vetted address in place of the host name for `git://`. And
-//! they follow no redirect (`http.followRedirects=false`, which also refuses
-//! `http-alternates`), because a redirect's destination is chosen by the
-//! remote after the check and would be connected to unpinned; a remote that
-//! redirects (a renamed repository, say) is reported unreachable. Through an
-//! operator's egress proxy the proxy connects and resolves, so the pin binds
-//! direct connections only and the proxy's own policy must refuse
-//! non-global destinations.
+//! The fetcher's. A single-tenant server's fetcher fetches as its operator
+//! ([`RepositoryUrlPolicy::AnyUrl`]). A multi-tenant server's
+//! ([`RepositoryUrlPolicy::NetworkOnly`]) lends its tenants neither the
+//! server account's credentials nor its network position: every Git process
+//! it runs, the producer's reads of its mirrors included, is anonymous; it
+//! fetches https, http and git URLs only, under the transport allow-list,
+//! from globally routable addresses unless `workspace-feed.fetch-allow`
+//! admits the host ([`FETCH_ALLOW_KEY`]), pinned to the vetted addresses and
+//! following no redirect; and a tenant's private repository is fetched only
+//! with the credential reference its membership names, from that
+//! organization's own credential store (`specs/Repository-State-Fetcher.md`
+//! § "Credentials"). The producer validates each declaration under the same
+//! policy ([`check_network_url`]) and runs its validation Git in the same
+//! anonymous environment. A repository the fetcher cannot read is reported
+//! unreachable, with the fetcher's reason, and nothing is recorded for it.
 //!
 //! # What declares the branches
 //!
@@ -119,13 +83,14 @@
 //! this module's concern; see [`spawn_commit_sweep`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::workspace_feed::kinds;
 use ah_local_db::{
-    Database, FeedArtifact, FeedClass, NewFeedEvent, RefMove, RefUpdateOutcome, WorkspaceFeedStore,
+    Database, FeedArtifact, FeedClass, NewFeedEvent, RefMove, RefUpdateOutcome, RemoteState,
+    WorkspaceFeedStore,
 };
 use async_trait::async_trait;
 use serde_json::json;
@@ -133,9 +98,10 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::milestone_parser::plan_facts;
-use crate::outbound_address::{HostResolver, OutboundAllowList};
-use ah_repository_fetcher::egress::remote_target;
-use ah_repository_fetcher::{Egress, GitRunner};
+use ah_repository_fetcher::remote::remote_key;
+use ah_repository_fetcher::{
+    Exclusions, GitRunner, MirrorReader, RepositoryEvent, RepositoryFetcher,
+};
 
 // The URL policies and the Git environment constants moved to
 // `ah-repository-fetcher` with the runner (RSF-M1); the feed's public names
@@ -253,69 +219,89 @@ pub struct SweepReport {
     pub unswept: Vec<UnsweptWorkspace>,
 }
 
-/// The commit producer.
+/// The consumer name under which the feed keeps, in the fetcher's mirrors,
+/// every tip it records (`specs/Repository-State-Fetcher.md` § "Workspace
+/// feed commit producer").
+pub const FEED_CONSUMER: &str = "workspace-feed";
+
+/// The commit producer: a consumer of the repository state fetcher (module
+/// documentation).
 pub struct CommitProducer {
     db: Arc<Database>,
-    cache_root: PathBuf,
-    url_policy: RepositoryUrlPolicy,
-    git_program: PathBuf,
-    egress: Egress,
+    fetcher: Arc<RepositoryFetcher>,
 }
 
 impl CommitProducer {
-    /// A producer recording into `db`, caching fetched repositories under
-    /// `cache_root`.
-    pub fn new(db: Arc<Database>, cache_root: impl Into<PathBuf>) -> Self {
-        Self {
-            db,
-            cache_root: cache_root.into(),
-            url_policy: RepositoryUrlPolicy::default(),
-            git_program: PathBuf::from("git"),
-            egress: Egress::default(),
+    /// A producer recording into `db` what `fetcher`'s model and mirrors
+    /// show. Its URL policy, Git program and network vetting are the
+    /// fetcher's ([`ah_repository_fetcher::FetcherSettings`]).
+    pub fn new(db: Arc<Database>, fetcher: Arc<RepositoryFetcher>) -> Self {
+        Self { db, fetcher }
+    }
+
+    /// The fetcher this producer consumes.
+    pub fn fetcher(&self) -> &Arc<RepositoryFetcher> {
+        &self.fetcher
+    }
+
+    fn policy(&self) -> RepositoryUrlPolicy {
+        self.fetcher.settings().url_policy
+    }
+
+    /// Ask the fetcher for a round of each repository's remote now, then
+    /// record what its model shows ([`Self::record`]). For a caller outside
+    /// the consumer task ([`spawn_commit_sweep`]), which never asks for
+    /// rounds itself: the fetcher's scheduler runs them. Every network
+    /// command is the fetcher's own round; a repository whose declaration
+    /// is malformed or not fetchable is not asked for, and is reported by
+    /// the recording. A repository that fails (unreachable, malformed
+    /// declaration) is reported and does not stop the others.
+    pub async fn sweep(&self, repositories: &[TrackedRepository]) -> Vec<RepositorySweepReport> {
+        self.refresh(repositories).await;
+        self.record(repositories).await
+    }
+
+    /// One round of each distinct remote of `repositories` (module
+    /// documentation, [`Self::sweep`]).
+    async fn refresh(&self, repositories: &[TrackedRepository]) {
+        let mut asked = BTreeSet::new();
+        for repository in repositories {
+            if repository.url.is_empty()
+                || repository.url.starts_with('-')
+                || (self.policy() == RepositoryUrlPolicy::NetworkOnly
+                    && check_network_url(&repository.url).is_err())
+                || !asked.insert((repository.org_id.clone(), repository.url.clone()))
+            {
+                continue;
+            }
+            let registered = self
+                .fetcher
+                .register_remote_url(&repository.org_id, &repository.url, &Exclusions::default())
+                .await;
+            match registered {
+                Ok(Some(spec)) => {
+                    if let Err(error) =
+                        self.fetcher.run_round(&repository.org_id, &spec.remote_id).await
+                    {
+                        debug!(repository = %repository.repository, "workspace feed: the fetcher's round did not run: {error:#}");
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => debug!(
+                    repository = %repository.repository,
+                    "workspace feed: the fetcher does not fetch the repository: {error:#}"
+                ),
+            }
         }
     }
 
-    /// The same producer, fetching only what `policy` allows, with the
-    /// credentials it allows.
-    pub fn with_url_policy(mut self, policy: RepositoryUrlPolicy) -> Self {
-        self.url_policy = policy;
-        self
-    }
-
-    /// The same producer, running `program` as Git: an absolute path, or a
-    /// bare name looked up on `PATH` (the default is `git`). Every Git
-    /// process of the sweep runs it, with the environment the URL policy
-    /// prescribes.
-    pub fn with_git_program(mut self, program: impl Into<PathBuf>) -> Self {
-        self.git_program = program.into();
-        self.egress = self.egress.with_fresh_pinning_check();
-        self
-    }
-
-    /// The same producer, letting a [`RepositoryUrlPolicy::NetworkOnly`]
-    /// sweep reach the non-global hosts and networks `allow` names (the
-    /// server's `workspace-feed.fetch-allow`; see "Whose network" in the
-    /// module documentation). Empty by default.
-    pub fn with_fetch_allow_list(mut self, allow: OutboundAllowList) -> Self {
-        self.egress = self.egress.with_allow_list(allow);
-        self
-    }
-
-    /// The same producer, resolving repository hosts through `resolver`
-    /// rather than the system resolver. Only a
-    /// [`RepositoryUrlPolicy::NetworkOnly`] sweep resolves hosts itself; its
-    /// Git connects to the addresses this resolver answered and to no other.
-    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
-        self.egress = self.egress.with_resolver(resolver);
-        self
-    }
-
-    /// Sweep every repository once. A repository that fails (unreachable,
-    /// malformed declaration) is reported and does not stop the others.
-    pub async fn sweep(&self, repositories: &[TrackedRepository]) -> Vec<RepositorySweepReport> {
+    /// Record each repository from the fetcher's model and mirror, asking
+    /// for no round. A repository that fails is reported and does not stop
+    /// the others.
+    pub async fn record(&self, repositories: &[TrackedRepository]) -> Vec<RepositorySweepReport> {
         let mut reports = Vec::with_capacity(repositories.len());
         for repository in repositories {
-            let outcome = self.sweep_repository(repository).await;
+            let outcome = self.record_repository(repository).await;
             if let Err(error) = &outcome {
                 warn!(
                     workspace = %repository.workspace_uid,
@@ -332,9 +318,10 @@ impl CommitProducer {
         reports
     }
 
-    /// Sweep what `declarations` lists, and report the workspaces it could not
-    /// plan next to the repositories it did: a workspace that is not swept is
-    /// part of the sweep's result, not an absence in it.
+    /// Sweep what `declarations` lists ([`Self::sweep`]: a round of each
+    /// remote, then the recording), and report the workspaces it could not
+    /// plan next to the repositories it did: a workspace that is not swept
+    /// is part of the sweep's result, not an absence in it.
     pub async fn sweep_declarations(&self, declarations: &TrackedDeclarations) -> SweepReport {
         SweepReport {
             repositories: self.sweep(&declarations.repositories).await,
@@ -342,61 +329,128 @@ impl CommitProducer {
         }
     }
 
-    fn cache_path(&self, repository: &TrackedRepository) -> PathBuf {
-        let mut digest = Sha256::new();
-        // The organization is part of the key, as it is of every feed table's
-        // key: two organizations never share a fetch cache.
-        for part in [
-            &repository.org_id,
-            &repository.workspace_uid,
-            &repository.repository,
-            &repository.url,
-        ] {
-            digest.update(part.len().to_be_bytes());
-            digest.update(part.as_bytes());
+    /// [`Self::sweep_declarations`] from the fetcher's model alone
+    /// ([`Self::record`]): the consumer task's pass.
+    pub async fn record_declarations(&self, declarations: &TrackedDeclarations) -> SweepReport {
+        SweepReport {
+            repositories: self.record(&declarations.repositories).await,
+            unswept: declarations.unswept.clone(),
         }
-        self.cache_root.join(format!("{}.git", hex::encode(&digest.finalize()[..16])))
     }
 
-    /// Sweep one repository.
+    /// Sweep one repository: a round of its remote, then the recording.
     pub async fn sweep_repository(
         &self,
         repository: &TrackedRepository,
     ) -> anyhow::Result<RepositorySweep> {
-        let cache = self.cache_path(repository);
-        let fetch_target = repository.clone();
-        let fetch_cache = cache.clone();
-        let policy = self.url_policy;
-        let program = self.git_program.clone();
-        let cache_root = self.cache_root.clone();
-        let egress = self.egress.clone();
-        // Validation runs `git check-ref-format`, so it belongs off the runtime
-        // threads with the fetch. `_anonymous_home` keeps the isolated home of
-        // an anonymous sweep alive (and empty) until every Git process of this
-        // repository's sweep has run; it is removed when it drops.
-        let (git, _anonymous_home, current) = blocking(move || {
-            let (git, home) = GitRunner::for_policy(program, policy, &cache_root)?;
-            validate_declaration(&git, &fetch_target)?;
-            let current = fetch_tracked_branches(&git, &fetch_cache, &fetch_target, &egress)?;
-            Ok((git, home, current))
+        self.refresh(std::slice::from_ref(repository)).await;
+        self.record_repository(repository).await
+    }
+
+    /// Record one repository from the fetcher's model and mirror (module
+    /// documentation): its first recording takes a baseline; a later one
+    /// records each tracked branch whose tip the model moved.
+    pub async fn record_repository(
+        &self,
+        repository: &TrackedRepository,
+    ) -> anyhow::Result<RepositorySweep> {
+        let settings = self.fetcher.settings();
+        let (program, policy, scratch) = (
+            settings.git_program.clone(),
+            settings.url_policy,
+            settings.scratch_root.clone(),
+        );
+        // Validation runs `git check-ref-format` (local), off the runtime
+        // threads, in the environment the policy prescribes; the isolated
+        // home of an anonymous one is removed when the closure returns.
+        let checked = repository.clone();
+        blocking(move || {
+            let (git, _home) = GitRunner::for_policy(program, policy, &scratch)?;
+            validate_declaration(&git, &checked)
         })
         .await?;
+        let name = &repository.repository;
+        let org = &repository.org_id;
+        let remote_id = remote_id_of(&repository.url).map_err(|error| {
+            anyhow::anyhow!("repository {name} has no remote the fetcher can identify: {error:#}")
+        })?;
+        let model = self.fetcher.remote(org, &remote_id).await?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "repository {name} has not been fetched yet: the repository state fetcher has no \
+                 model of its remote {remote_id}"
+            )
+        })?;
+        match model.state {
+            RemoteState::Ok => {}
+            RemoteState::Pending => anyhow::bail!(
+                "repository {name} has not been fetched yet: the repository state fetcher has \
+                 not completed a round of it"
+            ),
+            state => {
+                let reason = model.last_error.as_deref().unwrap_or("no reason recorded");
+                if policy == RepositoryUrlPolicy::NetworkOnly {
+                    anyhow::bail!(
+                        "repository {name} is unreachable: this multi-tenant server fetches \
+                         without credentials of its own, so only a public repository or one \
+                         whose credential reference the organization's store holds can be \
+                         swept ({}): {reason}",
+                        state.as_str()
+                    );
+                }
+                anyhow::bail!(
+                    "repository {name} is unreachable ({}): {reason}",
+                    state.as_str()
+                );
+            }
+        }
+        let current: BTreeMap<String, String> = self
+            .fetcher
+            .branches(org, &remote_id)
+            .await?
+            .into_iter()
+            .filter(|(branch, _)| repository.branches.iter().any(|p| glob_matches(p, branch)))
+            .collect();
+        // The mirror holds every tip the model names (a round reads the tips
+        // back from it before committing them); checked, so a model whose
+        // mirror was lost is reported rather than read past.
+        let reader =
+            {
+                let fetcher = Arc::clone(&self.fetcher);
+                let (org, id, tips) = (org.clone(), remote_id.clone(), current.clone());
+                blocking(move || {
+                    let reader = fetcher.mirror_reader(&org, &id)?;
+                    for (branch, tip) in &tips {
+                        reader
+                        .text(&["rev-parse", "--verify", "--quiet", &format!("{tip}^{{commit}}")])
+                        .map_err(|error| {
+                            anyhow::anyhow!(
+                                "the fetcher's mirror does not hold {branch}'s tip {tip}: {error:#}"
+                            )
+                        })?;
+                    }
+                    Ok(reader)
+                })
+                .await?
+            };
 
         let store = WorkspaceFeedStore::new(self.db.pool());
         let uid = &repository.workspace_uid;
-        let name = &repository.repository;
-        if !store.is_baselined(&repository.org_id, uid, name).await? {
-            let baselined = store
-                .record_baseline(&repository.org_id, uid, name, &repository.url, &current)
-                .await?;
+        if !store.is_baselined(org, uid, name).await? {
+            let baselined =
+                store.record_baseline(org, uid, name, &repository.url, &current).await?;
             debug!(workspace = %uid, repository = %name, baselined, "workspace feed: baseline");
+            if baselined {
+                for (branch, tip) in &current {
+                    self.move_keep(repository, &remote_id, branch, Some(tip)).await;
+                }
+            }
             return Ok(RepositorySweep {
                 baselined,
                 ..RepositorySweep::default()
             });
         }
 
-        let recorded = store.ref_tips(&repository.org_id, uid, name).await?;
+        let recorded = store.ref_tips(org, uid, name).await?;
         // Only branches the declaration still matches are compared: a branch
         // dropped from the declaration stops being tracked, it is not deleted.
         let mut names: BTreeSet<&String> = current.keys().collect();
@@ -414,16 +468,16 @@ impl CommitProducer {
             }
             // Every recorded tip is a boundary: what any tracked branch already
             // reached is not newly reachable. Re-read per update, because the
-            // previous update of this sweep moved one.
+            // previous update of this sweep moved one. The feed keeps each of
+            // them in the mirror, so a tip a force-push abandoned is still
+            // there to bound the walk.
             let boundaries: Vec<String> =
-                store.ref_tips(&repository.org_id, uid, name).await?.into_values().collect();
-            let plan_cache = cache.clone();
-            let plan_git = git.clone();
+                store.ref_tips(org, uid, name).await?.into_values().collect();
+            let plan_reader = reader.clone();
             let (old_tip, new_tip) = (old.clone(), new.clone());
             let candidates = blocking(move || {
                 plan_ref_update(
-                    &plan_git,
-                    &plan_cache,
+                    &plan_reader,
                     old_tip.as_deref(),
                     new_tip.as_deref(),
                     &boundaries,
@@ -435,24 +489,29 @@ impl CommitProducer {
             // already has its events).
             let commit_keys: Vec<String> =
                 candidates.commits.iter().map(|c| commit_dedup_key(name, &c.sha)).collect();
-            let already = store.recorded_keys(&repository.org_id, uid, &commit_keys).await?;
+            let already = store.recorded_keys(org, uid, &commit_keys).await?;
             let fresh: Vec<CommitInfo> = candidates
                 .commits
                 .into_iter()
                 .filter(|c| !already.contains(&commit_dedup_key(name, &c.sha)))
                 .collect();
-            let derive_cache = cache.clone();
-            let derive_git = git.clone();
+            let derive_reader = reader.clone();
             let derive_repository = repository.clone();
             let derive_branch = branch.clone();
             let mut events = blocking(move || {
+                // A blob a derivation reads (a milestone file, the glossary)
+                // may be missing from a blob-less mirror (a user's machine):
+                // that one read may fetch it, under the mirror's lock. A
+                // multi-tenant fetcher's reader never does (its mirrors are
+                // full).
+                let blobs = derive_reader.clone().fetching_missing_objects(true);
                 let mut events = Vec::new();
                 for commit in &fresh {
                     events.push(commit_event(&derive_repository, &derive_branch, commit));
                     if commit.parents.len() <= 1 {
-                        let changes = changed_paths(&derive_git, &derive_cache, commit)?;
+                        let changes = changed_paths(&derive_reader, commit)?;
                         let read = |commit: &CommitInfo, revision: Revision, path: &str| {
-                            read_blob(&derive_git, &derive_cache, commit, revision, path)
+                            read_blob(&blobs, commit, revision, path)
                         };
                         for derived in derive_path_events(&changes, read, commit)? {
                             events.push(derived.into_event(&derive_repository.repository, commit));
@@ -471,7 +530,7 @@ impl CommitProducer {
             ));
             match store
                 .record_ref_update(
-                    &repository.org_id,
+                    org,
                     uid,
                     &RefMove {
                         repository: name,
@@ -486,16 +545,75 @@ impl CommitProducer {
                 RefUpdateOutcome::Applied(outcomes) => {
                     sweep.ref_updates += 1;
                     sweep.appended += outcomes.iter().filter(|o| o.seq().is_some()).count();
+                    self.move_keep(repository, &remote_id, branch, new.as_deref()).await;
                 }
                 RefUpdateOutcome::Stale => sweep.stale += 1,
             }
         }
         Ok(sweep)
     }
+
+    /// Keep `tip` (the tip just recorded for `branch`) in the remote's mirror
+    /// under this branch's key, releasing the tip the key held before; with
+    /// no tip (a deleted branch), only release. The fetcher prunes a branch
+    /// a remote deletes or rewrites and its maintenance then lets Git drop
+    /// what no ref reaches, so the feed pins every tip it records: each is a
+    /// `--not` boundary of the next update. Best effort: a keep that fails is
+    /// logged, and an update whose boundary is gone then records again, by
+    /// identity at most once, commits a walk bounded by it would have
+    /// skipped.
+    async fn move_keep(
+        &self,
+        repository: &TrackedRepository,
+        remote_id: &str,
+        branch: &str,
+        tip: Option<&str>,
+    ) {
+        let key = feed_keep_key(repository, branch);
+        let org = &repository.org_id;
+        if let Err(error) = self.fetcher.release(org, remote_id, FEED_CONSUMER, &key).await {
+            warn!(repository = %repository.repository, branch, "workspace feed: cannot release a recorded tip: {error:#}");
+        }
+        if let Some(tip) = tip {
+            if let Err(error) =
+                self.fetcher.keep(org, remote_id, FEED_CONSUMER, tip, &key, None).await
+            {
+                warn!(repository = %repository.repository, branch, tip, "workspace feed: cannot keep a recorded tip: {error:#}");
+            }
+        }
+    }
 }
 
-/// Run the producer every `interval` over what `source` declares, until the
-/// returned task is aborted. The first sweep runs at once.
+/// The key under which the feed keeps one branch's recorded tip: a digest of
+/// the organization, workspace, repository and branch, so the fetcher's
+/// tables hold none of them in the clear.
+fn feed_keep_key(repository: &TrackedRepository, branch: &str) -> String {
+    let mut digest = Sha256::new();
+    for part in [
+        repository.org_id.as_str(),
+        repository.workspace_uid.as_str(),
+        repository.repository.as_str(),
+        branch,
+    ] {
+        digest.update(part.len().to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    hex::encode(&digest.finalize()[..16])
+}
+
+/// The fetcher's identifier of the remote `url` names, as the fetcher's
+/// repository set registers an enrolled repository's URL
+/// ([`RepositoryFetcher::register_remote_url`]).
+fn remote_id_of(url: &str) -> anyhow::Result<String> {
+    Ok(remote_key(url, url, Path::new("/"))?.0.remote_id())
+}
+
+/// Record what `source` declares from the fetcher's model at once, then
+/// whenever the fetcher reports that a declared repository's remote changed
+/// (its `RemoteChanged` notification), and again every `interval` and when
+/// the notifications lagged, until the returned task is aborted
+/// (`specs/Workspace-Feed.md` § "What the feed carries"). The consumer asks
+/// for no round and runs no network command: the fetcher's scheduler fetches.
 pub fn spawn_commit_sweep(
     producer: Arc<CommitProducer>,
     source: Arc<dyn TrackedRepositorySource>,
@@ -504,10 +622,10 @@ pub fn spawn_commit_sweep(
     spawn_commit_sweep_notifying(producer, source, interval, None)
 }
 
-/// [`spawn_commit_sweep`], waking `swept` after every sweep that ran (a
-/// permit is stored when nobody waits, so a sweep that ends while its
+/// [`spawn_commit_sweep`], waking `swept` after every pass that ran (a
+/// permit is stored when nobody waits, so a pass that ends while its
 /// listener is busy is not lost). The named starting-point maintenance
-/// worker listens: it reads the heads each sweep recorded
+/// worker listens: it reads the heads each pass recorded
 /// (`specs/Named-Starting-Points.md` § "Preparation", "Tracked-ref
 /// maintenance").
 pub fn spawn_commit_sweep_notifying(
@@ -516,25 +634,103 @@ pub fn spawn_commit_sweep_notifying(
     interval: Duration,
     swept: Option<Arc<tokio::sync::Notify>>,
 ) -> tokio::task::JoinHandle<()> {
+    // Subscribed before the first pass, so no change after it is missed.
+    let mut events = producer.fetcher().subscribe();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The last declarations, with each repository's remote, for the
+        // passes a notification starts.
+        let mut declared: Option<Declared> = None;
         loop {
-            ticker.tick().await;
-            match source.declarations().await {
-                Ok(declarations) => {
-                    // The source logged why each workspace is unswept.
-                    producer.sweep_declarations(&declarations).await;
-                    if let Some(swept) = &swept {
-                        swept.notify_one();
+            let changed = tokio::select! {
+                _ = ticker.tick() => None,
+                event = events.recv() => match event {
+                    Ok(RepositoryEvent::RemoteChanged(changed)) => {
+                        Some((changed.org_id, changed.remote_id))
                     }
+                    Ok(RepositoryEvent::RemoteStatusChanged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                        debug!(missed, "workspace feed: fetcher notifications lagged; a full pass");
+                        None
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+            };
+            let ran = match changed {
+                None => match declare(source.as_ref()).await {
+                    Some(fresh) => {
+                        // The source logged why each workspace is unswept.
+                        producer.record_declarations(&fresh.0).await;
+                        declared = Some(fresh);
+                        true
+                    }
+                    None => false,
+                },
+                Some(remote) => {
+                    let mut repositories = declared
+                        .as_ref()
+                        .map(|declared| repositories_of(declared, &remote))
+                        .unwrap_or_default();
+                    if repositories.is_empty() {
+                        // A remote the last declarations did not name (a
+                        // workspace enrolled since): declare again.
+                        if let Some(fresh) = declare(source.as_ref()).await {
+                            repositories = repositories_of(&fresh, &remote);
+                            declared = Some(fresh);
+                        }
+                    }
+                    if !repositories.is_empty() {
+                        producer.record(&repositories).await;
+                    }
+                    !repositories.is_empty()
                 }
-                Err(error) => {
-                    warn!("workspace feed: cannot list the tracked repositories: {error:#}");
+            };
+            if ran {
+                if let Some(swept) = &swept {
+                    swept.notify_one();
                 }
             }
         }
     })
+}
+
+/// A source's declarations, and each declared repository's remote as
+/// `(org, remote id)` in the same order (`None` when its URL names none).
+type Declared = (TrackedDeclarations, Vec<Option<(String, String)>>);
+
+/// `source`'s declarations, each repository with its remote's
+/// `(org, remote id)` (`None` when its URL names none); `None` (logged) when
+/// the source fails.
+async fn declare(source: &dyn TrackedRepositorySource) -> Option<Declared> {
+    match source.declarations().await {
+        Ok(declarations) => {
+            let remotes = declarations
+                .repositories
+                .iter()
+                .map(|repository| {
+                    remote_id_of(&repository.url).ok().map(|id| (repository.org_id.clone(), id))
+                })
+                .collect();
+            Some((declarations, remotes))
+        }
+        Err(error) => {
+            warn!("workspace feed: cannot list the tracked repositories: {error:#}");
+            None
+        }
+    }
+}
+
+/// The declared repositories whose remote is `remote`.
+fn repositories_of(declared: &Declared, remote: &(String, String)) -> Vec<TrackedRepository> {
+    declared
+        .0
+        .repositories
+        .iter()
+        .zip(&declared.1)
+        .filter(|(_, of)| of.as_ref() == Some(remote))
+        .map(|(repository, _)| repository.clone())
+        .collect()
 }
 
 async fn blocking<T: Send + 'static>(
@@ -604,97 +800,9 @@ pub fn glob_matches(pattern: &str, branch: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Git (the runner, the URL policies and the egress vetting live in
-// `ah-repository-fetcher`, RSF-M1)
+// Reading the fetcher's mirror (the runner, the URL policies and the egress
+// vetting live in `ah-repository-fetcher`, RSF-M1)
 // ---------------------------------------------------------------------------
-
-/// Fetch the declared branches into the cache and answer their tips.
-fn fetch_tracked_branches(
-    git: &GitRunner,
-    cache: &Path,
-    repository: &TrackedRepository,
-    egress: &Egress,
-) -> anyhow::Result<BTreeMap<String, String>> {
-    // Vetted before the cache is touched: a refused repository leaves
-    // nothing behind.
-    let remote = remote_target(git, &repository.url, &repository.repository, egress)?;
-    if !cache.join("HEAD").is_file() {
-        let parent = cache.parent().ok_or_else(|| anyhow::anyhow!("cache has no parent"))?;
-        std::fs::create_dir_all(parent)?;
-        git.text(
-            Some(parent),
-            &["init", "--quiet", "--bare", &cache.display().to_string()],
-        )?;
-    }
-    // A repository an anonymous sweep cannot read is reported as such, with
-    // Git's own reason ("could not read Username ...", "Authentication
-    // failed", a 401/403/404): a multi-tenant server holds no credential for
-    // it, and must not say merely that the fetch failed.
-    let unreachable = |error: anyhow::Error| {
-        if git.policy() == RepositoryUrlPolicy::NetworkOnly {
-            anyhow::anyhow!(
-                "repository {} is unreachable: this multi-tenant server fetches without \
-                 credentials, so only a public repository can be swept: {error:#}",
-                repository.repository
-            )
-        } else {
-            error
-        }
-    };
-    // `ls-remote` lists what exists, so a declared branch that does not exist
-    // (yet, or any more) is simply absent rather than a fetch error. It and
-    // the fetch are the two commands that talk to the remote, so both run
-    // under the URL policy's transport allow-list.
-    let advertised = git
-        .remote(
-            cache,
-            &remote,
-            &["ls-remote", "--heads", "--", remote.url.as_str()],
-        )
-        .map_err(unreachable)?;
-    let mut matched = Vec::new();
-    for line in advertised.lines() {
-        let Some((_, reference)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(branch) = reference.strip_prefix("refs/heads/") else {
-            continue;
-        };
-        if repository.branches.iter().any(|pattern| glob_matches(pattern, branch)) {
-            matched.push(branch.to_string());
-        }
-    }
-    let mut tips = BTreeMap::new();
-    if matched.is_empty() {
-        return Ok(tips);
-    }
-    let refspecs: Vec<String> =
-        matched.iter().map(|b| format!("+refs/heads/{b}:refs/feed/heads/{b}")).collect();
-    let mut args = vec![
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--",
-        remote.url.as_str(),
-    ];
-    args.extend(refspecs.iter().map(String::as_str));
-    git.remote(cache, &remote, &args).map_err(unreachable)?;
-    // The tips are what was fetched, not what `ls-remote` advertised a moment
-    // earlier: the objects of a fetched tip are certainly in the cache.
-    for branch in matched {
-        let tip = git.text(
-            Some(cache),
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("refs/feed/heads/{branch}^{{commit}}"),
-            ],
-        )?;
-        tips.insert(branch, tip);
-    }
-    Ok(tips)
-}
 
 /// A commit a ref update made reachable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -712,18 +820,10 @@ struct PlannedUpdate {
     forced: bool,
 }
 
-fn commit_exists(git: &GitRunner, cache: &Path, sha: &str) -> bool {
-    git.ok(
-        Some(cache),
-        &["cat-file", "-e", &format!("{sha}^{{commit}}")],
-    )
-}
-
 /// The commits `new` makes reachable beyond every recorded tip, oldest first,
 /// and whether the update is a non-fast-forward.
 fn plan_ref_update(
-    git: &GitRunner,
-    cache: &Path,
+    reader: &MirrorReader,
     old: Option<&str>,
     new: Option<&str>,
     boundaries: &[String],
@@ -734,11 +834,11 @@ fn plan_ref_update(
             forced: false,
         });
     };
+    // Not forced when the old tip is unknown: without it nothing can be
+    // compared (`contains` answers unknown).
     let forced = match old {
-        Some(old) if commit_exists(git, cache, old) => {
-            !git.ok(Some(cache), &["merge-base", "--is-ancestor", old, new])
-        }
-        _ => false,
+        Some(old) => reader.contains(new, old)? == Some(false),
+        None => false,
     };
     // Records separated by RS (0x1e), fields by US (0x1f).
     let mut args: Vec<String> = vec![
@@ -748,15 +848,14 @@ fn plan_ref_update(
         "--format=%H%x1f%P%x1f%s%x1e".into(),
         new.to_string(),
     ];
-    let present: Vec<&String> =
-        boundaries.iter().filter(|tip| commit_exists(git, cache, tip)).collect();
+    let present: Vec<&String> = boundaries.iter().filter(|tip| reader.has_commit(tip)).collect();
     if !present.is_empty() {
         args.push("--not".into());
         args.extend(present.into_iter().cloned());
     }
     args.push("--".into());
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = String::from_utf8(git.bytes(Some(cache), &refs)?)?;
+    let output = String::from_utf8(reader.bytes(&refs)?)?;
     let commits = output
         .split('\x1e')
         .map(str::trim)
@@ -794,25 +893,21 @@ pub enum PathChange {
 }
 
 fn changed_paths(
-    git: &GitRunner,
-    cache: &Path,
+    reader: &MirrorReader,
     commit: &CommitInfo,
 ) -> anyhow::Result<Vec<(PathChange, String)>> {
     // `-z` keeps paths verbatim; `--root` diffs a root commit against nothing.
     // https://git-scm.com/docs/git-diff-tree
-    let output = git.bytes(
-        Some(cache),
-        &[
-            "diff-tree",
-            "--no-commit-id",
-            "--no-renames",
-            "-r",
-            "-z",
-            "--name-status",
-            "--root",
-            &commit.sha,
-        ],
-    )?;
+    let output = reader.bytes(&[
+        "diff-tree",
+        "--no-commit-id",
+        "--no-renames",
+        "-r",
+        "-z",
+        "--name-status",
+        "--root",
+        &commit.sha,
+    ])?;
     let mut fields = output.split(|byte| *byte == 0).filter(|field| !field.is_empty());
     let mut changes = Vec::new();
     while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
@@ -837,8 +932,7 @@ pub enum Revision {
 }
 
 fn read_blob(
-    git: &GitRunner,
-    cache: &Path,
+    reader: &MirrorReader,
     commit: &CommitInfo,
     revision: Revision,
     path: &str,
@@ -850,10 +944,7 @@ fn read_blob(
             None => return Ok(String::new()),
         },
     };
-    Ok(
-        String::from_utf8_lossy(&git.bytes(Some(cache), &["cat-file", "blob", &object])?)
-            .into_owned(),
-    )
+    Ok(String::from_utf8_lossy(&reader.bytes(&["cat-file", "blob", &object])?).into_owned())
 }
 
 // ---------------------------------------------------------------------------

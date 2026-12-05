@@ -45,9 +45,10 @@ use std::sync::Arc;
 
 use ah_process_output::ReliableOutput as _;
 use ah_rest_server::subset_operations::AhSubsetOperations;
-use ah_session_subset::{
-    ExecutorPlacement, InstancePhase, PreparationPath, SessionSubsetStore, SubsetOperations,
-};
+// Only the Linux crash-reclaim test reads instance phases.
+#[cfg(target_os = "linux")]
+use ah_session_subset::InstancePhase;
+use ah_session_subset::{ExecutorPlacement, PreparationPath, SessionSubsetStore, SubsetOperations};
 use common::*;
 
 const TENANT: &str = "org-wa3b";
@@ -179,6 +180,10 @@ fn store(base: &Path, ops: AhSubsetOperations) -> SessionSubsetStore {
 /// `provider`, each instance's branch is listed while it lives and gone
 /// after `end_session` plus `cleanup`, the baseline is unchanged, the
 /// parking time is recorded, and the baseline's snapshot is released.
+///
+/// Linux only: the copy-on-write providers it drives (ZFS, Btrfs,
+/// AgentHarborFS over FUSE) have Linux cells only.
+#[cfg(target_os = "linux")]
 fn two_subsets_through_ah(
     env: &Env,
     fixture_root: &Path,
@@ -246,6 +251,24 @@ fn two_subsets_through_ah(
     );
 }
 
+/// `store.prepare(request)`, or a panic carrying the whole error, which is
+/// first written to the case's own log: a later step of a test session can
+/// replace the JUnit report the runner keeps, and the log file stays.
+fn prepared(
+    store: &SessionSubsetStore,
+    request: &ah_session_subset::SessionSubsetRequest<'_>,
+    log: &mut TestLog,
+) -> ah_session_subset::PublishedSessionSubset {
+    match store.prepare(request) {
+        Ok(view) => view,
+        Err(error) => {
+            let message = format!("prepare {} failed: {error}", request.session_id);
+            log.line(&message);
+            panic!("{message} (test log: {})", log.path.display());
+        }
+    }
+}
+
 /// `e2e_wa3b_two_subsets_on_agentharborfs_interpose_*`: two instances of
 /// one baseline under interpose. The host sees only the baseline (an
 /// interpose branch is visible to processes bound to it), so each instance
@@ -271,22 +294,16 @@ fn two_interpose_subsets(env: &Env, fs_snapshots: &str) {
         "{baseline:?}"
     );
     let before = tree_checksum(&ws.root);
-    let first = store
-        .prepare(&request(
-            "s1",
-            "b1",
-            &["app", "lib"],
-            ExecutorPlacement::Developer,
-        ))
-        .unwrap();
-    let second = store
-        .prepare(&request(
-            "s2",
-            "b1",
-            &["tools"],
-            ExecutorPlacement::Developer,
-        ))
-        .unwrap();
+    let first = prepared(
+        &store,
+        &request("s1", "b1", &["app", "lib"], ExecutorPlacement::Developer),
+        &mut log,
+    );
+    let second = prepared(
+        &store,
+        &request("s2", "b1", &["tools"], ExecutorPlacement::Developer),
+        &mut log,
+    );
     for view in [&first, &second] {
         assert_eq!(
             *view.preparation_path(),
@@ -632,8 +649,11 @@ fn e2e_wa3b_a_crash_after_branch_creation_is_reclaimed() {
 
 /// The fallback materializer: `git clone` of each selected repository's
 /// upstream at its commit.
+/// Linux only, as the fallback tests that use it.
+#[cfg(target_os = "linux")]
 struct CloneMaterializer(std::collections::BTreeMap<String, PathBuf>);
 
+#[cfg(target_os = "linux")]
 impl ah_session_subset::ClosureMaterializer for CloneMaterializer {
     fn materialize(
         &self,
@@ -651,4 +671,174 @@ impl ah_session_subset::ClosureMaterializer for CloneMaterializer {
         }
         Ok(())
     }
+}
+
+/// The AgentHarborFS kernel-transport mount an instance lives in, and its
+/// branch directory: `<mount>/branches/<id>/<rel>` gives `<mount>` and
+/// `<mount>/branches/<id>`.
+#[cfg(target_os = "linux")]
+fn fuse_mount_of(root: &Path) -> (PathBuf, PathBuf) {
+    let components: Vec<_> = root.components().collect();
+    let index = components
+        .iter()
+        .rposition(|c| matches!(c, std::path::Component::Normal(n) if *n == "branches"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the instance {} is not a branch directory of an AgentHarborFS mount",
+                root.display()
+            )
+        });
+    let mount: PathBuf = components[..index].iter().collect();
+    let branch: PathBuf = components[..index + 2].iter().collect();
+    (mount, branch)
+}
+
+/// Linux, FUSE, `enforced` placement, through `launch_first_command`: the
+/// session reads and writes its own root, and cannot list or open another
+/// branch (a sibling instance's), `snapshots/`, the mount's
+/// `.agentharborfs/` or its own branch's `.agentharborfs/control` (F2,
+/// `specs/Workspace-Repositories.md` § "What a narrowed selection
+/// guarantees"). The negative control: under `focus` placement only the
+/// parking directory is hidden, so the same session reaches `branches/`.
+#[cfg(target_os = "linux")]
+#[test]
+fn e2e_wa3b_hosted_agentharborfs_subset_reaches_no_other_copy() {
+    let mut log = TestLog::new("e2e_wa3b_hosted_agentharborfs_subset_reaches_no_other_copy");
+    require_sandbox(&mut log);
+    let env = Env::test_daemon();
+    let fixtures = ah_cli::test_config::get_preferred_test_filesystem_root()
+        .unwrap_or_else(std::env::temp_dir);
+    let base = tempfile::Builder::new().prefix("wa3b-hosted-").tempdir_in(fixtures).unwrap();
+    let ws = Workspace::create(
+        base.path(),
+        &base.path().join("cache"),
+        &["app", "lib"],
+        Layout::Alternates,
+    );
+    let state = tempfile::TempDir::new().unwrap();
+    let store = store(state.path(), env.ops(Some("agentharborfs-fuse")));
+    store.publish_baseline("b1", &ws.descriptor(TENANT), &ws.root).unwrap();
+    let hosted = store
+        .prepare(&request(
+            "hosted",
+            "b1",
+            &["app"],
+            ExecutorPlacement::Hosted,
+        ))
+        .unwrap();
+    let sibling = store
+        .prepare(&request(
+            "sibling",
+            "b1",
+            &["lib"],
+            ExecutorPlacement::Developer,
+        ))
+        .unwrap();
+    let focus = store
+        .prepare(&request(
+            "focus",
+            "b1",
+            &["app"],
+            ExecutorPlacement::Developer,
+        ))
+        .unwrap();
+    assert_eq!(
+        *hosted.preparation_path(),
+        PreparationPath::Clone {
+            provider: "agentharborfs".into()
+        }
+    );
+    let root = hosted.session_root().to_path_buf();
+    let (mount, own_branch) = fuse_mount_of(&root);
+    let sibling_root = sibling.session_root().display().to_string();
+    log.line(format!(
+        "mount {} own {} sibling {sibling_root}",
+        mount.display(),
+        own_branch.display()
+    ));
+    let probes = |root: &Path| {
+        format!(
+            r#"{PROBE_HELPERS}
+echo own > {root}/app/own.txt && probe own_write {root}/app/own.txt
+probe own_read {root}/app/src.txt
+probe_dir branches {mount}/branches
+probe sibling {sibling_root}/lib/src.txt
+probe_dir sibling_dir {sibling_root}
+probe_dir snapshots {mount}/snapshots
+probe_dir control_plane {mount}/.agentharborfs
+probe own_control {own}/.agentharborfs/control
+probe_dir parked {root}/.ah-parked
+"#,
+            root = root.display(),
+            mount = mount.display(),
+            own = own_branch.display(),
+        )
+    };
+    let out = run_in_view(&hosted, &probes(&root));
+    log.line(&out);
+    for name in ["own_write", "own_read"] {
+        assert!(readable(&out, name), "{name} is reachable: {out}");
+    }
+    for name in [
+        "branches",
+        "sibling",
+        "sibling_dir",
+        "snapshots",
+        "control_plane",
+        "own_control",
+        "parked",
+    ] {
+        assert!(
+            denied(&out, name),
+            "{name} is hidden from the hosted session: {out}"
+        );
+    }
+
+    // Negative control: focus placement hides only the parking directory.
+    let focus_root = focus.session_root().to_path_buf();
+    let out = run_in_view(&focus, &probes(&focus_root));
+    log.line(&out);
+    assert!(denied(&out, "parked"), "{out}");
+    assert!(
+        readable(&out, "branches"),
+        "focus placement does not hide branches/: {out}"
+    );
+
+    for view in [&hosted, &sibling, &focus] {
+        store.end_session(&view.record().id).unwrap();
+    }
+    store.cleanup(&["b1".to_string()]).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn readable(stdout: &str, name: &str) -> bool {
+    stdout.lines().any(|line| line.starts_with(&format!("READABLE:{name}:")))
+}
+
+#[cfg(target_os = "linux")]
+fn denied(stdout: &str, name: &str) -> bool {
+    stdout.lines().any(|line| line == format!("DENIED:{name}"))
+}
+
+/// macOS AgentHarborFS FSKit: the same scenario through the FSKit transport
+/// (FSKit is enabled on the macOS hosts; no seam is set). The instances are
+/// clones by `agentharborfs`, and each instance's `branch_path` is a branch
+/// directory of the FSKit mount.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_wa3b_two_subsets_on_agentharborfs_fskit_macos() {
+    let env = Env {
+        profile: tempfile::TempDir::new().unwrap(),
+        daemon_socket: None,
+        interpose: None,
+        extra: Vec::new(),
+    };
+    let fixtures = tempfile::Builder::new().prefix("wa3b-fskit-").tempdir().unwrap();
+    two_subsets_through_ah(
+        &env,
+        fixtures.path(),
+        "agentharborfs-fskit",
+        "agentharborfs",
+        |_| {},
+    );
 }

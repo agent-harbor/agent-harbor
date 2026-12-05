@@ -41,7 +41,7 @@ the capturing developer's home paths and the full text of their personal
 `~/.claude/CLAUDE.md`; see
 [`issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org`](../../issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org).
 
-Three things enforce this, and all three are needed:
+Four things enforce this, and all four are needed:
 
 1. **The workspace is rooted outside `$HOME`.** On Linux
    `scripts/run-test-suite.sh` roots `AH_TEST_TMPDIR` at
@@ -53,7 +53,13 @@ Three things enforce this, and all three are needed:
    unaffected — they write no committed artifact, and
    `scripts/cleanup-test-processes.sh` finds their strays by matching
    `/.aht-<hash>/run-` in process arguments.
-2. **The recorder refuses a leaking capture.**
+2. **The agent's home and environment are synthetic.** The agreement harness
+   gives the agent its own `HOME`, `AH_HOME`, `XDG_*_HOME` and `TMPDIR` under
+   the run directory, and an environment built from an allowlist (the mock
+   provider's endpoint and credentials, `PATH`, the locale) rather than the
+   capturing shell's environment minus known secrets. Nothing the agent reads
+   by an absolute path or an inherited variable is then the developer's.
+3. **The recorder refuses a leaking capture.**
    `llm_api_proxy::request_recorder` scans every body on its way to a committed
    artifact — `extract_from_log` writing a corpus `request.json`, and
    `project_corpus` / `project_change_points` canonicalizing one into
@@ -61,7 +67,7 @@ Three things enforce this, and all three are needed:
    than scrubs: a silently truncated fixture still canonicalizes to a plausible
    `tools.json`, so the capture would be trusted while the recorded wire shape
    no longer matched what the agent sent.
-3. **A test scans the committed corpus.**
+4. **A test scans the committed corpus.**
    `committed_corpus_carries_no_personal_content`
    (`crates/llm-api-proxy/tests/agent_request_fixtures.rs`) fails on any
    committed `request.json` carrying an absolute home path or a quoted
@@ -69,7 +75,11 @@ Three things enforce this, and all three are needed:
    the leak.
 
 If a capture is refused, **re-run it somewhere the agent cannot reach your
-files** — do not edit the fixture by hand. A hand-edited fixture is no longer a
+files** — do not edit the fixture by hand. A refused capture's raw output (the
+run log `target/agent-archive-capture/<agent>-<version>.log` and the run's
+`*.requests.jsonl` under `target/test-logs/`) holds the same content the recorder
+refused, so `just capture-agent-archive` deletes it before it reports the
+refusal. A hand-edited fixture is no longer a
 recording of what the agent sent, which is the only thing the corpus is for.
 
 ## What `record-agent-archive` actually does
@@ -119,7 +129,7 @@ What the recipe does, per version:
    the exact build.
 2. Runs the pre-built agreement test binary with `AH_<AGENT>_BINARY` pointed at
    it, under `scripts/run-test-suite.sh` (the per-worktree tmux socket and the
-   cgroup cap apply, and the capture marks itself so the agent workspace is
+   RunQuota lease apply, and the capture marks itself so the agent workspace is
    rooted outside `$HOME` — see "Where a capture must run").
    The agreement run's full output is kept at
    `target/agent-archive-capture/<agent>-<version>.log`.
@@ -220,7 +230,7 @@ just test-rust-package-focused acp-client-runs-scenario \
 
 (Through `just`, not bare `cargo nextest`: a nextest setup script hard-fails
 any run that did not come through `scripts/run-test-suite.sh`, which is what
-sets the per-worktree tmux socket and the cgroup memory cap.)
+sets the per-worktree tmux socket and takes the run's RunQuota lease.)
 
 `just agent-matrix-env` realizes every in-window opencode version from the
 `.#agentVersionMatrix` passthru (`opencodeVersions`) — equivalently the

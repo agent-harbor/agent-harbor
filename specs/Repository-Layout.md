@@ -167,7 +167,7 @@ agent-harbor/
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
 ├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup, claude-code-setup # Cloud-agent provider helper scripts
-├─ common-pre-setup, common-setup-env, common-agent-instructions, common-materialize-extras, common-post-setup # Shared helpers they source
+├─ common-pre-setup, common-setup-env, common-agent-instructions, common-materialize-extensions, common-post-setup # Shared helpers they source
 └─ README.md, AGENTS.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
@@ -628,7 +628,7 @@ The following helper scripts remain at the repository root for backwards compati
 - `open-hands-setup`
 - `claude-code-setup` (+ `claude-code-session-start`, its SessionStart hook; see [docs/Claude-Code-Cloud-Setup.md](../docs/Claude-Code-Cloud-Setup.md))
 
-They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-agent-instructions`, `common-materialize-extras`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
+They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-agent-instructions`, `common-materialize-extensions`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
 
 ### Legacy Ruby
 

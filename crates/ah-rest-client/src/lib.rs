@@ -18,9 +18,11 @@ pub mod auth;
 pub mod client;
 pub mod error;
 pub mod event_stream;
+pub mod herd;
 pub mod network_config;
 pub mod sse;
 pub mod team;
+pub mod test_isolation;
 pub mod trust;
 
 pub use auth::*;

@@ -1,0 +1,138 @@
+#+TITLE: Applying another workspace template keeps the old template's question automation, roles, schedules and triggers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ c20527c5ac
+  :area: crates/ah-workspace-template/src/lib.rs, crates/ah-org-context/src/lib.rs, specs/Workspace-Templates.md, specs/CLI/workspace.md
+  :kind: design
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the workspaces-and-execution-profiles cluster, batch d047), checked 2026-11-30
+  :END:
+
+* Observed
+
+  =specs/Workspace-Templates.md= § "Materialization Details", at
+  =c20527c5ac=:
+
+  - "Merge semantics": "Template-managed keys are set to their resolved
+    values on every run ...; every other key, comment and `[[org.roles]]`
+    entry in the file is untouched."
+  - "Keys written": =question_automation.mode= comes from "the
+    `question_automation_mode` option of a `zero-human` template (default
+    `oracle-consensus`)". =workspace_template.connectors= is "the union of
+    every `--with` connector requested so far".
+
+  The planner in =crates/ah-workspace-template/src/lib.rs= matches this.
+  =ChangeKind= has =Add=, =Update= and =Unchanged= and no removal. It plans
+  only the applied template's keys, and it writes =question_automation.mode=
+  only =if resolved.autonomy_mode == AutonomyMode::ZeroHuman=.
+
+  Applying a =department-owner= template (for example
+  =solo-full-company=) to a workspace that =zero-human-company= set up
+  therefore keeps the old template's settings under the new template's
+  name: =question_automation.mode = "oracle-consensus"=,
+  =extensions.<zero-human template>.*=, its =[[org.roles]]= entries and
+  spend envelopes, and its =schedules.<id>= / =triggers.<id>= with
+  =enabled = true=. The organization loader rejects a mode other than
+  =oracle-consensus= only for a zero-human workspace
+  (=crates/ah-org-context/src/lib.rs=: =if zero_human && question_automation
+  != Qam::OracleConsensus=). For any other workspace it uses the mode the
+  file states. =specs/Agent-Question-Automation.md= says that under
+  =oracle-consensus= "The human Inbox is never used". So the operator who
+  chose a department-owner model still has questions answered without a
+  human. The dry run shows nothing of this, because the plan has no
+  removal to show.
+
+  Reach: switching templates is an unusual path, by the CLI (=ah workspace
+  init --template=) or by the WebUI picker through =POST
+  /api/v1/workspaces/{id}/template=, which shares the planner. When it is
+  taken, the old template's autonomy keeps running.
+
+* Expected
+
+  =specs/Workspace-Templates.md= § "Materialization Details", "Replacing a
+  template" (added in the same change as this record): applying a template
+  other than the one =workspace_template.name= records is refused unless
+  the caller asks for a replacement (=--replace=). A replacement marks
+  =remove= every key, role, spend envelope, escalation category, schedule
+  and trigger that the recorded template manages and the new one does not,
+  =question_automation.mode= and =extensions.<old>.*= included. Connectors
+  requested with =--with= stay. =specs/CLI/workspace.md= § "ah workspace
+  init" gains =--replace= and the =remove= mark. The REST request has no
+  =replace= field, so server-side apply refuses a replacement.
+
+* Evidence
+
+  Demonstrated by a search over the documents and the code at agent-harbor
+  =c20527c5ac= (branch =agents=). Nothing was built or run.
+
+  #+begin_example
+  $ git grep -n -e "every other key, comment and" -e "the union of every" -e "option of a \`zero-human\` template" c20527c5ac -- specs/Workspace-Templates.md
+  c20527c5ac:specs/Workspace-Templates.md:625:  | `workspace_template.connectors`                      | the union of every `--with` connector requested so far
+  c20527c5ac:specs/Workspace-Templates.md:632:  | `question_automation.mode`                           | the `question_automation_mode` option of a `zero-human` template (default `oracle-consensus`)
+  c20527c5ac:specs/Workspace-Templates.md:641:  happens); every other key, comment and `[[org.roles]]` entry in the file is
+  $ git grep -n -A10 "^pub enum ChangeKind" c20527c5ac -- crates/ah-workspace-template/src/lib.rs
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs:278:pub enum ChangeKind {
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-279-    /// The key is not set yet.
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-280-    Add,
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-281-    /// The key is set to a different value.
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-282-    Update,
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-283-    /// The key already has the planned value.
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-284-    Unchanged,
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs-285-}
+  $ git grep -n -e "if resolved.autonomy_mode == AutonomyMode::ZeroHuman" -e "Additive across runs" c20527c5ac -- crates/ah-workspace-template/src/lib.rs
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs:931:    if resolved.autonomy_mode == AutonomyMode::ZeroHuman {
+  c20527c5ac:crates/ah-workspace-template/src/lib.rs:955:        // Additive across runs: asking for another connector later keeps the
+  $ git grep -n -e "None if zero_human => Qam::OracleConsensus" -e "if zero_human && question_automation != Qam::OracleConsensus" c20527c5ac -- crates/ah-org-context/src/lib.rs
+  c20527c5ac:crates/ah-org-context/src/lib.rs:1593:                None if zero_human => Qam::OracleConsensus,
+  c20527c5ac:crates/ah-org-context/src/lib.rs:1602:        if zero_human && question_automation != Qam::OracleConsensus {
+  #+end_example
+
+  (The table rows of the first command are cut at their second column.)
+
+  An independent reader (a fresh sub-agent that saw only the claim and the
+  documents) upheld the claim as written, kind =design=, severity medium.
+  It traced the planner and the loader, and found no test that applies
+  template A and then template B. The existing tests cover idempotent
+  re-apply and symlink races. It did not check that leftover schedules and
+  triggers actually fire after a switch.
+
+  Searched =issues/= at =c20527c5ac= (live records, and the names of the
+  544 records deleted from it) for =template=, =switch=, =replace=,
+  =question_automation= and =zero-human=. Related, not the same:
+  =2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org=.
+
+* Suggested direction
+
+  Add a =Remove= change kind. When =workspace_template.name= names another
+  template, refuse unless replacement was asked for. Otherwise also plan
+  the recorded template from its manifest and stored options, and remove
+  what it manages that the new plan does not set.
+
+* Related
+
+  - [[file:../specs/Workspace-Templates.md][Workspace-Templates.md]] § "Materialization Details".
+  - [[file:../specs/CLI/workspace.md][CLI/workspace.md]] § "ah workspace init".
+  - [[file:2026-11-30-oracle-consensus-answers-through-a-coordinator-oracle-fm-areq22-replaced-and-a-single-manager-answers-under-its-label.org]]
+
+* Confirmation
+
+  The design gap is demonstrated by the search under =* Evidence=. The
+  regression test belongs in =crates/ah-workspace-template= (its unit
+  tests drive =plan_workspace_template= and the materializer on a
+  temporary workspace). Apply =zero-human-company=, then plan
+  =solo-full-company= on the same root.
+  - Assertion 1: without replacement the plan is refused and names both
+    templates.
+  - Assertion 2: with replacement the plan marks =question_automation.mode=,
+    =extensions.zero-human-company.enabled=, and every role id, schedule
+    and trigger that =zero-human-company= alone declares, =remove=. After writing, the file has
+    none of them, and =OrgContext::from_config= reports the =manager=
+    question-automation mode.
+  - Control: re-applying =zero-human-company= to its own workspace plans no
+    =remove=. A connector added with =--with= survives the replacement.
+  All platforms. No test was written in this change: this host has no
+  Rust toolchain, and the repository's dev shell cannot start here
+  without the =reprobuild-llm-agent-packages= sibling checkout.

@@ -216,6 +216,7 @@ async fn show_config(
 ) -> Result<()> {
     let (_, result) = resolve_here(repo, config_file)?;
     warn_about_undeclared_status_bar_widgets(&result);
+    warn_about_retired_extras_keys(&result.paths);
     let resolved = ResolvedView {
         json: &result.resolved_json,
         provenance: &result.provenance,
@@ -270,7 +271,7 @@ fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult
     } else {
         Vec::new()
     };
-    let store = crate::extras_resolve::resolution_store_over(result, roots);
+    let store = crate::extensions_resolve::resolution_store_over(result, roots);
     let declared = ah_extensions::status_bar_widgets::contributed_status_bar_widgets(
         &store,
         &result.resolved_json,
@@ -282,14 +283,93 @@ fn warn_about_undeclared_status_bar_widgets(result: &crate::config::ConfigResult
     }
 }
 
+/// Warn, on standard error, of every entry (`[[review_agents]]`,
+/// `[roles.<role>]`, `[execution-profiles.<name>]`) in a configuration file
+/// that still names its Extension set with the retired `extras` key. It is a warning, not a fault: the loader
+/// reads the key as `extensions`
+/// (`ah_config_types::extensions::rename_retired_extras_keys`), so the
+/// entries keep their Extensions; the warning names the file and the key and
+/// says what to rename it to. An entry that sets both keys is a fault the
+/// loader reports instead.
+fn warn_about_retired_extras_keys(paths: &config_core::paths::Paths) {
+    for message in retired_extras_key_warnings(paths) {
+        eprintln!("{message}");
+    }
+}
+
+/// The warnings [`warn_about_retired_extras_keys`] prints, one per retired key,
+/// in file order (system, user, repository, repository-user, `--config`).
+fn retired_extras_key_warnings(paths: &config_core::paths::Paths) -> Vec<String> {
+    let files = [Some(&paths.system), Some(&paths.user)]
+        .into_iter()
+        .chain([
+            paths.repo.as_ref(),
+            paths.repo_user.as_ref(),
+            paths.cli_config.as_ref(),
+        ])
+        .flatten();
+    let mut warnings = Vec::new();
+    for file in files {
+        // Absent, unreadable or not TOML: the loader reports the last two.
+        let Ok(content) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let Ok(json) = toml::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+        for retired in ah_config_types::extensions::retired_extras_keys(&json)
+            .into_iter()
+            .filter(|retired| !retired.conflicts)
+        {
+            warnings.push(format!(
+                "warning: {}: {} is the retired name of this Extension set; it is read as \
+                 {}, so rename it to that",
+                file.display(),
+                retired.key,
+                retired.replacement
+            ));
+        }
+    }
+    warnings
+}
+
 /// The two parts of a resolution `ah config show` and `ah config get` read.
 struct ResolvedView<'a> {
     json: &'a serde_json::Value,
     provenance: &'a config_core::provenance::Provenance,
 }
 
+/// The value the policy floor leaves for `key` when it is a security-critical
+/// key some scope sets, as `ah config --explain` prints it; `None` for any other
+/// key, and for a security-critical key no scope sets or the floor refuses.
+fn floored_value(key: &str, provenance: &config_core::provenance::Provenance) -> Option<String> {
+    let security_key = ah_config_types::policy_floor::SecurityCriticalKey::from_dotted(key)?;
+    if security_key.dotted().contains('*') {
+        return None;
+    }
+    let report = crate::security_floor::evaluate(
+        provenance,
+        ah_config_types::policy_floor::SessionPolicy::from_env(),
+    );
+    crate::security_floor::explain_rows(&report)
+        .into_iter()
+        .find(|row| row.key == security_key.dotted())
+        .and_then(|row| row.effective)
+}
+
 async fn get_config_value(key: &str, repo: Option<&str>, config_file: Option<&str>) -> Result<()> {
     let (_, resolved) = resolve_here(repo, config_file)?;
+
+    // A security-critical key's value is the one the monotonic policy floor
+    // leaves, not the layered merge (`specs/Configuration.md` § Monotonic
+    // evaluation: "The constrained value reaches the consumers"): a repository
+    // may not relax it below a stricter scope above it. The desktop app reads
+    // `intents.from-links.session-popup` through this command. A key no scope
+    // sets keeps the answer below (not found, or its merged default).
+    if let Some(effective) = floored_value(key, &resolved.provenance) {
+        println!("{}", effective);
+        return Ok(());
+    }
 
     if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
         println!("{}", value);
@@ -554,12 +634,36 @@ pub async fn explain(
     }
     let mut out = String::new();
     if let Some(key) = key {
-        out.push_str(&render_key_explain(
-            key,
-            &resolved.provenance,
-            &resolved.conflicts,
-            &|scope| layer_origin(&resolved, scope),
-        ));
+        let generic =
+            render_key_explain(key, &resolved.provenance, &resolved.conflicts, &|scope| {
+                layer_origin(&resolved, scope)
+            });
+        // `[agent-config]` (SAC-M1) merges whole items, accumulates lists and
+        // gates repository values on consent, so the per-leaf history above
+        // cannot say which layer's command or rule is in effect; the
+        // section's own resolution can.
+        let agent_config = if key == "agent-config" || key.starts_with("agent-config.") {
+            let db = ah_local_db::Database::open_daemon_default().await.ok();
+            crate::agent_config_consent::resolve_with_store(
+                resolved.effective.layers(),
+                SessionPolicy::from_env(),
+                db.as_ref(),
+            )
+            .await
+            .explain(key)
+        } else {
+            None
+        };
+        match agent_config {
+            Some(text) => {
+                out.push_str(&text);
+                if !generic.starts_with("Configuration key '") {
+                    out.push('\n');
+                    out.push_str(&generic);
+                }
+            }
+            None => out.push_str(&generic),
+        }
         out.push('\n');
     }
     out.push_str(&render_configuration_sources(&resolved));
@@ -1082,6 +1186,19 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
             discovered.as_deref(),
         )
     );
+    // `[agent-config]` (SAC-M1): its security-critical values merge and are
+    // consent-gated by the section's own resolver, from the store the
+    // `[branch]` hooks above use, so its block reports that resolution.
+    let agent_config = crate::agent_config_consent::resolve_with_store(
+        resolved.effective.layers(),
+        session,
+        db.as_ref(),
+    )
+    .await;
+    print!(
+        "{}",
+        crate::agent_config_consent::render_explain_security(&agent_config, db.is_some())
+    );
     Ok(())
 }
 
@@ -1450,6 +1567,57 @@ fn format_scope(scope: config_core::Scope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ah config` names each file and retired role key, and what to rename it
+    /// to; an entry that sets both keys is the loader's fault, not a warning,
+    /// and a file without the key (or absent) says nothing.
+    #[test]
+    fn retired_extras_key_warnings_name_the_file_and_the_key() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let user = temp.path().join("config.toml");
+        let repo = temp.path().join("repo.toml");
+        std::fs::write(
+            &user,
+            "[roles.reviewer]\nextras = [\"spec-review\"]\n\n[roles.planning]\nwith = [\"p\"]\n\n\
+             [execution-profiles.web]\nextras = { with = [\"figma\"] }\n",
+        )
+        .expect("write user");
+        std::fs::write(
+            &repo,
+            "[[review_agents]]\nname = \"ok\"\nextensions = [\"a\"]\n\n\
+             [[review_agents]]\nname = \"old\"\nextras = [\"b\"]\n\n\
+             [[review_agents]]\nname = \"both\"\nextras = [\"c\"]\nextensions = [\"d\"]\n",
+        )
+        .expect("write repo");
+        let paths = paths::Paths {
+            system: temp.path().join("absent.toml"),
+            user: user.clone(),
+            repo: Some(repo.clone()),
+            repo_user: None,
+            cli_config: None,
+        };
+        assert_eq!(
+            retired_extras_key_warnings(&paths),
+            vec![
+                format!(
+                    "warning: {}: roles.reviewer.extras is the retired name of this Extension \
+                     set; it is read as roles.reviewer.extensions, so rename it to that",
+                    user.display()
+                ),
+                format!(
+                    "warning: {}: execution-profiles.web.extras is the retired name of this \
+                     Extension set; it is read as execution-profiles.web.extensions, so rename it \
+                     to that",
+                    user.display()
+                ),
+                format!(
+                    "warning: {}: review_agents.1.extras is the retired name of this Extension \
+                     set; it is read as review_agents.1.extensions, so rename it to that",
+                    repo.display()
+                ),
+            ]
+        );
+    }
 
     struct EnvGuard {
         key: &'static str,

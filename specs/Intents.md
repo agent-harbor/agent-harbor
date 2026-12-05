@@ -199,6 +199,10 @@ in the relay notice's place for 10 seconds, and opens nothing.
   answered in 60 seconds is cancelled. While one confirmation from `os` is
   open, a further intent from `os` is refused and logged, so a page cannot
   stack dialogs. There is no "always allow" for `os` ([D2](#decisions)).
+  With no surface to show it in (no viewer, no app), `ah open` asks on its own
+  terminal under the same rules, and `ah-url-handler`, which has none, refuses
+  with a notification (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ5](Handling-AH-URL-Scheme.md#aul-areq5-a-confirmation-with-no-surface-to-show-it-in-asks-on-ah-opens-terminal-or-refuses)).
 - **Refusing.** A refused intent runs nothing. The sender is told why when it
   can be told (an Extension gets a result code), and the refusal is logged
   with the origin, the form and the reason. A user-visible refusal from `os`
@@ -371,7 +375,34 @@ must ask first.
   ([Session-Viewer-Status-Bar.md § Popups](Session-Viewer-Status-Bar.md#popups))
   in the session viewer that shows the session; with none, opens the session's
   task page in the app with the matching panel of the WebUI parity design
-  (WPAR-AREQ1 to WPAR-AREQ4).
+  (WPAR-AREQ1 to WPAR-AREQ4). The task page's `?panel=` parameter names
+  `cost`, `context` or `account`. The WebUI has no `version` popup, so a
+  `version` link with no live viewer opens the task page with no popup: that
+  is this link's defined fallback, and no popup is added for it.
+- **Delivery.** A decided popup reaches the session's live viewers through the
+  daemon's viewer registry (`ah session popup <id> <popup>`, or `ah session
+switch-account <id> [--to <account>]` for Switch Account): the viewer most
+  recently focused takes it, and the answer is `delivered` or `no-viewer`.
+  `no-viewer` opens the task page with the matching `?panel=`: in the app when
+  it is installed, else in the browser on a running WebUI, else nowhere, with a
+  notification naming `ah tui` and `ah webui`; no WebUI is started for a link
+  (operator 2026-12-04,
+  [Handling-AH-URL-Scheme.md AUL-AREQ4](Handling-AH-URL-Scheme.md#aul-areq4-with-no-viewer-and-no-app-a-link-opens-in-a-running-webui-or-says-how-to-start-one)). The live
+  viewers are `ah session view` (which registers, and shows the popup or the
+  Switch Account confirmation with the account preselected). The replay
+  viewer is to register under the recording's session id; until it does, a
+  popup for a replayed session falls back to the task page. `ah session attach`
+  does not register: it is a terminal passthrough with no popup, so an intent
+  for it always falls back to the task page. A `version` intent goes to a
+  viewer like the other popups: the TUI viewers have the version popup
+  (SVSB-AREQ12). Only the WebUI has none, so a `version` link with no live
+  viewer opens the task page with no popup, as above.
+- **Native confirmation.** In the desktop app, the confirmation from `os` is a
+  native dialog whose Cancel is the default. The dialog cannot disable its
+  confirm button, so a Confirm answer within the first 500 ms is refused and
+  runs nothing; an answer after 60 s, or a dialog the platform closes at 60 s,
+  is a timeout and runs nothing. A second intent from `os` while one is open is
+  refused.
 - **Capability.** `intent.session.open-popup`, scope `sessions`: `viewed`
   (only the session the widget's viewer shows, the session the plugin was
   told in `contribution/open`) or `any` (any session of the tenant the
@@ -476,12 +507,28 @@ gains a fourth kind: `{ "kind": "intent", "url": "agent-harbor://..." }`.
   [Capabilities](#capabilities), "Whose grant"); a `hello` manifest never
   grants an intent.
 - **Dispatch.** A decided intent is handed to the surface that shows its
-  target, through the delivery paths Handling-AH-URL-Scheme.md specifies.
-  A session popup or an account switch goes to the session viewer that shows
-  the session, through the viewer registry proposed in
-  [Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)
-  (☐ proposed design, M9e); until it exists those intents are `unavailable`
-  when no Agent Harbor surface shows the session in process.
+  target. A session popup or an account switch from an Extension goes by the
+  scope its grant was decided for (authoritative, operator decision of
+  2026-11-29):
+  - `viewed`, an intent from a viewer's own widget about the session that
+    viewer shows: the server sends the decided intent back to that viewer over
+    the per-viewer plugin-frame stream it already reads (the viewer routing of
+    M9b part 1, Plugin-Framework.md § Per-viewer slot content). No new
+    connection is opened.
+  - `any`, an intent about another session of the tenant: the server sends the
+    decided intent down the reverse stream of the device that runs that session,
+    the session's origin, as it routes a prompt or a Manager decision (the daemon-channel
+    kind `viewerIntent`, [REST-Service/API.md](REST-Service/API.md), Auto-Daemonization.md
+    § "Daemon as local proxy", item 6). The origin's daemon delivers it to the live
+    viewers of that session through its viewer registry
+    ([Handling-AH-URL-Scheme.md § Intent delivery to session viewers](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed))
+    and answers `delivered` or `no-viewer`. The server answers the Extension
+    `ok` for `delivered`, and `unavailable` with the reason for `no-viewer`, for no
+    reverse stream from that origin, and for a session this server runs itself, which
+    has no origin daemon to route it through (not built). Amendment 2026-12-01 (M9h):
+    an Extension's intent opens no page itself, so the task-page fallback above applies
+    to the intent links the app opens, not to Extension intents, whose `no-viewer` is
+    `unavailable`.
 
 ## Testing strategy
 

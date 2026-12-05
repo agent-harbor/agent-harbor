@@ -380,12 +380,19 @@ release. The decision is still recorded on every conclusion
 `in_band` conclusion would publish nothing, like the ladder's.
 
 **What feeds them.** The commands come from the command-trace shim, which
-reports every command the agent spawns. Everything else comes from the
-agent's **own native session file**, which the recorder already watches
-(`AgentActivityReader`): its tool calls, the files its read-tool calls
-returned, and the human's turns. That is the only place they are visible — a
-tool call that reads a file starts no process, and a human typing is not a
-process event at all. The nine agents with a recorder session watcher (Claude
+reports every command the agent spawns it can see. Everything else comes
+from the agent's **own native session file**, which the recorder already
+watches (`AgentActivityReader`): its tool calls, the files its read-tool
+calls returned, the commands its command tool calls ran, and the human's
+turns. That is the only place most of them are visible — a tool call that
+reads a file starts no process, and a human typing is not a process event at
+all. A command tool call is also a command run for the thinking-stall
+detector, so a session that runs a command a minute and writes nothing is
+not told it ran none when the shim cannot see its commands — Claude Code on
+macOS, whose hardened-runtime binary never loads the shim
+([Agent-Anti-Halting.md § "How it is wired, and what "meaningful progress"
+means here"](Agent-Anti-Halting.md#how-it-is-wired-and-what-meaningful-progress-means-here));
+the loop detector counts the shim's reports alone. The nine agents with a recorder session watcher (Claude
 Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI,
 AntiGravity — ACP sessions among them, because the watcher reads the agent's
 file whatever transport drives it) are covered in full; for any other agent
@@ -1110,7 +1117,15 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   Before every write the own monitor records how far it is about to get
   (`monitor-delivered`), so the note never delivers those events again, and in
   the same write transaction reads the note's position: an event the note has
-  already delivered is not written, with or without `--since`.
+  already delivered is not written, with or without `--since`. The proxy's
+  re-arm of an ended watch resumes the session's own monitor this way, with
+  `--since <the last event the monitor delivered>`
+  (§ "Keeping the monitor armed: proxy re-arm after expiry"), and the launch's
+  allow rule admits the bound command with that argument appended
+  (§ "Launching the agent for it").
+  A `--since` id beyond the last id the queue has assigned is refused with
+  `cursor_ahead`, never answered with an empty stream
+  (§ "The session's AHR is the queue's durable log").
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
@@ -1288,7 +1303,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.332. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -1387,15 +1402,24 @@ session with two additions, and nothing broader:
 
 - `--session-id <uuid>`, a fresh id the launcher mints and puts in the spec, so
   the proxy knows the session's own conversation before its first request.
-- One allow rule, `Bash(<the bound command>)`, passed for the agent process
+- One allow rule, `Bash(<the bound command>:*)`, passed for the agent process
   only, through `--settings`, and never written into a settings file. Claude
   Code checks a `Monitor` command against its Bash permission rules, so in the
   default permission mode the synthesized call would ask, and under `--print`
-  would be denied ("This command requires approval"). The rule is an exact
-  match with no `:*` wildcard, so it admits that one command string and no
-  other. Its content is escaped as Claude Code serializes rules (`\` `\(`
-  `\)`). It travels in a settings document because the `--allowedTools` list
-  parser cuts a rule at a `)` inside its content. A `Monitor(...)` rule is not
+  would be denied ("This command requires approval"). The rule is a **prefix**
+  rule whose prefix is the whole bound command: Claude Code admits under it
+  the bound command itself, and the bound command followed by a space and
+  further arguments, which is how the proxy's re-arm resumes the stream
+  (`--since <id>`, § "Keeping the monitor armed: proxy re-arm after expiry").
+  It admits nothing broader: not another subcommand, another `ah` binary,
+  another session or database (a repeated `--session` or `--database` is
+  refused by `ah agent monitor` itself), and not a compound command, which
+  Claude Code splits and checks part by part. Any other appended argument is
+  one of `ah agent monitor`'s own options or `ah`'s global ones, and none of
+  them changes which session's queue the monitor reads. Its content is escaped
+  as Claude Code serializes rules (`\` `\(` `\)`). It travels in a settings
+  document because the `--allowedTools` list parser cuts a rule at a `)` inside
+  its content. A `Monitor(...)` rule is not
   consulted. No file holds it because neither HOME is the session's own: an
   isolated launch runs in the Agent Harbor-managed agent home that every
   isolated session of that agent shares, where a written rule would outlive the
@@ -1504,9 +1528,16 @@ finishes").
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
 
-#### ☐ Keeping the monitor armed: proxy re-arm after expiry
+#### ✓ Keeping the monitor armed: proxy re-arm after expiry
 
-Proposed (2026-10-23). The bootstrap arms the monitor once, but a watch can end
+Proposed 2026-10-23; approved by the operator 2026-11-27, except the open
+question at the end of this section (a blocking wait instead of a watch), which
+is still pending and not built. Implemented in FM2 (slice S2): `crates/llm-api-proxy/src/monitor_bootstrap.rs`
+(`consider_rearm`, `watch_history`), the bounds in
+`ah_domain_types::monitor_bootstrap::MonitorRearmBounds`, resolved by `ah agent
+start` from the two `[notifications]` keys
+([Configuration.md](Configuration.md) § "`[notifications]` Section"). The
+bootstrap arms the monitor once, but a watch can end
 while the session goes on. Claude Code's bounded `Monitor` variant
 (`tengu_breezy_crescent`, on by default) strips `persistent` and ends the watch at
 its timeout — 30 minutes at most, 10 in the `--print` runs observed — and a
@@ -1544,6 +1575,63 @@ deaf after its first half hour. So the proxy **re-arms** the same way it armed:
 
 Where the harness declares `persistent`, the bootstrap already asks for a
 session-length watch and re-arm fires only when the monitor dies.
+
+**How these rules are read** (FM2 Spec Changes record 4, approved 2026-11-29 by
+the operator, relayed by fm-mgr; built in FM2 slice S2, and the database rule in
+slice S2b), against claude-code 2.1.300's shipped bundle:
+
+- The current watch is the latest synthesized tool use in the conversation. Its
+  harness task is the one the harness's answer names
+  (`Monitor started (task <id>, …`), and the answer says whether the watch is
+  `persistent`. The bounded
+  watch's expiry notice is a monitor event naming only that task
+  (`[Monitor expired after …]`, `[Monitor timed out …]`), with no `<status>`
+  and no `<tool-use-id>`. A stop or an exit names the task's tool use and an
+  ending `<status>` (`completed`, `failed`, `killed`, `stopped`). The
+  conversation is read like the fold, as a pure function of the request, so a
+  proxy restarted mid-session sees an ended watch too, and `<n>` continues
+  from the highest re-arm the conversation holds.
+- "The monitor dies", for a `persistent` watch: its task `completed` or
+  `failed`. A task someone stopped (`killed`, `stopped`) is not re-armed.
+- As for the bootstrap, nothing is re-armed while the session's own monitor
+  is attached (a fresh heartbeat).
+- A presence record that is stale keys a re-arm once per dead monitor (its
+  last heartbeat names it). A record withdrawn at the end of a stream does
+  not: such a stream ended, and its watch's end is the harness's to notice.
+- A re-arm's 30-second presence check runs 30 seconds after it is delivered.
+  A failed one turns the stale-presence key off until the next end-of-watch
+  notice, or until a monitor of the session records presence again.
+- When the proxy cannot read the daemon database (the bootstrap spec names
+  none, it cannot be opened, or the session's presence and `monitor-delivered`
+  rows cannot be read), it cannot name the delivered position, and it re-arms
+  without `--since`: the call repeats the bound command exactly, and the new
+  monitor may deliver again what the ended one delivered. Only the end-of-watch
+  notice keys such a re-arm, since no presence record can be read, and the
+  bounds above still apply.
+
+**The re-arm's permission.** The re-arm's call is the bound command followed by
+`--since <id>`, and the launch's one allow rule is a prefix rule on the bound
+command (§ "Launching the agent for it"), so the call runs without a prompt in
+the default permission mode, under `--print`, and where managed settings
+disable bypass mode. The rule admits the bound command with further arguments
+and nothing broader. The resume position travels on the command line, as for
+any reader that restarts (§ "The command"); the monitor also skips, in the
+same write transaction as its delivery record, whatever the note has already
+delivered, so naming a position the note has passed delivers nothing twice
+(§ "Active Proxy delivery (`proxy-inject`)", "No event twice, between the note
+and the monitor"). A re-arm made without the database repeats the bound command
+exactly, which the same rule admits. Considered and rejected:
+
+- an exact allow rule and a re-arm that repeats the bound command exactly, with
+  no `--since`, the monitor taking its start position from the daemon's
+  `monitor-delivered` row instead of the command line. It keeps the rule
+  exact, but gives the session's own monitor a resume mechanism of its own,
+  where every other reader that restarts names its position with `--since`;
+- driving the agent's terminal UI to approve the call, which needs an
+  interactive UI (there is none under `--print`) and approves on the user's
+  behalf.
+
+_Approved 2026-12-01 by ZK (record 16)._
 
 **Open question — a blocking wait instead of a watch.** An alternative to
 re-arming a watch is to make each wait finite on purpose:
@@ -1745,6 +1833,37 @@ records the gap (`issues/2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-noti
 They are not covered by this rule and remain direct writers until each has a
 route of its own.
 
+### The session's AHR is the queue's durable log
+
+Every event the queue assigns an id to (an append, a replacement, a retraction)
+and every in-place refresh is also recorded in the session's `events.ahr`
+([ah-agent-record.md § `record`](ah-agent-record.md#record)) as a structured
+session event carrying the line § "Event shape" gives it, queue id,
+`correlation_id`, `retracted`, `supersedes` and `supersession` included. The AHR
+is the queue's durable log. The queue's tables in the daemon database
+(`agent_session_events`) are an index of it, which the daemon rebuilds from the
+AHR, with the recorded ids, whenever they are missing or behind it, as after a
+database restore or re-creation.
+
+- **Retention.** A session's queue keeps its events as long as the session's
+  record exists. Nothing ages an event out.
+- **Recorded before it is read.** An event becomes visible to a reader only once
+  its record is in the AHR, so a rebuilt queue holds every event any reader was
+  handed.
+- **Writer.** While the session's recording is live, the record goes through the
+  recorder's session-event path
+  ([AHR-Event-Fusion.md](AHR-Event-Fusion.md)), the live file's one writer. An
+  event published after the recording ended (a late `session.finished` about a
+  sub-session, published to a parent whose own recording is over) is appended
+  to the session's `events.ahr` by the hub's event writer, which reopens a
+  recording at its tail
+  ([ah-agent-record.md § 5.1.3](ah-agent-record.md#513-tail-hint-recordingtail)).
+- **A cursor past the tail.** A reader whose cursor (`--since`, or a stored
+  reader cursor) is beyond the last id the queue has assigned is refused with
+  `cursor_ahead` rather than served an empty stream. Because the queue is rebuilt
+  from the AHR, such a cursor comes only from another recording. The reader
+  re-reads from the start and acts on each correlation's current condition.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
@@ -1886,10 +2005,11 @@ for the same reason `AH_TENANT_ID` has no flag.
 `AH_SUPERVISOR_SESSION_ID` used to answer two questions, and for a reviewer
 they have different answers:
 
-- _who launched me?_ — the **direct parent**: the session a blocker message is
-  addressed to and the first entry of the sub-session's `parent_session_ids`.
-  For a reviewer that is its review run's node (for example the
-  `m6-supervisor.security` run), not the agent that ran `ah review`.
+- _who launched me?_ — the **direct parent**: the first entry of the
+  sub-session's `parent_session_ids`. For a reviewer that is its review run's
+  node (for example the `m6-supervisor.security` run), not the agent that ran
+  `ah review`. A blocker message goes to the direct parent unless it is such a
+  node ([Sub-Session-Reporting.md § Which launches are sub-session launches](Sub-Session-Reporting.md#which-launches-are-sub-session-launches)).
 - _whose monitor is waiting for my events?_ — the **notification recipient**:
   the outermost session with an `ah agent monitor` attached. For a reviewer
   that is the agent that ran `ah review`, carried in the launch envelope.
@@ -1900,11 +2020,11 @@ monitor reads — and the two `launched_sub_session_notifications` reviewer cell
 failed. Exporting the notification recipient under the shared name instead
 would have broken the other meaning, so the variable is split:
 
-| Variable                   | Meaning                                                                 | Set by                                                                                                                                                  | Inherited by a further launch                                                     |
-| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `AH_PARENT_SESSION_ID`     | the direct parent: blocker messages, the endpoint's message recipient   | sub-session reporting, per launch, from the resolved `parent_session_ids[0]`, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
-| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                            | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
-| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                             | as `AH_NOTIFY_SESSION_ID`                                                         |
+| Variable                   | Meaning                                                                 | Set by                                                                                                                                                | Inherited by a further launch                                                     |
+| -------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `AH_PARENT_SESSION_ID`     | the blocker recipient: the endpoint's message recipient                 | sub-session reporting, per launch, by the rule of Sub-Session-Reporting.md, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
+| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                          | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
+| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                           | as `AH_NOTIFY_SESSION_ID`                                                         |
 
 Readers resolve the recipient from `AH_NOTIFY_SESSION_ID`, then the alias, then
 `AH_SESSION_ID`, then the run's own registration. Nothing reads the alias as the
@@ -2168,7 +2288,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.332) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -2189,8 +2309,12 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
-proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+2.1.200, 2.1.240, 2.1.272, 2.1.300, 2.1.312, 2.1.322 and 2.1.332 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. From 2.1.314 Claude Code
+also knows a host that stops every process left running a few minutes after
+each reply; there the session-length variant no longer outlives the reply. The
+command-line Claude Code that `ah claude` launches is not such a host: in a real
+2.1.322 session the bootstrapped monitor kept running after the reply. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question
 `[anti_halting.process_timeouts] mode = "auto"` asks.
@@ -2557,7 +2681,10 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   that refuses its every write — streams on the note's position read on its
   own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
-  position, read the same way.
+  position, read the same way; started with `--since` (the proxy's re-arm,
+  § "Keeping the monitor armed: proxy re-arm after expiry"), it starts after
+  that id, and the delivery record above still keeps it from writing what the
+  note has already delivered.
 
 All of it rests on the monitor being able to write its rows, and the monitor
 runs inside the agent's sandbox, which may deny it the database write. So the
@@ -3175,7 +3302,8 @@ organization was read from the request instead of the authenticated context.
   either, so its readers keep the database route; the Seatbelt approach (the
   default) and `ah agent start`'s macOS arm host the endpoints
   (§ "Who hosts it").
-- Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- Class 1 where there is no trace: GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
+- The queue is not yet recorded in the session's AHR nor rebuilt from it, and a cursor past the tail is not refused (§ "The session's AHR is the queue's durable log"; M15 of [the milestones](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org)).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 119 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 

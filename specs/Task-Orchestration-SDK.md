@@ -510,6 +510,10 @@ Snapshot, fleet, sandbox etc. are inherited from the source session.
 Backs the WebUI's click-to-branch and edit-to-branch features but
 also lets the Manager fork its own execution (e.g. "try two
 implementation strategies in parallel from the same review point").
+Through the SDK it is a role-gated capability
+([Authentication and scope](#authentication-and-scope)): an
+implementer or reviewer session cannot branch itself or another session of
+its task.
 
 In a hosted deployment the inherited fleet is the source session's
 executor: that executor forks the snapshot it holds into the branch's
@@ -596,6 +600,15 @@ and API layers — see [Authentication and scope](#authentication-and-scope));
 implementation/reviewer sub-sessions may append only
 `deliverable_marked_done` and localized notes. This prevents a
 prompt-injected implementer from forging a human/supervisor approval.
+
+**`milestone_completed` follows the completion gate, never replaces it.**
+Every orchestrator closes a milestone through `ah milestone complete`
+([Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)), so the
+append accepts `milestone_completed` only for a milestone whose file records
+`:status: completed`, which only that gate sets. Otherwise it answers `409`
+`milestone-not-completed`, naming the gate, and appends nothing. A user's or
+supervisor's approval to merge is a `supervisor_decision`; it does not
+complete the milestone.
 
 ### Context files
 
@@ -878,10 +891,23 @@ at an invented rate:
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes
-the `429`. The lock is in-process: two daemons serving the same task can
-each admit against the same snapshot, over-admitting by at most one
-reservation per racing process. Nothing in flight is ever killed to make
-room in either case.
+the `429`, whichever server process receives them. The serialization is
+the database's: admission reads the spend and reservations and records the
+admitted sub-session, which holds the reservation, in one transaction that
+first takes the task's admission lock (on PostgreSQL a transaction-scoped
+advisory lock keyed by the task; on SQLite a write as the transaction's
+first statement, which takes the writer lock). Every process serving the
+task therefore admits against the same committed state. Nothing in flight
+is ever killed to make room.
+
+**Admitted work stays under the ceiling.** A reservation is an estimate, so
+admission alone does not bound what an admitted session spends. Every model
+request of the task's sessions passes the proxies' turn gate
+([Spend-Circuit-Breakers.md §"Boundary 1"](Spend-Circuit-Breakers.md#boundary-1-llm-api-proxy-and-ah-active-proxy-turn-gate)),
+which counts the task's ceiling as one of the request's scopes: once the
+task's committed spend reaches `total`, a session's next request is not sent,
+its current turn having completed, and the session parks in `PausedByBudget`
+until the user raises the ceiling.
 
 ### Context budget hints
 
@@ -957,9 +983,12 @@ that the claimed session is a session of the token's `taskId` in the token's
 tenant (the signed claim is not trusted alone); when it is not, nothing is
 attributed and the ask proceeds unchanged.
 
-A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER
-mints, never a caller: the execution of a registered workflow command or
+No SDK caller mints tokens; the server does. It mints the Manager's
+task-scoped token when it launches the Manager, and when it admits a
+sub-session into the task it mints that sub-session a token of its own,
+carrying the role the sub-session was admitted under. The supervisor presents
+each session's own token for that session's calls, so a sub-session never acts
+with the Manager's token. (The execution of a registered workflow command or
 router is given a token for its task carrying the role its operation was
 created under and naming that operation as its origin. It is narrower than a
 token of the same role: it reads the task, creates and controls operations,
@@ -970,17 +999,17 @@ invoked it — but it cannot spawn or branch a session other than through a
 `session` operation (which records its path like any operation), change one
 (`pause`/`resume`/`stop`/delete, `submitResult`), `putGraph` or
 `writeLoopState`; see [Graph Workflows](Graph-Workflows.md#workflow-runs). An
-SDK token still cannot reach the mint route.) **But the sub-sessions it spawns inherit
-the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
-capability check, a **prompt-injected implementer/reviewer session could
-call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
-the whole task (spawn fan-out, spoof user notifications, corrupt the
-loop-driver state) even though only the Manager is meant to orchestrate.
-Deferring narrower per-sub-session tokens to "future work" is therefore
-**not acceptable**: the privilege split is enforced **now**, at the
-supervisor/API layer, independent of token minting.
+SDK token still cannot reach the mint route.)
 
-**Role-gated capabilities (enforced now, not future work).** Every SDK
+Sub-sessions reach the SDK through the same `AH_SDK_SOCK` / supervisor
+endpoint as the Manager, so without a capability check a **prompt-injected
+implementer/reviewer session could call `spawnSession`, `channels.notify`,
+or `writeLoopState`** and drive the whole task (spawn fan-out, spoof user
+notifications, corrupt the loop-driver state) even though only the Manager
+is meant to orchestrate. The privilege split is therefore enforced at the
+supervisor and at the API, against the caller's own role.
+
+**Role-gated capabilities.** Every SDK
 call carries the caller session's **role** (attached server-side by the
 supervisor from the session identity — `SO_PEERCRED`-authenticated peer
 or the DPoP/mTLS-signed request — **never** a client-supplied value). The
@@ -989,6 +1018,9 @@ following orchestration capabilities unless the caller's role ∈
 `{manager, supervisor}`:
 
 - `spawnSession` — only a manager/supervisor may spawn sub-sessions;
+- `branchSession` — a branch is a new execution in the task, so it is
+  gated exactly as `spawnSession` is, and the role the caller gives the
+  branch is checked as a spawned sub-session's role is;
 - `putGraph` — a graph is a spawn fan-out with a scheduler attached, so
   it is gated exactly as `spawnSession` is (`readGraph` remains
   available to sub-sessions, which need to see the plan they are in);
@@ -1026,10 +1058,9 @@ a hardening.
 An implementer/reviewer/coordinator/research session calling any of the
 gated capabilities gets a terminal `role_forbidden` error at **both** layers (the supervisor
 drops it before it reaches the API, and the API re-checks so a direct
-call cannot bypass the supervisor). The check is **role-based and
-in-force in M19**, regardless of whether per-sub-session tokens exist yet;
-narrower per-sub-session **tokens** remain a later refinement, but the
-**capability gate does not wait for them**. Conformance: a prompt-injected
+call cannot bypass the supervisor). The check is role-based, and the role
+is the caller's own: a sub-session's calls carry its own token's role, never
+the Manager's. Conformance: a prompt-injected
 `implementation` session that inherited `AH_SDK_SOCK` and calls
 `spawnSession` / `channels.notify` / `writeLoopState` — or
 `appendMilestoneEntry` with a privileged type
@@ -1037,32 +1068,6 @@ narrower per-sub-session **tokens** remain a later refinement, but the
 `manager_note`) — MUST be rejected with `role_forbidden` at the supervisor
 and again at the API; the same implementer appending
 `deliverable_marked_done` succeeds; a `manager` caller succeeds for all.
-
-**What the gate is today: defense in depth, not a live boundary.** The
-rule above is implemented and asserted at both layers, and it is
-currently unreachable in production, because **no production path mints
-a non-`manager` SDK token**. `POST /tasks/{id}/sdk-token` mints
-`manager`; `mint_token_for_role` — the function that would mint anything
-else — has test call sites only. So every 403 the gate returns is
-asserted against a token no real caller can hold.
-
-This is stated here rather than left to be rediscovered, because the two
-readings of "the gate is enforced" differ sharply in what they promise. A
-reader planning around it should take exactly this: **the gate will hold
-the moment sub-sessions are issued role-scoped credentials, and it holds
-nothing before that** — until then a prompt-injected sub-session that
-inherits `AH_SDK_SOCK` inherits a `manager` token and the role check
-passes it. The gate is real code with real tests and it is the right
-shape; what it is not, yet, is the thing standing between an injected
-implementer and `spawnSession`.
-
-The order is deliberate and should not be inverted. Building the gate
-first means role-scoped minting can be turned on as a configuration
-change rather than as a security redesign, and it means the allowlist is
-already pinned by tests (five non-privileged roles get 403 and
-`supervisor` gets 200) so it cannot later be narrowed to `manager` alone
-without a test going red. Minting first, with no gate, would have been
-the unsafe order.
 
 Every server of a deployment signs and verifies `AhSdkToken` with the
 deployment's key (`AH_SDK_TOKEN_HMAC_KEY`, 32 bytes, required in a hosted
@@ -1103,7 +1108,14 @@ layer, not left to org-level RLS.
 ## Loop driver patterns the SDK supports
 
 Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
-composes from the SDK primitives above:
+composes from the SDK primitives above. A driver that must survive its own
+restart, or a second Manager invocation, dispatches each unit as a keyed
+`session` operation (`startOperation`, keyed by campaign, milestone, phase and
+attempt; [Graph-Workflows.md](Graph-Workflows.md)) or submits the plan as a
+[task graph](#task-graphs). A retried or repeated dispatch then returns the
+operation already started; `spawnSession` carries no key, so a repeated call
+launches again. A new attempt is a new key, never a retry. The `spawnSession`
+calls below name the unit each step launches:
 
 - **ONE-OFF.** `spawnSession(role: "implementation", prompt)`. Wait.
   Done.
@@ -1167,9 +1179,7 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Complete milestone M2: OAuth2 refresh-token rotation.",
       "dependsOn": [],
       "outputSchema": { "$ref": "#/schemas/ImplReport" },
-      "onFailure": "retry",
-      "maxAttempts": 2,
-      "onExhausted": "fail",
+      "onFailure": "fail", // acts on the world: the Manager decides, never a blind re-run
     },
     {
       "id": "review-correctness",
@@ -1177,7 +1187,9 @@ A `TaskGraph` is a set of nodes and their dependencies:
       "prompt": "Review {{ inputs.impl.summary }} for correctness.",
       "dependsOn": ["impl-M2"],
       "outputSchema": { "$ref": "#/schemas/Findings" },
-      "onFailure": "skip",
+      "onFailure": "retry", // its only output is its result
+      "maxAttempts": 2,
+      "onExhausted": "skip",
     },
     {
       "id": "review-security",
@@ -1280,8 +1292,9 @@ sub-session's `requires`, preferring the executor the task already runs on:
 the workspace it inherits is a path on that executor. It never runs on the
 hosted server. A fleet with nothing connected refuses the same way, with
 `executor.connected` as the unmet name. A placed sub-session's outcome ends
-its own session, never its task: the task is final once all of its
-sessions are. The hosted task graph is refused with `501` for now: the graph
+its own session, never its task; when the task ends is
+[Hosted-Tenant-Isolation.md §Execution, finalization and recovery](Hosted-Tenant-Isolation.md#execution-finalization-and-recovery).
+The hosted task graph is refused with `501` for now: the graph
 document is task state the server kept at the task's workspace path, which in
 a hosted deployment is on the executor; a node would be placed exactly like
 a sub-session
@@ -1513,14 +1526,13 @@ const { confirmed } = await sdk.feedback.ask({
   attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
 });
 
-// Persist the decision: a rejected merge completes nothing.
-if (confirmed) {
-  await sdk.appendMilestoneEntry({
-    type: 'milestone_completed',
-    milestoneId: 'M2',
-    payload: { mergedBy: 'manager', userApproved: true },
-  });
-}
+// Persist the decision. Approval is not completion: the Manager's session then
+// closes M2 through `ah milestone complete M2`, and a rejected merge closes nothing.
+await sdk.appendMilestoneEntry({
+  type: 'supervisor_decision',
+  milestoneId: 'M2',
+  payload: { decision: confirmed ? 'merge' : 'reject', userApproved: confirmed },
+});
 
 // Record the decision for the next manager session.
 await sdk.memory.append(
@@ -1571,8 +1583,7 @@ const graph = sdk.pipeline(
     id: `impl-${m.id}`,
     role: 'implementation',
     prompt: `Complete milestone ${m.id}: ${m.title}`,
-    onFailure: 'retry',
-    maxAttempts: 2,
+    onFailure: 'fail', // commits and pushes: never re-run blindly
   }),
   (prev, m) => ({
     id: `review-${m.id}`,
@@ -1624,13 +1635,15 @@ confirmation = await sdk.feedback.ask(
     attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
 )
 
-# A rejected merge completes nothing.
+# Approval is not completion: `ah milestone complete M2` closes M2 afterwards,
+# and a rejected merge closes nothing.
+await sdk.append_milestone_entry(
+    type='supervisor_decision',
+    milestone_id='M2',
+    payload={'decision': 'merge' if confirmation['confirmed'] else 'reject',
+             'userApproved': confirmation['confirmed']},
+)
 if confirmation['confirmed']:
-    await sdk.append_milestone_entry(
-        type='milestone_completed',
-        milestone_id='M2',
-        payload={'mergedBy': 'manager', 'userApproved': True},
-    )
     await sdk.memory.append('decisions.md',
         '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
 else:
@@ -1696,18 +1709,14 @@ version and the list of capabilities the holder is permitted to call.
 This lets the language wrappers fail fast on calls that aren't
 supported by the deployment (e.g. a self-hosted server without
 managed channels disables `channels.notify`). **The returned list is
-also role-filtered** (per the role-gated capabilities above): for a
-caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
-`channels.notify`, and `writeLoopState` are **omitted** from
-`capabilities`, so a well-behaved wrapper never offers them — but the
-server still enforces the gate on the wire (the discovery list is a
-convenience, not the boundary).
-
-The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
-non-`{manager, supervisor}` token is not offered `spawnSession`,
-`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
-`cancelOperation`, `resumeOperation`, `reconcileOperation`, or
-`deliverWaitEvent`.
+also role-filtered**: for a caller whose role ∉ `{manager, supervisor}`,
+every capability gated in [Authentication and scope](#authentication-and-scope)
+is **omitted** from `capabilities`, and so are `startOperation`,
+`cancelOperation`, `resumeOperation`, `reconcileOperation`,
+`deliverWaitEvent`, `startWorkflowRun` and `cancelWorkflowRun`. A
+well-behaved wrapper therefore never offers them, but the server still
+enforces the gate on the wire (the discovery list is a convenience, not the
+boundary). The filter is `handlers::sdk::capabilities_for_role`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server

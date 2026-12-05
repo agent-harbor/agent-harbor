@@ -292,8 +292,8 @@ OPTIONS
   AH_MINT_BROWSER_ARGS (env) adds shell-quoted flags to the browser (for example --no-sandbox in a
   container); a diagnostic and test knob.
 
-  The browser process does not inherit AH_LOGIN_PASSWORD, AH_VAULT_PASSPHRASE or any other AH_*
-  variable whose name says password, passphrase, token or secret.
+  The browser process inherits none of Agent Harbor's own secrets (Credential-Threat-Model.md § 3,
+  control 15).
 
 STORED OBJECTS (vault objects; kinds follow the credential taxonomy)
   codex    rotating-token, executor-scoped (auth.json shape)
@@ -1610,7 +1610,7 @@ DESCRIPTION
 VAULT UNLOCK ORDER
   Every command that opens the vault for ordinary use (`unlock --method auto`,
   `sync`/`pull`/`push`, `share`, service credentials, refresh, sealing after
-  `mint`/`add`/`import`, launching agents with vault-backed Extras, and the
+  `mint`/`add`/`import`, launching agents with vault-backed Extensions, and the
   daemon's background sync) unlocks it the same way:
 
   1. `--passphrase` / `--vault-passphrase`, else a non-empty AH_VAULT_PASSPHRASE,
@@ -1662,9 +1662,11 @@ DESCRIPTION
   location). Everything on the store the current passphrase protects is re-wrapped under the
   new one: the vault key (`vault/umk.json`), this device's keys (`vault/this-device.json`),
   the 2FA factors (`keys/<account>/two-factor/*.enc`) and the registry credentials encrypted
-  at rest under the current passphrase (`keys/**/*.enc`). The vault key itself, the sealed
-  objects, the vault's identity, the other unlock methods (os-keychain, tpm, passkey), the
-  recovery kit and the server are not changed, and nothing is uploaded.
+  at rest under the current passphrase (`keys/**/*.enc`: regular files; a symbolic link is
+  neither followed nor rewritten). Each `.enc` file keeps its Argon2id cost with a fresh
+  salt. The vault key itself, the sealed objects, the vault's identity, the other unlock
+  methods (os-keychain, tpm, passkey), the recovery kit and the server are not changed, and
+  nothing is uploaded.
 
   The change is this device's only. Every other device of the vault, and any copy of this
   store's `vault/umk.json` on another host, keeps its own passphrase and keeps working with
@@ -1749,6 +1751,9 @@ ERRORS (exit 1; the message starts with the code; nothing was changed)
                                    (`vault/pending-enrollment.json`); finish the
                                    enrollment (`device enroll`) first.
   passphrase_change_in_progress    Another `passphrase change` holds the store's lock.
+  vault_passphrase_source_refused  The systemd credential agent-harbor.vault-passphrase is
+                                   refused (a symlink, readable by group or others, another
+                                   user's) or empty (step 2 of the VAULT UNLOCK ORDER).
   no_vault_passphrase_provided     No current passphrase: no source supplied one and stdin
                                    gave an empty line or end-of-input.
   wrong_current_passphrase         The current passphrase does not open the store.
@@ -1763,9 +1768,10 @@ ERRORS (exit 1; the message starts with the code; nothing was changed)
   new_passphrase_stdin_is_terminal --new-passphrase-stdin with a terminal on stdin.
   stdin_needed_twice               --new-passphrase-stdin while the current passphrase would
                                    also be read from stdin.
-  passphrase_change_failed         Writing failed (the message names the file and the
-                                   error); the change was rolled back and the current
-                                   passphrase still opens the store.
+  passphrase_change_failed         Reading the store or writing failed (the message names
+                                   the file and the error); nothing was written, or the
+                                   change was rolled back, and the current passphrase still
+                                   opens the store.
 
 EXIT STATUS
   0  changed, or unchanged
@@ -1863,7 +1869,10 @@ DESCRIPTION
   `import` on the proxy's store take custody of a holdable one. A copy sealed for every device
   before Q59 is never uploaded again (it is listed under `withheld` in the JSON report; with
   a locked vault every object that may be an agent login is withheld, since its kind is known
-  only once opened, while browser profiles and factors still travel)
+  only once opened, while browser profiles and factors still travel; the report then says
+  so -- `withheld_locked: true` in the JSON report (`false` when the vault was open), and a
+  text report that names the locked vault and does not call the withheld objects rotating
+  logins -- in `--dry-run` and `--status` as in a real push)
   and never materialized by `pull` (`refused`, `single_holder_login_not_distributed`, Q60);
   a plain `push` hands it over to the LLM proxy host when there is one. `--include-rotating` never seals
   one for every device: it hands it over to the LLM proxy host (below), and where there is
@@ -1939,8 +1948,8 @@ DESCRIPTION
   handed over or adopted, only their objects (and their handover objects) are uploaded, and
   browser profiles and factors are left alone. A value that names no account fails the command
   before anything changes. `--dry-run` and `--status` apply the same limit to what they show
-  in the push direction, as pushed, withheld or in conflict (they do not preview adoption); the
-  pull direction is unchanged.
+  in the push direction, as pushed, withheld, in conflict or unchanged (they do not preview
+  adoption); what the pull direction would pull is shown as without `--account`.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -2247,10 +2256,12 @@ DESCRIPTION
 
 ## Planned Changes
 
-- ☐ **Vault passphrase change (CRED-AREQ12):**
-  [ah credentials passphrase change](#ah-credentials-passphrase-change) is specified and not yet
-  implemented; there is no passphrase-change command today
-  ([`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
+- ✓ **Vault passphrase change (CRED-AREQ12):**
+  [ah credentials passphrase change](#ah-credentials-passphrase-change) is implemented
+  ([`passphrase_change.rs`](../../crates/ah-cli/src/credentials/passphrase_change.rs); the staged
+  change, recorded in a journal, and its recovery in
+  [`ah-vault`](../../crates/ah-vault/src/passphrase_change.rs);
+  [`milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org`](../../milestones/2026-11-25-Vault-Passphrase-Handling.milestones.org),
   VP2). The no-echo [Secret prompts](#secret-prompts) (CRED-AREQ11) are implemented (VP1,
   [`ah-secret-prompt`](../../crates/ah-secret-prompt/src/lib.rs)).
 - ☐ **Safari in `ah credentials scan --browsers`:** parse `Cookies.binarycookies` (needs Full

@@ -1,0 +1,240 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! An answered call's routes (VCP-M1b; `specs/REST-Service/API.md` § Voice
+//! Input, TTS, and Calls; the bridge is [`crate::voice_engine`]):
+//!
+//! - `GET /api/v1/voice/calls/{callId}/events`: the call's events, replayed
+//!   from the start, then live, until `done`.
+//! - `GET /api/v1/voice/calls/{callId}/media?surface=<id>`: the WebSocket of
+//!   the call's audio, for the surface that answered only. Binary frames are
+//!   PCM16 mono, 16 kHz from the surface and 24 kHz to it; text frames carry
+//!   only `ping`/`pong` and `player_stats`. Closing it ends the call
+//!   (`client_closed`).
+//! - `POST /api/v1/voice/calls/{callId}/hangup`: the user hangs up.
+//! - `GET /api/v1/voice/calls/{callId}/verdicts`: the call's verdicts, each
+//!   with its number, state and text (VCP-M1e, WCALL-AREQ5).
+//! - `POST /api/v1/voice/calls/{callId}/verdicts/{n}`: `{ "action": "confirm"
+//!   | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited
+//!   verdict, and a second confirm is a no-op.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use ah_local_db::TenantContext;
+use axum::{
+    Extension, Json,
+    extract::{
+        Path, Query, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use futures::stream;
+use futures::{SinkExt as _, StreamExt as _};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::state::AppState;
+use crate::voice_engine::{CallFrame, EngineCall, ToSurface, VerdictAction, VerdictAnswerError};
+
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+fn no_such_call() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "no such call" })),
+    )
+        .into_response()
+}
+
+fn event(frame: &CallFrame) -> Event {
+    Event::default().event(frame.event.as_str()).data(frame.data.to_string())
+}
+
+/// `GET /api/v1/voice/calls/{callId}/events`.
+pub async fn stream_call_events(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    let (replay, receiver) = call.subscribe();
+    let finished = replay.iter().any(|frame| frame.event == "done");
+    let replay =
+        stream::iter(replay.into_iter().map(|frame| Ok::<Event, Infallible>(event(&frame))));
+    let live = stream::unfold(
+        (receiver, finished),
+        |(mut receiver, finished)| async move {
+            if finished {
+                return None;
+            }
+            // Every frame is the call's (each call has its own channel), so the
+            // first one received is the next one sent.
+            match receiver.recv().await {
+                Ok(frame) => {
+                    let done = frame.event == "done";
+                    Some((Ok::<Event, Infallible>(event(&frame)), (receiver, done)))
+                }
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "a call events subscriber fell behind; closing it");
+                    None
+                }
+                Err(RecvError::Closed) => None,
+            }
+        },
+    );
+    Sse::new(replay.chain(live))
+        .keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+        .into_response()
+}
+
+/// The media socket's query: which surface connects.
+#[derive(Debug, Deserialize)]
+pub struct MediaQuery {
+    pub surface: String,
+}
+
+/// `GET /api/v1/voice/calls/{callId}/media?surface=<id>`.
+pub async fn call_media(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Query(query): Query<MediaQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    if call.surface_id != query.surface {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "only the surface that answered carries the call's audio" })),
+        )
+            .into_response();
+    }
+    let Some(to_surface) = call.attach_media().await else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "the call's audio is already connected, or the call is over" })),
+        )
+            .into_response();
+    };
+    upgrade
+        .max_message_size(1 << 20)
+        .on_upgrade(move |socket| relay_media(socket, call, to_surface))
+}
+
+async fn relay_media(
+    socket: WebSocket,
+    call: Arc<EngineCall>,
+    mut to_surface: tokio::sync::mpsc::Receiver<ToSurface>,
+) {
+    let (mut sink, mut stream) = socket.split();
+    loop {
+        tokio::select! {
+            incoming = stream.next() => match incoming {
+                Some(Ok(Message::Binary(pcm))) => call.audio_from_surface(pcm).await,
+                Some(Ok(Message::Text(text))) => call.text_from_surface(text).await,
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                    // The surface went away: the call ends (`client_closed`).
+                    call.hang_up("client_closed").await;
+                    return;
+                }
+                Some(Ok(_)) => {}
+            },
+            outgoing = to_surface.recv() => match outgoing {
+                Some(ToSurface::Audio(pcm)) => {
+                    if sink.send(Message::Binary(pcm)).await.is_err() {
+                        call.hang_up("client_closed").await;
+                        return;
+                    }
+                }
+                Some(ToSurface::Text(text)) => {
+                    if sink.send(Message::Text(text)).await.is_err() {
+                        call.hang_up("client_closed").await;
+                        return;
+                    }
+                }
+                // The call is over: the engine's connection closed.
+                None => {
+                    let _ = sink.close().await;
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// `POST /api/v1/voice/calls/{callId}/hangup`.
+pub async fn hang_up_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    if call.is_done() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "the call is over" })),
+        )
+            .into_response();
+    }
+    call.hang_up("user_requested").await;
+    (StatusCode::ACCEPTED, Json(json!({ "callId": call_id }))).into_response()
+}
+
+/// `GET /api/v1/voice/calls/{callId}/verdicts`.
+pub async fn list_verdicts(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    Json(json!({ "verdicts": call.verdicts() })).into_response()
+}
+
+/// The body of `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+#[derive(Debug, Deserialize)]
+pub struct VerdictAnswerBody {
+    action: VerdictAction,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// `POST /api/v1/voice/calls/{callId}/verdicts/{n}`.
+pub async fn answer_verdict(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((call_id, n)): Path<(String, u64)>,
+    Json(body): Json<VerdictAnswerBody>,
+) -> Response {
+    let Some(call) = state.voice_rings.engine.call(tenant.org_id().as_ref(), &call_id) else {
+        return no_such_call();
+    };
+    match call.answer_verdict(n, body.action, body.text).await {
+        Ok(verdict) => Json(json!({ "verdict": verdict })).into_response(),
+        Err(VerdictAnswerError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such verdict" })),
+        )
+            .into_response(),
+        Err(VerdictAnswerError::Conflict(verdict_state)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "the verdict is already decided", "state": verdict_state })),
+        )
+            .into_response(),
+    }
+}

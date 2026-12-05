@@ -70,21 +70,30 @@ struct Hub {
     /// (a team-owned session, a session of the hub's own machine, a failing
     /// store).
     db: std::sync::Arc<ah_local_db::Database>,
+    /// The hub's lifecycle journal, whose records are the feed's frames.
+    journal: Option<ah_rest_server::session_lifecycle::SessionLifecycleJournal>,
     _dir: tempfile::TempDir,
 }
 
 impl Hub {
     async fn start(name: &str) -> Self {
+        Self::start_with(name, |_| {}).await
+    }
+
+    /// A hub whose configuration `configure` adjusts first.
+    async fn start_with(name: &str, configure: impl FnOnce(&mut ServerConfig)) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
-        let config = ServerConfig {
+        let mut config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: dir.path().join("hub.sqlite").to_string_lossy().to_string(),
             recordings_dir: Some(dir.path().join("recordings")),
             ..ServerConfig::default()
         };
+        configure(&mut config);
         let deps = DefaultServerDependencies::new(config).await.expect("server state");
         let (state, executor) = deps.into_state_with_abort_handles();
         let db = state.db.clone();
+        let journal = state.session_store.session_lifecycle();
         let server = Server::with_state(state.config.clone(), state).await.expect("server");
         let bound = server.bind().await.expect("bind");
         let base_url = format!("http://{}", bound.local_addr());
@@ -105,8 +114,34 @@ impl Hub {
             handle: Some(handle),
             executor,
             db,
+            journal,
             _dir: dir,
         }
+    }
+
+    /// The lifecycle frames of `session_id`, in order, as
+    /// `<kind> <same|changed> <handle display>`: `same` when the frame's
+    /// status is its previous status (a rename or an executor change), `-`
+    /// for a frame without a handle.
+    fn frame_handles(&self, session_id: &str) -> Vec<String> {
+        let journal = self.journal.as_ref().expect("the hub keeps a lifecycle journal");
+        journal
+            .replay_after(0)
+            .unwrap_or_default()
+            .iter()
+            .filter(|record| record.event.session_id == session_id)
+            .map(|record| {
+                let event = &record.event;
+                let kind = serde_json::to_value(event.kind).expect("kind");
+                let same = event.previous_status.as_ref() == Some(&event.status);
+                format!(
+                    "{} {} {}",
+                    kind.as_str().unwrap_or("?"),
+                    if same { "same" } else { "changed" },
+                    event.handle.as_ref().map_or("-", |handle| handle.display.as_str()),
+                )
+            })
+            .collect()
     }
 
     /// `PUT /api/v1/sessions/{id}/direct` from the machine `origin`.
@@ -134,6 +169,30 @@ impl Hub {
         let url = format!("{}{path}", self.base_url);
         self.log.line(&format!("POST {url} {body}"));
         let request = self.client.post(&url).json(&body);
+        self.send(request).await
+    }
+
+    /// `PUT` of `body` to `path`, under the server's base URL.
+    async fn put(&mut self, path: &str, body: Value) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        self.log.line(&format!("PUT {url} {body}"));
+        let request = self.client.put(&url).json(&body);
+        self.send(request).await
+    }
+
+    /// `PATCH` of `body` to `path`, under the server's base URL.
+    async fn patch(&mut self, path: &str, body: Value) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        self.log.line(&format!("PATCH {url} {body}"));
+        let request = self.client.patch(&url).json(&body);
+        self.send(request).await
+    }
+
+    /// `DELETE` of `path`, under the server's base URL.
+    async fn delete(&mut self, path: &str) -> (u16, Value) {
+        let url = format!("{}{path}", self.base_url);
+        self.log.line(&format!("DELETE {url}"));
+        let request = self.client.delete(&url);
         self.send(request).await
     }
 
@@ -902,5 +961,711 @@ async fn sh_areq7_a_path_reference_the_store_cannot_read_is_not_a_404() {
         !detail.contains("session_handles"),
         "no store detail before authentication: {detail}"
     );
+    hub.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// Responsibilities (SH-AREQ9, SH-AREQ10)
+// ---------------------------------------------------------------------------
+
+/// Bind `label` to `handle` over REST, requiring success.
+async fn bind(hub: &mut Hub, label: &str, handle: &str) -> Value {
+    let (status, body) = hub
+        .put(
+            &format!("/api/v1/responsibilities/{label}"),
+            json!({ "handle": handle }),
+        )
+        .await;
+    assert_eq!(status, 200, "bind {label} to {handle}: {}", hub.hint());
+    body
+}
+
+/// `GET /api/v1/sessions/resolve?ref=responsibility:<label>`.
+async fn resolve_responsibility(hub: &mut Hub, label: &str) -> (u16, Value) {
+    let reference = format!("responsibility:{label}");
+    hub.get("/api/v1/sessions/resolve", &[("ref", reference.as_str())]).await
+}
+
+/// The session `id` re-registered as ended at `ended_at`.
+fn ended(host: &str, name: &str, ended_at: &str) -> Value {
+    json!({
+        "status": "completed",
+        "agent": "claude",
+        "host": host,
+        "name": name,
+        "endedAt": ended_at,
+    })
+}
+
+/// The binding `label` in `GET /api/v1/responsibilities`.
+async fn listed_binding(hub: &mut Hub, label: &str) -> Value {
+    let (status, list) = hub.get("/api/v1/responsibilities", &[]).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    list["bindings"]
+        .as_array()
+        .and_then(|bindings| bindings.iter().find(|binding| binding["label"] == label))
+        .cloned()
+        .unwrap_or_else(|| panic!("{label} is not listed: {list}; {}", hub.hint()))
+}
+
+/// SH-AREQ9: a binding names the handle, not a session. A manager
+/// relaunched in the same window with `--replace` takes the handle, and with
+/// it the responsibility: `responsibility:main-manager` names the new
+/// session, on the resolve route and on a `{id}` route, with nothing rebound,
+/// and only the holder shows the responsibility.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq9_binding_follows_the_handle_to_its_replacement() {
+    let mut hub = Hub::start("sh-areq9-binding-follows").await;
+    let (status, _) = hub.register("s-old", "origin-m4", running("m4", Some("main-manager"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let bound = bind(&mut hub, "main-manager", "m4:main-manager").await;
+    assert_eq!(bound["holder"]["id"], "s-old", "{}", hub.hint());
+
+    let (status, resolved) = resolve_responsibility(&mut hub, "main-manager").await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(resolved["id"], "s-old", "{}", hub.hint());
+
+    // The manager is relaunched in its window, taking the handle over.
+    let mut relaunch = running("m4", Some("main-manager"));
+    relaunch["replace"] = json!(true);
+    let (status, _) = hub.register("s-new", "origin-m4", relaunch).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+
+    let (status, resolved) = resolve_responsibility(&mut hub, "main-manager").await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        resolved["id"],
+        "s-new",
+        "the binding follows the handle to its replacement: {}",
+        hub.hint()
+    );
+    assert!(resolved.get("superseded").is_none(), "{}", hub.hint());
+    // A `{id}` route takes the responsibility as well (SH-AREQ7 step 2).
+    let (status, by_path) = hub.get("/api/v1/sessions/responsibility:main-manager", &[]).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(by_path["id"], "s-new", "{}", hub.hint());
+    // Nothing was rebound: the binding still names the handle.
+    let listed = listed_binding(&mut hub, "main-manager").await;
+    assert_eq!(listed["handle"], "m4:main-manager", "{}", hub.hint());
+    assert_eq!(listed["holder"]["id"], "s-new", "{}", hub.hint());
+    // The REST session carries the responsibility on the holder only.
+    let (_, new) = hub.get("/api/v1/sessions/s-new", &[]).await;
+    assert_eq!(
+        new["responsibilities"],
+        json!(["main-manager"]),
+        "{}",
+        hub.hint()
+    );
+    let (_, old) = hub.get("/api/v1/sessions/s-old", &[]).await;
+    assert!(
+        old.get("responsibilities").is_none(),
+        "the superseded session is not the holder: {old}; {}",
+        hub.hint()
+    );
+    hub.stop().await;
+}
+
+/// SH-AREQ9: a label bound to nothing is `404`. A bound handle whose holder
+/// has ended is `410` with the last holder's id and handle, on the resolve
+/// route and on a `{id}` route; it never resolves to the ended session (the
+/// exception SH-AREQ7 states for responsibilities, where a handle would).
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq9_unbound_label_is_404_and_ended_holder_is_410() {
+    let mut hub = Hub::start("sh-areq9-404-410").await;
+    let (status, body) = resolve_responsibility(&mut hub, "nobody").await;
+    assert_eq!(status, 404, "{}", hub.hint());
+    assert_eq!(body["code"], "responsibility_not_bound", "{}", hub.hint());
+
+    let (status, _) = hub.register("s-1", "origin-m4", running("m4", Some("main-manager"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    bind(&mut hub, "main-manager", "m4:main-manager").await;
+    let (status, _) = hub
+        .register(
+            "s-1",
+            "origin-m4",
+            ended("m4", "main-manager", "2026-11-17T15:07:00Z"),
+        )
+        .await;
+    assert!((200..300).contains(&status), "{}", hub.hint());
+
+    // The handle itself still resolves to its last holder, flagged.
+    let (status, by_handle) =
+        hub.get("/api/v1/sessions/resolve", &[("ref", "m4:main-manager")]).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(by_handle["superseded"], true, "{}", hub.hint());
+
+    // The responsibility does not.
+    let (status, gone) = resolve_responsibility(&mut hub, "main-manager").await;
+    assert_eq!(
+        status,
+        410,
+        "an ended holder is not the holder: {gone}; {}",
+        hub.hint()
+    );
+    assert_eq!(
+        gone["code"],
+        "responsibility_without_live_holder",
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(gone["handle"], "m4:main-manager", "{}", hub.hint());
+    assert_eq!(gone["lastHolder"]["id"], "s-1", "{}", hub.hint());
+    assert_eq!(
+        gone["lastHolder"]["handle"]["display"],
+        "m4:main-manager",
+        "{}",
+        hub.hint()
+    );
+    let (status, by_path) = hub.get("/api/v1/sessions/responsibility:main-manager", &[]).await;
+    assert_eq!(status, 410, "{by_path}; {}", hub.hint());
+    assert_eq!(by_path["lastHolder"]["id"], "s-1", "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// SH-AREQ9: `responsibility` is never a qualifier. A device whose folded
+/// name is `responsibility` gets `host-responsibility`, so its session's
+/// `responsibility:<name>` stays a responsibility (bound to nothing here,
+/// `404`), never that session's full handle; a workspace cannot be named
+/// `responsibility`, and the domain refuses the slug for any scope.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq9_prefix_is_never_a_qualifier() {
+    use ah_domain_types::session_handle::{
+        RESERVED_HOST_QUALIFIER, SessionRef, check_scope_slug, is_valid_qualifier,
+        qualifier_from_device_name,
+    };
+    let mut hub = Hub::start("sh-areq9-reserved-prefix").await;
+    assert_eq!(
+        qualifier_from_device_name("Responsibility"),
+        RESERVED_HOST_QUALIFIER
+    );
+    assert!(!is_valid_qualifier("responsibility"), "{}", hub.hint());
+    assert!(
+        check_scope_slug("responsibility").is_err(),
+        "{}",
+        hub.hint()
+    );
+    assert!(
+        check_scope_slug(" Responsibility ").is_err(),
+        "{}",
+        hub.hint()
+    );
+    assert!(
+        check_scope_slug("responsibilities").is_ok(),
+        "{}",
+        hub.hint()
+    );
+    assert!(
+        matches!(
+            SessionRef::parse("responsibility:main-manager"),
+            SessionRef::Responsibility { .. }
+        ),
+        "{}",
+        hub.hint()
+    );
+    // An invalid label is not a responsibility, and never a full handle.
+    assert_eq!(
+        SessionRef::parse("Responsibility:a@b"),
+        SessionRef::NotAHandle
+    );
+
+    let (status, registered) = hub
+        .register(
+            "s-resp",
+            "origin-r",
+            running("Responsibility", Some("main-manager")),
+        )
+        .await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    assert_eq!(
+        display(&registered),
+        Some("host-responsibility:main-manager"),
+        "{}",
+        hub.hint()
+    );
+    let (status, body) = resolve_responsibility(&mut hub, "main-manager").await;
+    assert_eq!(
+        status,
+        404,
+        "`responsibility:main-manager` is not the device's handle: {body}; {}",
+        hub.hint()
+    );
+    assert_eq!(body["code"], "responsibility_not_bound", "{}", hub.hint());
+    let (status, by_handle) = hub
+        .get(
+            "/api/v1/sessions/resolve",
+            &[("ref", "host-responsibility:main-manager")],
+        )
+        .await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(by_handle["id"], "s-resp", "{}", hub.hint());
+    // A binding to a handle qualified by the reserved word is refused: it
+    // could never be held.
+    let (status, _) = hub
+        .put(
+            "/api/v1/responsibilities/x",
+            json!({ "handle": "responsibility:main-manager" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{}", hub.hint());
+    // A workspace named `responsibility` is refused when it is created.
+    let (status, created) =
+        hub.post("/api/v1/workspaces", json!({ "name": "responsibility" })).await;
+    assert_eq!(status, 400, "{created}; {}", hub.hint());
+    hub.stop().await;
+}
+
+/// The other sources of a label a test gives the hub: standing agents and
+/// people (`specs/Cross-Agent-Messaging.md` § The Recipient Directory).
+#[derive(Default)]
+struct FakeLabelSources {
+    standing: Vec<ah_rest_api_contract::cross_agent_messaging::StandingAgent>,
+    people: Vec<ah_rest_api_contract::cross_agent_messaging::OrgMember>,
+}
+
+#[async_trait::async_trait]
+impl ah_rest_server::cross_agent_directory::DirectorySources for FakeLabelSources {
+    async fn task_peers(
+        &self,
+        _task_id: Option<&str>,
+    ) -> Vec<ah_rest_api_contract::cross_agent_messaging::TaskPeer> {
+        Vec::new()
+    }
+    async fn capability_agents(
+        &self,
+    ) -> Vec<ah_rest_api_contract::cross_agent_messaging::CapabilityAgent> {
+        Vec::new()
+    }
+    async fn org_members(&self) -> Vec<ah_rest_api_contract::cross_agent_messaging::OrgMember> {
+        self.people.clone()
+    }
+    async fn standing_agents(
+        &self,
+    ) -> Vec<ah_rest_api_contract::cross_agent_messaging::StandingAgent> {
+        self.standing.clone()
+    }
+}
+
+/// A hub whose label sources other than the binding are `sources`.
+async fn hub_with_sources(name: &str, sources: FakeLabelSources) -> Hub {
+    Hub::start_with(name, |config| {
+        config.responsibility_sources = Some(
+            ah_rest_server::session_handles::ResponsibilitySources(std::sync::Arc::new(sources)),
+        );
+    })
+    .await
+}
+
+/// A person carrying `label`, reachable on Slack.
+fn person(id: &str, label: &str) -> ah_rest_api_contract::cross_agent_messaging::OrgMember {
+    ah_rest_api_contract::cross_agent_messaging::OrgMember {
+        ah_user_id: id.to_string(),
+        display_name: id.to_string(),
+        roles: Vec::new(),
+        responsibilities: vec![label.to_string()],
+        channel: Some("slack".to_string()),
+        reachable: true,
+    }
+}
+
+/// The `source` of every candidate a refusal lists, sorted.
+fn candidate_sources(body: &Value) -> Vec<String> {
+    let mut sources: Vec<String> = body["candidates"]
+        .as_array()
+        .map(|candidates| {
+            candidates
+                .iter()
+                .filter_map(|candidate| candidate["source"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    sources.sort();
+    sources
+}
+
+/// SH-AREQ9: a label found in more than one source resolves nothing. The
+/// answer is `409` with every candidate: the binding (with its handle and
+/// live holder) and the standing agent (with its session), or the person.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq9_label_in_two_sources_is_409_with_candidates() {
+    let sources = FakeLabelSources {
+        standing: vec![ah_rest_api_contract::cross_agent_messaging::StandingAgent {
+            session_id: "s-deployer".to_string(),
+            display_name: "Staging deployer".to_string(),
+            responsibility: "staging-deploy".to_string(),
+            production: false,
+            reachable: true,
+        }],
+        people: vec![person("u-dana", "on-call")],
+    };
+    let mut hub = hub_with_sources("sh-areq9-two-sources", sources).await;
+    let (status, _) = hub.register("s-bound", "origin-m4", running("m4", Some("deployer"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.register("s-pager", "origin-m4", running("m4", Some("pager"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    // The standing agent's own session.
+    let (status, _) = hub
+        .register(
+            "s-deployer",
+            "origin-m4",
+            running("m4", Some("staging-deployer")),
+        )
+        .await;
+    assert_eq!(status, 201, "{}", hub.hint());
+
+    // A binding and a standing agent.
+    bind(&mut hub, "staging-deploy", "m4:deployer").await;
+    let (status, body) = resolve_responsibility(&mut hub, "staging-deploy").await;
+    assert_eq!(status, 409, "{body}; {}", hub.hint());
+    assert_eq!(body["code"], "ambiguous_responsibility", "{}", hub.hint());
+    assert_eq!(
+        candidate_sources(&body),
+        ["binding", "standing_agent"],
+        "{}",
+        hub.hint()
+    );
+    let candidates = body["candidates"].as_array().cloned().unwrap_or_default();
+    let binding = candidates
+        .iter()
+        .find(|c| c["source"] == "binding")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(binding["handle"], "m4:deployer", "{}", hub.hint());
+    assert_eq!(binding["sessionId"], "s-bound", "{}", hub.hint());
+    let standing = candidates
+        .iter()
+        .find(|c| c["source"] == "standing_agent")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(standing["sessionId"], "s-deployer", "{}", hub.hint());
+    // The `{id}` routes refuse it the same way.
+    let (status, _) = hub.get("/api/v1/sessions/responsibility:staging-deploy", &[]).await;
+    assert_eq!(status, 409, "{}", hub.hint());
+
+    // A binding and a person.
+    bind(&mut hub, "on-call", "m4:pager").await;
+    let (status, body) = resolve_responsibility(&mut hub, "on-call").await;
+    assert_eq!(status, 409, "{body}; {}", hub.hint());
+    assert_eq!(
+        candidate_sources(&body),
+        ["binding", "person"],
+        "{}",
+        hub.hint()
+    );
+    let person = body["candidates"]
+        .as_array()
+        .and_then(|candidates| candidates.iter().find(|c| c["source"] == "person"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(person["person"], "u-dana", "{}", hub.hint());
+
+    // With the binding gone, each label is in one source again.
+    let (status, _) = hub.delete("/api/v1/responsibilities/staging-deploy").await;
+    assert_eq!(status, 204, "{}", hub.hint());
+    let (status, body) = resolve_responsibility(&mut hub, "staging-deploy").await;
+    assert_eq!(status, 200, "{body}; {}", hub.hint());
+    assert_eq!(body["id"], "s-deployer", "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// SH-AREQ9: `responsibility:<label>` names a session or nothing. A label
+/// that only a person carries is `422`, naming the person; it is never
+/// resolved to a session.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq9_label_naming_a_person_is_not_a_session() {
+    let sources = FakeLabelSources {
+        people: vec![person("u-dana", "payments-owner")],
+        ..FakeLabelSources::default()
+    };
+    let mut hub = hub_with_sources("sh-areq9-person", sources).await;
+    let (status, _) = hub.register("s-1", "origin-m4", running("m4", Some("payments"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, body) = resolve_responsibility(&mut hub, "payments-owner").await;
+    assert_eq!(status, 422, "{body}; {}", hub.hint());
+    assert_eq!(
+        body["code"],
+        "responsibility_names_a_person",
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(candidate_sources(&body), ["person"], "{}", hub.hint());
+    assert_eq!(body["candidates"][0]["person"], "u-dana", "{}", hub.hint());
+    let message = body["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("names a person, not a session"),
+        "{message}"
+    );
+    let (status, _) = hub.get("/api/v1/sessions/responsibility:payments-owner", &[]).await;
+    assert_eq!(status, 422, "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// SH-AREQ10: the REST binding listing shows each binding's live holder, or
+/// `no live holder` with what the hub knows: the last holder's handle and
+/// id and the time it ended. It never shows an ended holder as the holder,
+/// and a newer session registering with the handle becomes the holder.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq10_binding_without_a_live_holder_names_the_last_one() {
+    let mut hub = Hub::start("sh-areq10-last-holder").await;
+    let (status, _) = hub.register("s-1", "origin-m4", running("m4", Some("main-manager"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    bind(&mut hub, "main-manager", "m4:main-manager").await;
+    bind(&mut hub, "never-held", "m4:nobody-yet").await;
+
+    let live = listed_binding(&mut hub, "main-manager").await;
+    assert_eq!(live["holder"]["id"], "s-1", "{}", hub.hint());
+    assert!(live.get("lastHolder").is_none(), "{}", hub.hint());
+
+    // The holder ends (SIGHUP, as on 2026-11-17).
+    let (status, _) = hub
+        .register(
+            "s-1",
+            "origin-m4",
+            ended("m4", "main-manager", "2026-11-17T15:07:00Z"),
+        )
+        .await;
+    assert!((200..300).contains(&status), "{}", hub.hint());
+    let orphaned = listed_binding(&mut hub, "main-manager").await;
+    assert!(
+        orphaned.get("holder").is_none(),
+        "an ended session is never shown as the holder: {orphaned}; {}",
+        hub.hint()
+    );
+    assert_eq!(orphaned["lastHolder"]["id"], "s-1", "{}", hub.hint());
+    assert_eq!(
+        orphaned["lastHolder"]["handle"]["display"],
+        "m4:main-manager",
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(
+        orphaned["lastHolder"]["handle"]["superseded"],
+        true,
+        "{}",
+        hub.hint()
+    );
+    let ended_at = orphaned["lastHolder"]["endedAt"].as_str().unwrap_or_default();
+    assert!(
+        ended_at.starts_with("2026-11-17T15:07:00"),
+        "{ended_at}; {}",
+        hub.hint()
+    );
+
+    // A binding no session ever held says so too.
+    let never = listed_binding(&mut hub, "never-held").await;
+    assert!(never.get("holder").is_none(), "{}", hub.hint());
+    assert!(never.get("lastHolder").is_none(), "{}", hub.hint());
+
+    // A newer session registers with the handle: it is the holder now.
+    let (status, _) = hub.register("s-2", "origin-m4", running("m4", Some("main-manager"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let renewed = listed_binding(&mut hub, "main-manager").await;
+    assert_eq!(renewed["holder"]["id"], "s-2", "{}", hub.hint());
+    assert!(renewed.get("lastHolder").is_none(), "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// The names in a session's `handleHistory`, oldest first, with each one's
+/// release reason (`-` while held).
+fn history(session: &Value) -> Vec<String> {
+    session["handleHistory"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{} {}",
+                        entry["handle"]["display"].as_str().unwrap_or_default(),
+                        entry["releaseReason"].as_str().unwrap_or("-")
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// SH-AREQ8: `PATCH /api/v1/sessions/{id}` with `name` renames a live
+/// session in its scope and keeps the old name in its history; a name a live
+/// session of the scope holds is refused naming it, an invalid name is
+/// refused before anything changes, the session is addressable by its
+/// handle, and an ended session cannot be renamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq8_rename_moves_the_handle() {
+    let mut hub = Hub::start("sh-areq8-rename").await;
+    for (id, name) in [("s-a", "fix-parser"), ("s-b", "other@mgr")] {
+        let (status, _) = hub.register(id, "origin-a", running("build-07", Some(name))).await;
+        assert_eq!(status, 201, "{}", hub.hint());
+    }
+
+    let (status, renamed) =
+        hub.patch("/api/v1/sessions/s-a", json!({ "name": "fix-lexer@mgr" })).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&renamed),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(
+        history(&renamed),
+        vec!["build-07:fix-parser renamed", "build-07:fix-lexer@mgr -"],
+        "{}",
+        hub.hint()
+    );
+    // The lifecycle feed announces the rename (WSID-AREQ1): a frame with the
+    // status unchanged and the new handle, so a follower's sidebar renames
+    // the row without reading the session again.
+    let frames = hub.frame_handles("s-a");
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("session_status_changed same build-07:fix-lexer@mgr"),
+        "frames: {frames:?}; {}",
+        hub.hint()
+    );
+    let (_, resolved) = hub
+        .get(
+            "/api/v1/sessions/resolve",
+            &[("ref", "build-07:fix-lexer@mgr")],
+        )
+        .await;
+    assert_eq!(resolved["id"], "s-a", "{}", hub.hint());
+    let (_, listed) = hub.get("/api/v1/sessions", &[]).await;
+    let listed = listed["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == "s-a"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        display(&listed),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+
+    // A held name is refused naming its holder; nothing changes.
+    let (status, refused) = hub.patch("/api/v1/sessions/s-a", json!({ "name": "other@mgr" })).await;
+    assert_eq!(status, 409, "{}", hub.hint());
+    assert!(
+        refused.to_string().contains("s-b"),
+        "names the holder; {}",
+        hub.hint()
+    );
+    // An invalid name is refused with the rule, a priority beside it unapplied.
+    let (status, refused) = hub
+        .patch(
+            "/api/v1/sessions/s-a",
+            json!({ "name": "Fix Lexer", "priority": "high" }),
+        )
+        .await;
+    assert_eq!(status, 400, "{}", hub.hint());
+    assert!(
+        refused.to_string().contains("invalid session name"),
+        "{}",
+        hub.hint()
+    );
+    let (_, unchanged) = hub.get("/api/v1/sessions/s-a", &[]).await;
+    assert_eq!(
+        display(&unchanged),
+        Some("build-07:fix-lexer@mgr"),
+        "{}",
+        hub.hint()
+    );
+    assert_ne!(unchanged["priority"], "high", "{}", hub.hint());
+
+    // Addressed by its handle, as every `{id}` route is (SH-AREQ7).
+    let (status, again) = hub
+        .patch(
+            "/api/v1/sessions/build-07:fix-lexer@mgr",
+            json!({ "name": "fix-lexer-2" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(again["id"], "s-a", "{}", hub.hint());
+    assert_eq!(
+        display(&again),
+        Some("build-07:fix-lexer-2"),
+        "{}",
+        hub.hint()
+    );
+    // The freed names are free again.
+    let (status, _) = hub.patch("/api/v1/sessions/s-b", json!({ "name": "fix-parser" })).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+
+    // An ended session keeps its name.
+    let (status, _) = hub
+        .register(
+            "s-done",
+            "origin-a",
+            ended("build-07", "finished", "2026-11-29T10:00:00Z"),
+        )
+        .await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.patch("/api/v1/sessions/s-done", json!({ "name": "revived" })).await;
+    assert_eq!(status, 409, "{}", hub.hint());
+    hub.stop().await;
+}
+
+/// SH-AREQ8 across machines: a session renamed on its machine is registered
+/// again with its new name, and the hub moves its handle; a name a live
+/// session holds on the hub is not taken over, and a superseded session never
+/// takes its name back.
+#[tokio::test(flavor = "multi_thread")]
+async fn sh_areq8_reregistration_carries_a_rename_to_the_hub() {
+    let mut hub = Hub::start("sh-areq8-reregistration").await;
+    let (status, _) =
+        hub.register("s-a", "origin-a", running("build-07", Some("old-window"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.register("s-b", "origin-a", running("build-07", Some("busy"))).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+
+    let (status, answer) =
+        hub.register("s-a", "origin-a", running("build-07", Some("new-window"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&answer),
+        Some("build-07:new-window"),
+        "{}",
+        hub.hint()
+    );
+    let (_, session) = hub.get("/api/v1/sessions/s-a", &[]).await;
+    assert_eq!(
+        history(&session),
+        vec!["build-07:old-window renamed", "build-07:new-window -"],
+        "{}",
+        hub.hint()
+    );
+    // The hub's feed announces the rename it followed (WSID-AREQ1).
+    let frames = hub.frame_handles("s-a");
+    assert_eq!(
+        frames.last().map(String::as_str),
+        Some("session_status_changed same build-07:new-window"),
+        "frames: {frames:?}; {}",
+        hub.hint()
+    );
+
+    // Held on the hub: the session keeps the name it has, and the answer
+    // says so; the feed announces nothing.
+    let (status, answer) = hub.register("s-a", "origin-a", running("build-07", Some("busy"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    assert_eq!(
+        display(&answer),
+        Some("build-07:new-window"),
+        "{}",
+        hub.hint()
+    );
+    assert_eq!(hub.frame_handles("s-a"), frames, "{}", hub.hint());
+
+    // s-c replaces s-b's handle; s-b re-registering its old name keeps
+    // nothing it gave up.
+    let mut replacing = running("build-07", Some("busy"));
+    replacing["replace"] = json!(true);
+    let (status, _) = hub.register("s-c", "origin-a", replacing).await;
+    assert_eq!(status, 201, "{}", hub.hint());
+    let (status, _) = hub.register("s-b", "origin-a", running("build-07", Some("busy-2"))).await;
+    assert_eq!(status, 200, "{}", hub.hint());
+    let (_, resolved) = hub.get("/api/v1/sessions/resolve", &[("ref", "build-07:busy")]).await;
+    assert_eq!(resolved["id"], "s-c", "{}", hub.hint());
+    let (_, superseded) = hub.get("/api/v1/sessions/s-b", &[]).await;
+    assert_eq!(superseded["handle"]["superseded"], true, "{}", hub.hint());
     hub.stop().await;
 }

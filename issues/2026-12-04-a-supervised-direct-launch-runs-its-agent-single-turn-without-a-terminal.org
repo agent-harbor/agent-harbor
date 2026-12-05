@@ -1,0 +1,47 @@
+#+TITLE: A supervised direct launch (=ah <agent> --supervised=) runs its agent single-turn, without a terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open (blocks Agent Session Supervision M4 deliverable 2; question for the operator)
+  :recorded: 2026-12-04
+  :observed_in: sup-core 157d292542 + the uncommitted M4 deliverable 2 tree, =crates/ah-cli/tests/session_supervision_direct_launcher.rs= on nixos-ci-bare-002
+  :area: crates/ah-cli/src/supervised_cli_launch.rs, crates/ah-server/src/supervised_launch.rs (=direct_launch_task=), crates/ah-rest-server/src/models.rs (=InternalSession::non_interactive=), crates/ah-rest-server/src/executor.rs (=--non-interactive=)
+  :END:
+
+* Observed
+
+  =ah claude --supervised= in a terminal asks the daemon for the session and
+  execs the viewer, as Agent-Session-Supervision.md §3.2 "The CLI" says. The
+  agent the daemon starts is not the interactive TUI an unsupervised
+  =ah claude= starts: a stand-in agent behind =AH_CLAUDE_BINARY= reported
+  =tty: not a tty= and was given =--print --dangerously-skip-permissions
+  --append-system-prompt ...=. An agent that reads its standard input saw end
+  of input at once and exited 0, the session became =interrupted= with
+  "exited 0 without a completion proof", and the viewer, attaching ten
+  seconds later through the daemon (no runner socket was found), got
+  =409 no_live_execution=.
+
+* Why
+
+  §3.2 "How these are built" makes the request's =task= "the body
+  =POST /api/v1/tasks= takes". A session created from a task keeps no
+  =output= configuration (=InternalSession.output= is =None=: "None retains
+  legacy/task single-turn launch"), so =InternalSession::non_interactive()= is
+  true and the executor passes =--non-interactive= to the launcher, whose
+  Claude adapter then uses =--print= and the recorder its headless passthrough
+  path, with no PTY. Only =POST /api/v1/sessions= keeps the requested output.
+
+* Expected
+
+  M4 deliverable 2: routing direct launchers through the daemon preserves
+  "PTY/headless behavior, detach/reattach, AHR recording, question
+  automation". A foreground =ah <agent>= is an interactive terminal session.
+
+* What is needed
+
+  A decision, not a workaround: either the supervised launch request carries
+  a session whose output (interactive) is retained (a direct session, as
+  =POST /api/v1/sessions= creates, or a task field the daemon keeps for this
+  request), or §3.2 says a supervised launch is single-turn. Recorded with the
+  other deliverable 2 questions in the M4 plan's Outstanding Tasks
+  ("M4 BLOCKED (deliverable 2)").
