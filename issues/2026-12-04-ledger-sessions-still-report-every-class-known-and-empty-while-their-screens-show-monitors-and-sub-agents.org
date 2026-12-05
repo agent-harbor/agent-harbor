@@ -125,3 +125,44 @@
   main and the sub-agent transcripts").
 
   Still to read: 4d62ad2b (bare-001) and f66f60d3 (arch).
+
+* Hand-off (2026-12-05, needs-input)
+
+  Where the sub-agent lines are lost, narrowed on current =agents= (2026-12-05):
+  - Not in the ledger: the replay of d2205974's transcripts counts both
+    background commands; =ClaudeTaskLedger::result= reads a sub-agent's
+    =backgroundTaskId= like the main transcript's.
+  - Not in the feed or the projection: both recorders pass every watcher
+    event to =SessionStateFeed::transcript_signals= (crates/ah-tui/src/record.rs),
+    the watcher sets =raw_json= on every event, and =ledger_projection= keeps
+    =isSidechain=. Yet none of the four recordings holds one projection with
+    =isSidechain: true=, so no sub-agent event reached the recorder at all.
+  - Not the resumed path as such: a new test,
+    =a_resumed_claude_session_follows_its_new_sidechains= (ah-agents
+    =recorder_ingest.rs=, beside =claude_wrapper_home_records_canonical_sidechain_family=),
+    passes on current =agents=: a session taken by =--resume <id>= forwards
+    a sub-agent transcript written after the resume. It is kept on the
+    local branch =ni-sidechain-test= of =~/hs/needs-input/agent-harbor= on
+    nixos-ci-bare-003, not pushed (it is not red).
+  - A real sub-agent transcript has the fields the watcher's lineage proof
+    reads (=sessionId= of the main session, =isSidechain: true=, =agentId=,
+    the launch's =cwd=) under =<session>/subagents/agent-<id>.jsonl=.
+
+  Next, in this order:
+  1. The difference from the test: the recorders run discovery woken by the
+     daemon's native-session watch (=with_native_watch_socket=,
+     AHR-Event-Fusion.md § "Discovery wakeups through the daemon"), and the
+     =subagents/= directory of a long-lived session already exists at launch.
+     Write the test with the daemon's watch (the native-watch hub,
+     crates/ah-agents/src/session_watchers/native_watch_hub.rs) and a
+     sub-agent transcript created hours after a launch, expecting its lines
+     forwarded; it should be red.
+  2. If it is green on current =agents=, compare with the recorder build the
+     fleet runs (agent-harbor-cli 0.6.17, dotfiles pin 8e0aac4486c;
+     b24df6d946 changed the followed-file wakeups on 2026-11-26) by running
+     a stand-in session under that build.
+  3. Then the sessions on bare-001 (4d62ad2b) and arch (f66f60d3), read-only,
+     with the same two readers: the recording's =session.activity.state= and
+     =ledger-line= observations, and a ledger replay of the transcripts at
+     the capture time. The readers are investigation-only examples, not
+     committed (=ahr_obs= for ah-recorder, =ledger_at= for ah-agent-activity).
