@@ -3,6 +3,7 @@
 
 use super::*;
 use ah_config_types::manager::ManagerSeedWatch;
+use ah_domain_types::manager_feed_launch::ManagerSandbox;
 use ah_domain_types::manager_seed::{SeedCall, SeedHandoff, SeedScript, SeedStep};
 
 const S: &str = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f";
@@ -38,6 +39,7 @@ fn seed(watches: bool) -> SeedAssembly {
         },
         env: BTreeMap::from([("PATH".into(), "/tools/bin".into())]),
         operator_env: BTreeMap::from([("TMUX".into(), "/tmp/tmux-1/default,1,0".into())]),
+        sandbox: ManagerSandbox::LocalWithNetwork,
     }
 }
 
@@ -175,6 +177,52 @@ fn the_registration_carries_the_shared_launch_configuration() {
     assert!(config["env"].get("TMUX").is_none());
     assert!(config["env"].get(FORK_ROLE_ENV).is_none());
     assert!(ManagerLaunchConfig::from_value(config).is_ok());
+}
+
+/// S and the operator's fork state their sandbox before the agent's own
+/// arguments, and the registration carries it so the event forks match:
+/// the local sandbox with the network allowed by default, none when the
+/// launch turns it off (operator ruling 2026-12-04).
+#[test]
+fn every_process_states_the_sandbox() {
+    let launcher_part = |args: &[String]| -> Vec<String> {
+        args.iter().take_while(|a| *a != "--").cloned().collect()
+    };
+    let with = |sandbox: ManagerSandbox| {
+        let mut seed = seed(false);
+        seed.sandbox = sandbox;
+        plan(
+            &seed,
+            Path::new("/home/op/dotfiles"),
+            Path::new("/state"),
+            S,
+            F,
+            &resume,
+        )
+        .unwrap()
+    };
+    let local = with(ManagerSandbox::LocalWithNetwork);
+    for args in [&local.baseline.args, &local.fork.args] {
+        let ours = launcher_part(args);
+        let at = ours.iter().position(|a| a == "--allow-network").expect("network allowed");
+        assert_eq!(ours[at + 1], "true");
+        assert!(ours.windows(2).any(|w| w == ["--sandbox-type", "local"]));
+        assert!(!ours.contains(&"--no-sandbox".to_string()));
+    }
+    assert_eq!(
+        registration(&local, Path::new("/home/op/m/manager"))["launchConfig"]["sandbox"],
+        "local"
+    );
+    let off = with(ManagerSandbox::Disabled);
+    for args in [&off.baseline.args, &off.fork.args] {
+        let ours = launcher_part(args);
+        assert!(ours.contains(&"--no-sandbox".to_string()));
+        assert!(!ours.contains(&"--allow-network".to_string()));
+    }
+    assert_eq!(
+        registration(&off, Path::new("/home/op/m/manager"))["launchConfig"]["sandbox"],
+        "none"
+    );
 }
 
 /// The ledger decides: a hand-off for S, a failure with its reason, or

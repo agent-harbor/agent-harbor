@@ -47,8 +47,31 @@ pub const DEADLINE_TAG: &str = "deadline";
 /// The `owner` tag's key suffix.
 pub const OWNER_TAG: &str = "owner";
 
+/// `limits.regions` when none is configured: the contract's default
+/// allowlist. Deliberately small; an operator widens it in the host's
+/// configuration.
+pub const DEFAULT_ALLOWED_REGIONS: &[&str] = &["us-east-1"];
+/// `limits.instance_types` when none is configured: the contract's default
+/// allowlist. Deliberately small (larger types will be wanted); an operator
+/// raises it in the host's configuration.
+pub const DEFAULT_ALLOWED_INSTANCE_TYPES: &[&str] = &["t3.small", "t3.medium"];
+
+/// `limits.instances` when none is configured: 4 (the contract's parameter
+/// table).
+pub const DEFAULT_MAX_INSTANCES: u32 = 4;
+
+/// `limits.vcpus` when none is configured: 8 (the contract's parameter
+/// table).
+pub const DEFAULT_MAX_VCPUS: u32 = 8;
+
 /// The `[cloud.aws.limits]` keys.
-pub const AWS_LIMITS_CONFIG_KEYS: &[&str] = &["max-deadline"];
+pub const AWS_LIMITS_CONFIG_KEYS: &[&str] = &[
+    "max-deadline",
+    "regions",
+    "instance-types",
+    "instances",
+    "vcpus",
+];
 
 /// The limits `ah` enforces itself (AWC-AREQ5 L5): `[cloud.aws.limits]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,12 +79,28 @@ pub struct AwsLimits {
     /// `limits.max_deadline`: the longest deadline a session may request,
     /// counted from the request.
     pub max_deadline: Duration,
+    /// `limits.regions`: the regions a contract launch may create in
+    /// ([`crate::aws_launch_contract::check_allowlists`]).
+    pub regions: Vec<String>,
+    /// `limits.instance_types`: the instance types a contract launch may
+    /// launch.
+    pub instance_types: Vec<String>,
+    /// `limits.instances`: the most `ah:managed` instances the account may
+    /// hold at once; a launch past it is refused ([`crate::aws_limits`]).
+    pub instances: u32,
+    /// `limits.vcpus`: the most vCPUs those instances may hold at once; a
+    /// launch past it is refused ([`crate::aws_limits`]).
+    pub vcpus: u32,
 }
 
 impl Default for AwsLimits {
     fn default() -> Self {
         Self {
             max_deadline: DEFAULT_MAX_DEADLINE,
+            regions: DEFAULT_ALLOWED_REGIONS.iter().map(|r| r.to_string()).collect(),
+            instance_types: DEFAULT_ALLOWED_INSTANCE_TYPES.iter().map(|t| t.to_string()).collect(),
+            instances: DEFAULT_MAX_INSTANCES,
+            vcpus: DEFAULT_MAX_VCPUS,
         }
     }
 }
@@ -69,9 +108,12 @@ impl Default for AwsLimits {
 impl AwsLimits {
     /// Read `[cloud.aws.limits]`. `max-deadline` is a positive whole number
     /// of seconds, or a string of one with an `s`, `m` or `h` suffix
-    /// (`"4h"`, `"90m"`). An unknown key or a malformed value is an error
-    /// naming it, like the rest of `[cloud.aws]`; a null table is the
-    /// default.
+    /// (`"4h"`, `"90m"`). `regions` and `instance-types` are non-empty
+    /// arrays of strings (a comma-separated string is accepted too, as `ah
+    /// config set` writes one) that replace the defaults; `instances` and
+    /// `vcpus` are positive whole numbers (or strings of one). An unknown
+    /// key or a malformed value is an error naming it, like the rest of
+    /// `[cloud.aws]`; a null table is the default.
     pub fn from_config_table(table: &serde_json::Value) -> Result<Self, String> {
         let mut limits = Self::default();
         if table.is_null() {
@@ -99,8 +141,72 @@ impl AwsLimits {
                 )
             })?;
         }
+        if let Some((_, value)) = map.iter().find(|(k, v)| norm(k) == "regions" && !v.is_null()) {
+            limits.regions = parse_allowlist("regions", value)?;
+        }
+        if let Some((_, value)) =
+            map.iter().find(|(k, v)| norm(k) == "instance-types" && !v.is_null())
+        {
+            limits.instance_types = parse_allowlist("instance-types", value)?;
+        }
+        for (key, slot) in [
+            ("instances", &mut limits.instances),
+            ("vcpus", &mut limits.vcpus),
+        ] {
+            if let Some((_, value)) = map.iter().find(|(k, v)| norm(k) == key && !v.is_null()) {
+                *slot = parse_count(value).ok_or_else(|| {
+                    format!("cloud.aws.limits.{key} must be a positive whole number, not {value}")
+                })?;
+            }
+        }
         Ok(limits)
     }
+}
+
+/// A non-empty allowlist of `cloud.aws.limits.<key>`: an array of non-empty
+/// strings, or one comma-separated string. An empty list would refuse every
+/// launch, so it is an error naming the key rather than a silent refusal later.
+fn parse_allowlist(key: &str, value: &serde_json::Value) -> Result<Vec<String>, String> {
+    let entries: Vec<String> = match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "cloud.aws.limits.{key} entries must be non-empty strings, not {item}"
+                        )
+                    })
+            })
+            .collect::<Result<_, _>>()?,
+        serde_json::Value::String(s) => {
+            s.split(',').map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).collect()
+        }
+        other => {
+            return Err(format!(
+                "cloud.aws.limits.{key} must be an array of strings, not {other}"
+            ));
+        }
+    };
+    if entries.is_empty() {
+        return Err(format!(
+            "cloud.aws.limits.{key} must name at least one entry (an empty allowlist refuses \
+             every launch)"
+        ));
+    }
+    Ok(entries)
+}
+
+/// A positive whole number that fits a `u32`, given as a number or a string.
+fn parse_count(value: &serde_json::Value) -> Option<u32> {
+    let n = match value {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    u32::try_from(n).ok().filter(|n| *n > 0)
 }
 
 /// A positive duration: whole seconds, or `<n>s`, `<n>m`, `<n>h`.
@@ -242,6 +348,46 @@ mod tests {
         assert!(parse(serde_json::json!({"max-deadline": -5})).is_err());
         let typo = parse(serde_json::json!({"max-dedline": 60})).unwrap_err();
         assert!(typo.contains("max-dedline"), "{typo}");
+    }
+
+    #[test]
+    fn allowlists_default_to_the_contracts_and_replace_it_when_configured() {
+        let parse = |v: serde_json::Value| AwsLimits::from_config_table(&v);
+        let default = AwsLimits::default();
+        assert_eq!(default.regions, ["us-east-1"]);
+        assert_eq!(default.instance_types, ["t3.small", "t3.medium"]);
+        let wide = parse(serde_json::json!({
+            "regions": ["eu-central-1", "us-east-1"],
+            "instance_types": "t3.small, m5.xlarge",
+        }))
+        .unwrap();
+        assert_eq!(wide.regions, ["eu-central-1", "us-east-1"]);
+        assert_eq!(wide.instance_types, ["t3.small", "m5.xlarge"]);
+        let empty = parse(serde_json::json!({"instance-types": []})).unwrap_err();
+        assert!(empty.contains("cloud.aws.limits.instance-types"), "{empty}");
+        let wrong = parse(serde_json::json!({"regions": [1]})).unwrap_err();
+        assert!(wrong.contains("cloud.aws.limits.regions"), "{wrong}");
+    }
+
+    #[test]
+    fn the_count_limits_default_to_the_contracts_values_and_parse_positive_counts() {
+        let parse = |v: serde_json::Value| AwsLimits::from_config_table(&v);
+        let default = AwsLimits::default();
+        assert_eq!((default.instances, default.vcpus), (4, 8));
+        let set = parse(serde_json::json!({"instances": 2, "vcpus": "16"})).unwrap();
+        assert_eq!((set.instances, set.vcpus), (2, 16));
+        assert_eq!(set.max_deadline, DEFAULT_MAX_DEADLINE);
+        for bad in [
+            serde_json::json!({"instances": 0}),
+            serde_json::json!({"vcpus": -1}),
+            serde_json::json!({"vcpus": 2.5}),
+            serde_json::json!({"instances": "four"}),
+            serde_json::json!({"vcpus": 5_000_000_000_u64}),
+        ] {
+            let err = parse(bad.clone()).unwrap_err();
+            let key = bad.as_object().unwrap().keys().next().unwrap().clone();
+            assert!(err.contains(&format!("cloud.aws.limits.{key}")), "{err}");
+        }
     }
 
     #[test]

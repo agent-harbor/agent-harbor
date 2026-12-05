@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_standings;
 pub mod active_team;
 pub mod admission;
+pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
@@ -66,6 +67,7 @@ pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
+pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
 pub mod migrations;
 pub mod models;
@@ -372,6 +374,7 @@ pub use credential_pool_claims::{
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
+pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
@@ -413,6 +416,9 @@ pub use pending_drafts::{
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
 
+pub use approval_front_ends::{
+    ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};

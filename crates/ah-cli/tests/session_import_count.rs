@@ -20,6 +20,9 @@
 //!   bounded missing sample, the JSON shape, the table, and the same answer in
 //!   one request or in batches of two; the counts leave the import state and
 //!   the native store as they were;
+//! * a session that grew after its upload and whose finalize the import
+//!   deferred (its file changed within six hours) counts as growing, not as
+//!   held or unfinished; a killed first upload still counts as unfinished;
 //! * a host with no sessions (one empty lookup, all zero);
 //! * a host whose sessions are all held, and one whose sessions none are;
 //! * a server that cannot be reached: a non-zero exit, a message that says
@@ -466,6 +469,10 @@ async fn the_count_sorts_every_session_into_its_category() {
     );
     assert_eq!(counts(&report, "/totals"), (5, 1, 1, 1, 2), "{report:#}");
     assert_eq!(
+        report["totals"]["growing"], 0,
+        "no finalize is deferred here: {report:#}"
+    );
+    assert_eq!(
         counts(&report, "/agents/claude-code"),
         (5, 1, 1, 1, 2),
         "{report:#}"
@@ -522,7 +529,7 @@ async fn the_count_sorts_every_session_into_its_category() {
     assert!(
         text.lines().any(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
-            fields == ["total", "5", "1", "1", "1", "2"]
+            fields == ["total", "5", "1", "1", "0", "1", "2"]
         }),
         "{text}"
     );
@@ -535,6 +542,79 @@ async fn the_count_sorts_every_session_into_its_category() {
         host.import_files() == files_before,
         "a count wrote to the import state or the native store; log {}",
         log.path().display()
+    );
+}
+
+/// A session that grew after its upload, whose new frames the import
+/// uploaded without a finalize because its file changed within six hours
+/// (Fleet-Session-Archive.md §3 "Bulk import" step 5), is counted as growing
+/// (finalize deferred): the server acknowledges every frame the import
+/// uploaded, so its upload is not unfinished, and it is not counted held.
+/// A first upload a killed run left unfinished still counts as unfinished.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grown_session_whose_finalize_waits_counts_as_growing() {
+    let mut log = FailureLog::new(SUITE, "growing");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url);
+    host.claude(CURRENT, CWD, 2);
+    let appended = host.claude(APPENDED, CWD, 2);
+    host.upload(&mut log).await;
+
+    // A minute and a half ago: past the 60-second quiet period, after the
+    // first run's cutoff.
+    append_lines(&appended, &claude_lines(APPENDED, CWD, 2, 2));
+    let file = std::fs::OpenOptions::new().write(true).open(&appended).expect("open");
+    file.set_modified(SystemTime::now() - Duration::from_secs(90))
+        .expect("set mtime");
+    drop(file);
+    host.upload(&mut log).await;
+
+    // A first upload killed after one append (more than 256 frames).
+    host.claude(UNFINISHED, CWD, 200);
+    let killed = host
+        .run(
+            &mut log,
+            &[
+                "session", "import", "--upload", "--server", "test", "--json", "--all",
+            ],
+            &[("AH_SESSION_IMPORT_FAULT", "abort-after-appends:1")],
+        )
+        .await;
+    assert!(!killed.status.success(), "the run was aborted");
+
+    let report = host.count(&mut log, &[]).await;
+    log.note(&format!("count: {report:#}"));
+    let growing = |pointer: &str| {
+        report
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| panic!("{pointer} in {report:#}"))
+    };
+    assert_eq!(growing("/totals/growing"), 1, "{report:#}");
+    assert_eq!(growing("/agents/claude-code/growing"), 1, "{report:#}");
+    assert_eq!(
+        counts(&report, "/totals"),
+        (3, 1, 0, 1, 0),
+        "the grown session is neither held nor unfinished: {report:#}"
+    );
+
+    let table = host
+        .run(
+            &mut log,
+            &["session", "import", "--count", "--server", "test"],
+            &[],
+        )
+        .await;
+    assert!(table.status.success());
+    let text = String::from_utf8_lossy(&table.stdout);
+    assert!(text.contains("growing"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            fields == ["total", "3", "1", "0", "1", "1", "0"]
+        }),
+        "{text}"
     );
 }
 

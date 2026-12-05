@@ -59,6 +59,7 @@ pub(crate) mod recheck;
 pub mod relay;
 pub mod relay_dial;
 pub mod relay_log;
+pub mod request_metrics;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;

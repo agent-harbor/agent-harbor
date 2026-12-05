@@ -427,7 +427,12 @@ async fn checked_delivery(
         InboxItemKind::LoginRequest
         | InboxItemKind::ApprovalRequest
         | InboxItemKind::BudgetApprovalRequired
-        | InboxItemKind::AsyncFeedback => {
+        | InboxItemKind::AsyncFeedback
+        // A sudo or egress gate, an AREQ's approval and a terminal handed
+        // to a person are a person's decisions, as an approval is.
+        | InboxItemKind::SecurityApproval
+        | InboxItemKind::AreqApproval
+        | InboxItemKind::InteractiveCommand => {
             return Err(ServerError::BadRequest(
                 "the item is not a decision for the Manager".into(),
             ));

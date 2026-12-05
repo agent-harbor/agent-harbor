@@ -2903,6 +2903,25 @@
       It needs an interactive desktop, which ssh to win-ci-bare-001 cannot
       give; the exact steps are with the operator
       (=bpp-question-2026-11-28-m2u-uac-check.md=, UAC1).
+      /Approved by Zahary Karadjov, 2026-11-29 (=bpp-answers-2026-11-29-uac-5.md=;
+      the design, its limits and the interim key input on the same day,
+      =bpp-answers-2026-11-29-uac-3.md= and =bpp-answers-2026-11-29-uac-4.md=):/
+      automated per release candidate by =windows_uac_update=
+      (=tests/windows-uac-update/=, workflow =windows-uac-update.yml=, one run
+      per account: =uac-admin= answers Yes or No, =uac-user= gives an
+      administrator's credentials), with the requirements and limits in
+      Packaging.md § "Windows Updates" (the prompt is on the real secure
+      desktop, read by OCR and answered by virtual hardware input; other UAC
+      policies and the production publisher name are not covered). Declining
+      gives msiexec 1602 for both accounts. Its evidence artifact is the row's
+      evidence; the manual steps stay as the fallback. Passing for both
+      accounts on a throwaway VM on high-mem-server on 2026-11-29 (results in
+      the Verification entry). Waits for a Linux KVM/libvirt runner that keeps
+      the Windows baselines (workflow input =uac-host=) from infra. The
+      =uac-admin= result is from an earlier runner revision; by the
+      operator's decision (=bpp-answers-2026-11-29-uac-5.md=) it is rerun on
+      the final revision by the first CI run on that runner, not on another
+      interim VM, and the row is ticked after that run.
     - [ ] (l) UPD7: a 14-day expiry rule on =_staging/= in the channel-3 R2
       bucket, through =infra= (pending: the infra pull request is opened by
       its own session). Not a prerequisite of the rest; =_staging/= uploads
@@ -2932,6 +2951,10 @@
       file: tests/windows-msi-update-e2e/run.ps1
       description: On [self-hosted, windows, x64], N and N+1 MSIs signed with the development certificate, served by a local static server: N -> N+1 per user (custom directory kept) and per machine (ALLUSERS=1 /passive, same directory); a corrupt download (byte-flipped, tampered with a recomputed line, untrusted signer, an N-1 MSI renamed N+1) refused, nothing closed, the file deleted; a downgrade or an equal version offers nothing and downloads nothing; a live mock-LLM session keeps the update pending and survives, then it installs; a direct msiexec /i during a live session exits 1603 and kills nothing; a final msiexec /x during a live session (UPD2 (b)) kills nothing, keeps the session's PID alive and its output flowing, logs the running processes, moves the loaded files aside and removes them at the next restart, exiting 0 (3010 only when a file cannot be moved; the install script accepts both; approved by Zahary Karadjov, 2026-11-27), and with a user interface shows the warning, whose Cancel exits 1602 with every file in place; DISABLE_AUTOUPDATER in process, user and machine environment sends no request; a write-open of the verified MSI during apply fails; apply runs only from the private copy whose ACL is the three SIDs. The header justifies the local static server (rows (e) to (g)).
       status: passing on win-ci-bare-001, 2026-11-27 (13 of 13 cases, MSIs 0.6.900 and 0.6.901 built by tests/windows-msi-update-e2e/build.ps1 and signed with a throwaway test certificate; logs in the parent session's scratchpad m2u-e2e-logs/). The first run found every install failing with Windows Installer error 2613 (the guard sequenced before RemoveExistingProducts); fixed by placing it after (GS1 (a), approved by Zahary Karadjov, 2026-11-27). Not automated: the GUI's notify-and-install (the packaged app's fuses disable the inspector Playwright needs; the logic is unit-tested in windows-updater.test.ts), a mock-LLM ah session (the e2e MSIs carry no ah.exe; ah-mcp-connector.exe from resources\cli stands in as the live process), and the UAC prompt (row (k)). In CI (.github/workflows/windows-update-tests.yml, run 46052446933) the job never reached the test: the Reprobuild dev environment did not materialize within its 75-minute step limit, as in ci.yml's own Windows jobs (run 46100235274); recorded on issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org (owner: Reprobuild Dev Environment M8, cache substitution). The verdict-parity job passed in the same run.
+    - test_name: windows_uac_update
+      file: tests/windows-uac-update/host/uac_host.nim (with guest/driver.ps1, guest/user-step.ps1; self-tests host/t_uac_prompt.nim and guest/self-test.ps1)
+      description: Row (k)'s automation, approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-5.md). A disposable Windows 11 VM restored from a warm snapshot through gosti's libvirt backend, UAC at Windows' defaults (the prompt on the secure desktop); as uac-admin (Yes/No) and as uac-user (credentials) the logged-on account installs N per machine, starts the app and updates through the helper as the app does; the host reads the prompt by OCR and answers it with the VM's keyboard. The prompt shows "Verified publisher:" equal to the MSI signer's name and a Windows Installer package; No leaves N installed and running from the same directory with msiexec 1602 in last-result.json (measured for both accounts; 1625 never occurred and is treated the same), consumed by the relaunched app; Yes installs N+1 in place, which runs. Not proven: a person's view (OCR, virtual keyboard), other UAC policies, the production publisher name without a signed release candidate.
+      status: passing for both accounts, 6 of 6 cases each, on throwaway VMs on high-mem-server (2026-11-29; CoW overlays of golden-win11-cloudbase-ci-wulock-20261027, qemu:///session, deleted afterwards; MSIs 0.6.900 and 0.6.901 built on win-ci-bare-001). uac-admin (evidence-admin-8): the prompt read "Do you want to allow this app to make / changes to your device?", "1b0413.msi" (the installer-cache name), "Verified publisher: Agent Harbor E2E Test", "File origin: Hard drive on this computer"; Alt+Y and Alt+N answered it (Esc also declines). uac-user (evidence-user-6): the same prompt plus "To continue, enter an admin usemame and password." (OCR's spelling), "admin", "REPRO-N226DFJUD\admin", "More choices": Windows preselected the golden's own administrator, admin, so the host typed admin's password and Enter (it holds both admin's and uac-admin's and types only for a preselected account it knows). For both accounts declining made msiexec exit 1602 and the relaunched 0.6.900 consumed last-result.json; accepting installed 0.6.901 in C:\Program Files\Agent Harbor, which ran. The uac-admin result is from runner revision 8bfae1c84d2; the uac-user runs needed four runner fixes (the credential account, an OCR-tolerant package-name check, a 15 s wait before taskbar activation, a settled frame before reading); the last two also change when uac-admin's prompts are answered, and uac-admin was not rerun on the final revision, to keep the VM session within its two hours. Warm-snapshot restore: 10.8 to 130 s on the overloaded host (load average 110 to 250). Design, limits and interim key input approved by Zahary Karadjov, 2026-11-29 (bpp-answers-2026-11-29-uac-3.md, -uac-4.md); he approved the Packaging.md text and the row (k) text on 2026-11-29 (bpp-answers-2026-11-29-uac-5.md) and left the uac-admin rerun to the first CI run.
     - test_name: windows_update_verdict_parity
       file: tests/install-script-windows/UpdateVerdictParity.Tests.ps1
       description: install.ps1's ConvertFrom-AhSha256Sums, Select-AhRelease, Compare-AhVersion and Get-AhSignatureVerdict and the helper give the same verdicts on one fixture set (texts and signed files) (row (f)).
@@ -3955,16 +3978,16 @@
     - test_name: test_background_reports_os_attention_from_logind
       file: crates/ah-background/tests/os_attention.rs
       description: Against a private D-Bus system bus with a logind stand-in, locking and idling the session produces reports with the session id, =locked= true and an =last_input_at= that matches the idle hint; unlocking reports false.
-      status: planned
+      status: pending
       allowed_mocks: the logind stand-in on a private bus (no test may lock the developer's real session); justified in the file header.
     - test_name: test_background_reports_unknown_lock_and_idle_as_null
       file: crates/ah-background/tests/os_attention.rs
       description: With a source that knows neither state, the report has =locked= null and =last_input_at= null; a source stuck at idle 0 on Wayland counts as unknown (N2).
-      status: planned
+      status: pending
     - test_name: test_background_survives_a_missing_logind
       file: crates/ah-background/tests/os_attention.rs
       description: With no system bus, ah-background starts, reports unknown and logs the cause once.
-      status: planned
+      status: pending
 
 *** Key Source Files
     - crates/ah-background/ - The reporter and the session-id hand-off.

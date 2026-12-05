@@ -1720,6 +1720,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::LlmUsageTiming(_) => "llm_usage_timing",
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
+        SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
     }
 }
 
@@ -1962,6 +1963,7 @@ fn event_label(event: &SessionEvent) -> String {
         // A runner's report to its daemon (Agent Session Supervision §3.3) is
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
+        SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),
@@ -11836,6 +11838,23 @@ async fn delete_held_session(
         origin => origin,
     };
 
+    // A session's stored usage records go with it (LRC-AREQ7, "A retention
+    // bound"). A failed delete is logged; the retention sweep removes them
+    // later.
+    if deleted.is_ok() && state.config.llm_proxy_persist_usage {
+        if let Err(error) = ah_local_db::ProxyUsageRecordStore::new(state.db.pool())
+            .delete_session(tenant_ctx.org_id().as_str(), session_id)
+            .await
+        {
+            warn!(
+                session_id = %session_id,
+                error = %error,
+                "deleting a deleted session's stored usage records failed; the retention \
+                 sweep removes them"
+            );
+        }
+    }
+
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
     crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
@@ -14994,7 +15013,8 @@ fn proxy_usage_sse_frames(
     Box::pin(
         state
             .proxy_usage
-            .stream(
+            .stream_with_stored(
+                crate::proxy_usage::stored_usage_pool(state),
                 tenant_ctx.org_id().as_str(),
                 session_id,
                 pinned,

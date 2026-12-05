@@ -214,6 +214,15 @@ fn verify_extra_translator_materializes_native_artifacts() {
         );
         materialize(&outcome, root).unwrap();
 
+        // Skills land in `.agents/skills`, the location Codex documents for
+        // both the repository and the user scope (SAC-M0).
+        let skill_path = root.join(".agents/skills/figma-wireframing/SKILL.md");
+        assert!(
+            skill_path.is_file(),
+            "Codex skill must be under .agents/skills"
+        );
+        assert!(!root.join(".codex/skills").exists());
+
         let config_path = root.join(".codex/config.toml");
         assert!(config_path.is_file(), ".codex/config.toml must exist");
         let toml_text = std::fs::read_to_string(&config_path).unwrap();
@@ -230,12 +239,14 @@ fn verify_extra_translator_materializes_native_artifacts() {
 
         teardown(&outcome, root).unwrap();
         assert!(!config_path.exists());
+        assert!(!skill_path.exists());
     }
 
     // ---- Goose: MCP surface is launch args, not a file -------------------
     {
         let outcome = translate(&sources, AgentSoftware::Goose, "Goose 1.28.0").unwrap();
-        // Goose has no skill surface → the figma skill is reported unsupported,
+        // Agent Harbor writes no Goose skill yet (facet unverified, although
+        // Goose reads `.agents/skills`) → the figma skill is reported,
         // but its MCP piece translates to a remote-extension arg.
         assert!(
             outcome.unsupported.iter().any(|d| d.piece == ExtensionPieceKind::Skill),

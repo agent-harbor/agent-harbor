@@ -208,6 +208,34 @@ describe('createCallVM', () => {
     dispose();
   });
 
+  it('vcp_1e_answers_a_verdict_and_keeps_the_hubs_answer', async () => {
+    const { call, vm, dispose } = vmOver({ events: [] });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold the branch.' });
+    await vm.answerVerdict(1, 'confirm');
+    expect(call.log).toContain('verdict call-1 1 confirm');
+    expect(vm.verdicts()).toEqual([{ n: 1, state: 'confirmed', text: 'Hold the branch.' }]);
+    expect(vm.verdictBusy()).toBeUndefined();
+    dispose();
+  });
+
+  it('vcp_1e_an_edited_verdict_is_sent_with_its_text', async () => {
+    const { call, vm, dispose } = vmOver({ events: [] });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.' });
+    await vm.answerVerdict(1, 'confirm', 'Hold until Monday.');
+    expect(call.log).toContain('verdict call-1 1 confirm edited');
+    expect(vm.verdicts()[0]).toEqual({ n: 1, state: 'confirmed', text: 'Hold until Monday.' });
+    dispose();
+  });
+
+  it('a refused answer leaves the verdict as it was, and says why', async () => {
+    const { call, vm, dispose } = vmOver({ events: [], verdictAnswerFails: true });
+    call.emit({ event: 'verdict', n: 1, state: 'to_confirm', text: 'Hold.' });
+    await vm.answerVerdict(1, 'discard');
+    expect(vm.verdicts()[0]?.state).toBe('to_confirm');
+    expect(vm.verdictError()).toBe('The hub did not answer.');
+    dispose();
+  });
+
   it('stops following the call on dispose', () => {
     const { call, vm, dispose } = vmOver({ events: [] });
     dispose();

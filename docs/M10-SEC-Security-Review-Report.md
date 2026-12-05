@@ -5,6 +5,12 @@
 **Module:** `nix/nixos-modules/ah-load-balancer.nix`
 **Status:** PASS ✅
 
+> **Correction.** The rate-limit and sticky-session tests this review counts as
+> coverage (Test 4 and Test 6 of `nix/nixos-modules/tests/ah-load-balancer-test.nix`)
+> assert no rejection and no affinity, so they do not support the "Rate limiting
+> at proxy layer" gate item or the production approval. Open:
+> `issues/2026-11-30-the-load-balancers-rate-limit-test-asserts-no-rejection.org`.
+
 ## Executive Summary
 
 This security review evaluates the NixOS module for Agent Harbor Load Balancer (nginx reverse proxy) with TLS termination, rate limiting, health checks, and monitoring. The module demonstrates **excellent security practices** overall with strong TLS configuration, comprehensive security headers, proper rate limiting, and good defaults for production deployment.

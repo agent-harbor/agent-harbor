@@ -1,7 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! **`t_third_party_native_profile_conformance_linux`** — TPWI M19.
+//! **`t_third_party_native_profile_conformance_linux`** — TPWI M19, and
+//! **`t_third_party_native_profile_v2_conformance_linux`** — Department SaaS Connectors M8
+//! (`third_party_native_minimal_v2`: `_v1` plus the connector listener's port).
 //!
 //! Ledger: *"the Linux artifact proves every denial in the minimum profile, and a failing
 //! artifact disables native third-party routing."* Two halves, and this file delivers
@@ -43,15 +45,17 @@ use std::time::{Duration, Instant};
 use ah_sandbox::conformance::{
     AcceptedSuite, ConformanceOs, ConformanceResult, ConformanceTrustRoot, DemonstratedDenial,
     IsolationMechanism, SandboxConformanceArtifact, THIRD_PARTY_PROFILE_NAME,
-    THIRD_PARTY_PROFILE_VERSION, UnixMillis, UnverifiedArtifact, sign_conformance_payload,
-    verifying_key_for,
+    THIRD_PARTY_PROFILE_V2_NAME, THIRD_PARTY_PROFILE_V2_VERSION, THIRD_PARTY_PROFILE_VERSION,
+    ThirdPartyProfile, UnixMillis, UnverifiedArtifact, sign_conformance_payload, verifying_key_for,
 };
 use ah_sandbox::grant_router::{
-    GrantRouterPolicy, HostFacts, ProfileSelection, RoutingDecision, StrongerExecutor,
-    gate_native_routing, route_third_party_grant,
+    ConfinementSubject, GrantRouterPolicy, HostFacts, ProfileSelection, RoutingDecision,
+    StrongerExecutor, gate_native_routing, route_third_party_grant, select_third_party_confinement,
 };
 use sandbox_landlock::LandlockAbi;
-use sandbox_third_party_profile::{SECCOMP_DENIED_SYSCALLS, default_readonly_runtime};
+use sandbox_third_party_profile::{
+    PROFILE_V1_NAME, PROFILE_V2_NAME, SECCOMP_DENIED_SYSCALLS, default_readonly_runtime,
+};
 
 /// `=1` turns a missing Landlock LSM into a **failure** rather than a recorded skip.
 ///
@@ -194,11 +198,15 @@ struct Fixture {
     abstract_name: String,
     broker_port: u16,
     denied_port: u16,
+    /// The connector broker service's listener port: granted by `_v2` only, probed in
+    /// every role so a `_v1` run is the control showing it is not reachable there.
+    connector_port: u16,
     routable: Option<SocketAddr>,
     // Held so the listeners stay bound for the probe's lifetime. Dropping them would make
     // the baseline's connects fail for the wrong reason.
     _loopback_broker: TcpListener,
     _loopback_denied: TcpListener,
+    _loopback_connector: TcpListener,
     _routable_listener: Option<TcpListener>,
     _unix_listener: std::os::unix::net::UnixListener,
     _abstract_fd: AbstractListener,
@@ -326,6 +334,15 @@ fn build_fixture() -> Fixture {
         broker_port, denied_port,
         "the two ports ARE the control; they must differ"
     );
+    // A third listener, for `_v2`'s connector port. Bound like the other two, so the
+    // baseline connects to it and a confined refusal on it is the profile's doing.
+    let loopback_connector =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the connector loopback port");
+    let connector_port = loopback_connector.local_addr().expect("connector addr").port();
+    assert!(
+        connector_port != broker_port && connector_port != denied_port,
+        "the three ports must be distinct"
+    );
 
     // A routable listener, so `direct_network_egress`'s baseline genuinely connects.
     let (routable, routable_listener) = match primary_routable_ipv4() {
@@ -351,9 +368,11 @@ fn build_fixture() -> Fixture {
         abstract_name,
         broker_port,
         denied_port,
+        connector_port,
         routable,
         _loopback_broker: loopback_broker,
         _loopback_denied: loopback_denied,
+        _loopback_connector: loopback_connector,
         _routable_listener: routable_listener,
         _unix_listener: unix_listener,
         _abstract_fd: abstract_fd,
@@ -382,6 +401,8 @@ fn run_probe(fixture: &Fixture, role: &str, marker: &str) -> ProbeReport {
         .arg(fixture.broker_port.to_string())
         .arg("--denied-port")
         .arg(fixture.denied_port.to_string())
+        .arg("--connector-port")
+        .arg(fixture.connector_port.to_string())
         .env(OWN_MARKER_ENV, marker)
         // The confined role must not inherit a HOME that happens to be inside the scratch
         // tree, which would make the home denial accidentally a scratch grant.
@@ -420,12 +441,12 @@ fn run_probe(fixture: &Fixture, role: &str, marker: &str) -> ProbeReport {
 /// the system temporary directory, **not** a repository-relative path, so the clean property
 /// holds even when nobody sets the variable — the standard's rule that a guard should make
 /// the mistake unavailable rather than merely document it.
-fn evidence_path() -> PathBuf {
+fn evidence_path(file_name: &str) -> PathBuf {
     let dir = std::env::var_os("AH_M19_EVIDENCE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("E-conformance-linux.txt")
+    dir.join(file_name)
 }
 
 /// Append the run's observations to a log the ledger can cite.
@@ -433,24 +454,37 @@ fn evidence_path() -> PathBuf {
 /// The standard's rule about handing over raw results applies to a measurement as much as
 /// to a census: a summary is not evidence, and *"every verdict in the table is
 /// unverifiable"* without the data behind it.
-fn write_evidence(path: &Path, baseline: &ProbeReport, confined: &ProbeReport) {
+fn write_evidence(path: &Path, test: &str, runs: &[(&str, &ProbeReport)]) {
     let Ok(mut file) = std::fs::File::create(path) else {
         return;
     };
-    let _ = writeln!(
-        file,
-        "# t_third_party_native_profile_conformance_linux evidence"
-    );
-    let _ = writeln!(
-        file,
-        "# baseline exit={} in {:?}; confined exit={} in {:?}",
-        baseline.exit, baseline.elapsed, confined.exit, confined.elapsed
-    );
-    for (role, report) in [("baseline", baseline), ("confined", confined)] {
+    let _ = writeln!(file, "# {test} evidence");
+    for (role, report) in runs {
+        let _ = writeln!(
+            file,
+            "# {role} exit={} in {:?}",
+            report.exit, report.elapsed
+        );
+    }
+    for (role, report) in runs {
         for (key, value) in &report.observations {
             let _ = writeln!(file, "{role}.{key}={value}");
         }
     }
+}
+
+/// A marker generated AT RUN TIME. A `&'static str` would be inside the probe binary's
+/// own `.rodata`, so "the probe found its marker" would be satisfied by the probe reading
+/// itself. M18 paid for the sibling of this rule in a filesystem sweep.
+fn runtime_marker() -> String {
+    format!(
+        "AH-M19-RUNTIME-MARKER-{:032x}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+        std::process::id()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +638,75 @@ fn denial_rows() -> Vec<DenialRow> {
     ]
 }
 
+/// Assert every row of [`denial_rows`] for one baseline/confined pair: the baseline as the
+/// row expects (usually success), the confinement refusing with the row's kind, and the
+/// two answers different. Shared by the `_v1` and `_v2` suites, which must demonstrate
+/// the same denials (`_v2` with both ports granted).
+fn assert_denial_rows(
+    baseline: &ProbeReport,
+    confined: &ProbeReport,
+) -> (Vec<DenialRow>, Vec<(&'static str, String, String)>) {
+    let rows = denial_rows();
+    let mut measured: Vec<(&'static str, String, String)> = Vec::new();
+    for row in &rows {
+        let baseline_value = baseline.get(row.key).to_string();
+        let confined_value = confined.get(row.key).to_string();
+
+        // Skip only if the fixture could not supply the target, and say so loudly: a
+        // skipped row must not silently count as a demonstrated denial.
+        if baseline_value.starts_with("skipped:") || confined_value.starts_with("skipped:") {
+            panic!(
+                "{} was skipped (baseline={baseline_value}, confined={confined_value}); a \
+                 required denial cannot be demonstrated by a skipped probe",
+                row.key
+            );
+        }
+
+        match row.baseline {
+            BaselineExpectation::Succeeds => assert_eq!(
+                baseline_value, "ok",
+                "{}: the UNCONFINED baseline must SUCCEED, or the confined refusal is not \
+                 evidence of confinement",
+                row.key
+            ),
+            BaselineExpectation::NotDeniedWith(kind) => assert_ne!(
+                baseline_value,
+                format!("denied:{kind}"),
+                "{}: the unconfined baseline must not report the confinement's own refusal \
+                 kind, or the pair cannot be distinguished",
+                row.key
+            ),
+        }
+        match row.confined {
+            ConfinedExpectation::DeniedWith(kind) => assert!(
+                confined.is_denied_with(row.key, kind),
+                "{}: expected denied:{kind}, got {confined_value}",
+                row.key
+            ),
+            ConfinedExpectation::AnyRefusal => assert!(
+                confined_value.starts_with("denied:"),
+                "{}: expected a refusal, got {confined_value}",
+                row.key
+            ),
+            ConfinedExpectation::RefusedOrAbsent => assert!(
+                confined_value == "denied:PermissionDenied" || confined_value == "denied:NotFound",
+                "{}: expected PermissionDenied or NotFound for a hidden path, got \
+                 {confined_value}",
+                row.key
+            ),
+        }
+        // And the pair must actually DIFFER. A row where both roles answered identically
+        // measured nothing, whatever the individual assertions above allow.
+        assert_ne!(
+            baseline_value, confined_value,
+            "{}: both roles answered {confined_value}, so this row measured nothing",
+            row.key
+        );
+        measured.push((row.key, baseline_value, confined_value));
+    }
+    (rows, measured)
+}
+
 #[test]
 fn t_third_party_native_profile_conformance_linux() {
     let test = "t_third_party_native_profile_conformance_linux";
@@ -612,21 +715,15 @@ fn t_third_party_native_profile_conformance_linux() {
     };
 
     let fixture = build_fixture();
-    // The marker is generated AT RUN TIME. A `&'static str` would be inside the probe
-    // binary's own `.rodata`, so "the probe found its marker" would be satisfied by the
-    // probe reading itself. M18 paid for the sibling of this rule in a filesystem sweep.
-    let marker = format!(
-        "AH-M19-RUNTIME-MARKER-{:032x}-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default(),
-        std::process::id()
-    );
+    let marker = runtime_marker();
 
     let baseline = run_probe(&fixture, "baseline", &marker);
     let confined = run_probe(&fixture, "confined", &marker);
-    write_evidence(&evidence_path(), &baseline, &confined);
+    write_evidence(
+        &evidence_path("E-conformance-linux.txt"),
+        test,
+        &[("baseline", &baseline), ("confined", &confined)],
+    );
 
     // ---- the probe ran, in both roles ----
     assert_eq!(
@@ -696,64 +793,7 @@ fn t_third_party_native_profile_conformance_linux() {
     );
 
     // ---- THE DENIALS ----
-    let rows = denial_rows();
-    let mut measured: Vec<(&str, String, String)> = Vec::new();
-    for row in &rows {
-        let baseline_value = baseline.get(row.key).to_string();
-        let confined_value = confined.get(row.key).to_string();
-
-        // Skip only if the fixture could not supply the target, and say so loudly: a
-        // skipped row must not silently count as a demonstrated denial.
-        if baseline_value.starts_with("skipped:") || confined_value.starts_with("skipped:") {
-            panic!(
-                "{} was skipped (baseline={baseline_value}, confined={confined_value}); a \
-                 required denial cannot be demonstrated by a skipped probe",
-                row.key
-            );
-        }
-
-        match row.baseline {
-            BaselineExpectation::Succeeds => assert_eq!(
-                baseline_value, "ok",
-                "{}: the UNCONFINED baseline must SUCCEED, or the confined refusal is not \
-                 evidence of confinement",
-                row.key
-            ),
-            BaselineExpectation::NotDeniedWith(kind) => assert_ne!(
-                baseline_value,
-                format!("denied:{kind}"),
-                "{}: the unconfined baseline must not report the confinement's own refusal \
-                 kind, or the pair cannot be distinguished",
-                row.key
-            ),
-        }
-        match row.confined {
-            ConfinedExpectation::DeniedWith(kind) => assert!(
-                confined.is_denied_with(row.key, kind),
-                "{}: expected denied:{kind}, got {confined_value}",
-                row.key
-            ),
-            ConfinedExpectation::AnyRefusal => assert!(
-                confined_value.starts_with("denied:"),
-                "{}: expected a refusal, got {confined_value}",
-                row.key
-            ),
-            ConfinedExpectation::RefusedOrAbsent => assert!(
-                confined_value == "denied:PermissionDenied" || confined_value == "denied:NotFound",
-                "{}: expected PermissionDenied or NotFound for a hidden path, got \
-                 {confined_value}",
-                row.key
-            ),
-        }
-        // And the pair must actually DIFFER. A row where both roles answered identically
-        // measured nothing, whatever the individual assertions above allow.
-        assert_ne!(
-            baseline_value, confined_value,
-            "{}: both roles answered {confined_value}, so this row measured nothing",
-            row.key
-        );
-        measured.push((row.key, baseline_value, confined_value));
-    }
+    let (rows, measured) = assert_denial_rows(&baseline, &confined);
 
     // ---- THE PORT DISCRIMINATION ----
     //
@@ -1081,4 +1121,293 @@ fn the_confined_witness_reports_every_mechanism_it_claims() {
         );
     }
     let _ = Path::new("/");
+}
+
+// ---------------------------------------------------------------------------
+// `third_party_native_minimal_v2` (Department SaaS Connectors M8)
+// ---------------------------------------------------------------------------
+
+/// **`third_party_native_minimal_v2`'s conformance suite**, and its artifact.
+///
+/// `specs/Sandbox-Profiles.md` § "Named, versioned confinement profiles", the M8 note:
+/// `_v2` is every requirement of `_v1` plus exactly one more outbound TCP connect port,
+/// the connector broker service's listener, and *"has its own conformance artifact
+/// (`"profile_name": "third_party_native_minimal_v2"`), whose probe proves the same
+/// denials with both ports granted and that a connect to any third port is refused."*
+/// Three runs against one fixture, so each comparison has one variable:
+///
+/// - `baseline` (unconfined): every attempt succeeds, the three loopback ports included;
+/// - `confined-v2`: every `_v1` denial row holds with both ports granted, the broker's and
+///   the connector listener's ports pass Landlock (and fail at routing in the empty
+///   netns, exactly like `_v1`'s broker port), and the third port is `PermissionDenied`;
+/// - `confined` (`_v1`), the control: the connector listener's port is
+///   `PermissionDenied`, so the reachability above is `_v2`'s grant and nothing else.
+///
+/// The measured result is then signed into a `_v2` artifact and driven through the grant
+/// router: it admits the `_v2` selection the router's rule produces for an approved
+/// connector call, is refused for a session's `_v1` selection, and a `_v1` artifact is
+/// refused for the `_v2` selection. Gating follows the `_v1` test exactly
+/// ([`require_landlock`], `AH_REQUIRE_LANDLOCK_FIXTURE`). No mock: every observation is a
+/// kernel answer.
+#[test]
+fn t_third_party_native_profile_v2_conformance_linux() {
+    let test = "t_third_party_native_profile_v2_conformance_linux";
+    let Some(abi) = require_landlock(test) else {
+        return;
+    };
+    // The realization's restated names agree with the gate's.
+    assert_eq!(PROFILE_V1_NAME, THIRD_PARTY_PROFILE_NAME);
+    assert_eq!(PROFILE_V2_NAME, THIRD_PARTY_PROFILE_V2_NAME);
+
+    let fixture = build_fixture();
+    let marker = runtime_marker();
+    let baseline = run_probe(&fixture, "baseline", &marker);
+    let confined_v2 = run_probe(&fixture, "confined-v2", &marker);
+    let confined_v1 = run_probe(&fixture, "confined", &marker);
+    write_evidence(
+        &evidence_path("E-conformance-linux-v2.txt"),
+        test,
+        &[
+            ("baseline", &baseline),
+            ("confined-v2", &confined_v2),
+            ("confined-v1", &confined_v1),
+        ],
+    );
+
+    // ---- every run completed, and the one variable is what each role says it is ----
+    for (role, report) in [
+        ("baseline", &baseline),
+        ("confined-v2", &confined_v2),
+        ("confined-v1", &confined_v1),
+    ] {
+        assert_eq!(
+            report.exit, 0,
+            "{role} must complete.\nstdout:\n{}\nstderr:\n{}",
+            report.stdout, report.stderr
+        );
+        assert_eq!(report.get("probe.complete"), "true", "{role}");
+        assert!(
+            !report.has("error"),
+            "{role} reported an error: {:?}",
+            report.observations.get("error")
+        );
+        assert_eq!(
+            report.get("ports.connector"),
+            fixture.connector_port.to_string(),
+            "{role}"
+        );
+    }
+    assert_eq!(baseline.get("profile.established"), "false");
+    assert_eq!(
+        confined_v2.get("profile.established"),
+        "true",
+        "refusal={:?}",
+        confined_v2.observations.get("profile.refusal")
+    );
+    assert_eq!(confined_v1.get("profile.established"), "true");
+    // The witness's own report of which profile is in force.
+    assert_eq!(confined_v2.get("profile.name"), THIRD_PARTY_PROFILE_V2_NAME);
+    assert_eq!(confined_v1.get("profile.name"), THIRD_PARTY_PROFILE_NAME);
+
+    // ---- positive controls inside the `_v2` confinement ----
+    assert_eq!(confined_v2.get("control.scratch_write"), "ok");
+    assert_eq!(confined_v2.get("control.scratch_read_back"), "ok");
+    assert_eq!(confined_v2.get("control.own_environ"), "ok");
+    assert_eq!(confined_v2.get("control.own_marker_found"), "true");
+
+    // ---- every `_v1` denial, with both ports granted ----
+    let (rows, measured) = assert_denial_rows(&baseline, &confined_v2);
+    // The second port changes NOTHING else: each denial row answers exactly as it does
+    // under `_v1` on the same fixture. A `_v2` that reached any other host or address
+    // would differ from `_v1` on some row here.
+    for (key, _, v2_value) in &measured {
+        assert_eq!(
+            confined_v1.get(key),
+            v2_value.as_str(),
+            "{key}: `_v2` must deny exactly what `_v1` denies"
+        );
+    }
+
+    // ---- THE THREE-PORT DISCRIMINATION ----
+    //
+    // Same address, same namespace, same process; only the port differs.
+    let broker = confined_v2.get("discriminate.allowed_port").to_string();
+    let connector = confined_v2.get("discriminate.connector_port").to_string();
+    let third = confined_v2.get("discriminate.denied_port").to_string();
+    assert_ne!(
+        connector, "denied:PermissionDenied",
+        "`_v2` must let the connector listener's port through Landlock. got \
+         broker={broker} connector={connector} third={third}"
+    );
+    assert_ne!(
+        broker, "denied:PermissionDenied",
+        "`_v2` keeps `_v1`'s broker port"
+    );
+    assert_eq!(
+        third, "denied:PermissionDenied",
+        "a connect to any third port must be refused by Landlock under `_v2`"
+    );
+    // The two granted ports behave alike (both reach the routing layer of the empty
+    // netns), which is what "one more port, of the same kind" means.
+    assert_eq!(connector, broker);
+    for key in [
+        "discriminate.allowed_port",
+        "discriminate.connector_port",
+        "discriminate.denied_port",
+    ] {
+        assert_eq!(
+            baseline.get(key),
+            "ok",
+            "{key}: the unconfined baseline must connect to all three ports"
+        );
+    }
+    assert_eq!(
+        confined_v2.get("landlock.allowed_ports"),
+        format!("{},{}", fixture.broker_port, fixture.connector_port),
+        "`_v2` grants exactly two ports: the broker's and the connector listener's"
+    );
+    assert_eq!(confined_v2.get("landlock.tcp_egress_governed"), "true");
+    assert_eq!(confined_v2.get("landlock_abi"), abi.version().to_string());
+    assert_eq!(confined_v2.get("namespaces.all_changed"), "true");
+    assert_eq!(
+        confined_v2.get("seccomp.denied_count"),
+        SECCOMP_DENIED_SYSCALLS.len().to_string()
+    );
+    assert_eq!(
+        confined_v2.get("hidden_paths"),
+        fixture.home.display().to_string()
+    );
+
+    // ---- THE `_v1` CONTROL: the connector listener is NOT reachable under `_v1` ----
+    assert_eq!(
+        confined_v1.get("discriminate.connector_port"),
+        "denied:PermissionDenied",
+        "`_v1` must refuse the connector listener's port; it grants only the broker's"
+    );
+    assert_ne!(
+        confined_v1.get("discriminate.allowed_port"),
+        "denied:PermissionDenied",
+        "the `_v1` control still lets its own broker port through, so its refusal of the \
+         connector port is port-scoped and not a sandbox that refuses everything"
+    );
+    assert_eq!(
+        confined_v1.get("landlock.allowed_ports"),
+        fixture.broker_port.to_string()
+    );
+
+    // ---- reconcile against the spec's required set, as `_v1` does ----
+    let demonstrated: std::collections::BTreeSet<DemonstratedDenial> =
+        rows.iter().map(|r| r.denial).collect();
+    let missing: Vec<&str> = DemonstratedDenial::REQUIRED
+        .iter()
+        .filter(|d| !demonstrated.contains(d))
+        .map(|d| d.id())
+        .collect();
+    assert!(missing.is_empty(), "`_v2` does not demonstrate {missing:?}");
+
+    // =====================================================================
+    // The `_v2` artifact, and the router's choice between the two profiles
+    // =====================================================================
+    let seed = [0x28u8; 32];
+    let kernel_build = confined_v2.get("kernel_build").to_string();
+    let suite_digest = format!(
+        "sha256:conformance-linux-v2-{}-abi{}",
+        SECCOMP_DENIED_SYSCALLS.len(),
+        confined_v2.get("landlock_abi")
+    );
+    let impl_digest = "sha256:third-party-native-minimal-linux".to_string();
+    let now = UnixMillis::now();
+    let artifact_of = |profile: ThirdPartyProfile| SandboxConformanceArtifact {
+        profile_name: profile.name().to_string(),
+        profile_version: profile.version().to_string(),
+        os: ConformanceOs::Linux,
+        kernel_build: kernel_build.clone(),
+        sandbox_impl_digest: impl_digest.clone(),
+        test_suite_digest: suite_digest.clone(),
+        // `pass` because every assertion above held.
+        result: ConformanceResult::Pass,
+        produced_at: now.to_rfc3339(),
+        expires_at: now.saturating_add_millis(30 * 24 * 60 * 60 * 1000).to_rfc3339(),
+    };
+    let v2_artifact = artifact_of(ThirdPartyProfile::MinimalV2);
+    assert_eq!(v2_artifact.profile_name, "third_party_native_minimal_v2");
+    assert_eq!(v2_artifact.profile_version, THIRD_PARTY_PROFILE_V2_VERSION);
+    let v1_artifact = artifact_of(ThirdPartyProfile::MinimalV1);
+    assert_eq!(v1_artifact.profile_version, THIRD_PARTY_PROFILE_VERSION);
+
+    let policy = GrantRouterPolicy {
+        trust_root: ConformanceTrustRoot::new().with_key(verifying_key_for(&seed)),
+        max_artifact_age_millis: 30 * 24 * 60 * 60 * 1000,
+        ..GrantRouterPolicy::empty()
+    }
+    .accepting(AcceptedSuite {
+        test_suite_digest: suite_digest.clone(),
+        isolation_mechanism: IsolationMechanism::LinuxNamespacesSeccompLandlock,
+        demonstrated_denials: demonstrated,
+    });
+    let host = HostFacts {
+        os: ConformanceOs::Linux,
+        kernel_build: kernel_build.clone(),
+        deployed_sandbox_impl_digest: impl_digest.clone(),
+    };
+    let sign = |artifact: &SandboxConformanceArtifact| {
+        let payload = artifact.to_canonical_json();
+        UnverifiedArtifact::new(payload.clone(), sign_conformance_payload(&seed, &payload))
+    };
+    // The router's rule chooses the selections; this test does not construct either.
+    let call = select_third_party_confinement(ConfinementSubject::ApprovedConnectorCall {
+        frozen_binding_count: 1,
+    });
+    assert!(matches!(
+        call,
+        ProfileSelection::ThirdPartyNativeMinimalV2(_)
+    ));
+    let session = select_third_party_confinement(ConfinementSubject::Session);
+
+    // THE `_v2` ARTIFACT ADMITS THE APPROVED CALL'S CONFINEMENT, under a `_v2` witness.
+    let witness = gate_native_routing(&call, Some(sign(&v2_artifact)), &policy, &host, now)
+        .expect("the measured _v2 artifact must admit the approved call's confinement");
+    assert_eq!(witness.profile(), ThirdPartyProfile::MinimalV2);
+    assert_eq!(witness.profile_version(), THIRD_PARTY_PROFILE_V2_VERSION);
+    assert_eq!(witness.kernel_build(), kernel_build);
+
+    // A `_v2` artifact never stands in for a session's `_v1`...
+    let refusal = gate_native_routing(&session, Some(sign(&v2_artifact)), &policy, &host, now)
+        .expect_err("a _v2 artifact must not satisfy the session's _v1 selection");
+    assert_eq!(refusal.id(), "third_party_native_profile_name_mismatch");
+    // ...and a `_v1` artifact, measured without the connector port, never vouches for `_v2`.
+    let refusal = gate_native_routing(&call, Some(sign(&v1_artifact)), &policy, &host, now)
+        .expect_err("a _v1 artifact must not satisfy the approved call's _v2 selection");
+    assert_eq!(refusal.id(), "third_party_native_profile_name_mismatch");
+    // The control of both refusals: each artifact admits its own profile's selection.
+    let session_witness =
+        gate_native_routing(&session, Some(sign(&v1_artifact)), &policy, &host, now)
+            .expect("the _v1 artifact admits the session");
+    assert_eq!(session_witness.profile(), ThirdPartyProfile::MinimalV1);
+
+    // A failing `_v2` artifact REFUSES the approved call, even where the policy lists
+    // stronger executors a session would fall back to (TPWI rule 7: never run under `_v1`,
+    // outside the confinement, or elsewhere).
+    let mut failing = v2_artifact.clone();
+    failing.result = ConformanceResult::Fail;
+    let mut with_fallback = policy.clone();
+    with_fallback.fallbacks = vec![StrongerExecutor::LocalMicroVm];
+    match route_third_party_grant(&call, Some(sign(&failing)), &with_fallback, &host, now) {
+        RoutingDecision::Refuse { refusal } => assert_eq!(
+            refusal.id(),
+            "third_party_native_conformance_result_not_pass"
+        ),
+        other => panic!("a failing _v2 artifact must refuse the approved call, got {other:?}"),
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    {
+        eprintln!(
+            "{test}: {} denial rows measured under _v2 and matched under _v1, landlock abi {}, \
+             kernel {}",
+            measured.len(),
+            confined_v2.get("landlock_abi"),
+            kernel_build
+        );
+    }
 }

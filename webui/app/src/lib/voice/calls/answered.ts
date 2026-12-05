@@ -35,7 +35,7 @@ export interface AnsweredCallServices {
 /** The REST client's methods an answered call uses. */
 export type AnsweredCallApi = Pick<
   ApiClient,
-  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall'
+  'voiceCallEventsUrl' | 'voiceCallMediaUrl' | 'hangUpVoiceCall' | 'answerVoiceCallVerdict'
 >;
 
 /**
@@ -107,6 +107,7 @@ export function createApiAnsweredCallServices(
       };
     },
     hangUp: callId => api.hangUpVoiceCall(callId),
+    answerVerdict: (callId, n, action, text) => api.answerVoiceCallVerdict(callId, n, action, text),
     now: () => Date.now(),
     every(ms, tick) {
       const timer = setInterval(tick, ms);

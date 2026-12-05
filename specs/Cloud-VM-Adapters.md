@@ -467,6 +467,18 @@ and only a deadline a caller explicitly requests beyond the cap is
 refused before any AWS call
 ([Cloud-VM-AWS-Account-Contract.md § Tags and the
 deadline](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline)).
+Before its `RunInstances` such a launch also counts the account's
+`ah:managed` instances (`DescribeInstances` by that tag and the `pending`,
+`running` and `stopping` states, every page) and their vCPUs
+(`DescribeInstanceTypes`), and is refused when one more instance would
+pass `limits.instances` or the requested type's vCPUs would pass
+`limits.vcpus` (`[cloud.aws.limits] instances` and `vcpus`, 4 and 8 by
+default; the same section).
+Every
+resource id such a create returns is appended to the run's ledger and synced
+before the create returns, and the run's teardown reads the ledger to know
+what to remove ([Cloud-VM-AWS-Account-Contract.md § The
+ledger](Cloud-VM-AWS-Account-Contract.md#the-ledger)).
 
 ### Request signing
 
@@ -509,6 +521,15 @@ outbox is not yet specified.
 An unknown `[cloud.aws]` key or a value of the wrong type is an error
 naming the key: an instance is never launched with a parameter silently
 dropped.
+
+Through a minted session (the AWS account contract), a launch also gets
+the contract's launch parameters
+([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters)):
+`InstanceInitiatedShutdownBehavior=terminate` and the guest's dead-man in
+its user data on every launch, the root volume's mapping with
+`Ebs.DeleteOnTermination=true`, the region and instance-type allowlists of
+`[cloud.aws.limits]`, and, without configured `security-group-ids`, a
+per-run security group admitting `[cloud.aws.network] ingress` only.
 
 `get_vm` and `list_vms` always call `DescribeInstances`: the state,
 public IP (`ipAddress`), private IP and architecture are the instance's

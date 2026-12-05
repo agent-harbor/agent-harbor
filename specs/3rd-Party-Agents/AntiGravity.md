@@ -111,6 +111,66 @@ for the full derivation.
 
 MCP configurations translate into the global `~/.gemini/config/mcp_config.json` file. The local language server automatically reads and registers them upon starting up.
 
+Antigravity also reads a workspace `.agents/mcp_config.json`, and `agy mcp
+add` edits the user file; a custom agent may carry its own `mcpServers`
+(<https://antigravity.google/docs/customization-discovery?tab=cli>, checked
+2026-12-04).
+
+### Customization: rules, skills, subagents, hooks and permissions
+
+Antigravity (the `agy` CLI and the App/IDE) keeps user customization in
+`~/.gemini/config/` and workspace customization in `.agents/` (it also
+accepts `.agent/`, `_agents/` and `_agent/`). It is not a Gemini CLI fork; it
+shares the Gemini home. Sources, all checked 2026-12-04:
+<https://antigravity.google/docs/customization-discovery?tab=cli>,
+<https://antigravity.google/docs/rules.md>,
+<https://antigravity.google/docs/skills>,
+<https://antigravity.google/docs/subagents/>,
+<https://antigravity.google/docs/hooks?tab=cli>,
+<https://antigravity.google/docs/permissions?tab=cli>,
+<https://antigravity.google/docs/migration/claude-code/>.
+
+- **Instruction files:** `AGENTS.md` and `GEMINI.md` in the workspace and
+  each parent up to the repository root; `~/.gemini/AGENTS.md`,
+  `~/.gemini/GEMINI.md`.
+- **Rules:** `.agents/rules/*.md` and `~/.gemini/config/rules/*.md`. A rule
+  file **must** have frontmatter `trigger: always_on | model_decision | glob
+| manual` (with `description` and `globs` as the trigger needs); a rule
+  without `trigger:` is **silently dropped**. Limits: 24 KB per file and a
+  shared budget of 20k tokens. A `rules.json` manifest (`entries`,
+  `inherits`, `exclude`) can order and exclude rules.
+- **Commands:** there are no separate command files. Every skill becomes
+  `/<skill-name>` in the CLI; IDE "workflows" are being migrated to skills. No
+  argument placeholders are documented (the Claude import rewrites
+  `$ARGUMENTS` and `$1` into prose).
+- **Skills:** `.agents/skills/<name>/SKILL.md` and `~/.gemini/config/skills/`;
+  the CLI also reads `~/.gemini/antigravity-cli/skills/` and
+  `~/.gemini/skills/`, which take the highest priority. `description` is
+  required, `name` optional; directories are scanned one level deep.
+- **Subagents:** `.agents/agents/<name>.md` or `<name>/agent.md`,
+  `~/.gemini/config/agents/`; frontmatter `name`, `description`, `tools` (agy
+  tool names such as `read_file`, `edit_file`, `run_command`), `model:
+inherit|flash|pro`, `commandExecutionPolicy`, `mcpServers`, `skills`.
+  `--agent` selects one; `--mode accept-edits|auto|plan`.
+- **Hooks:** `.agents/hooks.json`, `~/.gemini/config/hooks.json`, plugins.
+  Events `SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`,
+  `PostInvocation`, `Stop`; type `command` only; camelCase JSON on stdin and
+  stdout. `PreToolUse` decisions: `allow`, `auto_approve`, `deny`, `ask`,
+  `force_ask`, `deny_unless_prior_grant`. Not Claude-compatible.
+- **Permissions:** `permissions.{allow,ask,deny}` in
+  `~/.gemini/antigravity-cli/settings.json`, as `action(target)` with actions
+  `read_file`, `write_file`, `read_url`, `execute_url`, `download_url`,
+  `command` (a prefix or `regex:`), `unsandboxed`, `mcp`; deny beats ask
+  beats allow. `toolPermission`: `request-review`, `strict`,
+  `always-proceed`, `proceed-in-sandbox`.
+- **Ignore file:** none is documented; the customization manifests have
+  `exclude`.
+
+**Agent Harbor's Extensions facets** for the Antigravity GUI: MCP servers
+**supported** through `~/.gemini/config/mcp_config.json`; skills
+**unverified** (Antigravity reads `.agents/skills`, but Agent Harbor has no
+skill writer for it yet); plugins unsupported.
+
 ### Credentials
 
 > **Status:** ✓ Import from the OS keyring and both token files | ✓ Account
@@ -330,11 +390,12 @@ Agent Harbor launches `agy` with `HOME` set to the account's managed home and
   file is created with mode 0600; an existing one is restricted to 0600 before
   it is rewritten. Every directory between the managed home and each file is
   restricted to 0700 first.
-- ✓ **Keyring-unavailable markers.** Both stacks' markers in the managed home
-  are created, or have their mtime set to now, so `agy` runs file-only: it
-  neither reads the host user's keyring login ahead of the projected account
-  nor saves the account's refreshed token into the host keyring. Failing to
-  write a marker fails the launch. `DBUS_SESSION_BUS_ADDRESS` is left alone,
+- ⚠ **Keyring-unavailable markers.** Both stacks' markers in the managed home
+  are created, or have their mtime set to now, at launch and again well
+  inside each hour for as long as the session runs, so `agy` runs file-only
+  for the whole session: it neither reads the host user's keyring login
+  ahead of the projected account nor saves the account's refreshed token
+  into the host keyring. Failing to write a marker fails the launch. `DBUS_SESSION_BUS_ADDRESS` is left alone,
   because clearing it does not stop `agy` from finding `/run/user/<uid>/bus`
   and would break D-Bus users among the agent's commands.
 - ✓ **Freshest-copy re-import.** When the account is next launched, the managed
