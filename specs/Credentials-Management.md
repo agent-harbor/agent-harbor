@@ -4008,13 +4008,16 @@ $$E_i = \min\big(b_i\, T,\ \max(0,\ S_i - s_i)\big)$$
 (for the candidate $s = 0$ and $b, S$ its upper quantiles, 0.9 by default). The first term assumes
 the session runs to the reset, the second caps it by its total.
 
-_On summing upper quantiles._ The gate adds the per-session 0.9 projections. For independent
-sessions with finite means this overstates the 0.9 quantile of their sum, and the overstatement
-grows with the number of sessions (the campaign example of [the estimator](#mas-burn) is 24% high
-at 20 sessions); for sessions that move together it is exact, not conservative; and for very heavy
-tails (shape near 1) it can understate. The margin $\mu$ absorbs part of this, and experiment X4
-measures the sum against an aggregate quantile of the live set before the sum becomes the shipped
-rule.
+_On summing upper quantiles._ The gate adds the per-session 0.9 projections. The sum is not a bound
+on the 0.9 quantile of the total in either direction. For many independent sessions with light
+tails it overstates it, and the overstatement grows with the number of sessions (the campaign
+example of [the estimator](#mas-burn) is 24% high at 20 sessions); for sessions that move together
+it is exact, not conservative; and a session whose spend has a rare large outcome above its own 0.9
+quantile can make it understate, bounded tails included (two independent sessions that spend 1 unit
+with probability 0.91 and 100 otherwise each have a 0.9 projection of 1, and their total exceeds 2
+in 17% of windows). The breach rate of `MAS-AREQ2` therefore comes from no per-session quantile: the
+margin $\mu$ and the quantile are calibrated against $\beta$ by experiment X4, which also measures
+the sum against an aggregate quantile of the live set, before the sum becomes the shipped rule.
 
 **The test.** With $\mu$ the safety margin (default 0.15), the **gate load** of the account is
 
