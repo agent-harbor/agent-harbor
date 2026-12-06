@@ -703,6 +703,9 @@ impl MuseAgent {
                 // Root options may stand on either side of `resume`
                 // (`muse resume --help`), so the operator's arguments keep
                 // their place before the subcommand.
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 match resume {
                     Some(session) => {
@@ -764,6 +767,9 @@ impl MuseAgent {
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
                 Self::apply_hook_override(&mut cmd, &hook_override);
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 cmd.arg(prompt);
                 cmd.stdin(Stdio::null());
@@ -782,6 +788,9 @@ impl MuseAgent {
                 }
                 Self::apply_mcp(&mut cmd, &config)?;
                 Self::apply_hook_override(&mut cmd, &hook_override);
+                // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+                // session settings such as the reasoning effort), before the operator's own.
+                cmd.args(&config.agent_config_args);
                 crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
                 // The MSP client owns stdin and stdout; it is the host's only
                 // connection (`muse serve --help`).

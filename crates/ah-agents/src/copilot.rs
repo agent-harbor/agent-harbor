@@ -98,7 +98,21 @@ impl CopilotAgent {
             || std::env::var_os("COPILOT_PROVIDER_BASE_URL").is_some_and(|value| !value.is_empty())
     }
 
+    #[cfg(test)]
     async fn setup_onboarding_skip(&self, home_dir: &Path, working_dir: &Path) -> AgentResult<()> {
+        self.setup_onboarding_skip_with(home_dir, working_dir, None).await
+    }
+
+    /// [`Self::setup_onboarding_skip`], merging Shared Agent Configuration's
+    /// session values (`crate::agent_config::keyed_files`) over this rewrite,
+    /// so they win over the launcher's own keys (its `theme`) and every other
+    /// key of the file, Copilot's login among them, is kept.
+    async fn setup_onboarding_skip_with(
+        &self,
+        home_dir: &Path,
+        working_dir: &Path,
+        session_settings: Option<serde_json::Value>,
+    ) -> AgentResult<()> {
         debug!("Setting up Copilot CLI configuration to skip onboarding");
 
         let config_dir = self.config_dir(home_dir);
@@ -152,7 +166,11 @@ impl CopilotAgent {
             serde_json::Value::Array(folders),
         );
 
-        let out = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).map_err(|e| {
+        let mut document = serde_json::Value::Object(obj);
+        if let Some(settings) = session_settings {
+            crate::agent_config::keyed_files::merge_over(&mut document, settings);
+        }
+        let out = serde_json::to_string_pretty(&document).map_err(|e| {
             AgentError::ConfigCreationFailed(format!(
                 "Failed to serialize Copilot config.json: {}",
                 e
@@ -381,6 +399,10 @@ impl AgentExecutor for CopilotAgent {
         // Whether the launch home is an AH-owned session home rather than the
         // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
         let using_custom_home = config.uses_isolated_home();
+        // Shared Agent Configuration's values for `config.json`, which only a
+        // managed home's rewrite takes; the marker never reaches Copilot.
+        let (session_settings, agent_config_args) =
+            crate::agent_config::keyed_files::split_launcher_settings(&config.agent_config_args);
 
         // Copy credentials if requested and home_dir differs from system HOME.
         //
@@ -408,7 +430,12 @@ impl AgentExecutor for CopilotAgent {
                 "Creating Copilot configuration to skip onboarding in {:?}",
                 config.home_dir
             );
-            self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
+            self.setup_onboarding_skip_with(
+                &config.home_dir,
+                &config.working_dir,
+                session_settings,
+            )
+            .await?;
         }
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
@@ -587,6 +614,9 @@ impl AgentExecutor for CopilotAgent {
 
         // The operator's arguments after `--`, verbatim. The prompt travels as
         // an option value, so their relative order is immaterial.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         debug!("Copilot CLI command prepared successfully");

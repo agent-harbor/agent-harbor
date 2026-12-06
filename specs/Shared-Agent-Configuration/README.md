@@ -584,6 +584,24 @@ translator reads the facet through its target (`TargetAgent::facet`), and the
 Extensions translator reads its skill and MCP facets from it
 (`extension_piece_support`).
 
+SAC-M7 (session settings) adds `crates/ah-agents/src/agent_config/session_settings.rs`
+(the emitter: model and effort, `env`, context exclusion, the behaviour
+switches and the user-scope `ui.theme`, `ui.notifications`,
+`ui.status-line`), its facet records in
+`crates/ah-scenario-format/src/agent_question/config_facet/session_settings.rs`
+(the Session form; they replace SAC-M10's seeded entries of those agent and
+key pairs, and the emitter reads them through `TargetAgent::facet`),
+the launcher-owned variable table in
+`crates/ah-config-types/src/agent_config/launcher_env.rs`, rule 1 without a
+file in `delivery.rs` (launch arguments, process variables, the default
+model), `keyed_files.rs` (session values merged key by key into a managed
+home's settings file and put back at teardown; Copilot, Grok and Qwen
+adapters merge them into their own rewrite of the file), and
+`agent_config_args` in the Codex, Copilot, Grok,
+Muse, Antigravity CLI and Amp adapters; the Claude adapter merges the
+session's `--settings` document into its own
+([Session-Settings.md § Delivery of session settings](Session-Settings.md#delivery-of-session-settings)).
+
 ☐ The rest extends:
 
 - the translator, with one module per concept (SAC-M3, SAC-M5..M7);
@@ -625,6 +643,17 @@ SAC-M4: `sac_m4_tool_mapping_round_trip`,
 (`crates/ah-cli/tests/agent_config_sac_m4.rs`);
 `shipped_model_tiers_are_the_lowest_layer`
 (`crates/config-core/tests/builtin_model_tiers.rs`).
+
+SAC-M7: `sac_m7_effort_mapping_per_agent`,
+`sac_m7_env_refuses_launcher_owned_names`,
+`sac_m7_commit_attribution_none_for_claude` and
+`sac_m7_session_settings_golden_per_agent`
+(`crates/ah-agents/tests/agent_config_sac_m7.rs`, golden files in
+`crates/ah-agents/tests/golden/agent_config/session_settings/`), and the
+launch-level `sac_m7_commit_attribution_none_for_claude`,
+`sac_m7_gemini_session_settings_file_lives_with_the_session` and
+`sac_m7_launch_refuses_a_launcher_owned_variable`
+(`crates/ah-cli/tests/agent_config_sac_m7.rs`).
 
 SAC-M10 (`crates/ah-agents/tests/agent_config_sac_m10.rs`):
 `sac_m10_facet_entry_for_every_agent_and_concept`,

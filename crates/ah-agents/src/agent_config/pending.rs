@@ -10,7 +10,7 @@
 //! detail names the milestone that brings its emitter. A `required = true`
 //! item among them therefore fails the launch, as an undeliverable required
 //! item must. When a concept's module lands (`instructions.rs`,
-//! `hooks.rs`, `permissions.rs`, `session.rs`), it replaces
+//! `hooks.rs`, `permissions.rs`), it replaces
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
@@ -298,79 +298,6 @@ pub static PERMISSIONS: PendingConcept = PendingConcept {
         }
         if let Some(strict) = &permissions.strict {
             items.push(setting("permissions.strict", strict.layer.to_string()));
-        }
-        items
-    },
-};
-
-/// Model and effort, environment, context exclusion, the behaviour switches
-/// and the terminal presentation.
-pub static SESSION_SETTINGS: PendingConcept = PendingConcept {
-    concept: "session settings",
-    milestone: "SAC-M7",
-    collect: |inputs, target| {
-        let resolution = inputs.resolution;
-        let mut items = Vec::new();
-        if let Some(effort) = &resolution.effort {
-            items.push(setting("effort", effort.layer.to_string()));
-        }
-        for (agent, settings) in &resolution.agents {
-            if !applies_to(Some(std::slice::from_ref(agent)), target.agent) {
-                continue;
-            }
-            // The facet spells a per-agent key with the agent's `--agent`
-            // spelling; the configuration may use an alias of it.
-            let canonical = target.agent.cli_arg();
-            if let Some(model) = &settings.model {
-                items.push(setting_under(
-                    &format!("agents.{canonical}.model"),
-                    &format!("agents.{agent}.model"),
-                    model.layer.to_string(),
-                ));
-            }
-            if let Some(effort) = &settings.effort {
-                items.push(setting_under(
-                    &format!("agents.{canonical}.effort"),
-                    &format!("agents.{agent}.effort"),
-                    effort.layer.to_string(),
-                ));
-            }
-        }
-        for (name, value) in &resolution.env {
-            items.push(setting_under(
-                "env",
-                &format!("env.{name}"),
-                value.layer.to_string(),
-            ));
-        }
-        for pattern in &resolution.context.ignore {
-            let mut line = setting("context.ignore", pattern.layer.to_string());
-            line.name = format!("context.ignore {}", pattern.value);
-            items.push(line);
-        }
-        if let Some(value) = &resolution.context.respect_gitignore {
-            items.push(setting(
-                "context.respect-gitignore",
-                value.layer.to_string(),
-            ));
-        }
-        if let Some(value) = &resolution.telemetry {
-            items.push(setting("telemetry", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.auto_memory {
-            items.push(setting("auto-memory", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.commit_attribution {
-            items.push(setting("commit-attribution", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.theme {
-            items.push(setting("ui.theme", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.notifications {
-            items.push(setting("ui.notifications", value.layer.to_string()));
-        }
-        if let Some(value) = &resolution.ui.status_line {
-            items.push(setting("ui.status-line", value.layer.to_string()));
         }
         items
     },
