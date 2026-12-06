@@ -1525,6 +1525,45 @@ pub fn normalize_agent_version(output: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// SAC-M7's measured session-settings records replace the seeded ones of
+    /// the same agent and key: no pair is recorded in both tables (a seeded
+    /// record left beside a measured one would still answer for the versions
+    /// before the measured one), and no record in the whole table repeats an
+    /// agent, key and version scope (the later one would never be read).
+    #[test]
+    fn each_agent_and_key_is_recorded_in_one_table_without_duplicates() {
+        let measured: Vec<&ConfigFacetEntry> = session_settings::SESSION_SETTINGS_FACETS
+            .iter()
+            .chain(session_settings::LAUNCHER_FACETS)
+            .collect();
+        assert!(!measured.is_empty());
+        for entry in &measured {
+            assert!(
+                !super::super::config_facet_records::RECORDS
+                    .iter()
+                    .chain(COMMAND_RECORDS)
+                    .any(|seeded| seeded.agent == entry.agent && seeded.key == entry.key),
+                "{:?} {} has a measured record and a seeded one",
+                entry.agent,
+                entry.key
+            );
+        }
+        let all: Vec<&ConfigFacetEntry> = CONFIG_FACETS.entries().collect();
+        for (index, entry) in all.iter().enumerate() {
+            for other in &all[index + 1..] {
+                assert!(
+                    !(entry.agent == other.agent
+                        && entry.key == other.key
+                        && format!("{:?}", entry.versions) == format!("{:?}", other.versions)),
+                    "duplicate record {:?} {} {:?}",
+                    entry.agent,
+                    entry.key,
+                    entry.versions
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_measured_version_and_later_ones_are_supported_and_earlier_ones_unverified() {
         let at = config_facet(
