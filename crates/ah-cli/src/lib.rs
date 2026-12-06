@@ -23,6 +23,7 @@ pub mod agent_config_consent;
 pub mod agent_config_launch;
 pub mod agent_launchers;
 pub mod agent_manager_cmd;
+pub mod approvals_cmd;
 pub mod areq_ledger_settings;
 pub mod ask;
 pub mod ask_engine;
@@ -741,6 +742,12 @@ pub enum Commands {
     /// show` and `ah capabilities requests`; a policy is changed in the WebUI
     /// (Settings → Capability policy), which asks for the person credential.
     Capabilities(capabilities_cmd::CapabilitiesArgs),
+    /// The front-ends that decide approval requests themselves
+    /// (`specs/Interactive-Login-Requests.md` APR-AREQ12): `ah approvals
+    /// front-ends enrol|list|revoke` and `ah approvals decide`. A front-end's
+    /// decision key lives in its platform's key store and signs only after the
+    /// platform confirms the person.
+    Approvals(approvals_cmd::ApprovalsArgs),
     /// Your public profile: `ah profile badge` configures your public
     /// telemetry badge, prints its README embed snippet and exports a static
     /// copy (`specs/Public-Telemetry-Badges.md`, `specs/CLI/profile.md`).
@@ -1222,6 +1229,7 @@ impl Cli {
             Some(Commands::Team(_)) => {}
             Some(Commands::Grants(_)) => {}
             Some(Commands::Capabilities(_)) => {}
+            Some(Commands::Approvals(_)) => {}
             Some(Commands::Profile(_)) => {}
             Some(Commands::Vm(_)) => {}
             Some(Commands::Voice(_)) => {}

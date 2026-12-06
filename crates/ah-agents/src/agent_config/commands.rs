@@ -26,8 +26,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use ah_config_types::agent_config::ConsentQuery;
 use ah_config_types::agent_config::validate::{TemplateFeatures, analyse_template};
+use ah_config_types::agent_config::{AgentConfigResolution, ConsentQuery};
 use ah_domain_types::AgentSoftware;
 use ah_scenario_format::agent_question::config_facet::{
     COMMANDS, ConfigFacet, ConfigSupport, NativeForm,
@@ -35,6 +35,7 @@ use ah_scenario_format::agent_question::config_facet::{
 pub use ah_scenario_format::agent_question::config_facet::{CommandFile, TemplateDialect};
 
 use super::delivery::{DeliveryPlanner, LaunchSite, NativeSites};
+use super::model_tiers::{ModelChoice, resolve_model, unmapped_tier_loss};
 use super::report::{LaunchReport, ReportLine, ReportResult};
 use super::{
     AgentConfigInputs, ConceptEmitter, ItemSource, NamedItem, TargetAgent, applies_to,
@@ -687,6 +688,16 @@ struct Frontmatter<'a> {
     model: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     disable_model_invocation: Option<bool>,
+    /// Claude Code: `fork` runs the command in the subagent `agent` names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<&'a str>,
+    /// Claude Code (with `context: fork`) and OpenCode (with `subtask`): the
+    /// subagent the command runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    /// OpenCode: run the command as a subtask of `agent`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtask: Option<bool>,
 }
 
 fn with_frontmatter(frontmatter: &Frontmatter<'_>, body: &str) -> String {
@@ -699,13 +710,18 @@ fn with_frontmatter(frontmatter: &Frontmatter<'_>, body: &str) -> String {
 }
 
 /// Render `command` (with its template already translated) in `form`.
+/// `model` is the model the form carries, already resolved
+/// ([`super::model_tiers::resolve_model`]) and only where the facet records
+/// the form's `model` feature ([`carries_model`]); `subagent` is the subagent
+/// the command runs in, only where the facet records the form's `subagent`
+/// feature.
 pub fn render(
     form: CommandFile,
     command: &CommandItem,
     translated: &Translated,
-    carry_model: bool,
+    model: Option<&str>,
+    subagent: Option<&str>,
 ) -> NativeCommand {
-    let model = command.model.as_deref().filter(|_| carry_model);
     let hint = command.argument_hint.as_deref();
     let body = translated.text.as_str();
     match form {
@@ -718,6 +734,11 @@ pub fn render(
                     argument_hint: hint,
                     model,
                     disable_model_invocation: None,
+                    // Both are needed: `agent` alone runs in the main
+                    // conversation (measured on 2.1.322).
+                    context: subagent.map(|_| "fork"),
+                    agent: subagent,
+                    subtask: None,
                 },
                 body,
             ),
@@ -741,6 +762,9 @@ pub fn render(
                         argument_hint: named_hint.as_deref().or(hint),
                         model: None,
                         disable_model_invocation: None,
+                        context: None,
+                        agent: None,
+                        subtask: None,
                     },
                     body,
                 ),
@@ -773,6 +797,9 @@ pub fn render(
                     argument_hint: None,
                     model: None,
                     disable_model_invocation: None,
+                    context: None,
+                    agent: None,
+                    subtask: None,
                 },
                 body,
             ),
@@ -801,6 +828,9 @@ pub fn render(
                         argument_hint: None,
                         model,
                         disable_model_invocation: None,
+                        context: None,
+                        agent: subagent,
+                        subtask: subagent.map(|_| true),
                     },
                     body,
                 ),
@@ -844,6 +874,9 @@ pub fn render(
                         argument_hint: hint,
                         model: None,
                         disable_model_invocation: manual_only.then_some(true),
+                        context: None,
+                        agent: None,
+                        subtask: None,
                     },
                     body,
                 ),
@@ -859,6 +892,9 @@ pub fn render(
                     argument_hint: hint,
                     model: None,
                     disable_model_invocation: None,
+                    context: None,
+                    agent: None,
+                    subtask: None,
                 },
                 body,
             ),
@@ -879,6 +915,8 @@ enum Outcome {
     Render {
         native: NativeCommand,
         losses: Vec<String>,
+        /// The model tier the carried model was resolved from, if any.
+        tier: Option<String>,
     },
     Refuse {
         result: ReportResult,
@@ -887,13 +925,15 @@ enum Outcome {
 }
 
 /// Decide one command for `target`: read its template, check consent for a
-/// file template's shell expansion, check the feature set and render.
+/// file template's shell expansion, check the feature set, resolve its model
+/// (a tier through `resolution`'s `model-tiers`) and render.
 pub fn decide(
     command: &CommandItem,
     target: &TargetAgent,
+    resolution: &AgentConfigResolution,
     consent: &dyn ah_config_types::agent_config::ConsentLookup,
 ) -> Result<NativeCommand, (ReportResult, String)> {
-    match decide_inner(command, target, consent) {
+    match decide_inner(command, target, resolution, consent) {
         Outcome::Render { native, .. } => Ok(native),
         Outcome::Refuse { result, detail } => Err((result, detail)),
     }
@@ -902,6 +942,7 @@ pub fn decide(
 fn decide_inner(
     command: &CommandItem,
     target: &TargetAgent,
+    resolution: &AgentConfigResolution,
     consent: &dyn ah_config_types::agent_config::ConsentLookup,
 ) -> Outcome {
     let refuse = |result, detail: String| Outcome::Refuse { result, detail };
@@ -993,24 +1034,59 @@ fn decide_inner(
         }
     };
     // A per-command model the form cannot carry is dropped, not refused: the
-    // command still runs, on the session's model.
-    let carry_model = carries_model(&facet);
-    if command.model.is_some() {
-        match facet.feature("model") {
-            ConfigSupport::Supported => {}
-            ConfigSupport::Partial(loss) => losses.push(format!("model: {loss}")),
-            ConfigSupport::Unsupported(reason) => losses.push(format!("model: {reason}")),
-            ConfigSupport::Unverified(reason) => {
-                losses.push(format!("model: unverified in this agent ({reason})"));
+    // command still runs, on the session's model. A tier resolves through
+    // `model-tiers` first (the resolver subagents use), and a tier with no
+    // model for the agent is the same kind of loss.
+    let mut model = None;
+    let mut tier = None;
+    match resolve_model(command.model.as_deref(), target.agent, resolution) {
+        ModelChoice::Inherit => {}
+        ModelChoice::UnmappedTier(name) => {
+            losses.push(unmapped_tier_loss(&name, target.agent, "the command"));
+        }
+        ModelChoice::Model {
+            model: resolved,
+            tier: resolved_from,
+        } => {
+            match facet.feature("model") {
+                ConfigSupport::Supported => {}
+                ConfigSupport::Partial(loss) => losses.push(format!("model: {loss}")),
+                ConfigSupport::Unsupported(reason) => losses.push(format!("model: {reason}")),
+                ConfigSupport::Unverified(reason) => {
+                    losses.push(format!("model: unverified in this agent ({reason})"));
+                }
+            }
+            if carries_model(&facet) {
+                model = Some(resolved);
+                tier = resolved_from;
             }
         }
     }
-    if command.subagent.is_some() {
-        losses.push("subagent: commands do not run in a subagent before SAC-M4".to_string());
+    // Running the command in a subagent, where the form has a field for it;
+    // elsewhere it runs in the main conversation, with the facet's reason.
+    // The subagent is named as the subagents emitter delivers it (its
+    // configured name).
+    let mut subagent = None;
+    if let Some(name) = command.subagent.as_deref() {
+        match facet.feature("subagent") {
+            ConfigSupport::Supported => subagent = Some(name),
+            ConfigSupport::Partial(loss) => {
+                losses.push(format!("subagent: {loss}"));
+                subagent = Some(name);
+            }
+            ConfigSupport::Unsupported(reason) => losses.push(format!(
+                "subagent: {reason}; the command runs in the main conversation"
+            )),
+            ConfigSupport::Unverified(reason) => losses.push(format!(
+                "subagent: unverified in this agent ({reason}); the command runs in the main \
+                 conversation"
+            )),
+        }
     }
     Outcome::Render {
-        native: render(file, command, &translated, carry_model),
+        native: render(file, command, &translated, model.as_deref(), subagent),
         losses,
+        tier,
     }
 }
 
@@ -1063,28 +1139,33 @@ impl ConceptEmitter for Commands {
                 report.push(line);
                 continue;
             }
-            match decide_inner(&command, target, inputs.consent) {
+            match decide_inner(&command, target, inputs.resolution, inputs.consent) {
                 Outcome::Refuse { result, detail } => {
                     line.result = result;
                     line.detail = detail;
                 }
-                Outcome::Render { native, losses } => {
-                    match delivery.place(&sites, &native.relative, native.contents.into_bytes()) {
-                        Ok(placement) => {
-                            line.native_name = Some(native.native_name);
-                            if losses.is_empty() {
-                                line.result = ReportResult::Delivered;
-                                line.detail = placement.rule.describe().to_string();
-                            } else {
-                                line.result = ReportResult::Partial;
-                                line.detail = losses.join("; ");
-                            }
+                Outcome::Render {
+                    native,
+                    losses,
+                    tier,
+                } => match delivery.place(&sites, &native.relative, native.contents.into_bytes()) {
+                    Ok(placement) => {
+                        if let Some(tier) = tier {
+                            report.use_model_tier(&tier, format!("command {}", native.native_name));
                         }
-                        Err(not_placed) => {
-                            line.detail = not_placed.reason();
+                        line.native_name = Some(native.native_name);
+                        if losses.is_empty() {
+                            line.result = ReportResult::Delivered;
+                            line.detail = placement.rule.describe().to_string();
+                        } else {
+                            line.result = ReportResult::Partial;
+                            line.detail = losses.join("; ");
                         }
                     }
-                }
+                    Err(not_placed) => {
+                        line.detail = not_placed.reason();
+                    }
+                },
             }
             report.push(line);
         }
@@ -1349,14 +1430,16 @@ mod tests {
             layer("repo", ConfigScopeTier::Untrusted, &config),
         );
         let none: HashSet<ConsentQuery> = HashSet::new();
-        let (result, detail) = decide(&repo, &target(AgentSoftware::Gemini), &none).unwrap_err();
+        let no_tiers = AgentConfigResolution::default();
+        let (result, detail) =
+            decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &none).unwrap_err();
         assert_eq!(result, ReportResult::Withheld, "{detail}");
         let granted = HashSet::from([ConsentQuery {
             key: "agent-config.commands.sum.prompt".into(),
             text: "Sum: !{git log -1}\n".into(),
             scope: "repo".into(),
         }]);
-        let native = decide(&repo, &target(AgentSoftware::Gemini), &granted).unwrap();
+        let native = decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &granted).unwrap();
         assert!(
             native.contents.contains("!{git log -1}"),
             "{}",
@@ -1364,65 +1447,124 @@ mod tests {
         );
         // Consent binds the text: a changed file is withheld again.
         std::fs::write(dir.path().join("sum.md"), "Sum: !{git log -2}\n").unwrap();
-        let (result, _) = decide(&repo, &target(AgentSoftware::Gemini), &granted).unwrap_err();
+        let (result, _) =
+            decide(&repo, &target(AgentSoftware::Gemini), &no_tiers, &granted).unwrap_err();
         assert_eq!(result, ReportResult::Withheld);
         let user = command(file, layer("user", ConfigScopeTier::Configured, &config));
-        assert!(decide(&user, &target(AgentSoftware::Gemini), &none).is_ok());
+        assert!(decide(&user, &target(AgentSoftware::Gemini), &no_tiers, &none).is_ok());
         // A missing file is reported, not dropped.
         let missing = command(
             TemplateSource::File("absent.md".into()),
             layer("user", ConfigScopeTier::Configured, &config),
         );
-        let (result, detail) = decide(&missing, &target(AgentSoftware::Gemini), &none).unwrap_err();
+        let (result, detail) =
+            decide(&missing, &target(AgentSoftware::Gemini), &no_tiers, &none).unwrap_err();
         assert_eq!(result, ReportResult::Unsupported);
         assert!(detail.starts_with("prompt-file:"), "{detail}");
     }
 
     /// `model` rides the native form where it has a field and is a `partial`
-    /// loss elsewhere; `subagent` is a loss until SAC-M4.
+    /// loss elsewhere; a tier resolves through `model-tiers` (the resolver
+    /// subagents use) and a tier with no model for the agent is a `partial`
+    /// loss; `subagent` likewise rides the forms that have a field for it.
     #[test]
     fn model_and_subagent_losses_are_partial() {
-        use ah_config_types::policy_floor::ConfigScopeTier;
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef, SessionPolicy};
+        use ah_config_types::sandbox_profiles::ConfigLayerView;
 
         let dir = tempfile::tempdir().unwrap();
         let mut item = command(
             TemplateSource::Inline("Do $ARGUMENTS".into()),
             layer("user", ConfigScopeTier::Configured, dir.path()),
         );
-        item.model = Some("fast".into());
+        let tiers = ah_config_types::agent_config::resolve_agent_config(
+            &[ConfigLayerView {
+                scope: ScopeRef::new("user", ConfigScopeTier::Configured),
+                origin: None,
+                document: serde_json::json!({
+                    "agent-config": { "model-tiers": { "fast": { "claude": "haiku" } } }
+                }),
+            }],
+            SessionPolicy::UNRESTRICTED,
+            &ah_config_types::agent_config::NoConsent,
+        );
         let consent = std::collections::HashSet::<ConsentQuery>::new();
-        let Outcome::Render { native, losses } =
-            decide_inner(&item, &target(AgentSoftware::Claude), &consent)
-        else {
-            panic!("Claude Code hosts it")
+        let decide_for = |item: &CommandItem, agent| match decide_inner(
+            item,
+            &target(agent),
+            &tiers,
+            &consent,
+        ) {
+            Outcome::Render {
+                native,
+                losses,
+                tier,
+            } => (native, losses, tier),
+            Outcome::Refuse { detail, .. } => panic!("{agent:?} hosts it: {detail}"),
         };
+
+        item.model = Some("fast".into());
+        let (native, losses, tier) = decide_for(&item, AgentSoftware::Claude);
         assert!(losses.is_empty(), "{losses:?}");
+        assert_eq!(tier.as_deref(), Some("fast"));
         assert!(
-            native.contents.contains("model: fast"),
+            native.contents.contains("model: haiku"),
             "{}",
             native.contents
         );
-        let Outcome::Render { native, losses } =
-            decide_inner(&item, &target(AgentSoftware::Gemini), &consent)
-        else {
-            panic!("Gemini hosts it")
-        };
+        // OpenCode carries a model, but the tier has none for it.
+        let (native, losses, tier) = decide_for(&item, AgentSoftware::Opencode);
+        assert_eq!(tier, None);
+        assert!(
+            losses
+                .iter()
+                .any(|loss| loss.contains("the `fast` tier has no model for opencode")),
+            "{losses:?}"
+        );
+        assert!(!native.contents.contains("model:"), "{}", native.contents);
+        // Gemini's form has no model field.
+        let (native, losses, _) = decide_for(&item, AgentSoftware::Gemini);
         assert!(
             losses.iter().any(|loss| loss.starts_with("model:")),
             "{losses:?}"
         );
-        assert!(!native.contents.contains("fast"), "{}", native.contents);
+        assert!(!native.contents.contains("haiku"), "{}", native.contents);
+        // An exact model passes through.
+        item.model = Some("claude-opus-4-1".into());
+        let (native, losses, tier) = decide_for(&item, AgentSoftware::Claude);
+        assert!(losses.is_empty() && tier.is_none(), "{losses:?}");
+        assert!(
+            native.contents.contains("model: claude-opus-4-1"),
+            "{}",
+            native.contents
+        );
+
+        // `subagent` rides the forms that run a command in a subagent
+        // (Claude Code `context: fork` + `agent`, OpenCode `agent` +
+        // `subtask`) and is a `partial` loss elsewhere.
         item.model = None;
         item.subagent = Some("reviewer".into());
-        let Outcome::Render { losses, .. } =
-            decide_inner(&item, &target(AgentSoftware::Claude), &consent)
-        else {
-            panic!("Claude Code hosts it")
-        };
+        let (native, losses, _) = decide_for(&item, AgentSoftware::Claude);
+        assert!(losses.is_empty(), "{losses:?}");
         assert!(
-            losses.iter().any(|loss| loss.contains("SAC-M4")),
+            native.contents.contains("context: fork\nagent: reviewer\n"),
+            "{}",
+            native.contents
+        );
+        let (native, losses, _) = decide_for(&item, AgentSoftware::Opencode);
+        assert!(losses.is_empty(), "{losses:?}");
+        assert!(
+            native.contents.contains("agent: reviewer\nsubtask: true\n"),
+            "{}",
+            native.contents
+        );
+        let (native, losses, _) = decide_for(&item, AgentSoftware::Gemini);
+        assert!(
+            losses.iter().any(|loss| loss.starts_with("subagent:")
+                && loss.ends_with("the command runs in the main conversation")),
             "{losses:?}"
         );
+        assert!(!native.contents.contains("reviewer"), "{}", native.contents);
     }
 
     /// Namespaces: nested where the agent reads subdirectories, flattened
@@ -1446,7 +1588,13 @@ mod tests {
             (AgentSoftware::Grok, "git-summary.md", "/git-summary"),
         ];
         for (agent, relative, native_name) in expect {
-            let native = decide(&item, &target(agent), &consent).unwrap();
+            let native = decide(
+                &item,
+                &target(agent),
+                &AgentConfigResolution::default(),
+                &consent,
+            )
+            .unwrap();
             assert_eq!(native.relative, Path::new(relative), "{agent:?}");
             assert_eq!(native.native_name, native_name, "{agent:?}");
         }
@@ -1469,6 +1617,7 @@ mod tests {
             decide(
                 &item,
                 &TargetAgent::new(agent, Some(version.to_string())),
+                &AgentConfigResolution::default(),
                 &consent,
             )
         };
