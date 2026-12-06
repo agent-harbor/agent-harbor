@@ -1824,8 +1824,9 @@ recommendation.
 
 ### Model Access and Reserve Planning (requirements approved 2026-11-14, design 🚧 proposed)
 
-_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission), which is implemented (its own
-status names the sites). Nothing else here changes the shipped `SelectionStrategy::Auto` until the
+_Status:_ 🚧 Design, except [Five-hour admission](#mas-admission) and
+[Weekly-window admission](#mas-weekly-admission), which are implemented in one gate library at the
+sites that Five-hour admission's status names. Nothing else here changes the shipped `SelectionStrategy::Auto` until the
 operator approves it. It extends the capacity planner of
 [Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
 which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
@@ -3770,8 +3771,14 @@ that time and space are negligible, and the first answer is good enough to gate 
    predicted as a distribution, used as an upper quantile, updated as the session runs, and
    trusted mostly in aggregate over a campaign.
 
-Units are the capacity units of [Per-model demand forecast](#mas-forecast), converted to the
-account's 5-hour window by the same calibration $\hat C_5$ ([admission](#mas-admission)).
+Units are the capacity units of [Per-model demand forecast](#mas-forecast). A burn or a total
+reaches each gate in the unit of the window that gate tests: the 5-hour window's for
+[Five-hour admission](#mas-admission), the weekly row's for
+[Weekly-window admission](#mas-weekly-admission). A value in capacity units (rungs 1 to 3, a live
+session's observed rate, a `burn_hint`) is converted by that window's calibration from served units
+to its unit, per `(account, model class, mode)` ([C4](#mas-research)). A window with no such
+calibration, such as a percent-only window read in points, takes the rung-4 default computed over
+that window, which is in its unit, and never an unconverted value.
 
 **Interface.** The estimator sits behind a trait so the model can change without touching the
 callers; the rest of this section is one implementation of it.
@@ -5135,7 +5142,8 @@ weekly one, and the same question is asked of it, with a horizon of days instead
 - **The rule.** Let `Ĉ_w` be the weekly capacity in the unit of the weekly row (a percent-only row
   has `Ĉ_w = 100`, as in the 5-hour gate), `rf` its remaining fraction, `R` the weekly reserve at
   this moment (`OD-37`: `R = R(T_r)`, which tapers to 0 before the reset), `T_r` the time to the weekly reset, and for a session `i` (live, or the candidate `c`)
-  `b_i` its expected consumption per hour from the session-burn estimator ladder (rungs 1 to 4, the
+  `b_i` its expected consumption per hour, in the weekly row's unit
+  ([estimator units](#mas-burn)), from the session-burn estimator ladder (rungs 1 to 4, the
   rung-4 default always present once the agent is known) at the quantile of the 5-hour gate's burn
   (`X4`) and `d_i` its expected remaining duration (`OD-39`). The candidate is admitted when
   `Ĉ_w * rf - R >= Σ_live b_i * min(d_i, T_r) + b_c * min(d_c, T_r)`: the quota that the sessions are
@@ -6332,8 +6340,8 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 > as milestone AL52 under the rule [AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
 > and the conditions agreed with the credential-acquisition campaign. Points 1, 2, 4 (the
 > `ah accounts rotate` picker; the `auto` launch path reads the same `score_account`) and 5 are
-> implemented as AL48-SEL; point 3 (the multi-slot preference and the cap) waits for rows 2 and 3
-> of the AL48-SEL decision table, and point 6 (pacing) is not adopted by selection. See
+> implemented as AL48-SEL; of point 3, the cap is row 3 of the AL48-SEL decision table (`OD-40`,
+> implemented) and the multi-slot preference waits for row 2, and point 6 (pacing) is not adopted by selection. See
 > [As implemented (AL52)](#al48-sel-as-implemented-al52).
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
@@ -6391,11 +6399,10 @@ stored rows, or read the served object
 
 ### AL48-SEL: account selection reads an absent 5-hour limit (account-limits AL52)
 
-> **Status:** ⚠ Implemented except the proposed rows (AL52, 2026-11-05): clauses 1 to 5 are in
-> code for `score_account`, the held-limit rule and `ah accounts rotate`; rows 2 and 3 of the
-> decision table await the operator and keep today's behaviour; the clause-4 admission bullet
-> and the entitlement leg of clause 3 wait for code that does not exist yet (see
-> [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
+> **Status:** ⚠ Implemented except row 2 (AL52): clauses 1 to 5 are in
+> code for `score_account`, the held-limit rule, `ah accounts rotate` and the admission stage;
+> row 2 of the decision table awaits the operator; the entitlement leg of clause 3 waits for the
+> code of rule 0 (see [As implemented (AL52)](#al48-sel-as-implemented-al52)). Milestone AL52 of the account-limits
 > campaign
 > ([2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org](../milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org)),
 > decided by the operator on 2026-11-04. The rule below is the decision; the
@@ -6483,8 +6490,8 @@ Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among the
   nothing and a held weekly window still does. `weekly_pressure` and `new_window_bonus` are
   unchanged. The proxy's reset fallback (`exhausted_window`) and `AccountLimits::usage_window` (the
   cost report, the highest-limit strategy, `ah credentials verify --json`) are not selection
-  stages and are unchanged. The five-hour admission stage has no code, so no admission code
-  changed.
+  stages and are unchanged. The admission stage (`gating_window` in
+  `crates/ah-credentials/src/admission.rs`) gates an `absent` account on its weekly window.
 - **`ah accounts rotate` (clause 4).** `pick_claude_account` reports `PickReadings::of` (the
   5-hour share through `five_hour_window`, and the state), and applies the same held-limit rule as
   `select_assignments`: while any scored candidate is free, a held one is listed under `excluded`;
@@ -6494,8 +6501,10 @@ Tests: AL52's verification (`test_al52_*` in `crates/ah-credentials`), among the
   `fiveHourLimit` (`present` / `unknown`) for every other account.
 - **Present and unknown (clause 5, row 1).** Unchanged: a property test over 256 cases compares
   the scores, held-until times and assignments with the state left at its default.
-- **Rows 2 and 3.** Not approved; not built. No multi-slot preference, and the per-account cap
-  stays `PolicyWeights::max_concurrent_per_account` (2) for every account.
+- **Row 2.** Not built: no multi-slot preference.
+- **Row 3 (`OD-40`).** An account with no window of 24 hours or less takes the configured cap
+  while its weekly gate decides, and the smaller of it and 2 while the gate is `Unavailable`
+  (`concurrency_bound` in `crates/ah-credentials/src/admission.rs`).
 
 ## Repository-Scoped Provider and Account Routing & Restrictions ✓
 

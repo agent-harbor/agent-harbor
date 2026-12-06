@@ -936,10 +936,15 @@ impl RecordingAggregator {
         self.checkpoint_liveness.forget(&session_id);
         self.inner.registry.finalize_session(&session_id);
         self.sync_recordings_index(&session_id).await;
-        if let Some(upstream) = self.direct_upstream.as_ref() {
-            upstream.session_disconnected(&session_id);
+        // The session stays live upstream while its control link is open
+        // (G1 f1): only the session's last connection here ends it there.
+        let last_connection =
+            self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
+        if last_connection {
+            if let Some(upstream) = self.direct_upstream.as_ref() {
+                upstream.session_disconnected(&session_id);
+            }
         }
-        self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
         Ok(())
     }
 
@@ -1079,7 +1084,20 @@ impl RecordingAggregator {
             self.reconnect_of(&session_id, self.control_link_connected_before(&session_id)),
         );
         let connection_generation = self.register_session_connection(&session_id);
-        self.adopt_reconnected_session(&session_id).await;
+        // A returning control link makes the session owed to the servers now
+        // (G1 f1): an idle session sends its RegisterSession only with its
+        // next event, and stayed unknown to its hub until then (f49085c3: its
+        // link at 21:51:23Z, owed at 22:21:45Z). Unless the adoption found it
+        // ended (a terminal status, an unmarked interruption, or a recording
+        // that is not a session's).
+        match self.adopt_reconnected_session(&session_id).await {
+            AdoptionOutcome::Ended => {}
+            AdoptionOutcome::Revived | AdoptionOutcome::Adopted | AdoptionOutcome::AlreadyLive => {
+                if let Some(upstream) = self.direct_upstream.as_ref() {
+                    upstream.session_started(&session_id);
+                }
+            }
+        }
         debug!(session_id = %session_id, attached, "RecordingAggregator: recorder control registered");
         let mut usage_timing = ah_rest_api_contract::UsageTimingFold::default();
         let writer_finished_first = loop {
@@ -1125,7 +1143,16 @@ impl RecordingAggregator {
                 controller.detach_recorder_control(&session_id, &sender).await;
             }
         }
-        self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
+        // The link made the session live upstream (G1 f1): when it was the
+        // session's last connection here, the session is no longer live there
+        // either. The event producer's end does the same for its own.
+        let last_connection =
+            self.schedule_disconnected_recorder_marker(&session_id, connection_generation);
+        if last_connection {
+            if let Some(upstream) = self.direct_upstream.as_ref() {
+                upstream.session_disconnected(&session_id);
+            }
+        }
         Ok(())
     }
 
@@ -1148,7 +1175,16 @@ impl RecordingAggregator {
         generation
     }
 
-    fn schedule_disconnected_recorder_marker(&self, session_id: &str, connection_generation: u64) {
+    /// End `connection_generation` of `session_id`, and return whether it was
+    /// the session's last open connection here (a recorder holds two: its
+    /// event producer and its control link). Decided under the same lock that
+    /// removes it, so of two connections that end at once exactly one is the
+    /// last (G1 f1: the caller ends the session's liveness upstream on it).
+    fn schedule_disconnected_recorder_marker(
+        &self,
+        session_id: &str,
+        connection_generation: u64,
+    ) -> bool {
         // The marker is owed when the session's LAST connection closes,
         // whichever registered last: a recorder holds two (its event producer
         // and its control link), and they close in either order. It is keyed
@@ -1160,13 +1196,14 @@ impl RecordingAggregator {
                 Err(poisoned) => poisoned.into_inner(),
             };
             let Some(state) = guard.get_mut(session_id) else {
-                return;
+                return true;
             };
             state.active_generations.remove(&connection_generation);
-            if !state.active_generations.is_empty()
-                || state.last_status.as_ref().is_none_or(is_terminal_status)
-            {
-                return;
+            if !state.active_generations.is_empty() {
+                return false;
+            }
+            if state.last_status.as_ref().is_none_or(is_terminal_status) {
+                return true;
             }
             state.generation
         };
@@ -1175,7 +1212,7 @@ impl RecordingAggregator {
                 session_id = %session_id,
                 "the daemon is shutting down; a recorder disconnect stops no session"
             );
-            return;
+            return true;
         }
 
         let this = self.clone();
@@ -1187,6 +1224,7 @@ impl RecordingAggregator {
             }
             this.mark_disconnected_recorder_if_stale(&session_id, marker_generation).await;
         });
+        true
     }
 
     /// The daemon's shutdown has begun: a recorder disconnect from now on

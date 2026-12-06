@@ -33,9 +33,9 @@ Agent Harbor uses PostgreSQL for persistent storage with a multi-tenant architec
 ### Key Features
 
 - **Full Database Backups**: SQL exports of all data (`pg_dump`)
-- **Base Backups**: Physical copies of the cluster (`pg_basebackup`) that archived WAL is replayed onto
+- **Base Backups**: Physical copies of the cluster (`pg_basebackup`) that archived WAL is replayed onto (☐ not built, see [BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal))
 - **Tenant-Scoped Backups**: Isolated backups of individual tenant data
-- **Point-in-Time Recovery (PITR)**: Restore to any point in time using WAL archives
+- **Point-in-Time Recovery (PITR)**: Restore to any point in time using WAL archives (☐ not built, as base backups)
 - **Compression**: zstd or gzip compression to reduce storage costs
 - **Encryption**: GPG encryption for sensitive data
 - **Cloud Storage**: S3 or rclone integration for offsite storage
@@ -492,6 +492,8 @@ COMMIT;
 This requires careful manual intervention and is not recommended.
 
 ### Point-in-Time Recovery (PITR)
+
+☐ Not built: the base backup it starts from is not built ([BACKUP-SETUP.md → Base Backups and WAL](../deploy/postgres/BACKUP-SETUP.md#base-backups-and-wal)).
 
 Restore database to a specific point in time using WAL archives.
 

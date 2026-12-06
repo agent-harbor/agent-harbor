@@ -330,27 +330,16 @@ The View component is a thin SolidJS wrapper that:
 ```typescript
 // webui/app/src/components/layout/ExecutorSummary.tsx
 
-import { Show, createResource, createMemo } from 'solid-js';
-import { apiClient, type ExecutorSummaryResponse } from '~/lib/api';
+import { Match, Switch, createResource } from 'solid-js';
+import { apiClient } from '~/lib/api';
 import { ExecutorSummaryVM } from '~/viewmodel/executor-summary-vm';
 
-const EMPTY_EXECUTOR_SUMMARY: ExecutorSummaryResponse = { total: 0, available: 0, byOs: {} };
-
-// A rejected resource rethrows on every read, so the fetcher settles every
-// outcome: a failed request renders the empty summary, never a crash.
-async function fetchExecutorSummary(): Promise<ExecutorSummaryResponse> {
-  try {
-    return await apiClient.getExecutorSummary();
-  } catch (error) {
-    console.error('[ExecutorSummary] Failed to fetch executor summary:', error);
-    return EMPTY_EXECUTOR_SUMMARY;
-  }
-}
-
 export const ExecutorSummary = () => {
-  const [data] = createResource(fetchExecutorSummary);
+  const [data] = createResource(() => apiClient.getExecutorSummary());
 
-  const vm = createMemo(() => new ExecutorSummaryVM(data() ?? null));
+  // A rejected resource rethrows on every read, so data() is read only after
+  // data.error and data.loading say there is a value.
+  const vm = () => new ExecutorSummaryVM(data() ?? null);
 
   // Map VM state to presentation in the JSX
   const statusColor = () => {
@@ -363,20 +352,26 @@ export const ExecutorSummary = () => {
   };
 
   return (
-    <Show when={data()}>
-      <span class={`text-xs ${statusColor()}`}>
-        {vm().countText} executors
-      </span>
-    </Show>
+    <Switch>
+      <Match when={data.error}>
+        <span class="text-xs text-gray-500">Executors unavailable</span>
+      </Match>
+      <Match when={!data.loading}>
+        <span class={`text-xs ${statusColor()}`}>
+          {vm().countText} executors
+        </span>
+      </Match>
+    </Switch>
   );
 };
 ```
 
-A resource whose fetcher can reject must not be read before its `.error` is checked:
-`data() ?? null` and `<Show when={data()}>` throw on a rejected resource
+A failed request is not an empty result: render it as its own state, never as
+the empty value ("0 executors" reads as a fleet with no machines;
+[dashboard.md → DASH-38](../../specs/Design-System/WebUI/dashboard.md)). Test
+`data.error` and `data.loading` before reading `data()`, which throws on a
+rejected resource
 ([Resource-backed stories and Solid's rethrow](how-to-run-all-test-suites-to-fix-issues.md#resource-backed-stories-and-solids-rethrow)).
-Either settle every outcome in the fetcher, as above, or test `data.error` and
-`data.loading` first and render distinct error and loading states.
 
 ### Design system
 

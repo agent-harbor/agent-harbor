@@ -33367,7 +33367,7 @@
           },
           "sandbox": {
             "type": "boolean",
-            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`: the creator resolved its own selection to `disabled`.\nA sub-session without an envelope selects nothing, so its launcher\nruns under its default profile, `local` (`specs/CLI/sandbox.md`\n§ Sandbox Profile Selection and Shared Flags, decided 2026-12-01)."
           },
           "sandboxType": {
             "type": [

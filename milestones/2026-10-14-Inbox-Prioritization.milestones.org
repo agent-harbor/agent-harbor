@@ -1476,7 +1476,7 @@
 
 ** M15: The long-lived ACP agent host, in production
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :complexity: high
    :END:
 
@@ -1507,11 +1507,92 @@
     - [x] Production FeedLedger: CaptureDirLedger reads the "claude" capture directory; an --agent acp launch writes under "acp". Built: CaptureDirLedger::claude() and ::acp().
     - [x] Install wiring: manager_fresh_spawn::install takes manager.acp-command (◐ the daemon reads it: layered_manager_acp_command) and installs the host for ClaudeCodeAcp and Agy in the ACP mode. Built: the ACP mode installs LongLivedAcpHost for claude-code-acp and, since 2026-12-03, for agy (mechanism AgyInProcessFork); a leftover row with no task is ended by marking it cancelled.
     - [x] The full-loop e2e in ACP mode: claude-code-acp first, then agy. claude-code-acp done (2026-11-25): an_ended_turn_is_continued_by_the_acp_manager passes, once an ACP launch of Claude Code is captured as Claude is (issues/2026-11-21-the-acp-mode-managers-claude-code-acp-refuses-its-capture-proxys-ca.org). agy done (2026-12-05): an_ended_turn_is_continued_by_the_agy_manager passes (316 s, agy 1.5.5 via AH_TEST_AGY) with scenarios/manager/manager-full-loop-acp-agy-continue.yaml, which also scripts agy's baseline feeds (real model turns). agy talks to the scenario mock on its Cloud Code routes (--cloud_code_endpoint) with a test OAuth token, so no credential is needed; --gemini_dir points it at the token, because `ah agent start --agent acp` runs agy in the ACP agent's isolated home. Open question, recorded for fm-mgr: where a production agy Manager finds its login (manager.account, or the user's ~/.gemini). The ended-turn cases now send consent: since B34 (FM25 S6) an ended turn needs a manager block naming any category.
-    - [ ] Review findings left open (third review, 2026-11-17): the --acp-stdio bridge has no group_watchdog, so the agent's helpers can leak when the host SIGKILLs the ah group (resolved 2026-12-04: the bridge arms a group watchdog for its agent, specs/ACP.md § Adapter Process Lifetime "The ACP stdio bridge", test a_killed_bridge_leaves_no_agent_or_helper_behind); --sandbox (local) is not refused with --acp-stdio (resolved 2026-12-05: the local sandbox keeps the caller's pipes, test agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox; it runs the bridge as PID 1 of its PID namespace, where the bridge now starts no group watchdog, which refused that owner and failed every such launch from a clean environment since 3346580134); AcpForkHost applies request_timeout to initialize, so a hung ah agent start blocks a spawn for up to 30 min (resolved 2026-12-03: the host bounds the start by its feed limit, and the starter now fails the Manager row of a start dropped at that limit, test a_start_the_host_gives_up_on_fails_its_row); the bridge drops --model (resolved 2026-12-04: --acp-stdio and acp-client --stdio-bridge refuse --model, since the caller chooses each session's model with session/set_model; tests acp_stdio_is_for_a_local_promptless_acp_launch_only, the_stdio_bridge_refuses_a_model_and_a_prompt); per-process feed state directories are never removed (resolved 2026-12-05: a process's directory is removed once it stops and when its launch fails or is abandoned, and a previous run's at install; tests a_stopped_process_leaves_no_feed_state, the_install_sweep_removes_a_previous_runs_feed_state, a_start_the_host_gives_up_on_fails_its_row); the sudo-broker preamble skip under --acp-stdio has no test (resolved 2026-12-05: apply_broker_preambles, test broker_preambles_lead_the_prompt_but_not_under_acp_stdio, which fails with the skip removed).
-    - [ ] Review findings left open (second review of the host, 2026-11-17): a fork that is never ended keeps its retired process alive until shutdown; the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered; shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits.
+    - [x] Review findings left open (third review, 2026-11-17): the --acp-stdio bridge has no group_watchdog, so the agent's helpers can leak when the host SIGKILLs the ah group (resolved 2026-12-04: the bridge arms a group watchdog for its agent, specs/ACP.md § Adapter Process Lifetime "The ACP stdio bridge", test a_killed_bridge_leaves_no_agent_or_helper_behind); --sandbox (local) is not refused with --acp-stdio (resolved 2026-12-05: the local sandbox keeps the caller's pipes, test agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox; it runs the bridge as PID 1 of its PID namespace, where the bridge now starts no group watchdog, which refused that owner and failed every such launch from a clean environment since 3346580134); AcpForkHost applies request_timeout to initialize, so a hung ah agent start blocks a spawn for up to 30 min (resolved 2026-12-03: the host bounds the start by its feed limit, and the starter now fails the Manager row of a start dropped at that limit, test a_start_the_host_gives_up_on_fails_its_row); the bridge drops --model (resolved 2026-12-04: --acp-stdio and acp-client --stdio-bridge refuse --model, since the caller chooses each session's model with session/set_model; tests acp_stdio_is_for_a_local_promptless_acp_launch_only, the_stdio_bridge_refuses_a_model_and_a_prompt); per-process feed state directories are never removed (resolved 2026-12-05: a process's directory is removed once it stops and when its launch fails or is abandoned, and a previous run's at install; tests a_stopped_process_leaves_no_feed_state, the_install_sweep_removes_a_previous_runs_feed_state, a_start_the_host_gives_up_on_fails_its_row); the sudo-broker preamble skip under --acp-stdio has no test (resolved 2026-12-05: apply_broker_preambles, test broker_preambles_lead_the_prompt_but_not_under_acp_stdio, which fails with the skip removed).
+    - [x] Review findings left open (second review of the host, 2026-11-17), resolved 2026-12-05: a fork that is never ended keeps its retired process alive until shutdown (the host now ends a replied fork not ended within the feed limit; test a_fork_its_evaluation_never_ends_is_ended_after_the_feed_limit); the ledger check assumes the proxy writes its record before the turn's response ends, and a record not flushed yet reads as unanswered (verified: the feed stage appends and flushes the record before it answers, mitm.rs; baseline_feed_turns_are_answered now checks the ledger after each answer); shutdown queues behind a spawn that holds the baseline's lock, up to several feed limits (shutdown now cancels a spawn under way; test shutdown_does_not_wait_for_a_spawns_feeds). The two new host tests fail with their fix removed.
 
 *** Verification
-    - crates/ah-rest-server/src/manager_acp_host_tests.rs (the host against doubles); crates/ah-cli/tests/acp_stdio_bridge.rs (the stdio hand-over, captured); ☐ a live e2e: the Manager session and a fork recorded from claude-code-acp through the capture proxy.
+    - test_name: a_retired_process_runs_until_its_last_fork_ends
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: A retired process runs until its last fork ends, and the new process serves the next spawn
+      status: passing
+      vacuity_guard: Asserts the old process is still up while its fork is held, and stopped once the fork ends
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: a_fork_its_evaluation_never_ends_is_ended_after_the_feed_limit
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: A fork its evaluation never ends is ended by the host after the feed limit, so it cannot keep a retired process running
+      status: passing
+      vacuity_guard: Asserts the lost fork still holds its process right after the retiring spawn
+      falsifying_mutation: Removing the post-turn grace end leaves the retired process running: the test fails
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: shutdown_does_not_wait_for_a_spawns_feeds
+      file: crates/ah-rest-server/src/manager_acp_host_tests.rs
+      description: Shutdown cancels a spawn under way instead of waiting for its feeds
+      status: passing
+      vacuity_guard: Waits until the process is started and its feed hangs before shutting down
+      falsifying_mutation: Removing the cancellation makes the shutdown wait for the hanging feed: the test times out
+      allowed_mocks: A scripted ACP agent, starter and in-memory recorder stand in for claude-code-acp and the session store: the host logic under test is the scheduling of processes and forks, and a real agent would need a provider
+    - test_name: a_start_the_host_gives_up_on_fails_its_row
+      file: crates/ah-rest-server/src/manager_acp_launch.rs
+      description: A start the host abandons fails its Manager row and leaves no feed state
+      status: passing
+      vacuity_guard: Asserts the row was opened and the feed state root made before checking they were cleaned up
+      falsifying_mutation: Removing the drop guards leaves the row open and the feed state behind: the test fails
+    - test_name: a_stopped_process_leaves_no_feed_state
+      file: crates/ah-rest-server/src/manager_acp_launch.rs
+      description: A stopped claude-code-acp process leaves no feed state directory
+      status: passing
+      vacuity_guard: Asserts the running process has its directory before stopping it
+      falsifying_mutation: Removing the removal after shutdown leaves the directory: the test fails
+      allowed_mocks: A stand-in ah answering the host's JSON-RPC requests: what is tested is the launch's bookkeeping, and a real agent would need a provider
+    - test_name: agent_start_acp_stdio_hands_the_caller_the_agents_stdio
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: ah agent start --acp-stdio, request capture on, hands the caller the agent's stdio
+      status: passing
+      vacuity_guard: Asserts the first line read back is the line written, so nothing else is on the stream
+      allowed_mocks: An echo script stands in for the ACP agent, since a real one needs a provider
+    - test_name: a_killed_bridge_leaves_no_agent_or_helper_behind
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: A SIGKILLed bridge leaves no agent or helper behind, through its group watchdog
+      status: passing
+      vacuity_guard: Asserts the agent and its helper run before the kill
+      falsifying_mutation: Not requesting the watchdog leaves no watchdog in the agent's group: the test fails
+      allowed_mocks: A shell script stands in for an agent that ignores the end of its input
+    - test_name: agent_start_acp_stdio_keeps_the_callers_stdio_in_the_local_sandbox
+      file: crates/ah-cli/tests/acp_stdio_bridge.rs
+      description: --acp-stdio in the local sandbox keeps the caller's pipes, with the bridge as the sandbox's PID 1
+      status: passing
+      vacuity_guard: Asserts the agent's parent is PID 1, so the round trip crossed the sandbox
+      allowed_mocks: An echo script stands in for the ACP agent
+    - test_name: acp_stdio_is_for_a_local_promptless_acp_launch_only
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: --acp-stdio is refused with --prompt, --model, another agent, a server or a container
+      status: passing
+      falsifying_mutation: Removing the --model refusal: the test fails
+    - test_name: broker_preambles_lead_the_prompt_but_not_under_acp_stdio
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: The broker preambles lead the prompt, but not under --acp-stdio
+      status: passing
+      falsifying_mutation: Removing the --acp-stdio skip: the test fails
+    - test_name: baseline_feed_turns_are_answered_over_http1
+      file: crates/llm-api-proxy/tests/manager_feed.rs
+      description: Feed turns are answered by the proxy, each recorded in the ledger before its answer arrives
+      status: passing
+      allowed_mocks: A fake upstream stands in for the provider; the assertion is that no feed reaches it
+    - test_name: an_ended_turn_is_continued_by_the_acp_manager
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs
+      description: Full loop on claude-code-acp: the ACP Manager continues a real Claude Code leaf's ended turn
+      status: passing
+      allowed_mocks: The LLM is the scenario mock; no test calls a real provider
+    - test_name: an_ended_turn_is_continued_by_the_agy_manager
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_full_loop_e2e.rs
+      description: Full loop on agy 1.5.5 (AH_TEST_AGY): the agy Manager feeds, forks through its language server and continues the leaf
+      status: passing
+      allowed_mocks: The LLM is the scenario mock on agy's Cloud Code routes, with a test OAuth token
+    - test_name: e2e_the_managers_agy_agent_forks_prompts_and_deletes
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
+      description: agy forks through ForkConversation, prompts concurrent forks and deletes them
+      status: passing
+      allowed_mocks: The LLM is the scenario mock
 
 ** M16: The persisted session_wait_state
    :PROPERTIES:

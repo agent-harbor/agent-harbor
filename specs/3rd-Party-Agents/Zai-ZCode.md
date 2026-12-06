@@ -582,7 +582,7 @@ yet.`; in `guarded`: `No permission client configured`). `AskUserQuestion`,
 
 ### Agent-Question Automation & Capability-Model Obligations
 
-Status per obligation (1, 2, 4, 5, 6 and 7 done in M12):
+Status per obligation (1, 2, 4, 5 and 6 done in M12; 7 as its item states):
 
 1. **`QuestionAgent::Zcode`** in
    `crates/ah-scenario-format/src/agent_question/capabilities.rs`, wired into

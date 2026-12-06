@@ -414,7 +414,7 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   request role gets SELECT and INSERT only. Its text key has no sequence.
 /// * `manager_session_installers`: the installer of each Manager session
 ///   (Manager-Agent.md FM-AREQ52, FM23 step 5; migration
-///   `20261205000400_manager_session_installers`).
+///   `20261206001000_manager_session_installers`).
 ///   `ManagerSessionInstallers` records a session's installer once when the
 ///   Manager session is launched (`INSERT … ON CONFLICT DO NOTHING`) and
 ///   reads it back whenever the server mints the session's credential (a

@@ -320,8 +320,8 @@ ledger and materialized rollup, and each organization's badge opt-out. They are 
 the ledger, its per-organization observations and the opt-out carry `org_id`, the settings
 and rollups are keyed by user alone, and the one reader of all eight is the badge service,
 which works across users and across organizations by design. The owner's badge projection
-(amended in M9, approval: pending) carries both a user and `org_id`, and takes the tenant
-floor on `org_id`.
+carries both a user and `org_id`, and takes the tenant floor on `org_id`. _Approved
+2026-12-06 by ZK (badges M9: the badge projection's isolation class)._
 
 | Relation                        | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                                   |
 | ------------------------------- | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
