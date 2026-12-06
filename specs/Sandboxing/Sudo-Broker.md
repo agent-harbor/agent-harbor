@@ -610,9 +610,15 @@ requests take the same path
   (`AH_RECORDER_IPC_SOCKET`), which the agent reaches, refuses every gate
   report. After a runner handover the successor serves the fresh launcher
   it starts a link of its own; a limit rollover's re-made launch is handed
-  none. On Windows no recorder serves a link. The link carries reports
-  only, from the launcher to the recorder; a decision's way back to the
-  broker is the next bullets'.
+  On Windows no recorder serves a link. A person's decision travels the
+  other way on the same connection: the recorder writes it to the launcher
+  (the request id, the decision and its scope, and the fallback backend's
+  transient credential when there is one), and the launcher resolves the
+  parked request on its broker. The recorder takes a decision only from its
+  attested control link to the daemon (never its session socket, which
+  followers reach), refuses (denies) one it cannot read for certain, and
+  waits at most 5 s to write it; a decision that cannot reach the launcher
+  is dropped and logged, and the request waits on, or expires.
 - **What the recorder appends.** For a park, an `approval_required` event:
   `category` `sudo` (or `egress`), `request` the broker's request id
   (`sudo:<id>`, `egress:<id>`), `summary` the command and the user it runs

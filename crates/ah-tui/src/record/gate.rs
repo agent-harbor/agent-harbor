@@ -65,8 +65,11 @@ pub(super) fn link_env(
     if !records_launcher(args) {
         return None;
     }
-    match server.serve_gate_link(Arc::clone(pty_child), depth) {
-        Ok(address) => Some((
+    let session_id = args.session_id.as_deref().unwrap_or_default();
+    match server.serve_gate_link(session_id, Arc::clone(pty_child), depth) {
+        // The sender of decisions stays with `ah_recorder::gate_link`, which
+        // the control link delivers them through.
+        Ok((address, _decisions)) => Some((
             ah_recorder::gate_link::GATE_LINK_SOCKET_ENV.into(),
             address.to_string_lossy().into_owned(),
         )),

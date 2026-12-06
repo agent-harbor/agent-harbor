@@ -28,6 +28,12 @@
 //! answer: a slow recorder cannot stall a broker thread past the write
 //! timeout, and a timed-out write closes the link rather than leaving it out
 //! of step.
+//!
+//! A person's decision travels the other way on the same connection: the
+//! recorder writes a [`GateDecision`] ([`GateLinkSender`]), and the
+//! launcher's reader hands it to the broker ([`GateLinkWriter::on_decisions`]).
+//! A decision may carry the fallback backend's transient credential, which
+//! lives only in memory on this path: no log or `Debug` output shows it.
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -85,6 +91,200 @@ fn admits(
         }
 }
 
+/// The scope at which a decision is persisted (the broker's `PolicyScope`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateScope {
+    /// Valid only for the current session.
+    Session,
+    /// Persisted per user across sessions.
+    User,
+    /// Persisted per project.
+    Project,
+    /// Persisted organization-wide.
+    Organization,
+}
+
+/// What a person decided about a parked request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateVerdict {
+    /// Allow this request once.
+    Allow,
+    /// Refuse this request once.
+    Deny,
+    /// Allow it, and persist the approval at the scope.
+    AllowPersist(GateScope),
+    /// Refuse it, and persist the refusal at the scope.
+    DenyPersist(GateScope),
+}
+
+/// A person's decision on the request the broker parked as
+/// `<gate>:<request_id>`, travelling from the recorder to the launcher.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GateDecision {
+    /// `sudo` or `egress`.
+    pub gate: String,
+    /// The broker's request id.
+    pub request_id: u64,
+    /// The decision.
+    pub verdict: GateVerdict,
+    /// The fallback backend's transient credential, when the decision arms
+    /// it. Never logged or shown.
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for GateDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateDecision")
+            .field("gate", &self.gate)
+            .field("request_id", &self.request_id)
+            .field("verdict", &self.verdict)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// A [`GateDecision`] on the wire.
+#[derive(ssz_derive::Encode, ssz_derive::Decode)]
+struct DecisionFrame {
+    gate: Vec<u8>,
+    request_id: u64,
+    /// 0 allow, 1 deny, 2 allow and persist, 3 deny and persist.
+    verdict: u8,
+    /// 0 session, 1 user, 2 project, 3 organization (persisting verdicts).
+    scope: u8,
+    has_credential: bool,
+    credential: Vec<u8>,
+}
+
+impl GateDecision {
+    fn frame(&self) -> Vec<u8> {
+        let scope_byte = |scope: GateScope| match scope {
+            GateScope::Session => 0,
+            GateScope::User => 1,
+            GateScope::Project => 2,
+            GateScope::Organization => 3,
+        };
+        let (verdict, scope) = match self.verdict {
+            GateVerdict::Allow => (0, 0),
+            GateVerdict::Deny => (1, 0),
+            GateVerdict::AllowPersist(scope) => (2, scope_byte(scope)),
+            GateVerdict::DenyPersist(scope) => (3, scope_byte(scope)),
+        };
+        let bytes = DecisionFrame {
+            gate: self.gate.clone().into_bytes(),
+            request_id: self.request_id,
+            verdict,
+            scope,
+            has_credential: self.credential.is_some(),
+            credential: self.credential.clone().unwrap_or_default().into_bytes(),
+        }
+        .as_ssz_bytes();
+        let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
+        frame.extend(bytes);
+        frame
+    }
+
+    fn from_frame(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+        let frame = DecisionFrame::from_ssz_bytes(bytes)
+            .map_err(|error| invalid(&format!("a decision frame: {error:?}")))?;
+        let scope = match frame.scope {
+            0 => GateScope::Session,
+            1 => GateScope::User,
+            2 => GateScope::Project,
+            3 => GateScope::Organization,
+            _ => return Err(invalid("a decision's scope")),
+        };
+        let verdict = match frame.verdict {
+            0 => GateVerdict::Allow,
+            1 => GateVerdict::Deny,
+            2 => GateVerdict::AllowPersist(scope),
+            3 => GateVerdict::DenyPersist(scope),
+            _ => return Err(invalid("a decision's verdict")),
+        };
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).map_err(|_| invalid("UTF-8"));
+        Ok(Self {
+            gate: text(frame.gate)?,
+            request_id: frame.request_id,
+            verdict,
+            credential: if frame.has_credential {
+                Some(text(frame.credential)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+/// The recorder's end of the gate link for decisions: it writes each
+/// [`GateDecision`] to the launcher once the launcher is admitted. Clone it
+/// to hand it where decisions arrive.
+#[derive(Clone, Default)]
+pub struct GateLinkSender {
+    stream: Arc<Mutex<Option<UnixStream>>>,
+}
+
+impl GateLinkSender {
+    /// Write `decision` to the launcher. An error when no launcher holds the
+    /// link (none admitted yet, or it closed), or the write failed (which
+    /// closes the link for decisions).
+    pub fn send(&self, decision: &GateDecision) -> io::Result<()> {
+        let mut stream = self.stream.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(link) = stream.as_mut() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no launcher holds this recording's gate link",
+            ));
+        };
+        let frame = decision.frame();
+        if frame.len() > MAX_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a decision too large to send",
+            ));
+        }
+        let written = link.write_all(&frame);
+        if written.is_err() {
+            // A frame cut short would leave the launcher's reader out of step.
+            let _ = link.shutdown(std::net::Shutdown::Write);
+            *stream = None;
+        }
+        written
+    }
+
+    fn hold(&self, stream: Option<UnixStream>) {
+        *self.stream.lock().unwrap_or_else(|poison| poison.into_inner()) = stream;
+    }
+}
+
+/// The decisions sender of each gate link this process serves, by the
+/// session it records: the session's control link delivers each decision to
+/// its own session's launcher ([`deliver`]).
+static SERVED: Mutex<Vec<(String, GateLinkSender)>> = Mutex::new(Vec::new());
+
+/// Hand `decision` to the launcher of the gate link this process serves for
+/// `session_id`. An error when it serves none for that session, or no
+/// launcher holds it.
+pub fn deliver(session_id: &str, decision: &GateDecision) -> io::Result<()> {
+    let sender = SERVED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .rev()
+        .find(|(session, _)| session == session_id)
+        .map(|(_, sender)| sender.clone());
+    match sender {
+        Some(sender) => sender.send(decision),
+        None => Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "this process serves no gate link for that session",
+        )),
+    }
+}
+
 /// The byte the recorder answers the launcher it admitted with: a launcher
 /// that does not read it was refused (a Unix connection succeeds as soon as
 /// it is queued, before the recorder looks at it).
@@ -101,16 +301,24 @@ const ADMISSION_WAIT: Duration = Duration::from_secs(10);
 /// known (they wait, in order, in the socket's queue); any other is refused.
 /// The socket closes once the launcher is admitted (or the wait ends).
 /// Returns its address, for [`GATE_LINK_SOCKET_ENV`] in the launcher's
-/// environment only.
+/// environment only, and the sender of decisions to that launcher.
 pub fn serve(
+    session_id: &str,
     commands: mpsc::UnboundedSender<IpcCommand>,
     pty_child: Arc<AtomicU32>,
     depth: LauncherDepth,
-) -> io::Result<PathBuf> {
+) -> io::Result<(PathBuf, GateLinkSender)> {
+    let sender = GateLinkSender::default();
+    let down = sender.clone();
     use ah_proc_contain::private_socket::{parent_pid, peer_is_this_user, peer_pid};
     let (listener, address, directory) =
         ah_proc_contain::private_socket::bind("agent-harbor-gate")?;
     listener.set_nonblocking(true)?;
+    {
+        let mut served = SERVED.lock().unwrap_or_else(|poison| poison.into_inner());
+        served.retain(|(session, _)| session != session_id);
+        served.push((session_id.to_string(), sender.clone()));
+    }
     std::thread::Builder::new().name("gate-link".into()).spawn(move || {
         let deadline = Instant::now() + LINK_WAIT;
         let stream = loop {
@@ -146,11 +354,23 @@ pub fn serve(
         // Taken: nothing else may connect.
         drop(listener);
         drop(directory);
-        if stream.set_nonblocking(false).is_ok() && (&stream).write_all(&[ADMITTED]).is_ok() {
+        if stream.set_nonblocking(false).is_err() {
+            return;
+        }
+        // Hold the write half before admitting the launcher, so a decision
+        // that follows the admission finds it.
+        let writer = stream.try_clone().ok();
+        if let Some(writer) = &writer {
+            let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
+        }
+        down.hold(writer);
+        if (&stream).write_all(&[ADMITTED]).is_ok() {
             carry(stream, &commands);
         }
+        // The launcher closed the link: no decision can reach it.
+        down.hold(None);
     })?;
-    Ok(address)
+    Ok((address, sender))
 }
 
 /// Carry each gate report on the link to the recorder until the launcher
@@ -186,6 +406,17 @@ fn carry(mut stream: UnixStream, commands: &mpsc::UnboundedSender<IpcCommand>) {
 /// One length-prefixed request, bounded by [`MAX_REQUEST_BYTES`]; `None` when
 /// the stream ends before a frame starts.
 fn read_frame(stream: &mut impl Read) -> io::Result<Option<Request>> {
+    let Some(bytes) = read_bytes(stream)? else {
+        return Ok(None);
+    };
+    Request::from_ssz_bytes(&bytes)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))
+}
+
+/// One length-prefixed frame's bytes, bounded by [`MAX_REQUEST_BYTES`];
+/// `None` when the stream ends before a frame starts.
+fn read_bytes(stream: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     let mut read = 0;
     while read < len.len() {
@@ -206,9 +437,7 @@ fn read_frame(stream: &mut impl Read) -> io::Result<Option<Request>> {
     }
     let mut bytes = vec![0u8; len];
     stream.read_exact(&mut bytes)?;
-    Request::from_ssz_bytes(&bytes)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}")))
+    Ok(Some(bytes))
 }
 
 /// What this process was handed in [`GATE_LINK_SOCKET_ENV`].
@@ -304,13 +533,65 @@ impl GateLinkWriter {
         };
         if let Err(error) = link.write_all(&frame(report)) {
             warn!(%error, "the gate link closed; later gate reports are not sent");
+            let _ = link.shutdown(std::net::Shutdown::Both);
             *stream = None;
         }
+    }
+
+    /// Hand each [`GateDecision`] the recorder writes to `handle`, on a
+    /// thread of its own, until the link closes. An error when the link is
+    /// closed already.
+    pub fn on_decisions(
+        &self,
+        mut handle: impl FnMut(GateDecision) + Send + 'static,
+    ) -> io::Result<()> {
+        let stream = self.stream.lock().unwrap_or_else(|poison| poison.into_inner());
+        let Some(link) = stream.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the gate link is closed",
+            ));
+        };
+        let mut reader = link.try_clone()?;
+        reader.set_read_timeout(None)?;
+        std::thread::Builder::new().name("gate-decisions".into()).spawn(move || {
+            loop {
+                match read_bytes(&mut reader) {
+                    Ok(Some(bytes)) => match GateDecision::from_frame(&bytes) {
+                        Ok(decision) => handle(decision),
+                        Err(error) => {
+                            warn!(%error, "the gate link carried an unreadable decision");
+                            break;
+                        }
+                    },
+                    Ok(None) => break,
+                    Err(error) => {
+                        warn!(%error, "reading the gate link's decisions failed");
+                        break;
+                    }
+                }
+            }
+            // No later decision is read: the recorder's next write fails
+            // rather than vanishing.
+            let _ = reader.shutdown(std::net::Shutdown::Read);
+        })?;
+        Ok(())
     }
 
     /// Whether the link is still open for reports.
     pub fn is_open(&self) -> bool {
         self.stream.lock().unwrap_or_else(|poison| poison.into_inner()).is_some()
+    }
+}
+
+impl Drop for GateLinkWriter {
+    /// Close the link both ways, so the recorder sees it end and the
+    /// decision reader stops, whatever clones of the socket remain.
+    fn drop(&mut self) {
+        let stream = self.stream.get_mut().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(link) = stream.take() {
+            let _ = link.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 
@@ -380,7 +661,8 @@ mod tests {
     #[test]
     fn the_gate_link_is_served_once_and_carries_the_reports() {
         let (tx, mut commands) = mpsc::unbounded_channel();
-        let address = serve(tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        let (address, _) =
+            serve("s-1", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
         let Taken::Linked(stream) = take_from(&address) else {
             panic!("the launcher connects");
         };
@@ -450,14 +732,14 @@ mod tests {
         // Refused: the PTY child is another process, so this one is told no.
         let (tx, _commands) = mpsc::unbounded_channel();
         let other = Arc::new(AtomicU32::new(1));
-        let address = serve(tx, other, PtyChild).expect("serve");
+        let (address, _) = serve("s-1", tx, other, PtyChild).expect("serve");
         let refused = GateLinkWriter::connect(&address).err().expect("refused");
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
 
         // Early: a connection before the child is known is admitted once it is.
         let (tx, mut commands) = mpsc::unbounded_channel();
         let child = Arc::new(AtomicU32::new(0));
-        let address = serve(tx, Arc::clone(&child), PtyChild).expect("serve");
+        let (address, _) = serve("s-1", tx, Arc::clone(&child), PtyChild).expect("serve");
         let early = std::thread::spawn(move || GateLinkWriter::connect(&address));
         std::thread::sleep(Duration::from_millis(100));
         child.store(std::process::id(), Ordering::SeqCst);
@@ -466,13 +748,80 @@ mod tests {
         assert_eq!(next_report(&mut commands), Some(parked(2)));
     }
 
+    /// A person's decision travels back on the link: the recorder writes it,
+    /// and the launcher's reader hands it on, credential included; its
+    /// `Debug` never shows the credential. Before a launcher is admitted, and
+    /// after it closes the link, a decision has nowhere to go.
+    #[test]
+    fn a_decision_travels_back_to_the_launcher() {
+        let (tx, _commands) = mpsc::unbounded_channel();
+        let (address, sender) =
+            serve("s-1", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        let decision = GateDecision {
+            gate: "sudo".to_string(),
+            request_id: 7,
+            verdict: GateVerdict::AllowPersist(GateScope::Project),
+            credential: Some("hunter2".to_string()),
+        };
+        assert!(!format!("{decision:?}").contains("hunter2"));
+
+        let link = GateLinkWriter::connect(&address).expect("admitted");
+        let (got_tx, got) = std::sync::mpsc::channel();
+        link.on_decisions(move |decision| {
+            let _ = got_tx.send(decision);
+        })
+        .expect("reader");
+        // The recorder holds its end before it admits the launcher.
+        deliver("s-1", &decision).expect("deliver to the session's launcher");
+        let denied = GateDecision {
+            gate: "egress".to_string(),
+            request_id: 2,
+            verdict: GateVerdict::Deny,
+            credential: None,
+        };
+        sender.send(&denied).expect("send");
+        let wait = Duration::from_secs(10);
+        assert!(
+            got.recv_timeout(wait).expect("first") == decision,
+            "the first decision"
+        );
+        assert_eq!(got.recv_timeout(wait).expect("second"), denied);
+
+        drop(link);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sender.send(&denied).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "the link stayed open for decisions"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (tx, _commands) = mpsc::unbounded_channel();
+        let (_, unlinked) =
+            serve("s-2", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        assert_eq!(
+            unlinked.send(&denied).expect_err("no launcher").kind(),
+            io::ErrorKind::NotConnected
+        );
+        // A decision goes to its own session's link only.
+        assert_eq!(
+            deliver("s-2", &denied).expect_err("s-2 has no launcher").kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            deliver("s-unknown", &denied).expect_err("no such link").kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+
     /// The launcher's end is close-on-exec, so a launcher that `exec`s its
     /// agent closes it, and the recorder's link ends.
     #[test]
     fn the_launchers_end_closes_on_exec() {
         use std::os::fd::AsRawFd;
         let (tx, _commands) = mpsc::unbounded_channel();
-        let address = serve(tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        let (address, _) =
+            serve("s-1", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
         let Taken::Linked(stream) = take_from(&address) else {
             panic!("the launcher connects");
         };
@@ -486,7 +835,8 @@ mod tests {
     #[test]
     fn anything_but_a_gate_report_ends_the_link() {
         let (tx, mut commands) = mpsc::unbounded_channel();
-        let address = serve(tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        let (address, _) =
+            serve("s-1", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
         let Taken::Linked(mut stream) = take_from(&address) else {
             panic!("the launcher connects");
         };
@@ -510,7 +860,8 @@ mod tests {
         ));
 
         let (tx, commands) = mpsc::unbounded_channel();
-        let address = serve(tx, this_process(), LauncherDepth::PtyChild).expect("serve");
+        let (address, _) =
+            serve("s-1", tx, this_process(), LauncherDepth::PtyChild).expect("serve");
         let Taken::Linked(stream) = take_from(&address) else {
             panic!("the launcher connects");
         };
