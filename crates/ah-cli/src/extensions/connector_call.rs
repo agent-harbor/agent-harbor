@@ -66,7 +66,23 @@ impl ConnectorCallArgs {
             .filter(|dir| dir.is_absolute())
             .context("the call's plan must be named by an absolute path in its run directory")?
             .to_path_buf();
+        refuse_unless_launcher_broker_may_serve(&plan)?;
         run_planned_call(&plan, &run_dir).await
+    }
+}
+
+/// Refuse a plan whose session may not use the launcher broker, before
+/// anything is started (platform TPWI connector hosts rule 9 and decision 22;
+/// DSC M8 item 6 and D7). A session under a third-party grant binds only
+/// through the connector broker service, never through the launcher broker
+/// this command starts, so its plan is refused here even if a caller other
+/// than the server's approved-call path (which refuses it first) hands it
+/// over; likewise an unregistered session's plan from a server under a
+/// third-party grant.
+fn refuse_unless_launcher_broker_may_serve(plan: &ApprovedCallPlan) -> Result<()> {
+    match plan.session.launcher_broker_refusal(&plan.connector) {
+        Some(refusal) => Err(anyhow::Error::new(refusal)),
+        None => Ok(()),
     }
 }
 
@@ -319,7 +335,9 @@ async fn run_planned_call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_extensions::approved_call::{ApprovedCallSandbox, ExecutorCredentialBinding};
+    use ah_extensions::approved_call::{
+        ApprovedCallSandbox, ApprovedCallSession, ExecutorCredentialBinding,
+    };
 
     fn plan() -> ApprovedCallPlan {
         ApprovedCallPlan {
@@ -341,7 +359,54 @@ mod tests {
             }],
             allowed_egress_hosts: vec!["api.ledger.test".into()],
             sandbox: ApprovedCallSandbox::default(),
+            session: ApprovedCallSession::unregistered_on_trusted_server(),
         }
+    }
+
+    /// Platform TPWI connector hosts rule 9 (decision 22, DSC D7): the
+    /// command refuses a plan of a session under a third-party grant, and an
+    /// unregistered session's plan from a server under a grant, naming the
+    /// refusal; a trusted session's plan, registered or not on a trusted
+    /// server, is not refused.
+    #[test]
+    fn the_launcher_broker_never_serves_a_third_party_sessions_plan() {
+        use ah_extensions::approved_call::{
+            SessionConnectorRecord, SessionTrustClassId, THIRD_PARTY_CALL_NOT_SENT,
+            UNREGISTERED_SESSION_NOT_SENT,
+        };
+        let with = |session| ApprovedCallPlan { session, ..plan() };
+        let registered = |trust_class, third_party_grant| ApprovedCallSession::Registered {
+            record: SessionConnectorRecord {
+                trust_class,
+                third_party_grant,
+                frozen_bindings: vec![],
+            },
+        };
+        let refused = refuse_unless_launcher_broker_may_serve(&with(registered(
+            SessionTrustClassId::ThirdPartyNoStore,
+            true,
+        )))
+        .expect_err("a third-party session's plan");
+        assert!(
+            refused.to_string().contains(THIRD_PARTY_CALL_NOT_SENT),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("rule 9"), "{refused}");
+        let refused =
+            refuse_unless_launcher_broker_may_serve(&with(ApprovedCallSession::Unregistered {
+                server_under_third_party_grant: true,
+            }))
+            .expect_err("an unregistered session's plan from a server under a grant");
+        assert!(
+            refused.to_string().contains(UNREGISTERED_SESSION_NOT_SENT),
+            "{refused}"
+        );
+        refuse_unless_launcher_broker_may_serve(&with(registered(
+            SessionTrustClassId::TrustedLocal,
+            false,
+        )))
+        .expect("a trusted session's plan");
+        refuse_unless_launcher_broker_may_serve(&plan()).expect("an unregistered session's plan");
     }
 
     /// The server's environment holds the executor credential's placeholder

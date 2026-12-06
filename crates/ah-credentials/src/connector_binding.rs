@@ -39,7 +39,12 @@
 
 /// Which manifest declaration a binding comes from, and so which binding table
 /// may serve it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// Serialized as `session_credential` / `executor_credential`: the wire form
+/// of the frozen binding list a session's record keeps on the REST server
+/// (platform TPWI connector hosts rule 5; DSC M8 item 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ConnectorBindingKind {
     /// A connector's `[[credentials]]` entry: the session's own credential,
     /// served by the session's broker.
@@ -91,7 +96,14 @@ impl BindingTable {
 }
 
 /// One credential a broker should serve.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Not secret: it names a credential, never holds one. Its serde form (field
+/// names as here, unknown fields refused) is the wire form of a session's
+/// frozen binding list, which the REST server keeps in its session connector
+/// record and copies into each approved call's plan (platform TPWI connector
+/// hosts rules 5 and 9; DSC M8 items 3 and 6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ConnectorBindingSpec {
     /// The connector Extension that declares the credential, named in
     /// every refusal to bind it (`stripe-finance`).
@@ -394,5 +406,41 @@ mod tests {
         assert!(!BindingTable::Session.accepts(ExecutorCredential));
         assert!(BindingTable::ApprovedCall.accepts(ExecutorCredential));
         assert!(!BindingTable::ApprovedCall.accepts(SessionCredential));
+    }
+
+    /// The wire form of a frozen binding list entry: the field names, the
+    /// kind's spelling, and a refusal of any field it does not know (a record
+    /// that does not read back must not read as a narrower one).
+    #[test]
+    fn a_binding_spec_has_a_stable_wire_form() {
+        let spec = ConnectorBindingSpec {
+            connector: "quickbooks-accounting".to_string(),
+            service: "quickbooks".to_string(),
+            credential: "qbo-oauth".to_string(),
+            manifest_hosts: Some(vec!["quickbooks.api.intuit.com".to_string()]),
+            kind: ConnectorBindingKind::ExecutorCredential,
+        };
+        let wire = serde_json::to_value(&spec).expect("serializes");
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "connector": "quickbooks-accounting",
+                "service": "quickbooks",
+                "credential": "qbo-oauth",
+                "manifest_hosts": ["quickbooks.api.intuit.com"],
+                "kind": "executor_credential",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ConnectorBindingSpec>(wire).expect("reads back"),
+            spec
+        );
+        assert_eq!(
+            serde_json::to_value(ConnectorBindingKind::SessionCredential).expect("kind"),
+            serde_json::json!("session_credential")
+        );
+        let mut extra = serde_json::to_value(&spec).expect("serializes");
+        extra["scope"] = serde_json::json!("all");
+        assert!(serde_json::from_value::<ConnectorBindingSpec>(extra).is_err());
     }
 }

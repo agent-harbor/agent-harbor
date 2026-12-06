@@ -4670,6 +4670,39 @@
       description: Slice E1. BindingTable::Session accepts only SessionCredential and BindingTable::ApprovedCall only ExecutorCredential
       status: passing 2026-12-05 (`just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 1/1, log e1-cred.log)
 
+    - test_name: session_connector_record_store_on_sqlite, session_connector_record_store_on_postgres
+      file: crates/ah-local-db/tests/session_connector_records.rs
+      description: Slice E2a, the record's immutability (TPWI rule 5, decision 21; D6). On the real migrated schema of both backends: a record is written once and reads back as written; a second insert for the session (other trust class and bindings, and from another organization) answers AlreadyRegistered and leaves the first unchanged; of eight concurrent first inserts exactly one is written; the database refuses an unknown trust class; reads are scoped to the organization; the record survives reopening the database. `migration_policy` pins the new migration
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-local-db -E 'binary(session_connector_records) | binary(migration_policy)'` 8/8, log e2a-localdb.log)
+      negative_control: The first insert of each session succeeds, so the refusal is not a store that refuses every write
+    - test_name: a_third_party_sessions_approved_call_is_not_sent
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a (TPWI rule 9; DSC item 6). With the M7e fixture (real server, store, vault, sandbox and broker; mock SaaS API), a third-party record (class third-party-no-store, grant marker set, the connector's frozen list) is registered; a second, trusted registration is refused and the first is unchanged; the approved call ends failed, retryable, with a dispatch_failed receipt naming third_party_approved_call_not_sent and rule 9, and no run directory, no connector server and no request to the SaaS API exist
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --test connector_approved_call` 5/5, log e2a-green-cac.log); red with `launcher_broker_refusal` returning None (log e2a-red-cac.log: the call was executed)
+      negative_control: a_registered_trusted_sessions_approved_call_runs_as_before
+    - test_name: a_registered_trusted_sessions_approved_call_runs_as_before
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a, the negative control: a trusted-local record changes nothing; the approved write is executed with the executor's write key through the call's launcher broker
+      status: passing 2026-12-05 (log e2a-green-cac.log; also passing under the red mutation)
+    - test_name: an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant
+      file: crates/ah-cli/tests/connector_approved_call.rs
+      description: Slice E2a, D7's refusing arm (TPWI decision 22): no record, and the server's own process carries AH_THIRD_PARTY_GRANT; the call ends failed with unregistered_session_approved_call_not_sent naming decision 22, and nothing starts or reaches the SaaS API. D7's other arm (no record on a trusted-local server runs as before) is the two unchanged M7e tests of the same file, whose session has no record
+      status: passing 2026-12-05 (log e2a-green-cac.log); red with `launcher_broker_refusal` returning None (log e2a-red-cac.log)
+      negative_control: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials and an_approved_write_uses_the_executor_write_credential (no record, no marker: executed)
+    - test_name: only_a_trusted_session_may_use_the_launcher_broker, the_plan_carries_the_session_record_and_requires_it
+      file: crates/ah-extensions/src/approved_call.rs
+      description: Slice E2a. A registered record is third-party by class or by marker and refused naming rule 9; a trusted record and an unregistered session on a trusted server are not refused; an unregistered session on a server under a grant is refused naming decision 22. The plan's wire form carries the record, and a plan without `session` does not parse; the trust class ids equal SessionTrustClass's
+      status: passing 2026-12-05 (`just test-rust-package-focused ah-extensions -E 'test(/approved_call::|connector_binding::|builtin::/)'` 49/50, log e2a-ext.log; the one failure is the pre-existing `test_accounting_operations_practice_wraps_the_skill` drift recorded under slice E1)
+    - test_name: the_launcher_broker_never_serves_a_third_party_sessions_plan
+      file: crates/ah-cli/src/extensions/connector_call.rs
+      description: Slice E2a. `ah extensions connector-call` refuses, before run_planned_call, a third-party session's plan and an unregistered session's plan from a server under a grant, and accepts a trusted session's
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-cli --lib connector_call::` 4/4, log e2a-cli-lib.log)
+      negative_control: The trusted and unregistered-on-a-trusted-server plans in the same test are accepted
+    - test_name: a_binding_spec_has_a_stable_wire_form
+      file: crates/ah-credentials/src/connector_binding.rs
+      description: Slice E2a. ConnectorBindingSpec's serde form (field names, snake_case kind), round trip, unknown fields refused
+      status: passing 2026-12-05 (gpu-server-002, `just test-rust-package-focused ah-credentials --lib -E 'test(/connector_binding::/)'` 2/2, log e2a-cred.log)
+
 *** Spec Changes
     - spec: platform/specs/Third-Party-Web-Integration.md
       sections: Department SaaS connector hosts through the out-of-uid broker (new, after Third-party grant credential isolation profile; revised 2026-11-28); Which refusals this lifts, and when; Decisions on this proposal (connector hosts) (replaces Open questions for the approver); amended 2026-11-29 (status line; rules 4, 5, 6, 8, 9, 10 and 11; negative tests; lift conditions 4 and 5; decisions 15 to 25)
@@ -5016,12 +5049,94 @@
         `ConnectorBrokerConfig`, `resolve_credential_broker`) is untouched.
         The specs carry no serde form yet: E2 chooses the record's wire form.
 
+    - Slice E2a (2026-12-05): the session connector record, the approved
+      call's plan carrying it, and the fail-closed refusal of a third-party
+      session's approved call (D6's record half, D7; TPWI connector hosts
+      rules 5 and 9, decisions 21 and 22; DSC M8 items 3 and 6). E2 was split
+      at the driver's direction (2026-12-05) after the implementation agent
+      stopped on the registration channel; E2a is the part that does not
+      depend on it.
+      - *Blocked on an operator decision: the registration channel.* Rule 5
+        accepts the registration "only from the launcher's channel, never from
+        the session's own requests". No existing launcher-to-server
+        authentication tells a launcher from its session's processes, which
+        share its uid (rule 3 counts the launcher in the session's uid): the
+        launcher reaches its server with the user's REST credential (or none on
+        a single-user daemon) or the session's own `AH_SESSION_TOKEN`; the
+        control socket's kernel attestation sees only PID-namespace sandboxes,
+        and `sandbox-third-party-profile` creates none; launch secrets
+        (`ah_proc_contain::launch_secrets`) run server-to-launcher only. The
+        executor daemon's `execute_agent` has a candidate in its enrolled,
+        certificate-authenticated fleet connection (the recording-upload token
+        pattern). Options (a) a one-time per-session token minted by the server
+        and handed over the launch-secrets channel, (b) a Unix-socket route
+        accepting only the `ah agent start` process the server spawned (by
+        pidfd), (c) the server registering at spawn from the selection it
+        already resolves, and launch point 2's fleet route, are with the
+        operator. Until decided, no HTTP route and no launch point registers a
+        record, so every session is unregistered.
+      - *Storage: an insert-only table, not the session's runtime document.*
+        Migration `20261205001000_session_connector_records` (SQLite and
+        PostgreSQL): `session_id` primary key, `org_id`, `trust_class`
+        (checked against `trusted-local`/`third-party-no-store`),
+        `third_party_grant` (0/1), `bindings` (the frozen list as JSON),
+        `registered_at`. `ah_local_db::SessionConnectorRecordStore` has
+        `insert` (`ON CONFLICT (session_id) DO NOTHING`, answering
+        `RecordInsert::AlreadyRegistered` for a second insert, whatever it
+        carries and from whichever organization) and an org-scoped `load`, and
+        no update or delete. Not `InternalSession`: every
+        `SessionStore::update_session` rewrites the runtime document from the
+        copy it read, so a record registered between a launch stage's read and
+        write would be lost. Hosted posture: class U, like the connector
+        proposals it serves (`UNSERVED_TENANT_TABLES` in `ah-migrate` and the
+        boot check's list in `dependencies.rs`). No foreign key to `sessions`,
+        and no row is deleted when the session ends (an implied mechanic: rule
+        5 forbids deletion only while the session lives; a proposal approved
+        after its session ended still needs the record).
+      - *Wire form.* `ConnectorBindingSpec` and `ConnectorBindingKind` gain
+        serde (field names as in Rust, `snake_case` kinds, unknown fields
+        refused). `ah_extensions::approved_call` gains `SessionTrustClassId`
+        (the ids of `SessionTrustClass`, pinned equal by a test),
+        `SessionConnectorRecord { trust_class, third_party_grant,
+        frozen_bindings }` and `ApprovedCallSession { Registered { record } |
+        Unregistered { server_under_third_party_grant } }`, which
+        `ApprovedCallPlan::session` carries; the field is required, so a plan
+        that does not say is refused rather than read as trusted. A record is
+        third-party when its class or its marker says so (the stricter half
+        wins; implied mechanic).
+      - *Server.* `ah_rest_server::session_connector_record`:
+        `register_session_connector_record` (no caller but tests until the
+        channel is decided), `session_connector_record` and
+        `approved_call_session`, which `stdio_target` calls with the server's
+        own process marker (`AH_THIRD_PARTY_GRANT`, the input of its other
+        third-party refusals). A record that does not read back refuses the
+        approval (`422`, nothing claimed), never reads as none.
+      - *Fail closed.* `ApprovedCallSession::launcher_broker_refusal` is the
+        one decision: a registered third-party session is refused
+        (`third_party_approved_call_not_sent`, naming rule 9: the service of
+        slice G does not exist, and the launcher broker is never a fallback);
+        an unregistered session is refused only when the server is under a
+        grant (`unregistered_session_approved_call_not_sent`, naming rule 9 and
+        decision 22); otherwise the call runs as before. `stdio_attempt`
+        checks it first and returns `StdioCallOutcome::NotSent` before any run
+        directory, `ah extensions connector-call` or connector server exists
+        (the proposal's existing `failed`, `retryable`, `dispatch_failed`
+        state); `connector-call` refuses such a plan too, before
+        `run_planned_call`.
+      - *Not done here.* The registration route and both launch points' calls
+        to it (pending the decision above); the frozen-list check of a call's
+        specs (rule 5), which matters only once a third-party call can run
+        (G); the service handover (G) and `_v2` confinement (I); lifting any
+        refusal (I).
+
 *** Outstanding Tasks
     - [X] Slice A: the F3 launch refusal counts `[[executor_credentials]]`, so an executor-only connector (`quickbooks-accounting`) is refused under a third-party grant on every launch path (Implementation Details). Done 2026-11-29. This fixes `issues/2026-11-27-a-third-party-session-launches-a-connector-that-declares-only-executor-credentials.org`, whose file is deleted with the fix (metacraft-dev-guidelines recording-issues policy: closing an issue is deleting its file); the regression test it asked for beside `a_third_party_no_store_session_follows_the_decided_broker_rule` is `an_executor_only_connector_is_refused_in_a_third_party_no_store_session` (Verification).
     - [X] Slice C: under a third-party grant the connector tool gateway never runs a connector call unattended: a read-tier call is refused naming rule 10 (a held read cannot run yet) and a write-gated call is held (Implementation Details, Verification). Done 2026-11-29.
     - [X] Slice B1: the remote REST hand-off and `ah agent start` against a server deliver the Extension selection as the target's `extras` or refuse the task; under a third-party grant the remote REST hand-off and `ah agent start` against a server, with or without `--executor`, refuse before anything is sent (D2; the `--executor` refusal corrected 2026-12-02, Implementation Details); a bundle over 1 MiB is refused (D4) (Implementation Details, Verification). Done 2026-12-02 (independent review: with the hand-off module's grant refusal, cap and delivery reverted, all six B1 integration tests fail; restored, they pass). Deliverable 3 stays open until slice B2 (hosted placement, D3) is done.
     - [X] Slice D: `third_party_native_minimal_v2` (the connector listener's port beside the provider broker's), its own conformance probe and artifact, the grant router's rule selecting it only for an approved connector call of a session whose frozen binding list is not empty (refused, never fallen back, without a passing `_v2` artifact), and the policy floor's per-confinement pin (Implementation Details, Verification). Done 2026-12-04 (independent review: with `select_third_party_confinement` forced to `_v1`, four router tests fail; with the connector port's Landlock grant removed, `t_third_party_native_profile_v2_conformance_linux` fails under AH_REQUIRE_LANDLOCK_FIXTURE=1 because the connector port is PermissionDenied; restored, sandbox-third-party-profile 20/20, ah-sandbox 80/80 and ah-config-types 430/430 pass). No approved call runs under it until slice I.
     - [X] Slice E1: the connector binding code moved out of `ah-cli` (specs and kind in `ah-credentials`/`ah-extensions`, the vault load and the OAuth refresh core in `ah-credentials`), and `ConnectorBindingSpec` carries a kind, executor credentials binding only in an approved call's table (Implementation Details, Verification). Done 2026-12-05 (independent review: the moved code is the removed code apart from the kind plumbing, every error message unchanged, llm-api-proxy untouched; before E1 the approved-call executor bound only the plan's `[[executor_credentials]]`, so `ApprovedCall` refusing session credentials changes no path; with `BindingTable::accepts` forced true, `an_executor_credential_binds_only_in_an_approved_calls_table` fails ("a session's table bound an executor credential", log rv-e1-red-cbv.log); restored byte-identical, connector_broker_vault 2/2, connector_approved_call 2/2, connector_broker_launch 4/4, the ah-cli lib set 57/57 and ah-credentials 920/920 pass; ah-extensions 369/370, its one failure `test_accounting_operations_practice_wraps_the_skill` being pre-existing drift between ah-lib's standalone and packaged accounting-operations skill, which E1 does not touch). Behaviour preserved, the same tests before and after the move (logs e1-base-* and e1-after-*, gpu-server-002): ah-cli lib `service_oauth::|service_credentials::|connector_broker_launch::|extensions_launch::|connector_call::` 57/57 and 57/57; `--test connector_broker_vault` 1/1 and 2/2 (the new test); `--test connector_gateway_cli` 9/9 and 9/9; `--test tpwi_m17_policy_floor` 6/6 and 6/6; `--test connector_approved_call` 2/2 and 2/2; `--test connector_broker_launch` 4/4 and 4/4; llm-api-proxy `--test connector_egress_broker` 7/7 and 7/7.
+    - [X] Slice E2a: the insert-only session connector record (store, wire form, server read), `ApprovedCallPlan::session`, a third-party session's approved call not sent naming rule 9 (and refused by `connector-call`), and D7's two arms (Implementation Details, Verification). Done 2026-12-06 (independent review: no route or launch point calls `register_session_connector_record`; `ApprovedCallPlan::session` has no serde default; the D7 marker is read from the server's own environment; an unreadable record refuses the approval. With `launcher_broker_refusal` forced to None, `a_third_party_sessions_approved_call_is_not_sent` and `an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant` fail, 3 of 5 pass (log rv-e2a-red-cac.log); with the store's insert turned into an upsert, both `session_connector_record_store_on_*` fail ("a second registration must be refused", log rv-e2a-red-localdb.log); restored byte-identical, gpu-server-002: ah-local-db `session_connector_records | migration_policy` 8/8 (rv-e2a-localdb.log), ah-cli `--test connector_approved_call` 5/5 (rv-e2a-cac.log), ah-cli lib `connector_call::` 4/4 (rv-e2a-cli-lib.log), ah-rest-server `--test connector_proposals` 45/45 (rv-e2a-rs-proposals2.log), ah-extensions `approved_call::|connector_binding::` 10/10 (rv-e2a-ext.log), ah-migrate 7/7 (rv-e2a-migrate.log), ah-rest-server `hosted_rls_boot` unserved-table tests 2/2 (rv-e2a-rlsboot.log)).
+    - [ ] Slice E2b, BLOCKED on an operator decision: the launcher's registration channel (Implementation Details, slice E2a, options a/b/c and the executor daemon's fleet route), then the route and both launch points (`ah agent start`, `execute_agent`) registering before the agent starts, a launch that cannot register refused, and the refusal of a registration made with the session's credentials. The route must also refuse a registration whose session is not the registering organization's: the table's key is `session_id` alone, so another organization's first registration of a session id would leave the owning organization's `load` with no record, which a trusted-local server reads as a trusted session (E2a review, 2026-12-06).
     - [ ] Server half of rule 10: when `POST /api/v1/proposals` gains policy settlement (`proposal_executed`, DSC § "What each effect does to a connector call"), it must settle no call of a session under a third-party grant, deciding the grant from its own record of the session (DSC M8 item 3, decision D6, not built), never from the gateway; and when held reads become executable, the gateway holds a read under the grant instead of refusing it.
 
 ** M9: Gated-Executor Manifest and Wrapped Upstream stdio MCP

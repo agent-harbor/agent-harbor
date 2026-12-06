@@ -834,7 +834,11 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// path reads or writes them:
 ///
 /// * `connector_proposals`: each held call, its decision and its effect state;
-/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+/// * `connector_proposal_effects`: the effect log, one row per execution claim;
+/// * `session_connector_records`: each session's registered trust class, grant
+///   marker and frozen connector binding list, which only the approved-call
+///   executor reads (TPWI connector hosts rule 5; migration
+///   `20261205001000_session_connector_records`).
 ///
 /// The record of each external thread an agent conducts, with the replies it
 /// received (Communication-Channels.md EML-AREQ3; migration
@@ -908,7 +912,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 56] = [
+const UNSERVED_TENANT_TABLES: [&str; 57] = [
     "agents",
     "runtimes",
     "operations",
@@ -953,6 +957,7 @@ const UNSERVED_TENANT_TABLES: [&str; 56] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",

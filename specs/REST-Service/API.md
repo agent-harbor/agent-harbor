@@ -3783,6 +3783,23 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   send time; an approval whose claim lapsed and was taken over cannot record its
   outcome over the newer claim's, and answers `409`. Every claim and its outcome
   is kept in the proposal's effect log.
+- **A session under a third-party grant: not sent.** A call run against the
+  connector's own stdio server is planned with what the server's own record of
+  the requesting session says: the trust class, grant marker and frozen
+  connector binding list its launcher registered, kept once per session and
+  never changed
+  ([Department-SaaS-Connectors.md → The out-of-uid broker for connector hosts (M8)](../Department-SaaS-Connectors.md#the-out-of-uid-broker-for-connector-hosts-m8),
+  items 3 and 6, decisions D6 and D7). When that record puts the session under a
+  third-party grant, the call is not sent: the approval answers the `Proposal`
+  with `execution.state: "failed"`, `retryable: true` and a `dispatch_failed`
+  receipt whose `response` names the refusal `third_party_approved_call_not_sent`
+  and rule 9, and no connector server is started, as long as no connector
+  broker service binds the call: such a call binds only through that service,
+  never through the launcher broker. A session with no record is refused the same
+  way (`unregistered_session_approved_call_not_sent`) only when the server's
+  own process carries the third-party grant marker (`AH_THIRD_PARTY_GRANT`);
+  on any other server it runs as a trusted-local session's call. A record that cannot be read back
+  refuses the approval with `422`, claiming nothing.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
   it after the effect has run and its outcome is in the proposal store, through

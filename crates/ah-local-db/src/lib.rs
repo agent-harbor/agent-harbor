@@ -86,6 +86,7 @@ pub mod safety_action_store;
 pub mod scheduled_tasks;
 pub mod schema;
 pub mod secret_file;
+pub mod session_connector_records;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
@@ -611,6 +612,9 @@ pub use safety_action_store::{
 /// deadlines + expiry are computed/compared in DB time, never host clocks.
 pub use db_time::{db_now, db_now_conn, db_now_plus, db_now_plus_conn};
 
+pub use session_connector_records::{
+    RecordInsert, SessionConnectorRecordRow, SessionConnectorRecordStore,
+};
 /// Agent Session Supervision M1 durable obligation, launch, claim, recovery,
 /// continuation, and executor-assignment persistence.
 pub use session_obligations::{

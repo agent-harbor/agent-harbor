@@ -248,11 +248,13 @@ const HUB_WAL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// (`20261127000200_vcs_activity_forge_import`), which only a single-tenant daemon
 /// or server keeps (a multi-tenant server refuses to run the consumer), and
 /// the inbox cursors (`20261202000200_inbox_cursors`), whose routes answer 404
-/// on a multi-tenant server. The feed log itself has hosted
+/// on a multi-tenant server, and the session connector records
+/// (`20261205001000_session_connector_records`), which only the approved-call
+/// executor of connector proposals reads. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 56] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 57] = [
     "agents",
     "runtimes",
     "operations",
@@ -297,6 +299,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 56] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "session_connector_records",
     "email_threads",
     "email_thread_replies",
     "session_wait_state",

@@ -242,6 +242,7 @@ inject_as = { env = "PLAIN_KEY" }
             &ledger,
             false,
             ApprovedCallSandbox::default(),
+            crate::approved_call::ApprovedCallSession::unregistered_on_trusted_server(),
         )
         .expect("planned");
         assert_eq!(

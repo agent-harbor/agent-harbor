@@ -1395,10 +1395,9 @@ enum ExecutionTarget {
 struct StdioTarget {
     /// What the server's `ah extensions connector-call` runs, planned from
     /// this server's own Extension store.
-    // Read only by `stdio_attempt`'s Unix body; off Unix the call is refused as
-    // `NotSent`, but the target is still planned so a connector that cannot be
-    // planned is refused (`422`) before anything is claimed, as on Unix.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    // Off Unix the call is refused as `NotSent`, but the target is still
+    // planned so a connector that cannot be planned is refused (`422`) before
+    // anything is claimed, as on Unix.
     plan: ApprovedCallPlan,
     /// The tool's rule declares the connector's server idempotent for it.
     idempotent: bool,
@@ -1467,12 +1466,25 @@ async fn stdio_target(
         resolved.ok_or_else(|| format!("Extension '{}' is not installed", record.extension))?;
     let builtin = matches!(source, ah_extensions::builtin::ExtensionSource::Builtin(_));
     let sandbox = session_sandbox_profile(state, tenant, record.session_id.as_deref()).await;
+    // The session's trust class, grant marker and frozen binding list, from
+    // this server's own record of the session (platform TPWI connector hosts
+    // rule 9; DSC M8 item 6), never from the proposal or the request. A record
+    // that cannot be read refuses the call rather than reading as none.
+    let session = crate::session_connector_record::approved_call_session(
+        &state.db,
+        tenant,
+        record.session_id.as_deref(),
+        crate::session_connector_record::server_under_third_party_grant(),
+    )
+    .await
+    .map_err(|err| format!("the requesting session's connector record cannot be read: {err:#}"))?;
     let plan = approved_call::plan_approved_call(
         &record.extension,
         &record.id,
         &manifest,
         builtin,
         sandbox,
+        session,
     )
     .map_err(|err| err.to_string())?;
     let calls_dir = proposal_dir(state).map_err(|err| err.to_string())?.join(STDIO_CALLS_DIR_NAME);
@@ -1764,6 +1776,21 @@ fn connector_call_command(
 /// ([`operation_effects::call_stdio_connector`]). The run directory is removed
 /// when the attempt ends.
 async fn stdio_attempt(record: &ProposalRecord, target: &StdioTarget) -> StdioCallOutcome {
+    // Fail closed before anything is started (platform TPWI connector hosts
+    // rule 9 and decision 22; DSC M8 D7): a session under a third-party grant
+    // binds only through the connector broker service, which does not exist
+    // yet, and the launcher broker is never its fallback; a session with no
+    // record is refused on a server under a third-party grant. No run
+    // directory, no `ah extensions connector-call`, no connector server.
+    if let Some(refusal) = target.plan.session.launcher_broker_refusal(&target.plan.connector) {
+        tracing::warn!(
+            proposal_id = %record.id,
+            connector = %record.extension,
+            refusal = refusal.id,
+            "an approved call was refused before anything was sent"
+        );
+        return StdioCallOutcome::NotSent(refusal.to_string());
+    }
     #[cfg(unix)]
     {
         let run_dir = match stdio_run_dir(&target.calls_dir) {

@@ -36,6 +36,15 @@
 //!   brokered session launch is `connector_broker_launch.rs`'s, which also
 //!   shows the executor credential never reaches the session.
 //!
+//! M8 slice E2a adds the session connector record (platform
+//! `Third-Party-Web-Integration.md` § "Department SaaS connector hosts through
+//! the out-of-uid broker", rules 5 and 9, decisions 21 and 22): a record
+//! registered through the server's own registration function (the launcher's
+//! channel to it is not built), the real insert-only store, and the server's
+//! grant marker set in this process's environment as an executor sets it for
+//! a server under a third-party grant. No new stand-in: the refused calls
+//! are shown not to start the connector's server or reach the mock SaaS API.
+//!
 //! Requires what every sandboxed test requires: unprivileged user namespaces,
 //! slirp4netns, nftables in the sandbox and a delegated cgroup.
 
@@ -51,6 +60,11 @@ use std::process::Command;
 
 use ah_cli::credentials::service_credentials::{ServiceCredentialInput, add_service_credential};
 use ah_credentials::CredentialsConfig;
+use ah_extensions::approved_call::{
+    SessionConnectorRecord, SessionTrustClassId, THIRD_PARTY_CALL_NOT_SENT,
+    UNREGISTERED_SESSION_NOT_SENT,
+};
+use ah_extensions::connector_binding::{ConnectorBindingKind, ConnectorBindingSpec};
 use ah_rest_api_contract::{CreateProposalRequest, DecideProposalRequest, Proposal};
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -58,6 +72,9 @@ use ah_rest_server::handlers::proposals::{
     APPROVER_HEADER, approve_proposal, create_proposal, read_approver_token,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
+use ah_rest_server::session_connector_record::{
+    Registration, register_session_connector_record, session_connector_record,
+};
 use ah_rest_server::state::AppState;
 use ah_vault::{ServiceCredentialKind, Vault};
 use axum::extract::{Path as AxumPath, State};
@@ -673,4 +690,152 @@ async fn an_approved_write_uses_the_executor_write_credential() {
             );
         }
     }
+}
+
+/// Register `record` as the fixture session's connector record, as a
+/// launcher's registration will (M8 slice E2a: the store and the server's
+/// registration function; the launcher's channel to it is not built).
+async fn register(fx: &Fixture, record: &SessionConnectorRecord) -> Registration {
+    register_session_connector_record(
+        &fx.state.db,
+        &ah_local_db::TenantContext::default(),
+        SESSION,
+        record,
+    )
+    .await
+    .expect("the record is stored")
+}
+
+/// The fixture session's frozen binding list: the connector's session and
+/// executor credentials, as the launcher computes them.
+fn frozen_bindings() -> Vec<ConnectorBindingSpec> {
+    [
+        ("ledger-read-key", ConnectorBindingKind::SessionCredential),
+        ("ledger-write-key", ConnectorBindingKind::ExecutorCredential),
+    ]
+    .into_iter()
+    .map(|(credential, kind)| ConnectorBindingSpec {
+        connector: CONNECTOR.to_string(),
+        service: "ledger".to_string(),
+        credential: credential.to_string(),
+        manifest_hosts: Some(vec![LEDGER_HOST.to_string()]),
+        kind,
+    })
+    .collect()
+}
+
+/// An approved call that was refused before anything was sent: `failed`,
+/// retryable, a `dispatch_failed` receipt naming `refusal`, and nothing
+/// reached the connector's server or the SaaS API.
+fn assert_not_sent(fx: &Fixture, done: &Proposal, refusal: &str, rule: &str) {
+    let log = fx.log.display().to_string();
+    assert_eq!(done.execution.state, "failed", "{done:#?}; log: {log}");
+    assert_eq!(done.execution.retryable, Some(true), "{done:#?}");
+    let receipt = done.execution.receipt.as_ref().expect("a receipt");
+    assert_eq!(receipt.outcome, "dispatch_failed", "{done:#?}");
+    let reason = receipt.response.as_str().unwrap_or_default();
+    assert!(reason.contains(refusal), "the refusal id: {reason}");
+    assert!(reason.contains(rule), "the rule: {reason}");
+    assert!(reason.contains("not sent"), "{reason}");
+    assert!(
+        !fx.out.join("received.jsonl").exists(),
+        "the connector's server was started; log: {log}"
+    );
+    assert!(
+        fx.mock.requests().is_empty(),
+        "a request reached the SaaS API: {:#?}",
+        fx.mock.requests()
+    );
+    let calls_dir = fx.home.join("connector-proposals").join("calls");
+    let run_dirs: Vec<_> = std::fs::read_dir(&calls_dir)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        run_dirs.is_empty(),
+        "a run directory was made: {run_dirs:?}"
+    );
+}
+
+/// Platform TPWI connector hosts rule 9 (DSC M8 item 6; slice E2a): an
+/// approved call of a session whose record puts it under a third-party grant
+/// is not sent. The launcher broker is never its fallback and the connector
+/// broker service does not exist yet, so nothing starts: no run directory, no
+/// connector server, no request to the SaaS API. A second registration, as a
+/// trusted session, is refused and does not relax it (rule 5, decision 21).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn a_third_party_sessions_approved_call_is_not_sent() {
+    let fx = fixture("a_third_party_sessions_approved_call_is_not_sent").await;
+    let third_party = SessionConnectorRecord {
+        trust_class: SessionTrustClassId::ThirdPartyNoStore,
+        third_party_grant: true,
+        frozen_bindings: frozen_bindings(),
+    };
+    assert_eq!(register(&fx, &third_party).await, Registration::Registered);
+    let trusted = SessionConnectorRecord {
+        trust_class: SessionTrustClassId::TrustedLocal,
+        third_party_grant: false,
+        frozen_bindings: vec![],
+    };
+    assert_eq!(
+        register(&fx, &trusted).await,
+        Registration::Refused,
+        "a second registration is refused"
+    );
+    assert_eq!(
+        session_connector_record(
+            &fx.state.db,
+            &ah_local_db::TenantContext::default(),
+            SESSION
+        )
+        .await
+        .expect("readable"),
+        Some(third_party),
+        "the first record is unchanged"
+    );
+
+    let held = hold(&fx, 42).await;
+    let done = approve_as_owner(&fx, &held.id).await;
+    assert_not_sent(&fx, &done, THIRD_PARTY_CALL_NOT_SENT, "rule 9");
+}
+
+/// The negative control of the test above: a session whose record is a
+/// trusted-local session's runs its approved call exactly as before (the
+/// executor's write key through the call's launcher broker).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn a_registered_trusted_sessions_approved_call_runs_as_before() {
+    let fx = fixture("a_registered_trusted_sessions_approved_call_runs_as_before").await;
+    let log = fx.log.display().to_string();
+    let trusted = SessionConnectorRecord {
+        trust_class: SessionTrustClassId::TrustedLocal,
+        third_party_grant: false,
+        frozen_bindings: frozen_bindings(),
+    };
+    assert_eq!(register(&fx, &trusted).await, Registration::Registered);
+    let held = hold(&fx, 9).await;
+    let done = approve_as_owner(&fx, &held.id).await;
+    assert_eq!(done.execution.state, "executed", "{done:#?}; log: {log}");
+    assert_eq!(
+        authorizations(&fx, "/v1/refunds"),
+        vec![format!("Bearer {WRITE_KEY}")],
+        "log: {log}"
+    );
+}
+
+/// Platform TPWI decision 22 (DSC M8 D7), the refusing arm: on a REST server
+/// whose own process carries the third-party grant marker, an approved call
+/// of a session with no registered record is not sent. The other arm (no
+/// record on a trusted-local server: today's behaviour) is the two M7e tests
+/// above, whose session has no record either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(env)]
+async fn an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant() {
+    let fx = fixture("an_unregistered_sessions_call_is_refused_on_a_server_under_a_grant").await;
+    let held = hold(&fx, 5).await;
+    // The server's own process under the grant, from here on; restored when
+    // the guard drops (before the fixture's own guard).
+    let _grant = EnvGuard::set(vec![("AH_THIRD_PARTY_GRANT", Some("1".into()))]);
+    let done = approve_as_owner(&fx, &held.id).await;
+    assert_not_sent(&fx, &done, UNREGISTERED_SESSION_NOT_SENT, "decision 22");
 }

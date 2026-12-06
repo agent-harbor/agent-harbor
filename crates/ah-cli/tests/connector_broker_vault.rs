@@ -464,6 +464,7 @@ fn an_executor_credential_binds_only_in_an_approved_calls_table() {
         &qbo,
         true,
         ah_extensions::approved_call::ApprovedCallSandbox::default(),
+        ah_extensions::approved_call::ApprovedCallSession::unregistered_on_trusted_server(),
     )
     .expect("plan the approved call");
     assert_eq!(approved_call_binding_specs(&plan), executor);

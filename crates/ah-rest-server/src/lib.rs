@@ -215,6 +215,7 @@ pub mod server;
 pub mod service_activator;
 pub mod service_credential_status;
 pub mod services;
+pub mod session_connector_record;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;

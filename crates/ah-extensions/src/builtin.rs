@@ -3394,6 +3394,7 @@ mod legal_connector_tests {
                 manifest,
                 true,
                 crate::approved_call::ApprovedCallSandbox::default(),
+                crate::approved_call::ApprovedCallSession::unregistered_on_trusted_server(),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             let planned: Vec<(&str, &str, &str)> = plan
