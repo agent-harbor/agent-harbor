@@ -186,6 +186,9 @@ pub struct HubMetrics {
     pub session_index_rebuilds_skipped_total: Family<Counter>,
     pub session_index_backlog_entries: Family<Gauge>,
     pub session_index_backlog_bytes: Family<Gauge>,
+    /// Event-stream catch-ups that hold a gap's history now (0.6.18
+    /// HF-catch-up-bound): at most `HELD_CATCH_UPS` at once.
+    pub event_stream_held_catch_ups: Family<Gauge>,
     /// Sampling callbacks run before each render.
     pub collectors: Collectors,
 }
@@ -643,6 +646,13 @@ impl HubMetrics {
                 &[],
                 Gauge::default,
             ),
+            event_stream_held_catch_ups: Family::new(
+                "ah_hub_event_stream_held_catch_ups",
+                "Event-stream catch-ups holding a gap's history now (a whole read's, or a \
+                 direct session's stored rows); at most a fixed number at once.",
+                &[],
+                Gauge::default,
+            ),
             wait_state_operator_wait_checks_total: Family::new(
                 "ah_hub_wait_state_operator_wait_checks_total",
                 "Old completed or failed sessions the wait-state backfill checked for a stored \
@@ -868,6 +878,7 @@ impl HubMetrics {
             &self.session_index_rebuilds_skipped_total,
             &self.session_index_backlog_entries,
             &self.session_index_backlog_bytes,
+            &self.event_stream_held_catch_ups,
             &BuildInfo,
         ]
     }

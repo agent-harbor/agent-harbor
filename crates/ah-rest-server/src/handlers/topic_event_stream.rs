@@ -109,6 +109,65 @@ pub(crate) type HistoryReader = Arc<
 /// A session's whole history with each event's id, in id order, shared.
 type NumberedHistory = Arc<Vec<(EventId, SessionEvent)>>;
 
+/// How many event-stream catch-ups may hold a gap's history at once
+/// (0.6.18 HF-catch-up-bound): a store gap read whole, or a direct session's
+/// stored rows and their mirror keys ([`ProducerStream`]). A catch-up holds
+/// its history for as long as its follower drains it (minutes for a large
+/// session), so after a restart a wave of reconnecting streams held one each
+/// at once (production 2026-12-06: ~65, up to 95,108 events and 658 s each,
+/// the hub's memory +1 GB a minute). The others wait for a permit.
+pub(crate) const HELD_CATCH_UPS: usize = 8;
+
+static HELD_CATCH_UP_PERMITS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(HELD_CATCH_UPS)));
+
+/// Catch-ups holding a history now ([`HeldCatchUp`]).
+static HELD_CATCH_UPS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests only: the most catch-ups that held a history at once.
+#[cfg(test)]
+pub(crate) static MOST_HELD_CATCH_UPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A catch-up's hold on one of [`HELD_CATCH_UPS`]: taken before its history
+/// is read and kept with it ([`GapPaging`]) until the gap is passed or the
+/// follower is gone, released when dropped.
+pub(crate) struct HeldCatchUp {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl HeldCatchUp {
+    /// Wait for a permit. `None` only if the semaphore were closed, which it
+    /// never is.
+    pub(crate) async fn take() -> Option<Self> {
+        let permit = Arc::clone(&HELD_CATCH_UP_PERMITS).acquire_owned().await.ok()?;
+        let now = HELD_CATCH_UPS_NOW.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        #[cfg(test)]
+        MOST_HELD_CATCH_UPS.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        ah_hub_metrics::hub().event_stream_held_catch_ups.with(&[]).set(now as f64);
+        Some(Self { _permit: permit })
+    }
+}
+
+impl Drop for HeldCatchUp {
+    fn drop(&mut self) {
+        let now = HELD_CATCH_UPS_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) - 1;
+        ah_hub_metrics::hub().event_stream_held_catch_ups.with(&[]).set(now as f64);
+    }
+}
+
+/// The key a direct session's stored event is recognised by in its recording
+/// (its mirror there, [`assemble_producer_history`]): a 64-bit hash of its
+/// encoding, 8 bytes per stored row where the key was the encoding itself
+/// (0.6.18 HF-catch-up-bound). Two different events share a key with
+/// probability about rows^2 / 2^64.
+pub(crate) fn mirror_key(event: &SessionEvent) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    serde_json::to_vec(event).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The production [`HistoryReader`] of `state` (one per stream): a
 /// store-numbered session's events at their positions (its
 /// `session_events.seq`); a producer-numbered session's by
@@ -135,10 +194,14 @@ fn state_history(state: &AppState) -> HistoryReader {
                 // HF-sse-producer: a producer-numbered gap is streamed a block
                 // at a time, never read whole.
                 if held.is_none() && numbering == Numbering::Producer {
+                    let hold = HeldCatchUp::take().await?;
                     let stream = ProducerStream::open(&state, &session_id).await;
-                    *held = Some(GapPaging::Producer(Some(Box::new(stream))));
+                    *held = Some(GapPaging::Producer {
+                        stream: Some(Box::new(stream)),
+                        _held: hold,
+                    });
                 }
-                if let Some(GapPaging::Producer(stream)) = held.as_mut() {
+                if let Some(GapPaging::Producer { stream, .. }) = held.as_mut() {
                     let taken = stream.take()?;
                     let started = std::time::Instant::now();
                     let (mut taken, page) = on_blocking_pool(async move {
@@ -187,15 +250,21 @@ fn state_history(state: &AppState) -> HistoryReader {
                     *held = Some(match source {
                         GapSource::Ranged => GapPaging::Ranged,
                         GapSource::Unnumbered => return None,
-                        GapSource::Whole => GapPaging::Whole(Arc::new(
-                            whole_history_off_worker(
-                                &state,
-                                &session_id,
-                                numbering,
-                                range.after.is_some(),
-                            )
-                            .await?,
-                        )),
+                        GapSource::Whole => {
+                            let hold = HeldCatchUp::take().await?;
+                            GapPaging::Whole {
+                                history: Arc::new(
+                                    whole_history_off_worker(
+                                        &state,
+                                        &session_id,
+                                        numbering,
+                                        range.after.is_some(),
+                                    )
+                                    .await?,
+                                ),
+                                _held: hold,
+                            }
+                        }
                     });
                 }
                 let ranged = matches!(held.as_ref(), Some(GapPaging::Ranged));
@@ -204,6 +273,7 @@ fn state_history(state: &AppState) -> HistoryReader {
                         Some(page) => page,
                         // The key read failed: read the gap whole instead.
                         None => {
+                            let hold = HeldCatchUp::take().await?;
                             let whole = Arc::new(
                                 whole_history_off_worker(
                                     &state,
@@ -214,13 +284,16 @@ fn state_history(state: &AppState) -> HistoryReader {
                                 .await?,
                             );
                             let page = page_of(&whole, range);
-                            *held = Some(GapPaging::Whole(whole));
+                            *held = Some(GapPaging::Whole {
+                                history: whole,
+                                _held: hold,
+                            });
                             page
                         }
                     }
                 } else {
                     match held.as_ref() {
-                        Some(GapPaging::Whole(whole)) => page_of(whole, range),
+                        Some(GapPaging::Whole { history, .. }) => page_of(history, range),
                         _ => HistoryPage::default(),
                     }
                 };
@@ -237,11 +310,19 @@ fn state_history(state: &AppState) -> HistoryReader {
 enum GapPaging {
     /// A page at a time, from the store's key.
     Ranged,
-    /// From the whole history, read once for the gap.
-    Whole(NumberedHistory),
+    /// From the whole history, read once for the gap, held under its
+    /// [`HeldCatchUp`].
+    Whole {
+        history: NumberedHistory,
+        _held: HeldCatchUp,
+    },
     /// A producer-numbered session's history, streamed (HF-sse-producer);
-    /// `None` only while a page is being read.
-    Producer(Option<Box<ProducerStream>>),
+    /// `None` only while a page is being read. Its stored rows are held under
+    /// its [`HeldCatchUp`].
+    Producer {
+        stream: Option<Box<ProducerStream>>,
+        _held: HeldCatchUp,
+    },
 }
 
 /// The most events a [`ProducerStream`] held at once (tests: its bound).
@@ -264,7 +345,7 @@ pub(crate) static MOST_STREAM_BUFFERED: std::sync::atomic::AtomicUsize =
 /// past its id would not get; the whole read placed it by its id.
 pub(crate) struct ProducerStream {
     rows: VecDeque<(EventId, SessionEvent)>,
-    mirrored: std::collections::HashMap<Vec<u8>, usize>,
+    mirrored: std::collections::HashMap<u64, usize>,
     blocks: Option<crate::ahr_events::IndexedEventBlocks>,
     recorded: VecDeque<(EventId, SessionEvent)>,
     last_recorded: Option<EventId>,
@@ -284,6 +365,14 @@ impl ProducerStream {
     /// The stream of `session_id`: its stored rows (one read, as
     /// [`producer_history`]'s) and its recording, opened, not read.
     async fn open(state: &AppState, session_id: &str) -> Self {
+        // Exported like every history read, under its own read (0.6.18
+        // HF-catch-up-bound): it reads every stored row of the session, a
+        // page at a time. It is not a whole load (it holds a page, not the
+        // history), so the whole-load count (`history_loads_of`) leaves it out.
+        ah_hub_metrics::hub()
+            .history_loads_total
+            .with(&["session_events", "topic_history_stream"])
+            .inc();
         let rows = match ah_local_db::SessionEventStore::new(state.db.pool())
             .read_after(session_id, 0)
             .await
@@ -314,7 +403,7 @@ impl ProducerStream {
                 continue;
             };
             let anchor = crate::models::stream_anchor_of(&payload).unwrap_or(0);
-            *mirrored.entry(serde_json::to_vec(&event).unwrap_or_default()).or_default() += 1;
+            *mirrored.entry(mirror_key(&event)).or_default() += 1;
             stored.push((
                 EventId::new(anchor, u32::try_from(seq).unwrap_or(u32::MAX)),
                 event,
@@ -356,8 +445,7 @@ impl ProducerStream {
             match blocks.next_block() {
                 Ok(Some(events)) => {
                     for (event_idx, event) in events {
-                        let key = serde_json::to_vec(&event).unwrap_or_default();
-                        if let Some(count) = self.mirrored.get_mut(&key) {
+                        if let Some(count) = self.mirrored.get_mut(&mirror_key(&event)) {
                             if *count > 0 {
                                 *count -= 1;
                                 continue;
@@ -823,21 +911,21 @@ pub(crate) fn assemble_producer_history(
     rows: Vec<(u64, String)>,
     recorded: Vec<(u32, SessionEvent)>,
 ) -> Vec<(EventId, SessionEvent)> {
-    let mut mirrored: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut mirrored: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     let mut history = Vec::with_capacity(rows.len() + recorded.len());
     for (seq, payload) in rows {
         let Ok(event) = serde_json::from_str::<SessionEvent>(&payload) else {
             continue;
         };
         let anchor = crate::models::stream_anchor_of(&payload).unwrap_or(0);
-        *mirrored.entry(serde_json::to_vec(&event).unwrap_or_default()).or_default() += 1;
+        *mirrored.entry(mirror_key(&event)).or_default() += 1;
         history.push((
             EventId::new(anchor, u32::try_from(seq).unwrap_or(u32::MAX)),
             event,
         ));
     }
     for (event_idx, event) in recorded {
-        if let Some(count) = mirrored.get_mut(&serde_json::to_vec(&event).unwrap_or_default()) {
+        if let Some(count) = mirrored.get_mut(&mirror_key(&event)) {
             if *count > 0 {
                 *count -= 1;
                 continue;

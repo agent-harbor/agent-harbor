@@ -4059,7 +4059,27 @@ by the request so a replay refreshes the same entry rather than adding one.
     written `"<seq>"` or `"<seq>.<sub>"` (HHP-M4: on a direct session the hub's own
     events are numbered after the uploaded event they follow). A session that
     still has its in-memory topic is served the recent past from memory; older
-    history is read once. An id the session never had (another hub's, or one
+    history is read once. A catch-up that holds a session's history (a
+    store gap read whole, or a direct session's stored rows) holds it under
+    one of 8 permits, taken before the read and kept until the stream has
+    passed the gap or closed; another such stream waits for a permit
+    (0.6.18 HF-catch-up-bound). A direct session's stored row is recognised
+    in its recording by a 64-bit hash of its encoding (8 bytes a row), not by
+    the encoding itself. The gauge `ah_hub_event_stream_held_catch_ups` is
+    the number held now, and each read counts under
+    `ah_hub_history_loads_total` (`caller` `topic_history`,
+    `topic_history_stream`). Why: the bound caps the worst case. On
+    production (2026-12-06), after each restart the reconnecting streams each
+    read and held a whole history while their clients drained it: about 65 at
+    03:48Z (up to 95,108 events, 3-11 minutes each), and 119 after a later
+    restart (up to 228,491 events, up to 910 s each). That wave held about
+    1 GB only transiently (1.2 to 2.2 GB for a minute, then back to 1.3 GB);
+    the larger climbs that night appear to come from session lists copying
+    cached histories. With 8 at a
+    time, a wave of about 70 such streams is caught up in about 9 rounds of
+    3-11 minutes, so the last stream waits roughly 30-90 minutes for its
+    history; a waiting stream receives nothing until its catch-up starts.
+    An id the session never had (another hub's, or one
     from before this numbering) replays the session from its start.
   - **`lagged`.** A follower that falls behind the session's live stream is sent
     an event of type `lagged` with data `{"after": "<id>"}` (`null` when it held

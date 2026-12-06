@@ -1042,3 +1042,309 @@ async fn a_lagged_follower_of_a_direct_session_streams_its_gap() {
          {HISTORY_PAGE}) of a {DIRECT_HISTORY}-event history"
     );
 }
+
+/// HF-catch-up-bound: the catch-ups of each kind in the bound test.
+const CATCH_UPS_PER_KIND: usize = 6;
+/// The events of each session the bound test's catch-ups read: three pages
+/// of [`CATCH_UP_PAGE`], so a catch-up holds its history across pages.
+const CATCH_UP_EVENTS: u64 = 12;
+/// The bound test's page: small, so each gap spans several pages.
+const CATCH_UP_PAGE: usize = 4;
+
+/// HF-catch-up-bound: 12 catch-ups that each hold a history, six of a
+/// store-numbered session read whole (no topic high water, so its gap's
+/// source is `Whole`) and six of a direct (producer-numbered) session
+/// streamed by [`ProducerStream`], all through the production reader
+/// ([`state_history`], one per stream). Each reads its first page, then
+/// waits on a gate the test opens only when all 12 have read one, or when 8
+/// have and the hold's permits are all taken (the other 4 wait for one).
+/// At most [`HELD_CATCH_UPS`] are mid-gap at the gate and the gauge never
+/// counts more; then every catch-up reaches the end of its gap.
+///
+/// Revert check: with no [`HeldCatchUp`] on the producer path, and the whole
+/// path holding its permit only during the read (as before, under
+/// `WHOLE_HISTORY_PERMITS`), all 12 read their first page and hold their
+/// history at the gate at once: 12 held.
+///
+/// It reports on stderr how long the catch-ups beyond the bound waited for
+/// their first page (the spec's wave delay).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// A measurement's report on stderr (the wave's delay, for the spec): the gate
+// runs this test with its output shown.
+#[allow(clippy::disallowed_methods)]
+async fn at_most_eight_catch_ups_hold_a_history_at_once() {
+    MOST_HELD_CATCH_UPS.store(0, Ordering::SeqCst);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (store_id, direct_id) = ("hf-catch-up-bound-store", "hf-catch-up-bound-direct");
+    // The direct session's recording: uploads 1..=12 and its terminal status
+    // at 13.
+    record_direct_session(
+        tmp.path(),
+        direct_id,
+        (1..=u32::try_from(CATCH_UP_EVENTS).expect("a u32")).map(|n| (n, log(u64::from(n)))),
+    );
+    let config = crate::ServerConfig {
+        recordings_dir: Some(tmp.path().to_path_buf()),
+        ..Default::default()
+    };
+    let deps = crate::mock_dependencies::MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies");
+    let mut state = deps.into_state();
+    state.db = Arc::new(
+        ah_local_db::Database::open(
+            &format!("sqlite:{}", tmp.path().join("hub.sqlite").display()),
+            &Default::default(),
+        )
+        .await
+        .expect("a file database"),
+    );
+    state.session_store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(
+        &state.db,
+    )));
+    store_rows(&state, store_id, (1..=CATCH_UP_EVENTS).map(|n| (n, log(n)))).await;
+
+    let first_pages = Arc::new(AtomicUsize::new(0));
+    let (open_gate, gate) = tokio::sync::watch::channel(false);
+    let mut catch_ups = Vec::new();
+    for n in 0..2 * CATCH_UPS_PER_KIND {
+        let (id, numbering) = if n % 2 == 0 {
+            (store_id, Numbering::Store)
+        } else {
+            (direct_id, Numbering::Producer)
+        };
+        let history = state_history(&state);
+        let first_pages = Arc::clone(&first_pages);
+        let mut gate = gate.clone();
+        catch_ups.push(tokio::spawn(async move {
+            let spawned = Instant::now();
+            let mut first_page_after = None;
+            let mut after = None;
+            let mut received = Vec::new();
+            loop {
+                let page = history(
+                    id.to_string(),
+                    numbering,
+                    HistoryRange {
+                        after,
+                        through: None,
+                        limit: CATCH_UP_PAGE,
+                        high_water: None,
+                    },
+                )
+                .await
+                .expect("a page");
+                after = page.events.last().map(|(id, _)| *id).or(after);
+                received.extend(page.events.iter().map(|(id, _)| id.to_string()));
+                // How long this catch-up waited for its hold and its first
+                // page (the 9th to 12th wait for a permit).
+                first_page_after.get_or_insert_with(|| spawned.elapsed());
+                if !page.more {
+                    return (numbering, received, first_page_after.unwrap_or_default());
+                }
+                if received.len() == CATCH_UP_PAGE {
+                    // Mid-gap, holding its history: wait for the gate.
+                    first_pages.fetch_add(1, Ordering::SeqCst);
+                    gate.wait_for(|open| *open).await.expect("the gate");
+                }
+            }
+        }));
+    }
+
+    // Open the gate when no further catch-up can read its first page before
+    // it: all 12 have, or 8 have and every permit of the hold is taken.
+    let deadline = Instant::now() + WAIT;
+    let mid_gap = loop {
+        let mid_gap = first_pages.load(Ordering::SeqCst);
+        if mid_gap == 2 * CATCH_UPS_PER_KIND
+            || (mid_gap >= HELD_CATCH_UPS && HELD_CATCH_UP_PERMITS.available_permits() == 0)
+        {
+            break mid_gap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "only {mid_gap} catch-ups read a first page within {WAIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    };
+    open_gate.send(true).expect("the catch-ups wait");
+
+    let most = MOST_HELD_CATCH_UPS.load(Ordering::SeqCst);
+    assert!(
+        mid_gap <= HELD_CATCH_UPS && most <= HELD_CATCH_UPS,
+        "at most eight catch-ups hold a history at once: {mid_gap} were mid-gap together, \
+         the hold counted {most}"
+    );
+    assert_eq!(
+        mid_gap, HELD_CATCH_UPS,
+        "the catch-ups overlapped up to the bound"
+    );
+
+    let finished = tokio::time::timeout(
+        Duration::from_secs(60),
+        futures::future::join_all(catch_ups),
+    )
+    .await
+    .expect("every catch-up finishes once the others pass their gaps");
+    let mut waits = Vec::new();
+    for catch_up in finished {
+        let (numbering, received, waited) = catch_up.expect("a catch-up");
+        waits.push(waited);
+        let last = match numbering {
+            Numbering::Store => CATCH_UP_EVENTS,
+            // The recording's terminal status.
+            Numbering::Producer => CATCH_UP_EVENTS + 1,
+        };
+        assert_eq!(
+            received,
+            strings(1..=last),
+            "a {numbering:?} catch-up reaches the end of its gap"
+        );
+    }
+    assert!(
+        MOST_HELD_CATCH_UPS.load(Ordering::SeqCst) <= HELD_CATCH_UPS,
+        "at most eight catch-ups hold a history at once, also after the gate"
+    );
+    // The wave's delay, for the spec: how long the catch-ups past the bound
+    // waited for their first page, against the first eight.
+    waits.sort();
+    let (first, beyond) = waits.split_at(HELD_CATCH_UPS);
+    eprintln!(
+        "HF-catch-up-bound wave: the first {} catch-ups' first page after {:?} at most; the {} \
+         beyond the bound waited {:?} (each until a held catch-up passed its gap)",
+        first.len(),
+        first.last().copied().unwrap_or_default(),
+        beyond.len(),
+        beyond
+    );
+}
+
+/// HF-catch-up-bound: the producer mirror keyed by a hash drops repeats as
+/// the encoding-keyed one did. Stored: event A twice and event B once (the
+/// hub's own events, anchored at upload 5). Recorded: the uploads, A's
+/// mirror twice, B's mirror once, a third A (beyond A's stored copies) and an
+/// event C that was never stored. Each mirror is dropped once per stored
+/// copy; the third A and C are kept. The streamed history equals the whole
+/// assembly and the expected list.
+///
+/// Revert check: a mirror that drops every recorded copy of a stored event
+/// (a set, not a count) loses the third A; one that drops nothing (keys that
+/// never match) keeps A's and B's mirrors.
+#[test]
+fn the_producer_mirror_drops_repeats_as_before() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let id = "hf-catch-up-bound-mirror";
+    let (a, b, c) = (log(1001), log(1002), log(1003));
+    let rows = vec![
+        (1, stored(&a, Some(5))),
+        (2, stored(&a, Some(5))),
+        (3, stored(&b, Some(5))),
+    ];
+    // The hub mirrors its events numbered by its own count (1, 2, 3), among
+    // the uploads; the kept recorded events rise by `event_idx`.
+    let recorded = vec![
+        (1, log(1)),
+        (2, log(2)),
+        (1, a.clone()),
+        (3, log(3)),
+        (2, a.clone()),
+        (4, log(4)),
+        (3, b.clone()),
+        (5, log(5)),
+        (6, a.clone()),
+        (7, c.clone()),
+        (8, log(8)),
+    ];
+    let path = record_direct_session(tmp.path(), id, recorded);
+
+    let mut from_file = Vec::new();
+    crate::ahr_events::visit_indexed_session_events(&path, |idx, event| {
+        from_file.push((idx, event))
+    })
+    .expect("the recording");
+    let whole = assemble_producer_history(rows.clone(), from_file);
+    let mut stream = ProducerStream::new(rows, Some(&path));
+    let streamed: Vec<_> = pages_of(|range| stream.page(range), None, None, 3)
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let expected = vec![
+        (EventId::from(1), log(1)),
+        (EventId::from(2), log(2)),
+        (EventId::from(3), log(3)),
+        (EventId::from(4), log(4)),
+        (EventId::from(5), log(5)),
+        (EventId::new(5, 1), a.clone()),
+        (EventId::new(5, 2), a.clone()),
+        (EventId::new(5, 3), b),
+        (EventId::from(6), a),
+        (EventId::from(7), c),
+        (EventId::from(8), log(8)),
+        // The recording's terminal status.
+        (EventId::from(9), status(9)),
+    ];
+    assert_eq!(
+        (&streamed, &whole),
+        (&expected, &expected),
+        "the producer mirror drops each repeat once per stored copy"
+    );
+}
+
+/// The bytes a mirror key takes: its own size, plus the heap it owns.
+trait MirrorKeyBytes {
+    fn key_bytes(&self) -> usize;
+}
+
+impl MirrorKeyBytes for u64 {
+    fn key_bytes(&self) -> usize {
+        std::mem::size_of::<u64>()
+    }
+}
+
+/// The encoding-keyed mirror (before HF-catch-up-bound), so the revert
+/// compiles and fails on the size, not on the type.
+impl MirrorKeyBytes for Vec<u8> {
+    fn key_bytes(&self) -> usize {
+        std::mem::size_of::<Vec<u8>>() + self.capacity()
+    }
+}
+
+/// HF-catch-up-bound: a direct session's stream keys each stored row of its
+/// mirror by 8 bytes (a hash of its encoding), not by the encoding: 64
+/// stored rows of 10 KiB of text each take 512 bytes of keys, not ~640 KiB.
+/// Production 2026-12-06: such keys were held per catch-up for its whole
+/// gap.
+///
+/// Revert check: with the JSON encoding as the key (`HashMap<Vec<u8>,
+/// usize>`), the keys take each row's encoding (over 10 KiB a row).
+#[test]
+fn the_producer_mirror_keys_are_eight_bytes() {
+    const ROWS: u64 = 64;
+    let text = "x".repeat(10 * 1024);
+    let rows: Vec<(u64, String)> = (1..=ROWS)
+        .map(|n| {
+            let event = SessionEvent::log(SessionLogLevel::Info, format!("{n} {text}"), None, n);
+            (n, stored(&event, Some(1)))
+        })
+        .collect();
+    let encoded: usize = rows.iter().map(|(_, payload)| payload.len()).sum();
+    let stream = ProducerStream::new(rows, None);
+
+    let rows = usize::try_from(ROWS).expect("a usize");
+    assert_eq!(
+        stream.mirrored.len(),
+        rows,
+        "one key per distinct stored row"
+    );
+    let key_bytes: usize = stream.mirrored.keys().map(MirrorKeyBytes::key_bytes).sum();
+    assert_eq!(
+        key_bytes,
+        rows * 8,
+        "the producer mirror keys a row by 8 bytes, not its encoding ({encoded} bytes \
+         encoded)"
+    );
+    // The same event, decoded again, has the same key.
+    let event = log(7);
+    assert_eq!(mirror_key(&event), mirror_key(&event.clone()));
+}
