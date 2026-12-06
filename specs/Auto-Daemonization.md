@@ -2160,6 +2160,37 @@ AD-AREQ5):
    last acknowledged offset, after any registration still owed
    (step 0).
 
+**The startup recordings pass reads only the recordings that have not
+ended (hotfix hff24).** After a start's reconnect grace, the daemon (and the
+hub) marks `interrupted` each session whose recording a previous process
+left unended and whose recorder did not come back (the startup
+reconciliation's `recordings` pass). It decides from the recording's latest
+status. A session whose recording summary
+([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written))
+is current and holds a
+terminal status is left as it is, and its recording is not opened. Current
+means:
+
+- the row was written by the current fold version;
+- it names the same file;
+- it folded the whole recording as the file is now (its folded offset and
+  recorded length equal the file's length);
+- it is not stalled at an undecodable block.
+
+The summary's status is the one the server's lists show, so the pass decides
+what they show. A later status record with an earlier timestamp (a clock
+stepped back) is decided as the summary decides it. Every other candidate is
+read as before: one at a time, off the async workers, paced. Those are a
+session with no summary or one that is not current, and one whose summary
+status has not ended. Before, a start read every recording whole, every
+block, to learn its latest status. On production (2026-12-06) a start found
+42,464 recordings, and the pass never finished within a process's life. A
+restart began it again, and `RecordedLifecycle::read` was 6.1% of the hub's
+CPU two hours after a start. Tested: 20 ended sessions with current
+summaries are decided without reading their recordings. A session that never
+ended, and one that ended and then ran again after its summary was written,
+are read and marked `interrupted`.
+
 **Logged events of the daemon's startup and connections.** Why a server
 lists fewer sessions than its machines run must be answerable from the
 logs alone ([Logging-Guidelines.md](Logging-Guidelines.md)). Each event
@@ -2167,6 +2198,10 @@ carries a stable `event` field; none names a session's working directory,
 prompt, repository or environment, and a server's error text passes
 through `redact_secrets`.
 
+- `daemon_startup_recordings_pass` (INFO), every 1,000 candidates
+  (`stage=in progress`) and when the pass ends (`stage=ended`):
+  `candidates`, `seen`, `decided_by_summary`, `read`, `marked` and
+  `elapsed_ms`, so a long pass is visible while it runs.
 - `daemon_startup_session_marked_stale` (INFO), one per session either
   startup pass marks stopped, besides the pass's count: `session_id`,
   `pass` (`persisted_rows` for the persisted `running` rows,

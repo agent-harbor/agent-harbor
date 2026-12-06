@@ -503,7 +503,8 @@ pub use imported_sessions::{
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
-    RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord, RecordingUsageFold,
+    RecordingFoldedStatus, RecordingSummaries, RecordingSummaryPosition, RecordingSummaryRecord,
+    RecordingUsageFold,
 };
 pub use repository_fetcher::{
     BackoffSettings, BranchMove, CheckoutActivity, CheckoutRemote, InterestRecord, KeepRecord,

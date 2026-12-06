@@ -1260,7 +1260,67 @@ impl RecordingAggregator {
         &self,
         skip: &HashSet<String>,
     ) -> (usize, Vec<String>) {
-        let mut marked = 0;
+        let (pass, left_running) = self.startup_recordings_pass(skip).await;
+        (pass.marked, left_running)
+    }
+
+    /// The startup recordings pass over every candidate, as
+    /// [`Self::mark_stale_recordings_interrupted_except`] runs it, answering
+    /// its counts.
+    #[doc(hidden)]
+    pub async fn startup_recordings_pass_for_tests(&self) -> StartupRecordingsPass {
+        self.startup_recordings_pass(&HashSet::new()).await.0
+    }
+
+    /// The ended sessions whose recording summary decides them without
+    /// reading the recording (`specs/Auto-Daemonization.md`, "The startup
+    /// recordings pass"): a row of the current fold version, folded to the
+    /// recording's end, not stalled, with a terminal status. By session id:
+    /// the recording's identity and length when folded, compared with the
+    /// file as it is before it is trusted. Empty without a database, or when
+    /// the rows cannot be read: every candidate is then read, as before.
+    async fn ended_by_summary(&self) -> HashMap<String, (String, u64)> {
+        let Some(index) = self.inner.recordings_index.as_ref() else {
+            return HashMap::new();
+        };
+        let rows = match ah_local_db::RecordingSummaries::folded_statuses(
+            index.db().read_pool(),
+            ah_rest_server::recording_summaries::FOLD_VERSION,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(%error, "the startup recordings pass could not read the recording summaries; reading every recording");
+                return HashMap::new();
+            }
+        };
+        rows.into_iter()
+            .filter(|row| {
+                serde_json::from_value::<SessionStatus>(serde_json::Value::String(
+                    row.status.clone(),
+                ))
+                .is_ok_and(|status| is_terminal_status(&status))
+            })
+            .filter_map(|row| {
+                let len = u64::try_from(row.recording_len).ok()?;
+                Some((row.session_id, (row.file_identity, len)))
+            })
+            .collect()
+    }
+
+    async fn startup_recordings_pass(
+        &self,
+        skip: &HashSet<String>,
+    ) -> (StartupRecordingsPass, Vec<String>) {
+        let mut pass = StartupRecordingsPass::default();
+        let started = std::time::Instant::now();
+        let candidates = self.inner.startup_reconciliation_candidates.len();
+        // An ended session whose summary is current is decided from it: a
+        // start found every recording, tens of thousands, nearly all ended,
+        // and read each whole, so the pass outlived the process (production
+        // 2026-12-06: 42,464 recordings, no end line in a process's life).
+        let ended_by_summary = self.ended_by_summary().await;
         let mut recorder_alive = Vec::new();
         let mut runner_alive = Vec::new();
         // The candidates are every recording the start found, often tens of
@@ -1273,6 +1333,10 @@ impl RecordingAggregator {
             self.inner.recordings_index.as_ref().map(|index| index.db().pool().clone()),
         );
         for session_id in &self.inner.startup_reconciliation_candidates {
+            pass.seen += 1;
+            if pass.seen.is_multiple_of(STARTUP_PASS_PROGRESS_EVERY) {
+                pass.log_progress(candidates, started.elapsed(), "in progress");
+            }
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
             }
@@ -1304,10 +1368,19 @@ impl RecordingAggregator {
             // An ended recording is left as it is, decided without the
             // adoption lock; only one that has not ended is decided under it
             // ([`Self::mark_stale_recording_interrupted`] reads it again there).
+            // One whose summary says it ended, over the recording as it is
+            // now, is not read at all.
+            let events_path = events_ahr_path(&self.inner.recordings_dir, session_id);
+            if ended_by_summary
+                .get(session_id)
+                .is_some_and(|(identity, len)| summary_is_current(&events_path, identity, *len))
+            {
+                pass.decided_by_summary += 1;
+                continue;
+            }
             let read_started = std::time::Instant::now();
-            let lifecycle =
-                read_lifecycle_off_worker(events_ahr_path(&self.inner.recordings_dir, session_id))
-                    .await;
+            let lifecycle = read_lifecycle_off_worker(events_path).await;
+            pass.read += 1;
             pace.rest_after(read_started.elapsed()).await;
             let unended = lifecycle.is_some_and(|lifecycle| {
                 lifecycle
@@ -1319,9 +1392,10 @@ impl RecordingAggregator {
                 continue;
             }
             if self.mark_stale_recording_interrupted(session_id).await {
-                marked += 1;
+                pass.marked += 1;
             }
         }
+        pass.log_progress(candidates, started.elapsed(), "ended");
         if !recorder_alive.is_empty() {
             tracing::info!(
                 sessions = ?recorder_alive,
@@ -1333,7 +1407,7 @@ impl RecordingAggregator {
         if !left_running.is_empty() {
             self.watch_live_recorders(left_running.clone());
         }
-        (marked, left_running)
+        (pass, left_running)
     }
 
     /// Whether the daemon's start found a live runner of `session_id`
@@ -2554,6 +2628,52 @@ fn is_regular_recording_candidate(recordings_dir: &std::path::Path, session_id: 
 
 fn is_terminal_status(status: &SessionStatus) -> bool {
     status.is_terminal()
+}
+
+/// How many candidates the startup recordings pass logs its progress after.
+const STARTUP_PASS_PROGRESS_EVERY: usize = 1_000;
+
+/// The startup recordings pass's counts
+/// (`specs/Auto-Daemonization.md`, "The startup recordings pass").
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartupRecordingsPass {
+    /// Candidates the pass has come to.
+    pub seen: usize,
+    /// Ended sessions decided from their current summary, unread.
+    pub decided_by_summary: usize,
+    /// Recordings read to learn their latest status.
+    pub read: usize,
+    /// Sessions marked `interrupted`.
+    pub marked: usize,
+}
+
+impl StartupRecordingsPass {
+    fn log_progress(&self, candidates: usize, elapsed: Duration, stage: &'static str) {
+        info!(
+            event = "daemon_startup_recordings_pass",
+            stage,
+            candidates,
+            seen = self.seen,
+            decided_by_summary = self.decided_by_summary,
+            read = self.read,
+            marked = self.marked,
+            elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            "the startup recordings pass: {stage}"
+        );
+    }
+}
+
+/// Whether the recording at `events_path` is still the file a summary folded
+/// whole: the same identity and the same length. A file that cannot be read
+/// is not: the pass then reads it, as before.
+fn summary_is_current(events_path: &std::path::Path, identity: &str, len: u64) -> bool {
+    let Ok(metadata) = std::fs::metadata(events_path) else {
+        return false;
+    };
+    metadata.len() == len
+        && ah_rest_server::ahr_events::file_identity_key(events_path)
+            .is_ok_and(|current| current == identity)
 }
 
 /// The status the disconnected-recorder marker writes for a session whose
@@ -5960,6 +6080,123 @@ mod tests {
             row.is_listable(),
             "a recording with an agent event is listable"
         );
+    }
+
+    /// `specs/Auto-Daemonization.md`, "The startup recordings pass" (hotfix
+    /// hff24): a start reads no ended session's recording whose summary is
+    /// current. Production 2026-12-06: a start found 42,464 recordings and
+    /// read each whole, so the pass never ended in a process's life. Here 20
+    /// ended sessions with current summaries are decided unread; one that
+    /// never ended, and one that ended and then resumed after its summary
+    /// was written (its summary no longer the file's), are read and marked
+    /// `interrupted`.
+    ///
+    /// Revert check: the pass reads every candidate again (no summary
+    /// shortcut): the ended sessions' recordings are read ("an ended
+    /// session's recording is not read at a start").
+    #[tokio::test]
+    async fn test_a_start_reads_no_ended_sessions_recording_whose_summary_is_current() {
+        const ENDED: usize = 20;
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.unwrap();
+        let maintainer = Arc::new(
+            ah_rest_server::recording_summaries::RecordingSummaryMaintainer::new(
+                db.pool().clone(),
+                tmp.path().to_path_buf(),
+                tokio::runtime::Handle::current(),
+                None,
+            ),
+        );
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf())
+            .with_recording_summaries(Some(Arc::clone(&maintainer)));
+        let mut sessions =
+            (0..ENDED).map(|index| format!("sess-ended-{index:02}")).collect::<Vec<_>>();
+        sessions.push("sess-resumed".to_string());
+        for session_id in &sessions {
+            before_restart
+                .write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+            before_restart.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Completed, 2),
+            );
+            before_restart.registry().flush_session(session_id);
+        }
+        let unended = "sess-unended";
+        before_restart.write_event(unended, &SessionEvent::status(SessionStatus::Running, 1));
+        before_restart.registry().flush_session(unended);
+        maintainer.settle().await;
+        drop(before_restart);
+        // Every summary folded to its recording's end before the restart.
+        maintainer.backfill().await.expect("the summaries backfill");
+        maintainer.settle().await;
+        for session_id in &sessions {
+            let row = ah_local_db::RecordingSummaries::get(db.pool(), session_id)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{session_id} has its summary row"));
+            assert_eq!(
+                (row.status.as_deref(), row.folded_offset, row.stalled),
+                (Some("completed"), row.recording_len, false),
+                "{session_id}'s summary is current and ended before the restart"
+            );
+        }
+        // The resumed session runs again after its summary was written, by a
+        // writer that tells no maintainer: its summary still says completed.
+        let other_writer = RecordingAggregator::new(tmp.path().to_path_buf());
+        other_writer.write_event(
+            "sess-resumed",
+            &SessionEvent::status(SessionStatus::Running, 3),
+        );
+        other_writer.registry().flush_session("sess-resumed");
+        drop(other_writer);
+        let unended_row = ah_local_db::RecordingSummaries::get(db.pool(), unended)
+            .await
+            .unwrap()
+            .expect("the unended session has its summary row");
+        assert_eq!(unended_row.status.as_deref(), Some("running"));
+
+        let restarted = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+            tmp.path().to_path_buf(),
+            Some(db.clone()),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        let pass = restarted.startup_recordings_pass_for_tests().await;
+
+        assert_eq!(
+            pass.seen,
+            ENDED + 2,
+            "the pass came to every recording: {pass:?}"
+        );
+        assert_eq!(
+            pass.marked, 2,
+            "the unended and the resumed sessions are marked interrupted: {pass:?}"
+        );
+        assert_eq!(
+            pass.read, 2,
+            "an ended session's recording is not read at a start: {pass:?}"
+        );
+        assert_eq!(pass.decided_by_summary, ENDED, "{pass:?}");
+        for (session_id, expected) in [
+            (unended, SessionStatus::Interrupted),
+            ("sess-resumed", SessionStatus::Interrupted),
+            ("sess-ended-00", SessionStatus::Completed),
+        ] {
+            let path = events_ahr_path(tmp.path(), session_id);
+            let last = reconstruct_session_events(&path)
+                .unwrap()
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Status(status) => Some(status.status),
+                    _ => None,
+                })
+                .last();
+            assert_eq!(
+                last,
+                Some(expected),
+                "{session_id}'s latest recorded status"
+            );
+        }
     }
 
     /// The AHR event indexes of a session's `events.ahr`, in file order.

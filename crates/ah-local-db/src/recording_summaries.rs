@@ -83,6 +83,16 @@ pub struct RecordingSummaryPosition {
     pub recording_modified_ms: i64,
 }
 
+/// A summary row folded to its recording's end, with the status it folded
+/// ([`RecordingSummaries::folded_statuses`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordingFoldedStatus {
+    pub session_id: String,
+    pub file_identity: String,
+    pub recording_len: i64,
+    pub status: String,
+}
+
 /// The `recording_summaries` table.
 pub struct RecordingSummaries;
 
@@ -299,6 +309,34 @@ impl RecordingSummaries {
                     file_identity: row.try_get("file_identity")?,
                     recording_len: row.try_get("recording_len")?,
                     recording_modified_ms: row.try_get("recording_modified_ms")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The rows a start's recordings pass may decide a session from without
+    /// reading its recording (`specs/Auto-Daemonization.md`, the startup
+    /// recordings pass): written by `fold_version`, not stalled, folded to
+    /// the recording's end, with a status. Only the columns it compares.
+    pub async fn folded_statuses(
+        pool: &sqlx::AnyPool,
+        fold_version: i64,
+    ) -> crate::Result<Vec<RecordingFoldedStatus>> {
+        let sql = portable(
+            pool,
+            "SELECT session_id, file_identity, recording_len, status FROM recording_summaries \
+             WHERE fold_version = ? AND stalled = 0 AND folded_offset = recording_len \
+             AND status IS NOT NULL",
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(fold_version).fetch_all(pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(RecordingFoldedStatus {
+                    session_id: row.try_get("session_id")?,
+                    file_identity: row.try_get("file_identity")?,
+                    recording_len: row.try_get("recording_len")?,
+                    status: row.try_get("status")?,
                 })
             })
             .collect()
