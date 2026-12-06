@@ -279,11 +279,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine / consolidate)
   --facets <SPEC>       Independent angles (market,technical,competitive,user
@@ -426,11 +426,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine / consolidate)
   --reviewers <SPEC>         Reviewer set: models (chatgpt,gemini) and/or personas
@@ -574,11 +574,11 @@ OPTIONS (new)
                              `ah implement`'s, resolved by the one helper every
                              launching command shares
                              ([Auto-Daemonization.md](../Auto-Daemonization.md)
-                             §"Choosing foreground or detached"). Listed here
-                             rather than under SHARED because the `refine` /
-                             `consolidate` lifecycle subcommands do not have
-                             them yet; the bare form takes them, because bare
-                             is `new`.
+                             §"Choosing foreground or detached"). `refine` and
+                             `consolidate` take the same flags; `status`, a
+                             read-only query, never detaches. A run in either
+                             mode publishes one `session.finished` for the
+                             whole campaign once its report is stored.
 
 OPTIONS (refine)
   --loop <MODE>              agentic (default) | rigid (weaker deterministic fallback)
