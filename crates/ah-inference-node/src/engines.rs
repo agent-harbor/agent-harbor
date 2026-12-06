@@ -596,8 +596,8 @@ pub fn launch_with_extras(
             // (IN-AREQ12); `host-cache-ratio` turns on its hierarchical cache,
             // which keeps evicted prefixes in host RAM (HiCache), sized as
             // that multiple of the GPU cache. SGLang takes a key only on its
-            // command line, where every local user could read it, so the node
-            // fronts it instead (front::engine_supports_key).
+            // command line, where every local user could read it, so it gets
+            // no key; the node's front checks it (front::needs_front).
             for (k, v) in [
                 ("HF_HUB_OFFLINE", "1"),
                 ("TRANSFORMERS_OFFLINE", "1"),
@@ -818,9 +818,10 @@ pub fn launch_with_extras(
 ///   `Authorization: Bearer` on its API routes);
 /// - `speaches`: `API_KEY=<key>` (its `config.py` setting of that name).
 ///
-/// `voice-talker` and `kokoro` have no key support of their own, so their
-/// ports stay unauthenticated until the node fronts them (an open IN1
-/// deliverable); `key_enforced` stays false and the supervisor warns.
+/// `voice-talker`, `kokoro`, `sglang` and `sglang-omni` get no key here
+/// (`key_enforced` stays false). On a node reachable from the network every
+/// engine, these included, sits behind the node's key-checking front
+/// (front::needs_front), because no engine's own check covers every endpoint.
 pub fn apply_key(launch: &mut Launch, engine: &str, key_file: &Path, key: &str) {
     match engine {
         "llama-cpp" => {
