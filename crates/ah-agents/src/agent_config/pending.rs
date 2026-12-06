@@ -14,7 +14,7 @@
 //! that concept's entry in [`super::EMITTERS`]; the [`PendingConcept`] for it
 //! is then deleted from here.
 
-use ah_scenario_format::agent_question::config_facet::{ConfigSupport, config_facet};
+use ah_scenario_format::agent_question::config_facet::ConfigSupport;
 
 use super::delivery::DeliveryPlanner;
 use super::report::{LaunchReport, ReportLine, ReportResult};
@@ -51,7 +51,7 @@ impl PendingConcept {
             "Agent Harbor does not deliver {} to any agent yet ({})",
             self.concept, self.milestone
         );
-        match config_facet(target.agent, target.version.as_deref(), &item.facet_key).support {
+        match target.facet(&item.facet_key).support {
             ConfigSupport::Unverified(reason) => format!("unverified: {reason}; {not_yet}"),
             ConfigSupport::Unsupported(reason) => format!("{reason}; {not_yet}"),
             ConfigSupport::Supported | ConfigSupport::Partial(_) => not_yet,
@@ -364,14 +364,19 @@ pub static SESSION_SETTINGS: PendingConcept = PendingConcept {
             if !applies_to(Some(std::slice::from_ref(agent)), target.agent) {
                 continue;
             }
+            // The facet spells a per-agent key with the agent's `--agent`
+            // spelling; the configuration may use an alias of it.
+            let canonical = target.agent.cli_arg();
             if let Some(model) = &settings.model {
-                items.push(setting(
+                items.push(setting_under(
+                    &format!("agents.{canonical}.model"),
                     &format!("agents.{agent}.model"),
                     model.layer.to_string(),
                 ));
             }
             if let Some(effort) = &settings.effort {
-                items.push(setting(
+                items.push(setting_under(
+                    &format!("agents.{canonical}.effort"),
                     &format!("agents.{agent}.effort"),
                     effort.layer.to_string(),
                 ));
@@ -461,14 +466,7 @@ mod tests {
             extensions: Vec::new(),
             consent: &NoConsent,
         };
-        let plan = crate::agent_config::plan(
-            &inputs,
-            &TargetAgent {
-                agent,
-                version: None,
-            },
-            &context,
-        );
+        let plan = crate::agent_config::plan(&inputs, &TargetAgent::new(agent, None), &context);
         assert!(plan.delivery.is_empty(), "a pending concept writes nothing");
         assert!(!root.path().join("home").exists() && !root.path().join("session").exists());
         plan.report

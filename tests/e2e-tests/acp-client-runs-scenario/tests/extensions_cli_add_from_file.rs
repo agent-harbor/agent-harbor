@@ -565,9 +565,19 @@ async fn run_cell(
 ) -> Result<()> {
     let software = agent_software_for(agent);
     let caps = software.extra_translation_capability();
+    // The skill and MCP facets are the configuration facet's records
+    // (SAC-M10), read as the Extensions translator reads them.
+    let skills_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Skill,
+    );
+    let mcp_facet = ah_agents::extensions_translate::extension_piece_support(
+        software,
+        ah_agents::extensions_translate::ExtensionPieceKind::Mcp,
+    );
     info!(
         "EX5b cell {:?}: facet skills={:?} mcp={:?} (verified {}); surface={:?}",
-        agent, caps.skills, caps.mcp, caps.verified_version, surface
+        agent, skills_facet, mcp_facet, caps.verified_version, surface
     );
 
     let root = TempDir::new().context("cell root")?;
@@ -702,7 +712,7 @@ async fn run_cell(
                     "{:?} (mcp {:?}): expected the fixture MCP tool '{}' in the captured request \
                      `tools`, but it was absent. Observed: {:?}",
                     agent,
-                    caps.mcp,
+                    mcp_facet,
                     FIXTURE_MCP_TOOL_NAME,
                     observed_tools
                 );
