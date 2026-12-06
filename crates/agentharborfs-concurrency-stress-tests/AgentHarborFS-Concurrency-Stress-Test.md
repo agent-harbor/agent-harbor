@@ -307,8 +307,10 @@ struct LockState {
 }
 ```
 
-The model is updated from each completed operation in the order the history check chose,
-and the daemon's state is compared with it after each batch.
+After each batch, once every worker is idle, the checker reads the daemon's state, and that
+state is one more observation the history must explain. The checker accepts the batch when
+some admissible order gives every operation its returned result and, applied to the model,
+yields the state read. Two overlapping successful `chmod`s of one file admit either mode.
 
 ## Specific Bug Patterns to Detect
 
