@@ -2252,7 +2252,10 @@ already drive against both agents' mocks.
   directory, `in_place`, and hands the agent's ACP stdio to the server, which
   is its only ACP client; it sends no prompt and serves no terminal. The
   account is the one `manager.account` names (one process holds one account,
-  so the account is pinned for its life). The mode is `--acp-stdio`
+  so the account is pinned for its life). An agy Manager requires it: agy runs
+  in the ACP agent's own isolated home, which holds no login but the account's,
+  projected there as for `ah agy --account`; a Manager on agy without
+  `manager.account` is not installed, and the error names the key. The mode is `--acp-stdio`
   (`specs/CLI/server.md`, "ACP stdio"): the launch is
   `ah agent start --agent acp --acp-agent-cmd <the ACP agent> --acp-stdio`,
   which runs the agent through `ah tui acp-client --stdio-bridge`, so the
