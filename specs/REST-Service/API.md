@@ -1231,6 +1231,11 @@ Notes:
   **Note:** Both statistics features require the LLM API Proxy to intercept traffic, so enabling either will automatically spawn the proxy even if no API style translation is needed.
 
 - `sandbox` (optional): Configures the security sandbox environment for agent execution. See [Local-Sandboxing-on-Linux](../Sandboxing/Local-Sandboxing-on-Linux.md) for full details.
+  - Omitted, the task's agents run under the launcher's default sandbox profile, `local`, resolved on the executor as `ah agent start` and the direct launchers resolve it ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](../CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)). Before 2026-12-01 an omitted `sandbox` ran them unsandboxed.
+  - `profile`: `"disabled"` runs the task's agents without a sandbox (the launcher gets `--no-sandbox` and none of the sandbox flags the other keys become); a task whose agents need the host says so here. Another profile name is not forwarded to the launch yet. A `sandbox` that names `"disabled"` together with any other key (`mode`, `allow-network`, `rw-paths`, `limits`, `sudo`, …), or beside a top-level `sudo` (which the server would fold into `sandbox.sudo`), is refused with `400` naming each conflicting key, since none of them can apply to an unsandboxed launch; `POST /api/v1/sessions` refuses it the same way. The check reads the request as the caller sent it, before the server folds a top-level `sudo` or its host defaults into the sandbox. Until 2026-12-02 such keys were accepted and dropped.
+
+    _Approved 2026-12-02 by ZK (SBP-M3 REST and OTel amendments)._
+
   - `mode`: Sandbox operating mode
     - `"dynamic"` (default): Interactive path approval - first access to non-allowed paths prompts for approval
     - `"static"`: Read-only with blacklists, no interactive gating
@@ -1931,8 +1936,7 @@ the machine and its last-seen time).
 
   `terminalStatusPersisted` (boolean, this endpoint only): whether the session's durable row already holds the terminal status `status` reports. While a row is not terminal, `status` reports the latest status event, and a session's end reaches its event log about a second before the server has torn the session down and written the row ([Session-Lifecycle.md](../Session-Lifecycle.md)). A client that keeps a record of the finished session (its conversation export) takes it once this is `true`, not at the first terminal status it reads.
 
-  `manager` (this endpoint only; ☐ Proposed, approval pending (FM25,
-  2026-11-26)): the session's `manager` block (`autoAnswer`,
+  `manager` (this endpoint only; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._): the session's `manager` block (`autoAnswer`,
   `autoAnswerTiming`) as the server stores it, the row's copy first; absent
   when the session has none. An evaluation scheduler on another server reads
   a session's consent and timing mode from here when it evaluates the
@@ -3017,23 +3021,30 @@ and `project_id` query filters.
 
 - `kind` is `blocked_question`, `ended_turn`, `permission_gate`,
   `login_request`, `approval_request`, `async_feedback`,
-  `budget_approval_required`, `security_approval`, `areq_approval` or
-  `interactive_command`. A blocked question carries its text as
+  `budget_approval_required`, `security_approval`, `areq_approval`,
+  `interactive_command` or `call_verdict`. A blocked question carries its text as
   `question`; an approval request its step's summary.
 - ☐ Proposed (2026-12-03;
   [Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)):
   three more kinds, each with its own block. The kinds and their blocks are
   in the contract (`InboxItemKind`, `InboxItem.security`, `.areq`,
-  `.command`). A server lists `security_approval` items: one for each
-  sudo or egress request its sudo and domain approval bridges hold parked
-  for a person (the same requests `GET /sessions/{id}/sudo-approvals` and
-  `…/domain-approvals` list), on a session the caller's inbox scopes in,
-  since the request was parked; a request leaves when it is decided or
-  times out. A park and a decision wake the inbox stream. Only a request a
-  broker parks on the bridge's registry is listed, as for those list
-  routes: the launch path registers a sudo registry for a session that
-  arms the broker, but no broker parks on it yet, and no domain registry is
-  registered, so in practice nothing is listed until that wiring is built.
+  `.command`). A server lists a `security_approval` item for each sudo or
+  egress request parked for a person on a session the caller's inbox scopes
+  in, since the request was parked, beside the session's own wait:
+  - a request a launcher's broker parked, which reaches every server that
+    holds the session's timeline as an `approval_required` event of
+    `category` `sudo` or `egress` (`request` `sudo:<id>` or `egress:<id>`,
+    `summary` the command, or the domain and port) and leaves at its
+    `session_activity_observation` named `ah.gate.decided`, or when the
+    launcher's execution ends (the session stops, is interrupted or ends, or
+    a later execution starts)
+    ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport));
+  - a request a broker in the server's own process parked on its sudo or
+    domain approval bridge (the requests `GET /sessions/{id}/sudo-approvals`
+    and `…/domain-approvals` list), which leaves when it is decided or times
+    out.
+
+  A park and a decision wake the inbox stream.
   A server lists `areq_approval` items too: one for each AREQ in its
   ledger's `proposed` stage, on the Manager session behind it (the session
   that answered the proposal's conversation last, its `currentSessionId`,
@@ -3065,6 +3076,17 @@ and `project_id` query filters.
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+
+- A `call_verdict` item is a call's verdict the user has not yet confirmed or
+  discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
+  It carries `call`: `callId`, `n` (the verdict's number, 1 for a call's one
+  verdict) and `title` (the call's), and `session` only when a session raised
+  the call. Its `id` is `verdict:<callId>`, or `verdict:<callId>/<n>` for an
+  item of an inbox voice mode call, fixed by the server that held the call. It
+  is answered through `POST /api/v1/voice/calls/{callId}/verdicts/{n}`
+  ([Voice Input, TTS, and Calls](#voice-input-tts-and-calls)) and leaves when the verdict is
+  confirmed or discarded. _Approved 2026-12-05 by ZK (call_verdict inbox kind)._
+
 - `session.label` is how every client names the session: its `title` (the
   description, else the first line of the prompt, never a placeholder such as
   "Unknown task") with the `host`, or, when the server knows no title, the
@@ -3078,12 +3100,12 @@ and `project_id` query filters.
   ends, the later end when both apply, and `reason` is the reason it belongs
   to. A cache boost on local inference has no deadline.
 - `enteredAt` is when the agent stopped, or when the feedback was requested.
-- ☐ Proposed, approval pending (FM25, 2026-11-24): `requestId` (the feedback
+- _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `requestId` (the feedback
   request the agent parked under, which an answer to the item resolves; not an
   LLM request id), `manager` (the session's `manager` block) and
   `managerRole` (the `ah.manager.role` label of a Manager's own session), each
-  present when the session has one. ☐ Proposed, approval pending (FM25,
-  2026-11-26): `manager` is optional and may be absent although the session
+  present when the session has one. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  `manager` is optional and may be absent although the session
   has a block: a polled read does not read the sessions for it (HHP-M3). A
   scheduler that evaluates the item reads the block from the session itself
   (`manager` on [`GET /api/v1/sessions/{id}`](#get-session)). A Manager's scheduler on another server
@@ -3228,19 +3250,19 @@ loop's decision point and an agentic campaign manager all claim here.
     connection nor the reverse stream carries who sent the message, so a
     message an agent or a Manager sends through a relaying server's prompt
     route is taken as the user's at the owner.
-- ☐ Proposed, approval pending (FM25, 2026-11-24;
+- (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
   [Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
-  "Sessions on other servers"):
+  "Sessions on other servers".)
   - A scheduler claims a fleet item here, on the server that owns it, and not
     on its own server. Its claimant is its per-server key, on the wire
     `evaluation-scheduler:<instance id>`, not one name shared by every server.
     The instance id is drawn afresh each time the scheduler's server starts
-    (☐ Proposed, approval pending (FM25, 2026-11-24); it replaces the device id first proposed here, which a hub and a
-    daemon on one host under one OS user share). A restarted server claims
+    (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). It is not the machine's device id, which a hub and a
+    daemon on one host under one OS user share. A restarted server claims
     under a new id, and its previous run's claims lapse. The key is a
     structure, so a tenant can be added to it later as a further segment of
     the string.
-  - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A scheduler's claim here is the ordinary
+  - **The claim is a lease** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A scheduler's claim here is the ordinary
     claim, with `expiresAt` set by this server's `manager.claim-lifetime`. The
     scheduler renews it with the same `POST` while its Manager decides
     (halfway between each taking and `expiresAt`), and asks for it once more
@@ -3250,14 +3272,14 @@ loop's decision point and an agentic campaign manager all claim here.
     whether the scheduler died, was cut off, or still holds the item in its
     own records because it cannot read this server (`degraded`). When it
     reads this server again it claims afresh.
-  - **The item ids are the origin's** (☐ Proposed, approval pending (FM25, 2026-11-24)). The id is `<session id>@<ms>`,
+  - **The item ids are the origin's** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). The id is `<session id>@<ms>`,
     where `<ms>` is the start of the wait as the session's origin recorded it
     (the timestamp of the event that began the wait). A server that holds the
-    session by upload takes it from that event and never derives it again, so
-    a hub and a direct session's origin list, claim and release the item
+    session by upload takes it from that event, not from when the event reached
+    it, so a hub and a direct session's origin list, claim and release the item
     under one id.
-  - <a id="who-may-claim"></a>**Who may claim** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
-    agent-upgrades). A claim, renewal or release under an
+  - <a id="who-may-claim"></a>**Who may claim** (the review of
+    agent-upgrades; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A claim, renewal or release under an
     `evaluation-scheduler:` claimant, and the decisions of § Deliver a Manager
     decision, come only from a server (a daemon or the hub) acting as a
     Manager's scheduler, over its fleet connection to this server. That
@@ -3271,20 +3293,20 @@ loop's decision point and an agentic campaign manager all claim here.
     the item must be in the inbox that credential sees. Refused, with `403`:
     - a session capability token (`AhSessionToken`), as on every route that is
       neither a data endpoint nor a session tool or Manager route (the claim
-      route is neither today, whatever the claimant);
+      route is neither, whatever the claimant);
     - an SDK token (`AhSdkToken`), which the SDK route allowlist does not
-      admit to either route (today's behaviour, whatever the claimant);
+      admit to either route, whatever the claimant;
     - a person's UI credential (`AhUiToken`, the WebUI's cookie), for a claim
       under an `evaluation-scheduler:` claimant and for a decision: a page
-      does not act as a Manager's scheduler. No UI calls either route today
+      does not act as a Manager's scheduler. No UI calls either route
       (the WebUI, the TUI and the GUI take no claims), and the operator's own
       answer goes through the routes that answer an item, which a claim never
       refuses (above).
 
     An agent session, which holds only the first two, can therefore neither
-    take a scheduler's claim nor deliver a decision, on any server. This
-    passage does not change how a `smart` loop's decision point or an agentic
-    campaign manager claims under its own session id (above).
+    take a scheduler's claim nor deliver a decision, on any server. A `smart`
+    loop's decision point and an agentic campaign manager claim under their
+    own session ids, as described above.
 
     **Decided: option (a)** _Approved 2026-11-26 by ZK (B36)._ The fleet connection's credential is the user's own: the
     `ah` CLI resolves the same token or key for `--server <name>`, so this
@@ -3298,7 +3320,7 @@ loop's decision point and an agentic campaign manager all claim here.
     scheduler's identity then being the claimant it names, which the server
     cannot verify; every agent credential is refused, and so is a UI
     credential, as above. Option (a) admits no caller the user's CLI is not
-    already. The alternative, (b), was a credential only a server holds,
+    already. The alternative, (b), is a credential only a server holds,
     such as a per-server key issued when the server is added to the catalog,
     or the machine's device identity as the daemon channel names it
     (`X-AH-Device-Id`, which is not a secret on its own); it is the one to
@@ -3310,7 +3332,7 @@ loop's decision point and an agentic campaign manager all claim here.
     `releaseClaim`, § Daemon channel). The origin's answer is relayed
     unchanged. So the origin's own scheduler and every other scheduler see one
     claim. While no reverse stream of the origin is live, the answer is `503`
-    `{"code": "origin_unreachable"}`, and no claim is taken. ☐ Proposed, approval pending (FM25, 2026-11-26): the
+    `{"code": "origin_unreachable"}`, and no claim is taken. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The
     same holds for a renewal and a release. While the stream is down, a
     renewal is answered `503` `{"code": "origin_unreachable"}` and renews
     nothing, so the claim at the origin lapses at its `expiresAt` unless a
@@ -3323,7 +3345,7 @@ loop's decision point and an agentic campaign manager all claim here.
     taken, and a claim taken so lapses at the origin unless renewed. This
     server keeps no claim of its own for a direct session's item, so its
     own scheduler claims, renews and releases the item at the origin in the
-    same way. ☐ Proposed, approval pending (FM25, 2026-11-24): this
+    same way. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ This
     server authorizes the caller itself (above) before it relays. The origin
     answers the relayed request as it answers a relayed prompt: as for a
     local caller that presents no credential, trusting the reverse stream it
@@ -3358,7 +3380,7 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
   scheduler does not evaluate it. A new wait of the session is a new item,
   which the Manager may evaluate. The item's `managerComposing` goes, and
   the inbox stream lists the item under `claims`. Stopping again answers
-  `200` with no `ended`. The user may answer the item as before.
+  `200` with no `ended`. The user may answer the item.
 - Who may call: the user, as for any route that answers an item. A person's
   UI credential (`AhUiToken`, the WebUI's cookie) is admitted. An agent's
   credential (a session capability token, an SDK token) and a Manager's
@@ -3377,9 +3399,9 @@ _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, sto
 
 #### Deliver a Manager decision
 
-☐ Proposed, approval pending (FM25, 2026-11-24;
+(_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ See
 [Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
-"Sessions on other servers").
+"Sessions on other servers".)
 
 - `POST /api/v1/sessions/{id}/manager-decision`
 
@@ -3406,13 +3428,13 @@ Request:
   Manager's decision (`ManagerAction`). `claimant` is the key the decision's
   claim was taken under. `operationId` is optional. With it, a retry names
   the same delivery, and the delivery is done at most once.
-- **Who may call** (☐ Proposed, approval pending (FM25, 2026-11-24)). Only a server acting as a Manager's scheduler,
+- **Who may call** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Only a server acting as a Manager's scheduler,
   with the credential of its fleet connection, as for a claim
   (§ Claim an inbox item, [Who may claim](#who-may-claim), option (a) as
   decided). A session capability token, an SDK token or a UI
   credential is refused with `403`, so no agent session and no page can
   answer a session through this route.
-- **At most once** (☐ Proposed, approval pending (FM25, 2026-11-25)).
+- **At most once** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
   Before the checks below, the server looks up the delivery's `operationId`
   among the decisions it carried out. A retry of a delivered decision under
   the same `operationId` (and the same `itemId`) is answered as the first
@@ -3421,8 +3443,7 @@ Request:
   item, is answered a plain `409` (`{"code": "conflict"}`, the error form
   of every other route) and nothing is delivered; the first is retried once
   that delivery ends, the second is a caller's error.
-- **An item already answered** (☐ Proposed, approval pending (FM25,
-  2026-11-25)). Once the server delivered a decision for an item (the same
+- **An item already answered** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Once the server delivered a decision for an item (the same
   `itemId` and `requestId`), from this route or from its own scheduler, it
   refuses every further decision for it, whatever its `operationId` and
   `claimant`, with `409` `{"code": "no_longer_waiting"}`, until the item
@@ -3443,7 +3464,7 @@ Request:
      against the block stored with the session, not the one the caller read.
      An action outside the block is not delivered. The answer is `200` with
      `outcome: "deferred"` and `reason: "not_consented"`.
-     ☐ Proposed, approval pending (FM25, 2026-11-25): a session held on its
+     _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ A session held on its
      question (a `blocked_question` or `permission_gate` item) receives only
      an answer, since whatever reaches it is taken as its reply
      ([Agent-Question-Automation.md → Delivering to a held question](../Agent-Question-Automation.md#delivering-to-a-held-question)).
@@ -3461,14 +3482,14 @@ Request:
   relays the origin's status and body unchanged. `503`
   `{"code": "origin_unreachable", "operationId"}` and
   `{"code": "origin_no_answer", "operationId"}` mean what they mean for a
-  prompt (§ Send Prompt to Existing Session). ☐ Proposed, approval pending (FM25, 2026-11-24): this server authorizes the
+  prompt (§ Send Prompt to Existing Session). _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ This server authorizes the
   caller before it relays (above). The origin answers the relayed request as
   for a local caller that presents no credential, as it answers a relayed
   prompt: it trusts the reverse stream it holds to this server and the
   `claimant` relayed in the body, and never sees the original caller's
   credential. Its own checks (the claim, the wait, its stored consent) are
   what decide the delivery.
-- **Two schedulers, one answer** (☐ Proposed, approval pending (FM25, 2026-11-24)). When two schedulers (a daemon's and
+- **Two schedulers, one answer** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). When two schedulers (a daemon's and
   the hub's, say) evaluate one item, only one claim on it succeeds at its
   owner, and the other scheduler is refused the claim and passes over the
   item. A scheduler that sends a decision without holding the claim (its
@@ -3476,7 +3497,7 @@ Request:
   answered `409` `{"code": "claim_not_held"}` and nothing is delivered. A
   scheduler that claims the item after the other's decision was delivered,
   while the item is still listed, is refused its decision as for an item
-  already answered (above, ☐ Proposed, approval pending (FM25, 2026-11-25)).
+  already answered (above; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
   The session gets exactly one answer.
 
 Response `200 OK`:
@@ -3491,8 +3512,8 @@ Response `200 OK`:
 ```
 
 - `outcome` is `delivered` or `deferred`. A deferred decision carries
-  `reason`: `not_consented` or (☐ Proposed, approval pending (FM25,
-  2026-11-25)) `held_on_question`.
+  `reason`: `not_consented` or (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._)
+  `held_on_question`.
 - `404` for a session the caller cannot see. `400` for a body without
   `itemId`, `kind`, `action` or `claimant`.
 
@@ -3541,8 +3562,8 @@ data: {"epoch":"3f6c2a9d1e0b4c77","seq":2,"left":["01HVZ6K9T1N8S6M3V3Q3F0X5B7@17
   items no longer listed, whatever ended them (answered, dismissed, the
   session ended or deleted, folded into a budget item), so a scheduler ends
   its claim on them at once; `claims` the items still listed whose claim was
-  taken, renewed, released or lapsed. ☐ Proposed, approval pending (FM25,
-  2026-11-28): a Manager starting or ending its composition of an item
+  taken, renewed, released or lapsed. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  A Manager starting or ending its composition of an item
   (its `managerComposing`), and the operator taking an item (the user's
   send, the stop action), are claim changes; the evaluation scheduler's own
   claim wakes the stream as a claim through the route does. `reasons` names the kinds of change
@@ -4092,7 +4113,7 @@ Behavior:
     the caller retries the same operation.
   - A session placed on an enrolled executor is not relayed yet: its enrollment channel has no
     prompt message, and the server answers `structured_prompt_unavailable` (same issue).
-- ☐ Proposed, approval pending (FM25, 2026-11-24): **a fleet session on a daemon** (a session
+- _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ **A fleet session on a daemon** (a session
   of a connected server, `[servers.<name>]`, that the daemon serves on its merged session list)
   is delivered by that server. The daemon sends the request to the server's own
   `POST /api/v1/sessions/{id}/prompt` with the catalog entry's credential and relays the server's
@@ -4753,9 +4774,9 @@ them identically:
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>, "sentAtMs"?}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
-  - ☐ Proposed, approval pending (FM25, 2026-11-24): `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
+  - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
-  - ☐ Proposed, approval pending (FM25, 2026-11-24): `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
+  - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
   - `sessionDeleted`: `{"id", "kind": "sessionDeleted", "sessionId"}` — this server deleted the session (`DELETE /api/v1/sessions/{id}`), and the origin deletes its own copy (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 6). The server sends one for every session of this origin it deleted and the origin has not acknowledged: at the deletion when the origin's stream is live, and again on every new stream of the origin until it is acknowledged. The origin deletes its copy as a local `DELETE` would (no `session.finished` is published again) and acknowledges with `{"status": 204}` once it holds no copy, its copy having been deleted or never held; the server then forgets the request. The origin deletes only a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream): a server can delete only what it was given, so a request naming any other session is acknowledged `204` with nothing deleted, as one the origin holds no copy of on this server's behalf (amended 2026-11-14 when building it; otherwise any server in an origin's catalog could delete that machine's sessions, including ones uploaded only elsewhere). Any other answer, or none, is not an acknowledgement, so a daemon that predates this kind (and answers it as unknown, or not at all) keeps being sent it on its later streams. The server keeps the unacknowledged deletions across its own restarts.
@@ -4765,7 +4786,7 @@ them identically:
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and, ☐ proposed, approval pending, FM25, `managerDecision`, `claimItem` and `releaseClaim`; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
+  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and `managerDecision`, `claimItem` and `releaseClaim`, _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
   `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
@@ -10027,6 +10048,39 @@ Neither response carries a header, a credential value or the self-test's canary.
   `timeoutSecs`; `409` when no table is configured or a self-test is already
   running; `422` when the table cannot export (validation error or missing
   credential variable).
+
+#### Session Telemetry Ingest
+
+Where a process inside a session's local sandbox (the request-capture wrapper)
+sends the telemetry it cannot export to the collector itself
+([OpenTelemetry-Observability-Export.md](../OpenTelemetry-Observability-Export.md)
+§ "Exporter Lifecycle", "Telemetry from inside a sandbox"). The session reaches it
+on the daemon's session listener, as `AH_TELEMETRY_RELAY`. The routes are
+OTLP/HTTP itself ([OTLP/HTTP](https://opentelemetry.io/docs/specs/otlp/#otlphttp)),
+so an OTLP exporter only points its endpoint here:
+
+- `POST /api/v1/telemetry/otel/ingest/v1/traces` (`ExportTraceServiceRequest`)
+- `POST /api/v1/telemetry/otel/ingest/v1/metrics` (`ExportMetricsServiceRequest`)
+
+The body is binary protobuf (`Content-Type: application/x-protobuf`), at most 16
+MiB. The only credential is the session's capability token
+(`Authorization: AhSessionToken <token>`), of a session that exists, ended or
+not. Any other credential, and none, is `401`, on the session listener and on the
+main port. A single-user daemon only. The daemon exports what it receives to the
+token's session's own collector, and to nothing else. It re-applies that
+session's content policy and shield, sets every span's `ah.session_id` to the
+token's session, and keeps the trace context. Answers:
+
+- `200` with the OTLP response message: queued for export;
+- `200` with a partial success rejecting every item: the session's configuration
+  exports no telemetry;
+- `400`: the body is not the signal's OTLP message;
+- `413`: the body is too large;
+- `415`: another media type (OTLP/JSON is not accepted);
+- `503`: the session's configuration cannot be resolved, or its exporter cannot
+  start.
+
+approval: pending (operator decision 2026-12-04, relayed by fm-mgr: sandboxed capture spans reach the collector through the session listener)
 
 #### Inbound Email
 

@@ -21,6 +21,20 @@ import { createSignal, type Accessor } from 'solid-js';
 
 import { Pcm16Downsampler } from '../pcm-stream';
 
+/**
+ * The microphone a call asks for, on Answer and for its capture alike, so the
+ * one stream the answer opens is the call's (WCALL-AREQ2: the microphone is
+ * asked once). Echo cancellation is explicit, since the talker's voice plays
+ * while the microphone is open
+ * (https://developer.mozilla.org/docs/Web/API/MediaTrackConstraints/echoCancellation).
+ */
+export const CALL_AUDIO: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+  channelCount: 1,
+};
+
 /** The microphone as the call panel shows it (WCALL-AREQ4: always visible). */
 export type CallMediaMicrophone = 'starting' | 'live' | 'muted' | 'unavailable';
 
@@ -48,8 +62,14 @@ export interface CallMediaPlayer {
 
 export interface CallMediaDeps {
   openSocket(url: string): CallMediaSocket;
-  /** Opens the microphone and calls `onSamples` with each block, at its own rate. */
-  startCapture(onSamples: (samples: Float32Array, rate: number) => void): Promise<CallMediaCapture>;
+  /**
+   * Starts the microphone and calls `onSamples` with each block, at its own
+   * rate: from `microphone`, the stream the answer opened, when given.
+   */
+  startCapture(
+    onSamples: (samples: Float32Array, rate: number) => void,
+    microphone?: MediaStream,
+  ): Promise<CallMediaCapture>;
   createPlayer(): CallMediaPlayer;
 }
 
@@ -68,6 +88,8 @@ export interface CallMediaOptions {
   url: string;
   /** Called once when the media ends, with why: the socket closed, or the microphone failed. */
   onClosed?: (why: 'closed' | 'microphone_failed') => void;
+  /** The microphone the answer opened, which the capture uses. */
+  microphone?: MediaStream;
 }
 
 const OPEN = 1;
@@ -112,7 +134,7 @@ export function startCallMedia(deps: CallMediaDeps, options: CallMediaOptions): 
           socket.send(frame);
           setFramesSent(n => n + 1);
         }
-      })
+      }, options.microphone)
       .then(started => {
         if (closed) {
           started.stop();

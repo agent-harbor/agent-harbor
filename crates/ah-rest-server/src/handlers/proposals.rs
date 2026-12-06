@@ -1784,8 +1784,9 @@ async fn stdio_attempt(record: &ProposalRecord, target: &StdioTarget) -> StdioCa
                 .map(std::process::Stdio::from)
                 .unwrap_or_else(|_| std::process::Stdio::null());
             let (command, descriptor) = connector_call_command(&target.plan, &plan_file, &run_dir)?;
-            let call =
-                approved_call::tool_call_request(&record.id, &record.tool, &record.arguments);
+            // A wrapped upstream server knows only the vendor's own tool names.
+            let tool = target.plan.upstream_tool(&record.tool)?;
+            let call = approved_call::tool_call_request(&record.id, tool, &record.arguments);
             let outcome = operation_effects::call_stdio_connector(
                 command,
                 stderr,

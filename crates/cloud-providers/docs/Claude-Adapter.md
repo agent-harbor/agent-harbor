@@ -257,7 +257,7 @@ const PROJECT_LIST: &str = "[data-testid=\"project-list\"]";
 3. If redirected to `/login`, return `NotAuthenticated`
 4. Check for logged-in indicators (user menu)
 
-**Test**: `test_claude_login_verification`
+**Tests**: `test_claude_login_verification`, `test_claude_login_verification_signed_out`
 
 ```rust
 #[tokio::test]
@@ -266,18 +266,28 @@ async fn test_claude_login_verification() {
     let adapter = ClaudeAdapter::new();
 
     let page = launch_with_profile(&profile_path).await?;
+
+    // `claude-main` is a profile signed in to the service; without it the test
+    // cannot run and fails, it does not pass.
+    let status = adapter.verify_login(&page).await?;
+    assert!(
+        matches!(status, LoginStatus::Authenticated { .. }),
+        "a signed-in profile must verify as authenticated, got {status:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_claude_login_verification_signed_out() {
+    let empty_profile = tempfile::tempdir()?;
+    let adapter = ClaudeAdapter::new();
+
+    let page = launch_with_profile(empty_profile.path()).await?;
     let result = adapter.verify_login(&page).await;
 
-    match result {
-        Ok(status) => {
-            assert!(matches!(status, LoginStatus::Authenticated { .. }));
-            println!("Logged in: {:?}", status);
-        }
-        Err(ChatError::NotAuthenticated) => {
-            println!("Not authenticated - manual login required");
-        }
-        Err(e) => panic!("Unexpected error: {}", e),
-    }
+    assert!(
+        matches!(result, Err(ChatError::NotAuthenticated)),
+        "a profile with no session must verify as not authenticated, got {result:?}"
+    );
 }
 ```
 
@@ -622,6 +632,16 @@ async fn test_claude_artifact_detection() {
     assert!(!artifacts.is_empty(), "an explicit artifact request must produce an artifact");
     let artifact = &artifacts[0];
     assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
+
+    claude.open_artifact(&page, &artifact.id).await?;
+    assert!(page.locator(ARTIFACT_PANEL).is_visible().await?, "the panel shows the artifact");
+
+    let missing = claude.open_artifact(&page, "no-such-artifact").await;
+    assert!(matches!(missing, Err(ChatError::ElementNotFound { .. })), "got {missing:?}");
+
+    // A Python artifact has no preview to run
+    let run = claude.run_artifact(&page, &artifact.id).await;
+    assert!(matches!(run, Err(ChatError::InvalidParameter(_))), "got {run:?}");
 }
 ```
 
@@ -630,6 +650,8 @@ async fn test_claude_artifact_detection() {
 - [ ] Detects artifact creation
 - [ ] Extracts artifact type
 - [ ] Extracts artifact content
+- [ ] Opens a listed artifact in the side panel
+- [ ] Refuses an unknown artifact id and running an artifact with no preview
 
 ---
 
@@ -661,6 +683,17 @@ async fn test_claude_artifact_streaming() {
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactEnd { .. })));
+
+    // The HTML artifact has a preview: running it shows the button
+    let claude = adapter.as_claude_service();
+    let artifacts = claude.list_artifacts(&page).await?;
+    let html = artifacts
+        .iter()
+        .find(|a| matches!(a.artifact_type, ArtifactType::Html))
+        .expect("the HTML artifact is listed");
+    claude.run_artifact(&page, &html.id).await?;
+    let preview = page.locator(ARTIFACT_CONTENT).text_content().await?;
+    assert!(preview.contains("Click me"), "the preview runs the page, got {preview:?}");
 }
 ```
 
@@ -669,6 +702,7 @@ async fn test_claude_artifact_streaming() {
 - [ ] Yields ArtifactStart event
 - [ ] Yields ArtifactDelta events
 - [ ] Yields ArtifactEnd event
+- [ ] Runs the HTML artifact's preview
 
 ---
 
@@ -689,13 +723,18 @@ async fn test_claude_projects() {
 
     let claude = adapter.as_claude_service();
 
+    // The test account holds a project named `ah-test-project`
     let projects = claude.list_projects(&page).await?;
+    let project = projects
+        .iter()
+        .find(|p| p.name == "ah-test-project")
+        .expect("the test account's project is listed");
 
-    if !projects.is_empty() {
-        let project = &projects[0];
-        claude.select_project(&page, &project.id).await?;
-        println!("Selected project: {:?}", project);
-    }
+    claude.select_project(&page, &project.id).await?;
+    assert!(page.url().contains(&format!("/project/{}", project.id)));
+
+    let missing = claude.select_project(&page, "no-such-project").await;
+    assert!(matches!(missing, Err(ChatError::ElementNotFound { .. })), "got {missing:?}");
 }
 ```
 
@@ -730,7 +769,15 @@ async fn test_claude_export_chat() {
         .submit("Reply with the word EXPORT-MARKER-2 and nothing else.", &SubmitOptions::default())
         .await?;
     stream.collect::<Vec<_>>().await;
-    let chat_id = session.id.clone().expect("the first submission assigns the chat its id");
+    let chat_id = session
+        .id()
+        .expect("the first submission assigns the chat its id")
+        .to_owned();
+
+    // The session holds the page; export from outside it is refused
+    let held = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await;
+    assert!(matches!(held, Err(ChatError::PageInUse)), "got {held:?}");
+    drop(session);
 
     let exported = adapter.export_chat(&page, &chat_id, ExportFormat::Markdown).await?;
 
@@ -745,52 +792,59 @@ async fn test_claude_export_chat() {
 - [ ] Exports the requested chat only, in each `ExportFormat`
 - [ ] Never opens the account data-export settings
 
-## Claude-Specific Interface
+---
+
+### M-Claude-12: MCP Status (Pro/Max)
+
+**Goal**: Read the account's connectors and their connection state.
+
+**Dependencies**: M-Claude-0, Pro/Max subscription
+
+**Test**: `test_claude_mcp_status`
 
 ```rust
-/// Claude.ai-specific service interface
-#[async_trait]
-impl ClaudeService for ClaudeAdapter {
-    async fn current_effort(&self, page: &Page) -> Result<String, ChatError> {
-        // Read the level from the model menu's label ("Model: Opus 5.5 Max")
-        todo!()
-    }
+#[tokio::test]
+#[ignore = "Requires Pro/Max subscription"]
+async fn test_claude_mcp_status() {
+    let adapter = ClaudeAdapter::new();
+    let page = launch_authenticated("claude-main").await?;
 
-    async fn get_thinking_content(&self, page: &Page) -> Result<Option<String>, ChatError> {
-        // Find and expand thinking section
-        // Extract content
-        Ok(None)
-    }
+    let claude = adapter.as_claude_service();
 
-    async fn list_artifacts(&self, page: &Page) -> Result<Vec<ArtifactInfo>, ChatError> {
-        // Query artifact containers
-        // Extract artifact metadata
-        Ok(vec![])
-    }
-
-    async fn open_artifact(&self, page: &Page, artifact_id: &str) -> Result<(), ChatError> {
-        // Click artifact to open in panel
-        Ok(())
-    }
-
-    async fn run_artifact(&self, page: &Page, artifact_id: &str) -> Result<(), ChatError> {
-        // For executable artifacts (React, HTML)
-        Ok(())
-    }
-
-    async fn list_projects(&self, page: &Page) -> Result<Vec<ProjectInfo>, ChatError> {
-        Ok(vec![])
-    }
-
-    async fn select_project(&self, page: &Page, project_id: &str) -> Result<(), ChatError> {
-        Ok(())
-    }
-
-    async fn mcp_status(&self, page: &Page) -> Result<Vec<McpServerInfo>, ChatError> {
-        Ok(vec![])
-    }
+    // The test account has a custom connector named `ah-test-connector`
+    let servers = claude.mcp_status(&page).await?;
+    assert!(
+        servers.iter().any(|s| s.name == "ah-test-connector"),
+        "the test account's connector is listed, got {servers:?}"
+    );
 }
 ```
+
+**Acceptance Criteria**:
+
+- [ ] Lists each connector of the account with its connection state
+- [ ] Returns `FeatureNotSupported(McpIntegration)` for an account without connectors
+
+## Claude-Specific Interface
+
+`ClaudeAdapter` implements `ClaudeService`
+([ChatInterface-Design.md § 5](./ChatInterface-Design.md#5-service-specific-interfaces)).
+Each operation follows the rule of
+[ChatInterface-Design.md § Error Handling](./ChatInterface-Design.md#error-handling):
+
+| Operation              | Does                                                                                       | Fails with                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `current_effort`       | Reads the Effort level from the model menu's label ("Model: Opus 5.5 Max")                 | `ElementNotFound` when the page shows no model menu                            |
+| `get_thinking_content` | Expands the last response's thinking section and returns its text                          | `Ok(None)` only when the last response has no thinking section                 |
+| `list_artifacts`       | Returns every artifact of the open chat, with its id, type and title                       | `Ok(vec![])` only when the open chat has no artifact                           |
+| `open_artifact`        | Opens the side panel on the artifact, and returns once the panel shows it                  | `ElementNotFound` when the open chat has no artifact with that id              |
+| `run_artifact`         | Opens the artifact and starts its preview, and returns once the preview runs               | `ElementNotFound` as above; `InvalidParameter` for an artifact with no preview |
+| `list_projects`        | Returns the account's projects, each with its id and name, as the projects page lists them | `Ok(vec![])` only when that page lists none                                    |
+| `select_project`       | Opens the project (`/project/{project-id}`), and returns once the page shows it            | `ElementNotFound` when the account has no project with that id                 |
+| `mcp_status`           | Returns each connector the account's settings list, with its name and connection state     | `FeatureNotSupported(McpIntegration)` for an account without connectors        |
+
+A selector the operation needs that matches nothing is `ElementNotFound`, never
+an empty result.
 
 ## Milestone Dependency Graph
 
@@ -817,7 +871,9 @@ M-Claude-0 (Login Verification)
     │
     ├──► M-Claude-10 (Projects)
     │
-    └──► M-Claude-11 (Chat Export)
+    ├──► M-Claude-11 (Chat Export)
+    │
+    └──► M-Claude-12 (MCP Status)
 ```
 
 ## References

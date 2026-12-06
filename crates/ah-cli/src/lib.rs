@@ -149,6 +149,7 @@ pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
 pub mod sandbox_jobs_cloud_vm;
+pub mod sandbox_selection;
 pub mod scheduled_task;
 pub mod search;
 pub mod secret_source_consent;
@@ -1160,7 +1161,9 @@ impl Cli {
             Some(Commands::Plan(_)) => {}
             Some(Commands::Exec(_)) => {}
             Some(Commands::Design(_)) => {}
-            Some(Commands::Sandbox(args)) => self.merge_subcommand_config(map, args),
+            // `ah sandbox`'s flags reach its spec through the resolver
+            // (`sandbox_selection`), not as a configuration layer.
+            Some(Commands::Sandbox(_)) => {}
             Some(Commands::ShowSandboxExecution(_)) => {}
             Some(Commands::Config { .. }) => {}
             Some(Commands::Onboard(_)) => {}

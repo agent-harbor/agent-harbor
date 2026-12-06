@@ -10,6 +10,11 @@
 > assert no rejection and no affinity, so they do not support the "Rate limiting
 > at proxy layer" gate item or the production approval. Open:
 > `issues/2026-11-30-the-load-balancers-rate-limit-test-asserts-no-rejection.org`.
+>
+> The header §2 credits as `Content-Security-Policy` is
+> `X-Content-Security-Policy`, which current browsers do not enforce, so the module
+> applies no content security policy. Open:
+> `issues/2026-12-05-the-load-balancer-sends-x-content-security-policy-which-no-current-browser-enforces.org`.
 
 ## Executive Summary
 

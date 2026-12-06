@@ -56,7 +56,8 @@ crates/loop-driver-poc/
 
 **Automatic Verification** (`src/verification.rs`):
 
-- Runs the test command from the workspace's `AGENTS.md` (e.g., `pytest tests/`). The agent can edit that file, so the command runs with the agent's confinement: inside the run's sandbox when the run is started with `--sandbox`, and as the driver's user otherwise
+- Runs the test command the workspace's `AGENTS.md` names when the run starts (e.g., `pytest tests/`): the driver reads it before it launches the agent, so an edit the agent makes to `AGENTS.md` does not change what verification runs. The command runs with the agent's confinement: inside the run's sandbox when the run is started with `--sandbox`, and as the driver's user otherwise
+- With no `AGENTS.md`, or no test command in it, the tests are reported as not run, never as passed, and the run does not exit with success
 - Checks that expected files exist (README, tests directory)
 - Validates status file structure (_.status.org,_.status.md)
 - Returns structured results for evidence capture

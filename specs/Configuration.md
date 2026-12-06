@@ -1,4 +1,4 @@
-<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs -->
+<!-- cspell:words openpgp signingkey RMODE unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc xorrisofs runquota -->
 
 ## AH Configuration
 
@@ -900,7 +900,7 @@ from the same declarations the daemon and the per-task resolver read, so the
 three cannot disagree. Observed by: for every key, the report's effective
 value being the value its reader uses.
 
-#### The scopes (proposed)
+#### The scopes
 
 `Serves: CKS-AREQ1, CKS-AREQ2, CKS-AREQ3, CKS-AREQ4`
 
@@ -909,7 +909,7 @@ Each key has exactly one scope:
 | Scope        | Read by                                                                                                                                                                                                                                                                         | Layers admitted                                                                                                                                                                                                                                                    |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `host`       | A long-lived process shared by every workspace on the host, for its own behaviour: the per-user daemon (`ah daemon serve`, `ah server start`, the auto-daemonization target) and its subsystems (repository fetcher, account limits scheduler, idle shutdown, fleet enrollment) | Built-in defaults, system, managed and user files. Never the workspace file (at any revision), a database layer, a repository file, or the repo-user file. The reading process's environment and command line only when the key's declaration admits them (below). |
-| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution-proposed)).                                                                                                                                               |
+| `task`       | Whoever acts for one task or session: `ah agent start` and the launchers, and the daemon when it prepares, launches or observes the task (its telemetry table, its Extensions scope, its credential projection)                                                                 | Every layer, resolved at the task's workspace and repository ([Per-task resolution](#per-task-resolution)).                                                                                                                                                        |
 | `invocation` | The foreground `ah` process, for its own presentation: `ui`, the TUI keys, `editor`, `terminal-multiplexer`, `[keymap]`                                                                                                                                                         | Every layer, resolved at the invocation's working directory (or `--repo`), as `load_config` does today. The daemon never reads an invocation key.                                                                                                                  |
 
 Why a third scope: these keys are neither daemon-wide (a workspace may choose
@@ -934,15 +934,12 @@ files. A key whose purpose is a per-process override declares
 `process-input = admitted` and names the variable or flag
 (`daemon.idle-timeout-secs` and `ah server start --idle-timeout`;
 `llm-proxy.allow-plain-http` for `ah server start`). Each such admission is
-listed in the key's section. Decided (open question 2): a `host` key reads
-the environment or command line only if its declaration admits them, and
-`daemon.idle-timeout-secs` and `llm-proxy.allow-plain-http` are declared so,
-keeping what works today. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
+listed in the key's section. _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
 
-**Daemon-wide keys a task may narrow (`host-narrowable`).** Decided (open
-question 3): a fourth scope for a key whose value the daemon holds for the
+**Daemon-wide keys a task may narrow (`host-narrowable`).** A fourth scope,
+for a key whose value the daemon holds for the
 host but which a workspace or repository may restrict for its own tasks.
-_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ As decided:
+_Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ Its rules:
 
 - The host value, resolved from the `host` layers, is the ceiling.
 - A workspace or repository layer, resolved for the task as a `task` key is,
@@ -962,7 +959,7 @@ everything else. First candidates: the account limits probe's `enabled`,
 `repository-fetcher.exclude`, and `[inbox] default-priority` (whose
 narrowing direction CKS-M1 states).
 
-#### The declaration (proposed)
+#### The declaration
 
 `Serves: CKS-AREQ2, CKS-AREQ5`
 
@@ -988,7 +985,7 @@ with no explicit entry. The table replaces `DAEMON_SCOPE_TAGS` and the scope
 filter of `resolve_repository_fetcher` (RSF-M1 amendment 27): the
 `[repository-fetcher]` keys are declared `host`, process input not admitted.
 
-#### Enforcement at load (proposed)
+#### Enforcement at load
 
 `Serves: CKS-AREQ3, CKS-AREQ5`
 
@@ -1028,7 +1025,7 @@ the workspace file or a database layer of a `host` key fail, naming
 `--scope user` as the remedy. A database fragment write of a `host` key
 through the REST API is refused the same way. Nothing is written.
 
-#### Per-task resolution (proposed)
+#### Per-task resolution
 
 `Serves: CKS-AREQ1, CKS-AREQ4`
 
@@ -1061,7 +1058,7 @@ configuration, and the same `host` values to all of them.
 A task resolves once, at launch. A running task keeps that resolution, except
 where a key's section says it is re-read.
 
-#### Reporting (proposed)
+#### Reporting
 
 `Serves: CKS-AREQ5`
 
@@ -1080,7 +1077,7 @@ The values printed are the ones the report prints today, and the report never
 prints the value of a secret. `ah config --explain` lists, for each layer, the
 number of keys refused from it by scope.
 
-#### Default scope and migration (proposed)
+#### Default scope and migration
 
 `Serves: CKS-AREQ2`
 
@@ -1110,32 +1107,16 @@ number of keys refused from it by scope.
 
 #### Open questions
 
-1. **Database organization and team layers for `host` keys.** They are
-   administratively authored, not workspace settings, but which organization
-   applies depends on the task, and a server serves several. Option A:
-   refused for `host` keys (RSF-M1 amendment 27's rule), with an organization
-   that wants to set a device-wide key doing so through the managed file its
-   deployment tool writes. Option B: admitted on a device daemon signed in
-   to exactly one organization. The operator chose neither (2026-12-04) and
-   asked: "perhaps we can introduce some scoping of the configuration value
-   itself?" Option C, drafted below in
-   [Organization-scoped values](#organization-scoped-values-option-c-for-open-question-1), approval: pending.
+1. **Database organization and team layers for `host` keys.** Decided: they
+   hold values scoped to their own organization or team for keys declared
+   `org-scoped`, never unscoped values
+   ([Organization-scoped values](#organization-scoped-values)). _Approved
+   2026-12-06 by ZK (CKS open question 1, option C: organization-scoped values)._
 2. **The daemon's environment and command line.** Decided: not admitted
-   unless declared ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
-   The existing rules disagreed: `daemon.idle-timeout-secs` and
-   `llm-proxy.allow-plain-http` admitted the environment (now declared so),
-   and `[repository-fetcher]` ignores it.
+   unless declared ([The scopes](#the-scopes)). _Approved 2026-12-04 by ZK (CKS open question 2: the daemon's environment and command line)._
 3. **Keys with a daemon default that a workspace or task may narrow.**
    Decided: the fourth scope, `host-narrowable`
-   ([The scopes](#the-scopes-proposed)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._ The cases that raised it: The
-   account limits probe's `enabled` "may be turned off by a repository", but
-   the scheduler is daemon-wide and no repository is in its resolution.
-   `[inbox] default-priority` sets a session's priority per task, while the
-   daemon orders the inbox from host configuration. A workspace may want its
-   own remotes left out of background fetching, while
-   `repository-fetcher.exclude` is `host`. The options were a
-   fourth scope (`host`, narrowable per task, combined by the key's lattice),
-   or declaring such keys as two keys.
+   ([The scopes](#the-scopes)). _Approved 2026-12-04 by ZK (CKS open question 3: a fourth scope, daemon-wide and narrowable per task)._
 4. **`invocation` as its own scope** or a case of `task` (the foreground
    process acting for the workspace it runs in).
 5. **The REST server's TOML file.** `ah-rest-server --config` sections
@@ -1155,11 +1136,9 @@ number of keys refused from it by scope.
    `--session <id>` form that explains the resolution a running task used, as
    opposed to the one the current directory would get.
 
-#### Organization-scoped values (option C for open question 1)
+#### Organization-scoped values
 
-> **Status:** approval: pending. Drafted 2026-12-04 from the operator's
-> question on open question 1: "perhaps we can introduce some scoping of the
-> configuration value itself?"
+_Approved 2026-12-06 by ZK (CKS open question 1, option C: organization-scoped values)._
 
 A `host` or `host-narrowable` key whose declaration says `org-scoped` may hold,
 besides its unscoped value, values scoped to an organization and to a team
@@ -1167,15 +1146,15 @@ within it. One daemon then holds per-organization values and applies, for each
 piece of work, the value of the organization (and team) the work is for:
 
 - **Where scoped values come from.** The database organization and team
-  layers, which open question 1 asked about, are admitted for an
+  layers are admitted for an
   `org-scoped` key as values scoped to their own organization or team, never
   as unscoped values. The system, managed and user files may also hold scoped
   values, in a table naming the organization (and team) by its identifier. An
-  unscoped value comes only from the layers the key's scope already admits.
+  unscoped value comes only from the layers the key's scope admits.
 - **Which value applies.** Work for a task or session uses the value scoped
   to its organization and team, then its organization's, then the unscoped
   value; pins and the monotonic policy floor apply within each scope as they
-  do today, and a scoped value never relaxes a pin or floor of the unscoped
+  do across unscoped layers, and a scoped value never relaxes a pin or floor of the unscoped
   layers. A daemon operation done for one organization (a fetch of a
   repository only that organization's tasks use, that organization's account
   limits probe) uses that organization's value.
@@ -1566,9 +1545,10 @@ Examples:
 - `enrollment.guest`: table — the guest runtime's settings, read only when `enrollment.session-runtime` is `"guest"`, from the host's own layers. `image` (string): the image a guest boots from when the session's starting point names none ([Session-Starting-Points.md](Session-Starting-Points.md), "Image-Backed Starting Point Layers"); `cpus`, `memory-mb` (integers, default `2` and `2048`), `disk-gb` (integer; unset keeps the image's size): each guest's size; `max-guests` (integer, default `4`): how many guests the host runs at once. A finished session's guest (its agent run over) is suspended to disk when it has had no call for `suspend-idle-secs` (integer, default `600`; `0` never suspends one for idleness), and a host at `max-guests` suspends its least recently used finished guest to admit a new session; a suspended guest does not count toward `max-guests` and is resumed by the next call for its session. A launch is refused (`guest_runtime_unavailable`) only when every live guest is still running its agent. `max-session-lifetime-secs` (integer, default `86400`): how long a guest may live, after which the host destroys it even when the server has not ended its session (`EndSession`, decision D8; this is D5's deadline as a backstop, and the server's own deadline, `ExecuteAgent.session_deadline_unix`, is used when it is earlier). `guests-dir` (string, absolute path; default `guests/` beside the daemon's database): where each guest's VM directory lives on the host (its overlay, its per-guest key, its cloud-init seed and its suspended memory, removed with the guest). The suspended memory is sealed under a key only the daemon's memory holds, so a daemon that restarts boots its suspended guests again from their disks rather than resuming them ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains), K2c-2). `ssh-user` (string, default `root`): the account the host reaches its guests as. `boot-timeout-secs` (integer, default `300`): how long a new or resumed guest may take to answer. `dns-server` (string, an IP address; default: unset): where a guest's name lookups go. A guest's network reaches only what lies beyond the host's outbound interface, never the host's own addresses, so unset it is the host's first resolver (in `/etc/resolv.conf`, else systemd-resolved's upstream list) that is not one of the host's addresses; a host whose only resolver is local to it (a stub or DNS proxy on a bridge or an extra loopback address, as on WSL) sets it, and a host whose `/etc/resolv.conf` names a loopback stub (`127.0.0.53`) gives its guests no DNS through QEMU's user network. A malformed entry is logged and its default kept.
 - `network.quic-handshake-timeout`: duration (default `15s`) — how long an executor's QUIC handshake to its fleet endpoint may go unanswered before the attempt fails, is logged as `executor_handshake_timed_out` and is retried with the reconnect back-off ([Fleet-Observability.md FOBS-AREQ12](Fleet-Observability.md#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends)). Read by the enrollment daemon and the per-user daemon from the host's own layers (system, user, environment), never a workspace's, once when the daemon builds its connection pool, so changing it takes a daemon restart. A value that is not a positive duration is logged as an error and the default kept; one above `1h` is logged and capped at `1h`, well under the transport's six-hour idle timeout. The whole dial (loading the identity, redeeming a bootstrap token, resolving the address, then the handshake) is allowed 15 s more than this bound and at least 30 s, so an unanswered handshake usually fails at its own bound; a dial whose earlier steps are slow can still reach the dial's bound first. A bound above 45 s makes the dial's bound longer than the reconnect back-off's 60 s cap, so retries come at the timeout's pace. The per-hub override of FOBS-AREQ12 is not implemented: the daemon dials the hubs of `enrollments.toml`, which no `[servers.<name>]` entry names.
 - `cloud.public-address`: string (a host name or IP address; default: unset) — the address cloud guests reach this server at. An `aws-ec2` launch derives its guest's server and fleet URLs from the daemon's own URLs with their host replaced by this address (scheme and ports kept), and is refused, naming this key, when it is unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#guest-callbacks-and-the-server-tls-pin)). A value with a scheme, port or path, or a loopback, unspecified or link-local address, is logged and treated as unset. Read from the host's own layers (system, user, environment), never a workspace's, at every launch. `AH_CLOUD_PUBLIC_ADDRESS` overrides it for the daemon process.
-- `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string, a subnet id `subnet-…`), `security-group-ids` (array of security group ids `sg-…`, not names), `key-name` (string, an existing key pair's name: 1 to 255 printable ASCII characters), `iam-instance-profile` (string, an instance profile's name or its `arn:…:instance-profile/…` ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean), `associate-public-ip` (boolean) and `plain-base-ah-binary` (string, an absolute path: the static Linux `ah` a session launched on the plain base image is given over SSH, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3); not a `RunInstances` parameter, and a session on the plain base image is refused before any EC2 request without it). A launch's own options override them field by field. An unknown key, a value of the wrong type or a malformed id, name or ARN fails the adapter's construction with the key named ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)). Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built. The adapter's run ledgers are a state file with no key: `<state>/cloud/aws/ledger/<run>.jsonl`, where `<state>` is the state directory (`AH_HOME` when set; [Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots)) ([Cloud-VM-AWS-Account-Contract.md § The ledger](Cloud-VM-AWS-Account-Contract.md#the-ledger)).
-- `cloud.aws.limits`: table — the limits `ah` enforces itself on AWS launches ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), AWC-AREQ5 L5): `max-deadline` (a positive whole number of seconds, or a string such as `"4h"`, `"90m"` or `"3600s"`; default 4 hours), the longest deadline a session may request, counted from the request. Through a minted session, a session's lifetime deadline later than this is clamped to the request time plus this value (logged), a launch with none takes that value, and only an explicitly requested later deadline is refused before any AWS call. `regions` and `instance-types` (non-empty arrays of strings, or one comma-separated string; defaults `["us-east-1"]` and `["t3.small", "t3.medium"]`, deliberately small: an operator widens them here, larger types will be wanted) are the allowlists a launch through a minted session is refused outside of, before any create call, with a diagnostic naming the key ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters)). `volume-gib` (a positive whole number; default 100, the contract's `limits.volume_gib`): the largest root volume, in GiB, a launch through a minted session may configure (`cloud.aws.root-volume-size-gb`) or request; a larger one is refused before any create call with a diagnostic naming this key, a volume exactly at it is admitted, and a launch that names no size (the image's own root volume) is not checked. The default suits the default instance types; an operator raises it for compute-heavy hosts ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters), "Volume size"). `instances` (a positive whole number; default 4) and `vcpus` (a positive whole number; default 8): the most `ah:managed` instances, and the most vCPUs among them, the account may hold at once. Through a minted session, before its `RunInstances` a launch counts the account's `ah:managed` instances that are `pending`, `running` or `stopping` (from the account, whatever run launched them) and their instance types' vCPUs, and is refused, naming the limit, the current count and the request, when one more instance would pass `instances` or the requested type's vCPUs would take the total past `vcpus`; reaching a limit exactly is allowed ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), "The instance and vCPU limits"). An unknown key or a malformed value fails the adapter's construction with the key named. Read from the host's own layers, like `cloud.aws`.
+- `cloud.aws`: table — the AWS EC2 adapter's launch parameters, each left out of `RunInstances` when unset ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)): `instance-type` (string), `subnet-id` (string, a subnet id `subnet-…`), `security-group-ids` (array of security group ids `sg-…`, not names), `key-name` (string, an existing key pair's name: 1 to 255 printable ASCII characters), `iam-instance-profile` (string, an instance profile's name or its `arn:…:instance-profile/…` ARN), `root-volume-size-gb` (positive integer), `root-volume-encrypted` (boolean), `architecture` (`"x86_64"` or `"arm64"`, used to resolve the base image), `require-imdsv2` (boolean), `associate-public-ip` (boolean) and `plain-base-ah-binary` (string, an absolute path: the static Linux `ah` a session launched on the plain base image is given over SSH, [Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#running-a-session-on-a-plain-base-instance-cva-areq3); not a `RunInstances` parameter, and a session on the plain base image is refused before any EC2 request without it). A launch's own options override them field by field. An unknown key, a value of the wrong type or a malformed id, name or ARN fails the adapter's construction with the key named ([Cloud-VM-Adapters.md](Cloud-VM-Adapters.md#launch-parameters)). Read from the host's own layers (system, user, environment), never a workspace's, when the adapter is built. The adapter's run ledgers are a state file with no key: `<state>/cloud/aws/ledger/<run>.jsonl`, where `<state>` is the state directory (`AH_HOME` when set; [Local-State-Channels.md § State roots](Local-State-Channels.md#state-roots)) ([Cloud-VM-AWS-Account-Contract.md § The ledger](Cloud-VM-AWS-Account-Contract.md#the-ledger)); `ah cloud aws audit` reads them and `ah cloud aws reap` closes what it removes in them ([CLI/cloud-aws.md](CLI/cloud-aws.md)).
+- `cloud.aws.limits`: table — the limits `ah` enforces itself on AWS launches ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), AWC-AREQ5 L5): `max-deadline` (a positive whole number of seconds, or a string such as `"4h"`, `"90m"` or `"3600s"`; default 4 hours), the longest deadline a session may request, counted from the request. Through a minted session, a session's lifetime deadline later than this is clamped to the request time plus this value (logged), a launch with none takes that value, and only an explicitly requested later deadline is refused before any AWS call. `regions` and `instance-types` (non-empty arrays of strings, or one comma-separated string; defaults `["us-east-1"]` and `["t3.small", "t3.medium"]`, deliberately small: an operator widens them here, larger types will be wanted) are the allowlists a launch through a minted session is refused outside of, before any create call, with a diagnostic naming the key ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters)); `regions` is also what `ah cloud aws audit` and `ah cloud aws reap` describe ([CLI/cloud-aws.md](CLI/cloud-aws.md)). `volume-gib` (a positive whole number; default 100, the contract's `limits.volume_gib`): the largest root volume, in GiB, a launch through a minted session may configure (`cloud.aws.root-volume-size-gb`) or request; a larger one is refused before any create call with a diagnostic naming this key, a volume exactly at it is admitted, and a launch that names no size (the image's own root volume) is not checked. The default suits the default instance types; an operator raises it for compute-heavy hosts ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters), "Volume size"). `instances` (a positive whole number; default 4) and `vcpus` (a positive whole number; default 8): the most `ah:managed` instances, and the most vCPUs among them, the account may hold at once. Through a minted session, before its `RunInstances` a launch counts the account's `ah:managed` instances that are `pending`, `running` or `stopping` (from the account, whatever run launched them) and their instance types' vCPUs, and is refused, naming the limit, the current count and the request, when one more instance would pass `instances` or the requested type's vCPUs would take the total past `vcpus`; reaching a limit exactly is allowed ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#tags-and-the-deadline), "The instance and vCPU limits"). An unknown key or a malformed value fails the adapter's construction with the key named. Read from the host's own layers, like `cloud.aws`.
 - `cloud.aws.network`: table — the per-run security group of a launch through a minted session ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#launch-parameters)): `ingress` (an array of CIDRs such as `"203.0.113.4/32"` or `"2001:db8::/48"`, or one comma-separated string; default none), the networks the group admits on TCP 22. With none the group admits nothing, and a launch on the plain base image, which is reached over SSH, is refused naming this key. A CIDR of prefix 0 (`0.0.0.0/0`, `::/0`), a malformed CIDR or an unknown key fails the adapter's construction with the key named. Not used when `cloud.aws.security-group-ids` is set. Read from the host's own layers, like `cloud.aws`.
+- `cloud.aws.reaper`, `cloud.aws.budget`, `cloud.aws.boundary`, `cloud.aws.doctor`: tables — what `ah cloud aws doctor` checks the account against ([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md#the-doctor); the reference module's `ah_config` output carries each value). `reaper`: `function-name` (string, the reaper's Lambda function; unset fails the reaper check), `period-minutes` and `grace-minutes` (positive whole numbers; defaults 10 and 5, the contract's `reaper.period` and `reaper.grace`). `budget`: `name` (string; unset fails the budget check), `cap` (a positive number, the contract's `budget.cap`) and `currency` (string, default `USD`). `boundary`: `arn` (string; the permission boundary the provisioner role must carry; unset, any boundary passes) and `scp` (boolean, default `false`: a service control policy caps the provisioner instead, and the boundary check is not applicable). `doctor`: `max-age-days` (a positive whole number, default 7, the contract's `doctor.max_age`): how old the last passing doctor result may be for a real AWS launch. An unknown key or a malformed value fails the adapter's construction with the key named. Read from the host's own layers, like `cloud.aws`. The doctor's last result and the launch gate's override log are state files with no key: `<state>/cloud/aws/doctor/last-result.json` and `overrides.jsonl` beside it.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `terminal-local-echo`: `boolean` (default `true`) — **planned, not yet read by any surface.** WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Today local echo is on by default in every writable live panel, and each viewer toggles it in the panel (stored in that browser). This key is the later fleet-wide off switch an admin would set. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2).
@@ -2333,7 +2313,7 @@ first evaluation is always planned no later than the acting point.
 - **ENV**: `AH_MANAGER_ACTING_LIFETIME`, `AH_MANAGER_ACTING_BIAS`.
 - **Precedence**: the standard chain; the server and the daemon read them from the host's layers
   and apply them to the evaluation scheduler when it starts.
-- ☐ Proposed, approval pending (FM25, 2026-11-30). **Validation**: `acting-lifetime` is a
+- _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ **Validation**: `acting-lifetime` is a
   duration above zero; one no longer than its fire margin puts the acting point at the item's
   entry, so the Manager acts on it at once. `acting-bias` is a number from 0.0 to 1.0, written as
   a TOML number or a string. A malformed value is logged, naming its layer, and
@@ -3655,6 +3635,12 @@ Starting-point selection and warm-cache policy
 | `starting-point.cache`                   | table                             | `max-size` (`10GiB`), `eviction-threshold` (`8GiB`), `per-repo-quota` (`5GiB`), `tombstone-retention` (`7d`) | —                                      |
 | `starting-point.tracked-refs`            | `[[...]]`                         | Refs kept warm (project, repo-url, ref, execution-environments, refresh-cadence, stale-after, retention)     | —                                      |
 | `starting-point.local-vm-image-launcher` | table                             | `enabled` (false), `qemu-base-dir` (path, `~/.ah-vm/qemu`)                                                   | disabled                               |
+
+`[status:approved]` A `tracked-refs` entry for a `local-host` /
+`filesystem-snapshot` environment gains `checkout`,
+`debounce`, `rebuild`, `build-timeout`, `build-limits` (`memory-max`,
+`pids-max`), `admission` (`wrapper`, `sandbox`, `env`, or `preset = "runquota"`; opt-in), `containers` and `fetch-credential`
+([Session Starting Points § Planned Changes: Filesystem-Snapshot Maintenance for `local-sandbox` Starting Points](Session-Starting-Points.md#planned-changes-filesystem-snapshot-maintenance-for-local-sandbox-starting-points)).
 
 ### `[fleetctl]` Section and `[[fleet-followers]]`
 

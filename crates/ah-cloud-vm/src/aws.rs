@@ -104,7 +104,7 @@ use crate::aws_images::{
 use crate::aws_launch_contract::{
     AwsNetwork, INGRESS_PORT, check_allowlists, check_volume_size, with_dead_man,
 };
-use crate::aws_ledger::{LAYER_TEARDOWN, LedgerRecord, RunLedger, default_ledger_dir};
+use crate::aws_ledger::{LAYER_TEARDOWN, LedgerEvent, LedgerRecord, RunLedger, default_ledger_dir};
 use crate::aws_limits::AwsLimitUsage;
 use crate::aws_plain_base::{PlainBaseAccess, plain_base_user_data};
 use crate::aws_provisioner::{ProvisionerStore, find_provisioner_credential};
@@ -212,6 +212,14 @@ pub const AWS_LAUNCH_CONFIG_KEYS: &[&str] = &[
     // A nested table read by `AwsNetwork::from_config_table`
     // (`[cloud.aws.network]`), not a launch parameter.
     "network",
+    // Nested tables read by `aws_doctor::DoctorParameters::from_config_table`
+    // (`[cloud.aws.reaper]`, `.budget`, `.boundary`, `.doctor`): what
+    // `ah cloud aws doctor` checks the account against, not launch
+    // parameters.
+    "reaper",
+    "budget",
+    "boundary",
+    "doctor",
 ];
 
 impl AwsLaunchOptions {
@@ -479,6 +487,18 @@ pub struct AwsEc2Config {
     /// ([`crate::aws_ledger::default_ledger_dir`]). Tests point it at a
     /// temporary directory.
     pub ledger_dir: Option<PathBuf>,
+    /// The doctor's launch gate (AWC-AREQ6,
+    /// [`crate::aws_doctor_gate::LaunchGate`]): every launch is refused
+    /// before any AWS call unless the last `ah cloud aws doctor` result
+    /// admits it. `None` applies no gate: the default, and every
+    /// configuration with an EC2 endpoint override (the host's configuration
+    /// reader sets it only for real launches).
+    pub launch_gate: Option<crate::aws_doctor_gate::LaunchGate>,
+    /// The operator's override of the gate for one launch
+    /// ([`crate::aws_doctor_gate::DoctorOverride`]), shared by every adapter
+    /// derived from this configuration and used up by the first launch it
+    /// admits.
+    pub doctor_override: Option<crate::aws_doctor_gate::DoctorOverride>,
 }
 
 impl Default for AwsEc2Config {
@@ -494,6 +514,8 @@ impl Default for AwsEc2Config {
             limits: AwsLimits::default(),
             network: AwsNetwork::default(),
             ledger_dir: None,
+            launch_gate: None,
+            doctor_override: None,
         }
     }
 }
@@ -886,6 +908,53 @@ impl AwsEc2Orchestrator {
             &self.config.limits,
             &self.config.credential.tag_prefix,
         )
+    }
+
+    /// The adapter's configuration.
+    pub fn config(&self) -> &AwsEc2Config {
+        &self.config
+    }
+
+    /// Mint (or reuse) this adapter's session and return its principal (the
+    /// `AssumedRoleUser` ARN); `None` on an adapter that mints no session or
+    /// whose source reports none. What the doctor's credential check runs.
+    pub fn session_principal(&self) -> Result<Option<String>, VmError> {
+        let Some(minter) = &self.minter else {
+            return Ok(None);
+        };
+        self.creds
+            .current()
+            .map_err(|e| VmError::OperationFailed(format!("aws creds: {e}")))?;
+        Ok(minter.principal())
+    }
+
+    /// The doctor's launch gate (AWC-AREQ6): `Ok` when no gate is configured
+    /// ([`AwsEc2Config::launch_gate`]) or the last doctor result admits a
+    /// launch, or when the configured override names every reason that
+    /// blocks it (used up and recorded then). Reads only local state: no AWS
+    /// call. Every create path calls it first; a launcher may call it before
+    /// its own image lookups too.
+    pub fn check_launch_gate(&self) -> Result<(), VmError> {
+        let Some(gate) = &self.config.launch_gate else {
+            return Ok(());
+        };
+        crate::aws_doctor_gate::check_gate(
+            gate,
+            self.config.doctor_override.as_ref(),
+            self.run_id(),
+            Utc::now(),
+        )
+        .map_err(VmError::OperationFailed)
+    }
+
+    /// The doctor's canary launch: this (launch) adapter without the gate
+    /// (the doctor runs it once its read-only checks passed, before any
+    /// result is stored). Everything else of a contract launch applies, the
+    /// guest's dead-man included (AWC-AREQ6).
+    pub(crate) fn for_doctor_canary(mut self) -> Self {
+        self.config.launch_gate = None;
+        self.config.doctor_override = None;
+        self
     }
 
     /// The lifetime deadline [`Self::with_session_deadline`] set.
@@ -1784,6 +1853,64 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
     }
 }
 
+/// Close `kind` `id` in `ledger` after a delete by `layer` (the teardown's
+/// [`LAYER_TEARDOWN`], `ah cloud aws reap`'s
+/// [`crate::aws_ledger::LAYER_REAP`]): on success (or when AWS no longer
+/// knows it) the entry, and for an instance the volumes and network
+/// interfaces `RunInstances` created with it (EC2 deletes them with the
+/// instance), are appended to the closed list; on failure a
+/// `teardown-failed` record is. A resource the ledger does not hold as open
+/// is left alone, and no file is created for it. A ledger that cannot be
+/// read or written is logged as an error: the delete itself happened, and
+/// its outcome is the caller's. Returns the event appended, if any.
+pub(crate) fn close_in_run_ledger(
+    ledger: &RunLedger,
+    kind: &str,
+    id: &str,
+    call: &str,
+    outcome: &Result<(), VmError>,
+    layer: &str,
+) -> Option<LedgerEvent> {
+    let contents = match ledger.read() {
+        Ok(contents) => contents,
+        Err(e) => {
+            tracing::error!(
+                kind, id, ledger = %ledger.path().display(), error = %e,
+                "the AWS resource ledger could not be read to close an entry"
+            );
+            return None;
+        }
+    };
+    let open = contents.open();
+    let entry = open.iter().find(|r| r.kind == kind && r.id == id)?;
+    let records: Vec<LedgerRecord> = match outcome {
+        Ok(()) | Err(VmError::NotFound(_)) => open
+            .iter()
+            .filter(|r| {
+                (r.kind == kind && r.id == id)
+                    || (kind == "instance"
+                        && r.parent.as_deref() == Some(id)
+                        && (r.kind == "volume" || r.kind == "network-interface"))
+            })
+            .map(|r| LedgerRecord::closed(r, call, layer))
+            .collect(),
+        Err(e) => vec![LedgerRecord::failed_in_layer(
+            entry,
+            call,
+            layer,
+            &e.to_string(),
+        )],
+    };
+    if let Err(e) = ledger.append(&records) {
+        tracing::error!(
+            kind, id, ledger = %ledger.path().display(), error = %e,
+            "the AWS resource ledger could not record a removal"
+        );
+        return None;
+    }
+    records.first().map(|r| r.event)
+}
+
 /// What [`AwsEc2Orchestrator::teardown_run`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunTeardown {
@@ -1811,7 +1938,7 @@ impl AwsEc2Orchestrator {
     /// This adapter, calling `region` instead of the credentials' region:
     /// the same credentials (and their re-resolution), configuration, run
     /// and ledger.
-    fn in_region(&self, region: &str) -> Self {
+    pub(crate) fn in_region(&self, region: &str) -> Self {
         Self {
             creds: self.creds.clone(),
             region_override: Some(region.to_string()),
@@ -1846,17 +1973,32 @@ impl AwsEc2Orchestrator {
         let Some(minter) = &self.minter else {
             return Ok(None);
         };
-        let dir = match &self.config.ledger_dir {
-            Some(dir) => dir.clone(),
+        Ok(Some(RunLedger::new(
+            &self.ledger_dir()?,
+            &minter.context().run_id,
+        )))
+    }
+
+    /// The directory of the run ledgers: [`AwsEc2Config::ledger_dir`], else
+    /// the documented default under the state directory
+    /// ([`default_ledger_dir`]). Performs no I/O.
+    pub fn ledger_dir(&self) -> Result<PathBuf, VmError> {
+        match &self.config.ledger_dir {
+            Some(dir) => Ok(dir.clone()),
             None => default_ledger_dir().ok_or_else(|| {
                 VmError::OperationFailed(
                     "the AWS resource ledger has no location: the platform has no state \
                      directory (set AH_HOME)"
                         .to_string(),
                 )
-            })?,
-        };
-        Ok(Some(RunLedger::new(&dir, &minter.context().run_id)))
+            }),
+        }
+    }
+
+    /// `[cloud.aws.limits]`: the regions the audit and the reaper cover
+    /// and `limits.max_deadline` among them.
+    pub fn limits(&self) -> &AwsLimits {
+        &self.config.limits
     }
 
     /// The run's ledger, its directory created, and the region the create
@@ -1949,39 +2091,7 @@ impl AwsEc2Orchestrator {
                 return;
             }
         };
-        let contents = match ledger.read() {
-            Ok(contents) => contents,
-            Err(e) => {
-                tracing::error!(
-                    kind, id, ledger = %ledger.path().display(), error = %e,
-                    "the AWS resource ledger could not be read to close an entry"
-                );
-                return;
-            }
-        };
-        let open = contents.open();
-        let Some(entry) = open.iter().find(|r| r.kind == kind && r.id == id) else {
-            return;
-        };
-        let records: Vec<LedgerRecord> = match outcome {
-            Ok(()) | Err(VmError::NotFound(_)) => open
-                .iter()
-                .filter(|r| {
-                    (r.kind == kind && r.id == id)
-                        || (kind == "instance"
-                            && r.parent.as_deref() == Some(id)
-                            && (r.kind == "volume" || r.kind == "network-interface"))
-                })
-                .map(|r| LedgerRecord::closed(r, call, LAYER_TEARDOWN))
-                .collect(),
-            Err(e) => vec![LedgerRecord::teardown_failed(entry, call, &e.to_string())],
-        };
-        if let Err(e) = ledger.append(&records) {
-            tracing::error!(
-                kind, id, ledger = %ledger.path().display(), error = %e,
-                "the AWS resource ledger could not record a teardown"
-            );
-        }
+        close_in_run_ledger(&ledger, kind, id, call, outcome, LAYER_TEARDOWN);
     }
 
     /// Tear the run down from its ledger (AWC-AREQ5 L1): terminate every
@@ -2199,6 +2309,8 @@ impl AwsEc2Orchestrator {
         per_launch: &AwsLaunchOptions,
         terminate_on_guest_shutdown: bool,
     ) -> Result<PlainBaseLaunch, VmError> {
+        // The doctor's launch gate (AWC-AREQ6), before the image lookup.
+        self.check_launch_gate()?;
         // A contract launch's per-run security group admits only the
         // configured ingress, and a plain base instance is reached over SSH:
         // with none configured it would be unreachable, so it is refused
@@ -2253,6 +2365,9 @@ impl AwsEc2Orchestrator {
             tag_volumes,
             image: resolved,
         } = extras;
+        // The doctor's launch gate (AWC-AREQ6), first: a launch the last
+        // doctor result does not admit makes no AWS call at all.
+        self.check_launch_gate()?;
         // The configured and per-launch references, before the session's
         // mint and any create call: a malformed one is refused here rather
         // than by EC2 after the per-run security group exists. (The host's

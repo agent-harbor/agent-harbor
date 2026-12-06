@@ -57,7 +57,10 @@
 #![deny(missing_docs)]
 
 pub mod aws;
+pub mod aws_audit;
 pub mod aws_credentials;
+pub mod aws_doctor;
+pub mod aws_doctor_gate;
 pub mod aws_images;
 pub mod aws_launch_contract;
 pub mod aws_ledger;

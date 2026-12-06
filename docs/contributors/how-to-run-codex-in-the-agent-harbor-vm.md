@@ -83,7 +83,8 @@ ah codex \
 The REST listener in this recipe is plain HTTP on every interface, with no API key: anyone who can
 reach port 4111 on this host can launch sessions, upload recordings and read sessions. The fleet
 certificate covers only the QUIC listener. Run the recipe only on a host whose other interfaces no
-untrusted peer can reach, or block port 4111 on every interface except the Tart bridge.
+untrusted peer can reach, or block port 4111 on every interface except the Tart bridge. Every Tart
+guest on the bridge still reaches it, so run no untrusted guest beside this one.
 
 ### Why the env overrides
 
