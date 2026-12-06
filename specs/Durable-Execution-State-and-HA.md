@@ -970,7 +970,10 @@ generation, lease_deadline)`: written when the stream opens, replacing the
   executor has no live gateway row is answered `503 origin_unreachable` at
   once, never forwarded to a replica that is gone. A replica serving a
   forwarded pull RPC serves it only when the route row's `org_id` is the
-  forwarded caller's organization.
+  forwarded caller's organization. A route registered without an organization has no `org_id`;
+  it is served only to a forwarded caller that has none either, which is a
+  single-owner hub's case. An absent organization never matches a present
+  one, in either direction.
 - **Calls with a deadline are forwarded.** A request answered within the
   client's call (attaching to a session, its diff, logs, files,
   participants, snapshots, a prompt or a claim relayed to the daemon, and

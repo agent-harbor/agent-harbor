@@ -2666,10 +2666,26 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // mutual-TLS listener and forwards requests for a daemon whose stream
         // another replica holds. Started before the public listener accepts a
         // daemon's stream, so every stream opened here gets its presence row.
+        // FHA-M9 (G2): with peers, this replica's own executor router is made
+        // here, so the internal endpoint records its routes and serves peers'
+        // pull RPCs from it; the REST state's router (below) puts it in front
+        // of the peers' routes.
+        let mut replica_routing: Option<(
+            std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+            std::sync::Arc<ah_rest_server::replica_forward::ReplicaPeers>,
+        )> = None;
         if replica.mode.is_multi_replica() {
-            super::replica::start_internal_endpoint(&replica, state.clone())
-                .await
-                .context("starting this replica's internal endpoint")?;
+            let local_router = executor_session_router.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
+            });
+            let peers = super::replica::start_internal_endpoint(
+                &replica,
+                state.clone(),
+                local_router.clone(),
+            )
+            .await
+            .context("starting this replica's internal endpoint")?;
+            replica_routing = Some((local_router, peers));
         }
         // SDS5: the control socket mints UI credentials into the same store
         // the REST server's data endpoints check.
@@ -2844,13 +2860,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // REST handlers consult. The fallback path (no shared instance)
         // still mints a private router so the legacy `ah daemon serve`
         // entry point keeps working.
-        let session_router = executor_session_router.clone().unwrap_or_else(|| {
-            std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
-        });
-        state.executor_session_router = Some(
-            session_router
+        state.executor_session_router = Some(match replica_routing.take() {
+            // FHA-M9 (G2): this replica's own routes first, then a peer's.
+            Some((local_router, peers)) => std::sync::Arc::new(
+                ah_rest_server::replica_forward::ReplicaExecutorRouter::new(local_router, peers),
+            )
                 as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
-        );
+            None => executor_session_router.clone().unwrap_or_else(|| {
+                std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new())
+            })
+                as std::sync::Arc<dyn ah_rest_server::executor_routing::ExecutorSessionRouter>,
+        });
 
         // Install the real `ah ask` fan-out behind `POST /api/v1/ask`. The
         // ah-lib loops reach every provider through that endpoint, so that

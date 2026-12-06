@@ -1062,6 +1062,24 @@ impl SessionRecord {
 /// account.
 pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", "resuming"];
 
+/// FHA-M9 (G2): a session that ends loses its executor route row in the same
+/// transaction as its status, so a route never outlives its session
+/// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
+/// session's executor").
+async fn forget_route_when_ended(
+    conn: &mut sqlx::AnyConnection,
+    session_id: &str,
+    status: &str,
+) -> crate::Result<()> {
+    let ended = crate::task_operations::TERMINAL_SESSION_STATUSES
+        .split(',')
+        .any(|quoted| quoted.trim().trim_matches('\'') == status);
+    if ended {
+        crate::ExecutorSessionRouteStore::delete_on(conn, session_id).await?;
+    }
+    Ok(())
+}
+
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
      effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
@@ -2906,6 +2924,7 @@ impl SessionStore {
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
             .await?;
+        forget_route_when_ended(tx.as_mut(), session_id, status).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2946,6 +2965,7 @@ impl SessionStore {
         // owner that runs it.
         if moved {
             self.record_live_owner_on(tx.as_mut(), session_id, status).await?;
+            forget_route_when_ended(tx.as_mut(), session_id, status).await?;
         }
         tx.commit().await?;
         Ok(moved)
@@ -9277,6 +9297,46 @@ mod tests {
             owners.adopt_unowned("b").await.unwrap().is_empty(),
             "a replica starting now adopts none of a's live sessions"
         );
+    }
+
+    /// FHA-M9 G2: a session that ends loses its executor route row, through
+    /// either status write; a session that stays live keeps it. Fails if a
+    /// route row could outlive its session.
+    #[tokio::test]
+    async fn an_ended_session_loses_its_executor_route() {
+        let db = setup_test_db().await;
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        let routes = crate::ExecutorSessionRouteStore::new(db.pool());
+        for id in ["ended-by-update", "ended-by-cas", "still-running"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-12-06T00:00:00Z"))
+                .await
+                .expect("insert");
+            routes
+                .upsert(&crate::ExecutorSessionRoute {
+                    session_id: id.to_string(),
+                    org_id: None,
+                    executor_id: "exec".to_string(),
+                    executor_session_id: id.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .update_status("ended-by-update", "completed", Some("2026-12-06T01:00:00Z"))
+            .await
+            .unwrap();
+        assert!(
+            store
+                .compare_and_set_status("ended-by-cas", &["running"], "failed")
+                .await
+                .unwrap()
+        );
+        store.update_status("still-running", "running", None).await.unwrap();
+        assert_eq!(routes.get("ended-by-update").await.unwrap(), None);
+        assert_eq!(routes.get("ended-by-cas").await.unwrap(), None);
+        assert!(routes.get("still-running").await.unwrap().is_some());
     }
 
     /// FHA-M8 G1: a hub replica fails only the active VM sessions it owns.

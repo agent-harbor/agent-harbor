@@ -1081,6 +1081,7 @@ impl Reconciler {
 
         self.metrics.set_leaked(total_leaked + total_quarantined);
         self.metrics.set_quarantined(total_quarantined);
+        self.forget_reaped_routes(&report).await;
         info!(
             reaped = report.reaped.len(),
             renewed = report.renewed.len(),
@@ -1093,6 +1094,26 @@ impl Reconciler {
             "M3: reconcile pass complete"
         );
         report
+    }
+
+    /// FHA-M9 (G2): a session whose lease this pass reaped loses its executor
+    /// route row, so a route never outlives its session
+    /// (`specs/Durable-Execution-State-and-HA.md` § 4, "Route rows name a
+    /// session's executor"). Best effort: a row left behind names an executor
+    /// with no live gateway row, which is answered unreachable at once.
+    async fn forget_reaped_routes(&self, report: &ReconcileReport) {
+        let leases = LeaseStore::new(&self.pool);
+        let routes = ah_local_db::ExecutorSessionRouteStore::new(&self.pool);
+        for lease_id in &report.reaped {
+            let Ok(Some(lease)) = leases.get(lease_id).await else {
+                continue;
+            };
+            if let Some(session_id) = lease.session_id.as_deref() {
+                if let Err(error) = routes.delete(session_id).await {
+                    warn!(lease_id, session_id, %error, "M3: deleting a reaped session's route failed");
+                }
+            }
+        }
     }
 
     /// Executor-Enrollment §3.1.1, K2, decision D5: end every

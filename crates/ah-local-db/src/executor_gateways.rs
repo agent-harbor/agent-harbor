@@ -1109,6 +1109,43 @@ impl<'a> ExecutorGatewayStore<'a> {
             .is_some())
     }
 
+    /// The replica holding `executor_id`'s connection, when its own gateway
+    /// row is live in database time: `org_id`'s row, or, for a route
+    /// registered without a tenant (a single-user hub, one organization), the
+    /// executor's live row of any organization. `None` when no replica holds
+    /// it, so a request for it is answered unreachable at once (FHA-M9 G2).
+    pub async fn live_owner(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        org_id: Option<&str>,
+    ) -> GatewayResult<Option<String>> {
+        let now = db_now(self.pool).await?;
+        let (filter, bind_org) = match org_id {
+            Some(org) => ("AND org_id = ?", Some(org)),
+            None => ("", None),
+        };
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT owner_node FROM executor_gateways \
+                  WHERE cell_id = ? AND executor_id = ? {filter} \
+                    AND owner_node IS NOT NULL AND lease_deadline >= ? \
+                  ORDER BY lease_deadline DESC LIMIT 1"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql).bind(cell_id).bind(executor_id);
+        if let Some(org) = bind_org {
+            query = query.bind(org);
+        }
+        let row = query.bind(&now).fetch_optional(self.pool).await?;
+        Ok(match row {
+            Some(row) => Some(row.try_get("owner_node")?),
+            None => None,
+        })
+    }
+
     /// The current owner of `org_id`'s lease on `executor_id`, or `None` if the
     /// row is missing / unowned. Used to route a command's dispatch to the
     /// owning gateway.

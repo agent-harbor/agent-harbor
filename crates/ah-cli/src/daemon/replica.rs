@@ -118,10 +118,16 @@ fn internal_endpoint_from_lookup(
 /// material, serve the peer routes on the internal listener only, and make
 /// the REST state's daemon channels forward to, and be reachable from, the
 /// other replicas. The public listener never serves these routes.
+///
+/// `local_router` is this replica's own executor router: its routes are
+/// recorded as route rows, and a peer's forwarded pull RPC is served from it.
+/// Returns the peers handle the REST state's executor router forwards through
+/// ([`ah_rest_server::replica_forward::ReplicaExecutorRouter`]).
 pub(crate) async fn start_internal_endpoint(
     replica: &ReplicaIdentity,
     state: ah_rest_server::state::AppState,
-) -> Result<()> {
+    local_router: std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+) -> Result<std::sync::Arc<ah_rest_server::replica_forward::ReplicaPeers>> {
     let endpoint = internal_endpoint_from_env(replica.mode)?
         .context("a hub replica needs its internal endpoint")?;
     let read = |path: &std::path::Path| {
@@ -135,7 +141,8 @@ pub(crate) async fn start_internal_endpoint(
     let listener = tokio::net::TcpListener::bind(endpoint.listen)
         .await
         .with_context(|| format!("binding {INTERNAL_LISTEN_ENV}={}", endpoint.listen))?;
-    let router = ah_rest_server::replica_forward::internal_router(state.clone());
+    let router =
+        ah_rest_server::replica_forward::internal_router(state.clone(), Some(local_router.clone()));
     let source: std::sync::Arc<dyn ah_rest_server::tls_serve::ServerTlsSource> =
         std::sync::Arc::new(ah_rest_server::tls_serve::FixedServerTls(tls.server));
     tokio::spawn(async move {
@@ -159,12 +166,17 @@ pub(crate) async fn start_internal_endpoint(
     );
     state.daemon_channels.install_peers(peers.clone());
     peers.spawn_renewal(state.daemon_channels.clone(), replica.renew_interval());
+    if !peers.record_routes(&local_router) {
+        warn!(
+            "this replica's executor router already reports its routes elsewhere; its peers cannot reach its executors' sessions"
+        );
+    }
     info!(
         listen = %endpoint.listen,
         url = %endpoint.url,
         "this replica serves its peers on its internal endpoint"
     );
-    Ok(())
+    Ok(peers)
 }
 
 /// A single node's default node id: hostname plus PID. Never a replica's

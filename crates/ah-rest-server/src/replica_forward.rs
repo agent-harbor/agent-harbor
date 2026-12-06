@@ -649,7 +649,15 @@ impl PeerChannels for ReplicaPeers {
 }
 
 /// The routes a replica serves its peers on its internal listener only.
-pub fn internal_router(state: AppState) -> Router {
+/// This replica's own executor routes, for serving a peer's forwarded pull
+/// RPC: never the composite router, so a pull is never forwarded on.
+#[derive(Clone)]
+pub struct LocalExecutorRouter(pub Option<Arc<crate::executor_routing::StaticExecutorRouter>>);
+
+pub fn internal_router(
+    state: AppState,
+    local_router: Option<Arc<crate::executor_routing::StaticExecutorRouter>>,
+) -> Router {
     Router::new()
         .route(FORWARD_REQUEST_PATH, post(serve_forwarded_request))
         .route(FORWARD_ANSWER_PATH, post(serve_forwarded_answer))
@@ -662,7 +670,9 @@ pub fn internal_router(state: AppState) -> Router {
             FORWARD_ATTACH_ANSWER_PATH,
             post(serve_forwarded_attach_answer),
         )
+        .route(FORWARD_PULL_PATH, post(serve_forwarded_pull))
         .with_state(state)
+        .layer(axum::Extension(LocalExecutorRouter(local_router)))
 }
 
 /// A peer's request for a daemon whose stream this replica holds.
@@ -891,4 +901,403 @@ async fn serve_forwarded_attach_answer(
     }
     let _ = finished.await;
     StatusCode::OK.into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Executor pull RPCs (FHA-M9 G2): § 4 "Route rows name a session's executor".
+// ---------------------------------------------------------------------------
+
+/// The path a peer forwards an executor pull RPC to.
+pub const FORWARD_PULL_PATH: &str = "/internal/v1/executor/pull";
+
+/// How long a forwarded pull RPC may take end to end.
+const FORWARD_PULL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A pull RPC one replica forwards to the replica holding the executor.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedPull {
+    pub session_id: String,
+    /// The caller's organization; `None` for a route registered without one.
+    pub org_id: Option<String>,
+    pub request: ah_executor_control_proto::PullRpcRequest,
+}
+
+/// How the holding replica answered a forwarded pull RPC.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum PullOutcome {
+    /// The executor's response.
+    Response {
+        response: ah_executor_control_proto::PullRpcResponse,
+    },
+    /// The replica routes no such session to an executor (it moved).
+    NotHere,
+    /// The route belongs to another organization than the forwarded one.
+    Refused,
+    /// The executor answered an error envelope.
+    Responder { code: String, message: String },
+    /// The executor could not be reached from the holding replica.
+    Transport { message: String },
+}
+
+/// The pull client of a session whose executor another replica holds: each
+/// call is forwarded to that replica over mutual TLS.
+struct ForwardingPullClient {
+    client: reqwest::Client,
+    endpoint: String,
+    session_id: String,
+    org_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::executor_routing::ExecutorPullClient for ForwardingPullClient {
+    async fn call(
+        &self,
+        request: ah_executor_control_proto::PullRpcRequest,
+    ) -> Result<ah_executor_control_proto::PullRpcResponse, crate::executor_routing::PullClientError>
+    {
+        use crate::executor_routing::PullClientError;
+        let response = self
+            .client
+            .post(format!(
+                "{}{FORWARD_PULL_PATH}",
+                self.endpoint.trim_end_matches('/')
+            ))
+            .timeout(FORWARD_PULL_TIMEOUT)
+            .json(&ForwardedPull {
+                session_id: self.session_id.clone(),
+                org_id: self.org_id.clone(),
+                request,
+            })
+            .send()
+            .await
+            .map_err(|error| {
+                PullClientError::Transport(format!(
+                    "origin_unreachable: forwarding to the executor's replica failed: {error}"
+                ))
+            })?;
+        if !response.status().is_success() {
+            return Err(PullClientError::Transport(format!(
+                "origin_unreachable: the executor's replica answered {}",
+                response.status()
+            )));
+        }
+        match response.json::<PullOutcome>().await.map_err(|error| {
+            PullClientError::Transport(format!("the executor's replica answered: {error}"))
+        })? {
+            PullOutcome::Response { response } => Ok(response),
+            PullOutcome::Responder { code, message } => {
+                Err(PullClientError::Responder { code, message })
+            }
+            PullOutcome::NotHere | PullOutcome::Refused => Err(PullClientError::Transport(
+                "origin_unreachable: the executor is no longer connected to the replica its \
+                 route named"
+                    .to_string(),
+            )),
+            PullOutcome::Transport { message } => Err(PullClientError::Transport(message)),
+        }
+    }
+}
+
+/// The pull client of a session whose route row names an executor no replica
+/// holds: every call fails at once, `503 origin_unreachable`, never waiting
+/// and never forwarding to a replica that is gone.
+struct UnreachablePullClient {
+    executor_id: String,
+}
+
+#[async_trait::async_trait]
+impl crate::executor_routing::ExecutorPullClient for UnreachablePullClient {
+    async fn call(
+        &self,
+        _request: ah_executor_control_proto::PullRpcRequest,
+    ) -> Result<ah_executor_control_proto::PullRpcResponse, crate::executor_routing::PullClientError>
+    {
+        Err(crate::executor_routing::PullClientError::Transport(
+            format!(
+                "origin_unreachable: executor {} has no live connection on any replica",
+                self.executor_id
+            ),
+        ))
+    }
+}
+
+impl ReplicaPeers {
+    /// The route of a session this replica does not route itself: from its
+    /// route row and its executor's own live gateway row. `None` when the
+    /// session has no route row (it is not executor-resident anywhere), or
+    /// when `tenant` is not the route's organization.
+    pub async fn remote_executor_route(
+        &self,
+        session_id: &str,
+        tenant: Option<&str>,
+    ) -> Option<crate::executor_routing::ExecutorRoute> {
+        let route =
+            match ah_local_db::ExecutorSessionRouteStore::new(&self.pool).get(session_id).await {
+                Ok(Some(route)) => route,
+                Ok(None) => return None,
+                Err(error) => {
+                    warn!(session_id, %error, "reading a session's executor route failed");
+                    return None;
+                }
+            };
+        if let Some(tenant) = tenant {
+            if route.org_id.as_deref() != Some(tenant) {
+                return None;
+            }
+        }
+        let owner = ah_local_db::ExecutorGatewayStore::new(&self.pool)
+            .live_owner(
+                ah_local_db::DEFAULT_CELL_ID,
+                &route.executor_id,
+                route.org_id.as_deref(),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                warn!(session_id, %error, "reading an executor's gateway row failed");
+                None
+            });
+        let endpoint = match owner {
+            Some(node) if node != self.node_id => ServerNodeStore::new(&self.pool)
+                .live_endpoint(&node, self.node_lease_ttl_secs)
+                .await
+                .ok()
+                .flatten(),
+            // No replica holds it, or the row says here but this replica's
+            // own router has no route: the executor is gone.
+            _ => None,
+        };
+        let client: Arc<dyn crate::executor_routing::ExecutorPullClient> = match endpoint {
+            Some(endpoint) => Arc::new(ForwardingPullClient {
+                client: self.client.clone(),
+                endpoint,
+                session_id: session_id.to_string(),
+                org_id: route.org_id.clone(),
+            }),
+            None => Arc::new(UnreachablePullClient {
+                executor_id: route.executor_id.clone(),
+            }),
+        };
+        Some(crate::executor_routing::ExecutorRoute::Executor {
+            executor_id: route.executor_id,
+            executor_session_id: route.executor_session_id,
+            client,
+        })
+    }
+
+    /// Record every route `router` makes, in order, as its session's route
+    /// row (written by one task, so a session's changes land in the order the
+    /// router made them).
+    pub fn record_routes(
+        self: &Arc<Self>,
+        router: &crate::executor_routing::StaticExecutorRouter,
+    ) -> bool {
+        let (tx, mut rx) =
+            mpsc::unbounded_channel::<(String, Option<crate::executor_routing::RouteRow>)>();
+        let installed = router.observe_route_rows(Arc::new(move |session_id, row| {
+            let _ = tx.send((session_id.to_string(), row.cloned()));
+        }));
+        if !installed {
+            return false;
+        }
+        let store = ah_local_db::ExecutorSessionRouteStore::new(&self.pool);
+        tokio::spawn(async move {
+            while let Some((session_id, row)) = rx.recv().await {
+                let outcome = match row {
+                    Some(row) => {
+                        store
+                            .upsert(&ah_local_db::ExecutorSessionRoute {
+                                session_id: session_id.clone(),
+                                org_id: row.org_id,
+                                executor_id: row.executor_id,
+                                executor_session_id: row.executor_session_id,
+                            })
+                            .await
+                    }
+                    None => store.delete(&session_id).await.map(|_| ()),
+                };
+                if let Err(error) = outcome {
+                    warn!(session_id, %error, "recording a session's executor route failed");
+                }
+            }
+        });
+        true
+    }
+}
+
+/// A hub replica's executor router (FHA-M9 G2): its own routes first, then a
+/// peer's, from the route rows. Registrations and drops go to its own router,
+/// which records them as rows ([`ReplicaPeers::record_routes`]).
+pub struct ReplicaExecutorRouter {
+    local: Arc<crate::executor_routing::StaticExecutorRouter>,
+    peers: Arc<ReplicaPeers>,
+}
+
+impl ReplicaExecutorRouter {
+    pub fn new(
+        local: Arc<crate::executor_routing::StaticExecutorRouter>,
+        peers: Arc<ReplicaPeers>,
+    ) -> Self {
+        Self { local, peers }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::executor_routing::ExecutorSessionRouter for ReplicaExecutorRouter {
+    async fn route_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::executor_routing::ExecutorRoute> {
+        if let Some(route) = self.local.route_session(session_id).await {
+            return Some(route);
+        }
+        self.peers.remote_executor_route(session_id, None).await
+    }
+
+    async fn route_session_for_tenant(
+        &self,
+        tenant: &ah_local_db::TenantContext,
+        session_id: &str,
+    ) -> Option<crate::executor_routing::ExecutorRoute> {
+        if let Some(route) = self.local.route_session_for_tenant(tenant, session_id).await {
+            return Some(route);
+        }
+        self.peers
+            .remote_executor_route(session_id, Some(tenant.org_id().as_str()))
+            .await
+    }
+
+    async fn register_executor_route(
+        &self,
+        session_id: &str,
+        executor_id: &str,
+        client: Arc<dyn crate::executor_routing::ExecutorPullClient>,
+    ) {
+        self.local.register_executor_route(session_id, executor_id, client).await;
+    }
+
+    async fn register_executor_route_alias(
+        &self,
+        route_session_id: &str,
+        executor_session_id: &str,
+        executor_id: &str,
+        client: Arc<dyn crate::executor_routing::ExecutorPullClient>,
+    ) {
+        self.local
+            .register_executor_route_alias(
+                route_session_id,
+                executor_session_id,
+                executor_id,
+                client,
+            )
+            .await;
+    }
+
+    async fn register_executor_route_alias_with_tenant(
+        &self,
+        route_session_id: &str,
+        executor_session_id: &str,
+        executor_id: &str,
+        org_id: &str,
+        client: Arc<dyn crate::executor_routing::ExecutorPullClient>,
+    ) {
+        self.local
+            .register_executor_route_alias_with_tenant(
+                route_session_id,
+                executor_session_id,
+                executor_id,
+                org_id,
+                client,
+            )
+            .await;
+    }
+
+    async fn forget_session_route(&self, session_id: &str) {
+        self.local.forget_session_route(session_id).await;
+    }
+
+    fn observe_executor_routes(
+        &self,
+        observer: crate::executor_routing::ExecutorRouteObserver,
+    ) -> bool {
+        self.local.observe_executor_routes(observer)
+    }
+
+    async fn forget_session_route_if_executor_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+    ) -> bool {
+        self.local
+            .forget_session_route_if_executor_matches(session_id, expected_executor_id)
+            .await
+    }
+
+    async fn forget_session_route_if_executor_binding_matches(
+        &self,
+        session_id: &str,
+        expected_executor_id: &str,
+        expected_executor_session_id: &str,
+    ) -> bool {
+        self.local
+            .forget_session_route_if_executor_binding_matches(
+                session_id,
+                expected_executor_id,
+                expected_executor_session_id,
+            )
+            .await
+    }
+
+    async fn route_tenant_id(&self, id: &str) -> Option<String> {
+        if let Some(org) = self.local.route_tenant_id(id).await {
+            return Some(org);
+        }
+        ah_local_db::ExecutorSessionRouteStore::new(&self.peers.pool)
+            .get(id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|route| route.org_id)
+    }
+
+    async fn bind_route_tenant(&self, id: &str, org_id: &str) {
+        self.local.bind_route_tenant(id, org_id).await;
+    }
+}
+
+/// A peer's pull RPC for a session this replica routes to an executor it
+/// holds. Served only when the route's organization is the forwarded one,
+/// exactly (a route registered without a tenant matches only a forward
+/// without one), and only on this replica's own routes, never forwarded on.
+async fn serve_forwarded_pull(
+    axum::Extension(LocalExecutorRouter(router)): axum::Extension<LocalExecutorRouter>,
+    Json(forwarded): Json<ForwardedPull>,
+) -> Json<PullOutcome> {
+    use crate::executor_routing::{ExecutorRoute, ExecutorSessionRouter as _, PullClientError};
+    let Some(router) = router else {
+        return Json(PullOutcome::NotHere);
+    };
+    let route_org = router.route_tenant_id(&forwarded.session_id).await;
+    let route = router.route_session(&forwarded.session_id).await;
+    let Some(ExecutorRoute::Executor { client, .. }) = route else {
+        return Json(PullOutcome::NotHere);
+    };
+    if route_org != forwarded.org_id {
+        warn!(
+            component = "executor-forward",
+            session_id = %forwarded.session_id,
+            "a forwarded pull names another organization than the route's; refused"
+        );
+        return Json(PullOutcome::Refused);
+    }
+    Json(match client.call(forwarded.request).await {
+        Ok(response) => PullOutcome::Response { response },
+        Err(PullClientError::Responder { code, message }) => {
+            PullOutcome::Responder { code, message }
+        }
+        Err(error) => PullOutcome::Transport {
+            message: error.to_string(),
+        },
+    })
 }

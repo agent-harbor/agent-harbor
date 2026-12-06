@@ -52,6 +52,7 @@ pub mod executor_epoch;
 pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
+pub mod executor_session_routes;
 pub mod executor_team_authorizations;
 pub mod extension_owner_grants;
 pub mod fork_sessions;
@@ -700,6 +701,7 @@ pub use shards::{
 /// identity in it (Durable-HA M14's selector, pulled forward by FHA-M8).
 pub use coordination_mode::{CoordinationMode, ReplicaIdentity, ReplicaIdentityError};
 pub use daemon_channels::{DaemonChannelOwner, DaemonChannelStore};
+pub use executor_session_routes::{ExecutorSessionRoute, ExecutorSessionRouteStore};
 
 /// Database leases with fencing terms for the jobs one hub replica runs at a
 /// time (FHA-M8 G5, FHA-AREQ8) and Durable-HA M17's single inventory worker
