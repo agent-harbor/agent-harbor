@@ -632,6 +632,16 @@ async fn test_claude_artifact_detection() {
     assert!(!artifacts.is_empty(), "an explicit artifact request must produce an artifact");
     let artifact = &artifacts[0];
     assert!(matches!(artifact.artifact_type, ArtifactType::Code { .. }));
+
+    claude.open_artifact(&page, &artifact.id).await?;
+    assert!(page.locator(ARTIFACT_PANEL).is_visible().await?, "the panel shows the artifact");
+
+    let missing = claude.open_artifact(&page, "no-such-artifact").await;
+    assert!(matches!(missing, Err(ChatError::ElementNotFound { .. })), "got {missing:?}");
+
+    // A Python artifact has no preview to run
+    let run = claude.run_artifact(&page, &artifact.id).await;
+    assert!(matches!(run, Err(ChatError::InvalidParameter(_))), "got {run:?}");
 }
 ```
 
@@ -640,6 +650,8 @@ async fn test_claude_artifact_detection() {
 - [ ] Detects artifact creation
 - [ ] Extracts artifact type
 - [ ] Extracts artifact content
+- [ ] Opens a listed artifact in the side panel
+- [ ] Refuses an unknown artifact id and running an artifact with no preview
 
 ---
 
@@ -671,6 +683,17 @@ async fn test_claude_artifact_streaming() {
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactStart { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactDelta { .. })));
     assert!(events.iter().any(|e| matches!(e, ChatStreamEvent::ArtifactEnd { .. })));
+
+    // The HTML artifact has a preview: running it shows the button
+    let claude = adapter.as_claude_service();
+    let artifacts = claude.list_artifacts(&page).await?;
+    let html = artifacts
+        .iter()
+        .find(|a| matches!(a.artifact_type, ArtifactType::Html))
+        .expect("the HTML artifact is listed");
+    claude.run_artifact(&page, &html.id).await?;
+    let preview = page.locator(ARTIFACT_CONTENT).text_content().await?;
+    assert!(preview.contains("Click me"), "the preview runs the page, got {preview:?}");
 }
 ```
 
@@ -679,6 +702,7 @@ async fn test_claude_artifact_streaming() {
 - [ ] Yields ArtifactStart event
 - [ ] Yields ArtifactDelta events
 - [ ] Yields ArtifactEnd event
+- [ ] Runs the HTML artifact's preview
 
 ---
 
@@ -768,6 +792,39 @@ async fn test_claude_export_chat() {
 - [ ] Exports the requested chat only, in each `ExportFormat`
 - [ ] Never opens the account data-export settings
 
+---
+
+### M-Claude-12: MCP Status (Pro/Max)
+
+**Goal**: Read the account's connectors and their connection state.
+
+**Dependencies**: M-Claude-0, Pro/Max subscription
+
+**Test**: `test_claude_mcp_status`
+
+```rust
+#[tokio::test]
+#[ignore = "Requires Pro/Max subscription"]
+async fn test_claude_mcp_status() {
+    let adapter = ClaudeAdapter::new();
+    let page = launch_authenticated("claude-main").await?;
+
+    let claude = adapter.as_claude_service();
+
+    // The test account has a custom connector named `ah-test-connector`
+    let servers = claude.mcp_status(&page).await?;
+    assert!(
+        servers.iter().any(|s| s.name == "ah-test-connector"),
+        "the test account's connector is listed, got {servers:?}"
+    );
+}
+```
+
+**Acceptance Criteria**:
+
+- [ ] Lists each connector of the account with its connection state
+- [ ] Returns `FeatureNotSupported(McpIntegration)` for an account without connectors
+
 ## Claude-Specific Interface
 
 `ClaudeAdapter` implements `ClaudeService`
@@ -814,7 +871,9 @@ M-Claude-0 (Login Verification)
     │
     ├──► M-Claude-10 (Projects)
     │
-    └──► M-Claude-11 (Chat Export)
+    ├──► M-Claude-11 (Chat Export)
+    │
+    └──► M-Claude-12 (MCP Status)
 ```
 
 ## References
