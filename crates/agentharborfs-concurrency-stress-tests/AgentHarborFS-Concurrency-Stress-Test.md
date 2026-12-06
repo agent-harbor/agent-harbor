@@ -252,6 +252,12 @@ operations that respects real time (an operation that completed before another w
 invoked comes first) gives every operation the result it returned under that operation's
 sequential contract. Operations whose intervals overlap may take effect in either order.
 
+A worker writes each invocation to a log the orchestrator owns before it makes the call,
+so a worker that is killed leaves its last invocation behind. An operation with no
+recorded completion is pending: the checker admits orders where it takes effect at some
+point after its invocation and orders where it never does, and it has no result to
+explain. Later observations decide between them.
+
 The atomic units are single calls: `rename`, `link`, `symlink`, `unlink`, `mkdir`,
 `rmdir`, `truncate`, `chmod`, and `open` with `O_CREAT | O_EXCL`. A `write` is not
 assumed atomic with respect to a concurrent `read` of the same range. A `read` whose
