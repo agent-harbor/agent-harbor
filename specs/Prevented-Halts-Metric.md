@@ -213,9 +213,13 @@ Serves: [PHM-AREQ2](#phm-areq2).
 A leaf is identified by a stable key, `<source>.<cause>`, and has one name.
 The names below are the text the TUI, the WebUI, the analytics views and the
 developer tool show. They are defined once, in one table in code next to
-`PreventedHaltsDerivation`, and every surface reads them from there (a UI that
-cannot link Rust receives them over the API with the counts). The popup writes
-a line as `<count> × <name>`.
+`PreventedHaltsDerivation`, and every surface reads them from there. A UI that
+cannot link Rust reads them from `GET /api/v1/analytics/prevented-halt-leaves`
+([REST-Service/API.md § Prevented-Halt Leaf Names](REST-Service/API.md#prevented-halt-leaf-names)),
+which the server generates from that table: every leaf's key, name and group,
+and every group's name and note. The published level stays keys and counts
+([Publication of the leaves](#publication-of-the-leaves)); the UI joins it to
+the table by key. The popup writes a line as `<count> × <name>`.
 
 | Leaf key                  | Name                                         | Counted event (row of [Counted Events](#counted-events))                                   |
 | ------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -254,9 +258,12 @@ Rules:
   count in exactly one leaf.
 - **Groups.** The popup heads leaves of one source with the source's name only
   when two or more of that source's leaves are non-zero: `proxy` "LLM provider",
-  `loop` "Work loop", `manager` "Manager", `stall` "Stuck commands". Under
-  "Stuck commands" one line says what Agent Harbor did: it told the agent what
-  the command was stuck on, and the agent got going again.
+  `loop` "Work loop", `manager` "Manager", `stall` "Stuck commands". The
+  "Stuck commands" note shows whenever at least one `stall.*` leaf is
+  non-zero: under the "Stuck commands" heading when two or more are, otherwise
+  right under the one stall row, which has no heading to carry it. The note
+  says what Agent Harbor did: it told the agent what the command was stuck on,
+  and the agent got going again.
 
 ### Publication of the leaves
 

@@ -1531,8 +1531,10 @@ heading when two or more are, and otherwise right under the one stall row,
 which has no heading to carry it. A session with no prevented halts shows one
 row, `Nothing has been needed yet`. The last row, `Open analytics`, opens the
 Session Analytics session view (also on `Enter`). The popup holds no counting rule and no names of its own: the
-names arrive with the counts or from the one table in code. The WebUI shows the
-same rows in its shared popup, anchored to the halts chip.
+names come from the one table in code, which the WebUI reads from
+`GET /api/v1/analytics/prevented-halt-leaves`
+([REST-Service/API.md § Prevented-Halt Leaf Names](REST-Service/API.md#prevented-halt-leaf-names)).
+The WebUI shows the same rows in its shared popup, anchored to the halts chip.
 
 ### The version popup in the attach viewer
 
