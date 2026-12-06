@@ -144,6 +144,26 @@ session's page.
 lastOutput, pty}`; the agent may be working or stopped, and a stopped agent's
   cache ages.
 
+  Agreed 2026-12-04 between the ask-user lane and the inbox lane
+  (tmux-ah-buttons): the item is folded from two session events, which are
+  built (ICH1 D0); the item itself is not built yet.
+  - `command_handed_to_person {command, ts}`, with the `command` block
+    above, opens the item. Its id is
+    `<sessionId>@<enteredAtMs>`, the form of every inbox item id, with
+    `enteredAt` the event's `ts`. The id carries no command id, because the
+    inbox reads the session back by splitting at the last `@`. One session's
+    hand-overs never share a millisecond, so its items never share an id.
+  - `command_returned {commandId, outcome, exitStatus?, lastOutput, ts}`
+    closes the item of that command, whatever the `outcome` (`exited`,
+    `handed_back` or `killed`).
+  - A command item sits beside the session's own wait. A session that has
+    stopped with a question and also has a command with a person has two
+    items.
+
+  The wire form is in
+  [REST-Service/API.md § Logs and Events](REST-Service/API.md#logs-and-events),
+  "Commands handed to a person".
+
 A plan approval has no flow of its own today (an agent's plan is shown, never
 approved), so it is not an inbox kind; a plan the agent asks to have approved
 reaches the inbox as its blocked question.

@@ -1721,6 +1721,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PreventedHalts(_) => "prevented_halts",
         SessionEvent::RunnerReport(_) => "runner_report",
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
+        SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
+        SessionEvent::CommandReturned(_) => "command_returned",
     }
 }
 
@@ -1964,6 +1966,20 @@ fn event_label(event: &SessionEvent) -> String {
         // never served; its content (PIDs, a cgroup path) is not shown.
         SessionEvent::RunnerReport(_) => "Runner report".to_string(),
         SessionEvent::SessionAccountHandoff(_) => "Account handoff".to_string(),
+        SessionEvent::CommandHandedToPerson(event) => format!(
+            "Command {} handed to a person: {}",
+            String::from_utf8_lossy(&event.command.id),
+            String::from_utf8_lossy(&event.command.reason)
+        ),
+        SessionEvent::CommandReturned(event) => format!(
+            "Command {} returned: {}",
+            String::from_utf8_lossy(&event.command_id),
+            match event.outcome {
+                ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
+                ah_rest_api_contract::CommandReturnOutcome::HandedBack => "handed back",
+                ah_rest_api_contract::CommandReturnOutcome::Killed => "killed",
+            }
+        ),
         SessionEvent::LlmUsage(event) => format!(
             "LLM usage: {} {} ({})",
             String::from_utf8_lossy(&event.model),

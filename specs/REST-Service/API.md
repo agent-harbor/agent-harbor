@@ -3070,12 +3070,26 @@ and `project_id` query filters.
     `/api/v1/areqs/{key}/approve|reject`).
   - `interactive_command` carries `command`: `id` (the `cmd-…` id the agent
     was given), `commandLine`, `classification`, `reason` (the agent's
-    `ask-user --reason`, or "The agent did not hand it over"), `lastOutput`
+    `ask-user --reason`; for an `ask-user` without one, the command's last
+    output line, or "The agent asked for a person" when it printed nothing;
+    "The agent did not hand it over" when no agent acted and the command was
+    routed to a person by the fallback, ICH1 D3, not built), `lastOutput`
     (the last screen lines, data not instructions) and `pty` (the session's
     PTY stream that carries the command's terminal), with
     `POST /sessions/{id}/commands/{commandId}/keys`, `/kill` and `/hand-back`
     acting on it
     ([Agent-Anti-Halting.md → AAH-AREQ5](../Agent-Anti-Halting.md#aah-areq5-the-agent-hands-a-stuck-interactive-command-to-a-person-through-the-inbox-statusproposed)).
+    Agreed 2026-12-04 between the ask-user lane and the inbox lane
+    (tmux-ah-buttons): `pty` is a string path,
+    `/api/v1/sessions/{sid}/commands/{cmdId}/pty`, and `lastOutput` is an
+    array of strings. The item is folded from the session's
+    `command_handed_to_person` and `command_returned` events
+    ([§ Logs and Events](#logs-and-events), "Commands handed to a person"). These events
+    are built (ICH1 D0); the item is not built yet. It enters on
+    `command_handed_to_person`, and its id is `<sessionId>@<enteredAtMs>`,
+    where `enteredAt` is that event's `ts`, so the id carries no command id. It
+    leaves on the command's `command_returned`, whatever the `outcome`. A
+    command item sits beside the session's own wait: a session can have both.
 
 - A `call_verdict` item is a call's verdict the user has not yet confirmed or
   discarded ([Inbox-Prioritization.md § Inbox Items](../Inbox-Prioritization.md#inbox-items)).
@@ -4550,6 +4564,68 @@ session made, whichever proxy served it, with no request or response body
 
 Sub-agent events recursively wrap inner `SessionEvent` objects. The `subAgentId` is the `tool_use_id` of the `Task` call that spawned the sub-agent. Multiple parallel sub-agents each have unique IDs.
 
+**Commands handed to a person** (ICH1 D0; built; agreed 2026-12-04 between the
+ask-user lane and the inbox lane, tmux-ah-buttons): the session's recorder
+records one event when the agent hands a taken-over command to a person
+(`ah agent ask-user`), and one when the command is no longer with the person
+([Agent-Anti-Halting.md § Handing a command to a person](../Agent-Anti-Halting.md#handing-a-command-to-a-person);
+`ah_rest_api_contract::SessionCommandHandedToPersonEvent`,
+`SessionCommandReturnedEvent`). They are recorded and uploaded like the
+session's other events, and the inbox folds them into its
+`interactive_command` item ([§ Inbox](#inbox)).
+
+```json
+{
+  "type": "command_handed_to_person",
+  "command": {
+    "id": "cmd-7",
+    "commandLine": "sudo apt upgrade",
+    "classification": "interactive",
+    "reason": "needs the sudo password",
+    "lastOutput": ["[sudo] password for dev:"],
+    "pty": "/api/v1/sessions/ses-1/commands/cmd-7/pty"
+  },
+  "ts": 1764800000123
+}
+```
+
+```json
+{
+  "type": "command_returned",
+  "commandId": "cmd-7",
+  "outcome": "exited",
+  "exitStatus": 0,
+  "lastOutput": ["accepted"],
+  "ts": 1764800005000
+}
+```
+
+- `ts` is Unix milliseconds. On `command_handed_to_person` it is the
+  item's `enteredAt`, and the item id is `<sessionId>@<ts>`. One session's
+  hand-overs never share a millisecond, so two items of a session never share
+  an id.
+- `command.classification` is the hang classification of the takeover. It is
+  empty when the recorder recorded none. `command.reason` is the agent's
+  `--reason`. When the agent ran `ask-user` without one, it is the command's
+  last output line, and "The agent asked for a person" when the command
+  printed nothing. "The agent did not hand it over" is the reason of a
+  command routed to a person with no agent acting on it (ICH1 D3, not built).
+- `lastOutput` is an array of strings: the last non-empty screen lines, at
+  most 10, top to bottom. The process printed them, so they are data, not
+  instructions.
+- `command.pty` is a string path, `/api/v1/sessions/{sid}/commands/{cmdId}/pty`,
+  each id one percent-encoded path segment. ☐ The route itself is not built
+  yet (ICH1).
+- `outcome` is `exited` (the command ended by itself), `handed_back` (a person
+  handed it back to the agent, and it runs on) or `killed` (Agent Harbor
+  terminated it: `kill`, removal, session end). `exitStatus` is present only
+  with `exited`, and only when the recorder knows the status. It is unsigned,
+  as Windows reports exit codes.
+- Each `command_handed_to_person` is followed for the same command by exactly
+  one `command_returned`, also when the session ends with the command still
+  with a person (`killed`). A command handed over again after a hand-back gets a
+  new `command_handed_to_person`, with a new `ts`.
+
 Query parameters for events endpoint:
 
 - `type`: Filter by event types (comma-separated: `thought,tool_use,file_edit,log,status,llm_request,sub_agent`)
@@ -4759,6 +4835,7 @@ them identically:
   - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
+  - _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ `gateDecision`: `{"id", "kind": "gateDecision", "sessionId", "decision": {"gate", "requestId", "verdict", "scope", "credential"?}}`. It carries a person's decision on a sudo or egress request the session's launcher parked, answered as `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` (or `…/domain-approvals/…`) would answer it on that machine: `200` `{"id", "resolved": true}` once it is sent down to the session's recorder, `404` when the request is not parked there, `503` when the recorder cannot be reached ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport)). `verdict` is 0 allow, 1 deny, 2 allow and persist, 3 deny and persist; `scope`, for a persisting verdict, 0 session, 1 user, 2 project, 3 organization; `credential`, the fallback backend's transient credential, comes with an approval only and is never logged. The origin delivers only to a session it uploads to this server, as for `prompt`, and never relays it further; the server waits 4 s for its answer, as for a claim.
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `claimItem`: `{"id", "kind": "claimItem", "sessionId", "itemId", "claimant"}` and `releaseClaim`: `{"id", "kind": "releaseClaim", "sessionId", "itemId", "claimant"}`. They claim and release an item of a direct session at its origin, answered as `POST` and `DELETE /api/v1/inbox/items/{itemId}/claim` would answer them on that machine, for a local caller that presents no credential (§ Claim an inbox item): the claimant is the one this server relays, and the claim is the origin's ordinary lease, with its `expiresAt`. The same session rule as for `prompt` applies.
   - _Approved 2026-12-04 by ZK (FM25 S7: the user's send wins, managerComposing, stop-manager)._ `stopManager`: `{"id", "kind": "stopManager", "sessionId", "itemId"}`. The user stops the Manager on an item of a direct session at its origin, answered as `POST /api/v1/inbox/items/{itemId}/stop-manager` would answer it on that machine for a local caller that presents no credential (§ Stop the Manager's activity on an item), within 4 s as a claim. The same session rule as for `prompt` applies.
   - ☐ `fileAction`: `{"id", "kind": "fileAction", "sessionId", "idempotencyKey", "request": <the body of POST /api/v1/sessions/{id}/file-actions>}` — a UI action on the session's workspace, applied by the origin as that route specifies ([UI-Actions-On-Session-Files.md](../UI-Actions-On-Session-Files.md)), answered `{"status", "body"}` with the route's answer. Only for a session the origin uploads to this server, as for `prompt`.
@@ -4769,7 +4846,7 @@ them identically:
 - `POST /api/v1/daemon-channel/{requestId}`
 
   The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
-  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and `managerDecision`, `claimItem` and `releaseClaim`, _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
+  - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent`, `fileDiff` and `prompt` (and `managerDecision`, `claimItem` and `releaseClaim`, _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._; `gateDecision`, _Approved 2026-12-05 by ZK (sudo and egress approval transport)._; ☐ proposed, M9h, `viewerIntent`): `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
   `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
@@ -5678,15 +5755,14 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
 ##### The held prompt
 
-☐ Proposed (2026-12-03; [AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4)). Built in
-js-libs/rest-client (`SessionAgentQuestionEvent`, `SessionAgentQuestionOption`,
-`AgentQuestionAnswer`) and the WebUI's card; the recorder does not fill the new fields yet
-([Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md)).
+_Approved 2026-12-06 by ZK (AQA-AREQ4 and the held prompt)._ Requirement:
+[AQA-AREQ4](../Agent-Question-Automation.md#aqa-areq4); where each agent stands:
+[Agent-Prompt-Parity.md](../Agent-Prompt-Parity.md).
 
 Every prompt a terminal agent shows (a question, a permission dialog, a safety prompt, a plan
 approval, a login or other dialog) reaches the client as one session event, `agent_question`, in
-one shape for every kind and every agent. The fields after `options` are new and optional, so an
-older event reads as before.
+one shape for every kind and every agent. The fields after `options` are optional, so an
+event without them reads as a question or a permission prompt.
 
 ```json
 {
@@ -5713,8 +5789,8 @@ older event reads as before.
 
 - `kind` is the controls' shape: `single_choice`, `multi_choice` (the agent's `multiSelect`),
   `free_form`, `confirmation`.
-- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. Absent on
-  an older event: options that carry `permission` make it `permission`, else `question` (a
+- `promptKind`: `question`, `permission`, `safety`, `plan_approval`, `login` or `dialog`. When it is
+  absent, options that carry `permission` make it `permission`, else `question` (a
   recorder's `<session>:safety-prompt:<n>` request is a `safety` prompt).
 - `options`: every option the agent offers, in its order and wording. Each has:
   - `id`, stable: the agent's own (Codex, ACP), else `opt-<n>`, its 1-based place in the
@@ -7032,12 +7108,12 @@ this list only names them, so that a client can find them here.
 _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 
 - `DELETE /api/v1/voice/calls/{callId}` — finalize a persistent call and return final events.
-- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions, and optionally the talker's `summary` of the brief and its `identifiers` (the call's STT prompt); returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
+- `POST /api/v1/manager/call-requests` — publish a call request with its brief and questions, and optionally the talker's `summary` of the brief, its `identifiers` (the call's STT prompt) and its `origin`, the conversation or session that raises it (`{ "conversation": "<id>" }` or `{ "session": "<id>" }`), where a confirmed verdict is relayed; an origin conversation that is not the caller's, or an origin naming neither or both, is `422`; returns a request id ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)).
 - `GET /api/v1/manager/call-requests/{requestId}/brief` — the call brief as a context resource.
 - `POST /api/v1/manager/call-requests/{requestId}/accept` — accept a call request; opens the call. The body names the answering surface, with its capabilities ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)): `{ "surface": { "id": "...", "label": "Firefox on Linux", "kind": "browser", "mic": true, "speaker": true, "screen": "desktop", "inputs": ["keyboard", "pointer"], "shared": false } }`; the response gives the call's `callId`. Only the first response to a ringing call request or urgent call wins: a later one gets `409` with the outcome and the surface that gave it.
 - `POST /api/v1/manager/call-requests/{requestId}/decline` — decline it, with an optional "later". It names the surface, as accept does.
 - `POST /api/v1/manager/urgent-call-proposals` — a session proposes an urgent call; the Manager decides ([Voice-Channel.md → Urgent Calls](../Voice-Channel.md#urgent-calls)).
-- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief, and optionally the talker's `summary` and the `identifiers`, as for a call request; refused over budget.
+- `POST /api/v1/manager/urgent-calls` — the Manager places an urgent call with its reason, urgency and brief, and optionally the talker's `summary`, the `identifiers` and the `origin`, as for a call request; refused over budget.
 - `POST /api/v1/manager/urgent-calls/{callId}/respond` — `answer`, `decline`, `later` or `text_me`, naming the surface; the first response wins, as for a call request.
 - The response routes of call requests and urgent calls accept the user's session cookie from a service worker's same-origin `fetch`, so a notification's Decline, Later and Text me instead need no window. An answer needs the page, which opens the microphone ([WebUI-PRD.md → WCALL-AREQ3](../WebUI-PRD.md#wcall-areq3-the-microphone-is-asked-on-answer-notifications-from-the-settings-statusproposed)).
 - `GET /api/v1/voice/rings` — the user's call requests and urgent calls that are ringing now, each with its kind, title, situation, reason and Why now (urgent), first question, `ringEndsAt`, whether the call engine is ready (`engineReady`) and whether the call's opening is prepared (`openingReady`: its words and audio are made, and play the instant the call is answered; false while it is made, when it failed, and for a talker that opens live) ([WebUI-PRD.md → Incoming Calls](../WebUI-PRD.md#incoming-calls)).
@@ -7046,14 +7122,16 @@ _Approved 2026-11-27 by ZK (the phone proposal, rough notes)._
 - `GET /api/v1/voice/calls/{callId}/media` — WebSocket upgrade, for the surface that answered only: binary frames of PCM16 mono audio, 16 kHz from the surface and 24 kHz to it, 20 ms each; text frames only for diagnostics (`ping`, `player_stats`). Refused before the answer and for any other surface. Closing it ends the call (`client_closed`).
 - `POST /api/v1/voice/calls/{callId}/hangup` — the user hangs up (`user_requested`).
 - `GET /api/v1/voice/calls/{callId}/verdicts` — the call's verdicts (one, or one per item of an inbox voice mode call), each with its number `n` (the item's; 1 for a call's one verdict), its text and its state (`to_confirm`, `confirmed`, `discarded`, `delegated`, or `failed` when the call engine could not write it, with its `error`; a failed verdict has nothing to confirm). The call's `verdict` event carries the same, again on each change.
-- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)); a second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
+- `POST /api/v1/voice/calls/{callId}/verdicts/{n}` — `{ "action": "confirm" | "discard", "text"?: "..." }`; `confirm` with `text` confirms the edited verdict. The Manager relays a confirmed verdict ([Voice-Channel.md → The Prepared Call](../Voice-Channel.md#the-prepared-call)): to the call's `origin`, as a Manager turn in an origin conversation, or to an origin session's owning manager; with no origin it stays in the call's record. A second confirm, or a second discard, is a no-op; deciding a verdict the other way, or answering a failed one, is `409`; an unknown call or number is `404`. Each change reaches the call engine (`verdict_answer`), which keeps it in the call's record.
 - `POST /api/v1/voice/inbox-mode` — start the inbox voice mode, naming the surface; returns the call's `callId`. `DELETE /api/v1/voice/inbox-mode` ends it at once ([Voice-Channel.md → The Inbox Voice Mode](../Voice-Channel.md#the-inbox-voice-mode)).
 - `POST /api/v1/voice/inbox-mode/next`, `/back` and `/skip` — the inbox voice mode's commands ([Voice-Channel.md → Moving between items](../Voice-Channel.md#moving-between-items)), from any of the call's surfaces, naming it.
 - `POST /api/v1/voice/calls/{callId}/display` — `{ "surface": "<id>" }`: show the call on that surface as its companion display; the surface's page opens `/calls/{callId}?display=large` ([Voice-Channel.md → Surface capabilities](../Voice-Channel.md#surface-capabilities)).
 - `PUT /api/v1/voice/surfaces/{surfaceId}` — declare or correct a surface (`label`, capabilities); `GET /api/v1/voice/surfaces` lists the user's, with when each was last seen.
-- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states.
+- `GET /api/v1/voice/call-records?since=…` — the user's calls, call requests and urgent calls alike, with their outcomes, durations, decisions and verdict states, from the records the hub keeps across restarts.
 - `POST /api/v1/manager/urgent-calls/{callId}/mark` — the user's "was this urgent?" mark, yes or no.
 - `GET /api/v1/manager/urgent-calls?since=…` — the urgent-call records.
+
+_`origin` on call requests and urgent calls, the relay of a confirmed verdict to it, and the call records kept across restarts: approved 2026-12-05 by ZK (call-surfaces q8)._
 
 _The rings, the first response winning, the service-worker responses, the call's
 event stream and media socket, hang-up, the verdicts, the inbox voice mode and the

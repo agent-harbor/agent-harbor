@@ -27,7 +27,7 @@ use axum::{
     extract::{Path, State},
 };
 
-use crate::error::{ServerError, ServerResult};
+use crate::error::ServerResult;
 use crate::handlers::sessions::require_tenant_session_row;
 use crate::state::AppState;
 
@@ -57,11 +57,11 @@ pub async fn list_domain_approvals(
 /// A broker in this server's own process resolves at once. Otherwise the
 /// request is the session's launcher's (`specs/Sandboxing/Sudo-Broker.md`
 /// § Approval transport), and the decision goes down to its recorder
-/// ([`crate::gate_decisions::decide_here`]).
+/// ([`crate::gate_decisions::decide`]), relayed to the session's daemon from
+/// a hub.
 ///
 /// - `404` when the request is not parked (unknown, decided, or the session
 ///   ended).
-/// - `501` on a hub, for a session a daemon runs (the relay is not built).
 /// - `503` when the session's recorder cannot be reached.
 /// - `200` with `resolved: true` when the decision was handed on.
 ///
@@ -81,20 +81,11 @@ pub async fn resolve_domain_approval(
             resolved: true,
         }));
     }
-    // A broker in the session's launcher: the decision goes down to it from
-    // the server that runs the session. The hub's relay to the session's
-    // daemon is not built yet.
-    if crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id)
-        .await?
-        .is_some()
-    {
-        return Err(ServerError::NotImplemented(format!(
-            "deciding session {session_id}'s request on this hub: the relay to the session's \
-             daemon is not built yet; decide it on the daemon's own server"
-        )));
-    }
-    crate::gate_decisions::decide_here(
+    // A broker in the session's launcher: the decision goes down to it, from
+    // the server that runs the session or relayed there from a hub.
+    crate::gate_decisions::decide(
         &state,
+        &tenant_ctx,
         &session_id,
         ah_rest_api_contract::InboxSecurityGate::Egress,
         request_id,
