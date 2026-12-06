@@ -3,18 +3,14 @@ source: crates/ah-tui/tests/agent_activity/fork_tooltip.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  fork-tooltip-end                                               ║
+║ Agent Activity  fork-tooltip-end  · Default                                    ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Analyzing step 6 of the fix                                            │   ║
-║   ╰─────────────────────Click here to fork─────────────────────────────────╯   ║
-║     ╭───────────────╮                              ╭─────┬───┬───┬───────╮     ║
-║   ╭─┤ RUNNING cargo ├──────────────────────────────┤ ■   │ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰───────────────╯                              ╰─────┴───┴───┴───────╯ │   ║
-║   │ $ cargo test                                                           │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                ║
+║   THOUGHT Analyzing step 5 of the fix                                          ║
+║                                                                                ║
+║   THOUGHT Analyzing step 6 of the fix                                          ║
+║                         Click here to fork                                     ║
+║   RUNNING cargo $ cargo test                                         ■ 00:00   ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
@@ -23,8 +19,12 @@ expression: snapshot
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

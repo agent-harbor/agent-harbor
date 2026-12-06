@@ -3,18 +3,18 @@ source: crates/ah-tui/tests/agent_activity/hero_card.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  hero-thinking                                                                      ║
+║ Agent Activity  hero-thinking  · Default                                                           ║
 ║                                                                                                    ║
-║     ╭───────────╮                                                            ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                                            ╰───┴───┴───────╯ │   ║
-║   │ Explain the architecture                                                                   │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ Let me analyze the codebase structure to provide a comprehensive explanation of the arc... │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║   YOU WROTE Explain the architecture                                                               ║
+║                                                                                                    ║
+║   THOUGHT Let me analyze the codebase structure to provide a comprehensive explanation of the a…   ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║
@@ -30,5 +30,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -3,18 +3,14 @@ source: crates/ah-tui/tests/agent_activity/command_syntax.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  command-pipeline                                               ║
+║ Agent Activity  command-pipeline  · Default                                    ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭─────────────╮                                ╭─────┬───┬───┬───────╮     ║
-║   ╭─┤ RUNNING cat ├────────────────────────────────┤ ■   │ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰─────────────╯                                ╰─────┴───┴───┴───────╯ │   ║
-║   │ $ cat file.txt | grep pattern | wc -l                                  │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║   RUNNING cat $ cat file.txt | grep pattern | wc -l                  ■ 00:00   ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
@@ -23,8 +19,12 @@ expression: snapshot
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

@@ -207,6 +207,34 @@ pub struct Theme {
     /// [`TERMINAL_DIM`], which [`Theme::finish_frame`] turns into the default
     /// foreground with the dim attribute.
     pub terminal_palette: bool,
+
+    /// How the Agent Activity view draws its cards
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3): bands of background
+    /// colour (the default) or outlined boxes.
+    pub activity_card_style: ActivityCardStyle,
+}
+
+/// The Agent Activity view's card styles (AAT-AREQ3). Both show the same
+/// information; the style decides only the chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActivityCardStyle {
+    /// Cards are bands of background colour, separated by a row of the base
+    /// colour; no box-drawing character (AAT-AREQ1).
+    #[default]
+    Bands,
+    /// Each card is outlined by a rounded box on the base colour.
+    Outlined,
+}
+
+impl ActivityCardStyle {
+    /// The style a `[tui] activity-card-style` / `--card-style` value names.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "bands" => Some(Self::Bands),
+            "outlined" => Some(Self::Outlined),
+            _ => None,
+        }
+    }
 }
 
 /// The colour the `terminal` themes give their dim roles (`muted`,
@@ -341,6 +369,7 @@ impl Default for Theme {
 
             spinners,
             terminal_palette: false,
+            activity_card_style: ActivityCardStyle::Bands,
         }
     }
 }
@@ -400,6 +429,7 @@ impl Theme {
 
             spinners: default.spinners,
             terminal_palette: false,
+            activity_card_style: ActivityCardStyle::Bands,
         }
     }
 
@@ -487,7 +517,10 @@ impl Theme {
             error: Color::Red,
             border: TERMINAL_DIM,
             border_focused: Color::Blue,
-            dim_text: TERMINAL_DIM,
+            // Text the reader reads stays the default foreground on a light
+            // background, where the dim attribute is too faint; only the
+            // secondary labels (`muted`) and the chrome are dim there.
+            dim_text: if dark { TERMINAL_DIM } else { Color::Reset },
             dim_border: TERMINAL_DIM,
             dim_error: Color::Red,
             code_bg: Color::Reset,
@@ -525,6 +558,7 @@ impl Theme {
             logo_dot: "⬤",
             spinners: HashMap::new(),
             terminal_palette: true,
+            activity_card_style: ActivityCardStyle::Bands,
         };
         theme.spinners = Self::default().spinners;
         theme.with_role_spinners()
@@ -625,6 +659,14 @@ impl Theme {
             config.high_contrast.unwrap_or(false),
             BackgroundProbe::Query,
         )?;
+        if let Some(style) = config.activity_card_style.as_deref() {
+            theme.activity_card_style = ActivityCardStyle::from_name(style).ok_or_else(|| {
+                ThemeLoadError::InvalidColor {
+                    field: "activity-card-style".to_string(),
+                    details: format!("{style:?}: expected \"bands\" or \"outlined\""),
+                }
+            })?;
+        }
         theme.apply_terminal_quirks();
         Ok(theme)
     }

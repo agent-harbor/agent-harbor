@@ -320,6 +320,12 @@ pub fn apply_recorded_replay(
 ) {
     let clock = Arc::new(crate::clock::ManualClock::new());
     session.activity_mut().set_clock(clock.clone());
+    // The clock starts at the recording's first record, whose time of day
+    // the cards' times count from.
+    session.activity_mut().set_wall_anchor(
+        crate::clock::Clock::now(clock.as_ref()),
+        std::time::UNIX_EPOCH + Duration::from_nanos(replay.start_ts_ns),
+    );
     let mut at = replay.start_ts_ns;
     for (ts_ns, event) in &replay.events {
         if *ts_ns > at {
@@ -1009,6 +1015,12 @@ fn run_agent_activity_loop_sync(
     // index (`install_rpc_moment_index`), installed with the seek floor in
     // force: the initial one, raised by the follower's `BacklogFloor`s, so an
     // index that arrives late (`FollowerUpdate::MomentIndex`) keeps the floor.
+    // A card's header shows its event's time of day (AAT-AREQ1); a replay
+    // anchored its recording's own times already.
+    if !session.activity().has_wall_anchor() {
+        let now = session.activity().clock_now();
+        session.activity_mut().set_wall_anchor(now, std::time::SystemTime::now());
+    }
     let mut current_buffered_floor = earliest_buffered_byte;
     if let Some(index) = recording_moment_index.as_ref() {
         install_rpc_moment_index(

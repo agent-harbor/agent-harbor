@@ -9,22 +9,22 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║                                                                                ║
-║     ╭───────────╮                                        ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                        ╰───┴───┴───────╯ │   ║
-║   │ I've been working on this Rust project and I'm running into some is... │   ║
-║   │                                                                        │   ║
-║   │ The problem is that my futures are not being polled correctly, and ... │   ║
-║   │                                                                        │   ║
-║   │ Can you help me debug this async issue?                                │   ║
-║   │                                                                        │   ║
-║   │ Here's a code snippet:                                                 │   ║
-║   │                                                                        │   ║
-║   │ ```rust                                                                │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
+║   YOU WROTE I've been working on this Rust project and I'm running into …  ▸   ║
+║     … +15 lines                                                                ║
+║    ╭──────────╮                                                                ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
 ║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

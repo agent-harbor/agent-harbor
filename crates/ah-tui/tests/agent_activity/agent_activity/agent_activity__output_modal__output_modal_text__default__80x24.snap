@@ -3,21 +3,21 @@ source: crates/ah-tui/tests/agent_activity/output_modal.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  modal-text-snapshot                                            ║
+║ Agent Activity  modal-text-snapshot  · Default                                 ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║             OUTPUT───────────────────────────────────────────────┐             ║
 ║             Build Output                                         │             ║
 ║             Compiling ah-tui v0.1.0                              │             ║
-║     ╭───────   Finished dev [unoptimized + debuginfo] target(s) in───────╮     ║
-║   ╭─┤ THOUGH│                                                    │ --:-- ├─╮   ║
-║   │ ╰───────│                                                    │───────╯ │   ║
-║   │ test row│                                                    │         │   ║
-║   ╰─────────│                                                    │─────────╯   ║
+║   THOUGHT te   Finished dev [unoptimized + debuginfo] target(s) in             ║
 ║    ╭────────│                                                    │             ║
 ║  ╭─┤ New Tas│                                                    │──────────╮  ║
 ║  │ ╰────────│                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║

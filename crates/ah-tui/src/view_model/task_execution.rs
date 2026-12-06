@@ -2660,6 +2660,7 @@ fn is_bash_like_tool(tool_name: &str) -> bool {
         || lower == "execute"
         || lower == "terminal"
         || lower == "run_command"
+        || lower == "exec_command"
 }
 
 /// Extract the shell command line from a `tool_use` event's args, when the tool
@@ -2678,9 +2679,10 @@ pub(crate) fn command_from_tool_args(
     if !is_bash_like_tool(tool_name) {
         return None;
     }
-    tool_args
-        .get("command")
-        .and_then(|v| v.as_str())
+    // Codex's `exec_command` names it `cmd`.
+    ["command", "cmd"]
+        .iter()
+        .find_map(|key| tool_args.get(*key).and_then(|v| v.as_str()))
         .map(|s| s.to_string())
         .filter(|s| !s.is_empty())
 }

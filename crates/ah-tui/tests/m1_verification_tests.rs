@@ -5,19 +5,17 @@
 //!
 //! These tests verify the core card rendering infrastructure for the M1 milestone:
 //! - CardHeader renders a 3-line floating title box per mockup specification
-//! - ControlBox renders copy/expand/timestamp segments correctly
+//! - (The cards' control box is gone: AAT-AREQ1 draws cards as bands, see
+//!   `agent_activity_bands.rs`.)
 //! - Theme includes dim_border, dim_text, dim_error for forking display
 //!
 //! See `specs/UI-Enhancements.status.org` for milestone details.
 
 use ah_tui::theme::Theme;
-use ah_tui::view::agent_session_view::{
-    Card, ContentArea, ContentLine, ControlBox, ControlSegment,
-};
-use ah_tui::view::title_box::{TitleBox, render_title_box_three_lines, title_box_width};
+use ah_tui::view::agent_session_view::ContentLine;
+use ah_tui::view::title_box::{render_title_box_three_lines, title_box_width};
 use ratatui::style::{Color, Style};
 use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
-use std::borrow::Cow;
 
 // ============================================================================
 // Test Support Utilities
@@ -191,159 +189,6 @@ fn test_title_box_renders_various_labels() {
 // Test 2: test_card_control_box_segments
 // Verifies control box renders copy/expand/timestamp segments
 // ============================================================================
-
-/// M1 Verification: ControlBox renders copy/expand/timestamp segments.
-///
-/// The control box appears on the right side of the card header and contains
-/// interactive segments separated by vertical bars:
-/// - Copy button (❐): For copying card content to clipboard
-/// - Expand/Collapse button (▼/▲): For toggling card expansion
-/// - Timestamp: Shows when the action occurred or elapsed time
-///
-/// Running commands additionally have a Stop button (■) as the first segment.
-///
-/// This test verifies:
-/// 1. Standard segments are created correctly (copy, expand, timestamp)
-/// 2. The segment structure matches the expected format
-/// 3. Each segment has proper width calculations
-/// 4. Running command segments include the stop button
-#[test]
-fn test_card_control_box_segments() {
-    let theme = Theme::default();
-
-    // Test standard control segments (non-running card)
-    let copy_segment = ControlSegment::new("❐", Style::default().fg(theme.muted));
-    let expand_segment = ControlSegment::new("▼", Style::default().fg(theme.muted));
-    let timestamp_segment = ControlSegment::new("14:22", Style::default().fg(theme.muted));
-
-    // Verify copy button segment
-    assert_eq!(
-        copy_segment.content, "❐",
-        "Copy button should have '❐' content"
-    );
-    assert!(
-        copy_segment.width >= 3,
-        "Copy button width should be at least MIN_SEGMENT_WIDTH (3)"
-    );
-    assert_eq!(
-        copy_segment.style.fg,
-        Some(theme.muted),
-        "Copy button should use muted color"
-    );
-
-    // Verify expand button segment
-    assert_eq!(
-        expand_segment.content, "▼",
-        "Expand button should have '▼' content"
-    );
-    assert!(
-        expand_segment.width >= 3,
-        "Expand button width should be at least MIN_SEGMENT_WIDTH (3)"
-    );
-
-    // Verify timestamp segment
-    assert_eq!(
-        timestamp_segment.content, "14:22",
-        "Timestamp should preserve the time text"
-    );
-    assert_eq!(
-        timestamp_segment.width, 5,
-        "Timestamp '14:22' should have width 5"
-    );
-}
-
-/// Verify ControlBox with stop button for running commands.
-#[test]
-fn test_control_box_with_stop_button() {
-    let theme = Theme::default();
-
-    // Create segments for a running command
-    let stop_segment = ControlSegment::new("■", Style::default().fg(theme.dim_error));
-    let copy_segment = ControlSegment::new("❐", Style::default().fg(theme.muted));
-    let expand_segment = ControlSegment::new("▼", Style::default().fg(theme.muted));
-    let timestamp_segment = ControlSegment::new("0:05", Style::default().fg(theme.muted));
-
-    // Verify stop button segment
-    assert_eq!(
-        stop_segment.content, "■",
-        "Stop button should have '■' content"
-    );
-    assert_eq!(
-        stop_segment.style.fg,
-        Some(theme.dim_error),
-        "Stop button should use dim_error color"
-    );
-
-    // Create the ControlBox
-    let control_box = ControlBox {
-        segments: vec![
-            stop_segment,
-            copy_segment,
-            expand_segment,
-            timestamp_segment,
-        ],
-        focused_segment: None,
-    };
-
-    // Verify segment count for running commands
-    assert_eq!(
-        control_box.segments.len(),
-        4,
-        "Running command control box should have 4 segments"
-    );
-
-    // Verify first segment is the stop button
-    assert_eq!(
-        control_box.segments[0].content, "■",
-        "First segment should be stop button"
-    );
-}
-
-/// Verify ControlBox measure returns correct dimensions.
-#[test]
-fn test_control_box_measure() {
-    use ah_tui::view::agent_session_view::Measureable;
-
-    let theme = Theme::default();
-
-    // Create a standard control box with 3 segments
-    let control_box = ControlBox {
-        segments: vec![
-            ControlSegment::new("❐", Style::default().fg(theme.muted)),
-            ControlSegment::new("▼", Style::default().fg(theme.muted)),
-            ControlSegment::new("14:22", Style::default().fg(theme.muted)),
-        ],
-        focused_segment: None,
-    };
-
-    let size = control_box.measure(100);
-
-    // Width calculation:
-    // Leading ┤ (1) + segment1 (3+2) + separator (1) + segment2 (3+2) + separator (1) + segment3 (5+2) + trailing ├ (1)
-    // = 1 + 5 + 1 + 5 + 1 + 7 + 1 = 21
-    assert!(
-        size.width >= 20,
-        "ControlBox width should be at least 20. Got: {}",
-        size.width
-    );
-
-    // Height should always be 1 (single row)
-    assert_eq!(size.height, 1, "ControlBox height should be 1");
-}
-
-/// Verify collapse button has the correct content.
-#[test]
-fn test_collapse_button_segment() {
-    let theme = Theme::default();
-
-    // Create collapse button (for expanded cards)
-    let collapse_segment = ControlSegment::new("▲", Style::default().fg(theme.muted));
-
-    assert_eq!(
-        collapse_segment.content, "▲",
-        "Collapse button should have '▲' content"
-    );
-}
 
 // ============================================================================
 // Test 3: test_theme_dim_colors
@@ -539,70 +384,6 @@ fn test_dim_colors_accessible_via_get_color() {
 // ============================================================================
 // Additional Card Rendering Infrastructure Tests
 // ============================================================================
-
-/// Verify Card component correctly integrates TitleBox and ControlBox.
-#[test]
-fn test_card_integrates_title_and_control_box() {
-    let theme = Theme::default();
-
-    // Create a complete Card with all components
-    let title_box = TitleBox {
-        label: Cow::Borrowed("THOUGHT"),
-    };
-
-    let control_box = ControlBox {
-        segments: vec![
-            ControlSegment::new("❐", Style::default().fg(theme.muted)),
-            ControlSegment::new("▼", Style::default().fg(theme.muted)),
-            ControlSegment::new("14:22", Style::default().fg(theme.muted)),
-        ],
-        focused_segment: None,
-    };
-
-    let content_area = ContentArea {
-        lines: vec![ContentLine::plain("This is a thought card.")],
-    };
-
-    let card = Card {
-        title_box: Some(title_box),
-        control_box,
-        content_area,
-    };
-
-    // Verify the card has the expected structure
-    assert!(card.title_box.is_some(), "Card should have a title box");
-    assert_eq!(
-        card.title_box.as_ref().unwrap().label,
-        "THOUGHT",
-        "Title box should have label 'THOUGHT'"
-    );
-    assert_eq!(
-        card.control_box.segments.len(),
-        3,
-        "Control box should have 3 segments"
-    );
-    assert_eq!(
-        card.content_area.lines.len(),
-        1,
-        "Content area should have 1 line"
-    );
-}
-
-/// Verify ControlSegment From implementations work correctly.
-#[test]
-fn test_control_segment_from_implementations() {
-    // From &str
-    let from_str: ControlSegment = "test".into();
-    assert_eq!(from_str.content, "test");
-    assert_eq!(from_str.style, Style::default());
-    assert_eq!(from_str.width, 4);
-
-    // From String
-    let from_string: ControlSegment = String::from("test2").into();
-    assert_eq!(from_string.content, "test2");
-    assert_eq!(from_string.style, Style::default());
-    assert_eq!(from_string.width, 5);
-}
 
 /// Verify ContentLine variants work correctly.
 #[test]

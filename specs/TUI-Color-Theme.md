@@ -72,7 +72,8 @@ terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
 | `surface_selected`, `surface_raised`, `surface_attention` | 8 (bright black)        | 15 (bright white)       |
 | `code_bg`, `output_bg`                                    | default background      | default background      |
 | `text`, `terminal:stdout`                                 | default foreground      | default foreground      |
-| `muted`, `dim_text`                                       | default foreground, dim | default foreground, dim |
+| `muted`                                                   | default foreground, dim | default foreground, dim |
+| `dim_text`                                                | default foreground, dim | default foreground      |
 | `primary`, `terminal:command`                             | 4 (blue)                | 4 (blue)                |
 | `accent`, `success`                                       | 2 (green)               | 2 (green)               |
 | `warning`                                                 | 3 (yellow)              | 3 (yellow)              |
@@ -89,6 +90,10 @@ terminal's palette (Solarized, Catppuccin, Dracula…) repaints the whole UI.
   The theme gives the dim roles (`muted`, `dim_text`, `border`,
   `dim_border`) a stand-in colour that the frame's last pass turns into the
   default foreground with the dim attribute, so no view styles them itself.
+- On the light mapping the dim attribute is kept for secondary labels and
+  chrome only (`muted`, `border`): text the reader reads (`text`,
+  `dim_text`) is the default foreground, because dim on a light background
+  is too faint (operator review of the TUI stories, 2026-12-05).
 - The agent's own terminal, shown in the native view, keeps the agent's
   colours: the theme governs what Agent Harbor paints.
 - On a palette whose colour 0 (dark) or 7 (light) equals its background,

@@ -697,6 +697,15 @@ capture-tui-stories …`; env `AH`). It runs the test `tui_capture` of
   that sets any ends in a reset) and `text` the same rows as plain text,
   trailing spaces removed. The recording script keeps each recording's
   `.ahr` as `session.ahr` in its output directory.
+- **Card style and parity.** `--card-style bands|outlined` captures in either
+  card style of
+  [Agent-Activity-TUI-PRD.md → AAT-AREQ3](Agent-Activity-TUI-PRD.md#aat-areq3-two-card-styles-the-same-information)
+  (default `bands`; the capture records it as `cardStyle`), so the stories
+  offer a card style picker beside the theme pickers.
+  `--parity <report.json>` runs the information-parity proof of AAT-AREQ4 on the
+  recording and writes its per-fact report (`facts`: kind, text, `native`,
+  `ours`, `omitted`; and the counts), which the stories show beside the
+  captures.
 - _Observed:_ a test that a second resolution of the same capture runs
   nothing; that editing the key script, the theme file or naming another `ah`
   changes the key; that a step whose expected text is missing fails the

@@ -3,21 +3,21 @@ source: crates/ah-tui/tests/agent_activity/instructions_card.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  instructions-snap-confirmed                                    ║
+║ Agent Activity  instructions-snap-confirmed  · Default                         ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭───────────╮                                        ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                        ╰───┴───┴───────╯ │   ║
-║   │ Test the new feature                                                   │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║   YOU WROTE Test the new feature                                               ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║

@@ -39,6 +39,9 @@ pub struct TuiConfig {
     pub theme: Option<String>,
     /// High contrast mode toggle
     pub high_contrast: Option<bool>,
+    /// The Agent Activity view's card style, `bands` (default) or
+    /// `outlined` (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3).
+    pub activity_card_style: Option<String>,
     /// Activity lines count per card
     pub activity_lines_count: Option<usize>,
     /// Word wrap settings

@@ -3,18 +3,14 @@ source: crates/ah-tui/tests/agent_activity/footer.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  footer-snap-critical                                           ║
+║ Agent Activity  footer-snap-critical  · Default                                ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ I will analyze the codebase to find the issue.                         │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭──────────────╮                               ╭─────┬───┬───┬───────╮     ║
-║   ╭─┤ RUNNING grep ├───────────────────────────────┤ ■   │ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰──────────────╯                               ╰─────┴───┴───┴───────╯ │   ║
-║   │ $ grep -r 'bug' src/                                                   │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                ║
+║   YOU WROTE Help me fix this bug                                               ║
+║                                                                                ║
+║   THOUGHT I will analyze the codebase to find the issue.                       ║
+║                                                                                ║
+║   RUNNING grep $ grep -r 'bug' src/                                  ■ 00:00   ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
@@ -23,8 +19,12 @@ expression: snapshot
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║ ? All shortcuts    96% ctx • 0 halts prevented • 0 changes recorded · 0 MB     ║
+║ ? All shortcuts        96% ctx • 0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

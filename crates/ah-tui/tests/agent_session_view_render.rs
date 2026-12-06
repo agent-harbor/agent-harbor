@@ -171,9 +171,10 @@ fn test_render_card_selected() {
     assert_snapshots_all_sizes_and_themes("agent_activity_view_selected", &vm);
 }
 
-/// Verifies control box Copy button shows focus styling.
+/// Verifies a selected command card at rest: its band, the header's
+/// duration and stop mark, the `▸` it opens with (AAT-AREQ1).
 #[test]
-fn test_render_control_box_focused() {
+fn test_render_selected_running_command() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
@@ -193,47 +194,41 @@ fn test_render_control_box_focused() {
     ];
 
     let mut vm = support::vm_with_events("focus-session", events, 4);
-    apply_keys(
-        &mut vm,
-        &[
-            key_with(KeyCode::End, KeyModifiers::CONTROL),
-            key(KeyCode::Tab),
-        ],
-    );
-    assert_snapshots_all_sizes_and_themes("agent_activity_view_control_focus", &vm);
+    apply_keys(&mut vm, &[key_with(KeyCode::End, KeyModifiers::CONTROL)]);
+    assert_snapshots_all_sizes_and_themes("agent_activity_view_selected_command", &vm);
 }
 
-/// Verifies control box Expand button shows focus styling.
+/// Verifies a thought card opened in place shows every line and `▾`
+/// (AAT-AREQ2).
 #[test]
-fn test_render_control_box_expand_focused() {
+fn test_render_open_thought() {
     let _guard = make_settings().bind_to_scope();
 
     let events = vec![
-        ah_core::SessionEvent::ToolUse {
-            tool_name: "cargo build".into(),
-            tool_execution_id: "build1".into(),
-            tool_args: "{}".into(),
-            status: ah_domain_types::task::ToolStatus::Started,
+        ah_core::SessionEvent::Thought {
+            thought: "Plan the change.\n\n- read the loader\n- add the parser\n- run the tests"
+                .into(),
+            reasoning: None,
             ts: chrono::Utc::now(),
         },
-        ah_core::SessionEvent::Log {
-            message: "Compiling...".into(),
-            tool_execution_id: Some("build1".into()),
-            level: ah_domain_types::task::LogLevel::Info,
+        ah_core::SessionEvent::Thought {
+            thought: "Done.".into(),
+            reasoning: None,
             ts: chrono::Utc::now(),
         },
     ];
 
-    let mut vm = support::vm_with_events("expand-focus-session", events, 4);
+    let mut vm = support::vm_with_events("open-session", events, 4);
     apply_keys(
         &mut vm,
         &[
-            key_with(KeyCode::End, KeyModifiers::CONTROL),
             key(KeyCode::Tab),
-            key(KeyCode::Tab),
+            key_with(KeyCode::Home, KeyModifiers::CONTROL),
+            key(KeyCode::Enter),
         ],
     );
-    assert_snapshots_all_sizes_and_themes("agent_activity_view_control_expand_focus", &vm);
+    assert!(vm.is_card_open(0), "the first card is open");
+    assert_snapshots_all_sizes_and_themes("agent_activity_view_open_thought", &vm);
 }
 
 /// Verifies markdown formatting renders in thought cards.

@@ -3,32 +3,32 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-multiple-snap                                                                 ║
+║ Agent Activity  code-multiple-snap  · Everything                                                   ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║   THOUGHT Here are examples in multiple languages:                                                 ║
+║                                                                                                    ║
+║       rust                                               ❐                                         ║
+║       let x: i32 = 5;                                                                              ║
+║                                                                                                    ║
+║     And in Python:                                                                                 ║
+║                                                                                                    ║
+║       python                                               ❐                                       ║
+║       x = 5                                                                                        ║
+║                                                                                                    ║
+║     Both assign the value 5 to a variable.                                                         ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ Here are examples in multiple languages:                                                   │   ║
-║   │                                                                                            │   ║
-║   │   rust                                               ❐                                     │   ║
-║   │   let x: i32 = 5;                                                                          │   ║
-║   │                                                                                            │   ║
-║   │ And in Python:                                                                             │   ║
-║   │                                                                                            │   ║
-║   │   python                                               ❐                                   │   ║
-║   │   x = 5                                                                                    │   ║
-║   │                                                                                            │   ║
-║   │ Both assign the value 5 to a variable.                                                     │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

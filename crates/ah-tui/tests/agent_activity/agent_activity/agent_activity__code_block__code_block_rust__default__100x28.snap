@@ -3,32 +3,32 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-rust-snap                                                                     ║
+║ Agent Activity  code-rust-snap  · Everything                                                       ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   THOUGHT Here's the Rust implementation:                                                          ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ Here's the Rust implementation:                                                            │   ║
-║   │                                                                                            │   ║
-║   │   rust                                               ❐                                     │   ║
-║   │   fn main() {                                                                              │   ║
-║   │       let x = 42;                                                                          │   ║
-║   │       println!("The answer is {}", x);                                                     │   ║
-║   │   }                                                                                        │   ║
-║   │                                                                                            │   ║
-║   │ This demonstrates basic variable binding.                                                  │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║       rust                                               ❐                                         ║
+║       fn main() {                                                                                  ║
+║           let x = 42;                                                                              ║
+║           println!("The answer is {}", x);                                                         ║
+║       }                                                                                            ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║     This demonstrates basic variable binding.                                                      ║
+║    ╭──────────╮                                                                                    ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                                                 │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

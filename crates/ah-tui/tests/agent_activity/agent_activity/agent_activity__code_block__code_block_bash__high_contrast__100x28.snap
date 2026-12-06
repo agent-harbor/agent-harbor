@@ -3,32 +3,32 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-bash-snap                                                                     ║
+║ Agent Activity  code-bash-snap  · Everything                                                       ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   THOUGHT Run this command:                                                                        ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ Run this command:                                                                          │   ║
-║   │                                                                                            │   ║
-║   │   bash                                               ❐                                     │   ║
-║   │   #!/bin/bash                                                                              │   ║
-║   │   for f in *.txt; do                                                                       │   ║
-║   │       echo "Processing $f"                                                                 │   ║
-║   │   done                                                                                     │   ║
-║   │                                                                                            │   ║
-║   │ This iterates over text files.                                                             │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║       bash                                               ❐                                         ║
+║       #!/bin/bash                                                                                  ║
+║       for f in *.txt; do                                                                           ║
+║           echo "Processing $f"                                                                     ║
+║       done                                                                                         ║
 ║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║                                                                                                    ║
-║ ? All shortcuts                   0 halts prevented • 0 changes recorded · 0 MB                    ║
+║     This iterates over text files.                                                                 ║
+║    ╭──────────╮                                                                                    ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                                                 │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
+║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

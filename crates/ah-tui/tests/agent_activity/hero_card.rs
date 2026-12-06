@@ -28,7 +28,7 @@
 //! 2. **DockedBottom** - When `auto_follow` is false (user scrolled up):
 //!    - Hero remains pinned above the instructions card
 //!    - Timeline cards above it become dimmed
-//!    - Hero accent border distinguishes it from regular cards
+//!    - The hero is an agent band; the user's cards are surface_raised
 //!
 //! 3. **ForkBottom** - When `fork_index` is set:
 //!    - Hero moves to the very bottom (below instructions)
@@ -948,7 +948,9 @@ fn test_hero_time_indicator_static_format() {
 
     // Look for a time format in the control box - could be either elapsed "00:45" (if still showing elapsed)
     // or unknown "--:--" marker (AFID-AREQ7: no fabricated clock)
-    let elapsed_time = find_text(&buffer, "00:45");
+    // A finished command shows its frozen duration (here 00:00: the events
+    // arrive at once) in its header (AAT-AREQ1).
+    let elapsed_time = find_text(&buffer, "00:00").or_else(|| find_text(&buffer, "00:45"));
     let static_time = find_text(&buffer, "--:--");
 
     // At least one time format should be present
@@ -1042,7 +1044,8 @@ fn test_hero_time_transition() {
     // The key difference is the semantic meaning:
     // - Started: elapsed duration since start
     // - Completed: could show final elapsed time or completion timestamp
-    let any_time_format_completed = find_text(&buffer_completed, "00:45").is_some()
+    let any_time_format_completed = find_text(&buffer_completed, "00:00").is_some()
+        || find_text(&buffer_completed, "00:45").is_some()
         || find_text(&buffer_completed, "--:--").is_some();
 
     assert!(
@@ -1071,20 +1074,18 @@ fn find_text(buffer: &Buffer, needle: &str) -> Option<(u16, u16)> {
 // M7: Hero Card Verification Tests
 // --------------------------------------------------------------------------
 // These tests verify the three key M7 requirements:
-// 1. test_hero_card_accent_border - Active card uses color:accent border
+// 1. test_hero_card_is_a_band_apart_from_the_users - Active card is an agent band
 // 2. test_hero_card_elapsed_time_format - Elapsed shows "00:45" format during execution
 // 3. test_hero_card_docks_on_scroll - Hero card sticks to bottom when scrolled away
 
-/// Verifies that the hero card (active card) uses accent border color.
+/// Verifies that the hero card (active card) is a band, not a box.
 ///
-/// M7 Verification Requirement: test_hero_card_accent_border
-/// - Active card uses color:accent for its border instead of normal border color
-/// - This makes the hero card visually distinct from other timeline cards
-///
-/// The hero card is the last activity row and gets special styling when rendered
-/// with hero=true in render_card(), which sets the border color to theme.accent.
+/// AAT-AREQ1 (specs/Agent-Activity-TUI-PRD.md): the Hero Card has no border
+/// and no accent; it is an agent card's `color:surface` band, the user's
+/// prompt a `color:surface_raised` band, and no cell is a box-drawing
+/// character.
 #[test]
-fn test_hero_card_accent_border() {
+fn test_hero_card_is_a_band_apart_from_the_users() {
     let events = vec![
         ah_core::SessionEvent::UserInput {
             author: "you".into(),
@@ -1100,52 +1101,42 @@ fn test_hero_card_accent_border() {
         },
     ];
 
-    let vm = vm_with_events("hero-accent-border", events, 4);
+    let mut vm = vm_with_events("hero-accent-border", events, 4);
+    vm.set_show_task_entry(false);
     let theme = Theme::default();
     let buffer = render_buffer(&vm, 80, 24, &theme);
 
-    // The hero card should have accent-colored border characters.
-    // In the default theme, accent is typically cyan/teal.
-    // We need to find border characters (like ╭, ─, ╮, │, ╰, ╯) that use the accent color.
-    //
-    // The hero card is rendered in a separate layout area (layout[2] in render_agent_session),
-    // and render_card is called with hero=true, which sets render_theme.border = theme.accent.
-
-    let accent_color = theme.accent;
-    let normal_border_color = theme.border;
-
-    // Find cells with border characters that have the accent color
-    let border_chars = ['╭', '─', '╮', '│', '╰', '╯', '┤', '├'];
-    let mut found_accent_border = false;
-
-    for y in 0..buffer.area().height {
+    let row_of = |needle: &str| -> Option<u16> {
+        (0..buffer.area().height).find(|y| {
+            (0..buffer.area().width)
+                .map(|x| buffer.cell((x, *y)).unwrap().symbol().to_string())
+                .collect::<String>()
+                .contains(needle)
+        })
+    };
+    let hero_y = row_of("RUNNING").expect("the hero card's header");
+    let prompt_y = row_of("YOU WROTE").expect("the prompt card's header");
+    assert!(hero_y > prompt_y, "the hero is docked below the timeline");
+    assert_eq!(
+        buffer.cell((40, hero_y)).unwrap().bg,
+        theme.surface,
+        "the hero card is an agent card: a surface band"
+    );
+    assert_eq!(
+        buffer.cell((40, prompt_y)).unwrap().bg,
+        theme.surface_raised,
+        "the user's prompt is a surface_raised band"
+    );
+    assert_ne!(theme.surface_raised, theme.surface);
+    for y in 0..buffer.area().height.saturating_sub(1) {
         for x in 0..buffer.area().width {
-            let cell = buffer.cell((x, y)).unwrap();
-            let symbol = cell.symbol().chars().next().unwrap_or(' ');
-
-            if border_chars.contains(&symbol) {
-                if let Some(fg) = cell.style().fg {
-                    if fg == accent_color {
-                        found_accent_border = true;
-                    }
-                }
-            }
+            let symbol = buffer.cell((x, y)).unwrap().symbol();
+            assert!(
+                !symbol.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c)),
+                "box-drawing {symbol:?} at ({x},{y})"
+            );
         }
     }
-
-    // The hero card should use accent color for its borders
-    assert!(
-        found_accent_border,
-        "Hero card should have accent-colored ({:?}) border characters",
-        accent_color
-    );
-
-    // Verify that the accent color is different from normal border color
-    // (this ensures the hero is visually distinct)
-    assert_ne!(
-        accent_color, normal_border_color,
-        "Accent color should differ from normal border color for visual distinction"
-    );
 }
 
 /// Verifies that elapsed time is displayed in "MM:SS" format during execution.

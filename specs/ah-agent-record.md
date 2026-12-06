@@ -104,7 +104,8 @@ proposed 2026-12-05:
   recording's session events (its `AgentEvent` records; the recorder's own
   `session_activity_observation` records and debug- and trace-level lines,
   such as captured LLM traffic, are left out, as the WebUI's export leaves
-  them out), with `F4` and the
+  them out; a tool's result stamped before its call is folded after it,
+  as the export does), with `F4` and the
   status row's switch between them and no composer. The events are folded
   on a clock that steps with their record times, so a card's start, end and
   duration are the recorded ones and the clock ends at the recording's last

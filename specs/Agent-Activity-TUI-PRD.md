@@ -110,12 +110,20 @@ expandable event details like in the WebUI version."
   layout margin; one row of `color:base` separates it from the next card. No
   card has a box-drawing border, a floating title box or a segmented control
   box.
+- The user's cards and the agent's are told apart by background alone: a
+  user's card (YOU WROTE, a teammate's message) is a band of
+  `color:surface_raised`, every agent card (the Hero Card among them) a band
+  of `color:surface`. The flow is one continuous column, as the WebUI feed.
 - The **header row** reads: the kind label (bold, in its role colour: RAN by
   exit status, EDITED/READ/DELETED/THOUGHT as below, YOU WROTE in
   `color:primary`), one space, the summary (the command, the files, the first
   line of the thought), and right-aligned the duration (for timed events),
-  the time `HH:MM` (dimmed), and the disclosure mark: `▸` closed, `▾` open,
-  none when the card has nothing more to show.
+  the time `HH:MM` (dimmed; only where the event's time is known, a prompt
+  and a command today — a card whose row carries no time shows none, never
+  a made-up one, AFID-AREQ7), and the disclosure mark: `▸` closed, `▾` open,
+  none when the card has nothing more to show. A running command's stop
+  mark `■` (`color:dim-error`, clickable) leads the right end. The header
+  row is a click target that opens and closes the card.
 - The **selected card** is the whole band painted `color:surface_selected`;
   nothing else marks it (no border, no left bar, no inverse label). Copy is
   `y` on the selected card and the mouse's right-click menu, not an icon.
@@ -154,7 +162,12 @@ then **open**).
   its one summary row.
 - `Enter` or `Space` on the selected card opens it in place (its full output,
   text, diff, a group's members, a pipeline's stages); `Escape` or `Enter`
-  again closes it. Opening moves no text that was already on screen
+  again closes it (`Escape` on a closed card leaves the view, as before).
+  `Tab` moves between the timeline and the Instructions Card; the cards have
+  no controls of their own to tab through.
+- Which cards fit and where each header sits is decided with every card at
+  rest; an open card's extra rows push the cards after it down (they may
+  leave the screen), so nothing above it moves. Opening moves no text that was already on screen
   (AFP-AREQ8): the header row and the rest lines keep their rows.
 - A click on a card's header row toggles it.
 - The style knob (the four styles) sets the defaults everywhere at once;
@@ -162,6 +175,52 @@ then **open**).
 - _Observed by:_ TestBackend tests of rest and open for each card kind, the
   AFP-AREQ8 no-move check on the open, and the TUI stories' `open-one` and
   `full` steps (WTA-AREQ15).
+
+<a id="aat-areq3-two-card-styles-the-same-information"></a>
+
+#### AAT-AREQ3: Two card styles, the same information
+
+Operator, 2026-12-05: "If it's easy, we can offer multiple styles perhaps."
+
+- `[tui] activity-card-style = "bands" | "outlined"` (and
+  `ah agent replay --viewer --card-style`) picks how cards are drawn; `bands` (AAT-AREQ1) is
+  the default.
+- `outlined` draws each card's same rows inside a rounded box on
+  `color:base`, two rows taller; the box is `color:border_focused` when the
+  card is selected, `color:warning` for an unanswered question,
+  `color:accent` for the Hero Card, `color:border` otherwise.
+- The style decides only this chrome: both styles lay out, clamp, open and
+  close the same cards with the same header and body rows.
+- _Observed by:_ the TUI stories' card style picker (WTA-AREQ15), whose
+  captures are made in both styles.
+
+<a id="aat-areq4-the-activity-view-shows-what-the-native-client-shows"></a>
+
+#### AAT-AREQ4: The Activity view shows what the native client shows
+
+Operator, 2026-12-05: "Care should be taken to prove that our design matches
+what the original client puts on screen information-wise."
+
+- For a recorded session, every fact the native client put on its screen is
+  in the Activity view with every card open at the Everything style, unless
+  it is listed below with the reason it is left out.
+- The facts are drawn from the session's own events, one or more per event:
+  the user's prompt; the agent's message; a tool's primary argument (the
+  command, the pattern, the URL or query, a path's file name); the first
+  line of its outcome (the agent's framing of a command's output skipped);
+  an edited file; a question and each of its options. A fact counts as on
+  the native screen when the native client's terminal (every line the
+  replay holds, scrollback and screen) contains it, compared without case,
+  whitespace and punctuation, by its first 40 characters; facts under 8
+  characters are not compared. Facts the native screen does not show are
+  reported and not required. The native client's own chrome (spinners,
+  status lines, key hints) is never a fact, as no event states it. What the
+  native screen shows without an event stating it is outside this proof.
+- Listed omissions (none today).
+- _Observed by:_ the parity proof of `tests/e2e-tests/acp-client-runs-scenario`
+  (`tui_capture.rs`, `parity_report`;
+  `scripts/capture-tui-stories.sh --parity`) on the session-format parity recordings, which fails naming
+  each unlisted omission and writes a per-fact report for the TUI stories.
 
 ### Visual Structure
 
@@ -172,7 +231,7 @@ then **open**).
    - **Purpose**: Displays the **current, ongoing activity** of the agent (e.g. "Running tests...", "Thinking..."). It acts as a "Now Playing" indicator, ensuring the user always knows what the agent is doing right now, regardless of where they are in the history.
    - **Position**: Always docked immediately above the Instructions Card, outside the scrollable timeline area. Not rendered inline in the timeline.
    - **Forking Behavior**: When the Instructions Card is moved up into the timeline to fork the session, the Hero Card remains docked at the very bottom of the view.
-   - **Style**: A band of `color:surface_raised` (AAT-AREQ1), with no border, no left bar and no "ACTIVE" badge — the card's position outside the scroll area and its spinner are sufficient to indicate it's the current action.
+   - **Style**: A band of `color:surface` like every agent card (AAT-AREQ1), with no border, no left bar and no "ACTIVE" badge — the card's position outside the scroll area and its spinner are sufficient to indicate it's the current action.
    - **Time Indicator**: Elapsed duration (e.g. `00:45`) at the right end of its header row (AAT-AREQ1). Upon completion, freezes to show the static **end time**.
 
 3. **Activity Cards**: Events are shown as cards, bands of background colour

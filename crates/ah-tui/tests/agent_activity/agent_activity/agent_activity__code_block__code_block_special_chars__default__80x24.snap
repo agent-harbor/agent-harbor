@@ -3,26 +3,26 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-special-snap                                              ║
+║ Agent Activity  code-special-snap  · Everything                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   THOUGHT Code with special chars:                                             ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Code with special chars:                                               │   ║
-║   │                                                                        │   ║
-║   │   rust                                               ❐                 │   ║
-║   │   fn special() {                                                       │   ║
-║   │       let s = "<>&\"'";                                                │   ║
-║   │       let n = 42 < 100 && 50 > 10;                                     │   ║
-║   │       println!("{}", s);                                               │   ║
-║   │   }                                                                    │   ║
-║   │                                                                        │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║       rust                                               ❐                     ║
+║       fn special() {                                                           ║
+║           let s = "<>&\"'";                                                    ║
+║           let n = 42 < 100 && 50 > 10;                                         ║
+║           println!("{}", s);                                                   ║
+║       }                                                                        ║
+║                                                                                ║
+║     Handles HTML entities.                                                     ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

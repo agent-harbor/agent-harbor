@@ -22,7 +22,8 @@
 //! (SGR colours and attributes only, no cursor motion) and as plain text.
 //!
 //! Inputs (environment): `TUI_CAPTURE_AHR` (the recording), `TUI_CAPTURE_THEME`
-//! (a bundled theme name or a theme file), `TUI_CAPTURE_SCRIPT` (the key
+//! (a bundled theme name or a theme file), `TUI_CAPTURE_CARD_STYLE` (`bands`,
+//! the default, or `outlined`), `TUI_CAPTURE_SCRIPT` (the key
 //! script, JSON), `TUI_CAPTURE_OUT` (the capture, JSON), `AH` (the `ah`
 //! binary; default `ah` on PATH).
 //!
@@ -31,7 +32,7 @@
 //! `Tab`, `BackTab`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`,
 //! `PageDown`, `F1`-`F12`, `C-<char>`, `A-<char>`, `text:<literal>`.
 //!
-//! Capture: `{"theme","ui","cols","rows","ah","script","steps":[{"name",
+//! Capture: `{"theme","cardStyle","ui","cols","rows","ah","script","steps":[{"name",
 //! "keys","ansi","text"}]}`, where `script` is the SHA-256 of the script file
 //! and `ah` is `ah --version`'s first line.
 
@@ -79,6 +80,9 @@ struct ScriptStep {
 #[derive(Debug, Serialize)]
 struct Capture {
     theme: String,
+    /// The card style (`bands` or `outlined`, AAT-AREQ3).
+    #[serde(rename = "cardStyle")]
+    card_style: String,
     ui: String,
     cols: u16,
     rows: u16,
@@ -409,7 +413,13 @@ fn env(name: &str) -> Result<String> {
 }
 
 /// Run the capture: every step of `script_path` against `ahr` in `theme`.
-fn capture(ah: &str, ahr: &Path, theme: &str, script_path: &Path) -> Result<Capture> {
+fn capture(
+    ah: &str,
+    ahr: &Path,
+    theme: &str,
+    card_style: &str,
+    script_path: &Path,
+) -> Result<Capture> {
     let script_bytes =
         std::fs::read(script_path).with_context(|| format!("read {}", script_path.display()))?;
     let script: KeyScript = serde_json::from_slice(&script_bytes)
@@ -442,7 +452,16 @@ fn capture(ah: &str, ahr: &Path, theme: &str, script_path: &Path) -> Result<Capt
 
     let scratch = tempfile::tempdir().context("scratch directory")?;
     let args: Vec<String> = [
-        "agent", "replay", "--viewer", "--ui", "activity", "--frozen", "--theme", theme,
+        "agent",
+        "replay",
+        "--viewer",
+        "--ui",
+        "activity",
+        "--frozen",
+        "--theme",
+        theme,
+        "--card-style",
+        card_style,
     ]
     .iter()
     .map(|arg| arg.to_string())
@@ -479,6 +498,7 @@ fn capture(ah: &str, ahr: &Path, theme: &str, script_path: &Path) -> Result<Capt
 
     Ok(Capture {
         theme: theme.to_string(),
+        card_style: card_style.to_string(),
         ui: "activity".to_string(),
         cols,
         rows,
@@ -497,7 +517,9 @@ fn capture_tui_story() -> Result<()> {
     let out = PathBuf::from(env("TUI_CAPTURE_OUT")?);
     let ah = std::env::var("AH").unwrap_or_else(|_| "ah".to_string());
     anyhow::ensure!(ahr.is_file(), "no recording at {}", ahr.display());
-    let capture = capture(&ah, &ahr, &theme, &script)?;
+    let card_style =
+        std::env::var("TUI_CAPTURE_CARD_STYLE").unwrap_or_else(|_| "bands".to_string());
+    let capture = capture(&ah, &ahr, &theme, &card_style, &script)?;
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -567,4 +589,319 @@ fn screens_serialize_as_sgr_rows() {
         without_sgr.split('\n').map(str::trim_end).collect::<Vec<_>>().join("\n"),
         text
     );
+}
+
+// ---------------------------------------------------------------------------
+// Information parity with the native client
+// (specs/Agent-Activity-TUI-PRD.md AAT-AREQ4)
+// ---------------------------------------------------------------------------
+
+/// A fact the session's events state, with whether the native client's
+/// screen and our Agent Activity view show it.
+#[derive(Debug, Serialize)]
+struct Fact {
+    kind: &'static str,
+    text: String,
+    native: bool,
+    ours: bool,
+    /// Why our view leaves it out, when it is a listed omission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    omitted: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct ParityReport {
+    scenario: String,
+    facts_native: usize,
+    facts_ours: usize,
+    listed_omissions: usize,
+    unlisted_omissions: usize,
+    facts: Vec<Fact>,
+}
+
+/// What we deliberately leave out of the Activity view although the native
+/// client shows it, by fact kind and a pattern of the fact's text, with the
+/// reason (the same list is in the PRD's AAT-AREQ4). Any other fact the
+/// native screen shows and ours does not fails the proof.
+const OMISSIONS: &[(&str, &str, &str)] = &[];
+
+/// The words of `text`, lowercased, joined without separators: the form two
+/// screens are compared in, so wrapping, indentation, box drawing and
+/// truncation marks do not decide a match.
+fn normalized(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The key a fact is looked up by: the first 40 characters of its
+/// normalised text (screens cut long text), or `None` when it is too short
+/// to tell apart from incidental text (under 8).
+fn fact_key(text: &str) -> Option<String> {
+    let norm = normalized(text);
+    (norm.chars().count() >= 8).then(|| norm.chars().take(40).collect())
+}
+
+/// The first line of a tool's output that says something, skipping the
+/// framing an agent adds around a command's output.
+fn first_output_line(output: &str) -> Option<String> {
+    const FRAMING: &[&str] = &[
+        "chunk id:",
+        "wall time:",
+        "process exited with code",
+        "original token count:",
+        "output:",
+        "protocol tool result accepted",
+    ];
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty() && !FRAMING.iter().any(|f| line.to_lowercase().starts_with(f))
+        })
+        .map(str::to_string)
+}
+
+/// The facts the recording's session events state, by kind: what was asked,
+/// said, run (a tool's primary argument), what came of it, what was edited
+/// and what was asked of the user.
+fn event_facts(events: &[ah_recorder::AhrEvent]) -> Vec<(&'static str, String)> {
+    let mut facts = Vec::new();
+    for event in events {
+        let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            continue;
+        };
+        let text = |key: &str| value.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("user_input") => facts.extend(text("content").map(|t| ("prompt", t))),
+            Some("thought") => facts.extend(text("thought").map(|t| ("message", t))),
+            Some("tool_use") => {
+                let args = value.get("tool_args");
+                let primary = [
+                    "command",
+                    "cmd",
+                    "pattern",
+                    "url",
+                    "query",
+                    "file_path",
+                    "path",
+                ]
+                .iter()
+                .find_map(|key| args.and_then(|a| a.get(*key)).and_then(|v| v.as_str()));
+                if let Some(primary) = primary {
+                    // A path is shown by its file name; a command whole.
+                    let shown = if primary.contains('/') && !primary.contains(' ') {
+                        primary.rsplit('/').next().unwrap_or(primary)
+                    } else {
+                        primary
+                    };
+                    facts.push(("tool", shown.to_string()));
+                }
+            }
+            Some("tool_result") => facts.extend(
+                text("tool_output").and_then(|o| first_output_line(&o)).map(|l| ("outcome", l)),
+            ),
+            Some("file_edit") => facts.extend(text("file_path").map(|t| ("edit", t))),
+            Some("agent_question") => {
+                facts.extend(text("prompt").map(|t| ("question", t)));
+                if let Some(options) = value.get("options").and_then(|o| o.as_array()) {
+                    for option in options {
+                        if let Some(label) = option.get("label").and_then(|l| l.as_str()) {
+                            facts.push(("option", label.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+/// What the native client left on its screen: every line the replayed
+/// terminal holds, scrollback and screen, as text.
+fn native_text(replay: &ah_recorder::ReplayResult) -> String {
+    let state = ah_recorder::terminal_state_at(replay, None).state;
+    let mut out = Vec::new();
+    ah_tui::replay::write_final_state(&state, true, &mut out).expect("write to a Vec");
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Our Agent Activity view of the recording, the whole timeline with every
+/// card open at the Everything style, drawn by the view the viewer runs
+/// into one tall screen, as text.
+fn our_text(replay: &ah_recorder::ReplayResult) -> Result<String> {
+    use ah_tui::switchable::{ActiveUi, SwitchableSession};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (cols, rows) = (300u16, 12_000u16);
+    let theme = ah_tui::theme::Theme::default();
+    let (native, _) = ah_tui::replay::replay_view_model(replay);
+    let config = ah_tui::viewer::ViewerConfig {
+        terminal_cols: cols,
+        terminal_rows: rows,
+        scrollback: 1000,
+        is_replay_mode: true,
+    };
+    let activity = ah_tui::agent_session_loop::build_agent_activity_view_model(
+        &config,
+        ah_tui::settings::Settings::default(),
+        None,
+        theme.clone(),
+    );
+    let minimal = ah_tui::terminal::TerminalConfig::minimal();
+    let mut session = SwitchableSession::new(
+        ActiveUi::Activity,
+        native,
+        activity,
+        minimal.clone(),
+        minimal,
+        ah_tui::settings::Settings::default(),
+        theme,
+        true,
+    );
+    ah_tui::agent_session_loop::apply_recorded_replay(
+        &mut session,
+        ah_tui::replay::recorded_replay(&replay.events, true),
+    );
+    let activity = session.activity_mut();
+    activity.set_show_task_entry(false);
+    activity.set_verbosity(u8::MAX);
+    activity.open_all_cards();
+    // From the first card down.
+    activity.handle_key_with_minor_modes(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows))
+        .context("terminal")?;
+    session.render(&mut terminal).context("render")?;
+    let buffer = terminal.backend().buffer();
+    let mut text = String::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            text.push_str(buffer[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// The parity of `facts` between the two screens' texts.
+fn parity(
+    scenario: &str,
+    facts: Vec<(&'static str, String)>,
+    native: &str,
+    ours: &str,
+) -> ParityReport {
+    let (native, ours) = (normalized(native), normalized(ours));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (kind, text) in facts {
+        let Some(key) = fact_key(&text) else { continue };
+        if !seen.insert((kind, key.clone())) {
+            continue;
+        }
+        let in_native = native.contains(&key);
+        let in_ours = ours.contains(&key);
+        let omitted = (in_native && !in_ours)
+            .then(|| {
+                OMISSIONS.iter().find(|(k, pattern, _)| {
+                    *k == kind && normalized(&text).contains(&normalized(pattern))
+                })
+            })
+            .flatten()
+            .map(|(_, _, reason)| *reason);
+        let mut shown: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if shown.chars().count() > 160 {
+            shown = shown.chars().take(160).collect::<String>() + "…";
+        }
+        out.push(Fact {
+            kind,
+            text: shown,
+            native: in_native,
+            ours: in_ours,
+            omitted,
+        });
+    }
+    ParityReport {
+        scenario: scenario.to_string(),
+        facts_native: out.iter().filter(|f| f.native).count(),
+        facts_ours: out.iter().filter(|f| f.native && f.ours).count(),
+        listed_omissions: out.iter().filter(|f| f.omitted.is_some()).count(),
+        unlisted_omissions: out
+            .iter()
+            .filter(|f| f.native && !f.ours && f.omitted.is_none())
+            .count(),
+        facts: out,
+    }
+}
+
+/// AAT-AREQ4: every fact the native client put on screen is in our Activity
+/// view, or is a listed omission. Writes the report to `TUI_PARITY_OUT`.
+#[test]
+#[ignore = "run by scripts/capture-tui-stories.sh --parity with TUI_PARITY_* set"]
+fn parity_report() -> Result<()> {
+    let ahr = PathBuf::from(env("TUI_PARITY_AHR")?);
+    let out = PathBuf::from(env("TUI_PARITY_OUT")?);
+    let scenario = std::env::var("TUI_PARITY_SCENARIO").unwrap_or_else(|_| {
+        ahr.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
+    let replay =
+        ah_recorder::replay_ahr_file(&ahr).with_context(|| format!("replay {}", ahr.display()))?;
+    let report = parity(
+        &scenario,
+        event_facts(&replay.events),
+        &native_text(&replay),
+        &our_text(&replay)?,
+    );
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&out, serde_json::to_vec_pretty(&report)?)?;
+    eprintln!(
+        "tui-parity: {scenario}: {} facts on the native screen, {} in ours, {} listed omissions, {} unlisted",
+        report.facts_native, report.facts_ours, report.listed_omissions, report.unlisted_omissions
+    );
+    let unlisted: Vec<String> = report
+        .facts
+        .iter()
+        .filter(|f| f.native && !f.ours && f.omitted.is_none())
+        .map(|f| format!("{}: {}", f.kind, f.text))
+        .collect();
+    anyhow::ensure!(
+        unlisted.is_empty(),
+        "the native client shows {} fact(s) our Activity view does not (and AAT-AREQ4 does not list):\n{}",
+        unlisted.len(),
+        unlisted.join("\n")
+    );
+    Ok(())
+}
+
+/// The comparison form ignores wrapping and case, keys need 8 characters,
+/// and a fact only the native screen shows is an unlisted omission.
+#[test]
+fn parity_compares_normalised_facts() {
+    assert_eq!(normalized("Read  src/\n  utils.rs │"), "readsrcutilsrs");
+    assert_eq!(fact_key("ok"), None);
+    assert_eq!(
+        first_output_line("Chunk ID: 1\nWall time: 0.1 seconds\nOutput:\n[package]\n"),
+        Some("[package]".to_string())
+    );
+    let report = parity(
+        "t",
+        vec![
+            ("prompt", "Create a utils module".to_string()),
+            ("tool", "cargo test --all".to_string()),
+        ],
+        "> Create a utils\n  module\n$ cargo test --all",
+        "YOU WROTE  Create a utils module",
+    );
+    assert_eq!(report.facts_native, 2);
+    assert_eq!(report.facts_ours, 1);
+    assert_eq!(report.unlisted_omissions, 1);
+    assert!(!report.facts[1].ours);
 }

@@ -14,11 +14,11 @@ expression: text
 
 
 
-     ╭────────────────╮                                   ╭───┬───┬───────╮
-   ╭─┤ AGENT QUESTION ├───────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮
-   │ ╰────────────────╯                                   ╰───┴───┴───────╯ │
-   │ Which auth method should I use?                                        │
-   │                                                                        │
-   │ ✓ You answered: API key                                                │
-   ╰────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+   AGENT QUESTION Which auth method should I use?
+     ✓ You answered: API key
  ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB

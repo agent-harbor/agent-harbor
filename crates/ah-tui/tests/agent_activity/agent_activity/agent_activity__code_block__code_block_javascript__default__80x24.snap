@@ -3,24 +3,24 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-js-snap                                                   ║
+║ Agent Activity  code-js-snap  · Everything                                     ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   THOUGHT The JavaScript implementation:                                       ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ The JavaScript implementation:                                         │   ║
-║   │                                                                        │   ║
-║   │   javascript                                               ❐           │   ║
-║   │   const add = (a, b) => a + b;                                         │   ║
-║   │   console.log(add(2, 3)); // 5                                         │   ║
-║   │                                                                        │   ║
-║   │ Using arrow function syntax.                                           │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║       javascript                                               ❐               ║
+║       const add = (a, b) => a + b;                                             ║
+║       console.log(add(2, 3)); // 5                                             ║
+║                                                                                ║
+║     Using arrow function syntax.                                               ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

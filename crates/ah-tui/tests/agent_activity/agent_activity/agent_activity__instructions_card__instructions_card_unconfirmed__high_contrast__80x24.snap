@@ -3,18 +3,14 @@ source: crates/ah-tui/tests/agent_activity/instructions_card.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  instructions-snap-unconfirmed                                  ║
+║ Agent Activity  instructions-snap-unconfirmed  · Default                       ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭───────────╮                                        ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                        ╰───┴───┴───────╯ │   ║
-║   │ Test the new feature  ⠋                                                │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║   YOU WROTE Test the new feature  ⠋                                            ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
@@ -23,8 +19,12 @@ expression: snapshot
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                             ╰──────┴───────────╯    ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

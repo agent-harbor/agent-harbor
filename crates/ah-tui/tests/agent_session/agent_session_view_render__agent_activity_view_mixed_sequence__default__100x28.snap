@@ -8,13 +8,13 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   YOU WROTE Please help me fix this bug                                                            ║
 ║                                                                                                    ║
+║   THOUGHT The user is asking for help with a bug. I need to understand what they're trying to d…   ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ DELETED ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ old_file.rs -150                                                                           │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║   USED 4 TOOLS grep, Read, Edit ×2  4 rows                                                     ▸   ║
+║                                                                                                    ║
+║   DELETED old_file.rs -150                                                                         ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║

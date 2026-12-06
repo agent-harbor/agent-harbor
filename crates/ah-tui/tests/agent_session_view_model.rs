@@ -13,7 +13,7 @@ use ah_core::SessionEvent;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::agent_session_model::OutputModalKind;
 use ah_tui::view_model::agent_session_model::{
-    AgentSessionMsg, AgentSessionViewModel, ControlAction, ControlFocus, FocusArea,
+    AgentSessionMsg, AgentSessionViewModel, ControlAction, FocusArea,
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -154,9 +154,10 @@ fn test_scroll_behavior() {
     assert_eq!(msg, Some(AgentSessionMsg::QuitRequested));
 }
 
-/// Verifies Tab cycles through control box buttons (Copy, Expand).
+/// Verifies `Enter` opens the selected card in place and `Enter` again
+/// closes it; `y` copies it (AAT-AREQ1, AAT-AREQ2: no control box).
 #[test]
-fn test_cycle_control_box() {
+fn test_enter_opens_and_closes_the_selected_card() {
     let events = vec![
         SessionEvent::Thought {
             thought: "a".into(),
@@ -171,26 +172,20 @@ fn test_cycle_control_box() {
     ];
     let mut vm = vm_with_timeline_focus("test", events, 2);
 
-    // Select bottom row
+    // Select bottom row and open it
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
-    // Focus control box (Tab binding)
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    assert!(matches!(vm.focus(), FocusArea::Control(ControlFocus::Copy)));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    assert!(vm.is_card_open(1));
+    assert!(matches!(vm.focus(), FocusArea::Timeline));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    assert!(!vm.is_card_open(1));
 
-    // Cycle to expand
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    assert!(matches!(
-        vm.focus(),
-        FocusArea::Control(ControlFocus::Expand)
-    ));
-
-    // Enter should emit activation
-    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Char('y')));
     assert_eq!(
         msg,
         Some(AgentSessionMsg::ActivateControl {
             index: 1,
-            action: ControlAction::Expand
+            action: ControlAction::Copy
         })
     );
 }
@@ -260,9 +255,9 @@ fn test_navigate_cards_boundary() {
     assert_eq!(vm.selected(), Some(1));
 }
 
-/// Verifies Shift+Tab returns focus from control box to timeline.
+/// Verifies `Escape` closes an open card before it leaves the view.
 #[test]
-fn test_leave_control_box() {
+fn test_escape_closes_the_open_card_first() {
     let events = vec![SessionEvent::Thought {
         thought: "x".into(),
         reasoning: None,
@@ -271,11 +266,13 @@ fn test_leave_control_box() {
     let mut vm = vm_with_timeline_focus("focus", events, 2);
 
     vm.handle_key_with_minor_modes(mk_key(KeyCode::End));
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    assert!(matches!(vm.focus(), FocusArea::Control(ControlFocus::Copy)));
-
-    vm.handle_key_with_minor_modes(mk_key_mod(KeyCode::BackTab, KeyModifiers::SHIFT));
-    assert!(matches!(vm.focus(), FocusArea::Timeline));
+    vm.handle_key_with_minor_modes(mk_key(KeyCode::Enter));
+    assert!(vm.is_card_open(0));
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Esc));
+    assert_eq!(msg, Some(AgentSessionMsg::RedrawRequested));
+    assert!(!vm.is_card_open(0));
+    let msg = vm.handle_key_with_minor_modes(mk_key(KeyCode::Esc));
+    assert_eq!(msg, Some(AgentSessionMsg::QuitRequested));
 }
 
 /// Verifies Up/Down keys navigate between activity cards.
@@ -332,9 +329,10 @@ fn test_scroll_to_extremes() {
     assert!(vm.auto_follow());
 }
 
-/// Verifies Tab cycles focus: Timeline -> Copy -> Expand -> Instructions.
+/// Verifies Tab cycles focus: Timeline -> Instructions -> Timeline (the
+/// cards have no control box to tab through, AAT-AREQ1).
 #[test]
-fn test_focus_control_box() {
+fn test_tab_cycles_timeline_and_instructions() {
     let events = vec![SessionEvent::Thought {
         thought: "only".into(),
         reasoning: None,
@@ -342,22 +340,8 @@ fn test_focus_control_box() {
     }];
     let mut vm = vm_with_timeline_focus("focus-cycle", events, 2);
 
-    // Timeline -> Copy
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    assert!(matches!(vm.focus(), FocusArea::Control(ControlFocus::Copy)));
-
-    // Copy -> Expand
-    vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
-    assert!(matches!(
-        vm.focus(),
-        FocusArea::Control(ControlFocus::Expand)
-    ));
-
-    // Expand -> Instructions
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
     assert!(matches!(vm.focus(), FocusArea::Instructions));
-
-    // Instructions -> Timeline (wrap)
     vm.handle_key_with_minor_modes(mk_key(KeyCode::Tab));
     assert!(matches!(vm.focus(), FocusArea::Timeline));
 }

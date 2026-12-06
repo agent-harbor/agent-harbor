@@ -3,26 +3,26 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-rust-snap                                                 ║
+║ Agent Activity  code-rust-snap  · Everything                                   ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   THOUGHT Here's the Rust implementation:                                      ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Here's the Rust implementation:                                        │   ║
-║   │                                                                        │   ║
-║   │   rust                                               ❐                 │   ║
-║   │   fn main() {                                                          │   ║
-║   │       let x = 42;                                                      │   ║
-║   │       println!("The answer is {}", x);                                 │   ║
-║   │   }                                                                    │   ║
-║   │                                                                        │   ║
-║   │ This demonstrates basic variable binding.                              │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║       rust                                               ❐                     ║
+║       fn main() {                                                              ║
+║           let x = 42;                                                          ║
+║           println!("The answer is {}", x);                                     ║
+║       }                                                                        ║
+║                                                                                ║
+║     This demonstrates basic variable binding.                                  ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

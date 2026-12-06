@@ -16,7 +16,11 @@
 # capture never builds `ah` itself: it is the installed one or the one `AH` names.
 #
 # Usage: scripts/capture-tui-stories.sh --ahr <session.ahr> --theme <name|file>
-#          --script <script.json> --out <capture.json>
+#          --script <script.json> --out <capture.json> [--card-style bands|outlined]
+#        scripts/capture-tui-stories.sh --ahr <session.ahr> --parity <report.json>
+#          the information-parity proof (AAT-AREQ4): fails when the native
+#          client shows a fact our Activity view does not and the PRD does
+#          not list; the report says, fact by fact, which screen shows it
 # Env:   AH (default: `ah` on PATH), TUI_CAPTURE_SCRATCH (default: mktemp;
 #        holds the build and run logs), TUI_CAPTURE_DRIVER (an already built
 #        `tui_capture` test binary: no cargo step).
@@ -27,17 +31,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
-  echo "usage: $0 --ahr <session.ahr> --theme <name|file> --script <script.json> --out <capture.json>" >&2
+  echo "usage: $0 --ahr <session.ahr> --theme <name|file> --script <script.json> --out <capture.json> [--card-style bands|outlined]" >&2
+  echo "       $0 --ahr <session.ahr> --parity <report.json>" >&2
   exit 2
 }
 
-AHR="" THEME="" SCRIPT="" OUT=""
+AHR="" THEME="" SCRIPT="" OUT="" CARD_STYLE=bands PARITY=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --ahr) AHR=${2:-} && shift 2 ;;
   --theme) THEME=${2:-} && shift 2 ;;
   --script) SCRIPT=${2:-} && shift 2 ;;
   --out) OUT=${2:-} && shift 2 ;;
+  --card-style) CARD_STYLE=${2:-} && shift 2 ;;
+  --parity) PARITY=${2:-} && shift 2 ;;
   -h | --help) usage ;;
   *)
     echo "$0: unknown argument $1" >&2
@@ -45,12 +52,17 @@ while [[ $# -gt 0 ]]; do
     ;;
   esac
 done
-[[ -n $AHR && -n $THEME && -n $SCRIPT && -n $OUT ]] || usage
+if [[ -n $PARITY ]]; then
+  [[ -n $AHR ]] || usage
+else
+  [[ -n $AHR && -n $THEME && -n $SCRIPT && -n $OUT ]] || usage
+  [[ $CARD_STYLE == bands || $CARD_STYLE == outlined ]] || usage
+fi
 [[ -f $AHR ]] || {
   echo "$0: no recording at $AHR" >&2
   exit 1
 }
-[[ -f $SCRIPT ]] || {
+[[ -n $PARITY || -f $SCRIPT ]] || {
   echo "$0: no key script at $SCRIPT" >&2
   exit 1
 }
@@ -62,9 +74,6 @@ AH="${AH:-$(command -v ah || true)}"
 }
 abs() { (cd "$(dirname "$1")" && echo "$(pwd -P)/$(basename "$1")"); }
 AHR=$(abs "$AHR")
-SCRIPT=$(abs "$SCRIPT")
-mkdir -p "$(dirname "$OUT")"
-OUT=$(abs "$OUT")
 [[ $THEME == */* && -f $THEME ]] && THEME=$(abs "$THEME")
 
 SCRATCH="${TUI_CAPTURE_SCRATCH:-$(mktemp -d -t ah-tui-capture.XXXXXX)}"
@@ -98,10 +107,23 @@ DRIVER="${TUI_CAPTURE_DRIVER:-$(build_driver)}"
 }
 
 rc=0
-(cd "$ROOT" && env AH="$AH" TUI_CAPTURE_AHR="$AHR" TUI_CAPTURE_THEME="$THEME" \
-  TUI_CAPTURE_SCRIPT="$SCRIPT" TUI_CAPTURE_OUT="$OUT" \
-  timeout 600 "$DRIVER" --ignored --exact capture_tui_story --nocapture) \
-  >"$SCRATCH/capture.log" 2>&1 || rc=$?
+if [[ -n $PARITY ]]; then
+  mkdir -p "$(dirname "$PARITY")"
+  PARITY=$(abs "$PARITY")
+  (cd "$ROOT" && env TUI_PARITY_AHR="$AHR" TUI_PARITY_OUT="$PARITY" \
+    TUI_PARITY_SCENARIO="$(basename "$(dirname "$AHR")")" \
+    timeout 600 "$DRIVER" --ignored --exact parity_report --nocapture) \
+    >"$SCRATCH/capture.log" 2>&1 || rc=$?
+  OUT=$PARITY
+else
+  SCRIPT=$(abs "$SCRIPT")
+  mkdir -p "$(dirname "$OUT")"
+  OUT=$(abs "$OUT")
+  (cd "$ROOT" && env AH="$AH" TUI_CAPTURE_AHR="$AHR" TUI_CAPTURE_THEME="$THEME" \
+    TUI_CAPTURE_CARD_STYLE="$CARD_STYLE" TUI_CAPTURE_SCRIPT="$SCRIPT" TUI_CAPTURE_OUT="$OUT" \
+    timeout 600 "$DRIVER" --ignored --exact capture_tui_story --nocapture) \
+    >"$SCRATCH/capture.log" 2>&1 || rc=$?
+fi
 if [[ $rc != 0 ]]; then
   # The step and the screen the failure names are in the log.
   grep -v '^\s*$' "$SCRATCH/capture.log" | tail -60 >&2

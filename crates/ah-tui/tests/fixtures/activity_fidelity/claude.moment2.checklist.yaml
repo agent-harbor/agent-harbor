@@ -22,7 +22,6 @@ items:
       id: user_prompt.text,
       native: 'Run echo command to print hello',
       activity: 'Run echo command to print hello',
-      known_gap: AF-M5,
     }
   - { id: tool_call.name, native: 'Bash\(', activity: 'Bash' }
   - {

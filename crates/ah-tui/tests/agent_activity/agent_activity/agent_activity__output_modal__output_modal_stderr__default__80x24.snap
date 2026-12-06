@@ -3,21 +3,21 @@ source: crates/ah-tui/tests/agent_activity/output_modal.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  modal-stderr-snapshot                                          ║
+║ Agent Activity  modal-stderr-snapshot  · Default                               ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║             STDERR───────────────────────────────────────────────┐             ║
 ║             Compilation Errors                                   │             ║
 ║             error[E0382]: use of moved value: `x`                │             ║
-║     ╭───────   --> src/main.rs:10:5                              │───────╮     ║
-║   ╭─┤ THOUGH    |                                                │ --:-- ├─╮   ║
-║   │ ╰───────10  |     println!("{}", x);                         │───────╯ │   ║
-║   │ test row    |                    ^ value used here after move│         │   ║
-║   ╰─────────│                                                    │─────────╯   ║
-║    ╭────────│                                                    │             ║
-║  ╭─┤ New Tas│                                                    │──────────╮  ║
-║  │ ╰────────│                                                    │          │  ║
+║   THOUGHT te   --> src/main.rs:10:5                              │             ║
+║    ╭────────    |                                                │             ║
+║  ╭─┤ New Tas10  |     println!("{}", x);                         │──────────╮  ║
+║  │ ╰────────    |                    ^ value used here after move│          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
+║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║
 ║  │          │                                                    │          │  ║

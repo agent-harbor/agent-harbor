@@ -3,26 +3,26 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-python-snap                                               ║
+║ Agent Activity  code-python-snap  · Everything                                 ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
+║   THOUGHT Here's the Python version:                                           ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Here's the Python version:                                             │   ║
-║   │                                                                        │   ║
-║   │   python                                               ❐               │   ║
-║   │   def greet(name):                                                     │   ║
-║   │       return f"Hello, {name}!"                                         │   ║
-║   │                                                                        │   ║
-║   │   print(greet("World"))                                                │   ║
-║   │                                                                        │   ║
-║   │ Simple and elegant.                                                    │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║       python                                               ❐                   ║
+║       def greet(name):                                                         ║
+║           return f"Hello, {name}!"                                             ║
+║                                                                                ║
+║       print(greet("World"))                                                    ║
+║                                                                                ║
+║     Simple and elegant.                                                        ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║

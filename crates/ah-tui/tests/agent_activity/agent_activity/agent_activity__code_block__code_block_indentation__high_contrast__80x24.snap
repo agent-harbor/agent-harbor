@@ -3,28 +3,28 @@ source: crates/ah-tui/tests/agent_activity/code_block.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  code-indent-snap                                               ║
+║ Agent Activity  code-indent-snap  · Everything                                 ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║   THOUGHT Nested code:                                                         ║
+║                                                                                ║
+║       rust                                               ❐                     ║
+║       fn outer() {                                                             ║
+║           fn inner() {                                                         ║
+║               println!("deeply nested");                                       ║
+║           }                                                                    ║
+║           inner();                                                             ║
+║       }                                                                        ║
+║                                                                                ║
+║     Preserves indentation.                                                     ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Nested code:                                                           │   ║
-║   │                                                                        │   ║
-║   │   rust                                               ❐                 │   ║
-║   │   fn outer() {                                                         │   ║
-║   │       fn inner() {                                                     │   ║
-║   │           println!("deeply nested");                                   │   ║
-║   │       }                                                                │   ║
-║   │       inner();                                                         │   ║
-║   │   }                                                                    │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║                                                                                ║
-║                                                                                ║
-║                                                                                ║
-║ ? All shortcuts         0 halts prevented • 0 changes recorded · 0 MB          ║
+║ ? All shortcuts                  0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

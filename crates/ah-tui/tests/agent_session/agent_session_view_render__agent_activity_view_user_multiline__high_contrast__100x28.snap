@@ -10,25 +10,25 @@ expression: snapshot
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║     ╭───────────╮                                                            ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                                            ╰───┴───┴───────╯ │   ║
-║   │ I've been working on this Rust project and I'm running into some issues with async code.   │   ║
-║   │                                                                                            │   ║
-║   │ The problem is that my futures are not being polled correctly, and I'm getting errors a... │   ║
-║   │                                                                                            │   ║
-║   │ Can you help me debug this async issue?                                                    │   ║
-║   │                                                                                            │   ║
-║   │ Here's a code snippet:                                                                     │   ║
-║   │                                                                                            │   ║
-║   │ ```rust                                                                                    │   ║
-║   │ async fn process_data(data: Vec<u8>) -> Result<String, Error> {                            │   ║
-║   │     // Some async processing                                                               │   ║
-║   │     Ok("processed".to_string())                                                            │   ║
-║   │ }                                                                                          │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
+║   YOU WROTE I've been working on this Rust project and I'm running into some issues with asy…  ▸   ║
+║     … +15 lines                                                                                    ║
+║    ╭──────────╮                                                                                    ║
+║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
+║  │ ╰──────────╯                                                                                 │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │                                                                                              │  ║
+║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
+║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
+║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
 ║ ? All shortcuts                                      0 halts prevented • 0 changes recorded · 0 MB ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -296,6 +296,14 @@ pub struct AgentSessionViewModel {
     verbosity: u8,
     /// The groups the reader expanded, by their first member's index.
     expanded_groups: std::collections::HashSet<usize>,
+    /// The cards the reader opened in place (AAT-AREQ2), by row index.
+    opened_cards: std::collections::HashSet<usize>,
+    /// Each finished tool's output, by its execution id, for its card's body.
+    tool_outputs: std::collections::HashMap<String, String>,
+    /// An instant of the view model's clock and the wall-clock time it
+    /// stands for, from which a card's header shows its time (`HH:MM`).
+    /// `None`: no card shows a time.
+    wall_anchor: Option<(std::time::Instant, std::time::SystemTime)>,
 }
 
 /// Mouse actions produced by hit testing in the Agent Activity view.
@@ -307,6 +315,9 @@ pub enum AgentSessionMouseAction {
     Expand(usize),
     /// Stop button on a running tool card
     Stop(usize),
+    /// Click on a card's header row: open or close the card in place
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ2).
+    ToggleCard(usize),
     /// Fork tooltip click between cards (target index represents insert position)
     ForkHere(usize),
     /// Footer switch affordance click — flip to the native SessionViewer TUI
@@ -443,6 +454,9 @@ impl AgentSessionViewModel {
             navigation_notice: None,
             verbosity: initial_verbosity(),
             expanded_groups: Default::default(),
+            opened_cards: Default::default(),
+            tool_outputs: Default::default(),
+            wall_anchor: None,
         }
     }
 
@@ -680,6 +694,19 @@ impl AgentSessionViewModel {
 
     /// Process a raw SessionEvent (from ACP/SSE) and update the view model.
     pub fn handle_session_event(&mut self, event: &SessionEvent) -> bool {
+        // A tool's output, which its card's body shows (AAT-AREQ2, AAT-AREQ4:
+        // the native clients show it, not only its last line).
+        if let SessionEvent::ToolResult {
+            tool_execution_id,
+            tool_output,
+            ..
+        } = event
+        {
+            let body = tool_output_body(tool_output);
+            if !body.trim().is_empty() {
+                self.tool_outputs.insert(tool_execution_id.clone(), body);
+            }
+        }
         // Also handle ContextFiles events to populate the sidebar
         if let SessionEvent::ContextFiles {
             kind,
@@ -979,6 +1006,13 @@ impl AgentSessionViewModel {
         self.verbosity
     }
 
+    /// Set the presentation level (AFP-AREQ4), clamped to the levels there are.
+    pub fn set_verbosity(&mut self, level: u8) {
+        let count = crate::view_model::activity_presentation::level_count().max(1);
+        self.verbosity = level.min(count - 1);
+        self.expanded_groups.clear();
+    }
+
     /// `keys:cycle-verbosity`: Summary, Default, Detailed, Everything, again.
     pub fn cycle_verbosity(&mut self) {
         let count = crate::view_model::activity_presentation::level_count().max(1);
@@ -999,6 +1033,81 @@ impl AgentSessionViewModel {
             self.expanded_groups.insert(group.first);
         }
         true
+    }
+
+    /// The output of the tool execution `id`, when it finished with some.
+    pub fn tool_output(&self, id: &str) -> Option<&str> {
+        self.tool_outputs.get(id).map(String::as_str)
+    }
+
+    /// Whether the card of row `index` is open (AAT-AREQ2).
+    pub fn is_card_open(&self, index: usize) -> bool {
+        self.opened_cards.contains(&index)
+    }
+
+    /// Open the card of row `index` in place, or close it if open; a
+    /// collapsed group's card opens as its members (AFP-AREQ1). Returns
+    /// whether the card is open afterwards.
+    pub fn toggle_card(&mut self, index: usize) -> bool {
+        if self.toggle_group_of(index) {
+            return self.group_of(index).is_some_and(|group| group.expanded);
+        }
+        if !self.opened_cards.remove(&index) {
+            self.opened_cards.insert(index);
+            return true;
+        }
+        false
+    }
+
+    /// Collapse the expanded group that holds row `index`; returns whether
+    /// one was expanded.
+    pub fn collapse_group_at(&mut self, index: usize) -> bool {
+        match self.group_of(index) {
+            Some(group) if group.expanded => self.expanded_groups.remove(&group.first),
+            _ => false,
+        }
+    }
+
+    /// Open every card and expand every group: the whole session at once,
+    /// as the information-parity proof reads it
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ4).
+    pub fn open_all_cards(&mut self) {
+        use crate::view_model::activity_presentation::PresentedRow;
+        for row in self.presented_rows() {
+            if let PresentedRow::Group(group) = row {
+                self.expanded_groups.insert(group.first);
+            }
+        }
+        self.opened_cards.extend(0..self.activity.len());
+    }
+
+    /// Close the card of row `index`; returns whether it was open.
+    pub fn close_card(&mut self, index: usize) -> bool {
+        self.opened_cards.remove(&index)
+    }
+
+    /// Anchor the cards' times: `at` on the view model's clock is the
+    /// wall-clock `wall`. A replay anchors its recording's first record.
+    pub fn set_wall_anchor(&mut self, at: std::time::Instant, wall: std::time::SystemTime) {
+        self.wall_anchor = Some((at, wall));
+    }
+
+    /// Whether the cards' times are anchored ([`Self::set_wall_anchor`]).
+    pub fn has_wall_anchor(&self) -> bool {
+        self.wall_anchor.is_some()
+    }
+
+    /// The time `HH:MM` (local) an instant of the view model's clock stands
+    /// for; `None` without a wall anchor.
+    pub fn wall_time_label(&self, at: std::time::Instant) -> Option<String> {
+        let (anchor, wall) = self.wall_anchor?;
+        let time = if at >= anchor {
+            wall.checked_add(at - anchor)?
+        } else {
+            wall.checked_sub(anchor - at)?
+        };
+        let local: chrono::DateTime<chrono::Local> = time.into();
+        Some(local.format("%H:%M").to_string())
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &AgentActivityRow> {
@@ -1719,6 +1828,13 @@ impl AgentSessionViewModel {
                     action: ControlAction::Stop,
                 })
             }
+            ToggleCard(idx) => {
+                self.selected = Some(idx);
+                self.auto_follow = false;
+                self.focus = FocusArea::Timeline;
+                self.toggle_card(idx);
+                Some(AgentSessionMsg::RedrawRequested)
+            }
             ForkHere(idx) => {
                 self.set_fork_index(Some(idx));
                 self.show_fork_tooltip = true;
@@ -1883,7 +1999,7 @@ impl AgentSessionViewModel {
         &mut self,
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<AgentSessionMsg> {
-        use ratatui::crossterm::event::KeyCode;
+        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
         // The sudo approval dialog (M4) takes priority over all other input
         // while present: route every key into it. A final decision emits a
@@ -1964,6 +2080,32 @@ impl AgentSessionViewModel {
                 _ => {
                     // Fall through to normal key handling for special keys
                 }
+            }
+        }
+
+        // On the timeline, `Space` opens or closes the selected card as
+        // `Enter` does, and `y` copies it (AAT-AREQ1, AAT-AREQ2).
+        if matches!(self.focus, FocusArea::Timeline | FocusArea::Control(_))
+            && !self.search_active
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            match key.code {
+                KeyCode::Char(' ') => {
+                    if let Some(idx) = self.selected {
+                        self.auto_follow = false;
+                        self.toggle_card(idx);
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
+                }
+                KeyCode::Char('y') => {
+                    if let Some(idx) = self.selected {
+                        return Some(AgentSessionMsg::ActivateControl {
+                            index: idx,
+                            action: ControlAction::Copy,
+                        });
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -2072,29 +2214,14 @@ impl AgentSessionViewModel {
                 self.move_selection_up(self.viewport_rows.max(1));
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            KeyboardOperation::MoveToNextField => {
+            // The cards have no control box (AAT-AREQ1): `Tab` moves between
+            // the timeline and the Instructions Card, when it is shown.
+            KeyboardOperation::MoveToNextField | KeyboardOperation::MoveToPreviousField => {
                 self.focus = match self.focus {
-                    FocusArea::Timeline => FocusArea::Control(ControlFocus::Copy),
-                    FocusArea::Control(ControlFocus::Copy) => {
-                        FocusArea::Control(ControlFocus::Expand)
+                    FocusArea::Timeline | FocusArea::Control(_) if self.show_task_entry => {
+                        FocusArea::Instructions
                     }
-                    FocusArea::Control(ControlFocus::Expand) => FocusArea::Instructions,
-                    FocusArea::Control(ControlFocus::Stop) => {
-                        FocusArea::Control(ControlFocus::Copy)
-                    }
-                    FocusArea::Instructions => FocusArea::Timeline,
-                };
-                Some(AgentSessionMsg::RedrawRequested)
-            }
-            KeyboardOperation::MoveToPreviousField => {
-                self.focus = match self.focus {
-                    FocusArea::Timeline => FocusArea::Instructions,
-                    FocusArea::Instructions => FocusArea::Control(ControlFocus::Expand),
-                    FocusArea::Control(ControlFocus::Expand) => {
-                        FocusArea::Control(ControlFocus::Copy)
-                    }
-                    FocusArea::Control(ControlFocus::Copy)
-                    | FocusArea::Control(ControlFocus::Stop) => FocusArea::Timeline,
+                    _ => FocusArea::Timeline,
                 };
                 Some(AgentSessionMsg::RedrawRequested)
             }
@@ -2130,9 +2257,14 @@ impl AgentSessionViewModel {
                     }
                 }
                 match self.focus {
-                    FocusArea::Control(focus) => self.build_control_activation(focus),
-                    FocusArea::Timeline => {
-                        self.focus = FocusArea::Control(ControlFocus::Copy);
+                    // `Enter` on the selected card opens it in place, or
+                    // closes it (AAT-AREQ2).
+                    FocusArea::Control(_) | FocusArea::Timeline => {
+                        if let Some(idx) = self.selected {
+                            self.focus = FocusArea::Timeline;
+                            self.auto_follow = false;
+                            self.toggle_card(idx);
+                        }
                         Some(AgentSessionMsg::RedrawRequested)
                     }
                     FocusArea::Instructions => Some(AgentSessionMsg::TaskEntry(
@@ -2149,6 +2281,13 @@ impl AgentSessionViewModel {
                 if self.search_active {
                     self.cancel_search_mode();
                     return Some(AgentSessionMsg::RedrawRequested);
+                }
+                // `Escape` closes the selected card when it is open
+                // (AAT-AREQ2), before it leaves the view.
+                if let Some(idx) = self.selected {
+                    if self.close_card(idx) || self.collapse_group_at(idx) {
+                        return Some(AgentSessionMsg::RedrawRequested);
+                    }
                 }
                 Some(AgentSessionMsg::QuitRequested)
             }
@@ -2223,17 +2362,6 @@ impl AgentSessionViewModel {
         key: ratatui::crossterm::event::KeyEvent,
     ) -> Option<KeyboardOperation> {
         self.resolve_operation(key)
-    }
-
-    fn build_control_activation(&self, focus: ControlFocus) -> Option<AgentSessionMsg> {
-        self.selected.map(|idx| AgentSessionMsg::ActivateControl {
-            index: idx,
-            action: match focus {
-                ControlFocus::Copy => ControlAction::Copy,
-                ControlFocus::Expand => ControlAction::Expand,
-                ControlFocus::Stop => ControlAction::Stop,
-            },
-        })
     }
 
     fn row_text(row: &AgentActivityRow) -> String {
@@ -2623,4 +2751,24 @@ mod presentation_navigation_tests {
         assert_eq!(model.selected, Some(42));
         assert_eq!(model.visible_indices(), vec![21, 22, 42]);
     }
+}
+
+/// A tool's output as its card shows it: without the framing an agent puts
+/// around a command's output (Codex's `Chunk ID:` … `Output:` header), and at
+/// most 400 lines.
+pub fn tool_output_body(output: &str) -> String {
+    const MAX_LINES: usize = 400;
+    let lines: Vec<&str> = output.lines().collect();
+    let framed = lines.first().is_some_and(|first| first.trim_start().starts_with("Chunk ID:"));
+    let start = if framed {
+        lines.iter().position(|line| line.trim() == "Output:").map_or(0, |at| at + 1)
+    } else {
+        0
+    };
+    lines[start.min(lines.len())..]
+        .iter()
+        .take(MAX_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }

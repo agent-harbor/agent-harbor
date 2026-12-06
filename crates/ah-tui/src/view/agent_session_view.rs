@@ -10,9 +10,8 @@ use crate::view::card_rendering::{
 };
 use crate::view::draft_card::{self, DraftCardLayout};
 use crate::view::hit_test::HitTestRegistry;
-use crate::view::title_box::TitleBox;
 use crate::view_model::agent_session_model::{
-    AgentSessionMouseAction, AgentSessionViewModel, ControlFocus, FocusArea, OutputModalKind,
+    AgentSessionMouseAction, AgentSessionViewModel, FocusArea, OutputModalKind,
 };
 use crate::view_model::task_execution::{AgentActivityRow, PipelineMeta, PipelineStatus};
 use ah_domain_types::task::ToolStatus;
@@ -25,11 +24,7 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const CARD_HEADER_HEIGHT: u16 = 3;
-const CARD_BOTTOM_HEIGHT: u16 = 1;
-const CARD_HORIZONTAL_PADDING: u16 = 1;
 const CONTENT_MARGIN_X: u16 = 1; // leave a single column gutter; combined with spine = ~2-space mockup padding
-const MIN_SEGMENT_WIDTH: usize = 3;
 
 // GUI Component Architecture - Nested Controls with Measure/Layout/Render
 #[derive(Debug, Clone, Copy)]
@@ -50,117 +45,7 @@ pub trait Renderable {
 pub trait Component: Measureable + Renderable {}
 impl<T> Component for T where T: Measureable + Renderable {}
 
-// Direct drawing utilities
-fn draw_char_at(frame: &mut Frame, x: u16, y: u16, ch: char, color: Color) {
-    if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
-        cell.set_char(ch);
-        cell.set_fg(color);
-    }
-}
-
-fn draw_string_at(frame: &mut Frame, x: u16, y: u16, s: &str, color: Color) {
-    let mut col = x;
-    for ch in s.chars() {
-        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
-            cell.set_char(ch);
-            cell.set_fg(color);
-        }
-        col += UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
-    }
-}
-
-// ControlBox Component - Segmented control area
-#[derive(Debug, Clone)]
-pub struct ControlSegment {
-    pub content: String,
-    pub style: Style,
-    pub width: usize,
-}
-
-impl From<&str> for ControlSegment {
-    fn from(s: &str) -> Self {
-        ControlSegment {
-            content: s.to_string(),
-            style: Style::default(),
-            width: UnicodeWidthStr::width(s),
-        }
-    }
-}
-
-impl From<String> for ControlSegment {
-    fn from(s: String) -> Self {
-        ControlSegment {
-            width: UnicodeWidthStr::width(s.as_str()),
-            content: s,
-            style: Style::default(),
-        }
-    }
-}
-
-impl ControlSegment {
-    pub fn new(content: impl Into<String>, style: Style) -> Self {
-        let content = content.into();
-        let width = UnicodeWidthStr::width(content.as_str()).max(MIN_SEGMENT_WIDTH);
-        Self {
-            content,
-            width,
-            style,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ControlBox {
-    pub segments: Vec<ControlSegment>,
-    pub focused_segment: Option<ControlFocus>,
-}
-
-impl Measureable for ControlBox {
-    fn measure(&self, _available_width: u16) -> Size {
-        let mut width = 1; // Leading ┤
-        for (i, segment) in self.segments.iter().enumerate() {
-            if i > 0 {
-                width += 1; // │ separator
-            }
-            let segment_width = segment.width + 2; // space S space
-            width += segment_width as u16;
-        }
-        width += 1; // Trailing ├
-        Size { width, height: 1 }
-    }
-}
-
-impl Renderable for ControlBox {
-    fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        // This default implementation is kept for safety but Card::render now handles it directly
-        // to ensure proper integration with the card border.
-        let mut x = area.x;
-        draw_char_at(frame, x, area.y, '├', theme.border);
-        x += 1;
-
-        for (i, segment) in self.segments.iter().enumerate() {
-            if i > 0 {
-                draw_char_at(frame, x, area.y, '│', theme.border);
-                x += 1;
-            }
-
-            let style = if Some(ControlFocus::from_index(i)) == self.focused_segment {
-                Style::default().fg(theme.primary)
-            } else {
-                segment.style
-            };
-
-            let color = style.fg.unwrap_or(theme.muted);
-
-            draw_string_at(frame, x, area.y, &format!(" {} ", segment.content), color);
-            x += segment.width as u16 + 2;
-        }
-
-        draw_char_at(frame, x, area.y, '├', theme.border);
-    }
-}
-
-// ContentArea Component - Multi-line content with borders
+// ContentArea Component - a card's body lines
 //
 // ContentLine supports two modes:
 // 1. Single-style mode: entire line has one optional style (default behavior)
@@ -168,8 +53,8 @@ impl Renderable for ControlBox {
 //    (e.g., diff summary with "+N" in green and "-N" in red)
 //
 // Stderr indicator:
-// When `is_stderr` is true, a red gutter indicator is rendered on the left side
-// of the line using `theme.gutter_stderr_bg` and `theme.gutter_stderr_fg`.
+// When `is_stderr` is true, the cell before the line is painted
+// `theme.gutter_stderr_bg` (the stderr gutter).
 #[derive(Debug, Clone)]
 pub struct ContentLine {
     /// Plain text content (used when spans is empty)
@@ -257,360 +142,321 @@ impl Measureable for ContentArea {
     }
 }
 
-impl Renderable for ContentArea {
-    fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
+/// Where a card's body text starts, in from the band's left edge: one column
+/// more than the header's, so the body reads as the header's.
+const BODY_INSET: u16 = 3;
+/// Where the header's text starts, in from the band's left edge.
+const HEADER_INSET: u16 = 1;
+
+impl ContentArea {
+    /// Draw the lines into `area`, one per row, on `band` (the card's
+    /// background). A line whose first styled span (or whose own style) has a
+    /// background (code, output, diffs) carries that background to the end
+    /// of its row, an inset band inside the card (AAT-AREQ1); every other
+    /// cell keeps the card's background.
+    pub fn render_on(&self, frame: &mut Frame, area: Rect, theme: &Theme, band: Color) {
+        let base = Style::default().fg(theme.text).bg(band);
         for (i, line) in self.lines.iter().enumerate() {
             let y = area.y + i as u16;
             if y >= area.y + area.height {
                 break;
             }
-
-            // Left border - render the same for both stderr and non-stderr lines
-            // The "! " prefix for stderr is included in the content for proper alignment
-            // Note: is_stderr can be used for future styling (e.g., different text color)
-            draw_char_at(frame, area.x, y, '│', theme.border);
-            draw_char_at(frame, area.x + 1, y, ' ', theme.bg);
-
-            // Content
-            let content_x = area.x + 2;
-            let max_content_width = area.width.saturating_sub(4); // borders and padding
-
-            // Render content differently based on whether we have spans or plain text.
-            // All paths use unicode display width to correctly handle CJK double-width
-            // characters and emoji. Byte-index slicing is avoided to prevent panics on
-            // multi-byte UTF-8 boundaries.
-            let content_len = if line.has_spans() {
-                // Multi-span mode: render each span with its own style
-                let mut x_offset: u16 = 0;
-                for (span_text, span_style) in &line.spans {
-                    let style =
-                        span_style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
-                    for ch in span_text.chars() {
-                        let ch_width =
-                            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
-                        if x_offset + ch_width > max_content_width {
-                            break;
-                        }
-                        if let Some(cell) = frame.buffer_mut().cell_mut((content_x + x_offset, y)) {
-                            cell.set_char(ch);
-                            cell.set_style(style);
-                        }
-                        x_offset += ch_width;
-                    }
-                }
-                x_offset as usize
+            let spans: Vec<(&str, Style)> = if line.has_spans() {
+                line.spans
+                    .iter()
+                    .map(|(text, style)| (text.as_str(), base.patch(style.unwrap_or_default())))
+                    .collect()
             } else {
-                // Single-style mode: render plain text with optional style.
-                // Truncate by display width to avoid slicing inside multi-byte chars.
-                let max_w = max_content_width as usize;
-                let text_width = unicode_width::UnicodeWidthStr::width(line.text.as_str());
-                let truncated: String = if text_width > max_w {
-                    let target = max_w.saturating_sub(3);
-                    let mut w = 0usize;
-                    let mut result = String::with_capacity(target + 3);
-                    for ch in line.text.chars() {
-                        let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                        if w + ch_w > target {
-                            break;
-                        }
-                        result.push(ch);
-                        w += ch_w;
-                    }
-                    result.push_str("...");
-                    result
-                } else {
-                    line.text.clone()
-                };
-
-                let line_style =
-                    line.style.unwrap_or_else(|| Style::default().fg(theme.text).bg(theme.bg));
-                let mut x_offset: u16 = 0;
-                for ch in truncated.chars() {
-                    let ch_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
-                    if x_offset + ch_width > max_content_width {
-                        break;
-                    }
-                    if let Some(cell) = frame.buffer_mut().cell_mut((content_x + x_offset, y)) {
-                        cell.set_char(ch);
-                        cell.set_style(line_style);
-                    }
-                    x_offset += ch_width;
-                }
-                x_offset as usize
+                vec![(
+                    line.text.as_str(),
+                    base.patch(line.style.unwrap_or_default()),
+                )]
             };
-
-            // Fill remaining space
-            let remaining = max_content_width.saturating_sub(content_len as u16);
-            for j in 0..remaining {
-                draw_char_at(frame, content_x + content_len as u16 + j, y, ' ', theme.bg);
-            }
-
-            // Right border
-            draw_char_at(frame, area.x + area.width - 2, y, ' ', theme.bg);
-            draw_char_at(frame, area.x + area.width - 1, y, '│', theme.border);
-        }
-    }
-}
-
-// Card Container - Orchestrates the layout of nested components
-#[derive(Debug, Clone)]
-pub struct Card {
-    pub title_box: Option<TitleBox<'static>>,
-    pub control_box: ControlBox,
-    pub content_area: ContentArea,
-}
-
-impl Measureable for Card {
-    fn measure(&self, available_width: u16) -> Size {
-        let inner_width = available_width.saturating_sub(2 * CARD_HORIZONTAL_PADDING + 4); // borders
-
-        // Measure components
-        let title_size = self.title_box.as_ref().map_or(
-            Size {
-                width: 0,
-                height: 0,
-            },
-            |tb| Size {
-                width: (7 + UnicodeWidthStr::width(tb.label.as_ref())) as u16,
-                height: 3,
-            },
-        );
-        let control_size = self.control_box.measure(inner_width);
-        let content_size = self
-            .content_area
-            .measure(inner_width.saturating_sub(title_size.width + control_size.width));
-
-        // Total width is determined by the components
-        let total_width = CARD_HORIZONTAL_PADDING * 2
-            + 4u16
-            + title_size.width
-            + control_size.width
-            + content_size.width;
-        let total_height = CARD_HEADER_HEIGHT + content_size.height + CARD_BOTTOM_HEIGHT;
-
-        Size {
-            width: total_width,
-            height: total_height,
-        }
-    }
-}
-
-impl Renderable for Card {
-    fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        let w = area.width as usize;
-        let pad_left = CARD_HORIZONTAL_PADDING as usize;
-        let pad_right = CARD_HORIZONTAL_PADDING as usize;
-
-        // Paint the full card area with the surface background so borders don't inherit the terminal bg.
-        let buf = frame.buffer_mut();
-        for y in area.y..area.y + area.height {
-            for x in area.x..area.x + area.width {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.set_bg(theme.bg);
+            let inset_bg = if line.has_spans() {
+                line.spans.iter().find_map(|(_, style)| style.and_then(|s| s.bg))
+            } else {
+                line.style.and_then(|s| s.bg)
+            };
+            let fill = Style::default().bg(inset_bg.unwrap_or(band));
+            // A stderr line's gutter: one cell of the stderr colour before
+            // it (a coloured cell, not a glyph).
+            if line.is_stderr && area.x > 0 {
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x - 1, y)) {
+                    cell.set_char(' ');
+                    cell.set_style(Style::default().bg(theme.gutter_stderr_bg));
                 }
             }
-        }
-
-        let border_color = theme.border;
-        let top_y = area.y;
-        let main_y = area.y + 1;
-        let bottom_y = area.y + 2;
-
-        let mut x = area.x + pad_left as u16;
-
-        // 1) Render the rounded corner fragment
-        // Top: "  "
-        // Mid: "╭─"
-        // Bot: "│ "
-        draw_string_at(frame, x, top_y, "  ", border_color);
-        draw_string_at(frame, x, main_y, "╭─", border_color);
-        draw_string_at(frame, x, bottom_y, "│ ", border_color);
-        x += 2;
-
-        // 2) & 3) Render title box (if present)
-        if let Some(ref title_box) = &self.title_box {
-            let label_len = width_of(&title_box.label);
-            let box_width = label_len + 5; // "┤ " + label + " ├─"
-
-            // Top: ╭─────╮
-            draw_string_at(frame, x, top_y, "╭", border_color);
-            draw_string_at(
-                frame,
-                x + 1,
-                top_y,
-                &"─".repeat(label_len + 2),
-                border_color,
-            );
-            draw_string_at(
-                frame,
-                x + 1 + (label_len + 2) as u16,
-                top_y,
-                "╮",
-                border_color,
-            );
-
-            // Mid: ┤ LABEL ├─
-            draw_string_at(frame, x, main_y, "┤ ", border_color);
-            draw_string_at(frame, x + 2, main_y, &title_box.label, theme.text);
-            draw_string_at(frame, x + 2 + label_len as u16, main_y, " ├─", border_color);
-
-            // Bot: ╰─────╯
-            draw_string_at(frame, x, bottom_y, "╰", border_color);
-            draw_string_at(
-                frame,
-                x + 1,
-                bottom_y,
-                &"─".repeat(label_len + 2),
-                border_color,
-            );
-            draw_string_at(
-                frame,
-                x + 1 + (label_len + 2) as u16,
-                bottom_y,
-                "╯",
-                border_color,
-            );
-
-            x += box_width as u16;
-        }
-
-        // 4) Render connecting border to control box
-        // Calculate available width for the dash
-        let control_width = self.control_box.measure(area.width).width as usize;
-        // Total used so far: x - area.x
-        // Total needed at end: control_width + 2 (for "─╮") + pad_right
-        // Available for dash: w - (x - area.x) - (control_width + 2) - pad_right
-        let current_offset = (x - area.x) as usize;
-        let dash_len = w
-            .saturating_sub(current_offset)
-            .saturating_sub(control_width)
-            .saturating_sub(2) // "─╮"
-            .saturating_sub(pad_right);
-
-        // Top: " " * dash_len
-        draw_string_at(frame, x, top_y, &" ".repeat(dash_len), border_color);
-        // Mid: "─" * dash_len
-        draw_string_at(frame, x, main_y, &"─".repeat(dash_len), border_color);
-        // Bot: " " * dash_len
-        draw_string_at(frame, x, bottom_y, &" ".repeat(dash_len), border_color);
-
-        x += dash_len as u16;
-
-        // 5) Render the control box and its segments
-        // Start: Top "╭", Mid "┤", Bot "╰"
-        draw_string_at(frame, x, top_y, "╭", border_color);
-        draw_string_at(frame, x, main_y, "┤", border_color);
-        draw_string_at(frame, x, bottom_y, "╰", border_color);
-        x += 1;
-
-        // Detect if the first segment is a stop button (content is "■")
-        let has_stop_button =
-            self.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
-
-        for (i, segment) in self.control_box.segments.iter().enumerate() {
-            if i > 0 {
-                // Separator: Top "┬", Mid "│", Bot "┴"
-                draw_string_at(frame, x, top_y, "┬", border_color);
-                draw_string_at(frame, x, main_y, "│", border_color);
-                draw_string_at(frame, x, bottom_y, "┴", border_color);
+            let width = area.width;
+            let mut x: u16 = 0;
+            let mut truncated = false;
+            'spans: for (text, style) in spans {
+                for ch in text.chars() {
+                    let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+                    if x + ch_width > width.saturating_sub(1) {
+                        truncated = true;
+                        break 'spans;
+                    }
+                    if let Some(cell) = frame.buffer_mut().cell_mut((area.x + x, y)) {
+                        cell.set_char(ch);
+                        cell.set_style(style);
+                    }
+                    x += ch_width;
+                }
+            }
+            if truncated {
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + x, y)) {
+                    cell.set_char('\u{2026}');
+                    cell.set_style(Style::default().fg(theme.muted).bg(inset_bg.unwrap_or(band)));
+                }
                 x += 1;
             }
-
-            let seg_width = segment.width;
-
-            // Determine if this segment is focused
-            // When stop button is present: 0=Stop, 1=Copy, 2=Expand
-            // When stop button is absent:  0=Copy, 1=Expand
-            let segment_focus = if has_stop_button {
-                match i {
-                    0 => Some(ControlFocus::Stop),
-                    1 => Some(ControlFocus::Copy),
-                    2 => Some(ControlFocus::Expand),
-                    _ => None,
+            for j in x..width {
+                if let Some(cell) = frame.buffer_mut().cell_mut((area.x + j, y)) {
+                    cell.set_char(' ');
+                    cell.set_style(fill);
                 }
-            } else {
-                match i {
-                    0 => Some(ControlFocus::Copy),
-                    1 => Some(ControlFocus::Expand),
-                    _ => None,
-                }
-            };
-
-            // Determine color: use error for focused stop button, primary for other focused segments
-            let color = if segment_focus == self.control_box.focused_segment {
-                if segment_focus == Some(ControlFocus::Stop) {
-                    theme.error // Use bright error color for focused stop button
-                } else {
-                    theme.primary
-                }
-            } else {
-                segment.style.fg.unwrap_or(theme.muted)
-            };
-
-            // Content block: Top "──...", Mid " S ", Bot "──..."
-            // We pad with 1 space on each side: " S "
-            let block_width = seg_width + 2;
-
-            draw_string_at(frame, x, top_y, &"─".repeat(block_width), border_color);
-
-            draw_string_at(frame, x, main_y, " ", border_color);
-            draw_string_at(frame, x + 1, main_y, &segment.content, color);
-            draw_string_at(frame, x + 1 + seg_width as u16, main_y, " ", border_color);
-
-            draw_string_at(frame, x, bottom_y, &"─".repeat(block_width), border_color);
-
-            x += block_width as u16;
+            }
         }
-
-        // End: Top "╮", Mid "├", Bot "╯"
-        draw_string_at(frame, x, top_y, "╮", border_color);
-        draw_string_at(frame, x, main_y, "├", border_color);
-        draw_string_at(frame, x, bottom_y, "╯", border_color);
-        x += 1;
-
-        // 6) Render the short border and the rounded corner
-        // Top: " "
-        // Mid: "─╮"
-        // Bot: " │"
-        draw_string_at(frame, x, top_y, " ", border_color);
-        draw_string_at(frame, x, main_y, "─╮", border_color);
-        draw_string_at(frame, x, bottom_y, " │", border_color);
-        // x += 2; // Done with header
-
-        // Render content area
-        let content_y = area.y + CARD_HEADER_HEIGHT;
-        let content_height = area
-            .height
-            .saturating_sub(CARD_HEADER_HEIGHT.saturating_add(CARD_BOTTOM_HEIGHT));
-        if content_height > 0 {
-            let content_area_rect = Rect {
-                x: area.x + pad_left as u16,
-                y: content_y,
-                width: (w - pad_left - pad_right) as u16,
-                height: content_height,
-            };
-            self.content_area.render(frame, content_area_rect, theme);
-        }
-
-        // Bottom border
-        let footer_y = area.y + area.height - 1;
-        draw_string_at(frame, area.x + pad_left as u16, footer_y, "╰", border_color);
-        let inner_width = w.saturating_sub(pad_left + pad_right + 2);
-        draw_string_at(
-            frame,
-            area.x + pad_left as u16 + 1,
-            footer_y,
-            &"─".repeat(inner_width),
-            border_color,
-        );
-        draw_string_at(
-            frame,
-            area.x + (w - pad_right - 1) as u16,
-            footer_y,
-            "╯",
-            border_color,
-        );
     }
+}
+
+/// An activity card (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ1, AAT-AREQ2):
+/// a band of background colour whose first row is the header (the kind
+/// label, the summary, and right-aligned the duration, the time and the
+/// disclosure mark) and whose body follows, clamped at rest to the style's
+/// lines and whole when the card is open.
+#[derive(Debug, Clone)]
+pub struct Card {
+    /// The kind label (`RAN`, `THOUGHT`, `YOU WROTE`…), bold in its role colour.
+    pub label: String,
+    pub label_style: Style,
+    /// The header's summary after the label.
+    pub summary: Vec<(String, Option<Style>)>,
+    /// A running command's stop mark (`■`), before the duration.
+    pub stop: bool,
+    /// The duration of a timed event (`0:42`).
+    pub duration: Option<String>,
+    /// The event's time (`14:23`), when it is known.
+    pub time: Option<String>,
+    /// The body, every line of it (what an open card shows).
+    pub content_area: ContentArea,
+    /// How many body lines the card shows at rest (AFP-AREQ4's clamp for its
+    /// kind and the style); `None` shows them all.
+    pub rest_lines: Option<usize>,
+    /// The card shows its whole body whatever its state (an unanswered
+    /// question, which takes its answer in place).
+    pub always_open: bool,
+    /// Opening shows more than the body: a collapsed group opens as its
+    /// members (AFP-AREQ1).
+    pub opens_to_more: bool,
+    /// A card of the user's (a prompt), drawn on the user's background so
+    /// the user's and the agent's cards are told apart by colour alone
+    /// (AAT-AREQ1).
+    pub from_user: bool,
+    /// Drawn in the outlined style (AAT-AREQ3): a rounded box around the
+    /// same rows, two rows taller.
+    pub outlined: bool,
+}
+
+/// What a card shows in its current state.
+pub struct CardLayout {
+    /// Body lines shown (from the first).
+    pub shown: usize,
+    /// Body lines not shown (`… +N lines` when non-zero).
+    pub hidden: usize,
+    /// The disclosure mark: `▸` closed, `▾` open, none when there is
+    /// nothing more to show.
+    pub mark: Option<char>,
+}
+
+impl Card {
+    /// A card with `label` in `label_style` and `summary`, no body.
+    pub fn new(label: impl Into<String>, label_style: Style) -> Self {
+        Self {
+            label: label.into(),
+            label_style,
+            summary: Vec::new(),
+            stop: false,
+            duration: None,
+            time: None,
+            content_area: ContentArea { lines: Vec::new() },
+            rest_lines: None,
+            always_open: false,
+            opens_to_more: false,
+            from_user: false,
+            outlined: false,
+        }
+    }
+
+    /// What the card shows at rest (`open` false) or open.
+    pub fn layout(&self, open: bool) -> CardLayout {
+        let total = self.content_area.lines.len();
+        let rest = self.rest_lines.map_or(total, |clamp| clamp.min(total));
+        let has_more = rest < total || self.opens_to_more;
+        if open || self.always_open {
+            CardLayout {
+                shown: total,
+                hidden: 0,
+                mark: (has_more && !self.always_open).then_some('\u{25be}'),
+            }
+        } else {
+            CardLayout {
+                shown: rest,
+                hidden: total - rest,
+                mark: has_more.then_some('\u{25b8}'),
+            }
+        }
+    }
+
+    /// The card's height in rows, at rest or open.
+    pub fn height(&self, open: bool) -> u16 {
+        let layout = self.layout(open);
+        let chrome = if self.outlined { 2 } else { 0 };
+        chrome + 1 + layout.shown as u16 + u16::from(layout.hidden > 0)
+    }
+
+    /// The header's right end: `■ `, the duration, ` · `, the time, the
+    /// mark; each part present only when known.
+    fn header_controls(&self, mark: Option<char>, theme: &Theme) -> Vec<(String, Style)> {
+        let mut parts: Vec<(String, Style)> = Vec::new();
+        if self.stop {
+            parts.push((
+                "\u{25a0} ".to_string(),
+                Style::default().fg(theme.dim_error),
+            ));
+        }
+        if let Some(duration) = &self.duration {
+            parts.push((duration.clone(), Style::default().fg(theme.text)));
+        }
+        if let Some(time) = &self.time {
+            if self.duration.is_some() {
+                parts.push((" \u{b7} ".to_string(), Style::default().fg(theme.muted)));
+            }
+            parts.push((time.clone(), Style::default().fg(theme.muted)));
+        }
+        if let Some(mark) = mark {
+            if !parts.is_empty() {
+                parts.push((" ".to_string(), Style::default()));
+            }
+            parts.push((mark.to_string(), Style::default().fg(theme.muted)));
+        }
+        parts
+    }
+
+    /// Draw the card into `area` (its full height for `open`) on `band`.
+    /// Returns the header row, which a click toggles.
+    pub fn render_band(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        theme: &Theme,
+        band: Color,
+        open: bool,
+    ) -> Rect {
+        let layout = self.layout(open);
+        let fill = Style::default().bg(band);
+        for y in area.y..area.y.saturating_add(area.height) {
+            for x in area.x..area.x.saturating_add(area.width) {
+                if let Some(cell) = frame.buffer_mut().cell_mut((x, y)) {
+                    cell.set_char(' ');
+                    cell.set_style(fill);
+                }
+            }
+        }
+        let header = Rect {
+            height: 1.min(area.height),
+            ..area
+        };
+        // The right end first, so the summary is cut where it begins.
+        let controls = self.header_controls(layout.mark, theme);
+        let controls_width: u16 = controls.iter().map(|(text, _)| width_of(text) as u16).sum();
+        let right = area.x + area.width.saturating_sub(1);
+        let controls_x = right.saturating_sub(controls_width);
+        let mut x = controls_x;
+        for (text, style) in &controls {
+            draw_styled(frame, x, area.y, text, fill.patch(*style), right);
+            x += width_of(text) as u16;
+        }
+        let left_end = controls_x.saturating_sub(if controls.is_empty() { 0 } else { 2 });
+        let mut x = area.x + HEADER_INSET;
+        x = draw_styled(
+            frame,
+            x,
+            area.y,
+            &self.label,
+            fill.patch(self.label_style),
+            left_end,
+        );
+        if !self.summary.is_empty() {
+            x = draw_styled(frame, x, area.y, " ", fill, left_end);
+            let base = fill.fg(theme.text);
+            for (text, style) in &self.summary {
+                let style = base.patch(style.unwrap_or_default());
+                let before = x;
+                x = draw_styled(frame, x, area.y, text, style, left_end);
+                if x - before < width_of(text) as u16 {
+                    // Cut: the last cell says so.
+                    if x > area.x + HEADER_INSET {
+                        draw_styled(
+                            frame,
+                            x.saturating_sub(1),
+                            area.y,
+                            "\u{2026}",
+                            fill.fg(theme.muted),
+                            left_end + 1,
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        // The body, then the clamp's `… +N lines`.
+        if area.height > 1 && layout.shown > 0 {
+            let body = Rect {
+                x: area.x + BODY_INSET,
+                y: area.y + 1,
+                width: area.width.saturating_sub(BODY_INSET + 1),
+                height: (area.height - 1).min(layout.shown as u16),
+            };
+            let shown = ContentArea {
+                lines: self.content_area.lines[..layout.shown].to_vec(),
+            };
+            shown.render_on(frame, body, theme, band);
+        }
+        if layout.hidden > 0 {
+            let y = area.y + 1 + layout.shown as u16;
+            if y < area.y + area.height {
+                let noun = if layout.hidden == 1 { "line" } else { "lines" };
+                draw_styled(
+                    frame,
+                    area.x + BODY_INSET,
+                    y,
+                    &format!("\u{2026} +{} {noun}", layout.hidden),
+                    fill.fg(theme.muted),
+                    right,
+                );
+            }
+        }
+        header
+    }
+}
+
+/// Draw `text` from `x` on row `y` in `style`, stopping before `end`;
+/// returns the column after the last cell drawn.
+fn draw_styled(frame: &mut Frame, x: u16, y: u16, text: &str, style: Style, end: u16) -> u16 {
+    let mut col = x;
+    for ch in text.chars() {
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0) as u16;
+        if col + w > end {
+            break;
+        }
+        if let Some(cell) = frame.buffer_mut().cell_mut((col, y)) {
+            cell.set_char(ch);
+            cell.set_style(style);
+        }
+        col += w;
+    }
+    col
 }
 
 fn width_of(text: &str) -> usize {
@@ -809,14 +655,57 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
-/// Control-box time shown for a card whose row carries no event time
-/// (AFID-AREQ7: a value the view cannot know is shown as unknown, never as a
-/// plausible clock reading).
-const UNKNOWN_TIME: &str = "--:--";
+/// What a card needs to know besides its row: the style (AFP-AREQ4), the
+/// render clock, and the view model's wall clock for the header's time.
+#[derive(Clone, Copy)]
+pub struct CardContext<'a> {
+    /// The presentation level (the style), which sets the rest clamps.
+    pub level: u8,
+    pub render_now: Option<std::time::Instant>,
+    pub vm: Option<&'a AgentSessionViewModel>,
+    pub dimmed: bool,
+}
+
+impl CardContext<'_> {
+    fn time_of(&self, at: std::time::Instant) -> Option<String> {
+        self.vm.and_then(|vm| vm.wall_time_label(at))
+    }
+}
+
+/// A content line as header summary spans.
+fn summary_of(line: &ContentLine) -> Vec<(String, Option<Style>)> {
+    if line.has_spans() {
+        line.spans.clone()
+    } else {
+        vec![(line.text.clone(), line.style)]
+    }
+}
+
+/// Whether a content line shows nothing.
+fn is_blank(line: &ContentLine) -> bool {
+    if line.has_spans() {
+        line.spans.iter().all(|(text, _)| text.trim().is_empty())
+    } else {
+        line.text.trim().is_empty()
+    }
+}
+
+/// The first non-blank line as the summary and the lines after it as the
+/// body.
+fn split_summary(lines: Vec<ContentLine>) -> (Vec<(String, Option<Style>)>, Vec<ContentLine>) {
+    let mut lines = lines.into_iter().skip_while(is_blank);
+    let summary = lines.next().map(|line| summary_of(&line)).unwrap_or_default();
+    (summary, lines.collect())
+}
+
+fn label_style(color: Color) -> Style {
+    Style::default().fg(color).add_modifier(Modifier::BOLD)
+}
 
 /// A collapsed group's card: `READ 4 FILES` and its subjects, or a turn's
 /// summary (`WORKED`, `read 6 files · ran 4 commands`), in the patterns of
-/// AFP-AREQ5 (the state in the colour, the expand hint on the card).
+/// AFP-AREQ5 (the state in the colour); `Enter` opens it in place, as its
+/// members.
 fn format_group_card(
     group: &crate::view_model::activity_presentation::GroupRow,
     theme: &Theme,
@@ -828,61 +717,40 @@ fn format_group_card(
     } else {
         theme.success
     };
-    let mut first = ContentLine::plain(String::new());
-    first.spans = vec![
-        ("\u{25cf} ".to_string(), Some(Style::default().fg(state))),
-        (group.detail.clone(), Some(Style::default().fg(theme.text))),
-    ];
-    let hint = if group.failed > 0 && !group.summary {
-        format!("{} failed \u{b7} Enter expands", group.failed)
-    } else {
-        format!("{} rows \u{b7} Enter expands", group.members.len())
-    };
-    let lines = vec![
-        first,
-        ContentLine::styled(hint, Style::default().fg(theme.muted)),
-    ];
-    Card {
-        title_box: Some(TitleBox {
-            label: group.title.to_uppercase().into(),
-        }),
-        control_box: ControlBox {
-            segments: vec!["\u{25b8}".into()],
-            focused_segment: None,
-        },
-        content_area: ContentArea { lines },
+    let mut card = Card::new(group.title.to_uppercase(), label_style(state));
+    card.summary = vec![(group.detail.clone(), None)];
+    // `Enter` opens it in place as its members.
+    card.summary.push((
+        format!("  {} rows", group.members.len()),
+        Some(Style::default().fg(theme.muted)),
+    ));
+    if group.failed > 0 && !group.summary {
+        card.summary.push((
+            format!(" \u{b7} {} failed", group.failed),
+            Some(Style::default().fg(theme.error)),
+        ));
     }
+    card.opens_to_more = true;
+    card
 }
 
-fn format_activity_row(
-    row: &AgentActivityRow,
-    theme: &Theme,
-    _dimmed: bool,
-    render_now: Option<std::time::Instant>,
-) -> Card {
+fn format_activity_row(row: &AgentActivityRow, theme: &Theme, ctx: CardContext<'_>) -> Card {
+    let message_clamp = crate::view_model::activity_presentation::message_lines_at_rest(ctx.level);
+    let output_clamp = crate::view_model::activity_presentation::output_lines_at_rest(ctx.level);
     match row {
         AgentActivityRow::AgentThought { thought } => {
-            // Parse markdown content for thought cards
-            // This handles headers, bullet points, and code blocks
             let parsed = parse_markdown(thought);
-            let content_lines = markdown_to_content_lines(&parsed, theme);
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: "THOUGHT".into(),
-                }),
-                control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    lines: if content_lines.is_empty() {
-                        vec![ContentLine::plain(thought.clone())]
-                    } else {
-                        content_lines
-                    },
-                },
-            }
+            let lines = markdown_to_content_lines(&parsed, theme);
+            let (summary, body) = if lines.is_empty() {
+                (vec![(thought.clone(), None)], Vec::new())
+            } else {
+                split_summary(lines)
+            };
+            let mut card = Card::new("THOUGHT", label_style(theme.success));
+            card.summary = summary;
+            card.content_area.lines = body;
+            card.rest_lines = message_clamp.map(|lines| lines.saturating_sub(1));
+            card
         }
         AgentActivityRow::AgentEdit {
             file_path,
@@ -890,92 +758,48 @@ fn format_activity_row(
             lines_removed,
             description,
         } => {
-            // Use the specialized card_rendering function for the summary
-            // This creates colored diff summary: "file.rs +5 -3"
-            // where +5 is green (accent) and -3 is red (error)
             let summary_line =
                 format_edited_card_summary(file_path, *lines_added, *lines_removed, theme);
-            let mut content_lines = vec![summary_line];
-
-            // Format diff content with proper colors if available
+            let mut card = Card::new("EDITED", label_style(theme.success));
+            card.summary = summary_of(&summary_line);
             if let Some(desc) = description {
-                let diff_lines = format_diff_lines(desc, theme);
-                content_lines.extend(diff_lines);
+                card.content_area.lines = format_diff_lines(desc, theme);
             }
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: "EDITED".into(),
-                }),
-                control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    lines: content_lines,
-                },
-            }
+            card.rest_lines = output_clamp;
+            card
         }
         AgentActivityRow::AgentRead { file_path, range } => {
-            // Use the specialized card_rendering function for read cards
-            // This formats as: "file.rs (lines 40-50)" with proper styling
-            let content_lines = format_read_card_content(file_path, range.as_deref(), theme);
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: "READ".into(),
-                }),
-                control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    lines: content_lines,
-                },
-            }
+            let (summary, body) =
+                split_summary(format_read_card_content(file_path, range.as_deref(), theme));
+            let mut card = Card::new("READ", label_style(theme.success));
+            card.summary = summary;
+            card.content_area.lines = body;
+            card.rest_lines = output_clamp;
+            card
         }
         AgentActivityRow::AgentDeleted {
             file_path,
             lines_removed,
         } => {
-            // Use the specialized card_rendering function for deleted cards
-            // This displays the file path and line count in error (red) color
-            let content_line = format_deleted_card_content(file_path, *lines_removed, theme);
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: "DELETED".into(),
-                }),
-                control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    lines: vec![content_line],
-                },
-            }
+            let line = format_deleted_card_content(file_path, *lines_removed, theme);
+            let mut card = Card::new("DELETED", label_style(theme.success));
+            card.summary = summary_of(&line);
+            card
         }
         AgentActivityRow::UserInput {
             author,
             content,
             input_type,
             confirmed,
-            timestamp: _timestamp,
+            timestamp,
         } => {
-            // Generate the title based on author and input type:
-            // - Current user (author == "you"/"YOU"): "YOU WROTE" or "YOU SAID"
-            // - Collaborative user: "JOHN WROTE" or "JOHN SAID"
+            // "YOU WROTE" / "YOU SAID", or the collaborator's name.
             let verb = input_type.verb();
             let label = if author.eq_ignore_ascii_case("you") {
                 format!("YOU {}", verb)
             } else {
                 format!("{} {}", author.to_ascii_uppercase(), verb)
             };
-
-            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()];
-
-            // Place spinner inside the card body (lower-right) instead of control box.
-            // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
             let display_content = if !*confirmed {
                 if let Some(spinner) = theme.spinners.get("awaiting_confirmation") {
                     let frame = spinner.current_frame(std::time::Duration::ZERO);
@@ -986,25 +810,20 @@ fn format_activity_row(
             } else {
                 content.clone()
             };
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: label.into(),
-                }),
-                control_box: ControlBox {
-                    segments,
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    // Split on newlines so each line maps to its own terminal row.
-                    lines: display_content.split('\n').map(ContentLine::plain).collect(),
-                },
-            }
+            let (summary, body) =
+                split_summary(display_content.split('\n').map(ContentLine::plain).collect());
+            let mut card = Card::new(label, label_style(theme.primary));
+            card.summary = summary;
+            card.content_area.lines = body;
+            card.rest_lines = message_clamp.map(|lines| lines.saturating_sub(1));
+            card.time = ctx.time_of(*timestamp);
+            card.from_user = true;
+            card
         }
         AgentActivityRow::ToolUse {
             tool_name,
             command,
-            tool_execution_id: _,
+            tool_execution_id,
             last_line,
             completed,
             status,
@@ -1012,133 +831,107 @@ fn format_activity_row(
             start_time,
             end_time,
         } => {
-            let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
-            // The `$ …` line shows the actual command the tool ran when we have
-            // it (e.g. a shell command from the tool_use args); otherwise it
-            // falls back to the tool name. The title box keeps the tool-name
-            // label ("RAN Bash") so the card type stays identifiable.
+            // The header names the command the tool ran, when known, else the
+            // tool; the label is RAN (coloured by its exit) or RUNNING.
             let display_command = command.as_deref().unwrap_or(tool_name);
-            let title_label = if *completed {
-                format!("RAN {}", command_name)
+            let command_name = tool_name.split_whitespace().next().unwrap_or(tool_name);
+            let (verb, color) = if *completed {
+                let failed = matches!(status, ToolStatus::Failed)
+                    || pipeline.as_ref().is_some_and(|p| {
+                        p.segments.last().and_then(|s| s.exit_code).is_some_and(|code| code != 0)
+                    });
+                ("RAN", if failed { theme.error } else { theme.success })
             } else {
-                format!("RUNNING {}", command_name)
+                ("RUNNING", theme.primary)
             };
-
-            // Build control segments with optional stop button for running commands.
-            // Stop button uses dim-error color when idle, error color when focused/hover.
-            // The stop button is rendered as "■" (filled square) per the PRD spec.
-            let mut segments: Vec<ControlSegment> = Vec::new();
-            if !*completed {
-                // Add stop button for running commands (index 0)
-                segments.push(ControlSegment::new(
-                    "■",
-                    Style::default().fg(theme.dim_error),
-                ));
-            }
-
-            // Compute elapsed time display:
-            // - For running commands: show live "MM:SS" elapsed since start
-            // - For completed commands: show frozen duration from start to end
-            let elapsed_display = if let Some(end) = end_time {
-                // Completed: show the frozen duration
-                crate::view_model::task_execution::format_elapsed_time(*end - *start_time)
-            } else {
-                // Running: compute live elapsed time
-                crate::view_model::task_execution::format_elapsed_time(
-                    render_now.unwrap_or_else(std::time::Instant::now) - *start_time,
-                )
-            };
-
-            // Standard control segments: Copy, Expand, Timestamp
-            segments.push("❐".into());
-            segments.push("▼".into());
-            segments.push(elapsed_display.into());
-
-            // Build content lines with pipeline-aware coloring
-            let mut content_lines: Vec<ContentLine> = Vec::new();
-
-            // Format the command line with per-segment coloring when pipeline metadata is available
-            // This applies semantic colors: green for success, red for failure, gray for skipped
+            // The label names the tool (`RAN Bash`), which the native
+            // clients show and AFID-AREQ4 preserves.
+            let mut card = Card::new(format!("{verb} {command_name}"), label_style(color));
+            let total_size: Option<String> = pipeline.as_ref().map(|p| {
+                let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
+                crate::view_model::task_execution::format_bytes(total_bytes)
+            });
+            let mut summary = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
             if pipeline.is_some() || *completed {
-                // Compute output size from pipeline segments if available
-                let total_size: Option<String> = pipeline.as_ref().map(|p| {
-                    let total_bytes: u64 = p.segments.iter().map(|s| s.output_bytes).sum();
-                    crate::view_model::task_execution::format_bytes(total_bytes)
-                });
-
-                let formatted_line = format_command_line(
-                    display_command, // Don't include "$ " prefix - it's added separately below
+                let formatted = format_command_line(
+                    display_command,
                     theme,
                     Some(*status),
                     total_size.as_deref(),
-                    false, // not dimmed
+                    ctx.dimmed,
                     pipeline.as_ref(),
                 );
-                // Prepend the "$ " prompt with muted styling, then add the colored command
-                let mut spans = vec![("$ ".to_string(), Some(Style::default().fg(theme.muted)))];
-                let mut formatted_content = line_to_content_line(formatted_line);
-                spans.append(&mut formatted_content.spans);
-                content_lines.push(ContentLine::with_spans(spans));
+                summary.extend(summary_of(&line_to_content_line(formatted)));
             } else {
-                // Fallback to plain text for incomplete commands without pipeline metadata
-                content_lines.push(ContentLine::plain(format!("$ {}", display_command)));
+                summary.push((display_command.to_string(), None));
             }
-
-            if let Some(line) = last_line {
-                // Detect stderr lines (prefixed with "! " from CommandChunk processing)
-                // The "! " prefix is kept in the content for proper alignment with other lines
-                if line.starts_with("! ") {
-                    // Mark as stderr for potential styling purposes (e.g., different text color)
-                    content_lines.push(ContentLine::stderr(line.clone()));
+            card.summary = summary;
+            card.stop = !*completed;
+            let elapsed = match end_time {
+                Some(end) => end.saturating_duration_since(*start_time),
+                None => ctx
+                    .render_now
+                    .unwrap_or_else(std::time::Instant::now)
+                    .saturating_duration_since(*start_time),
+            };
+            card.duration = Some(crate::view_model::task_execution::format_elapsed_time(
+                elapsed,
+            ));
+            card.time = ctx.time_of(*start_time);
+            // The output, on the inset output band (AAT-AREQ1): the whole
+            // output when the tool finished with one, else its last line.
+            let output = ctx.vm.and_then(|vm| vm.tool_output(tool_execution_id));
+            if let Some(output) = output {
+                card.content_area.lines = output
+                    .lines()
+                    .map(|line| {
+                        ContentLine::styled(
+                            line.to_string(),
+                            Style::default().fg(theme.text).bg(theme.code_bg),
+                        )
+                    })
+                    .collect();
+            } else if let Some(line) = last_line {
+                let style = if line.starts_with("! ") {
+                    Style::default().fg(theme.error).bg(theme.code_bg)
                 } else {
-                    content_lines.push(ContentLine::plain(line.clone()));
-                }
+                    Style::default().fg(theme.text).bg(theme.code_bg)
+                };
+                card.content_area.lines = vec![
+                    ContentLine::styled(line.clone(), style).with_stderr(line.starts_with("! ")),
+                ];
             }
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: title_label.into(),
-                }),
-                control_box: ControlBox {
-                    segments,
-                    focused_segment: None,
-                },
-                content_area: ContentArea {
-                    lines: content_lines,
-                },
-            }
+            card.rest_lines = output_clamp;
+            card
         }
         AgentActivityRow::Plan {
             entries,
             is_update,
             timestamp: _,
         } => {
-            // Determine the title based on whether this is an update
-            let title_label = if *is_update {
-                "PLAN UPDATE".to_string()
-            } else {
-                "PLAN".to_string()
-            };
-
-            // Format the plan entries using the card_rendering function
-            let content_lines = format_plan_card_content(entries, *is_update, theme);
-
-            Card {
-                title_box: Some(TitleBox {
-                    label: title_label.into(),
-                }),
-                control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-                    focused_segment: None,
+            let label = if *is_update { "PLAN UPDATE" } else { "PLAN" };
+            let lines = format_plan_card_content(entries, *is_update, theme);
+            let mut card = Card::new(label, label_style(theme.primary));
+            let done = entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.status,
+                        crate::view_model::task_execution::PlanStatusVM::Completed
+                    )
+                })
+                .count();
+            card.summary = vec![(
+                if entries.is_empty() {
+                    "No plan items".to_string()
+                } else {
+                    format!("{done}/{} done", entries.len())
                 },
-                content_area: ContentArea {
-                    lines: if content_lines.is_empty() {
-                        vec![ContentLine::plain("No plan items".to_string())]
-                    } else {
-                        content_lines
-                    },
-                },
-            }
+                None,
+            )];
+            card.content_area.lines = lines;
+            card.rest_lines = message_clamp;
+            card
         }
         AgentActivityRow::AgentQuestion(q) => format_agent_question_card(q, theme),
     }
@@ -1146,33 +939,34 @@ fn format_activity_row(
 
 /// Build the inline **AGENT QUESTION** card (Agent-Question-Automation M7).
 ///
-/// The prompt is shown first, then a per-kind affordance:
+/// The prompt's first line is the header's summary, the rest of it and then
+/// a per-kind affordance the body:
 /// - `single_choice` / `multi_choice`: a numbered, selectable option list with
 ///   a `>` cursor on the highlighted row and `[x]`/`( )` markers for multi;
 /// - `free_form`: a free-text input line with the typed buffer and a caret;
 /// - `confirmation`: a `[y] Yes  [n] No` prompt.
 ///
 /// Once answered in place, the card renders the resolved answer instead of the
-/// input affordance. The blocked accent (warning-colored border) is applied by
-/// [`render_card`] for unanswered questions.
+/// input affordance. An unanswered question is always open and its band is
+/// `surface_attention` ([`render_card`]).
 fn format_agent_question_card(
     q: &crate::view_model::task_execution::AgentQuestionRow,
     theme: &Theme,
 ) -> Card {
     use ah_rest_api_contract::types::SessionAgentQuestionKind as Kind;
 
-    let mut lines: Vec<ContentLine> = Vec::new();
-    for prompt_line in q.prompt.split('\n') {
-        lines.push(ContentLine::styled(
-            prompt_line.to_string(),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ));
-    }
-    lines.push(ContentLine::plain(String::new()));
+    let mut prompt = q.prompt.split('\n');
+    let first = prompt.next().unwrap_or_default().to_string();
+    let mut lines: Vec<ContentLine> = prompt
+        .map(|line| {
+            ContentLine::styled(
+                line.to_string(),
+                Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            )
+        })
+        .collect();
 
     if let Some(answer) = &q.answer {
-        // Answered in place: show the resolved answer (rendered like a
-        // "YOU RESPONDED" resolution) instead of the input affordance.
         lines.push(ContentLine::with_spans(vec![
             (
                 "✓ You answered: ".to_string(),
@@ -1225,20 +1019,14 @@ fn format_agent_question_card(
         }
     }
 
-    Card {
-        title_box: Some(TitleBox {
-            label: "AGENT QUESTION".into(),
-        }),
-        control_box: ControlBox {
-            segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
-            focused_segment: None,
-        },
-        content_area: ContentArea { lines },
-    }
-}
-
-fn card_height(data: &Card) -> u16 {
-    data.measure(u16::MAX).height
+    let mut card = Card::new("AGENT QUESTION", label_style(theme.warning));
+    card.summary = vec![(
+        first,
+        Some(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+    )];
+    card.content_area.lines = lines;
+    card.always_open = q.is_unanswered();
+    card
 }
 
 fn render_spine(frame: &mut Frame, area: Rect, theme: &Theme) {
@@ -1259,105 +1047,111 @@ fn split_with_spines(area: Rect) -> [Rect; 3] {
     [chunks[0], chunks[1], chunks[2]]
 }
 
+/// The band a card is painted on (AAT-AREQ1): the selected card's is
+/// `surface_selected`, an unanswered question's `surface_attention`, a
+/// user's card's `surface_raised`, every agent card's (the Hero Card's
+/// among them) `surface`.
+fn card_band(theme: &Theme, from_user: bool, selected: bool, blocked: bool) -> Color {
+    if selected {
+        theme.surface_selected
+    } else if blocked {
+        theme.surface_attention
+    } else if from_user {
+        theme.surface_raised
+    } else {
+        theme.surface
+    }
+}
+
+/// Draw one card and register its hit zones: the header row toggles it, the
+/// stop mark stops a running command.
 #[allow(clippy::too_many_arguments)]
 fn render_card(
     frame: &mut Frame,
     area: Rect,
-    data: Card,
+    card: &Card,
     theme: &Theme,
+    open: bool,
     hero: bool,
     dimmed: bool,
     selected: bool,
-    control_focus: Option<ControlFocus>,
     hits: Option<&mut HitTestRegistry<AgentSessionMouseAction>>,
     index: Option<usize>,
     is_search_match: bool,
     is_current_search_match: bool,
     blocked: bool,
 ) {
-    // Update the card's control focus
-    let mut card = data;
-    card.control_box.focused_segment = control_focus;
-
-    // Create themed version for rendering
+    let band = card_band(theme, card.from_user, selected, blocked);
     let mut render_theme = theme.clone();
-
-    // Determine border color with search highlighting priority:
-    // 1. Current search match gets brightest highlight
-    // 2. Other search matches get regular highlight
-    // 3. Blocked (unanswered AGENT QUESTION) gets the warning accent — the
-    //    agent is STOPPED waiting for this answer (Agent-Question-Automation M7)
-    // 4. Hero card gets accent color
-    // 5. Selected card gets focused border
-    // 6. Dimmed cards get dim border
-    // 7. Normal cards get regular border
-    render_theme.border = if is_current_search_match {
-        theme.search_current_match_bg // Use the highlight color for border
+    if dimmed {
+        render_theme.text = theme.dim_text;
+    }
+    let mut card = card.clone();
+    if dimmed {
+        card.label_style = card.label_style.fg(theme.dim_text);
+    }
+    // A search match marks the label with the match colours.
+    if is_current_search_match {
+        card.label_style = card
+            .label_style
+            .fg(theme.search_current_match_fg)
+            .bg(theme.search_current_match_bg);
     } else if is_search_match {
-        theme.search_match_bg // Use the search match color for border
-    } else if blocked {
-        theme.warning
-    } else if hero {
-        theme.accent
-    } else if selected {
-        theme.border_focused
-    } else if dimmed {
-        theme.dim_border
+        card.label_style = card.label_style.fg(theme.search_match_fg).bg(theme.search_match_bg);
+    }
+    let header = if card.outlined {
+        // The outlined style (AAT-AREQ3): the same rows inside a rounded
+        // box on the base colour; the box's colour says what the band's
+        // background says in the bands style.
+        let border = if selected {
+            theme.border_focused
+        } else if blocked {
+            theme.warning
+        } else if hero {
+            theme.accent
+        } else if dimmed {
+            theme.dim_border
+        } else {
+            theme.border
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(Style::default().fg(border).bg(theme.bg))
+            .style(Style::default().bg(theme.bg));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let mut inside = card.clone();
+        inside.outlined = false;
+        let inner_band = if selected {
+            theme.surface_selected
+        } else {
+            theme.bg
+        };
+        inside.render_band(frame, inner, &render_theme, inner_band, open)
     } else {
-        theme.border
+        card.render_band(frame, area, &render_theme, band, open)
     };
-    render_theme.surface = theme.surface;
-    render_theme.text = if dimmed { theme.dim_text } else { theme.text };
-
-    // Render the card component
-    card.render(frame, area, &render_theme);
-
-    // Register hit zones for interactive control segments
     if let (Some(hits), Some(index)) = (hits, index) {
-        let control_width = card.control_box.measure(area.width).width as usize;
-        let control_start_x = area.x + (area.width as usize - control_width) as u16;
-
-        // Detect if the first segment is a stop button (running commands have "■" as first segment)
-        let has_stop_button =
-            card.control_box.segments.first().map(|s| s.content == "■").unwrap_or(false);
-
-        let mut seg_x = control_start_x + 1; // Skip the opening ┤
-        for (i, segment) in card.control_box.segments.iter().enumerate() {
-            if i > 0 {
-                seg_x += 1; // Skip the │ separator
-            }
-
-            let segment_width = (segment.width + 2) as u16;
-            let hit_area = Rect {
-                x: seg_x,
-                y: area.y + 1, // Main line
-                width: segment_width,
-                height: 1,
-            };
-
-            // Map segment index to action, accounting for optional stop button
-            // When stop button is present: 0=Stop, 1=Copy, 2=Expand, 3=Timestamp
-            // When stop button is absent:  0=Copy, 1=Expand, 2=Timestamp
-            let action = if has_stop_button {
-                match i {
-                    0 => AgentSessionMouseAction::Stop(index),
-                    1 => AgentSessionMouseAction::Copy(index),
-                    2 => AgentSessionMouseAction::Expand(index),
-                    _ => continue, // Skip timestamp segment
-                }
-            } else {
-                match i {
-                    0 => AgentSessionMouseAction::Copy(index),
-                    1 => AgentSessionMouseAction::Expand(index),
-                    _ => continue, // Skip timestamp segment
-                }
-            };
-
-            hits.register(hit_area, action);
-            seg_x += segment_width;
+        if card.stop {
+            // The stop mark sits at the start of the right end.
+            let right = card.header_controls(card.layout(open).mark, theme);
+            let width: u16 = right.iter().map(|(text, _)| width_of(text) as u16).sum();
+            let x = header.x + header.width.saturating_sub(1).saturating_sub(width);
+            hits.register(
+                Rect {
+                    x,
+                    y: header.y,
+                    width: 1,
+                    height: 1,
+                },
+                AgentSessionMouseAction::Stop(index),
+            );
         }
+        hits.register(header, AgentSessionMouseAction::ToggleCard(index));
     }
 }
+
 fn render_task_entry_card(
     frame: &mut Frame,
     area: Rect,
@@ -1552,13 +1346,27 @@ pub fn render_agent_session(
     };
     let hero_idx = vm.activity().len().saturating_sub(1);
     let hero_row = vm.activity().get(hero_idx);
-    let hero_height = hero_row
-        .map(|row| card_height(&format_activity_row(row, theme, false, render_now)))
-        .unwrap_or(6);
+    let card_context = |dimmed: bool| CardContext {
+        level: vm.verbosity(),
+        render_now,
+        vm: Some(vm),
+        dimmed,
+    };
+    let outlined = theme.activity_card_style == crate::theme::ActivityCardStyle::Outlined;
+    let hero_card = hero_row.map(|row| {
+        let mut card = format_activity_row(row, theme, card_context(false));
+        card.outlined = outlined;
+        card
+    });
+    // The Hero Card takes at most half the view, so the timeline keeps room.
+    let hero_height = hero_card
+        .as_ref()
+        .map(|card| card.height(vm.is_card_open(hero_idx)).min(inner.height / 2).max(1) + 1)
+        .unwrap_or(0);
 
     let header_height = 2u16;
     let footer_height = 1u16;
-    let min_timeline = CARD_HEADER_HEIGHT + CARD_BOTTOM_HEIGHT + 1;
+    let min_timeline = 3u16;
     let fixed_heights = header_height + hero_height + footer_height;
     if fixed_heights + instruction_height + min_timeline > inner.height {
         let overflow = fixed_heights + instruction_height + min_timeline - inner.height;
@@ -1589,6 +1397,7 @@ pub fn render_agent_session(
 
     // Header
     let header = Paragraph::new(Line::from(vec![
+        Span::raw(" "),
         Span::styled(
             "Agent Activity",
             Style::default().fg(theme.primary).add_modifier(Modifier::BOLD),
@@ -1605,8 +1414,15 @@ pub fn render_agent_session(
             Style::default().fg(theme.muted),
         ),
     ]))
-    .style(Style::default().bg(theme.bg));
-    frame.render_widget(header, layout[0]);
+    // The title row is a `surface` band across the screen (AAT-AREQ1).
+    .style(Style::default().bg(theme.surface));
+    let title_row = Rect {
+        x: area.x,
+        width: area.width,
+        height: 1.min(layout[0].height),
+        ..layout[0]
+    };
+    frame.render_widget(header, title_row);
 
     // Timeline area
     let [tl_left, tl_center_raw, tl_right] = split_with_spines(layout[1]);
@@ -1622,48 +1438,100 @@ pub fn render_agent_session(
     let visible_indices: Vec<usize> =
         vm.visible_indices().into_iter().filter(|idx| *idx != hero_idx).collect();
 
-    // Bottom-anchored layout: new cards appear at the bottom (just above hero/task entry),
-    // pushing older cards up. We render from bottom to top.
-    //
-    // First pass: calculate heights and determine which cards fit
-    let mut card_data: Vec<(usize, Card, u16, bool, bool)> = Vec::new();
-    let mut total_height: u16 = 0;
-    for idx in visible_indices.iter().rev() {
-        let row = &vm.activity()[*idx];
-        let dimmed = vm.is_event_dimmed(*idx);
-        // An unanswered blocking AGENT QUESTION gets the blocked accent.
+    // Bottom-anchored layout: new cards appear at the bottom (just above the
+    // Hero Card), pushing older cards up. Which cards fit, and where each
+    // header sits, is decided at rest; an open card's extra rows then push
+    // the cards after it down, so opening one moves no text above it or of
+    // its own (AFP-AREQ8). One row of the base colour separates two cards.
+    struct Placed {
+        idx: usize,
+        card: Card,
+        dimmed: bool,
+        blocked: bool,
+        open: bool,
+    }
+    let place = |idx: usize| -> Placed {
+        let row = &vm.activity()[idx];
+        let dimmed = vm.is_event_dimmed(idx);
+        // An unanswered blocking AGENT QUESTION is on the attention band.
         let blocked = matches!(
             row,
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
         // A collapsed run (AFP-AREQ3) or turn (level 0) is one card.
-        let data = match vm.collapsed_group_at(*idx) {
+        let mut card = match vm.collapsed_group_at(idx) {
             Some(group) => format_group_card(&group, theme),
-            None => format_activity_row(row, theme, dimmed, render_now),
+            None => format_activity_row(row, theme, card_context(dimmed)),
         };
-        let height = card_height(&data);
-        // Check if this card fits (including 1px gap)
-        let needed = if card_data.is_empty() {
-            height
+        card.outlined = outlined;
+        Placed {
+            idx,
+            card,
+            dimmed,
+            blocked,
+            open: vm.is_card_open(idx),
+        }
+    };
+    // The cards that fit, at rest, from the newest of `indices` back.
+    let fit_from_bottom = |indices: &[usize]| -> (Vec<Placed>, u16) {
+        let mut placed: Vec<Placed> = Vec::new();
+        let mut total: u16 = 0;
+        for idx in indices.iter().rev() {
+            let item = place(*idx);
+            let rest = item.card.height(false);
+            let needed = if placed.is_empty() { rest } else { rest + 1 };
+            if total + needed > tl_center.height {
+                break;
+            }
+            total += needed;
+            placed.push(item);
+        }
+        placed.reverse();
+        (placed, total)
+    };
+    // Following the session, the newest card sits at the bottom. Scrolled
+    // back, the first card of the scroll sits at the top, so the top of the
+    // session can be reached; when the selected card would fall below the
+    // screen, the cards up to it are placed from the bottom instead.
+    let (placed, top_y) = if vm.auto_follow() {
+        let (placed, total) = fit_from_bottom(&visible_indices);
+        (placed, tl_center.y + tl_center.height.saturating_sub(total))
+    } else {
+        let mut placed: Vec<Placed> = Vec::new();
+        let mut total: u16 = 0;
+        for idx in &visible_indices {
+            let item = place(*idx);
+            let rest = item.card.height(false);
+            let needed = if placed.is_empty() { rest } else { rest + 1 };
+            if total + needed > tl_center.height {
+                break;
+            }
+            total += needed;
+            placed.push(item);
+        }
+        let selected_below = vm.selected().is_some_and(|selected| {
+            placed.last().is_some_and(|last| selected > last.idx)
+                && visible_indices.contains(&selected)
+        });
+        if selected_below {
+            let selected = vm.selected().unwrap_or_default();
+            let upto: Vec<usize> =
+                visible_indices.iter().copied().filter(|idx| *idx <= selected).collect();
+            let (placed, total) = fit_from_bottom(&upto);
+            (placed, tl_center.y + tl_center.height.saturating_sub(total))
         } else {
-            height + 1
-        };
-        if total_height + needed > tl_center.height {
+            (placed, tl_center.y)
+        }
+    };
+
+    let bottom = tl_center.y + tl_center.height;
+    let mut y = top_y;
+    let mut card_positions: Vec<(usize, Rect)> = Vec::new();
+    for item in placed {
+        if y >= bottom {
             break;
         }
-        total_height += needed;
-        card_data.push((*idx, data, height, dimmed, blocked));
-    }
-
-    // Reverse to get chronological order (oldest first) for rendering top-to-bottom
-    card_data.reverse();
-
-    // Second pass: render cards from top of available space, but positioned so that
-    // the last card is at the bottom of tl_center (anchored to hero card area)
-    let start_y = tl_center.y + tl_center.height.saturating_sub(total_height);
-    let mut y = start_y;
-    let mut card_positions: Vec<(usize, Rect)> = Vec::new();
-    for (idx, data, height, dimmed, blocked) in card_data {
+        let height = item.card.height(item.open).min(bottom - y);
         let card_area = Rect {
             x: tl_center.x,
             y,
@@ -1673,65 +1541,47 @@ pub fn render_agent_session(
         render_card(
             frame,
             card_area,
-            data,
+            &item.card,
             theme,
+            item.open,
             false,
-            dimmed,
-            vm.selected() == Some(idx),
-            if vm.selected() == Some(idx) {
-                match vm.focus() {
-                    FocusArea::Control(ControlFocus::Copy) => Some(ControlFocus::Copy),
-                    FocusArea::Control(ControlFocus::Expand) => Some(ControlFocus::Expand),
-                    FocusArea::Control(ControlFocus::Stop) => Some(ControlFocus::Stop),
-                    _ => None,
-                }
-            } else {
-                None
-            },
+            item.dimmed,
+            vm.selected() == Some(item.idx),
             hits.as_deref_mut(),
-            Some(idx),
-            vm.is_search_match(idx),
-            vm.is_current_search_match(idx),
-            blocked,
+            Some(item.idx),
+            vm.is_search_match(item.idx),
+            vm.is_current_search_match(item.idx),
+            item.blocked,
         );
-        card_positions.push((idx, card_area));
-        y = y.saturating_add(height + 1);
+        card_positions.push((item.idx, card_area));
+        y = y.saturating_add(item.card.height(item.open) + 1);
     }
 
     // Hero card pinned above instructions
-    if let Some(hero) = hero_row {
+    if let (Some(hero), Some(hero_card)) = (hero_row, hero_card.as_ref()) {
         let hero_blocked = matches!(
             hero,
             AgentActivityRow::AgentQuestion(q) if q.is_unanswered()
         );
-        let data = format_activity_row(hero, theme, false, render_now);
         let [hero_left, hero_center_raw, hero_right] = split_with_spines(layout[2]);
         render_spine(frame, hero_left, theme);
         render_spine(frame, hero_right, theme);
+        // One row of the base colour above it, as between any two cards.
         let hero_center = Rect {
             x: hero_center_raw.x.saturating_add(1),
-            y: hero_center_raw.y,
+            y: hero_center_raw.y.saturating_add(1),
             width: hero_center_raw.width.saturating_sub(2),
-            height: hero_center_raw.height,
+            height: hero_center_raw.height.saturating_sub(1),
         };
         render_card(
             frame,
             hero_center,
-            data,
+            hero_card,
             theme,
+            vm.is_card_open(hero_idx),
             true,
             false,
             vm.selected() == Some(hero_idx),
-            if vm.selected() == Some(hero_idx) {
-                match vm.focus() {
-                    FocusArea::Control(ControlFocus::Copy) => Some(ControlFocus::Copy),
-                    FocusArea::Control(ControlFocus::Expand) => Some(ControlFocus::Expand),
-                    FocusArea::Control(ControlFocus::Stop) => Some(ControlFocus::Stop),
-                    _ => None,
-                }
-            } else {
-                None
-            },
             hits.as_deref_mut(),
             Some(hero_idx),
             vm.is_search_match(hero_idx),
@@ -2042,6 +1892,33 @@ mod tests {
     use super::*;
     use crate::view_model::task_execution::{InputType, PipelineSegment};
 
+    /// The card built as the view builds it, at the default style.
+    fn card_for(row: &AgentActivityRow, theme: &Theme, dimmed: bool) -> Card {
+        format_activity_row(
+            row,
+            theme,
+            CardContext {
+                level: crate::view_model::activity_presentation::default_verbosity(),
+                render_now: None,
+                vm: None,
+                dimmed,
+            },
+        )
+    }
+
+    /// The card's lines: its header's summary as the first line, then its
+    /// body.
+    fn lines_of(card: &Card) -> Vec<ContentLine> {
+        let first = match card.summary.as_slice() {
+            [(text, Some(style))] => ContentLine::styled(text.clone(), *style),
+            [(text, None)] => ContentLine::plain(text.clone()),
+            spans => ContentLine::with_spans(spans.to_vec()),
+        };
+        let mut lines = vec![first];
+        lines.extend(card.content_area.lines.iter().cloned());
+        lines
+    }
+
     /// AF-M5 / AFID-AREQ7 (specs/Activity-View-Fidelity.md): a card whose row
     /// carries no event time must show the time as unknown. The views used to
     /// print a fixed `14:22` on every thought, edit, read, delete and user
@@ -2081,17 +1958,12 @@ mod tests {
             },
         ];
         for row in &rows {
-            let card = format_activity_row(row, &theme, false, None);
-            let segments: Vec<&str> =
-                card.control_box.segments.iter().map(|s| s.content.as_str()).collect();
-            assert!(
-                !segments.contains(&"14:22"),
-                "{row:?} shows the fixed clock 14:22: {segments:?}"
+            let card = card_for(row, &theme, false);
+            assert_eq!(
+                card.time, None,
+                "{row:?}: a row without an event time shows no time, never a made-up one"
             );
-            assert!(
-                segments.contains(&UNKNOWN_TIME),
-                "{row:?} must mark its time as unknown: {segments:?}"
-            );
+            assert!(card.duration.is_none(), "{row:?} has no duration");
         }
     }
 
@@ -2157,24 +2029,24 @@ mod tests {
     #[test]
     fn read_range_lines_are_dimmed() {
         let theme = Theme::default();
-        let card = format_activity_row(
+        let card = card_for(
             &AgentActivityRow::AgentRead {
                 file_path: "src/lib.rs".into(),
                 range: Some("10-20".into()),
             },
             &theme,
             false,
-            None,
         );
+        let card_lines = lines_of(&card);
 
         // With the new card_rendering integration, we now have a single line
         // with spans: "file.rs (lines 10-20)"
         assert!(
-            !card.content_area.lines.is_empty(),
+            !card_lines.is_empty(),
             "Should have at least one content line"
         );
 
-        let first_line = &card.content_area.lines[0];
+        let first_line = &card_lines[0];
 
         // The line should use spans for formatting
         assert!(
@@ -2214,13 +2086,12 @@ mod tests {
     fn dimmed_cards_use_dim_text_for_content() {
         use ratatui::{Terminal, backend::TestBackend};
         let theme = Theme::default();
-        let card = format_activity_row(
+        let card = card_for(
             &AgentActivityRow::AgentThought {
                 thought: "DimMe".into(),
             },
             &theme,
-            true, // dimmed flag
-            None,
+            true,
         );
         let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
         terminal
@@ -2233,12 +2104,12 @@ mod tests {
                         width: 40,
                         height: 5,
                     },
-                    card.clone(),
+                    &card,
                     &theme,
-                    false,
-                    true,
-                    false,
-                    None,
+                    false, // open
+                    false, // hero
+                    true,  // dimmed
+                    false, // selected
                     None,
                     Some(0),
                     false, // is_search_match
@@ -2299,10 +2170,11 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false, None);
+        let card = card_for(&row, &theme, false);
+        let card_lines = lines_of(&card);
 
         // The first content line should be a command line with colored spans
-        let first_line = &card.content_area.lines[0];
+        let first_line = &card_lines[0];
         assert!(
             first_line.has_spans(),
             "Production format_activity_row should produce a ContentLine with spans for pipeline coloring"
@@ -2362,8 +2234,9 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false, None);
-        let first_line = &card.content_area.lines[0];
+        let card = card_for(&row, &theme, false);
+        let card_lines = lines_of(&card);
+        let first_line = &card_lines[0];
 
         // Verify colors for each segment
         let ls_span = first_line.spans.iter().find(|(text, _)| text.contains("ls"));
@@ -2436,8 +2309,9 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false, None);
-        let first_line = &card.content_area.lines[0];
+        let card = card_for(&row, &theme, false);
+        let card_lines = lines_of(&card);
+        let first_line = &card_lines[0];
 
         // Verify output size is displayed
         let all_text: String = first_line.spans.iter().map(|(text, _)| text.as_str()).collect();
@@ -2515,8 +2389,9 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false, None);
-        let first_line = &card.content_area.lines[0];
+        let card = card_for(&row, &theme, false);
+        let card_lines = lines_of(&card);
+        let first_line = &card_lines[0];
 
         // Find the 'head' command span (skipped command)
         let head_span = first_line.spans.iter().find(|(text, _)| text.contains("head"));
@@ -2665,30 +2540,17 @@ mod tests {
             end_time: None,
         };
 
-        let running_card = format_activity_row(&running_row, &theme, false, None);
+        let running_card = card_for(&running_row, &theme, false);
 
-        // Verify title says "RUNNING" not "RAN"
-        if let Some(ref title_box) = running_card.title_box {
-            assert!(
-                title_box.label.contains("RUNNING"),
-                "Running command should have 'RUNNING' in title, got: {}",
-                title_box.label
-            );
-        }
-
-        // Verify stop button is present (first segment is "■")
-        assert!(
-            !running_card.control_box.segments.is_empty(),
-            "Control box should have segments"
+        assert_eq!(running_card.label, "RUNNING npm");
+        assert!(running_card.stop, "a running command has the stop mark");
+        let controls = running_card.header_controls(None, &theme);
+        assert_eq!(
+            controls[0].0, "\u{25a0} ",
+            "the stop mark leads the header's right end"
         );
         assert_eq!(
-            running_card.control_box.segments[0].content, "■",
-            "First segment should be stop button '■' for running command"
-        );
-
-        // Verify stop button uses dim_error color when not focused
-        assert_eq!(
-            running_card.control_box.segments[0].style.fg,
+            controls[0].1.fg,
             Some(theme.dim_error),
             "Stop button should use dim_error color when not focused"
         );
@@ -2713,33 +2575,16 @@ mod tests {
             end_time: Some(now),
         };
 
-        let completed_card = format_activity_row(&completed_row, &theme, false, None);
+        let completed_card = card_for(&completed_row, &theme, false);
 
-        // Verify title says "RAN" not "RUNNING"
-        if let Some(ref title_box) = completed_card.title_box {
-            assert!(
-                title_box.label.contains("RAN"),
-                "Completed command should have 'RAN' in title, got: {}",
-                title_box.label
-            );
-            assert!(
-                !title_box.label.contains("RUNNING"),
-                "Completed command should NOT have 'RUNNING' in title"
-            );
-        }
-
-        // Verify first segment is NOT a stop button (should be copy button "❐")
+        assert_eq!(completed_card.label, "RAN npm");
+        assert!(!completed_card.stop, "a finished command has no stop mark");
         assert!(
-            !completed_card.control_box.segments.is_empty(),
-            "Control box should have segments"
-        );
-        assert_ne!(
-            completed_card.control_box.segments[0].content, "■",
-            "First segment should NOT be stop button for completed command"
-        );
-        assert_eq!(
-            completed_card.control_box.segments[0].content, "❐",
-            "First segment should be copy button for completed command"
+            completed_card
+                .header_controls(None, &theme)
+                .iter()
+                .all(|(text, _)| !text.contains('\u{25a0}')),
+            "no stop mark on a finished command"
         );
     }
 
@@ -2770,11 +2615,12 @@ mod tests {
             end_time: Some(now),
         };
 
-        let card = format_activity_row(&row, &theme, false, None);
+        let card = card_for(&row, &theme, false);
+        let card_lines = lines_of(&card);
 
         // Collect the full rendered text of the command (`$ …`) line, joining
         // both plain text and per-token spans.
-        let command_line = &card.content_area.lines[0];
+        let command_line = &card_lines[0];
         let rendered: String = if command_line.has_spans() {
             command_line.spans.iter().map(|(t, _)| t.as_str()).collect()
         } else {
@@ -2798,11 +2644,9 @@ mod tests {
 
         // The title box keeps the tool-name label so the card type stays
         // identifiable ("RAN Bash").
-        let title = card.title_box.as_ref().expect("RAN card has a title box");
-        assert!(
-            title.label.contains("RAN"),
-            "completed tool card title should say RAN, got: {}",
-            title.label
+        assert_eq!(
+            card.label, "RAN Bash",
+            "completed tool card's label is RAN and the tool"
         );
 
         // Sanity: when no command is carried, the card falls back to the tool
@@ -2818,8 +2662,9 @@ mod tests {
             start_time: now,
             end_time: Some(now),
         };
-        let fallback_card = format_activity_row(&fallback_row, &theme, false, None);
-        let fb_line = &fallback_card.content_area.lines[0];
+        let fallback_card = card_for(&fallback_row, &theme, false);
+        let fallback_card_lines = lines_of(&fallback_card);
+        let fb_line = &fallback_card_lines[0];
         let fb_rendered: String = if fb_line.has_spans() {
             fb_line.spans.iter().map(|(t, _)| t.as_str()).collect()
         } else {
@@ -2848,11 +2693,11 @@ mod tests {
             thought: "Tasks to complete:\n- First task\n- Second task\n* Third task".to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false, None);
+        let card = card_for(&thought_row, &theme, false);
+        let card_lines = lines_of(&card);
 
         // Verify that bullet points are converted to "• "
-        let bullet_lines: Vec<_> =
-            card.content_area.lines.iter().filter(|l| l.text.contains("• ")).collect();
+        let bullet_lines: Vec<_> = card_lines.iter().filter(|l| l.text.contains("• ")).collect();
 
         assert_eq!(
             bullet_lines.len(),
@@ -2890,10 +2735,11 @@ mod tests {
                 .to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false, None);
+        let card = card_for(&thought_row, &theme, false);
+        let card_lines = lines_of(&card);
 
         // Find the code block header line (should have spans with language and copy button)
-        let header_line = card.content_area.lines.iter().find(|l| {
+        let header_line = card_lines.iter().find(|l| {
             l.has_spans() && {
                 let text: String = l.spans.iter().map(|(t, _)| t.as_str()).collect();
                 text.contains("rust") && text.contains("❐")
@@ -2954,14 +2800,12 @@ mod tests {
             range: Some("40-50".into()),
         };
 
-        let card = format_activity_row(&read_row, &theme, false, None);
+        let card = card_for(&read_row, &theme, false);
+        let card_lines = lines_of(&card);
 
-        assert!(
-            !card.content_area.lines.is_empty(),
-            "Read card should have content"
-        );
+        assert!(!card_lines.is_empty(), "Read card should have content");
 
-        let first_line = &card.content_area.lines[0];
+        let first_line = &card_lines[0];
 
         // Should use spans for formatting
         assert!(
@@ -2999,14 +2843,12 @@ mod tests {
             description: None,
         };
 
-        let card = format_activity_row(&edit_row, &theme, false, None);
+        let card = card_for(&edit_row, &theme, false);
+        let card_lines = lines_of(&card);
 
-        assert!(
-            !card.content_area.lines.is_empty(),
-            "Edit card should have content"
-        );
+        assert!(!card_lines.is_empty(), "Edit card should have content");
 
-        let summary_line = &card.content_area.lines[0];
+        let summary_line = &card_lines[0];
 
         // Should use spans for coloring
         assert!(
@@ -3047,14 +2889,12 @@ mod tests {
             lines_removed: 150,
         };
 
-        let card = format_activity_row(&delete_row, &theme, false, None);
+        let card = card_for(&delete_row, &theme, false);
+        let card_lines = lines_of(&card);
 
-        assert!(
-            !card.content_area.lines.is_empty(),
-            "Delete card should have content"
-        );
+        assert!(!card_lines.is_empty(), "Delete card should have content");
 
-        let content_line = &card.content_area.lines[0];
+        let content_line = &card_lines[0];
 
         // Should use spans for coloring
         assert!(
@@ -3094,12 +2934,11 @@ mod tests {
             thought: "# Main Header\n## Sub Header\nRegular text".to_string(),
         };
 
-        let card = format_activity_row(&thought_row, &theme, false, None);
+        let card = card_for(&thought_row, &theme, false);
+        let card_lines = lines_of(&card);
 
         // Find header lines (they should have primary color with bold)
-        let header_lines: Vec<_> = card
-            .content_area
-            .lines
+        let header_lines: Vec<_> = card_lines
             .iter()
             .filter(|l| l.style.as_ref().map(|s| s.fg == Some(theme.primary)).unwrap_or(false))
             .collect();

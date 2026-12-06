@@ -3,21 +3,21 @@ source: crates/ah-tui/tests/agent_activity/hero_card.rs
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
-║ Agent Activity  hero-thinking                                                  ║
+║ Agent Activity  hero-thinking  · Default                                       ║
 ║                                                                                ║
-║     ╭───────────╮                                        ╭───┬───┬───────╮     ║
-║   ╭─┤ YOU WROTE ├────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰───────────╯                                        ╰───┴───┴───────╯ │   ║
-║   │ Explain the architecture                                               │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭─────────╮                                          ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                          ╰───┴───┴───────╯ │   ║
-║   │ Let me analyze the codebase structure to provide a comprehensive ex... │   ║
-║   ╰────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                ║
+║                                                                                ║
+║                                                                                ║
+║   YOU WROTE Explain the architecture                                           ║
+║                                                                                ║
+║   THOUGHT Let me analyze the codebase structure to provide a comprehensive …   ║
 ║    ╭──────────╮                                                                ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                             │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
+║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║
 ║  │                                                                          │  ║

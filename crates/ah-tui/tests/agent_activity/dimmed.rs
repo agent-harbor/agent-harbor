@@ -1150,8 +1150,8 @@ fn test_fork_keyboard_moves_instructions() {
 ///
 /// This test verifies that events at or below the fork point are rendered
 /// with the dim color variants instead of the normal colors:
-/// - Border uses theme.dim_border instead of theme.border
-/// - Text uses theme.dim_text instead of theme.text
+/// - Text uses theme.dim_text instead of theme.text (cards are bands: there
+///   is no border to dim, AAT-AREQ1)
 ///
 /// Verification requirement: test_dimmed_events_use_dim_colors
 #[test]
@@ -1163,6 +1163,9 @@ fn test_dimmed_events_use_dim_colors() {
     let fork_point = 3;
     vm.set_fork_index(Some(fork_point));
     vm.set_fork_tooltip(true);
+    // The Instructions Card keeps its own frame; the timeline alone is
+    // checked for boxes below.
+    vm.set_show_task_entry(false);
 
     let theme = Theme::default();
     let buffer = render_buffer(&vm, 100, 28, &theme);
@@ -1179,34 +1182,18 @@ fn test_dimmed_events_use_dim_colors() {
         );
     }
 
-    // Verify dim_border color is used for borders in dimmed cards
-    // Look for box-drawing characters with dim_border color
-    let mut found_dim_border = false;
-    for y in 0..buffer.area().height {
-        for x in 0..buffer.area().width {
-            let cell = buffer.cell((x, y)).unwrap();
-            let symbol = cell.symbol();
-            // Check for rounded corners and vertical bars (card borders)
-            if (symbol.starts_with('\u{256d}')     // ╭
-                || symbol.starts_with('\u{256e}') // ╮
-                || symbol.starts_with('\u{256f}') // ╯
-                || symbol.starts_with('\u{2570}') // ╰
-                || symbol.starts_with('\u{2502}')) // │
-                && cell.style().fg == Some(theme.dim_border)
-            {
-                found_dim_border = true;
-                break;
-            }
-        }
-        if found_dim_border {
-            break;
-        }
-    }
-
+    // Cards are bands (AAT-AREQ1): a dimmed card has no border to dim;
+    // its label and text carry the dimming, and no cell is box drawing.
+    let label = find_text(&buffer, "THOUGHT").expect("a card label");
     assert!(
-        found_dim_border,
-        "Dimmed event borders should use theme.dim_border color"
+        (0..buffer.area().height).all(|y| (0..buffer.area().width).all(|x| !buffer
+            .cell((x, y))
+            .unwrap()
+            .symbol()
+            .starts_with('\u{256d}'))),
+        "no card is drawn as a box"
     );
+    let _ = label;
 
     // Verify that theme.dim_border matches the redesigned theme specification
     assert_eq!(

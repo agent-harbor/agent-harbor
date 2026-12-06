@@ -3,16 +3,16 @@
 ║                                                                                                    ║
 ║                                                                                                    ║
 ║                                                                                                    ║
-║     ╭─────────╮                                                              ╭───┬───┬───────╮     ║
-║   ╭─┤ THOUGHT ├──────────────────────────────────────────────────────────────┤ ❐ │ ▼ │ --:-- ├─╮   ║
-║   │ ╰─────────╯                                                              ╰───┴───┴───────╯ │   ║
-║   │ I'll run the echo command and redirect its output to terminal-output.txt.                  │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
-║     ╭──────────────╮                                                   ╭─────┬───┬───┬───────╮     ║
-║   ╭─┤ RUNNING Bash ├───────────────────────────────────────────────────┤ ■   │ ❐ │ ▼ │ 00:00 ├─╮   ║
-║   │ ╰──────────────╯                                                   ╰─────┴───┴───┴───────╯ │   ║
-║   │ $ echo "hello from terminal" > terminal-output.txt                                         │   ║
-║   ╰────────────────────────────────────────────────────────────────────────────────────────────╯   ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║                                                                                                    ║
+║   NATIVE-SESSION WROTE Run echo command to print hello and redirect to terminal-output.txt         ║
+║                                                                                                    ║
+║   THOUGHT I'll run the echo command and redirect its output to terminal-output.txt.                ║
+║                                                                                                    ║
+║   RUNNING Bash $ echo "hello from terminal" > terminal-output.txt                        ■ 00:00   ║
 ║    ╭──────────╮                                                                                    ║
 ║  ╭─┤ New Task ├─────────────────────────────────────────────────────────────────────────────────╮  ║
 ║  │ ╰──────────╯                                                                                 │  ║

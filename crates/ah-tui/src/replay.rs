@@ -84,6 +84,12 @@ pub struct ReplayArgs {
     #[arg(long, requires = "viewer")]
     pub frozen: bool,
 
+    /// The Agent Activity view's card style for this run, `bands` or
+    /// `outlined`, overriding `[tui] activity-card-style`
+    /// (`specs/Agent-Activity-TUI-PRD.md` AAT-AREQ3).
+    #[arg(long, value_name = "STYLE", value_parser = ["bands", "outlined"])]
+    pub card_style: Option<String>,
+
     /// Deprecated and ignored. The viewer draws no snapshot-indicator gutter
     /// (`specs/ah-agent-record.md` §3).
     #[arg(long, value_enum, hide = true)]
@@ -135,10 +141,18 @@ fn replay_theme(
         probe,
     )
     .context("--theme")?;
+    apply_card_style(&mut theme, tui.activity_card_style.as_deref());
     if !frozen {
         theme.apply_terminal_quirks();
     }
     Ok(theme)
+}
+
+/// `--card-style`, when given, over the configured card style.
+fn apply_card_style(theme: &mut Theme, style: Option<&str>) {
+    if let Some(style) = style.and_then(crate::theme::ActivityCardStyle::from_name) {
+        theme.activity_card_style = style;
+    }
 }
 
 /// Execute the replay command
@@ -157,7 +171,8 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         print_metadata(&ahr_path).await?;
     } else if args.viewer && (args.ui.is_some() || args.frozen) {
         // The session viewer over the recording, in the view `--ui` names.
-        let theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), args.frozen)?;
+        let mut theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), args.frozen)?;
+        apply_card_style(&mut theme, args.card_style.as_deref());
         run_session_viewer_replay(
             &ahr_path,
             args.ui.unwrap_or(ReplayUi::Native),
@@ -167,7 +182,8 @@ pub async fn execute(args: ReplayArgs) -> Result<()> {
         .await?;
     } else if args.viewer {
         // Interactive viewer mode: load recording into live viewer
-        let theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), false)?;
+        let mut theme = replay_theme(args.theme.as_deref(), args.tui_config.as_ref(), false)?;
+        apply_card_style(&mut theme, args.card_style.as_deref());
         run_viewer_mode(&ahr_path, args.ah_version.as_deref(), theme).await?;
     } else if args.fast {
         // Fast-forward replay: immediately show final state
@@ -538,9 +554,37 @@ pub fn recorded_replay(
             _ => None,
         })
         .collect();
-    // Folded in time order: the recorder can stamp a record before one
-    // written ahead of it.
-    session_events.sort_by_key(|(ts_ns, _)| *ts_ns);
+    // A tool's result never comes before its call: the recorder can stamp
+    // the result (from the command trace) before it reads the call from the
+    // agent's session file. Such a result takes its call's time, as the
+    // WebUI's export does, so the call's card is the one it completes.
+    let mut called_at = std::collections::HashMap::new();
+    for (ts_ns, event) in &session_events {
+        if let ah_core::SessionEvent::ToolUse {
+            tool_execution_id, ..
+        } = event
+        {
+            called_at.entry(tool_execution_id.clone()).or_insert(*ts_ns);
+        }
+    }
+    for (ts_ns, event) in &mut session_events {
+        if let ah_core::SessionEvent::ToolResult {
+            tool_execution_id, ..
+        } = event
+        {
+            if let Some(call) = called_at.get(tool_execution_id.as_str()) {
+                *ts_ns = (*ts_ns).max(*call);
+            }
+        }
+    }
+    // Folded in time order (a result after its call at the same time): the
+    // recorder can stamp a record before one written ahead of it.
+    session_events.sort_by_key(|(ts_ns, event)| {
+        (
+            *ts_ns,
+            matches!(event, ah_core::SessionEvent::ToolResult { .. }),
+        )
+    });
     session_events.push((end_ts_ns, recording_prevented_halts(events)));
     crate::session_viewer_deps::RecordedReplay {
         events: session_events,
@@ -891,6 +935,15 @@ mod tests {
                 3_000,
                 r#"{"type":"thought","thought":"Read the config.","timestamp":3}"#,
             ),
+            // The result is stamped before its call: it is folded after it.
+            record(
+                3_500,
+                r#"{"type":"tool_result","tool_name":"Read","tool_output":"x","tool_execution_id":"t1","status":"completed","exit_code":0,"timestamp":4}"#,
+            ),
+            record(
+                4_000,
+                r#"{"type":"tool_use","tool_name":"Read","tool_args":{},"tool_execution_id":"t1","status":"started","timestamp":4}"#,
+            ),
             ah_recorder::AhrEvent::Resize {
                 ts_ns: 9_000,
                 cols: 80,
@@ -914,6 +967,8 @@ mod tests {
             kinds,
             vec![
                 "3000:Thought".to_string(),
+                "4000:ToolUse".to_string(),
+                "4000:ToolResult".to_string(),
                 "9000:PreventedHalts".to_string()
             ],
             "{:#?}",
