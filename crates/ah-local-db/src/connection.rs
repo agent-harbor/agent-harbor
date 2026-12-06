@@ -1896,9 +1896,12 @@ where
     name.parse().expect("a valid log level name")
 }
 
-/// Connections in [`Database::read_pool`] of a SQLite file database. A few
-/// suffice: its reads are point lookups that take milliseconds.
-const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
+/// Connections in [`Database::read_pool`] of a SQLite file database: six for
+/// the session lists that read at once (one each at a time, REST-Service/API.md
+/// HPA-AREQ4) and four for its other readers (search, token introspection,
+/// the watch cards). Under WAL the readers never wait for one another or for
+/// the writer.
+const SQLITE_READ_POOL_CONNECTIONS: u32 = 10;
 
 /// How long a read through [`Database::read_pool`] waits for a connection.
 const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);

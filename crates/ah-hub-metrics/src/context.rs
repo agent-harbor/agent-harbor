@@ -50,6 +50,10 @@ pub struct TaskContext {
     pub name: Arc<str>,
     pool_wait_nanos: AtomicU64,
     acquisitions: AtomicU64,
+    /// The read pool's share of the two above (REST-Service/API.md
+    /// HPA-AREQ4: a session list's line names its read-pool waits).
+    read_pool_wait_nanos: AtomicU64,
+    read_acquisitions: AtomicU64,
     /// Values the unit read once and its later steps reuse ([`Self::memo`]),
     /// by key: kept for the unit alone, so nothing outlives it.
     memos:
@@ -63,6 +67,8 @@ impl TaskContext {
             name: name.into(),
             pool_wait_nanos: AtomicU64::new(0),
             acquisitions: AtomicU64::new(0),
+            read_pool_wait_nanos: AtomicU64::new(0),
+            read_acquisitions: AtomicU64::new(0),
             memos: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
@@ -75,6 +81,16 @@ impl TaskContext {
     /// Pooled connections acquired so far.
     pub fn acquisitions(&self) -> u64 {
         self.acquisitions.load(Ordering::Relaxed)
+    }
+
+    /// Time spent waiting for the read pool's connections so far.
+    pub fn read_pool_wait(&self) -> Duration {
+        Duration::from_nanos(self.read_pool_wait_nanos.load(Ordering::Relaxed))
+    }
+
+    /// Read-pool connections acquired so far.
+    pub fn read_acquisitions(&self) -> u64 {
+        self.read_acquisitions.load(Ordering::Relaxed)
     }
 
     /// The value memoized under `key` for this unit, if any.
@@ -92,10 +108,14 @@ impl TaskContext {
             .insert(key.to_string(), value);
     }
 
-    fn add_pool_wait(&self, wait: Duration) {
+    fn add_pool_wait(&self, pool: &str, wait: Duration) {
         let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
         self.pool_wait_nanos.fetch_add(nanos, Ordering::Relaxed);
         self.acquisitions.fetch_add(1, Ordering::Relaxed);
+        if pool == "read" {
+            self.read_pool_wait_nanos.fetch_add(nanos, Ordering::Relaxed);
+            self.read_acquisitions.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -115,7 +135,7 @@ pub fn record_pool_acquire(pool: &str, wait: Duration) {
         let current = current.borrow();
         match current.as_ref() {
             Some(context) => {
-                context.add_pool_wait(wait);
+                context.add_pool_wait(pool, wait);
                 context.workload
             }
             None => UNATTRIBUTED,

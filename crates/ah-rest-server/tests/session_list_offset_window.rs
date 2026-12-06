@@ -316,15 +316,17 @@ async fn test_a_session_list_answers_while_the_main_pool_is_exhausted() {
     drop(held);
 }
 
-/// HPA-AREQ4: at most two session lists read at once; the others wait for
-/// their turn holding no connection, so a reader of the read pool (four
-/// connections: search, token introspection, the watch cards) still gets one
-/// while four lists are asked for at once.
+/// HPA-AREQ4: at most six session lists read at once (hotfix hff20; two in
+/// hff15); the others wait for their turn holding no connection, so a reader
+/// of the read pool (ten connections, four of them for search, token
+/// introspection and the watch cards) still gets one while eight lists are
+/// asked for at once. The lists here are called directly, not routed, so
+/// none joins another (single-flight is the route's).
 ///
-/// Revert check: four turns (`SESSION_LISTS_AT_ONCE` = 4): more than two
-/// lists read at once ("at most two lists read at once").
+/// Revert check: eight turns (`SESSION_LISTS_AT_ONCE` = 8): more than six
+/// lists read at once ("at most six lists read at once").
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn test_at_most_two_session_lists_read_at_once_and_the_read_pool_stays_free() {
+async fn test_at_most_six_session_lists_read_at_once_and_the_read_pool_stays_free() {
     let dir = tempfile::tempdir().expect("temp dir");
     let state = hub(dir.path()).await;
     insert_history(&state).await;
@@ -339,15 +341,24 @@ async fn test_at_most_two_session_lists_read_at_once_and_the_read_pool_stays_fre
     let lists = tokio::spawn({
         let state = state.clone();
         async move {
-            futures::future::join_all((0..4).map(|_| list(&state, whole()))).await;
+            futures::future::join_all((0..8).map(|_| list(&state, whole()))).await;
         }
     });
     let rows_held = || metrics.session_list_rows_in_flight.with(&[]).get();
     let mut most = 0.0_f64;
     let mut most_rows = 0.0_f64;
     let mut read_pool_waits = Vec::new();
+    // The wait is bounded: a wrong bound fails the test instead of hanging it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
     while !lists.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the eight lists answer within 45 s (most seen reading at once: {most})"
+        );
         most = most.max(reading());
+        // Checked as soon as it is seen: a list past the sixth fails here,
+        // not after eight whole-table lists have answered.
+        assert!(most <= 6.0, "at most six lists read at once (seen {most})");
         most_rows = most_rows.max(rows_held());
         let started = std::time::Instant::now();
         let connection = tokio::time::timeout(
@@ -355,7 +366,7 @@ async fn test_at_most_two_session_lists_read_at_once_and_the_read_pool_stays_fre
             state.db.read_pool().acquire(),
         )
         .await
-        .expect("a read-pool connection within 1 s while four lists run")
+        .expect("a read-pool connection within 1 s while eight lists run")
         .expect("a read-pool connection");
         read_pool_waits.push(started.elapsed());
         drop(connection);
@@ -363,10 +374,9 @@ async fn test_at_most_two_session_lists_read_at_once_and_the_read_pool_stays_fre
     }
     lists.await.expect("the lists answer");
 
-    assert!(most <= 2.0, "at most two lists read at once (seen {most})");
     assert!(
         metrics.session_list_waits_total.with(&[]).get() > waits_before,
-        "the lists beyond two waited for their turn"
+        "the lists beyond six waited for their turn"
     );
     assert!(
         !read_pool_waits.is_empty(),

@@ -120,6 +120,9 @@ pub struct HubMetrics {
     pub session_list_waits_total: Family<Counter>,
     pub session_list_wait_seconds: Family<Histogram>,
     pub session_lists_reading: Family<Gauge>,
+    /// Session lists answered by joining an identical list already in
+    /// flight (single-flight, HPA-AREQ4): they took no turn and read nothing.
+    pub session_list_joins_total: Family<Counter>,
     /// The persisted rows session lists hold decoded right now, from the
     /// store's read to the list's answer: attributes a memory spike to lists
     /// (HPA-AREQ4; production's 11:57Z spike to 10.35 GB, 2026-12-04).
@@ -722,6 +725,12 @@ impl HubMetrics {
                 &[],
                 Counter::default,
             ),
+            session_list_joins_total: Family::new(
+                "ah_hub_session_list_joins_total",
+                "Session lists answered by joining an identical list already in flight.",
+                &[],
+                Counter::default,
+            ),
             session_list_wait_seconds: Family::new(
                 "ah_hub_session_list_wait_seconds",
                 "Time a session list waited for its turn to read.",
@@ -815,6 +824,7 @@ impl HubMetrics {
             &self.session_list_rows_read_total,
             &self.session_list_waits_total,
             &self.session_list_wait_seconds,
+            &self.session_list_joins_total,
             &self.session_lists_reading,
             &self.session_list_rows_in_flight,
             &self.lifecycle_feed_resyncs_total,

@@ -50,7 +50,7 @@ use axum::{
     Extension, Json,
     body::Body,
     extract::{
-        MatchedPath, Path, Query, RawPathParams, State,
+        MatchedPath, Path, Query, RawPathParams, RawQuery, State,
         rejection::{MatchedPathRejection, RawPathParamsRejection},
         ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
     },
@@ -5421,35 +5421,370 @@ async fn serialize_off_worker(response: SessionListResponse) -> ServerResult<Vec
 /// list's page can hold the whole store, and serializing 20,000 sessions held
 /// an async worker for about 950 ms. The bytes are the ones axum's `Json`
 /// writes. [`list_sessions`] keeps its signature for its callers.
+///
+/// Single-flight (REST-Service/API.md HPA-AREQ4): a list asked for while an
+/// identical one is in flight ([`SessionListKey`]) joins it and answers what
+/// it answers, its body or its error, without taking a turn or reading
+/// anything. Nothing is kept once the list in flight answers: the next one
+/// is read again.
 pub async fn list_sessions_route(
     tenant_ctx: Extension<TenantContext>,
     team_ctx: Extension<ah_local_db::TeamContext>,
     state: State<AppState>,
     filters: Query<FilterQuery>,
+    RawQuery(raw_query): RawQuery,
     extensions: axum::http::Extensions,
 ) -> ServerResult<Response> {
-    let Json(response) = list_sessions(tenant_ctx, team_ctx, state, filters, extensions).await?;
-    let body = serialize_off_worker(response).await?;
-    Ok((
-        [(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/json"),
-        )],
-        body,
+    use futures::FutureExt as _;
+    let key = SessionListKey::of(&state, &tenant_ctx, &team_ctx, raw_query, &extensions);
+    let (flight, joined) = {
+        let mut flights =
+            SESSION_LIST_FLIGHTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let in_flight = flights.get(&key).and_then(|entry| {
+            let flight = entry.flight.upgrade()?;
+            entry.joined.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(flight)
+        });
+        match in_flight {
+            Some(flight) => (flight, true),
+            None => {
+                let id =
+                    NEXT_SESSION_LIST_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let joined = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let flight_key = key.clone();
+                let flight_joined = Arc::clone(&joined);
+                let query = key.query.clone();
+                // The list's own unit of work: its pool acquisitions are its
+                // own, whichever caller's task polls it.
+                let unit = ah_hub_metrics::TaskContext::new(
+                    ah_hub_metrics::context::REQUEST_API,
+                    "GET /api/v1/sessions (list)",
+                );
+                let trace = Arc::new(SessionListTrace::default());
+                unit.remember(SESSION_LIST_TRACE, Arc::clone(&trace));
+                let listing = ah_hub_metrics::Instrumented::new(
+                    list_and_serialize(tenant_ctx, team_ctx, state, filters, extensions),
+                    Arc::clone(&unit),
+                    "handler",
+                );
+                let flight = async move {
+                    let answer = listing.await;
+                    // Answered: the next identical list reads again.
+                    {
+                        let mut flights = SESSION_LIST_FLIGHTS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if flights.get(&flight_key).is_some_and(|entry| entry.id == id) {
+                            flights.remove(&flight_key);
+                        }
+                    }
+                    log_session_list(
+                        &unit,
+                        &trace,
+                        &answer,
+                        flight_joined.load(std::sync::atomic::Ordering::Relaxed),
+                        query.as_deref(),
+                    );
+                    answer
+                }
+                .boxed()
+                .shared();
+                // A list whose every caller went away was dropped with them.
+                flights.retain(|_, entry| entry.flight.upgrade().is_some());
+                if let Some(weak) = flight.downgrade() {
+                    flights.insert(
+                        key,
+                        SessionListFlightEntry {
+                            id,
+                            flight: weak,
+                            joined,
+                        },
+                    );
+                }
+                (flight, false)
+            }
+        }
+    };
+    if joined {
+        ah_hub_metrics::hub().session_list_joins_total.with(&[]).inc();
+    }
+    Ok(flight.await.into_response())
+}
+
+/// One session list's line (REST-Service/API.md HPA-AREQ4): where its time
+/// went, logged once when it answers, if it took a turn. Kept in the list's
+/// own unit of work ([`ah_hub_metrics::TaskContext`]), which also counts its
+/// pool acquisitions.
+#[derive(Default)]
+struct SessionListTrace {
+    fields: std::sync::Mutex<SessionListTraceFields>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SessionListTraceFields {
+    took_turn: bool,
+    turn_wait: Duration,
+    turn_held: Duration,
+    /// The cost phase (`attach_list_costs`), inside the turn.
+    costs: Duration,
+    /// The rows the list read (store or roster), and the page's.
+    rows: usize,
+    page_rows: usize,
+    /// The page's rows costed one by one: the ones the LLM proxy owns (every
+    /// row where no recording summaries are kept).
+    costed_one_by_one: usize,
+}
+
+/// The memo key of a list's [`SessionListTrace`] in its unit of work.
+const SESSION_LIST_TRACE: &str = "session_list_trace";
+
+impl SessionListTrace {
+    /// The trace of the list being polled, when it is a routed list.
+    fn current() -> Option<Arc<Self>> {
+        ah_hub_metrics::context::current()?.memo::<Self>(SESSION_LIST_TRACE)
+    }
+
+    fn update(&self, f: impl FnOnce(&mut SessionListTraceFields)) {
+        f(&mut self.fields.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    }
+
+    fn fields(&self) -> SessionListTraceFields {
+        *self.fields.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Log a routed list's line ([`SessionListTrace`]) if it took a turn.
+fn log_session_list(
+    unit: &ah_hub_metrics::TaskContext,
+    trace: &SessionListTrace,
+    answer: &SharedSessionList,
+    joined_waiters: u64,
+    query: Option<&str>,
+) {
+    let fields = trace.fields();
+    if !fields.took_turn {
+        return;
+    }
+    let ms = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    let status = match answer {
+        SharedSessionList::Listed(_) => StatusCode::OK.as_u16(),
+        SharedSessionList::Refused { status, .. } => status.as_u16(),
+    };
+    tracing::info!(
+        target: ah_hub_metrics::PERF_TARGET,
+        event = "session_list",
+        status,
+        rows = fields.rows,
+        page_rows = fields.page_rows,
+        costed_one_by_one = fields.costed_one_by_one,
+        turn_wait_ms = ms(fields.turn_wait),
+        turn_held_ms = ms(fields.turn_held),
+        costs_ms = ms(fields.costs),
+        rest_ms = ms(fields.turn_held.saturating_sub(fields.costs)),
+        read_pool_acquisitions = unit.read_acquisitions(),
+        read_pool_wait_ms = ms(unit.read_pool_wait()),
+        pool_acquisitions = unit.acquisitions(),
+        pool_wait_ms = ms(unit.pool_wait()),
+        joined_waiters,
+        // The query only as a short hash: it tells lists apart without
+        // logging what they asked for.
+        query = %session_list_query_hash(query),
+        "session list answered"
+    );
+}
+
+/// The first 8 hex digits of the query string's SHA-256 (`-` for none).
+fn session_list_query_hash(query: Option<&str>) -> String {
+    use sha2::Digest as _;
+    query.map_or_else(
+        || "-".to_string(),
+        |query| {
+            sha2::Sha256::digest(query.as_bytes())
+                .iter()
+                .take(4)
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        },
     )
-        .into_response())
+}
+
+/// What makes two session lists the same list (HPA-AREQ4 single-flight):
+/// the database, the caller's organization and team, the caller (a list's
+/// costs are authorized per caller, so they are never shared between two),
+/// and the query string as sent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionListKey {
+    database: usize,
+    org: String,
+    team: Option<String>,
+    user: Option<String>,
+    role: Option<String>,
+    proxy_usage_only: bool,
+    query: Option<String>,
+}
+
+impl SessionListKey {
+    fn of(
+        state: &AppState,
+        tenant_ctx: &TenantContext,
+        team_ctx: &ah_local_db::TeamContext,
+        raw_query: Option<String>,
+        extensions: &axum::http::Extensions,
+    ) -> Self {
+        let principal = extensions.get::<AuthenticatedTenantPrincipal>();
+        Self {
+            database: Arc::as_ptr(&state.db) as usize,
+            org: tenant_id_string(tenant_ctx),
+            team: team_ctx.team().map(|team| team.as_str().to_string()),
+            user: principal.and_then(|principal| principal.user_id.clone()),
+            role: principal.and_then(|principal| principal.role.clone()),
+            proxy_usage_only: request_extensions_admit_proxy_usage_only(extensions),
+            query: raw_query,
+        }
+    }
+}
+
+/// A session list's answer, shared by the identical lists that joined it:
+/// its serialized body, or its error response's parts.
+#[derive(Clone)]
+enum SharedSessionList {
+    Listed(axum::body::Bytes),
+    Refused {
+        status: StatusCode,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    },
+}
+
+impl IntoResponse for SharedSessionList {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Listed(body) => (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    axum::http::HeaderValue::from_static("application/json"),
+                )],
+                body,
+            )
+                .into_response(),
+            Self::Refused {
+                status,
+                headers,
+                body,
+            } => (status, headers, body).into_response(),
+        }
+    }
+}
+
+/// A session list in flight: held weakly, so a list whose callers all went
+/// away is dropped (and its turn released) as before; `joined` counts the
+/// lists that joined it.
+struct SessionListFlightEntry {
+    id: u64,
+    flight: futures::future::WeakShared<futures::future::BoxFuture<'static, SharedSessionList>>,
+    joined: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// The session lists in flight, by [`SessionListKey`].
+static SESSION_LIST_FLIGHTS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<SessionListKey, SessionListFlightEntry>>,
+> = std::sync::LazyLock::new(Default::default);
+
+static NEXT_SESSION_LIST_FLIGHT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// [`list_sessions`], serialized, as the lists that join it answer it.
+async fn list_and_serialize(
+    tenant_ctx: Extension<TenantContext>,
+    team_ctx: Extension<ah_local_db::TeamContext>,
+    state: State<AppState>,
+    filters: Query<FilterQuery>,
+    extensions: axum::http::Extensions,
+) -> SharedSessionList {
+    let listed = match list_sessions(tenant_ctx, team_ctx, state, filters, extensions).await {
+        Ok(Json(response)) => serialize_off_worker(response).await,
+        Err(error) => Err(error),
+    };
+    match listed {
+        Ok(body) => SharedSessionList::Listed(body.into()),
+        Err(error) => {
+            let (parts, body) = error.into_response().into_parts();
+            // An error body is a small problem document.
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap_or_default();
+            SharedSessionList::Refused {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            }
+        }
+    }
 }
 
 /// How many session lists read the database at once (REST-Service/API.md
-/// HPA-AREQ4): the read pool's four connections then always leave two to
-/// its other readers (search, token introspection, the watch cards).
-const SESSION_LISTS_AT_ONCE: usize = 2;
+/// HPA-AREQ4): each reads through one read-pool connection at a time, so the
+/// read pool's ten connections always leave four to its other readers
+/// (search, token introspection, the watch cards). Six, not two (hotfix
+/// hff20): identical lists share one computation, so the turns go to
+/// distinct queries, and production's few polling queries plus a resync
+/// fit without shedding.
+const SESSION_LISTS_AT_ONCE: usize = 6;
 
-/// How long a session list waits for its turn before it answers `503`.
-const SESSION_LIST_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a session list waits for its turn before it answers `503`:
+/// longer than a list took at production's 99th percentile (158 s, hff14,
+/// 2026-12-05), so the cap sheds only past what that load needed.
+const SESSION_LIST_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// The `Retry-After` of a list that waited [`SESSION_LIST_TURN_WAIT`].
 const SESSION_LIST_RETRY_AFTER_SECS: u64 = 5;
+
+/// A database's session lists paced for a test (HPA-AREQ4's poller burst,
+/// scaled in time): their wait for a turn, and a hold added inside the turn
+/// so each list outlasts that wait. Counts the lists computed. Never set
+/// outside tests: [`pace_session_lists_for_tests`] is the only way in.
+#[doc(hidden)]
+pub struct SessionListPacing {
+    turn_wait: std::time::Duration,
+    hold: std::time::Duration,
+    computations: std::sync::atomic::AtomicU64,
+}
+
+impl SessionListPacing {
+    /// The lists computed (that took a turn) since pacing began.
+    pub fn computations(&self) -> u64 {
+        self.computations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+static SESSION_LIST_PACING: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, Arc<SessionListPacing>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Pace `state`'s session lists for a test (see [`SessionListPacing`]).
+#[doc(hidden)]
+pub fn pace_session_lists_for_tests(
+    state: &AppState,
+    turn_wait: std::time::Duration,
+    hold: std::time::Duration,
+) -> Arc<SessionListPacing> {
+    let pacing = Arc::new(SessionListPacing {
+        turn_wait,
+        hold,
+        computations: std::sync::atomic::AtomicU64::new(0),
+    });
+    SESSION_LIST_PACING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(Arc::as_ptr(&state.db) as usize, Arc::clone(&pacing));
+    pacing
+}
+
+fn session_list_pacing(state: &AppState) -> Option<Arc<SessionListPacing>> {
+    let pacing = SESSION_LIST_PACING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if pacing.is_empty() {
+        return None;
+    }
+    pacing.get(&(Arc::as_ptr(&state.db) as usize)).cloned()
+}
 
 /// The turns of the session lists, one gate per database (two in tests never
 /// share one).
@@ -5479,11 +5814,18 @@ impl Drop for SessionListRowsHeld {
 /// `ah_hub_session_lists_reading` meanwhile.
 struct SessionListTurn {
     _permit: tokio::sync::OwnedSemaphorePermit,
+    /// When the turn was taken, and the list's line to time it on.
+    taken: std::time::Instant,
+    trace: Option<Arc<SessionListTrace>>,
 }
 
 impl Drop for SessionListTurn {
     fn drop(&mut self) {
         ah_hub_metrics::hub().session_lists_reading.with(&[]).dec();
+        if let Some(trace) = &self.trace {
+            let held = self.taken.elapsed();
+            trace.update(|fields| fields.turn_held = held);
+        }
     }
 }
 
@@ -5500,12 +5842,15 @@ async fn session_list_turn(state: &AppState) -> ServerResult<SessionListTurn> {
         )
     };
     let metrics = ah_hub_metrics::hub();
+    let asked = std::time::Instant::now();
     let permit = match Arc::clone(&gate).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
             metrics.session_list_waits_total.with(&[]).inc();
             let started = std::time::Instant::now();
-            let waited = tokio::time::timeout(SESSION_LIST_TURN_WAIT, gate.acquire_owned()).await;
+            let turn_wait = session_list_pacing(state)
+                .map_or(SESSION_LIST_TURN_WAIT, |pacing| pacing.turn_wait);
+            let waited = tokio::time::timeout(turn_wait, gate.acquire_owned()).await;
             metrics
                 .session_list_wait_seconds
                 .with(&[])
@@ -5522,7 +5867,19 @@ async fn session_list_turn(state: &AppState) -> ServerResult<SessionListTurn> {
         }
     };
     metrics.session_lists_reading.with(&[]).inc();
-    Ok(SessionListTurn { _permit: permit })
+    let trace = SessionListTrace::current();
+    if let Some(trace) = &trace {
+        let waited = asked.elapsed();
+        trace.update(|fields| {
+            fields.took_turn = true;
+            fields.turn_wait = waited;
+        });
+    }
+    Ok(SessionListTurn {
+        _permit: permit,
+        taken: std::time::Instant::now(),
+        trace,
+    })
 }
 
 /// One `GET /api/v1/sessions`, counted in `ah_hub_session_list_requests_total`
@@ -5620,6 +5977,10 @@ async fn list_sessions_body(
     // HPA-AREQ4: at most two lists read at once; this one waits for its turn
     // holding no connection, and reads until it returns.
     let _turn = session_list_turn(&state).await?;
+    if let Some(pacing) = session_list_pacing(&state) {
+        pacing.computations.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(pacing.hold).await;
+    }
     let live_recorder_session_ids = recorder_processes().await.session_ids();
     let org_id = tenant_id_string(&tenant_ctx);
     let team = team_ctx.team().map(|team| team.as_str());
@@ -5752,6 +6113,9 @@ async fn list_sessions_body(
     // The rows this list holds decoded from here until it returns
     // (`ah_hub_session_list_rows_in_flight`, HPA-AREQ4).
     let _rows_held = (!from_roster).then(|| SessionListRowsHeld::new(snapshot.sessions.len()));
+    if let Some(trace) = SessionListTrace::current() {
+        trace.update(|fields| fields.rows = snapshot.sessions.len());
+    }
 
     // Sessions are already filtered by the session store. In single-user local
     // mode, also surface daemon-recorded foreground sessions that only have
@@ -5935,13 +6299,21 @@ async fn list_sessions_body(
     state.upgrade_marks.attach(&mut filtered_sessions).await;
     // Each item's compact cost, for the page being returned only
     // (`specs/REST-Service/API.md` § list sessions, `cost`).
-    crate::handlers::usage_summary::attach_list_costs(
+    let costs_started = std::time::Instant::now();
+    let costed_one_by_one = crate::handlers::usage_summary::attach_list_costs(
         &state,
         &tenant_ctx,
         &extensions,
         &mut filtered_sessions,
     )
     .await;
+    if let Some(trace) = SessionListTrace::current() {
+        trace.update(|fields| {
+            fields.costs = costs_started.elapsed();
+            fields.costed_one_by_one = costed_one_by_one;
+            fields.page_rows = filtered_sessions.len();
+        });
+    }
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {

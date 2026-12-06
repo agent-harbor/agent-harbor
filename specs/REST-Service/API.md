@@ -395,12 +395,54 @@ waited for the SQLite writer.
   lifecycle resync pages by offset: one of 20,000 sessions in pages of 200
   decoded about a million rows before, and decodes 20,000 now.
 
-- **At most two session lists read at once.** A third list waits for one of
-  them to finish, holding no connection while it waits. The read pool's
-  four connections then always leave two free for the other readers that
-  rely on it (search, the LLM proxy's token introspection, the watch cards'
-  first reads). A list that has waited 30 s for its turn answers `503
-Service Unavailable` with `Retry-After`, never a list it did not read.
+- **At most six session lists read at once.** A seventh list waits for one
+  of them to finish, holding no connection while it waits. The read pool
+  has ten connections, and a list reads through one at a time, so four
+  are always free for the other readers that rely on it (search, the LLM
+  proxy's token introspection, the watch cards' first reads). A list that
+  has waited 180 s for its turn answers `503 Service Unavailable` with
+  `Retry-After: 5`, never a list it did not read.
+
+  These numbers come from hotfix hff20. hff15 set two turns, a 30 s wait
+  and a read pool of four. On production (hff17, 2026-12-05
+  16:39–16:48Z) that shed most lists: 36 `503 session_list_busy` against
+  14 answers in the first minutes, with about eleven daemons polling and
+  retrying within 5–20 s. Every list held its turn for more than 30 s.
+  After the rollback to hff14, which has no cap, lane2 measured 91 lists
+  from 16:48:48Z: all answered, p50 36.9 s, p90 112 s, p99 158 s, and a
+  mean pool wait of 25.7 s per list. So most of a list's time was spent
+  waiting behind the other lists.
+
+  Why these numbers hold that load without shedding:
+  - every fleet device authenticates with its own named API key, and in
+    single-user mode each such request carries the same principal (no
+    user, role `owner`), so identical polls share one computation (next
+    item);
+  - the turns are then taken by distinct queries only: the few polling
+    queries, plus a resync's offset pages;
+  - six turns serve 6 × 60/37 ≈ 10 computations a minute at hff14's p50,
+    and about 3 at its p90, and each computation answers every caller of
+    its query;
+  - a wait of 180 s is longer than hff14's p99, so a list waits rather than
+    being shed under that load.
+
+- **Identical lists in flight share one computation (hotfix hff20).** A
+  list asked for while an identical one is in flight joins it. Identical
+  means the same database, organization, team, caller (the authenticated
+  user and role) and query string as sent. A list's costs are authorized
+  per caller, so two callers' lists are never shared. A joined list takes no
+  turn, does not wait for one, and reads nothing. It answers what
+  the list it joined answers: the same body, or the same error, `503`
+  included. Nothing is kept once that list answers, so the next identical
+  list reads again. A joined list whose caller goes away does not cancel
+  the list it joined, which still answers its own caller and the others
+  that joined it. A list whose callers all went away is dropped, as before.
+  Production hff17, 2026-12-05 16:39–16:45Z: with two turns, about eleven
+  daemons polling the same list every 5–20 s got 36 `503
+session_list_busy` against 14 answers. Each identical list waited for a
+  turn of its own, and every list held its turn for more than 30 s.
+  On production every fleet poller is the same principal (above), so the
+  caller in the key splits none of their polls.
 - **A background reader reads only what it needs.** The paused-process
   retirer (`paused_by_budget` sessions) and the eager upgrade check
   (`running` sessions) read the sessions in that status through an indexed
@@ -431,7 +473,25 @@ Service Unavailable` with `Retry-After`, never a list it did not read.
   lifecycle feed sends ([Session Lifecycle Feed](#session-lifecycle-feed-federated-remote-daemon-m2))
   is counted in `ah_hub_lifecycle_feed_resyncs_total`, labelled by its
   `reason` (`no_cursor`, `invalid_cursor`, `unknown_epoch`,
-  `cursor_expired`, `lagged`).
+  `cursor_expired`, `lagged`). The lists answered by joining one in flight
+  are counted in `ah_hub_session_list_joins_total`.
+
+  Each list that took a turn logs one line when it answers, at INFO on the
+  `ah_hub_perf` target (so it reaches the service's journal), with
+  `event = "session_list"`. The line names where the list's time went:
+  - `status`, `rows` (the rows it read) and `page_rows`;
+  - `costed_one_by_one`: the page's rows costed one by one, which are the
+    rows the LLM proxy owns, or every row where no recording summaries are
+    kept;
+  - `turn_wait_ms` and `turn_held_ms`, and the held time split into
+    `costs_ms` (the cost phase) and `rest_ms`;
+  - `read_pool_acquisitions` and `read_pool_wait_ms`, and
+    `pool_acquisitions` and `pool_wait_ms` over every pool;
+  - `joined_waiters`: how many lists joined it;
+  - `query`: the first 8 hex digits of the query string's SHA-256. The
+    query itself and the caller are never logged.
+
+  It is one line per list, never one per row.
 
   When reading them against the hff12 production readings above, note
   that the fleet's clients changed too, on 2026-12-04, as each host pulls
@@ -460,9 +520,23 @@ Service Unavailable` with `Retry-After`, never a list it did not read.
     outside the conditions above reads its prefix and is still right;
   - a list takes no main-pool connection, and at most one read-pool
     connection at a time;
-  - with four lists started at once, at most two read, and a search still
+  - with eight lists started at once, at most six read, and a search still
     gets a read-pool connection;
-  - a pass of each background reader reads no session outside its status.
+  - the read pool opens ten connections at once;
+  - a poller burst scaled in time, where each list outlasts the wait for a
+    turn: eleven identical lists and three other queries give no `503`,
+    exactly four computations, and every caller gets its own query's
+    answer;
+  - a pass of each background reader reads no session outside its status;
+  - six identical lists asked for at once are computed once and answer
+    alike, and five of them are counted as joined;
+  - three callers asking twice each at once give three computations;
+  - a list that fails gives each joined list its error, and the next
+    identical list reads again and answers;
+  - a joined list cancelled while it waits leaves the list it joined to
+    answer;
+  - three identical lists log one `session_list` line, naming two joined
+    lists, its rows, its read-pool acquisitions and its phases.
 
 #### The enrollment channel (server ⇄ executor)
 

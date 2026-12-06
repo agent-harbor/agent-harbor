@@ -226,10 +226,13 @@ pub(crate) async fn attach_list_costs(
     tenant_ctx: &TenantContext,
     extensions: &axum::http::Extensions,
     sessions: &mut [ah_rest_api_contract::Session],
-) {
+) -> usize {
     let Ok(table) = price_table() else {
-        return;
+        return 0;
     };
+    // The rows costed one by one (REST-Service/API.md HPA-AREQ4: counted on
+    // the list's line).
+    let mut one_by_one = 0;
     let no_query = HashMap::new();
     let ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
     if let Some(mut folded) = crate::recording_summaries::list_costs(state, &ids).await {
@@ -240,6 +243,7 @@ pub(crate) async fn attach_list_costs(
                 session.cost = folded.remove(&id).flatten();
                 continue;
             }
+            one_by_one += 1;
             session.cost = None;
             let Ok(access) = authorize(state, tenant_ctx, &id, &no_query, extensions).await else {
                 continue;
@@ -256,9 +260,10 @@ pub(crate) async fn attach_list_costs(
             }
             session.cost = usage.list_cost(access.pinned.is_some() && access.announced);
         }
-        return;
+        return one_by_one;
     }
     for session in sessions {
+        one_by_one += 1;
         session.cost = None;
         let id = session.id.clone();
         let Ok(access) = authorize(state, tenant_ctx, &id, &no_query, extensions).await else {
@@ -272,6 +277,7 @@ pub(crate) async fn attach_list_costs(
         let folded = start_state(state, tenant_ctx, &id, &access, &history);
         session.cost = crate::usage_summary::list_cost(&folded.summary(&id, now_ms(), table));
     }
+    one_by_one
 }
 
 /// `GET /api/v1/sessions/{id}/usage-summary`
