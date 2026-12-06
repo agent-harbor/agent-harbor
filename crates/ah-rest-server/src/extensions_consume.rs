@@ -351,9 +351,11 @@ fn translate_and_materialize(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         delivery,
     )?;
-    // Operator decision B: a write-gated call is held only for a session the
-    // daemon knows (the task's own session, which this path always has).
-    ah_extensions::gateway_launch::require_session_for_write_gated(
+    // Decision B, widened by Department SaaS Connectors § "Every connector
+    // call has a session": every connector runs only for a session, here the
+    // task's own (the executor always passes it). A launch without one, which
+    // only `consume_task_extras` makes, is refused for any connector.
+    ah_extensions::gateway_launch::require_session_for_connectors(
         resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
         session_id,
     )?;
@@ -704,6 +706,11 @@ where
 /// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
 /// Extension. A disabled `affects_sessions = true` Extension is excluded by the resolver
 /// (EX16 fail-safe) and nothing is materialized for it.
+///
+/// This seam consumes without a session, so a set with a connector is
+/// refused (Department SaaS Connectors § "Every connector call has a
+/// session"); the executor consumes through
+/// [`consume_task_extras_with_builtins`] with the task's session.
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_task_extras(
     db: &Database,

@@ -82,7 +82,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::server_pool::{ConnectionState, ServerConnectionPool};
 
@@ -450,7 +450,16 @@ pub struct OutboxState {
     /// ([`OutboxState::is_registered`]).
     #[serde(default)]
     pub registered: bool,
+    /// An upload given up because the server's acknowledged number did not
+    /// match the finalize's ([`FINALIZE_SEQ_MISMATCH`]) was taken up again
+    /// once, at a daemon start ((b) B4): it is never taken up again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rearmed: bool,
 }
+
+/// The reason a finalize is refused when the server holds another number of
+/// records than the daemon's finalize names (the `409` body's `error`).
+const FINALIZE_SEQ_MISMATCH: &str = "final_event_seq does not match server acknowledged_seq";
 
 impl OutboxState {
     fn settled(&self) -> bool {
@@ -592,8 +601,24 @@ fn ensure_outbox(recordings_dir: &Path, session_id: &str, server: &str) -> std::
     Ok(true)
 }
 
+/// Take up again, once, an upload given up because the server refused its
+/// finalize for holding another number of records ([`FINALIZE_SEQ_MISMATCH`]):
+/// before (b) B4 no finalize recovered from it. Whether `state` was changed.
+fn rearm_finalize_mismatch(state: &mut OutboxState) -> bool {
+    let given_up_on_mismatch = state.abandoned.as_deref().is_some_and(|reason| {
+        reason.starts_with("finalize refused") && reason.contains(FINALIZE_SEQ_MISMATCH)
+    });
+    if !given_up_on_mismatch || state.rearmed || state.finalized {
+        return false;
+    }
+    state.abandoned = None;
+    state.rearmed = true;
+    true
+}
+
 /// Every `(session, server)` with an outbox under `recordings_dir` that still
-/// owes something.
+/// owes something; an upload given up on a finalize's count mismatch is
+/// taken up again once ([`rearm_finalize_mismatch`]).
 fn scan_owed(recordings_dir: &Path) -> Vec<(String, String)> {
     let mut owed = Vec::new();
     let Ok(sessions) = std::fs::read_dir(recordings_dir) else {
@@ -614,7 +639,27 @@ fn scan_owed(recordings_dir: &Path) -> Vec<(String, String)> {
             let Some(server) = decode_server_name(stem) else {
                 continue;
             };
-            if read_outbox(recordings_dir, &session_id, &server).is_some_and(|s| !s.settled()) {
+            let Some(mut state) = read_outbox(recordings_dir, &session_id, &server) else {
+                continue;
+            };
+            if rearm_finalize_mismatch(&mut state) {
+                // Taken up again once ((b) B4): the finalize recovers from
+                // the server's number now.
+                match write_outbox(recordings_dir, &session_id, &server, &state) {
+                    Ok(()) => info!(
+                        event = "upstream_session_rearmed",
+                        session_id = %session_id,
+                        server = %server,
+                        acked = state.acked,
+                        "an upload given up on a finalize the server's count refused is taken up again once"
+                    ),
+                    Err(error) => {
+                        warn!(session_id = %session_id, server = %server, error = %error, "cannot persist the upload state");
+                        continue;
+                    }
+                }
+            }
+            if !state.settled() {
                 owed.push((session_id.clone(), server));
             }
         }
@@ -1046,6 +1091,11 @@ enum Pass {
     /// sorted after it from the server for as long as it lasted (issue
     /// `2026-11-17-one-session-the-hub-keeps-answering-500-holds-back-every-session-after-it`).
     RetrySession,
+    /// A request of this session took longer than the request timeout ((b)
+    /// B1): retried as [`Pass::RetrySession`], so a slow answer about one
+    /// session holds no other back; but a second one in a row in the same
+    /// pass means the server is slow for everyone, and the pass stops.
+    TimedOut,
     /// The session's upload stopped with records still owed: it sent
     /// [`DirectUpstreamConfig::upload_batches_per_pass`] appends, or another
     /// session became owed meanwhile ([`Inner::owed`]). It goes on in the
@@ -1057,12 +1107,16 @@ enum Pass {
     },
 }
 
-/// How to retry a request that failed with `err`. A `5xx` answer the server
+/// How to retry a request that failed with `err`. A request that timed out is
+/// [`Pass::TimedOut`] ((b) B1). A `5xx` answer the server
 /// itself gave about this session is [`Pass::RetrySession`]. Anything else is
 /// about the server ([`Pass::Retry`]): a connection that failed or timed out,
 /// an answer this daemon could not read, and `502`, `503` and `504`, which a
 /// server or the proxy in front of it gives for every request alike.
 fn retry_after(err: &RestClientError) -> Pass {
+    if timed_out(err) {
+        return Pass::TimedOut;
+    }
     match status_of(err) {
         Some(
             reqwest::StatusCode::BAD_GATEWAY
@@ -1105,6 +1159,29 @@ struct Sent {
     /// The wait before [`Self::retry_at`], doubling with each answer of the
     /// streak up to the configured `max_backoff`.
     retry_backoff: Duration,
+    /// Refusals of the bounded class ([`Refusal::Bounded`]) this session got
+    /// on this connection ((b) B3): it is given up at
+    /// [`BOUNDED_REFUSALS`].
+    bounded_refusals: u32,
+    /// A finalize of this session was refused for the server's count on
+    /// this connection, and the upload resumed from the server's number
+    /// ((b) B4): a second such refusal gives it up.
+    finalize_resynced: bool,
+    /// A server-asked wait before the next request of this session (a
+    /// `429`'s `retryAfterSeconds`), used for [`Self::retry_at`] once.
+    asked_wait: Option<Duration>,
+}
+
+/// Wait before this session's next request: the wait the server asked for,
+/// else its own backoff, doubling up to `max_backoff`
+/// ([`Pass::RetrySession`], [`Pass::TimedOut`]). The other sessions, and the
+/// server's next pass, do not wait for it.
+fn defer_session(entry: &mut Sent, config: &DirectUpstreamConfig) {
+    entry.retry_backoff = (entry.retry_backoff * 2)
+        .max(Duration::from_millis(500))
+        .min(config.max_backoff);
+    let wait = entry.asked_wait.take().unwrap_or(entry.retry_backoff);
+    entry.retry_at = Some(Instant::now() + wait);
 }
 
 /// Forget what was sent on a connection that ended or was replaced, so
@@ -1114,6 +1191,8 @@ struct Sent {
 fn forget_connection(sent: &mut HashMap<String, Sent>) {
     for entry in sent.values_mut() {
         entry.registration = None;
+        entry.bounded_refusals = 0;
+        entry.finalize_resynced = false;
     }
 }
 
@@ -1300,11 +1379,149 @@ fn status_of(err: &RestClientError) -> Option<reqwest::StatusCode> {
     }
 }
 
-/// Retrying cannot change these answers.
-fn is_refusal(err: &RestClientError) -> bool {
-    status_of(err).is_some_and(|status| {
-        status.is_client_error() && status != reqwest::StatusCode::UNAUTHORIZED
+/// Whether `err` is the request's timeout: this daemon's own
+/// ([`with_timeout`]) or the HTTP client's.
+fn timed_out(err: &RestClientError) -> bool {
+    match err {
+        RestClientError::Timeout => true,
+        RestClientError::Http(err) => err.is_timeout(),
+        _ => false,
+    }
+}
+
+/// What kind of request was refused ([`refusal_of`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Registration,
+    Append,
+    Finalize,
+}
+
+/// How a client error (`4xx`, not `401`) is answered ((b) B3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Retrying cannot change it: the upload to this server is given up.
+    Permanent,
+    /// The server is busy or the request too large for now (`408`, `425`,
+    /// `429`, `413`): retried for this session after a wait, never given up.
+    Transient,
+    /// Anything else (an unknown `400`, a proxy's or an extractor's
+    /// rejection, a server of another version): retried up to
+    /// [`BOUNDED_REFUSALS`] times per connection, then given up.
+    Bounded,
+}
+
+/// How many refusals of the bounded class a session gets per connection
+/// before its upload to that server is given up ((b) B3).
+const BOUNDED_REFUSALS: u32 = 3;
+
+/// How `err`, the answer to a `kind` request, is treated; `None` when it is
+/// no refusal (a `5xx`, a timeout, a transport error, a `401`).
+///
+/// Permanent: a `403` to any request (the server does not take this machine's
+/// upload of the session), a registration's `409` (the session is another
+/// device's), and a registration's `400` whose problem detail is one of the
+/// server's own validation rules
+/// ([`ah_rest_api_contract::direct_sessions::DIRECT_REGISTRATION_REFUSALS`]):
+/// this daemon sends only what passes them, so such a refusal is a rule this
+/// daemon and that server disagree on, and retrying cannot change it. A
+/// `400` with any other detail (a JSON or middleware rejection, an older
+/// server's wording) is bounded: version skew lands there, which is safe.
+fn refusal_of(err: &RestClientError, kind: RequestKind) -> Option<Refusal> {
+    let RestClientError::ServerError { status, details } = err else {
+        return None;
+    };
+    if !status.is_client_error() || *status == reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    Some(match *status {
+        reqwest::StatusCode::REQUEST_TIMEOUT
+        | reqwest::StatusCode::TOO_EARLY
+        | reqwest::StatusCode::TOO_MANY_REQUESTS
+        | reqwest::StatusCode::PAYLOAD_TOO_LARGE => Refusal::Transient,
+        // Not allowed: the server does not take this machine's upload of
+        // the session, whatever the request (an authorization answer).
+        reqwest::StatusCode::FORBIDDEN => Refusal::Permanent,
+        reqwest::StatusCode::CONFLICT if kind == RequestKind::Registration => Refusal::Permanent,
+        reqwest::StatusCode::BAD_REQUEST
+            if kind == RequestKind::Registration
+                && ah_rest_api_contract::direct_sessions::is_direct_registration_refusal(
+                    &details.detail,
+                ) =>
+        {
+            Refusal::Permanent
+        }
+        _ => Refusal::Bounded,
     })
+}
+
+/// A wait the server asked for in a `429`'s body (`retryAfterSeconds`).
+fn asked_wait(err: &RestClientError) -> Option<Duration> {
+    let RestClientError::ServerError { details, .. } = err else {
+        return None;
+    };
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    body.get("retryAfterSeconds")?.as_u64().map(Duration::from_secs)
+}
+
+/// The server's acknowledged number when it refused a finalize for holding
+/// another number of records ([`FINALIZE_SEQ_MISMATCH`], `409`, its body
+/// `{"error", "acknowledged_seq", "received_final_event_seq"}`).
+fn finalize_count_mismatch(err: &RestClientError) -> Option<u64> {
+    let RestClientError::ServerError { status, details } = err else {
+        return None;
+    };
+    if *status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_str(&details.detail).ok()?;
+    (body.get("error")?.as_str()? == FINALIZE_SEQ_MISMATCH)
+        .then(|| body.get("acknowledged_seq")?.as_u64())
+        .flatten()
+}
+
+/// What a pass does with a refusal of class `refusal` of this session's
+/// `kind` request ((b) B3): `None` when the upload is given up (the caller
+/// gives it up with its reason), else how the pass goes on.
+fn after_refusal(
+    refusal: Refusal,
+    sent: &mut Sent,
+    err: &RestClientError,
+    session_id: &str,
+    server: &str,
+    what: &'static str,
+) -> Option<Pass> {
+    match refusal {
+        Refusal::Permanent => None,
+        Refusal::Transient => {
+            sent.asked_wait = asked_wait(err);
+            debug!(
+                event = "upstream_request_deferred",
+                session_id = %session_id,
+                server = %server,
+                request = what,
+                error = %scrubbed_error(err),
+                "the server is busy for this session's request; retrying it later"
+            );
+            Some(Pass::RetrySession)
+        }
+        Refusal::Bounded => {
+            sent.bounded_refusals += 1;
+            if sent.bounded_refusals >= BOUNDED_REFUSALS {
+                return None;
+            }
+            warn!(
+                event = "upstream_request_refused",
+                session_id = %session_id,
+                server = %server,
+                request = what,
+                refusals = sent.bounded_refusals,
+                error = %scrubbed_error(err),
+                "the server refused this session's request; retrying it a bounded number of times"
+            );
+            Some(Pass::RetrySession)
+        }
+    }
 }
 
 /// Why a tracked session has no readable outbox for a server.
@@ -1514,6 +1731,9 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
         // A failure of the whole bulk request ends the pass, as a failed
         // registration does: the backoff below waits before the next.
         let stop = failed;
+        // Sessions in a row whose request timed out ((b) B1): one is that
+        // session's, a second means the server is slow for every session.
+        let mut timed_out_in_a_row = 0_u32;
         for (session_id, step) in registrations.chain(uploads).filter(move |_| !stop) {
             let Some(outbox) = outbox_of(&inner, session_id, &server, &mut reported_not_owed)
             else {
@@ -1532,10 +1752,12 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
             .await
             {
                 Pass::Done => {
+                    timed_out_in_a_row = 0;
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                 }
                 Pass::MoreOwed { newly_owed } => {
+                    timed_out_in_a_row = 0;
                     entry.retry_at = None;
                     entry.retry_backoff = Duration::ZERO;
                     more_owed = true;
@@ -1553,12 +1775,19 @@ async fn run_upload_worker(weak: std::sync::Weak<Inner>, server: String) {
                     break;
                 }
                 Pass::RetrySession => {
-                    entry.retry_backoff = (entry.retry_backoff * 2)
-                        .max(Duration::from_millis(500))
-                        .min(inner.config.max_backoff);
-                    // The session waits out its own window; the others, and
-                    // the server's next pass, do not wait for it.
-                    entry.retry_at = Some(Instant::now() + entry.retry_backoff);
+                    timed_out_in_a_row = 0;
+                    defer_session(entry, &inner.config);
+                }
+                Pass::TimedOut => {
+                    defer_session(entry, &inner.config);
+                    timed_out_in_a_row += 1;
+                    if timed_out_in_a_row >= 2 {
+                        // Slow for everyone: stop, as an unreachable server
+                        // does, and wait out the pass backoff.
+                        failed = true;
+                        stopped_at = Some(session_id.clone());
+                        break;
+                    }
                 }
             }
         }
@@ -1870,8 +2099,9 @@ enum BulkRoute {
     /// per-session registrations are used for the rest of the connection.
     Absent,
     /// The server called the request malformed (`400`, a bug of this daemon,
-    /// logged as an error): per-session for the rest of the connection only;
-    /// the route is tried again on the next one.
+    /// logged as an error), or a chunk of two timed out ((b) B2):
+    /// per-session for the rest of the connection only; the route is tried
+    /// again on the next one.
     Skipped,
     /// The server answered the whole request `403`: the credential is valid
     /// and not allowed to register. Nothing is sent to it on this connection
@@ -2084,6 +2314,31 @@ async fn register_in_bulk(
                 }
             }
             Err(err) => {
+                // A chunk that took longer than the request timeout is not
+                // sent whole again ((b) B2): the server is slow for this
+                // many sessions at once, so the connection's chunks are
+                // halved from now on, down to one session per request.
+                if timed_out(&err) {
+                    // Half of the chunk that timed out (not of the limit: a
+                    // chunk smaller than the limit would be sent whole again).
+                    let sent = end - at;
+                    let smaller = sent / 2;
+                    warn!(
+                        event = "upstream_bulk_registration_timed_out",
+                        server = %server,
+                        sessions = sent,
+                        next = smaller,
+                        "a bulk registration timed out; its sessions are registered in smaller chunks"
+                    );
+                    if smaller >= 2 {
+                        *route = BulkRoute::Available { limit: smaller };
+                    } else {
+                        // One session per request is the per-session route,
+                        // which retries each on its own ((b) B1).
+                        *route = BulkRoute::Skipped;
+                    }
+                    return Pass::Retry;
+                }
                 if let Some(smaller) = bulk_limit_of(&err) {
                     if smaller >= 1 && smaller < limit {
                         limit = smaller;
@@ -2379,7 +2634,27 @@ async fn pay_session(
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "registration").await;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if refusal_of(&err, RequestKind::Registration).is_some() => {
+                let refusal =
+                    refusal_of(&err, RequestKind::Registration).unwrap_or(Refusal::Bounded);
+                if let Some(pass) =
+                    after_refusal(refusal, sent, &err, session_id, server, "registration")
+                {
+                    return pass;
+                }
+                if refusal == Refusal::Permanent
+                    && status_of(&err) == Some(reqwest::StatusCode::BAD_REQUEST)
+                {
+                    // A rule this daemon and that server disagree on: a bug
+                    // to fix, not a refusal to retry ((b) B3).
+                    error!(
+                        event = "upstream_registration_rule_mismatch",
+                        session_id = %session_id,
+                        server = %server,
+                        error = %scrubbed_error(&err),
+                        "the server refused the session's registration by a rule this daemon's sanitized registration should pass"
+                    );
+                }
                 registration_refused(inner, server, session_id, outbox, scrubbed_error(&err));
                 return Pass::Done;
             }
@@ -2484,7 +2759,12 @@ async fn pay_session(
                 let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
                 return Pass::Done;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if refusal_of(&err, RequestKind::Append).is_some() => {
+                let refusal = refusal_of(&err, RequestKind::Append).unwrap_or(Refusal::Bounded);
+                if let Some(pass) = after_refusal(refusal, sent, &err, session_id, server, "append")
+                {
+                    return pass;
+                }
                 give_up(
                     inner,
                     server,
@@ -2547,7 +2827,48 @@ async fn pay_session(
             Err(err) if deleted_on_server(&err) => {
                 return deleted_by_server(inner, server, session_id, outbox, "finalize").await;
             }
-            Err(err) if is_refusal(&err) => {
+            Err(err) if finalize_count_mismatch(&err).is_some() && !sent.finalize_resynced => {
+                // The server holds another number of records than this
+                // finalize names ((b) B4): an append it applied after this
+                // daemon gave the request up, or one it lost. Fewer: resume
+                // the upload from its number (it keeps every record once, by
+                // ordinal) and finalize again. More: this file is shorter
+                // than what was sent (rewritten): give up, saying both.
+                sent.finalize_resynced = true;
+                let held = finalize_count_mismatch(&err).unwrap_or(0);
+                if held < total {
+                    warn!(
+                        event = "upstream_session_finalize_resynced",
+                        session_id = %session_id,
+                        server = %server,
+                        server_acked = held,
+                        local = total,
+                        "the server holds fewer records than the finalize named; resuming the upload from its number"
+                    );
+                    outbox.acked = held;
+                    let _ = write_outbox(&inner.recordings_dir, session_id, server, &outbox);
+                    return Pass::MoreOwed { newly_owed: false };
+                }
+                give_up(
+                    inner,
+                    server,
+                    session_id,
+                    outbox,
+                    format!(
+                        "finalize refused: {FINALIZE_SEQ_MISMATCH}: the server holds {held} records, \
+                         this recording {total}"
+                    ),
+                );
+            }
+            Err(err) if refusal_of(&err, RequestKind::Finalize).is_some() => {
+                let refusal = refusal_of(&err, RequestKind::Finalize).unwrap_or(Refusal::Bounded);
+                if finalize_count_mismatch(&err).is_none() {
+                    if let Some(pass) =
+                        after_refusal(refusal, sent, &err, session_id, server, "finalize")
+                    {
+                        return pass;
+                    }
+                }
                 give_up(
                     inner,
                     server,
