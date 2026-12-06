@@ -972,7 +972,7 @@
 
 ** IP-M13: End-to-end validation against a realistic goal
    :PROPERTIES:
-   :status: completed
+   :status: in_progress
    :depends_on: IP-M10 IP-M11 IP-M12
    :END:
 
@@ -1024,22 +1024,22 @@
       in IP-M13-Live-Validation.md — chosen goal:
       decompose =specs/CLI-FS-Snapshot-Provider-Selection.md=
       into a milestone file)
-    - [X] =ah plan --iteration=auto= run against the test
+    - [ ] =ah plan --iteration=auto= run against the test
       goal in a real branch
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md)
-    - [X] =ah lint= run against the produced milestone file:
+    - [ ] =ah lint= run against the produced milestone file:
       zero violations
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md — offline harness substitutes
       a regex-based org-mode shape check for the live =ah lint=
       pass)
-    - [X] Manual review of the produced file by a human
+    - [ ] Manual review of the produced file by a human
       engineer: judgment on whether the milestones are
       actionable
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md)
-    - [X] Iteration-log review: do the recorded phase
+    - [ ] Iteration-log review: do the recorded phase
       transitions match what the user expected?
       (verified-via-offline-smoke; live-run procedure documented
       in IP-M13-Live-Validation.md — the offline harness asserts
@@ -1047,11 +1047,15 @@
       order)
 
 *** Verification
+    The three live entries below wait for the run of
+    [[file:../specs/IP-M13-Live-Validation.md][IP-M13-Live-Validation.md]];
+    the offline harness they cited was removed and never ran =ah lint=,
+    a provider or a human review.
     - test_name: e2e_real_goal_produces_lint_clean_milestone_file
       description: =ah plan= against the chosen test goal
         produces a milestone file that =ah lint= accepts with
         zero violations
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         substitutes a mock-driven pipeline for the live-LLM
@@ -1065,7 +1069,7 @@
       description: The test-goal session converges (both
         reviewers clean) within the default cap of 5
         iterations
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         drives =runOrchestratorLoop= with canned reviewer
@@ -1079,7 +1083,7 @@
         into a re-invocation of =ah plan= against the same
         output path reports "resumable" or "already
         converged" (v1: stub behaviour)
-      status: passed
+      status: pending
       notes: Offline-smoke harness at
         =packages/loop-driver/tests/ip-m13-integration.test.ts=
         writes a multi-phase iteration log via
@@ -1196,6 +1200,50 @@
         The same script also asserts the AGENTS.md command
         index lists =ah plan= and that both single-pass
         workflow templates carry their disambiguation banners.
+
+** IP-M15: The outer-agent prompt handles a failed sub-agent
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IP-M14
+   :END:
+
+   =specs/Iterative-Planning-Risks.md= R5: a sub-agent failure inside a
+   planning session is the agent's to handle, a review round with a failed
+   reviewer is never a clean round, and a plan whose discovery or draft did
+   not complete is not reported as done. Today
+   =ah-lib/workflows/iterative-planning/outer-agent.md= says nothing about a
+   sub-agent that fails or returns no report.
+
+*** Deliverables
+    - [ ] The outer-agent prompt tells the agent to retry a failed dispatch or continue with the surviving reviewer, to record the failure in the iteration log, never to count a round with a failed reviewer as clean, and to report a session whose discovery or draft did not complete as incomplete in Phase F.
+
+*** Verification
+    - test_name: verify_outer_agent_prompt_covers_sub_agent_failure
+      description: A check over =outer-agent.md= (in =specs/tests/verify_iterative_planning_doc_sync.sh=) finds the failed-sub-agent instruction, including that a round with a failed reviewer is not clean. Control: the check fails on the prompt without that paragraph.
+      status: pending
+
+** IP-M16: =--iterations auto= ends at the coherence gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: IP-M14
+   :END:
+
+   =specs/Iterative-Planning.md= § "Command shape", § "Flags" and § "Exit
+   codes": =auto= generates the plan and then refines it with
+   =ah plan refine --until-converged= until it passes its coherence gate, and
+   exits =5= when refinement stops short of the gate. Today =auto= is
+   =IterationMode::Auto=: the single planning agent reviews and stops when it
+   judges the file clean, and the command exits =0= whenever a milestone file
+   was produced.
+
+*** Deliverables
+    - [ ] =ah plan --iterations auto= (and bare =ah plan=, whose default is =auto=) runs the generation session and then the agentic =ah plan refine --until-converged= campaign on the plan it wrote.
+    - [ ] The command exits =5= when the refinement campaign ends without the gate passing (round cap, failed reviewer, interrupted campaign), and =0= only when the gate passed.
+
+*** Verification
+    - test_name: plan_iterations_auto_exits_nonzero_until_the_coherence_gate_passes
+      description: Drive =ah plan --iterations auto= with a scripted planning agent whose plan leaves one deliverable without a verification, and a scripted refinement that cannot fix it within its round cap. The command exits =5= and =ah plan status= names the uncovered deliverable. Control: the same run whose refinement adds the verification exits =0=.
+      status: pending
 
 * References
 

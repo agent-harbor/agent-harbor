@@ -271,11 +271,17 @@ attention-model classifier (ambient buffering vs. invoke-on-mention).
   Network flakes, credential rotation, and rate limits will eat the
   CI budget. The only acceptable real-network test is the manual
   production cutover step in the milestone's runbook.
-- **Re-implementing the platform's signature scheme in the test.**
-  Use the adapter's own `verify_signature` method to _generate_ the
-  test fixture's signature (one-line helper), then POST the resulting
-  signed body. This guarantees test fixtures stay in lock-step with
-  the real verification path.
+- **Re-implementing the platform's signature scheme in the test, or
+  checking the adapter only against itself.** The adapter's signing
+  helper (`compute_signature`) is pinned by known-answer tests: fixed
+  vectors from the platform's documentation, or captured real deliveries,
+  each with its exact signed bytes, secret and expected signature. The
+  production verifier accepts those and rejects the same delivery with a
+  modified body, a wrong secret and, where the platform defines one, a
+  stale timestamp. Once pinned, the helper signs the other fixtures (a
+  one-line helper), then the test POSTs the resulting signed body. A
+  helper that only agrees with its own verifier would pass while real
+  deliveries fail.
 - **Per-test ad-hoc wiremock setup.** Build per-platform helpers in a
   `<platform>_mock_helpers.rs` module under
   `crates/ah-rest-server/tests/`. The Telegram-Chat M0-M5 tests are
@@ -289,7 +295,7 @@ Six test suites covering agent integration, delivery mechanisms, and third-party
 
 ### acp-client-runs-scenario (Main E2E Harness)
 
-**Design doc:** [E2E-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/E2E-Test-Design.md)
+**Design doc:** [ACP-Scenario-Test-Design.md](../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md)
 
 Tests mock **only the LLM** via LLM API Proxy. Everything else runs for real: agent binaries, tool execution, filesystem operations. The same principle extends to chat-platform and issue-tracker adapters: see "Mocking Third-Party External Services" above.
 
@@ -535,7 +541,7 @@ Many regressions in this repo are _combinatorial_: a feature works for `--workin
 
 ## Gate-Then-Nudge Testing (agent output enforcement)
 
-The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`, `:1914-1920`) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
+The long-horizon spec ([Long-Horizon-Task-Execution.md § Execution & Verification Loop](../../specs/Long-Horizon-Task-Execution.md#execution--verification-loop)) prescribes that when an agent ends its turn without producing the expected output (e.g., missing JSON report, missing commit, malformed schema), the orchestrator sends a **follow-up ACP message** into the same live session and gives the agent up to **three more turns** to produce the correct output. After the retry budget is exhausted, the run is marked as an infrastructure failure.
 
 **Anatomy of a gate-then-nudge test:**
 
@@ -546,12 +552,13 @@ The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`,
 3. Assert the gate detected the failure (`validateReviewReport` in
    `ah-lib/loops/review-gates.ts` throws).
 4. Assert a SendPrompt was emitted on the prompt subscriber socket whose body
-   contains the documented nudge text (file:line in the spec is the contract).
+   contains the documented nudge text (the spec section is the contract).
 5. Drive the agent through one more turn that produces correct output.
 6. Assert the gate now passes and the orchestrator does NOT emit another nudge.
-7. Re-run with a scripted reviewer that fails three times in a row and assert
-   the retry budget is honored (one nudge per failed turn, then a final
-   infrastructure-failure status).
+7. Re-run with a scripted reviewer that fails four turns in a row (the first
+   turn and the three nudged ones) and assert exactly three nudges, then a
+   final infrastructure-failure status. A reviewer that first succeeds on
+   its fourth turn passes.
 ```
 
 **Where to put these tests:**

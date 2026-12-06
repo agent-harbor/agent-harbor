@@ -1,0 +1,22 @@
+#+TITLE: The attached viewer's palette no longer names the Agent Activity UI switch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-28
+  :observed_in: agent-harbor branch =status-bar-m9g= at =236c47c72b= (before and after M9g parts 3-5), on arch
+  :area: =crates/ah-cli/src/attach_chrome.rs= (=palette_rows=, =palette=)
+  :END:
+
+* Observed
+
+  =attach_chrome::tests::palette_lists_the_rows_it_is_given= fails on every run:
+  the palette rendered from =palette_rows(FsSnapshotMode::Enabled)= at 40x120
+  does not contain "Switch between native and Agent Activity UI", the row the
+  test documents as the AH TUI switch. Run alone with
+  =just test-rust-package-focused ah-cli --lib -E 'test(=attach_chrome::tests::palette_lists_the_rows_it_is_given)'=.
+
+* What closes it
+
+  Either the palette lists the switch row again, or, if the row was retired on
+  purpose, the test and the attached-viewer spec say what replaced it.

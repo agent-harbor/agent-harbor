@@ -1,7 +1,7 @@
 ---
 title: Hosted Tenant Isolation
 status: Draft
-last_updated: 2026-11-21
+last_updated: 2026-11-29
 ---
 
 # Hosted Tenant Isolation
@@ -100,6 +100,13 @@ Every forced relation carries the same floor:
 4. Any further policy is named and scoped `TO` one role. Examples are the
    platform `ah_worker_cross_org` policies, the delivery worker's policies and
    the gateway's policies.
+5. A role whose own policy is constant `true` (`ah_executor_gateway`,
+   `ah_badge_service`) holds EXECUTE on `ah_security.current_org_id()` and
+   `current_user_id()`, and on no other `ah_security` function (never
+   `set_org_context` or `set_user_context`), so the PUBLIC floor evaluates for
+   it whatever plan PostgreSQL chooses; its own policy is what admits its rows.
+   The platform's audited EXECUTE ACL of the two accessors is exactly the
+   request, worker, maintenance, executor gateway and badge service roles.
 
 In ah-migrate this is `converge_forced_tenant_isolation`
 (`crates/ah-migrate/src/lib.rs`), which takes the tenant column as a
@@ -224,6 +231,7 @@ through inheritance. "gated" means maintenance reads only through
 | `imported_sessions`                   | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | imported sessions' provenance and registration state (Fleet-Session-Archive.md §3): registered, read and given new native-file values by `POST /api/v1/sessions/import`, read by the recording routes to admit an executor's `session_import` token (the key's `origin_node`) and by the session index for the provenance; the recording generation is `sessions.recording_generation` since FSA10 (this table's `recording_generation` column is unread); deleted only by the cascade of its session's deletion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | `inbound_login_mailbox_owners`        | `org_id`                                    | R     | yes        | S/I/U/D               | —             | —                             | —                     | S (gated)        | owners of the inbound email bridge's login mailboxes (Email-Login-Link-Forwarding "Production Login-Mailbox Entry Point"); set up, read, rotated, given their open login's profile and revoked by `/api/v1/login-mailboxes`, all through the request login; the two tenant-less login tables it keys by `mailbox_id` (`inbound_login_addresses`, `inbound_login_requests`) are not tenant relations                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `login_requests`                      | `org_id`                                    | R     | yes        | S/I/U                 | —             | —                             | —                     | S (gated)        | request USAGE, SELECT on `login_requests_id_seq`; `ah_owner_compute_order_enrollment` (owner SELECT) and `ah_owner_compute_order_enrollment_update` (owner UPDATE of `approval`) for the gateway's compute-order definers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `manager_session_installers`          | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | the installer of each Manager session (Manager-Agent FM-AREQ52, FM23 step 5); one row per session, written once when the Manager session is launched and read whenever its credential is minted (a dispatch, a recovered dispatch, a resume), through the request login (never the worker)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `org_executor_policies`               | `org_id`                                    | R     | yes        | S                     | —             | —                             | —                     | S (gated)        | an absent row is the default policy, so reads must be signed; no hosted writer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `policy_decision_log`                 | `org_id`                                    | R     | yes        | S/I                   | —             | —                             | —                     | S (gated)        | append-only trigger; per-org chain lock; also appended by the session search and excerpt (`data-source.read`, one record per read in the caller's organization's chain, Sensitive-Data-Sources.md § "Read budgets on a multi-tenant server")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `resource_branches`                   | `owner_org_id` (nullable)                   | R     | yes        | S/I + U(`last_seen`)  | —             | —                             | —                     | S (gated)        | NULL owner = local or deployment row; no request DELETE (it would cascade into intents); the schema owner holds S/D + U(`last_seen`) for `org_resource_ledger_clear`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -249,6 +257,11 @@ through inheritance. "gated" means maintenance reads only through
 | `runtimes`                            | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local SQLite stores only; no grant on its sequence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `shards`                              | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | local daemon and HA harness stores only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `workspace_feed_checkpoints`          | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | workspace feed subscriber checkpoints (EP17); no hosted subscriber yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `vcs_activity_commits`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics commit cache ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md#cost)); single-tenant daemons and servers only (a multi-tenant server refuses the consumer)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `vcs_activity_reports`                | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics last pass report; single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `vcs_authors`                         | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics author registry, stored sources ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md#the-registry)); single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `vcs_author_features`                 | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics author features, stored sources; single-tenant daemons and servers only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `vcs_forge_lookups`                   | `org_id`                                    | U     | yes        | —                     | —             | —                             | —                     | S (gated)        | VCS activity metrics forge import lookups ([VCS-Activity-Metrics.md](VCS-Activity-Metrics.md#forge-import-vam-m4)); single-tenant daemons and servers only (added in VAM-M4)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `start_token_uses`                    | `org_id` (nullable), `tenant_id` (nullable) | N     | **no**     | —                     | S/I/U/D       | inh.                          | —                     | S (ungated)      | worker-direct JTI anti-replay set; its tenant columns are never written                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `auth_sessions`                       | `acting_org_id` (nullable)                  | ?     | **no**     | S/I/U/D               | —             | —                             | —                     | S (ungated)      | the acting-org selection of a login session; see [Enforcement gaps](#enforcement-gaps)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 
@@ -304,17 +317,22 @@ which purges memberships but not vault rows).
 The public telemetry badges ([Public-Telemetry-Badges.md](Public-Telemetry-Badges.md),
 "Badge Scope Across Organizations") keep one user's settings, deduplicated attribution
 ledger and materialized rollup, and each organization's badge opt-out. They are class B:
-the ledger and the opt-out carry `org_id`, the settings and rollups are keyed by user alone,
-and the one reader of all five is the badge service, which works across users and across
-organizations by design.
+the ledger, its per-organization observations and the opt-out carry `org_id`, the settings
+and rollups are keyed by user alone, and the one reader of all eight is the badge service,
+which works across users and across organizations by design. The owner's badge projection
+carries both a user and `org_id`, and takes the tenant floor on `org_id`. _Approved
+2026-12-06 by ZK (badges M9: the badge projection's isolation class)._
 
-| Relation                       | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                             |
-| ------------------------------ | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `badge_attributed_commits`     | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization a row is counted under; DELETE merges two rows of one change |
-| `badge_attributed_prs`         | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                           |
-| `org_telemetry_badge_settings` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                   |
-| `badge_user_rollups`           | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                             |
-| `user_telemetry_badge_configs` | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                            |
+| Relation                        | Scope column | Class | Forced RLS | `ah_request` | `ah_badge_service` | workers | `ah_maintenance` | Notes                                                                                                                   |
+| ------------------------------- | ------------ | ----- | ---------- | ------------ | ------------------ | ------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `badge_attributed_commits`      | `org_id`     | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | per-user commit ledger; `org_id` is the organization of a row's first observation; DELETE merges two rows of one change |
+| `badge_attributed_prs`          | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | per-user request ledger                                                                                                 |
+| `badge_commit_org_observations` | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger commit; the badge counts the row under the earliest feeding one             |
+| `badge_pr_org_observations`     | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | each organization's observation of a ledger request                                                                     |
+| `badge_owner_orgs`              | `org_id`     | B     | yes        | —            | S/I                | —       | S (gated)        | the organizations an owner had a session in while a member; never changed or deleted, so a former member keeps them     |
+| `org_telemetry_badge_settings`  | `org_id`     | B     | yes        | —            | S/I/U              | —       | S (gated)        | an organization's badge opt-out                                                                                         |
+| `badge_user_rollups`            | `user_id`    | B     | yes        | —            | S/I/U/D            | —       | S (gated)        | materialized rollups; deleted on a settings save or an opt-out change                                                   |
+| `user_telemetry_badge_configs`  | `user_id`    | B     | yes        | —            | S/I/U              | —       | S (gated)        | a user's badge settings, hidden organizations included                                                                  |
 
 Each relation carries the forced floor of its scope: the PUBLIC `ah_tenant_isolation` on
 `org_id`, or the PUBLIC `ah_user_isolation` on `user_id`, with the gated
@@ -326,10 +344,11 @@ table or column privilege, and the floor admits no row to any other principal.
 The badge service is a **path**, not a login. `ah_badge_service` is NOLOGIN; the request
 login is its only member, with SET but without INHERIT, so an ordinary request statement
 gets "permission denied" on every badge relation, and only the badge service's own pool,
-whose connections run `SET ROLE ah_badge_service` when they open, reaches them. Like the
-executor gateway, the role has no EXECUTE on `current_org_id()` or `current_user_id()`: the
-planner folds `floor_predicate OR true` before execution. The badge service lists a user's
-sessions per organization in that organization's signed transaction on the request login
+whose connections run `SET ROLE ah_badge_service` when they open, reaches them. The role
+holds the floor accessors as § "The forced tenant floor" item 5 says. The badge service reads a user's
+sessions in the organizations
+[Public-Telemetry-Badges.md](Public-Telemetry-Badges.md) § "Badge Scope Across
+Organizations" names, each in that organization's signed transaction on the request login
 (the role holds nothing on `sessions` or `tasks`).
 
 ah-migrate converges the role (`badge_service_role_sql`) and the relations
@@ -548,9 +567,9 @@ Four mechanisms keep the catalog at the posture above.
      `validate_real_hosted_request_definer` on the product definers;
    - `validate_real_hosted_badge_service_role` on the badge service role (NOLOGIN,
      NOINHERIT, no parent, owning nothing, exactly the request role as a SET-only member,
-     and no table, sequence, view, column or default privilege on anything but the five
+     and no table, sequence, view, column or default privilege on anything but the eight
      badge relations, in any schema, since "it holds the badge relations alone")
-     and `validate_real_hosted_badge_relation` on the five class B relations
+     and `validate_real_hosted_badge_relation` on the eight class B relations
      (`HOSTED_BADGE_RELATIONS`): the exact policy set, no request privilege at all, and
      exactly the badge role's and maintenance's grants;
    - `validate_real_hosted_vault_relation` on the six vault relations
@@ -612,10 +631,10 @@ These are known and scheduled
   S or U relation is refused when an `ah-rest-server` replica boots, not when
   an access point does.
 - **Personal-vault audit rows are signed for the nil organization.**
-  `audit_events` has only the organization floor, so `ah-vault-sync` records a
-  personal-vault event in a transaction signed for the platform's system
-  tenant (`00000000-0000-0000-0000-000000000000`); that transaction executes
-  the one audit `INSERT` and nothing else. The database cannot tell this
+  `audit_events` has only the organization floor, so the delivery of a
+  personal-vault event's intent writes its row in a transaction signed for
+  the platform's system tenant (`00000000-0000-0000-0000-000000000000`); that
+  transaction executes the one audit `INSERT` and nothing else. The database cannot tell this
   signature from any other: whoever holds a nil-organization transaction
   reads the nil organization's rows of every forced relation, so the
   attributable metadata of every user's personal vault (user id, object and
@@ -639,15 +658,9 @@ These are known and scheduled
   scope, or a revoke.
 - The `audit_events` sequence ACL is converged against
   `acldefault('S', owner)`; the sequence object type is `'s'`.
-- The gateway's constant-`true` policies on relations that also carry the
-  PUBLIC tenant floor (those shared with tenant traffic, and since Batch 11d
-  its own `executor_gateways`) rely on the planner folding away the PUBLIC
-  tenant predicate. The
-  gateway has no EXECUTE on `current_org_id()`. The policies fail closed, and
-  the gateway's startup probe catches a regression, but the dependency is on
-  an undocumented optimisation. Either the gateway gets audited EXECUTE on
-  `current_org_id()`, or `ah_tenant_isolation` is scoped `TO` the roles that
-  sign.
+- The floor-accessor grants of § "The forced tenant floor" item 5 are not
+  issued yet, so the gateway's and the badge service's statements still
+  depend on the planner folding `floor_predicate OR true`.
 
 - **What a hosted workspace does not do yet (Batches E1, E2).** Task state,
   snapshots, seek, branches and the workspace inspections are served by the
@@ -686,8 +699,10 @@ accessor can find them.
 1. **One signed org transaction per hosted request.** A hosted handler
    authenticates and authorizes on the pool (membership resolves through the
    `user_memberships` resolver), then opens one signed transaction for the
-   path's org. The guard, every read and every write run inside it, and it
-   commits before the audit write. A write that matches no row is a 404,
+   path's org. The guard, every read, every write and the request's audit
+   record run inside it, so the write and its audit commit or roll back
+   together ([Audit in the request transaction](#audit-in-the-request-transaction)).
+   A write that matches no row is a 404,
    never a silent success. The rule is specified for team management and
    workspaces in
    [Organizations-and-Teams.md](Organizations-and-Teams.md#hosted-transaction-contract),
@@ -824,10 +839,49 @@ accessor can find them.
     ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
     "No long-lived secrets in durable payloads"; [Engines](#engines)).
 
+### Audit in the request transaction
+
+☐ M14 in
+[Hosted-Tenant-Isolation.milestones.org](../milestones/Hosted-Tenant-Isolation.milestones.org).
+
+A hosted write and its audit record commit together: no committed write is
+unaudited, and no audit row describes a write that rolled back. This is the
+audit half of rule 1, and every hosted handler that audits follows it.
+
+- **Same scope: the row itself.** When the audit row belongs to the scope the
+  request transaction is signed for (a team-management change and its
+  `admin_audit_log` row, an organization-vault event and its `audit_events`
+  row, an executor-policy decision and its `policy_decision_log` row), the
+  transaction inserts the row.
+- **Another scope: an intent.** When the audit row belongs to another scope
+  (a personal-vault event: the transaction is signed for its user, the row
+  for the platform's system tenant), the transaction inserts an **audit
+  intent** into an outbox relation of its own scope: the row's fields, the
+  target scope and a unique intent id. The outbox relations are
+  `audit_outbox` (class R, on `org_id`) and `user_audit_outbox` (class S, on
+  `user_id`); the request login holds INSERT on them, and SELECT and DELETE
+  only for delivery.
+- **Delivery.** A delivery step writes the audit row in a transaction signed
+  for the target scope, then deletes the intent in a transaction signed for
+  the intent's scope. The handler runs it right after its request commits; a
+  periodic sweep lists the intents left behind through a SELECT-only policy
+  of `ah_session_delivery_worker` and delivers each on `ah_request`, signed as
+  above. The audit row carries the intent id under a unique key, so a
+  delivery retried after its insert committed writes no second row. An
+  intent is never dropped: the sweep exports the age of the oldest one as a
+  metric.
+- **A failed audit fails the request.** When the audit row or the intent
+  cannot be inserted, the transaction rolls back with the write, and the
+  request answers `5xx`.
+
 ## Hosted session placement
 
 A hosted deployment runs every tenant session on one of the organization's
-own executors, never on the server. This follows from two specs:
+own executors, never on the server. A tenant's long-lived Manager ACP host is
+such a session: it runs on one of the tenant's executors, and the server only
+relays its ACP stdio
+([Manager-Agent.md § The long-lived ACP agent host](Manager-Agent.md#the-long-lived-acp-agent-host-claude-code-acp-agy),
+"Where"). This follows from two specs:
 
 - Hosted executor isolation is mandatory: "a fresh VM/microVM (or equivalently
   strong sandbox) per session", with per-session credentials delivered after
@@ -939,7 +993,11 @@ executor. The executor's `ExecuteAgent` result ends the **session**
 sessions by the rule the local executor applies
 (`final_task_status_from_session_records`). A sub-session or
 task-bound `POST /api/v1/sessions` session that finishes while the task's own
-session still runs leaves the task running. A task already terminal (a user
+session still runs leaves the task running. A task whose sessions were all
+spawned through the SDK is not reconciled from them: the manager that drives it
+ends it (`ah exec` closes the task it opened on every path out), so a round
+whose sessions have all ended while the manager arranges the next ends neither
+the task nor its SDK credential. A task already terminal (a user
 cancelled it) keeps its status. A task-less session has nothing to reconcile.
 
 Jobs start only after the session's other records exist. For a task, that
@@ -962,7 +1020,7 @@ through the same function (`crate::session_prompt`), records it in
 unchanged. Assembly happens once, when the session is placed
 (`hosted_placement::place_session`), before its row exists: from the request
 that creates it — a task request's Extension selection, its per-role
-selections (`extras.roles.<role>`) included, is consumed there and kept
+selections (`extensions.roles.<role>`) included, is consumed there and kept
 nowhere in memory — at the configuration scope the session will have (its
 organization, team, workspace and repository), or from its parent's recorded
 snapshot for a sub-session and its parent's snapshot for a fork. The snapshot
@@ -1340,28 +1398,42 @@ receive it. The rule is the credential counterpart of
 [the server's own filesystem](#the-servers-own-filesystem): a tenant's
 declaration must not make the server read what only the server may read.
 
-The workspace feed's commit sweep is the one such fetcher today
-([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). On a
-multi-tenant server it fetches the repository URLs tenants' workspace
-memberships declare, and every Git process it runs starts from an empty
-environment: only `PATH`, the locale, the TLS trust anchors and the egress
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, is the one such fetcher today
+([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+[Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: before RSF-M2 the feed's commit
+sweep fetched for itself, under the same rules). On a multi-tenant server it
+fetches the repository URLs tenants' workspace memberships declare, and every
+Git process it runs, its local reads of its mirrors included, starts from an
+empty environment: only `PATH`, the locale, the TLS trust anchors and the egress
 proxy are kept; `HOME` and `XDG_CONFIG_HOME` are a fresh, empty, private
 directory; no system or global Git configuration is read, so no credential
 helper, `~/.git-credentials`, `~/.netrc` or `http.extraHeader` applies; no
 Kerberos ticket cache, askpass program, prompt or SSH agent is reachable. SSH
-URLs are refused, because an SSH fetch always authenticates. The sweep
-therefore reaches public repositories only, and a private one is reported
+URLs are refused, because an SSH fetch always authenticates. A private
+repository the fetcher cannot be served a credential for is reported
 unreachable with Git's reason, and nothing is recorded for it
-(`ah_rest_server::workspace_feed`, "Whose credentials"; tested by
-`a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
+(`ah_rest_server::workspace_feed`, "Whose credentials, whose network"; tested
+by `a_multi_tenant_sweep_does_not_lend_the_servers_credentials` and
 `a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials`).
 
-Private repositories become reachable with scoped repository credentials:
-the credential a tenant's workspace references, released for that
-repository alone by the admission path planned with
-Workspace-and-Execution-Profiles WA5. Until then nothing releases one to the
-sweep. A single-tenant server's repositories are its operator's, and it
-fetches them with the operator's credentials.
+A tenant's private repository is reachable with that tenant's own credential
+(RSF-M2, decision (c) of 2026-11-26 by operator, relayed via
+promotions/main-manager/fm-mgr; amended in RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._): the credential reference the tenant's workspace membership names
+for the repository, whose secret the operator keeps in the organization's
+own directory of the server's repository credential store
+(`<project-materializer-dir>/credentials/<org-id>/`). The fetcher serves it
+to one round's Git through a broker scoped to that repository's vetted URLs,
+never an argument, the environment, a file or a log, and never for another
+organization's remote ([Repository-State-Fetcher.md § Credentials](Repository-State-Fetcher.md#credentials),
+"Per-tenant credentials"; tested by
+`a_tenants_private_remote_is_fetched_with_its_own_credential_only`). It is a
+credential the tenant's operator provisioned for that tenant, not the
+server's, so the rule above holds. Any credential reference in the tenant's own
+organization may be used; it need not be released through admission.
+_Approved 2026-12-01 by ZK (which credentials a tenant's private repository may use)._ A single-tenant server's repositories are
+its operator's, and it fetches them with the operator's credentials.
 
 ### The server's network position
 
@@ -1370,14 +1442,21 @@ URL a tenant supplies leaves from inside the server's network, which reaches
 what no tenant should: loopback services, the private network the server runs
 in, an internal anonymous Git server, the cloud instance-metadata service at
 `169.254.169.254`. Letting the tenant choose that destination is a server-side
-request forgery (SSRF), so a multi-tenant server fetches a tenant's URL only
-from **globally routable** addresses, unless its operator allow-lists the host
-or network. This is the network counterpart of
+request forgery (SSRF), so a multi-tenant server connects to a destination a
+tenant supplies (a URL it fetches, or a host and port it opens a connection to)
+only at **globally routable** addresses, unless its operator allow-lists the
+host or network. This is the network counterpart of
 [the server's own credentials](#the-servers-own-credentials).
 
-One classifier decides what is global, for every server-side fetcher of a
-supplied URL (`ah_rest_server::outbound_address`; the GitLab install flow's
-`platform_base_url` guard uses it too). Not global, and refused: `0.0.0.0/8`,
+One classifier decides what is global, for every server-side connection to a
+supplied destination (`ah_rest_server::outbound_address`): the repository state
+fetcher below, the egress proxy of the project materializers' fetches
+([Workspace-Repositories.md](Workspace-Repositories.md#project-materializer-protocol),
+"Isolation of each operation"), the GitLab install flow's `platform_base_url` guard, and the chat
+channels' install validation and workers, which connect to a tenant's IMAP and
+SMTP hosts (Email), IRC server and Matrix homeserver. Each resolves the host
+once, refuses it when any resolved address is not global and not allow-listed,
+and pins the connection to the vetted address. Not global, and refused: `0.0.0.0/8`,
 loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,
 `192.168.0.0/16`), link-local (`169.254.0.0/16`, the metadata address
 included, and `fe80::/10`), carrier-grade NAT `100.64.0.0/10`, the IETF
@@ -1394,9 +1473,12 @@ IPv4 address they embed (IANA's IPv4 and IPv6 special-purpose address
 registries). Any other IPv6 address outside the global unicast space
 `2000::/3`, which IANA has not allocated or has reserved, is refused too.
 
-The workspace feed's commit sweep is the one such fetcher of tenant URLs
-today ([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries)). Before a
-repository's network commands run, the sweep resolves its host once and
+The repository state fetcher's multi-tenant mode, which the workspace feed
+consumes, applies the rule to tenant repository URLs
+([Workspace-Feed.md](Workspace-Feed.md#what-the-feed-carries); amended in
+RSF-M2, _Approved 2026-12-01 by ZK (RSF-M2 as built, amendments 38 to 43)._: the feed's commit sweep, which did
+this before RSF-M2, now runs no fetch of its own). Before a
+repository's network commands run, the fetcher resolves its host once and
 refuses the repository when **any** resolved address is not global and not
 allow-listed: it is reported unreachable with the host, the address and its
 class and the configuration key that would admit it, the refusal is logged,
@@ -1692,8 +1774,9 @@ storage, which Batch 9 implemented:
 - `ah-vault-sync` runs each request in one transaction signed for its user
   and, for an organization vault, its organization (`begin_vault_tx`); the
   membership guard (an active membership in an active organization) runs
-  inside it, and each audit row is written after it commits, in a transaction
-  signed for the row's organization (the system tenant for a personal vault).
+  inside it, and so does each audit row: an organization-vault row directly,
+  a personal-vault event as an intent delivered to the system tenant
+  ([Audit in the request transaction](#audit-in-the-request-transaction)).
   It receives the platform signer through its `VaultTransactionContext` trait.
 - No worker principal holds anything: no background or cross-user path reads
   or writes the vault. The product's `TeamMembershipStore` reads the

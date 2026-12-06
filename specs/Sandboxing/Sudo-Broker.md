@@ -184,7 +184,7 @@ stand-ins named `sudo` (and on Windows `sudo.exe` / a `runas` shim), then
 prepends that directory to the agent's `PATH`. Each stand-in forwards its argv,
 cwd, and stdio file descriptors to the broker over a Unix domain socket
 (named pipe on Windows). This is a faithful Rust port of the
-`~/dotfiles/bin/ai-sudo-broker` prototype, generalized with real policy and
+operator's script prototype of the broker, generalized with real policy and
 approval.
 
 This is agent-agnostic (works regardless of how the agent shells out) and is
@@ -314,7 +314,7 @@ commands share one credential cache without widening it to the agent.
 The path to the real `sudo` binary the broker execs is resolved from the
 `AH_SUDO_REAL_SUDO` environment variable first (falling back to
 `/run/wrappers/bin/sudo`, `/usr/bin/sudo`, then a `$PATH` lookup). This mirrors
-the prototype's `AI_REAL_SUDO` and is the seam the test suite uses to inject a
+the prototype's override variable for the real `sudo` and is the seam the test suite uses to inject a
 fake `sudo` (one that simply `exec`s its target), so the full shim → socket →
 policy → "sudo" → command round-trip — including `sudo -v` arming and the
 `sudo -n -v` keepalive — is exercised in CI with real FD passing and real exit
@@ -505,10 +505,11 @@ It is routed exactly like a filesystem `AccessRequest`:
   authenticated channel, never persisted.
 - **REST**: surfaced through the session-scoped sudo-approval endpoints (M6):
   `GET /api/v1/sessions/{id}/sudo-approvals` lists the pending requests and
-  `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` resolves one,
-  bridging to the broker's in-process `PendingRegistry` (`list_pending` /
-  `resolve`). The decision body carries a `Decision` plus an optional transient
-  credential for the fallback backend.
+  `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` resolves one.
+  The request reaches these surfaces, and the decision reaches the broker, as
+  [§ Approval transport](#approval-transport) describes. The decision body
+  carries a `Decision` plus an optional transient credential for the fallback
+  backend.
 
 The response carries a `Decision` and, when arming, the (transient) credential
 material needed by the fallback backend. With a privileged root daemon, no
@@ -537,25 +538,136 @@ credential is transmitted — approval alone authorizes the daemon run.
   the server exports the effective config as `AH_SUDO_CONFIG_JSON` so the agent
   launcher arms the per-session broker (the same path the CLI flags drive).
 - The interactive approval flow is surfaced through a pair of session-scoped
-  endpoints that bridge to the broker's in-process `PendingRegistry`
-  (`list_pending` / `resolve`) — the same M2 seam the TUI uses:
+  endpoints, which the broker reaches as
+  [§ Approval transport](#approval-transport) describes:
   - `GET  /api/v1/sessions/{id}/sudo-approvals` — lists the session's pending
     `SudoApprovalRequest`s (`SudoApproval` items: id, command, reason, cwd,
     run-as, verified requester, and the `armed` flag).
   - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` — resolves a
     pending approval; the body carries a `SudoDecision`
     (`{"action":"allow"}` / `{"action":"deny"}` /
-    `{"action":"allow-persist","scope":"session|user"}` / `deny-persist`) plus an
+    `{"action":"allow-persist","scope":"session|user|project|organization"}` / `deny-persist`) plus an
     OPTIONAL transient `credential` for the fallback backend. The credential is
     moved out-of-band straight into the broker outcome and is never persisted,
     logged, or audited. With a privileged root daemon, no credential is sent —
     approval alone authorizes the daemon run.
     Both endpoints are tenant-scoped (the caller must own the session). When no
-    broker is armed for the session, the list endpoint returns an empty list and
-    the decision endpoint returns `404`.
+    broker is armed for the session, the list endpoint returns an empty list.
+    The decision endpoint returns `404` for a request that is not parked
+    (unknown, already decided, or its session's execution ended), `503` when
+    the session's recorder cannot be reached, and `200` once the decision is
+    handed on toward the broker.
 - All new fields are optional and default to "sudo disabled", preserving
   current behavior (no `[sudo]` config ⇒ no env/PATH/prompt change and no
   approval endpoints active for the session).
+
+## Approval transport
+
+_Approved 2026-12-05 by ZK (sudo and egress approval transport)._
+
+> **Operator decision, 2026-12-05** (relayed by fm-mgr): _"The broker
+> definitely needs to run on the same host where the agent session is
+> running. It also needs to execute the sudo commands within the same
+> session file-system branch. The approval surface the operator would use
+> may be on another computer, so the approval request must travel like any
+> other approval to the UX surfaces. Once approved, the acknowledgement
+> travels back to the broker and the agent requesting the approval can
+> proceed."_
+
+The broker runs in the agent's launcher (`ah agent start`), on the agent's
+host. The server that lists and decides a request is the session's daemon or
+the fleet hub, which may be on another machine. A request reaches them, and
+the decision reaches the broker, as follows; the egress broker's domain
+requests take the same path
+([Egress-Broker.md § UI routing (EG1)](Egress-Broker.md#ui-routing-eg1)).
+
+- **Where the broker runs.** In the agent's launcher, on the agent's host. It
+  runs an approved command inside the session's file-system branch.
+- **A parked request is a session event.** When the policy engine escalates a
+  request (dynamic enabled), the broker parks it on its `PendingRegistry` and
+  then reports it to the session's recorder over a channel only the launcher
+  and the recorder hold. That channel is never `AH_SUDO_SOCKET`, which the agent
+  reaches: the agent is the party asking for privilege and cannot answer its
+  own request.
+- **The launcher's channel.** The gate link: a private socket (abstract on
+  Linux, in an owner-only directory elsewhere) that the recorder serves
+  once, and whose address it hands only its PTY child, and only when that
+  child is a launcher of the same build (this `ah`, named by its absolute
+  path, run as `agent start` or as a direct launcher such as `ah claude`,
+  or a direct launcher recording its own re-run unwrapped), in
+  `AH_GATE_LINK_SOCKET`. The launcher's `main` connects first thing, while
+  it is the only thread and has started nothing, and removes the variable,
+  so nothing it starts (the agent, its tools, a nested launch) inherits the
+  address or the connection, whose descriptor is close-on-exec. The address
+  is not secret from this user's other processes (Linux lists abstract
+  socket names), so the recorder admits only the launcher: a peer the kernel
+  names at the launcher's place under the PTY child (the child itself for
+  the passthrough recorder, the command supervisor's child for the full
+  one). It looks at no connection before the child is spawned (they wait in
+  order), refuses every other one, keeps waiting, and admits the launcher
+  with one byte, then closes the socket, so a later connection finds nothing
+  to connect to. A launch handed a link it is not admitted to does not start
+  its agent. The launcher writes each report as a frame and never waits for
+  an answer; a write that fails or times out closes the link, and later
+  requests reach only that host's surfaces. The recorder's IPC socket
+  (`AH_RECORDER_IPC_SOCKET`), which the agent reaches, refuses every gate
+  report. After a runner handover the successor serves the fresh launcher
+  it starts a link of its own; a limit rollover's re-made launch is handed
+  On Windows no recorder serves a link. A person's decision travels the
+  other way on the same connection: the recorder writes it to the launcher
+  (the request id, the decision and its scope, and the fallback backend's
+  transient credential when there is one), and the launcher resolves the
+  parked request on its broker. The recorder takes a decision only from its
+  attested control link to the daemon (never its session socket, which
+  followers reach), refuses (denies) one it cannot read for certain, and
+  waits at most 5 s to write it; a decision that cannot reach the launcher
+  is dropped and logged, and the request waits on, or expires.
+- **What the recorder appends.** For a park, an `approval_required` event:
+  `category` `sudo` (or `egress`), `request` the broker's request id
+  (`sudo:<id>`, `egress:<id>`), `summary` the command and the user it runs
+  as (or the domain) on one line, its control and invisible characters
+  (newlines, tabs, escape sequences, bidirectional overrides, zero-width and
+  tag characters) and backslashes shown escaped, cut at 4 KiB with the bytes
+  not shown counted. The recorder applies this to every summary it records,
+  whoever sent it. The broker reports
+  a request once it is pending, so a decision that answers the event finds
+  it. It travels as every
+  session event does: over the recorder's task-manager socket to the session's
+  daemon, and in the daemon's fleet feed to the hub. It carries no credential
+  and no environment.
+- **Listed everywhere the session is.** Every server that holds the session's
+  timeline lists the request as a `security_approval` inbox item
+  (`security {gate: 'sudo', requestId, summary}`), not as an
+  `approval_request`: an `approval_required` event of category `sudo` or
+  `egress` is a gate (Inbox-Prioritization.md § Inbox Items). The WebUI, the
+  TUI and every other surface show it from there.
+- **Decided on any of those servers.** A person posts
+  `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` to the
+  server they are looking at. A server that does not run the session (the hub,
+  for a session a daemon runs) relays the decision to the session's daemon
+  over the daemon's reverse stream (`GET /api/v1/daemon-channel`). The daemon
+  sends it to the recorder over the task-manager socket, and the recorder hands
+  it to the broker over the launcher's channel. The broker resolves the parked
+  request: an approved command runs, a denied one is refused (126). The
+  fallback backend's transient credential travels only along this path, held
+  in memory, never in a session event, a log or a store.
+- **An answered request leaves.** Once the broker resolves the request, or its
+  timeout fails it closed, the recorder appends an activity observation
+  (`session_activity_observation`, name `ah.gate.decided`, payload
+  `{"request":"sudo:<id>","outcome":"approved"}`, the `request` as the park
+  named it and the `outcome` `approved`, `denied` or `expired`), and every
+  server takes the item out. A decision for a request that is no longer
+  parked (decided elsewhere, expired) answers `404`.
+- **A request lives as long as its launcher.** When the launcher's execution
+  ends (the session stops, is interrupted or ends) or a later execution
+  starts (`queued`, `provisioning`), its broker and every request it parked
+  are gone, and every server takes their items out without a decision. A
+  pause and its resume (`paused`, `resuming`) keep the execution, and so does
+  a `session_resumed` event within it (an answered question): they leave
+  them.
+- **Inside one process.** The TUI decider decides in the launcher's process. A
+  broker that runs in the server's own process (an in-process launch, tests)
+  is reached through the server's `SudoApprovalBridge` directly.
 
 ## Configuration
 
@@ -640,7 +752,7 @@ These are added to `configuration-keys-inventory.md` and the config JSON schema.
 - [Configuration](../Configuration.md) — config precedence and key mapping.
 - [Command Execution Tracing](../Command-Execution-Tracing.md) — interpose shim reused for hardening.
 - [Prompt Engineering](../Prompt-Engineering.md) — preamble injection point.
-- Prototype: `~/dotfiles/bin/ai-sudo-broker`, `~/dotfiles/bin/ai` (`--sudo-session`).
+- Prototype: the operator's script prototype of the broker and of a launch that arms it, outside this repository.
 - [Sudo for Windows](https://learn.microsoft.com/en-us/windows/advanced-settings/sudo/) — Win11 24H2 sudo modes.
 
 ---

@@ -916,22 +916,50 @@ fn read_key_file(path: &Path) -> ChatHistoryResult<Option<SymmetricKey>> {
             path.display()
         ))
     })?;
+    key_from_file_bytes(path, &bytes).map(Some)
+}
+
+/// The key a key file's `bytes` hold: 32 raw bytes, or 64 hex characters.
+fn key_from_file_bytes(path: &Path, bytes: &[u8]) -> ChatHistoryResult<SymmetricKey> {
     let mut key = [0u8; KEY_LEN];
     if bytes.len() == KEY_LEN {
-        key.copy_from_slice(&bytes);
-        return Ok(Some(SymmetricKey::from_bytes(key)));
+        key.copy_from_slice(bytes);
+        return Ok(SymmetricKey::from_bytes(key));
     }
-    let decoded = std::str::from_utf8(&bytes).ok().and_then(|text| hex::decode(text.trim()).ok());
+    let decoded = std::str::from_utf8(bytes).ok().and_then(|text| hex::decode(text.trim()).ok());
     match decoded {
         Some(decoded) if decoded.len() == KEY_LEN => {
             key.copy_from_slice(&decoded);
-            Ok(Some(SymmetricKey::from_bytes(key)))
+            Ok(SymmetricKey::from_bytes(key))
         }
         _ => Err(ChatHistoryError::KeyUnavailable(format!(
             "the key file {} is not a {KEY_LEN}-byte key",
             path.display()
         ))),
     }
+}
+
+/// Read the chat history master key from the key file at `path` (32 raw
+/// bytes, or 64 hex characters, as [`CHAT_HISTORY_KEY_FILE_NAME`] holds it),
+/// and nothing else: no OS store is consulted, no key is provisioned, and the
+/// file is not changed (unlike the loader, which tightens a key file's
+/// permissions). For a tool that reads another installation's key, such as
+/// a backup of that installation's `history.sqlite`
+/// (`ah server backup-history-database`), which must never create, replace
+/// or touch a key.
+///
+/// # Errors
+///
+/// [`ChatHistoryError::KeyUnavailable`] when the file is missing, unreadable
+/// or not a key. The message names the file, never the key.
+pub fn read_master_key_file(path: &Path) -> ChatHistoryResult<SymmetricKey> {
+    let bytes = std::fs::read(path).map_err(|err| {
+        ChatHistoryError::KeyUnavailable(format!(
+            "could not read the key file {}: {err}",
+            path.display()
+        ))
+    })?;
+    key_from_file_bytes(path, &bytes)
 }
 
 fn key_from_store_secret(
@@ -2086,5 +2114,53 @@ mod tests {
             ah_vault::keystore_prompt::keystore_ui_allowed(),
             "the Keychain user interface is back on after the load"
         );
+    }
+
+    /// `ah-vault` keeps its own copy of the test-run keyring refusal (it
+    /// cannot depend on `ah-domain-types`); the two must refuse the same
+    /// environments with the same message, or the vault and the agents'
+    /// keyring reads would disagree about whether a test may reach the
+    /// developer's keyring.
+    #[test]
+    fn the_vaults_keyring_refusal_is_the_shared_one() {
+        let names = [
+            "NEXTEST",
+            "AH_TEST_HARNESS",
+            "AH_TEST_SUITE_RUN_ID",
+            "AH_TEST_OS_KEYRING",
+            "AH_TEST_ISOLATED_OS_STORE",
+        ];
+        let values = [
+            None,
+            Some(""),
+            Some("0"),
+            Some("1"),
+            Some("yes"),
+            Some("run-7"),
+        ];
+        // Every combination of the four variables over the six values.
+        for index in 0..values.len().pow(names.len() as u32) {
+            let mut digits = index;
+            let assignment: Vec<Option<&str>> = names
+                .iter()
+                .map(|_| {
+                    let value = values[digits % values.len()];
+                    digits /= values.len();
+                    value
+                })
+                .collect();
+            let env = |name: &str| {
+                names
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|at| assignment[at])
+                    .map(std::ffi::OsString::from)
+            };
+            assert_eq!(
+                ah_vault::os_keyring_refusal_with(env),
+                ah_domain_types::test_harness::os_keyring_refusal_with(env),
+                "{assignment:?}"
+            );
+        }
     }
 }

@@ -12,7 +12,7 @@ These commands handle five responsibilities in **minimal-impact mode** by defaul
 
 1. **Agent configuration & native TUI** — selecting the right agent type, model, MCP servers, preserving the agent's native TUI (`--agent-ui-style native`), and passing through extra flags to the underlying agent CLI.
 2. **In-place working copy** — defaults to `--working-copy in-place` so the agent operates directly in the current checkout with zero workflow disruption (automatically upgrading to `isolated` when `--from-snapshot` or `--starting-point` is passed, or when `--branch` targets an isolated branch).
-3. **Sandbox setup with native bypass mirroring** — Agent Harbor's local OS sandbox (`--sandbox-type local`) is **enabled by default** (unlike `ah agent start` where it is opt-in). Use `--no-sandbox` to disable. Furthermore, if the user disables the third-party agent's native sandbox / permission prompts on the `ah <agent>` command line (either directly, e.g. `ah claude --dangerously-skip-permissions ...`, or after `--`, e.g. `ah claude ... -- --dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--allow-all`, etc.), Agent Harbor automatically runs with its own sandbox disabled (`--no-sandbox`) while still passing the bypass flag to the third-party agent.
+3. **Sandbox setup with native bypass mirroring** — the launch runs under the spec the shared [sandbox selection and override flags](sandbox.md#sandbox-profile-selection-and-shared-flags) resolve to; with no selection that is the built-in `local` profile (Agent Harbor's local OS sandbox), as on every launching command, `ah agent start` included. Use `--no-sandbox` to disable. The launcher resolves the spec before anything else (`--print-sandbox-spec` prints it and exits); the recorder's agent and a detached run it re-executes resolve the same argv again. Furthermore, if the user disables the third-party agent's native sandbox / permission prompts on the `ah <agent>` command line (either directly, e.g. `ah claude --dangerously-skip-permissions ...`, or after `--`, e.g. `ah claude ... -- --dangerously-skip-permissions`, `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--allow-all`, etc.), Agent Harbor automatically runs with its own sandbox disabled (`--no-sandbox`) while still passing the bypass flag to the third-party agent.
 4. **Anti-halting supervision** — live anti-halting monitoring is enabled by default (`--no-monitoring` disables it), catching stalled turns, prompt loops, and silent background termination.
 5. **Session recording, remote control & session persistence** — the command wraps execution with AHR session recording (`events.ahr` / `recording.ahr`). When a remote server is configured (`startup.remote_server`, `network.service_base_url`, `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or `[servers.<name>]`) and the user is logged in (`ah login`), the local daemon automatically enrolls the host for remote control over QUIC and streams session recordings (`AhrUploader`) and workspace state to the remote server.
 
@@ -139,6 +139,23 @@ COMMON OPTIONS
                            here, and arguments after `--` are refused.
                            `--api-base-url` wins when both are given. `ah
                            session new` takes the same flag.
+  --label <k=v>           Label the task the launch creates; repeatable. Needs a
+                           server (`--server`, `--api-base-url` or
+                           `AH_API_BASE_URL`): the labels ride the task request,
+                           and a launch on this machine, which records none, is
+                           REFUSED rather than silently dropping them. A value
+                           without `=` is refused before anything is sent. A
+                           Manager marks a worker it starts for a conversation
+                           with `--label ah.conversation=<id>`
+                           (Manager-Agent.md FM-AREQ52). The key is non-empty
+                           without whitespace, and a key given two values is
+                           refused. Keys in the namespaces the server owns
+                           (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+                           `agentHarbor*`) are refused before anything is sent
+                           (the server refuses `ah.workspace.*`, `ah.launch.*`
+                           and unknown `agentHarbor*` keys itself); use the flag
+                           that means them (`--executor`, `--role`). `ah session
+                           new` takes the same flag.
   --executor <ID>         Run on this executor (as `ah executor list` names it)
   --requires <FEATURE[@REQ]>  Run on an executor advertising the feature;
                            repeatable; needs a server
@@ -152,7 +169,7 @@ COMMON OPTIONS
                            default; nothing derives one.
   --auto-answer <SET>     The session's consent to the Manager: which waiting
                            items (`questions`, `permissions`, `feedback`,
-                           `product-decisions`, `all`, `none`; plus
+                           `product-decisions`, `continue`, `all`, `none`; plus
                            `safety-prompts`, which `all` does not cover) a
                            Manager may answer on the operator's behalf while
                            the session stays open. Precedence: the flag >
@@ -205,13 +222,21 @@ COMMON OPTIONS
                            answers for it from the moment it starts
                            ([session.md](session.md#ah-session-report)).
 
-  Sandbox (enabled by default):
+  Sandbox (the built-in `local` profile by default; sandbox.md § Sandbox
+  Profile Selection and Shared Flags):
+  --sandbox-profile <NAME> Sandbox profile to run under
+  --sandbox[=<NAME>]      Same as --sandbox-profile; bare: the default profile
   --no-sandbox            Disable sandbox (agent runs directly on host)
-  --sandbox-type <TYPE>   Sandbox type: local, devcontainer, vm (default: local)
-  --allow-network <BOOL>  Allow network access in sandbox (default: false)
-  --allow-containers <BOOL> Allow container access in sandbox (default: true)
-  --allow-vms <BOOL>     Allow VM workloads in sandbox (default: true)
-  --allow-kvm <BOOL>      Allow KVM access in sandbox
+  --sandbox-type <KIND>   Deprecated: use --sandbox-profile <KIND>
+  --print-sandbox-spec    Print the resolved sandbox spec and exit
+  --allow-network <BOOL>  Allow network access in sandbox (profile default: no)
+  --allow-containers <BOOL> Allow container access in sandbox (profile default: yes)
+  --allow-vms <BOOL>     Allow VM workloads in sandbox (profile default: yes)
+  --allow-kvm <BOOL>      Allow KVM access in sandbox (profile default: no)
+  --mode, --mount-rw, --overlay, --blacklist, --tmpfs-size, --pids-max,
+  --memory-max, --memory-high, --cpu-max, --debug, --no-escape,
+  --mmap-exec-policy, --mmap-exec-allow
+                          The other shared override flags
                           (default: true on Linux hosts where /dev/kvm exists)
 
   Working copy, HOME and recording (see "Host-home launches" below):
@@ -326,7 +351,7 @@ EXAMPLES
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto
 
-  # A host-home launch (the `ai --ah-lite` composition): the current
+  # A host-home launch (the fleet's composition): the current
   # checkout, the caller's own HOME and login, recorded, no sandbox
   ah claude --no-sandbox --working-copy in-place --fs-snapshots disable \
     --home-isolation host
@@ -446,9 +471,9 @@ and `ah code` follow the same rule.
 
 A **host-home launch** runs an agent the way the operator would run it
 without Agent Harbor, in the same checkout and with the same login, while
-Agent Harbor still records and supervises it. The fleet's `ai --ah-lite`
-wrapper (in the operator's dotfiles, not part of Agent Harbor) is this
-composition:
+Agent Harbor still records and supervises it. The fleet's own launcher
+(not part of Agent Harbor) launches agents, normally in a tmux pane, with
+this composition:
 
 ```text
 ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable \

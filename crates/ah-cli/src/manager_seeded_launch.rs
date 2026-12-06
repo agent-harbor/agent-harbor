@@ -124,6 +124,7 @@ pub fn plan(
         env: env.clone(),
         append_system_prompt_file: Some(system_prompt_file.clone()),
         pinned_executor: None,
+        sandbox: seed.sandbox,
     };
     let shared_config = launch_config.clone();
     let common = |args: &mut Vec<String>| {
@@ -140,6 +141,10 @@ pub fn plan(
             .map(String::from),
         );
         args.push(cwd.to_string_lossy().into_owned());
+        // The posture of the baseline and every fork (operator ruling
+        // 2026-12-04): stated, never left to the launching user's defaults,
+        // since remote mode refuses the sandbox without the network.
+        args.extend(seed.sandbox.launcher_args());
     };
 
     let baseline_launch = ManagerFeedLaunch {
@@ -258,6 +263,10 @@ pub fn seed_outcome(text: &str, conversation: &str) -> SeedOutcome {
     outcome
 }
 
+/// `ah` runs `launch`, and `AH_BIN` names that same `ah`: a recorded launch
+/// re-runs itself as `$AH_BIN`, so an `AH_BIN` inherited from the launching
+/// shell (a Home Manager generation naming an older package) would make S's
+/// inner launch an older build, one whose feed spec drops the seed script.
 fn command(ah: &Path, launch: &LaunchCommand) -> std::process::Command {
     let mut command = std::process::Command::new(ah);
     command.args(&launch.args);
@@ -265,7 +274,21 @@ fn command(ah: &Path, launch: &LaunchCommand) -> std::process::Command {
         command.env_remove(name);
     }
     command.envs(&launch.env_set);
+    command.env("AH_BIN", ah);
     command
+}
+
+/// This build's `ah`: the package's `ah` wrapper beside the running
+/// executable when there is one (the Nix packages run `.ah-wrapped` through
+/// it, and `AH_BIN` names the wrapper: `nix/lib/agent-harbor-wrapper.nix`),
+/// else the running executable.
+fn this_build_ah(running: &Path) -> std::path::PathBuf {
+    let wrapper = running.with_file_name(if cfg!(windows) { "ah.exe" } else { "ah" });
+    if wrapper.is_file() {
+        wrapper
+    } else {
+        running.to_path_buf()
+    }
 }
 
 /// The body that registers S with the local server, so its Manager forks S
@@ -279,6 +302,64 @@ pub fn registration(launch: &SeededLaunch, workspace: &Path) -> serde_json::Valu
     })
 }
 
+/// Registers S with the running local daemon (`POST
+/// /api/v1/manager/baseline`), whose Manager then forks it at events. The
+/// route admits only a human UI credential, so the call carries a GUI token
+/// bound to this command's control-socket connection, which the daemon mints
+/// only for a peer that attests unsandboxed and revokes when the connection
+/// closes. Returns the daemon's answer.
+///
+/// # Errors
+///
+/// No daemon runs, no credential could be had, or the daemon refused.
+pub async fn register_with_local_daemon(body: &serde_json::Value) -> Result<serde_json::Value> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let pid = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid,
+        _ => anyhow::bail!("no Agent Harbor daemon is running"),
+    };
+    let rest = pid
+        .rest
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("the running daemon serves no REST endpoint"))?;
+    let base = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, rest)?;
+    let mut control: ah_ipc::BoxedIpcStream = Box::new(
+        ah_ipc::connect(&pid.control_sock)
+            .await
+            .context("connecting to the daemon's control socket")?,
+    );
+    let token = zeroize::Zeroizing::new(
+        ah_server::rpc::client::request_ui_credential_on_stream(
+            &mut control,
+            ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("obtaining a UI credential from the daemon: {error}"))?,
+    );
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("building the HTTP client")?;
+    let response = http
+        .post(format!(
+            "{}/api/v1/manager/baseline",
+            base.trim_end_matches('/')
+        ))
+        .header("Authorization", format!("AhUiToken {}", token.as_str()))
+        .json(body)
+        .send()
+        .await
+        .context("calling the daemon")?;
+    let status = response.status();
+    let reply: serde_json::Value = response.json().await.unwrap_or(serde_json::Value::Null);
+    // The token is revoked with the connection, once the call is answered.
+    drop(control);
+    if !status.is_success() {
+        anyhow::bail!("the daemon answered {status}: {reply}");
+    }
+    Ok(reply)
+}
+
 /// Writes the system prompt file, starts S and waits for it, and checks its
 /// ledger: `Ok` only once S has handed off.
 ///
@@ -286,7 +367,7 @@ pub fn registration(launch: &SeededLaunch, workspace: &Path) -> serde_json::Valu
 ///
 /// S could not start, or failed its seed.
 pub fn seed_baseline(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
-    let ah = std::env::current_exe().context("the path of this ah")?;
+    let ah = this_build_ah(&std::env::current_exe().context("the path of this ah")?);
     std::fs::create_dir_all(&launch.state_dir)
         .with_context(|| format!("creating {}", launch.state_dir.display()))?;
     std::fs::write(&launch.system_prompt_file, &seed.system_prompt)
@@ -320,7 +401,7 @@ pub fn seed_baseline(seed: &SeedAssembly, launch: &SeededLaunch) -> Result<()> {
 ///
 /// The fork could not start.
 pub fn exec_operator_fork(launch: &SeededLaunch) -> Result<()> {
-    let ah = std::env::current_exe().context("the path of this ah")?;
+    let ah = this_build_ah(&std::env::current_exe().context("the path of this ah")?);
     eprintln!(
         "ah manager tui: seeded; opening the operator's conversation {}",
         launch.fork_conversation

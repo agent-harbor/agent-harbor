@@ -1,0 +1,9 @@
+{
+  "id": "refs-consumer",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["web"],
+  "contributes": { "panels": [{ "id": "panel", "title": "Core forge probe" }] },
+  "consumes": [{ "interface": "forge.provider", "version": "1.1", "cardinality": "one" }]
+}

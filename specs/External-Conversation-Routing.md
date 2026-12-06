@@ -62,7 +62,7 @@ differently because the **agent's context** is fundamentally different:
 
 | Property       | **Private chat**                                                                       | **Group/room chat**                                                    |
 | -------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Binding key    | `(channel_type, platform_user_id)`                                                     | `(channel_type, platform_chat_id)`                                     |
+| Binding key    | `(channel_type, platform_namespace, platform_user_id)`                                 | `(channel_type, platform_namespace, platform_chat_id)`                 |
 | Agent role     | Personal assistant — knows every workspace the user can reach across all their tenants | Workspace agent — pinned to ONE `(tenant, workspace)`                  |
 | Disambiguation | Agent decides per prompt; may ask "which workspace?"                                   | None — the room IS the routing context                                 |
 | Onboarding     | Per-user deep link (`?start=<jwt>` or equivalent) consumed once per tenant             | Per-group token (`/connect <jwt>`) ran in the group once per workspace |
@@ -74,11 +74,11 @@ The dispatcher's `MessageHandler` selection branches on chat type:
 on InboundMessage:
   match (channel_type, chat_type):
     (_, "private"):
-      bindings = chat_user_bindings.list_active(channel_type, platform_user_id)
+      bindings = chat_user_bindings.list_active(channel_type, platform_namespace, platform_user_id)
       if bindings.empty: reply with onboarding hint
       else: dispatch_to_personal_assistant(bindings)
     (_, "group" | "supergroup" | "channel"):
-      binding = chat_room_bindings.find(channel_type, platform_chat_id)
+      binding = chat_room_bindings.find(channel_type, platform_namespace, platform_chat_id)
       if binding.is_none: reply with "this room isn't connected" hint
       else: dispatch_to_workspace_agent(binding.tenant_id, binding.workspace_id)
 ```
@@ -95,12 +95,27 @@ Two tables hold the binding state. They are deliberately **named without
 a network prefix** so Slack/Discord land as new `channel_type` values
 rather than new tables.
 
+**External ID namespace.** A platform id is unique only within the id
+space that issued it: a self-hosted GitLab, GitHub Enterprise Server,
+Zulip, Jira or Mattermost instance numbers its users, projects and
+streams from 1, and a Slack id is scoped to its workspace. Every binding
+row therefore carries `platform_namespace`, the id space its platform
+ids belong to, and every binding key and lookup includes it. Each adapter
+declares its namespace rule (§ "`IdNamespace`"). The dispatcher takes the
+namespace from the authenticated delivery, never from an unverified
+payload field: the install that verified the delivery (its webhook
+secret, its App signature or the poll worker that fetched it), or a field
+of a payload whose signature verified. Two installs in the same external
+org share a namespace, so one person reaches all their tenants through
+one private chat.
+
 ### `chat_user_bindings` — per-tenant private-chat identity
 
 ```sql
 CREATE TABLE chat_user_bindings (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_type    TEXT NOT NULL,         -- "telegram" | "slack" | "discord"
+    platform_namespace TEXT NOT NULL,      -- the id space (§ "External ID namespace")
     platform_user_id TEXT NOT NULL,        -- Telegram user_id / Slack member id / Discord user id
     platform_chat_id TEXT NOT NULL,        -- the private chat handle, used for outbound routing
     tenant_id       TEXT NOT NULL,
@@ -111,12 +126,12 @@ CREATE TABLE chat_user_bindings (
 );
 
 CREATE UNIQUE INDEX chat_user_bindings_active_unique
-    ON chat_user_bindings (channel_type, platform_user_id, tenant_id)
+    ON chat_user_bindings (channel_type, platform_namespace, platform_user_id, tenant_id)
     WHERE revoked_at IS NULL;
 ```
 
 **Multi-tenant model**: one user can have multiple _active_ bindings
-under one `(channel_type, platform_user_id)` — one per tenant they
+under one `(channel_type, platform_namespace, platform_user_id)` — one per tenant they
 belong to. The personal-assistant handler loads the full set on every
 inbound and gives the agent the list of tenants/workspaces the user can
 reach.
@@ -133,6 +148,7 @@ column with default `"telegram"` for existing rows.
 CREATE TABLE chat_room_bindings (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_type    TEXT NOT NULL,
+    platform_namespace TEXT NOT NULL,       -- the id space (§ "External ID namespace")
     platform_chat_id TEXT NOT NULL,         -- the group's chat id (Telegram negative id, Slack channel id, ...)
     tenant_id       TEXT NOT NULL,
     workspace_id    TEXT NOT NULL,
@@ -142,7 +158,7 @@ CREATE TABLE chat_room_bindings (
 );
 
 CREATE UNIQUE INDEX chat_room_bindings_active_unique
-    ON chat_room_bindings (channel_type, platform_chat_id)
+    ON chat_room_bindings (channel_type, platform_namespace, platform_chat_id)
     WHERE revoked_at IS NULL;
 ```
 
@@ -157,6 +173,7 @@ for v1).
 CREATE TABLE chat_project_bindings (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
     channel_type       TEXT NOT NULL,        -- "github" | "gitlab" | "jira" | "linear" | "zulip" | ...
+    platform_namespace TEXT NOT NULL,        -- the id space (§ "External ID namespace")
     platform_project_id TEXT NOT NULL,       -- repo numeric id / project id / stream id / team id
     platform_project_path TEXT,              -- denormalized display name (owner/repo, full path) — survives renames via webhook updates
     tenant_id          TEXT NOT NULL,
@@ -167,14 +184,14 @@ CREATE TABLE chat_project_bindings (
 );
 
 CREATE UNIQUE INDEX chat_project_bindings_active_unique
-    ON chat_project_bindings (channel_type, platform_project_id)
+    ON chat_project_bindings (channel_type, platform_namespace, platform_project_id)
     WHERE revoked_at IS NULL;
 ```
 
 Used by issue-tracker and code-collab platforms where individual
 issues/PRs/pages aren't bound individually — the project/repo/stream
 they belong to is. The dispatcher resolves an inbound issue-comment
-event by looking up `(channel_type, platform_project_id)`.
+event by looking up `(channel_type, platform_namespace, platform_project_id)`.
 
 **Always use numeric/UUID IDs** in `platform_project_id`, never
 human-readable paths — GitHub repos, GitLab projects, JIRA projects,
@@ -611,12 +628,9 @@ CREATE UNIQUE INDEX chat_org_installs_active_unique
 ```
 
 The `chat_room_bindings` rows reference an org install indirectly via
-`(channel_type, platform_chat_id)` — for networks where channel IDs
-are globally unique (Discord snowflakes) that's enough; for
-workspace-scoped IDs (Slack, Zulip) the dispatcher resolves
-`platform_chat_id → platform_org_id` from the inbound event payload
-and looks up the install on the same `(channel_type, platform_org_id)`
-key.
+`(channel_type, platform_namespace, platform_chat_id)`: the dispatcher
+resolves the install that verified the delivery, takes the namespace
+from it, and looks the room up within that namespace.
 
 For **Telegram only**, there's no org layer — the `manager_channels`
 row IS the install. `chat_org_installs` is empty for Telegram rows;
@@ -686,11 +700,11 @@ Different networks need different inbound transports, and the M3 bot
 supervisor (today: long-poll OR webhook per Telegram bot) must
 generalize to three classes:
 
-| Class                     | Networks                                                                    | Supervisor shape                                                                                                                                                     |
-| ------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Long-poll**             | Telegram, Zulip (EventQueue)                                                | One `tokio::spawn`'d HTTP-GET loop per install; idempotent re-register on `BAD_EVENT_QUEUE_ID` (Zulip) / 409 (Telegram getUpdates conflict)                          |
-| **Push webhook**          | Telegram (alt), Slack Events API, Teams Bot Framework, Discord Interactions | The AH REST server's `POST /api/v1/chat/{network}/webhook/{secret}` is the receiver; no per-install task at all, just a routing table from secret → install          |
-| **Persistent gateway WS** | Discord (required), Slack Socket Mode (optional)                            | One `tokio::spawn`'d WebSocket task per install; heartbeat, resume tokens, exponential reconnect backoff; HA via DB-leader-lease (one replica owns the WS at a time) |
+| Class                     | Networks                                                                    | Supervisor shape                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Long-poll**             | Telegram, Zulip (EventQueue)                                                | One `tokio::spawn`'d HTTP-GET loop per install; idempotent re-register on `BAD_EVENT_QUEUE_ID` (Zulip) / 409 (Telegram getUpdates conflict)                                                                                                                                                                                                               |
+| **Push webhook**          | Telegram (alt), Slack Events API, Teams Bot Framework, Discord Interactions | The AH REST server's `POST /api/v1/chat/{network}/webhook/{secret}` is the receiver; no per-install task at all, just a routing table from secret → install. Slack is the exception: its request URL is app-level, so `POST /api/v1/chat/slack/webhook` routes by the payload's `enterprise_id`/`team_id` (`docs/operations/slack-cutover.md` Appendix A) |
+| **Persistent gateway WS** | Discord (required), Slack Socket Mode (optional)                            | One `tokio::spawn`'d WebSocket task per install; heartbeat, resume tokens, exponential reconnect backoff; HA via DB-leader-lease (one replica owns the WS at a time)                                                                                                                                                                                      |
 
 The supervisor's per-install state machine becomes a tagged enum over
 the three classes. M3's existing `BotSupervisor` is generalized to
@@ -818,7 +832,7 @@ message via a small TTL cache.
 
 ## Cross-cutting enums (per-adapter declared)
 
-Before the trait sketch, four enums capture the axes along which
+Before the trait sketch, the enums below capture the axes along which
 adapters differ. Adapters declare their position on each enum at
 construction time; the dispatcher and supervisor branch on these
 declarations.
@@ -826,6 +840,22 @@ declarations.
 ### `ConversationUnit` (defined above in §"ConversationUnit")
 
 `SlidingWindow { default_n }` vs. `BoundedThread`.
+
+### `IdNamespace` — which id space a platform id belongs to
+
+How the adapter derives `platform_namespace` (§ "External ID
+namespace") from the install or the verified delivery:
+
+- `Global` — the network issues ids unique across all its users
+  (Telegram, Discord snowflakes, Matrix ids qualified by their server,
+  email addresses, GitHub.com): the namespace is the network's canonical
+  host.
+- `Org` — ids are unique within an org of a shared service (a Slack
+  workspace or Enterprise Grid org, a Jira Cloud site): the namespace is
+  the install's `platform_org_id`.
+- `Instance` — ids are unique within one server (self-hosted GitLab,
+  GitHub Enterprise Server, Zulip, Mattermost): the namespace is the
+  install's normalized `platform_base_url`.
 
 ### `BodyFormat` — outbound body encoding
 
@@ -1186,6 +1216,7 @@ the fallback for single-tenant / single-workspace users.
 | Case                                      | Behaviour                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | User revoked from a tenant                | Set `revoked_at` on the matching `chat_user_bindings` row; bot replies "your access to <tenant> was revoked" on next inbound. The other tenant bindings stay live.                                                                                                                                                                                                                                                                                                                                |
+| Install revoked with work in flight       | Revocation fences the install. Every inbound delivery, queued dispatch and outbound send re-reads the install and does nothing for a revoked one, so a reply composed before the revoke is not sent after it; a request already handed to the network is not recalled. The revoke goes through the network's install API, which also stops the install's poll or sync worker. User and room bindings are not revoked with the install.                                                            |
 | User leaves all tenants                   | Final binding revoked → bot tells them to reconnect via the WebUI.                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | Group rejoined / bot removed and re-added | Re-add fires a `my_chat_member` event; the bot replies with a "this room isn't connected; run `/connect` to bind again" hint.                                                                                                                                                                                                                                                                                                                                                                     |
 | Group rebound to a different workspace    | New `/connect <token>` row supersedes the old one (set `revoked_at` on the old, insert the new). Audit trail preserved.                                                                                                                                                                                                                                                                                                                                                                           |
@@ -1271,7 +1302,7 @@ whether the network is a chat platform or an issue tracker:
    `InboundMessage`/`OutboundMessage`/`BoundedThread`/`OrgInstall` to
    the network's API shape, declares all the per-adapter enums
    (`ConversationUnit`, `BodyFormat`, `MentionResolution`,
-   `InstallationAuthModel`, `WebhookSignatureScheme`,
+   `InstallationAuthModel`, `WebhookSignatureScheme`, `IdNamespace`,
    `recommended_inbound_transport`, `attention_capability`), and
    implements the onboarding-strategy producer.
 3. Schema needs no new tables — `chat_user_bindings.channel_type`,
@@ -1317,7 +1348,7 @@ variant uniformly.
 - [Manager-Agent.md](Manager-Agent.md) — the manager agent role the
   personal-assistant variant inherits from.
 - [CLI.md](CLI.md) — the `ah manager` command surface.
-- [WebUI-PRD.md](WebUI-PRD.md) — the AccountMenu chat-channels presence
+- [WebUI-PRD.md](WebUI-PRD.md) — the account menu's chat-channels presence (to be built into the hamburger menu)
   surface + the workspace-settings chat-room connect surface.
 - [Multi-Participant-Sessions.md](Multi-Participant-Sessions.md) — how a resolved
   channel sender becomes an attributed `ChannelParticipant` when its message is

@@ -101,6 +101,33 @@ pub struct Args {
     #[arg(long, default_value_t = 3)]
     pub watch_cards: usize,
 
+    /// Of each WebUI client's `--watch-cards`, how many watch ENDED
+    /// (historical) sessions instead of active ones, as a production
+    /// dashboard also shows recently ended sessions. Such a card has no live
+    /// topic in the hub, so it takes the hub's topic-less path. The total
+    /// number of cards is unchanged. 0 (the default) keeps every card on an
+    /// active session, as before; the report records it only when non-zero.
+    #[arg(long, default_value_t = 0)]
+    pub watch_ended_cards: usize,
+
+    /// When the run ends, write each follower's last SSE event id (the `id:`
+    /// of the last event it received) to this JSON file, keyed by the
+    /// follower's index and session. A following run's
+    /// `--resume-follow-cursors` reads it.
+    #[arg(long)]
+    pub save_follow_cursors: Option<std::path::PathBuf>,
+
+    /// Read follower cursors from this JSON file (as `--save-follow-cursors`
+    /// wrote it): each follower's first connect sends its saved id as
+    /// `Last-Event-ID`, as a browser's EventSource does when it reconnects
+    /// after a hub restart. That is the hub's resume-from-cursor catch-up,
+    /// which a follower without a cursor (a from-start replay) never takes.
+    /// Once a follower has a cursor, each later reconnect sends the last id
+    /// it received. Without this option the first connect of every follower
+    /// is from the start, as before.
+    #[arg(long)]
+    pub resume_follow_cursors: Option<std::path::PathBuf>,
+
     /// CLI/TUI pollers (inbox and the running list).
     #[arg(long, default_value_t = 30)]
     pub cli_pollers: usize,
@@ -162,6 +189,20 @@ pub struct Args {
     /// of the same workload.
     #[arg(long, value_enum, default_value_t = UploadShape::Daemon)]
     pub upload_shape: UploadShape,
+
+    /// When the wrappers poll `GET /account-limits`, which matters most in
+    /// the restart-shaped scenario (no warm-up, a fresh hub). `spread` (the
+    /// default, unchanged since R4) staggers the first polls evenly over
+    /// 30 s, then polls every 30 s. `burst` is production's client before
+    /// RA-M11: every wrapper polls within the first second after the hub
+    /// comes up, then every 30 s, with no backoff on errors (the post-restart
+    /// herd). `ra-m11` is RA-M11's client herd control: the first poll after
+    /// U[0, 30 s], then U[24, 36 s] after a success, and after a 5xx, 429,
+    /// timeout or connect error max(U[24, 36], Retry-After + U[0, step]) with
+    /// the step 30, 60, 120 s (reset by a success); after another 4xx
+    /// max(U[24, 36], Retry-After). Retry-After is capped at 600 s.
+    #[arg(long, value_enum, default_value_t = WrapperHerd::Spread)]
+    pub wrapper_herd: WrapperHerd,
 
     /// Prefix of the seeded session ids, so a seeded hub can be reused.
     #[arg(long, default_value = "hpb")]
@@ -235,6 +276,29 @@ async fn main() -> Result<()> {
 /// stderr is its progress log; it has no tracing subscriber of its own.
 pub fn progress(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// See [`Args::wrapper_herd`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WrapperHerd {
+    /// First polls staggered evenly over 30 s, then every 30 s.
+    Spread,
+    /// Every first poll within 1 s, then every 30 s, no backoff.
+    Burst,
+    /// RA-M11's jitter and backoff.
+    #[value(name = "ra-m11")]
+    RaM11,
+}
+
+impl WrapperHerd {
+    /// The name the CLI and the report use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spread => "spread",
+            Self::Burst => "burst",
+            Self::RaM11 => "ra-m11",
+        }
+    }
 }
 
 /// See [`Args::upload_shape`].

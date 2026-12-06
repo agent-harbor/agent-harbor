@@ -28,8 +28,10 @@ enumerates — not merely when the adapter compiles. At minimum:
   credential-switch probe, and the spec has a `Credential switching`
   section with the results per version range and the selected strategy
   (see [section 13.2](#132-credential-switching-measurement-required)).
-- **Session pipeline**: Session file watcher, output matcher (if Native TUI),
-  session writer + `SessionForker::register_writer`, and `message_detector` wiring.
+- **Session pipeline**: output matcher (if Native TUI) and `message_detector` wiring;
+  for an agent that writes session files, a session file watcher (section 10) and a
+  session writer + `SessionForker::register_writer` (section 11). An agent that
+  writes none says so in its agent spec, with the evidence, and ships neither.
 - **Question automation & capability model** (see [section 9.5](#95-agent-question-automation--capability-model)):
   a `QuestionAgent` variant mapping to the agent's `AgentSoftware`; honest
   version-scoped capability + mode descriptors; a native-TUI recognizer verdict;
@@ -205,7 +207,8 @@ This section condenses the concrete integration work based on our Gemini integra
 
 - `credential_paths()` → return plausible locations under `~/[agent-dir]/` that the agent uses (`config.json`, `auth.json`, `credentials.json`, etc.).
 - `get_user_api_key()` → resolve API key in priority order: environment var → file path in env → well-known credential files; return `Ok(None)` when absent.
-- `export_session(home_dir)` / `import_session(archive, home_dir)` → tar.gz round‑trip of the agent’s config dir for portability.
+- `export_session(home_dir)` / `import_session(archive, home_dir)` → tar.gz round‑trip of the agent’s config dir for portability. The archive leaves out every file `credential_paths()` names: an export is shared for debugging and collaboration, and credentials reach a session only through credential copying, never through an imported archive.
+  Both directions go through the shared helpers `export_directory` and `import_directory` (`crates/ah-agents/src/session.rs`); an adapter writes no archive code of its own. An import accepts regular files and directories only, each under the destination: it refuses a link, device or FIFO entry, an absolute path and a `..` component, and it refuses an entry at a path `credential_paths()` names.
 - `parse_output(raw: &[u8])` → normalize agent output into `Vec<AgentEvent>` (Thinking/ToolUse/Output/Error) based on the agent’s stdout conventions.
 - `config_dir(home)` → return `home.join(".[agent-config-dir]")`.
 
@@ -556,12 +559,27 @@ The session file watcher enables:
 
 #### Implement `SessionFileWatcher` trait
 
+The trait's documentation in `crates/ah-agents/src/session_watchers/mod.rs` is
+the lifecycle contract: `start` once, `start_at` with a byte offset only for an
+append-only file, `stop` then `stop_and_drain` to deliver what the watcher
+still holds, and `has_read_to_end` before a stop. The skeleton below follows
+the mechanism every watcher shares: the watch task reads a shared `running`
+flag and a shutdown channel, so both `stop` and dropping the watcher end it
+(`signal_watch_task_stop`). The watch loop resets its offset when the file
+shrinks, as the existing watchers do.
+
 ```rust
 pub struct YourAgentSessionWatcher {
     session_path: PathBuf,
-    parser: IncrementalJsonlParser,
-    running: bool,
-    offset: u64,
+    running: Arc<AtomicBool>,
+    offset: Arc<AtomicU64>,
+    shutdown_tx: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for YourAgentSessionWatcher {
+    fn drop(&mut self) {
+        super::signal_watch_task_stop(&self.running, &mut self.shutdown_tx);
+    }
 }
 
 #[async_trait]
@@ -576,25 +594,36 @@ impl SessionFileWatcher for YourAgentSessionWatcher {
 
     async fn start(&mut self, start_from_end: bool)
         -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
-        // Create channel, spawn background task to watch file
-        // Events are sent through the channel as they're parsed
-        let (tx, rx) = mpsc::channel(100);
-        self.running = true;
-        // ... spawn watcher task that sends events to tx
-        Ok(rx)
+        if self.running.load(Ordering::Relaxed) {
+            return Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "Watcher is already running",
+            )));
+        }
+        let (event_tx, event_rx) = mpsc::channel(100);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
+        self.running.store(true, Ordering::Relaxed);
+        self.shutdown_tx = Some(shutdown_tx);
+        // Spawn the watch loop with clones of `running` and `offset`, `event_tx`
+        // and `shutdown_rx`. It ends when `running` is false or `shutdown_rx`
+        // fires, and dropping `event_tx` then closes the channel.
+        Ok(event_rx)
     }
 
     async fn stop(&mut self) -> SessionWatcherResult<()> {
-        self.running = false;
+        self.running.store(false, Ordering::Relaxed);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(()).await;
+        }
         Ok(())
     }
 
     fn is_running(&self) -> bool {
-        self.running
+        self.running.load(Ordering::Relaxed)
     }
 
     fn current_offset(&self) -> u64 {
-        self.offset
+        self.offset.load(Ordering::Relaxed)
     }
 }
 
@@ -963,12 +992,21 @@ timeline:
 
 ### 17.2 Create E2E tests
 
-Add tests in `tests/e2e-tests/native-tui-mode/tests/`:
+Add tests in `tests/e2e-tests/native-tui-mode/tests/`. They run whenever the agent binary
+is installed. When it is not, the test records a tracked skip with `ci-skip-tracker`
+([how-to-skip-tests-in-CI.md](how-to-skip-tests-in-CI.md)), never an `#[ignore]`: an ignored
+test does not run even where the binary exists, and
+[Designing-Automated-Tests.md](Designing-Automated-Tests.md) reserves `#[ignore]` for cells
+the platform cannot run.
 
 ```rust
+use ci_skip_tracker::skip;
+
 #[tokio::test]
-#[ignore = "requires your-agent binary"]
 async fn test_your_agent_message_detection_via_scenario() {
+    if which::which("your-agent").is_err() {
+        skip!("your-agent binary not installed");
+    }
     // 1. Start LLM API Proxy with scenario
     // 2. Spawn agent pointing to proxy
     // 3. Capture PTY output and/or monitor session file
@@ -997,7 +1035,7 @@ For a worked example campaign file, copy
 ### Files to Create
 
 - [ ] `specs/3rd-Party-Agents/YourAgent.md` (from template)
-- [ ] `specs/<Agent>-Integration.milestones.org` (campaign tracker; Appendix 3)
+- [ ] `milestones/<Agent>-Integration.milestones.org` (campaign tracker; Appendix 3)
 
 ### Research Tasks
 
@@ -1042,8 +1080,8 @@ For a worked example campaign file, copy
 ## Phase 4: Session Pipeline (sections 9–11, M8–M10)
 
 - [ ] Output matcher + `message_detector.rs` wiring (Native TUI; skip if ACP-only with no PTY path)
-- [ ] Session file watcher with `tool_id` population for event fusion
-- [ ] Session writer + `SessionForker::register_writer` on production paths
+- [ ] Session file watcher with `tool_id` population for event fusion (if the agent writes session files)
+- [ ] Session writer + `SessionForker::register_writer` on production paths (if the agent writes session files)
 - [ ] `docs/research/<Agent>-Session-File-Format.md`
 - [ ] Question automation & capability model (section 9.5): `QuestionAgent` variant +
       `software_key`; honest `AgentCapability` + `AgentModeDescriptor` entries; native-TUI
@@ -1097,15 +1135,13 @@ Agent Harbor can run third-party agents with a **synthetic HOME directory** inst
 
 ## Why Synthetic HOME?
 
-1. **Security Isolation**: Prevents agents from accessing or modifying sensitive files in the user's actual home directory (SSH keys, browser data, personal documents, etc.).
+1. **Configuration Isolation**: The agent reads and writes its configuration and state under the synthetic HOME, not in the user's actual home directory. This is separation, not confinement: changing `HOME` removes no filesystem permission, and the process can still open the real home (SSH keys, browser data, personal documents) by absolute path. Keeping an agent out of those files is the job of the sandbox ([Sandbox-Profiles.md](../../specs/Sandbox-Profiles.md)), which a launch combines with the synthetic HOME when isolation is required.
 
-2. **Reproducible Sessions**: Each agent invocation gets a clean, controlled environment that can be exported/imported for debugging and collaboration.
+2. **Reproducible Sessions**: Each agent invocation gets a clean, controlled environment whose configuration and session state can be exported/imported for debugging and collaboration. An export never carries credentials (§ 5.2).
 
 3. **Credential Management**: Agent Harbor can precisely control which credentials and configuration files are available to each agent, preventing credential leakage between different tools.
 
-4. **Sandboxing**: Limits the attack surface by containing agent file system access to a controlled directory tree.
-
-5. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
+4. **Session Portability**: The synthetic HOME can be packaged and transferred between machines, enabling consistent agent behavior across environments.
 
 ## Implementation Requirements
 
@@ -1114,7 +1150,7 @@ When implementing an agent adapter to support synthetic HOME environments, you s
 - **Respect the synthetic HOME**: When `AgentLaunchConfig.home_dir` is provided, ensure all file operations use this directory instead of the real `$HOME`.
 - **Handle credential copying**: Use the credential management APIs to selectively copy required auth files to the synthetic HOME when `copy_credentials` is enabled.
 - **Support config isolation**: Allow the agent to read configuration from the synthetic environment when isolation is requested.
-- **Implement session export/import**: Provide `export_session()` and `import_session()` methods to package the synthetic HOME for portability.
+- **Implement session export/import**: Provide `export_session()` and `import_session()` methods to package the synthetic HOME's configuration and session state for portability, without the files `credential_paths()` names (§ 5.2).
 
 While not all cases require this level of isolation, supporting synthetic HOME environments enables Agent Harbor's advanced security features like workspace sharing and reproducible agent sessions.
 
@@ -1128,7 +1164,7 @@ When integrating a new agent, create a **`.milestones.org` campaign file** to tr
 progress systematically (preferred over legacy `.status.org` files):
 
 ```
-specs/<Agent-Name>-Integration.milestones.org
+milestones/<Agent-Name>-Integration.milestones.org
 ```
 
 Follow [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for structure and
@@ -1137,537 +1173,34 @@ lint rules. The canonical full-parity reference campaign is
 — copy its Integration Surface Map table and milestone breakdown for new agents.
 
 Legacy `specs/<Agent-Name>-Integration.status.org` files may still exist; new work
-should use `.milestones.org`. The template below mirrors the milestone IDs used in this
-guide and the Grok campaign (M0–M20 + M16 sign-off). The primary deliverable of the
-research phase (M0–M1) is to fill out
+should use `.milestones.org`. The milestone IDs of this guide (M0–M20, with M16 the
+sign-off) are the Grok campaign's, which has separate M11–M14 milestones. The primary deliverable of the research phase (M0–M1) is
+to fill out
 [3rd-Party-Agent-Description-Template.md](../../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md).
-
-```org
-#+TITLE: <Agent-Name> Integration Status
-
-* Document
-  :PROPERTIES:
-  :next_steps: Research agent via web search and PoC experimentation
-  :last_updated: YYYY-MM-DD
-  :current_milestone: M0
-  :END:
-
-* Introduction
-  :PROPERTIES:
-  :initiative_goals: Integrate <Agent-Name> into Agent Harbor with full Native TUI mode support
-  :related_specs: [[file:3rd-Party-Agents/<Agent-Name>.md][Agent Spec]], [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:Credentials-Management.md][Credentials Management]]
-  :END:
-
-  This initiative tracks the integration of <Agent-Name> into Agent Harbor.
-
-** Agent Overview
-
-   - Website: <URL>
-   - Documentation: <URL>
-   - GitHub: <URL>
-   - Version: <version>
-   - License: <license>
-
-** Responsibilities by Crate
-
-   - =ah-agents=: AgentExecutor implementation, output matcher, session watcher
-   - =ah-cli=: CLI integration (AgentSoftware, model flags, output format mapping)
-   - =ah-core=: AgentType enum variant (if adding new agent type)
-   - =ah-credentials=: Credential extraction helpers (if agent has unique credential format)
-
-* Milestones
-
-** M0: Web Research and Documentation Review
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: none
-   :END:
-
-   Conduct comprehensive research to answer the questions in
-   [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][3rd-Party-Agent-Description-Template.md]].
-   Use web search, official documentation, and community resources.
-
-*** Clone the Agent's Source Repository (if open source)
-
-    Many agents are open source. *Studying the source is the most reliable research method*.
-
-    **** Using Existing Vendor Submodules
-
-    Several agents are already vendored as git submodules in =vendor/=:
-
-    #+BEGIN_SRC bash
-    # List existing vendor submodules
-    ls vendor/
-    # codex  codex-acp  goose  opencode  ...
-
-    # Submodules are auto-initialized by .envrc, or manually:
-    git submodule update --init --recursive
-    #+END_SRC
-
-    For agents already in =vendor/=, use the existing submodule. For local development
-    with modifications, use the flake override targets:
-
-    #+BEGIN_SRC bash
-    # Use local vendor/goose instead of remote
-    just flake-use-local-goose
-
-    # After modifying vendor/goose, sync flake.nix
-    just sync-goose-flake-rev
-    #+END_SRC
-
-    **** Adding a New Agent to Vendor
-
-    For new agents not yet in =vendor/=, add as a submodule:
-
-    #+BEGIN_SRC bash
-    git submodule add <agent-repo-url> vendor/<agent-name>
-    #+END_SRC
-
-    Then integrate with the nix flake following existing patterns (see =flake.nix=
-    and =scripts/flake-override.sh=).
-
-    **** What to Search For in Source
-
-    With source access, directly find:
-    - *Session file formats*: Search for JSON serialization code instead of reverse engineering
-    - *Credential storage*: Grep for config/auth file paths
-    - *CLI flags*: Read the argument parser (clap, argparse, etc.)
-    - *Environment variables*: Search for =env::var= / =os.environ= / =process.env=
-    - *Onboarding bypass*: Find config options that skip first-run flows
-    - *Hook systems*: Locate hook registration and execution code
-
-    Document source file references in the agent spec (e.g., =vendor/goose/src/config.rs:42=).
-
-*** Research Questions (from Template)
-
-    The template defines the authoritative list of questions. Key areas include:
-
-    - *Overview*: Website, documentation, source repo, version
-    - *Task start-up commands*: CLI invocation, interactive vs non-interactive modes
-    - *ACP Support*: Does the agent implement the Agent Control Protocol? (CRITICAL - determines integration path)
-    - *Custom hooks*: Does the agent support post-step hooks for Agent Time Travel?
-    - *Onboarding bypass*: How to skip setup screens for automated testing
-    - *Checkpointing*: Point-in-time restore of chat + filesystem
-    - *Session continuation*: Resuming conversations
-    - *Session storage*: Where are chat sessions stored and in what format?
-    - *MCP server configuration*: How to run with MCP servers
-    - *Credentials*: Where are login credentials stored?
-    - *Output options mapping*: How do AH options map to native agent options?
-    - *Known issues and quirks*: Platform limitations, stability notes
-
-    For open-source agents, answer these by studying the source code directly rather than
-    relying solely on documentation or reverse engineering.
-
-*** Integration Path Decision
-
-    *If ACP is supported*: Prioritize ACP mode integration first. ACP provides structured
-    protocol messages without terminal parsing complexities. This allows exploring session
-    files, credentials, and core behavior without output matcher or interpose shim issues
-    getting in the way. Native TUI mode support (M7-M8) can be added later if needed.
-
-    *If ACP is not supported*: Follow the full Native TUI mode path (M7-M8 required).
-
-    See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for details on both execution modes.
-
-*** Deliverables
-    - [ ] Clone agent source repo (if open source) and note location in spec
-    - [ ] Create =specs/3rd-Party-Agents/<Agent-Name>.md= from template
-    - [ ] Answer template questions by studying source code (preferred) or web research
-    - [ ] *Determine ACP support status* - this is critical for planning remaining milestones
-    - [ ] Cite sources (file paths in cloned repo, or URLs) for each answer
-    - [ ] Note which questions require PoC experimentation (M1) to verify
-
-*** Verification
-    - Agent spec created with all template sections addressed
-    - Source code references included where applicable (e.g., "see =src/config.rs:42=")
-    - Each section either has answers or is marked "requires experimentation"
-
-** M1: PoC Experimentation with LLM API Proxy
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M0
-   :END:
-
-   Validate research findings and fill in gaps by running the agent against
-   [[file:../../crates/llm-api-proxy/README.md][LLM API Proxy]]. This empirically answers template questions
-   that web research couldn't resolve.
-
-   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the "mock only the LLM" testing approach.
-
-*** Experiment Setup
-
-    #+BEGIN_SRC bash
-    # Start LLM API Proxy in recording mode
-    llm-api-proxy --record /tmp/<agent>-experiment.jsonl --port 18080
-
-    # Configure agent to use proxy (agent-specific env vars)
-    export <AGENT>_API_BASE="http://127.0.0.1:18080"
-    export <AGENT>_API_KEY="test-key"
-
-    # Run agent with simple prompt, observe behavior
-    <agent-binary> "Create a file hello.py that prints hello world"
-    #+END_SRC
-
-*** Template Questions to Validate/Answer Empirically
-
-    - *Session storage*: Locate actual session files, capture format examples
-    - *Onboarding bypass*: Discover which prompts appear, test bypass methods
-    - *Output options mapping*: Test =--json=, =--print=, etc. to fill mapping table
-    - *Environment variables*: Verify which env vars control API endpoints
-
-*** Deliverables
-    - [ ] Successfully run agent against LLM API Proxy
-    - [ ] Capture sample terminal output (with ANSI codes)
-    - [ ] Capture sample session files with example entries
-    - [ ] Complete the "Session File Format" section in agent spec
-    - [ ] Complete the "Output Options Mapping" table in agent spec
-    - [ ] Document any gaps or surprises discovered
-
-*** Verification
-    - Agent spec has all template sections answered (web research + experimentation)
-    - Session file format documented with real examples
-
-** M2: Onboarding Bypass and Minimal Config
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M1
-   :END:
-
-   Configure agent to bypass initial setup screens for automated testing.
-   Document the minimal configuration required for clean, non-interactive launch.
-
-   See [[file:3rd-Party-Agents/Claude-Code.md][Claude-Code.md]] "How to skip onboarding screens" section for reference.
-
-*** Deliverables
-    - [ ] Identify all interactive prompts during first launch
-    - [ ] Document config files/env vars to skip each prompt
-    - [ ] Create minimal config template for synthetic HOME
-    - [ ] Test automated launch without human intervention
-    - [ ] Update agent spec with "Skip Onboarding" section
-
-*** Verification
-    - test_name: agent_starts_without_prompts
-      description: Agent starts and accepts prompt without interactive onboarding
-      status: pending
-
-    - test_name: agent_uses_custom_api_endpoint
-      description: Agent routes API calls to configured custom endpoint
-      status: pending
-
-** M3: Credential Discovery and Documentation
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M2
-   :END:
-
-   Document credential storage locations and formats. This informs the
-   [[file:Credentials-Management.md][Credentials-Management]] integration.
-
-*** Deliverables
-    - [ ] Identify all credential file paths (tokens, API keys, OAuth state)
-    - [ ] Document credential file format (JSON, TOML, etc.)
-    - [ ] Identify secure storage mechanisms (keychain, encrypted files)
-    - [ ] Document credential refresh/expiry behavior
-    - [ ] Update agent spec "Credentials" section
-
-*** Files to Reference
-    - =crates/ah-agents/src/claude.rs=: =credential_paths()=, =get_user_api_key()=
-    - =crates/ah-agents/src/codex.rs=: Codex credential handling
-    - =specs/Credentials-Management.md=: Overall credential architecture
-
-*** Verification
-    - Credential paths documented and verified on at least one OS
-    - Can extract API key programmatically from credential files
-
-** M4: Session File Format Documentation
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M1
-   :END:
-
-   Document the agent's native session file format. This is critical for
-   implementing the SessionFileWatcher in M8.
-
-*** Deliverables
-    - [ ] Identify session file path pattern (with placeholders)
-    - [ ] Document JSONL/JSON schema with field descriptions
-    - [ ] Capture 3-5 example session entries (varied: messages, tools, errors)
-    - [ ] Document message entry structure (role, content, timestamps)
-    - [ ] Document tool use entry structure (name, input, output)
-    - [ ] Update agent spec "Session File Format" section
-
-*** Files to Reference
-    - =crates/ah-agents/src/session_watchers/claude_code.rs=: Claude JSONL parsing
-    - =crates/ah-agents/src/session_watchers/codex.rs=: Codex rollout.jsonl parsing
-    - =specs/3rd-Party-Agents/Claude-Code.md=: Session file documentation
-
-*** Verification
-    - Session file format fully documented with examples
-    - Can manually parse session entries and extract messages
-
-** M5: Core AgentExecutor Implementation
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M2, M3
-   :END:
-
-   Implement the AgentExecutor trait for launching the agent.
-   See [[file:../../crates/ah-agents/src/traits.rs][traits.rs]] for trait definition.
-
-*** Deliverables
-    - [ ] Create =crates/ah-agents/src/<agent>.rs=
-    - [ ] Implement =name()=, =detect_version()=, =config_dir()=
-    - [ ] Implement =prepare_launch()= with env vars, flags, stdio config
-    - [ ] Implement =credential_paths()=, =get_user_api_key()=
-    - [ ] Implement =export_session()=, =import_session()=
-    - [ ] Add feature flag to =crates/ah-agents/Cargo.toml=
-    - [ ] Wire into agent registry in =crates/ah-agents/src/lib.rs=
-
-*** Files to Modify
-    - =crates/ah-agents/Cargo.toml=: Add feature flag
-    - =crates/ah-agents/src/lib.rs=: Module declaration, =agent_by_name()=, =available_agents()=
-    - =crates/ah-domain-types/src/agent.rs=: =AgentSoftware::<Agent>= + all helper match arms
-    - =crates/ah-core/src/observed_events.rs=: =AgentType::<Agent>= for session forking
-
-*** Verification
-    - test_name: test_<agent>_parse_version
-      description: Version parsing works for various output formats
-      status: pending
-      location: crates/ah-agents/src/<agent>.rs
-
-    - test_name: test_<agent>_config_dir
-      description: Config directory path is correct for given HOME
-      status: pending
-      location: crates/ah-agents/src/<agent>.rs
-
-    - test_name: test_<agent>_credential_paths
-      description: Credential paths list includes expected files
-      status: pending
-      location: crates/ah-agents/src/<agent>.rs
-
-** M6: CLI Integration and Direct Launcher
-   :PROPERTIES:
-   :status: done
-   :prerequisites: M5
-   :END:
-
-   Wire =ah agent start=, direct launcher =ah <agent>=, =common_agent_flags=,
-   =session_file_cmd=, and monitoring defaults.
-   See guide sections 6–7 and [[file:CLI-Direct-Launchers.milestones.org][CLI Direct Launchers]].
-
-*** Deliverables
-    - [ ] =ah agent start= integration (8 points in =start.rs=)
-    - [ ] =ah <agent>= direct launcher (=define_agent_launcher!= in =agent_launchers.rs=)
-    - [ ] =common_agent_flags.rs= model flag + ACP mapping tests
-    - [ ] =SessionFileAgent::<Agent>= in =session_file_cmd.rs=
-    - [ ] =recording_env_vars_for_agent= and monitoring wrap (degraded =--no-monitoring= profile)
-    - [ ] =tool_profiles.rs= scenario tool mapping
-
-*** Verification
-    - =cargo run --bin ah agent start --agent <agent> --prompt "hello"= works
-    - =cargo run --bin ah <agent> --help= works
-    - =test_all_agent_launchers_exist= passes
-
-** M7: ACP Test Infrastructure
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M5, M6
-   :conditional: Skip if agent has no ACP support
-   :END:
-
-   Add =AgentType::<Agent>= to acp-client-runs-scenario; handshake E2E tests.
-   See guide section 8.
-
-*** Deliverables
-    - [ ] =agent_types.rs=, =agent_launcher.rs= spawn logic
-    - [ ] =<agent>_integration.rs= handshake + simple prompt tests
-    - [ ] Optional =agent-requests/<agent>/= fixtures
-
-*** Verification
-    - =e2e_<agent>_acp_handshake= passes when binary available
-
-** M8: Session File Watcher
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M4, M5
-   :END:
-
-   Implement =SessionFileWatcher=; wire =message_detector.rs=.
-   Required even when ACP is supported. See guide section 10.
-
-*** Deliverables
-    - [ ] =session_watchers/<agent>.rs= with =tool_id= for event fusion
-    - [ ] =infer_agent_type_from_path()= update
-    - [ ] =get_matcher_for_agent()= wired (not =NullOutputMatcher=)
-
-*** Verification
-    - Session watcher unit tests pass
-
-** M9: Output Matcher (Native TUI Mode)
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M1, M5
-   :conditional: Skip if agent supports ACP - only needed for PTY parsing
-   :END:
-
-   Implement AgentOutputMatcher for detecting messages from PTY output.
-   This enables real-time message capture in Native TUI mode.
-
-   *Note*: If the agent supports ACP (determined in M0), this milestone can be deferred.
-   ACP provides structured protocol messages without terminal parsing. However, consider
-   implementing this later if Native TUI mode fallback is desired.
-
-   See [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]] for the event capture pipeline
-   and [[file:../../crates/ah-agents/src/output_matchers/mod.rs][output_matchers/mod.rs]] for trait definition.
-
-*** Deliverables
-    - [ ] Create =crates/ah-agents/src/output_matchers/<agent>.rs=
-    - [ ] Implement =is_tool_start()= - returns =Option<String>= (tool name) if line starts tool execution
-    - [ ] Implement =is_tool_end(line, tool_name)= - takes tool name from =is_tool_start=
-    - [ ] Implement =is_agent_message()= - detect message indicator patterns
-    - [ ] Implement =extract_message_content()= - strip prefixes, extract text
-    - [ ] Implement =is_tool_output()= - distinguish tool results from messages
-    - [ ] Handle ANSI escape codes (use =strip_ansi_codes()= from =text_utils.rs=)
-    - [ ] Handle multi-line messages (use =MessageBuffer= if needed)
-    - [ ] Add unit tests with sample terminal output from M1
-
-*** Files to Reference
-    - =crates/ah-agents/src/output_matchers/claude_code.rs=: Activity indicator pattern
-    - =crates/ah-agents/src/output_matchers/codex.rs=: Shell prompt heuristics
-    - =crates/ah-agents/src/output_matchers/text_utils.rs=: ANSI stripping, MessageBuffer
-
-*** Verification
-    - test_name: test_<agent>_is_agent_message
-      description: Correctly identifies message lines vs other output
-      status: pending
-      location: crates/ah-agents/src/output_matchers/<agent>.rs
-
-    - test_name: test_<agent>_extract_message_content
-      description: Extracts clean text content from formatted output
-      status: pending
-      location: crates/ah-agents/src/output_matchers/<agent>.rs
-
-    - test_name: test_<agent>_is_tool_output
-      description: Distinguishes tool output from agent messages
-      status: pending
-      location: crates/ah-agents/src/output_matchers/<agent>.rs
-
-** M10: Session Writer and Forking
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M4, M8
-   :END:
-
-   Session writer for Agent Time Travel; production =register_writer= wiring.
-   See guide section 11.
-
-*** Deliverables
-    - [ ] =<agent>_session/= writer module
-    - [ ] =SessionForker::register_writer(AgentType::<Agent>, …)= on REST/time-travel path
-    - [ ] =docs/research/<Agent>-Session-File-Format.md=
-
-** M11–M14: Matrix Expansion
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M7, M8, M9, M10
-   :END:
-
-   Extend ACP, Native TUI, launcher/sandbox, resume/fault matrices.
-   See guide section 16 and [[file:Grok-Build-Integration.milestones.org][Grok campaign M11–M14]].
-
-** M15: Nix, Health, Catalog, UI
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M5, M6
-   :END:
-
-   Devshell binary, health probe, models CLI, TUI/REST/WebUI catalog.
-   See guide section 14.
-
-** M17: MITM and AHR Event Fusion
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M5, M6, M8
-   :END:
-
-   Transparent request capture, fusion correlation, =just test-mitm-<agent>=.
-   See guide section 12 and [[file:AHR-Event-Fusion.md][AHR Event Fusion]].
-
-** M18: Full Credentials Management
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M3, M5, M6, M17
-   :END:
-
-   Tier-1 =ah credentials=* parity. See guide section 13.
-
-** M19: REST and Production Wiring
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M6, M7, M10
-   :END:
-
-   Task executor, ACP bridge, =ah task= / =ah implement=. See guide section 15.
-
-** M20: Extended E2E Closure
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M11, M12, M13, M14
-   :END:
-
-   Audit remaining agent vectors; optional live smoke tests. See guide sections 16–17.
-
-** M16: Documentation and Campaign Sign-off
-   :PROPERTIES:
-   :status: pending
-   :prerequisites: M11, M12, M13, M14, M15, M17, M18, M19, M20
-   :END:
-
-   Final documentation, parity checklist closure, lint/test gates.
-   Depends on all implementation milestones (M16 is sign-off, not M10).
-
-*** Deliverables
-    - [ ] Architecture tables updated; agent spec finalized
-    - [ ] Parity checklist: every Integration Surface Map row complete
-    - [ ] =just lint-rust=, =prek run= clean; =ah lint <milestones.org>= clean
-
-* Cross-Spec Dependencies
-
-  - [[file:Credentials-Management.md][Credentials-Management.md]]: Credential storage architecture and CLI commands
-  - [[file:../../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]]: Native TUI mode event capture pipeline (M7-M8)
-  - [[file:Scenario-Format.md][Scenario-Format.md]]: YAML scenario format for E2E tests
-  - [[file:../../tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md][ACP Client Runs Scenario DESIGN.md]]: "Mock only the LLM" testing approach
-  - [[file:3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]]: Template for agent spec documents
-
-* Key Implementation References
-
-  - =crates/ah-agents/src/traits.rs=: AgentExecutor trait definition
-  - =crates/ah-agents/src/output_matchers/mod.rs=: AgentOutputMatcher trait
-  - =crates/ah-agents/src/session_watchers/mod.rs=: SessionFileWatcher trait
-  - =crates/ah-agents/src/claude.rs=: Reference implementation (well-documented agent)
-  - =crates/ah-agents/src/codex.rs=: Another reference implementation
-```
 
 ## Using the Template
 
 ### For a New Agent
 
 1. **Copy** [Grok-Build-Integration.milestones.org](../../milestones/Grok-Build-Integration.milestones.org)
-   to `specs/<Agent-Name>-Integration.milestones.org` (or use the org template above)
-2. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars, parity table rows)
-3. **Begin with research** (M0): vendor source, ACP decision, template questions
-4. **Validate through PoC** (M1) against LLM API Proxy and MITM smoke
-5. **Mark milestones** `planned` → `in_progress` → `done` per [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md)
-6. **Update `:last_updated:` and `:current_milestone:`** as you progress
-7. **Add verification blocks** with `test_name`, `status`, and `file` paths
-8. **Adjust milestones** for agent-specific gaps (e.g. skip `matrix_thinking` if no thinking blocks)
+   to `milestones/<Agent-Name>-Integration.milestones.org`.
+2. **Reset it to the new agent's state**: every milestone `:status: planned`, every
+   deliverable unchecked, every verification `status: pending`, and no completion dates or
+   evidence carried over. Keep the `:depends_on:` edges, and run `ah lint` on the copy.
+3. **Update placeholders** (`<Agent-Name>`, URLs, agent-specific env vars, parity table rows)
+4. **Begin with research** (M0): vendor source, ACP decision, template questions
+5. **Validate through PoC** (M1) against LLM API Proxy and MITM smoke
+6. **Mark milestones** `planned` → `in_progress` → `done` per [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md)
+7. **Update `:last_updated:` and `:current_milestone:`** as you progress
+8. **Add verification blocks** with `test_name`, `status`, and `file` paths
+9. **Adjust milestones** for agent-specific gaps (e.g. skip `matrix_thinking` if no thinking blocks)
 
 ### For Improving an Existing Agent
 
 When improving support for an agent that already has partial implementation:
 
-1. **Create campaign file if none exists** — copy Grok campaign or template to
-   `specs/<Agent-Name>-Integration.milestones.org`
+1. **Create campaign file if none exists** — copy and reset the Grok campaign as above, to
+   `milestones/<Agent-Name>-Integration.milestones.org`
 2. **Audit current state** against the milestones:
    - Check `crates/ah-agents/src/<agent>.rs` — AgentExecutor? (M5)
    - Check `crates/ah-cli/src/agent_launchers.rs` — direct launcher? (M6)
@@ -1690,20 +1223,18 @@ M0: done (spec exists)
 M1: done (we've run the agent before)
 M2: in_progress (onboarding bypass partially documented)
 M3: done (credentials documented)
-M4: pending (session file format not yet documented)
+M4: planned (session file format not yet documented)
 M5: done (AgentExecutor implemented)
 M6: done (Grok CLI integration complete — ah grok launcher, start.rs wiring, common_agent_flags)
-M7: pending (no output matcher yet)
-M8: pending (no session watcher yet)
-M9: pending (no E2E tests yet)
+M7: planned (no output matcher yet)
+M8: planned (no session watcher yet)
+M9: planned (no E2E tests yet)
 ```
 
 ## Status Values
 
-- `pending` - Not yet started
-- `in_progress` - Currently being worked on
-- `done` - Completed (add `:completed: YYYY-MM-DD` property)
-- `blocked` - Waiting on external dependency
+The statuses, and what each requires, are defined in
+[Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md); `ah lint` rejects any other.
 
 ## Tips
 

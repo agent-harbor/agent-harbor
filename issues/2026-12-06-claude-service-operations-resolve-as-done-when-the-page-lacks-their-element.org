@@ -1,0 +1,114 @@
+#+TITLE: Claude service operations resolve as done when the page lacks the element they need
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 35d76e5ac
+  :area: electron-app/src/main/browser-automation/adapters/claude/index.ts (openArtifact, runArtifact, listProjects, mcpStatus)
+  :kind: divergence
+  :severity: low
+  :source: specification review, 2026-12-05 (cluster cov-agent-harbor-misc-s1), checked independently 2026-12-06
+  :END:
+
+* Observed
+
+  In ~ClaudeAdapter~ (~electron-app/src/main/browser-automation/adapters/claude/index.ts~):
+
+  - ~openArtifact~ looks the artifact up with ~frame.$(`[data-artifact-id="${artifactId}"]`)~
+    and clicks it only ~if (artifact)~; an id the chat does not hold resolves.
+  - ~runArtifact~ calls ~openArtifact~ and clicks the run button only
+    ~if (runButton)~; it resolves without running anything.
+  - ~listProjects~ returns ~[]~ when the project selector is missing and when the
+    project list does not appear within 5 s.
+  - ~mcpStatus~ is ~return [];~ with the comment "MCP status is typically not
+    exposed in the web UI".
+
+  A caller cannot tell "the account has none" or "done" from "the adapter did
+  nothing". The test under ~* Confirmation~ shows all four resolve on a page
+  without their element ("Received promise resolved instead of rejected").
+
+* Expected
+
+  ~crates/cloud-providers/docs/ChatInterface-Design.md~ § Error Handling: "An
+  operation reports only what it observed or did. ~Ok(())~ means the action took
+  effect, as the page shows afterwards. An empty list or ~None~ means the page
+  was read and shows none. An element the operation needs that the page does
+  not show is ~ElementNotFound~ [...] No operation returns a success it did not
+  observe."
+
+  ~crates/cloud-providers/docs/Claude-Adapter.md~ § Claude-Specific Interface
+  gives each operation's contract: ~open_artifact~ and ~run_artifact~ fail with
+  ~ElementNotFound~ "when the open chat has no artifact with that id";
+  ~list_projects~ returns ~Ok(vec![])~ "only when that page lists none";
+  ~mcp_status~ returns each connector the account's settings list, or
+  ~FeatureNotSupported(McpIntegration)~; "A selector the operation needs that
+  matches nothing is ~ElementNotFound~, never an empty result."
+  ~electron-app/.../adapters/docs/Claude.status.md~ § Claude-Specific Service
+  Interface holds the TypeScript adapter to the same contract.
+
+* Evidence
+
+  The finding came from a specification review of ~Claude-Adapter.md~, whose
+  implementation sketch returned ~Ok(())~ / ~Ok(vec![])~ without acting. An
+  independent check (2026-12-06, at ~b89cefb87~) upheld it in part: the Rust
+  crate has no Claude adapter, and the milestone tests M-Claude-7 and
+  M-Claude-8 already assert on thinking content and artifact listing, so the
+  remaining gap is ~open_artifact~, ~run_artifact~, ~select_project~,
+  ~list_projects~ and ~mcp_status~. The TypeScript adapter, which is in use,
+  carries the same behaviour; the specification now states the contract
+  (commit ~ce67c29a8~).
+
+  Run (2026-12-06, Linux 6.18.55 x86_64, Node v24.14.1, Playwright 1.59.1,
+  Chromium revision 1217 from the Nix dev shell), from ~electron-app/~:
+
+  #+begin_example
+  node ../node_modules/playwright/cli.js test --project=unit --reporter=list \
+    src/main/browser-automation/adapters/__tests__/claude-service-reports-only-what-it-did.test.ts
+    ✓  1 [unit] › ...:49:1 › control: the artifact the page shows is listed (734ms)
+    ✘  2 [unit] › ...:54:1 › opening an artifact the chat does not hold fails with ElementNotFound (368ms)
+    ✘  3 [unit] › ...:63:1 › running an artifact the chat does not hold fails with ElementNotFound (404ms)
+    ✘  4 [unit] › ...:72:1 › listing projects on a page without the project list fails with ElementNotFound (198ms)
+    ✘  5 [unit] › ...:79:1 › reading connector status on a page without the connector list does not resolve empty (201ms)
+    5 passed (4.1s)
+  #+end_example
+
+  The four ✘ cases are expected failures (~test.fail()~). With the markers
+  removed, each fails with:
+
+  #+begin_example
+  Error: expect(received).rejects.toMatchObject()
+  Received promise resolved instead of rejected
+  #+end_example
+
+  ~node_modules~ was linked from another checkout whose ~yarn.lock~ is
+  byte-identical to the one at ~35d76e5ac~ (substitute for ~yarn install~);
+  whoever lands the fix reruns the test after the repository's own install.
+
+* Suggested direction
+
+  Throw ~ChatError.elementNotFound(...)~ where the element is missing, instead
+  of the ~if (...)~ guards and early ~return []~. For ~mcpStatus~, read the
+  connector list from the account's settings, or throw ~NotImplemented~ until
+  that reader exists. ~selectProject~ should check that the page shows the
+  project after navigation. The Rust ~ClaudeService~ of ~crates/cloud-providers~
+  has no implementation yet; it follows the same contract when written.
+
+* Related
+
+  ~issues/2026-11-26-the-chatgpt-and-gemini-adapters-report-a-timed-out-submit-as-a-completed-answer.org~
+  (the same class of defect, success reported for an action that did not
+  complete, in other adapters).
+
+* Confirmation
+
+  Confirmed 2026-12-06 by
+  ~electron-app/src/main/browser-automation/adapters/__tests__/claude-service-reports-only-what-it-did.test.ts~
+  (commit ~35d76e5ac~), run at ~35d76e5ac~ on Linux as quoted under
+  ~* Evidence~. It runs the real adapter on a real Chromium page holding one
+  artifact and no project list. The control lists that artifact and passes.
+  The four contract cases are marked ~test.fail()~; the fix flips them, and
+  Playwright then reports the unexpected pass, so the fix removes the markers.
+  Not covered: ~selectProject~ (navigation to claude.ai needs a live account),
+  ~getThinkingContent~ and ~currentEffort~, and the Projects milestone test of
+  ~Claude.status.md~, which needs a Pro/Max account.

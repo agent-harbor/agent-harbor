@@ -229,6 +229,21 @@ skills = true
   registered only while the Extension's enablement comes from configured-tier
   layers alone; an Extension a checkout's own configuration enables contributes
   no materializer.
+- **`[[commands]]`, `[[instructions]]`, `[[subagents]]` and `[[hooks]]`**
+  carry [Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)
+  items: a slash command, a scoped instruction rule, a custom subagent and a
+  lifecycle hook. Each entry has the fields of the configuration key it
+  mirrors (`agent-config.commands.<name>`, `agent-config.rules.<name>`,
+  `agent-config.subagents.<name>`, `[[agent-config.hooks]]`), spelled
+  `snake_case`, plus its `name` (a hook's `id`); a template or prompt may come
+  from an Extension-relative file (`prompt_file`, `file`). The same validation
+  as the configuration's applies (name syntax, the template grammar, neutral
+  tool names, hook matchers). They derive `affects_sessions = true`. A
+  `[[hooks]]` entry, and a `[[commands]]` entry whose template may run a shell
+  command (`!{…}` inline, or a `prompt_file` the manifest check cannot read),
+  are code-bearing and derive the `privileged` warning. The configuration's
+  item of the same name shadows an Extension's, and the launch report names
+  the Extension.
 - **`[[options]]`** is the typed options schema (below); values
   interpolate into any piece via `${options.<key>}`.
 - **`superseded_by`** is an optional author-side deprecation pointer to a
@@ -244,10 +259,11 @@ An Extension's configuration keys are `extensions.<name>.*`, in the same table
 as the `[extensions]` section's own keys. The section's keys are therefore
 **reserved names** that no Extension may take:
 
-| Reserved name | The section key it would collide with                                                 |
-| ------------- | ------------------------------------------------------------------------------------- |
-| `default`     | `extensions.default`, the default-set list                                            |
-| `trust`       | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`) |
+| Reserved name  | The section key it would collide with                                                                                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default`      | `extensions.default`, the default-set list                                                                                                                                                                          |
+| `trust`        | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`)                                                                                                                               |
+| `agent-config` | the implicit Extension the `[agent-config]` configuration section becomes at launch ([Shared Agent Configuration](Shared-Agent-Configuration/README.md#one-translator-configuration-becomes-an-implicit-extension)) |
 
 A name must also be one key segment, so it may not contain `.`. The manifest
 validator refuses a reserved or dotted `name` wherever a manifest is
@@ -308,7 +324,9 @@ Publishing and installation sign and content-address the entire Extension, inclu
 every referenced part manifest and executable. Validation is atomic: no UI or
 agent part becomes visible when an Active Proxy part is invalid, incompatible,
 or escapes the package root. Install-time inspection never executes a plugin or
-an author-defined install hook. `ah extensions info`, Marketplace cards, and the
+an author-defined install hook. An Extension's `[setup]` prompt is not an install hook: it runs only
+when the user starts it after installation, as an ordinary session limited to a
+setup plan a person approved ([`[setup]`](#setup-adapting-an-extension-after-installation)). `ah extensions info`, Marketplace cards, and the
 install confirmation group grants by part type so response inspection/mutation
 cannot be mistaken for a UI contribution.
 
@@ -548,13 +566,54 @@ grant and remediation are visible. Optional denied capabilities are omitted
 from the runtime handle. This lets a user approve only the access they intend
 without turning `privileged` into an indivisible trust decision.
 
-☐ _Proposed, approval pending (2026-11-16, revised 2026-11-24):_ the capability
+**Where the owner grant lives.** On a machine, the installer/owner grant is the
+machine owner's own configuration (the user scope); every other configuration
+layer either sets the administrator ceiling (the system scope and the database
+organization, team, workspace and repository scopes) or can approve nothing
+(repository files, the environment, flags). A server organization has no
+configuration layer of its own that may approve: every database scope is an
+administrator ceiling. Its owner grant therefore lives in the **organization's
+owner grants record**, one `extensions`-rooted document per organization in the
+server's database, holding the install record (`extensions.<name>.installed`,
+`.parts`) and the approvals (`extensions.<name>.grants`) of each Extension the
+organization installed. Only the server's install, approve and revoke routes
+write it, each authorized as an organization owner or operator; it is the owner
+layer the runtime grant broker reads for that organization. The organization's
+`extensions` configuration fragment stays the administrator ceiling over it.
+(Operator decision, 2026-11-27.)
+
+The install record also names each UI plugin it installed by its
+`ah-plugin.json` id (`extensions.<name>.installed.ui-plugins`, id → part id).
+That is the **link** from a plugin the plugin host runs to its installed
+Extension, its part and its publisher: a plugin whose id no installed
+Extension of the organization names has no link, and nothing it asks for is
+granted ([Intents](Intents.md) § Capabilities, "Whose grant"). The plugin host
+runs one plugin per id, so an install whose UI plugin's id another installed
+Extension already uses is refused.
+
+_Known limit (manager, 2026-11-27):_ on hosted PostgreSQL the owner grants
+record's table takes the forced tenant floor with no serving authority, like
+the other tables only a single-tenant server uses, because installing an
+Extension on a multi-tenant server is not offered yet. Until it is, a hosted
+organization has no owner layer, so none of its hosted plugins holds a grant
+(issues/2026-11-27-hosted-postgresql-serves-no-extension-owner-grants-record.org).
+
+✓ _Approved 2026-11-28 by operator (relayed by fm-mgr) (2026-11-16, revised
+2026-11-24):_ the capability
 a connector's tool entry names (`ledger.read`, `cms.publish.public`,
 `contracts.send`) is not a
 part capability. A part capability is what the part may reach. A connector
 capability names the effect of one call and who may decide it, and comes from a
 closed registry the manifest cannot extend
 ([Department-SaaS-Connectors.md → Capabilities and Grant Bundles for Connector Tool Calls](Department-SaaS-Connectors.md#capabilities-and-grant-bundles-for-connector-tool-calls)).
+A tool entry or rule names a top-level capability of that registry: a family
+capability for a read or local call, a write's named capability for a write.
+The server derives the connector and tool capabilities beneath it from the
+installed connector's name and tool names, so installing a connector adds
+those names but no family, class or bundle (revised 2026-11-27 to the
+operator's answer of that day, relayed by fm-mgr, and on 2026-11-28 to cover
+writes as well;
+[Capability sets](Department-SaaS-Connectors.md#capability-sets-families-connectors-and-tools)).
 The two are granted separately: a part capability at install, a connector
 capability to an org role or a session.
 
@@ -588,6 +647,13 @@ Constructing an authority does not authenticate an approver or verify a signed
 manifest. Typed part adapters, trusted configuration writes, persisted approval
 provenance, launch projection, and broker enforcement remain EX18 integration
 work; the compatibility `privileged` flag is not an input to this resolver.
+
+A gated executor (a connector that ships route, command or tool maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors))
+requests, besides the names above, `gate.operations`, whose scope is the
+canonical set of operations, tiers and capabilities its maps reach, so that a
+route moved to a more permissive tier changes the envelope that update
+authorization compares. _(Approved 2026-12-01 by ZK (drop-in package).)_
 
 ### Per-plugin update authorization
 
@@ -1159,12 +1225,12 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
-| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex                            |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | -------------------------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | `.cursor/skills/…` | (unverified)              | `.agents/skills/<name>/SKILL.md` |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml`                    |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —                                |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain                     |
 
 **Claude Code's MCP servers are not written into the workspace.** A local or
 REST launch of Claude Code delivers an Extension's MCP servers through the
@@ -1180,10 +1246,40 @@ this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
 chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
 native MCP file only for `McpDelivery::NativeFile`.
 
+Beyond the four columns above (facets re-checked against the configuration
+survey of 2026-12-04, `docs/research/Agent-Configuration-Survey-2026-12/`, in
+Shared Agent Configuration milestone SAC-M0): Gemini CLI, Copilot CLI and Amp
+take skills at `.agents/skills/<name>/SKILL.md`, the location each of them
+reads at both the project and the user scope, so the same path is right for a
+workspace root and for a delivery home. Gemini CLI's MCP servers reach it
+through its launcher's `settings.json` `mcpServers`, Amp's through
+`amp --mcp-config` and Muse's through `muse -c mcpServers.<name>=…`. Goose,
+Muse, OpenCode, Qwen Code, Grok Build, ZCode, MiniMax Code and Antigravity can
+host skills, but Agent Harbor writes none for them yet, so their skill facet is
+_unverified_, as are the MCP facets of Copilot CLI (its launch flag is not in
+the current command reference), OpenCode, Qwen Code, Grok Build, ZCode and
+MiniMax Code. The authoritative records of skills and MCP servers are the
+`skills` and `mcp-servers` entries of the
+[Agent Capability Model's configuration facet](Agent-Capability-Model.md#configuration-facet)
+(`crates/ah-scenario-format/src/agent_question/config_facet_records.rs`),
+pinned to the survey by the test `sac_m0_capability_facets_match_survey`;
+the plugin facet stays in `AgentSoftware::extra_translation_capability` in
+`crates/ah-domain-types`.
+
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
-(`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
-that cannot host a piece yields an honest _unsupported_ result, surfaced
-to the user, never a silent no-op.
+(`extension_piece_support`: the configuration facet for skills and MCP
+servers, read at the version in `extra_translation_capability`, and the
+plugin facet) to decide feasibility; an agent that cannot host a piece yields
+an honest _unsupported_ result, surfaced to the user, never a silent no-op.
+
+The Shared Agent Configuration pieces (`[[commands]]`, `[[instructions]]`,
+`[[subagents]]`, `[[hooks]]`) are translated with the implicit `agent-config`
+Extension by `ah_agents::agent_config`, one module per concept, under the
+delivery rules and capability facets of
+[Shared Agent Configuration](Shared-Agent-Configuration/README.md#delivery-where-translated-artifacts-go);
+each launch reports them in its launch report. Commands have emitters
+([Commands.md](Shared-Agent-Configuration/Commands.md)); the other three are
+reported `unsupported` until their milestones add them.
 
 ## Site packs (SITE-AREQ1–SITE-AREQ6)
 
@@ -1437,11 +1533,11 @@ written. An Extension with several packs needs each pack's approval; one
 request per pack.
 
 **Promotion to the organization's set.** The organization's set is the
-signed, versioned registry at `<workspace>/.ah/org/extras` that
-`ah extensions install --marketplace .ah/org/extras` already reads:
+signed, versioned registry at `<workspace>/.ah/org/extensions` that
+`ah extensions install --marketplace .ah/org/extensions` already reads:
 
 ```text
-.ah/org/extras/
+.ah/org/extensions/
 ├── publishers.toml                       # trust anchor (Registry)
 └── <extension>/
     ├── <version>/                        # one immutable artifact per version
@@ -1479,7 +1575,7 @@ history file held from the presence check to the history line, so two
 promotions of the same version racing each other write it once: the second
 finds the first one's artifact and adds no second record.
 
-`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extras/publish`
+`ah extensions site-pack promote <DIR>` (or `POST /api/v1/extensions/publish`
 with `orgInternal`, which routes a site-pack Extension here) writes the set
 only when a person holding `org.change` approved each pack's exact version for
 that set: an approval request of step kind `site_pack_promotion`, category
@@ -1502,7 +1598,7 @@ person who may admit a pack's code to run is the one who may admit it to the
 set; no new category is added.
 
 **Publication to the Marketplace.** `ah extensions site-pack publish <DIR>
---marketplace <REGISTRY>` (or `POST /api/v1/extras/publish` with
+--marketplace <REGISTRY>` (or `POST /api/v1/extensions/publish` with
 `marketplace`) sends an Extension outward only when both hold:
 
 1. each pack's exact version was **reviewed**: the set holds these bytes and
@@ -1542,7 +1638,7 @@ approval only adds the local decision; no second history line is written).
 
 **What the gates do not cover.** The gates are the paths Agent Harbor
 offers. `.ah/org/` is a directory in the organization's repository, so a
-commit that writes `.ah/org/extras` by hand, or an org sync pulling one, is an
+commit that writes `.ah/org/extensions` by hand, or an org sync pulling one, is an
 `org.change` edit governed by the review of that commit
 ([Organizational-Context → Gated org changes](Organizational-Context.md)),
 not by these approval requests; such a version has no line in
@@ -2126,6 +2222,17 @@ shared-IP class), or a guest that does its own **DoH/DoT** resolution can still
 reach an origin the allowlist did not intend. Tier 3 (SNI inspection in the
 netns) closes that gap and is the ultimate hardening step.
 
+For the hosts of a gated executor (a connector that ships route maps; see
+[Drop-In Gated Executors](Department-SaaS-Connectors.md#drop-in-gated-executors)),
+the resolver answers with the netns loopback address (and an empty answer for
+`AAAA` and `HTTPS` records), and an in-netns relay, which reads only the TLS
+server name, carries the connection to the session's broker. That path is the
+SNI-aware tier-3 hop for those hosts alone, and it applies to a session that has
+a gate listener (not a `third_party_no_store` session); for those hosts the
+broker does terminate TLS, so "no TLS MITM is required" above holds for every
+other host. The allowed-IP set gains no address for them. _(Agent-proposed within the operator's
+ruling of 2026-12-01 (DI2), approved with the drop-in package.)_
+
 ## Cross-References
 
 - [2026-09-25-Extensions.milestones.org](../milestones/2026-09-25-Extensions.milestones.org) — the implementation plan (EX0–EX17; the EX10–EX17 corrective series renders this unified model).
@@ -2137,6 +2244,88 @@ netns) closes that gap and is the ultimate hardening step.
 - [Agent-Capability-Model.md](Agent-Capability-Model.md) — consumed for per-agent feasibility.
 - [Organizational-Context.md](Organizational-Context.md) — `publication.approve` gate.
 - [Inbound-Agent-Policies.md](Inbound-Agent-Policies.md) — sandbox posture for third-party Extensions.
+
+## Planned Changes: Setup Prompts and Voice Apps
+
+☐ Planned. Approved 2026-11-27 by Zahary Karadjov (voice-apps question 2, D1 and D7 (a):
+`[setup]` is general to every Extension; relayed by voice-mgr). The conditions in
+[Conditions from the approval and site-pack lanes](#conditions-from-the-approval-and-site-pack-lanes)
+were set by the owner of those lanes, ah-acq-gaps-mgr, on 2026-11-27.
+
+### `[setup]`: adapting an Extension after installation
+
+Some Extensions install deterministically; others must be adapted to the fleet they are enabled
+on. An Extension may declare an optional `[setup]` table:
+
+```toml
+[setup]
+prompt = "setup/setup.md"               # a file reference, like `readme`
+execution_profile = "extension-setup"   # a built-in, narrow profile, narrowed further by the install grant
+```
+
+**A setup prompt is not an install hook.** Installation is unchanged: nothing runs at install
+time ([Type-aware plugin management](#type-aware-plugin-management)). Enabling an Extension that
+declares `[setup]` offers **Run setup**. Setup is an ordinary session, a **setup session**, which
+the user starts after installation:
+
+1. **Plan.** The agent reads the setup prompt and the relevant state (read-only) and writes a
+   **setup plan**: every change it will make, as a typed operation (configuration keys with their
+   scope and value, bindings, execution profiles to create, credential references to request,
+   files in the Extension's own state directory).
+2. **Approval.** The plan is an approval request on the
+   [request substrate (APR-AREQ2)](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved). Nothing has changed before it is decided.
+3. **Execute.** The agent applies exactly the approved operations. Each is recorded with the
+   Extension, with its before-value, under the owner key of
+   [Owned-resource reconciliation](#owned-resource-reconciliation) (part kind `setup`).
+4. **Check.** The agent runs the Extension's declared self-test, if any, and reports.
+
+An Extension without `[setup]`, or with a trivial one, is ready once its options are set.
+
+**What a setup session may change:** the configuration keys, bindings, execution profiles and
+state-directory files its approved plan lists. Profiles it creates are named
+`ext:<extension>/<id>` and are always narrower than the install grant. **It may not:** grant
+itself capabilities, credentials or network beyond the install grant; change inbound or voice
+authority policies; enroll voices or touch biometric profiles; install anything on a device; or
+touch another Extension's resources. The `extension-setup` profile has no repositories unless the
+plan names read-only ones, reaches only the model provider and the hosts the install grant lists,
+has no `sudo`, and is capped in budget and runtime.
+
+**Uninstall and rollback.** Removal, the disabled state and an update that drops `[setup]` retire
+the setup's resources through the owned-resource path: each operation is reverted in reverse
+order, restoring each before-value that has not changed since, and a changed one is listed for
+the user instead of being overwritten. Re-running setup replaces the previous plan's resources
+through a new approved plan. The setup session's record (the plan, its decision, each operation
+with its before- and after-values, the self-test result) is kept like any session's.
+
+#### Conditions from the approval and site-pack lanes
+
+A setup session holds to these, whatever its plan says:
+
+1. **The plan's approval is a person's decision on the request substrate**
+   ([APR-AREQ2](Interactive-Login-Requests.md#apr-areq2-one-request-substrate-for-logins-purchases-and-approvals-statusapproved)), made with the per-request confirmation of
+   [APR-AREQ6](Interactive-Login-Requests.md#apr-areq6-only-the-person-can-decide-a-request-or-drive-its-surface-even-on-the-agents-own-host-statusapproved) (the OS prompt locally, a passkey on a hosted server). The setup agent never
+   decides it.
+2. **A setup session never changes the capability policy, grants, presets or the organization
+   cap.** These are reserved decisions under [APR-AREQ10](Interactive-Login-Requests.md#apr-areq10-only-a-person-changes-the-policy-every-change-is-audited-and-held-steps-follow-the-policy-in-force-statusapproved), needing `org.change` and a
+   person, so they are never among a setup plan's typed operations.
+3. **A setup step that is a capability** (a message, a connector write, a payment) **resolves under
+   the workspace policy like any other session's step** ([APR-AREQ7](Interactive-Login-Requests.md#apr-areq7-every-capability-has-an-effect-set-by-the-workspace-admin-statusapproved) to
+   [APR-AREQ9](Interactive-Login-Requests.md#apr-areq9-how-the-policy-composes-with-the-other-layers-and-what-it-records-statusapproved)). There is no setup-specific bypass.
+4. **Setup never approves, promotes or publishes a site-pack version.** Those are a person's
+   decisions ([SITE-AREQ2](#site-areq2-global-sites-ship-bundled-regional-sites-come-from-the-marketplace-agent-written-packs-can-be-promoted-statusapproved), [SITE-AREQ3](#site-areq3-pack-code-is-trusted-code-so-only-signed-or-person-reviewed-packs-run-in-a-credentialed-browser-statusapproved)).
+5. **A setup that writes browser `siteModes`** for an Extension's site pack follows
+   [SITE-AREQ4](#site-areq4-a-pack-carries-its-sites-terms-posture-which-sets-the-default-mode-statusapproved) and [Bundled packs (SP4)](#bundled-packs-sp4): one rule per uncovered
+   domain, an existing operator rule never touched, and the pack recorded as the rule's source.
+
+### `[[voice_apps]]`
+
+A voice app ([Voice Apps](Voice-Apps.md)) is an Extension part, `[[voice_apps]]`, with the fields
+of [Voice Apps → Packaging as Extensions](Voice-Apps.md#packaging-as-extensions). It joins the
+closed part-type discriminator with its own validator, install handler and runtime handler. It is
+not code-bearing: its files are prompts, rules and schemas, and its tools come through the
+Extension's ordinary parts, whose grants are shown and approved as today. Its triggers are
+bindings of the voice trigger source ([Trigger Bindings](Trigger-Bindings.md#source-adapters)).
+An Extension with a voice app carries the `voice-app` category ([Categories](#categories)).
 
 ## Planned Changes: Trigger and Action Adapters
 
@@ -2221,9 +2410,10 @@ cache_lifetime = "long"               # long | short; optional, default long
 
 ✓ `categories` is a list of presentation labels. The registered categories are
 `practice`, `workspace-template`
-([Workspace Templates](Workspace-Templates.md)), `saas-connector` and
+([Workspace Templates](Workspace-Templates.md)), `saas-connector`,
 `department-preset`
-([Department SaaS Connectors](Department-SaaS-Connectors.md)). The WebUI and TUI
+([Department SaaS Connectors](Department-SaaS-Connectors.md)) and, planned,
+`voice-app` ([`[[voice_apps]]`](#voice_apps)). The WebUI and TUI
 list `practice` Extensions in their Practices view and the CLI filters with
 `ah extensions list --category <c>`. A category grants no authority and changes
 no enablement rule, with one launch-time exception: naming a `saas-connector` or

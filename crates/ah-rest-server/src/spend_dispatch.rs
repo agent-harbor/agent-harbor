@@ -25,13 +25,14 @@
 //!
 //! **Admission is serialized per organization.** Two dispatches into
 //! different campaigns of one organization race on the caps they share, so
-//! every hierarchical admission takes the organization's lock
-//! ([`spend_lock`]) and the caller holds it until the session it admits
-//! exists. Like the task lock it is in-process; two daemons serving one
-//! organization can each over-admit by one reservation.
+//! every hierarchical admission takes the organization's admission lock
+//! ([`crate::spend_admission::AdmissionLocks`]), after the task's when it
+//! admits into a task, and the caller holds it until the session it admits
+//! exists. On PostgreSQL the lock is the database's, so admissions made by
+//! different server processes are serialized too.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::Arc;
 
 use ah_config_types::org::OrgRole;
 use ah_config_types::spend::{SpendCeilings, SpendPolicyConfig, WindowCeiling};
@@ -45,7 +46,6 @@ use ah_local_db::{SpendTurnScopes, TaskId, TaskStore, TenantContext};
 use ah_org_context::spend_policy::{Resolved, SpendLayer, SpendLayerPolicy, resolve_spend_policy};
 use ah_rest_api_contract::{BudgetUnit, FilterQuery, Session, SessionEvent};
 use ah_spend_gate::{BudgetWarning, SpendGate, scope_name};
-use tokio::sync::Mutex as AsyncMutex;
 
 use crate::budget::{self, BudgetRefusal, BudgetSnapshot};
 use crate::error::{ServerError, ServerResult};
@@ -252,23 +252,6 @@ async fn department_keys(
         .map_err(|error| ServerError::Internal(format!("reading task departments: {error}")))
 }
 
-/// The organization's spend-admission lock (module docs).
-pub(crate) async fn spend_lock(org_id: &str) -> ServerResult<tokio::sync::OwnedMutexGuard<()>> {
-    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-    let lock = {
-        let mut registry = LOCKS
-            .get_or_init(|| StdMutex::new(HashMap::new()))
-            .lock()
-            .map_err(|_| ServerError::Internal("spend lock registry poisoned".to_string()))?;
-        Arc::clone(
-            registry
-                .entry(org_id.to_string())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
-    };
-    Ok(lock.lock_owned().await)
-}
-
 // ---------------------------------------------------------------------------
 // Caps
 
@@ -282,6 +265,15 @@ pub(crate) struct ScopeCaps {
     /// [`ScopeCaps::branch_limits`].
     branch: BranchCaps,
     pub(crate) policy: SpendEnforcerPolicy,
+    /// `[spend] paused_process_retire_after_secs` as the layers resolve it:
+    /// the grace before the idle agent process of a session paused by budget
+    /// is retired (`crate::budget_pause::retire_paused_processes`).
+    pub(crate) paused_process_retire_after_secs: u64,
+    /// `[spend] breaker_escalation_after_secs` as the layers resolve it: how
+    /// long a trip page of a workspace breaker waits for an acknowledgement
+    /// before the next reachable person of the chain is paged
+    /// (`crate::workspace_breaker_escalation::escalate_unacknowledged_pages`).
+    pub(crate) breaker_escalation_after_secs: u64,
 }
 
 /// The `per_branch` caps of each scope, with the thresholds they run under.
@@ -588,10 +580,22 @@ pub(crate) async fn scope_caps(
             .unwrap_or_default(),
         subscription_window_max_percent: None,
     };
+    let paused_process_retire_after_secs =
+        resolved.numeric.get("paused_process_retire_after_secs").map_or(
+            ah_org_context::spend_policy::DEFAULT_PAUSED_PROCESS_RETIRE_AFTER_SECS,
+            |resolved| resolved.value,
+        );
+    let breaker_escalation_after_secs =
+        resolved.numeric.get("breaker_escalation_after_secs").map_or(
+            ah_org_context::spend_policy::DEFAULT_BREAKER_ESCALATION_AFTER_SECS,
+            |resolved| resolved.value,
+        );
     Ok(ScopeCaps {
         limits,
         branch,
         policy,
+        paused_process_retire_after_secs,
+        breaker_escalation_after_secs,
     })
 }
 
@@ -1008,8 +1012,9 @@ impl<'a> DispatchRequest<'a> {
 /// breaker refuses whatever the hierarchy would say.
 ///
 /// `Err(BudgetExhausted)` when it does not fit. The caller holds the
-/// organization's [`spend_lock`] across this check and the creation of what
-/// it admits, so two racing dispatches see each other's reservation.
+/// organization's admission lock ([`crate::spend_admission::AdmissionLocks`])
+/// across this check and the creation of what it admits, so two racing
+/// dispatches, in one server process or in two, see each other's reservation.
 pub(crate) async fn admit_dispatch(
     state: &AppState,
     target: &DispatchTarget,
@@ -1202,7 +1207,11 @@ impl ManagerTurnAdmitter {
     pub(crate) async fn admit_turn(&self) -> ServerResult<Option<BudgetWarning>> {
         let target = session_target(&self.state, &self.session).await?;
         let tenant_ctx = session_tenant(&self.session)?;
-        let _lock = spend_lock(&target.org_id).await?;
+        // The organization's lock only: a Manager turn records no
+        // sub-session, and it never holds the organization's lock while
+        // waiting for a task's (`crate::spend_admission`).
+        let _locks =
+            crate::spend_admission::AdmissionLocks::take(&self.state, &target.org_id, None).await?;
         let read = read_scope(&self.state, &tenant_ctx, &target, &[]).await?;
         let request = DispatchRequest {
             role: MANAGER_ROLE,

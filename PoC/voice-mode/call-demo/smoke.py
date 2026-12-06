@@ -204,9 +204,20 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
                 speech.put_nowait(done)
                 sent_all[question] = done
                 await done.wait()
+                # The talker can answer from the audio before the STT's transcript of
+                # the question arrives (the prepared-opening measurement, 2026-11-29):
+                # a reply, and the listening state after it, that come first are this turn's.
+                early = {}
+
+                def user_or_early(e, early=early):
+                    if e["type"] == "transcript" and e["role"] == "assistant" and e.get("kind") == "reply":
+                        early.setdefault("reply", e)
+                    elif e == {"type": "state", "state": "listening"} and "reply" in early:
+                        early["heard"] = True
+                    return (e["type"] == "transcript" and e["role"] == "user") or e["type"] == "ended"
+
                 try:
-                    user = await wait_for(lambda e: (e["type"] == "transcript" and e["role"] == "user")
-                                          or e["type"] == "ended", turn_timeout)
+                    user = await wait_for(user_or_early, turn_timeout)
                     turn["user"] = user.get("text", "")
                     if report["ended"]:
                         break
@@ -216,14 +227,16 @@ async def run_call(url, *, talker, fixtures, turn_timeout=60.0, end_timeout=30.0
                         await wait_for(lambda e: e["type"] == "ended" or (not last and e["type"] == "item"
                                                                           and e["n"] == k + 2), turn_timeout)
                         continue
-                    reply = await wait_for(lambda e: (e["type"] == "transcript" and e["role"] == "assistant"
-                                                      and e.get("kind") == "reply") or e["type"] == "ended",
-                                           turn_timeout)
+                    reply = early.get("reply") or await wait_for(
+                        lambda e: (e["type"] == "transcript" and e["role"] == "assistant"
+                                   and e.get("kind") == "reply") or e["type"] == "ended", turn_timeout)
                     turn["reply"] = reply.get("text", "")
                 except TimeoutError:
                     report["errors"].append(f"turn {question!r}: timed out")
                 if report["ended"]:
                     break
+                if early.get("heard"):
+                    continue  # the early reply has already been heard
                 # Listen (silence keeps flowing) until the reply has been heard.
                 try:
                     await wait_for(lambda e: e == {"type": "state", "state": "listening"} or e["type"] == "ended",
@@ -281,7 +294,8 @@ def check(report) -> list[str]:
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--server", default="ws://127.0.0.1:8790/call-demo/ws")
-    ap.add_argument("--talker", choices=["minicpm", "cascade"], required=True)
+    ap.add_argument("--talker", required=True, help="a talker id the server offers (minicpm, cascade, or one of "
+                                                    "its --talkers file's, e.g. cascade-bg-piper)")
     ap.add_argument("--wav-dir", help="q1.wav, q2.wav, ... instead of say -o")
     ap.add_argument("--out", help="write the report (JSON) here")
     ap.add_argument("--answer-after", type=float, default=3.0, metavar="SECS",

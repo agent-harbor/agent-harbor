@@ -511,6 +511,350 @@ so no adapter invents its own:
    incomplete installation (a loaded runtime root and no activation store, or an
    activation store with no usable runtime) launches nothing.
 
+### 3.2 The daemon launches supervised sessions
+
+_Operator decision 2026-11-25._ The operator's words: "It is fine if we rely on
+the auto-daemonization a bit more and make the CLI front-ends thinner, just
+telling the daemon what sessions should be spawned. This would allow the daemon
+to manage the runner and do everything necessary." They are authoritative
+requirements:
+
+1. **The front-end asks; it does not launch.** A CLI front-end (`ah <agent>`,
+   `ah agent start`, `ah task`, `ah ask` and every other launch surface of
+   milestone M4) does not commit the launch obligation and does not start the
+   runner. It asks the daemon to launch the session, reaching or starting the
+   daemon through the existing auto-daemonization
+   ([Auto-Daemonization.md § Discovery sequence](Auto-Daemonization.md#discovery-sequence-cli-side)
+   and § On-demand spawn).
+2. **The daemon commits before it spawns.** The daemon commits the launch
+   obligation and capsule before the spawn, in the order of §3.1 rule 4: the
+   launch adapter of rule 4 runs in the daemon.
+3. **The daemon spawns and owns the runner.** The daemon starts the session's
+   runner in the parenting model of
+   [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+   (a transient unit of the user manager where there is one, the daemon's
+   double fork otherwise), so the runner still outlives the daemon, and the
+   daemon manages it from then on.
+4. **The daemon answers once the agent is live.** The daemon replies to the
+   launch request once the agent has a verified process identity (§3.1
+   rule 5).
+
+_Operator decision 2026-11-26._ The request, its callers, its reply and the
+older-daemon behaviour are decided (approved as written):
+
+5. **The request.** The launch is a new request of the daemon's control RPC,
+   `LaunchSupervisedSession`, carrying a `control_command_id` and a
+   `payload_hash`
+   ([Daemon-Hot-Upgrades.md § Control RPC](Daemon-Hot-Upgrades.md#control-rpc)).
+6. **The callers.** Any process of the user may call it, and so may a
+   sub-session's agent, under its parent's authority.
+7. **The reply.** The reply carries the session id and an attachable handle.
+8. **An older daemon.** An older daemon that cannot serve the request is
+   replaced through auto-daemonization. When that is impossible, the CLI
+   refuses the supervised launch; it never falls back to an unsupervised one.
+
+How these are built (_amendment, M4 P3b, 2026-11-26_):
+
+- **Request and reply.** `control_command_id` is the caller's identity of one
+  launch, the same across its retries (1 to 128 ASCII letters, digits, `-`,
+  `_`, `.`, `:`); `payload_hash` is `sha256:<hex>` of the request body, a
+  JSON `SupervisedLaunchRequest` whose `task` is the body
+  `POST /api/v1/tasks` takes, run on this host. The reply's result is a
+  `SupervisedLaunchReply` (task id, session id, execution epoch, the parent
+  session for a sub-session, and the handle: the session id, the `ah`
+  arguments `session attach --launched <id>` and the REST path of its event
+  stream) or a `SupervisedLaunchRefusal` with a code: `invalid-request`,
+  `unauthorized`, `payload-mismatch`, `refused` and `unconfigured` started
+  nothing; `ambiguous` means the launch fence was consumed without a
+  verified identity, so the caller must not launch again and reconciliation
+  decides (rule 4 of §3.1); `identity-unverifiable` is the answer where no
+  identity can be verified (below). Types:
+  `crates/ah-core/src/supervised_launch_wire.rs`.
+- **The daemon's side.** The task is created in process through the body of
+  `POST /api/v1/tasks`, with `supervised-launch:<control_command_id>` as its
+  idempotency key, and its session is started by the task executor's managed
+  launch (`crates/ah-rest-server/src/executor/managed_launch.rs`), which
+  already commits before it spawns and publishes the verified identity. The
+  daemon answers once the obligation is `live` with an identity
+  (`crates/ah-rest-server/src/supervised_launch.rs`). _Amendment (M4 P3b
+  review, 2026-11-26):_ the request must name exactly one agent launched
+  once, because the reply names one session; a fan-out is refused
+  (`invalid-request`) before the task is created, where it was answered
+  for its first session after all of them had started. Where there is a
+  user manager the runner is a transient unit of its own, as rule 3 asks
+  (built in M4, 2026-12-03, as
+  [Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)
+  describes); without one it is the daemon's child, in the daemon's unit (the
+  shape §5 "Implementation" describes for a daemon-forked runner).
+- **Idempotency.** While the daemon runs, a request under a known
+  `control_command_id` with the same hash gets the first request's answer (a
+  retry during the launch waits for it), and one with another hash is
+  refused unexecuted (`crates/ah-server/src/supervised_launch.rs`). Across a
+  daemon restart the idempotency key returns the task the first attempt
+  created, and the reply waits for its obligation; nothing is launched twice.
+- **Callers.** A peer the kernel attests outside every sandbox launches under
+  the user's authority; the control socket is owner-only, so only the user's
+  processes reach it. A peer inside a sandbox may launch only a sub-session:
+  it names its parent (`parentSessionId`), and the daemon accepts it only
+  when that session's live runner (its obligation's identity: PID, start
+  time, this boot) is an ancestor of the peer in `/proc`
+  (`crates/ah-session-supervision/src/launch_authority.rs`). Naming a
+  session is not authority (§7.2). The sub-session takes the parent's
+  organization, sandbox, tool allow-list and model provider, and may set no
+  field that widens authority (SS-13: any change counts as a widening).
+  _Amendment (M4 P3b review, 2026-11-26):_ the fields a sub-session may set
+  are an allow-list, not a list of refused ones, so a field added to the
+  task contract later is refused until it is judged safe here: `prompt`,
+  `agents` (exactly one agent, launched once, with no launch command,
+  settings or tier of its own), `output`, `parentSessionId`, `repo` (only
+  mode `none`: it fetches nothing), `runtime` (only the parent's),
+  `workspace_path` (only the parent's workspace, compared after resolving
+  links, and replaced by it) and `working_copy_mode`; any value of any other
+  field is refused. A parent that records no sandbox cannot be inherited
+  from, so a sandboxed caller under it is refused. The review found that
+  the earlier list of fourteen refused fields let a sandboxed agent name
+  another workspace, an agent launch command, context files the daemon would
+  read, webhooks and delivery, and dropped the parent's tool allow-list.
+  This is not yet the parent's admitted execution contract narrowed for a
+  child ([Execution-Profiles.md](Execution-Profiles.md) § "Admission"), which
+  the SDK's sub-session spawn uses: fields the session record does not keep
+  (secret shielding, sudo) fall to the daemon's defaults rather than the
+  parent's. A peer whose sandbox state cannot be attested is refused.
+- **An older daemon** cannot decode the request and closes the connection.
+  The CLI reaches the daemon with the launcher's strict auto-daemonization
+  recipe, which already replaces a daemon of another build it may replace;
+  a daemon that still cannot serve the request (one the client may not
+  replace, [Live-Upgrades.md § Daemon replacement](Live-Upgrades.md)) makes
+  the CLI refuse the supervised launch with a message saying nothing was
+  started.
+- **The CLI.** `ah <agent> --supervised`, or the configuration key
+  `supervision.launch` ([Configuration.md § `[supervision]`](Configuration.md#supervision-section)),
+  routes a direct launch through this request and then becomes its viewer
+  (`--detach` prints the session id instead). Options the request cannot
+  carry yet (arguments after `--`, `--server`, `--executor`, `--account`,
+  `--working-copy auto`) are refused, never dropped. Without it, a direct
+  launch is unchanged and stays unmanaged. The agent command a runner
+  records is never routed again. _Amendment (M4 P3b review, 2026-11-26):_
+  the request carries `--model`, `--cwd`, `--working-copy`, `--no-sandbox`
+  and the prompt; every other launcher option is compared with its default
+  and refused when set, so none is dropped (a dropped `--allowed-tools`,
+  `--read-only-workspace` or `--secret-shield` would launch the agent with
+  more authority than asked). The launcher's sandbox default is kept: the
+  task asks for a sandbox unless `--no-sandbox` is given, as a direct launch
+  sandboxes its agent by default and the daemon's task does only when asked.
+  A configuration that cannot be loaded refuses the launch rather than
+  reading `supervision.launch` as unset. A connection closed without an
+  answer is retried once under the same `control_command_id` (a daemon
+  replaced or crashed mid-launch closes it as an older daemon does); only a
+  second such answer refuses the launch as one the running daemon cannot
+  serve, and any other failure of the retry is reported as an unknown
+  outcome, not as nothing started. A refusal code the CLI does not know is
+  treated as `ambiguous`: only the codes listed above as starting nothing
+  may be reported so. _Amendment (M4, 2026-12-03):_ a setting the launch
+  resolves from its environment and configuration as well as from a flag is
+  not dropped silently either, since the daemon's task sees neither. A grant
+  to the Manager from `AH_AUTO_ANSWER` or `[manager] auto-answer` refuses the launch
+  before anything starts, as `--auto-answer` does (the review found it was
+  dropped, so the session ran without the question automation the launch
+  resolved). A priority from `AH_PRIORITY` or `[inbox] default-priority` is
+  reported by the warning every launch that cannot store its priority prints
+  ([Inbox-Prioritization.md](Inbox-Prioritization.md) § Session Priority),
+  and the session is created at the default level (pending the operator's
+  review). _Clarification (Sandbox Profiles SBP-M3, 2026-12-05):_ the
+  launch's sandbox is the one it resolves from its flags, `AH_SANDBOX_PROFILE`
+  and the `AH_SANDBOX_*` overrides, and its configuration's `sandbox.profile`
+  and `[sandbox]` keys, since a profile selected by the configuration or the
+  environment applies ([CLI/sandbox.md § Sandbox Profile Selection and Shared Flags](CLI/sandbox.md#sandbox-profile-selection-and-shared-flags)).
+  The daemon's task sees neither, and its REST `sandbox` honours only
+  nothing (the agent's command resolves `local`) and
+  `profile = "disabled"` ([REST-Service/API.md](REST-Service/API.md),
+  `sandbox`), so the CLI carries what the task can express and refuses the
+  rest: a launch that resolved `disabled` (from `--no-sandbox`, a native
+  bypass flag, `AH_SANDBOX_PROFILE` or `sandbox.profile`) asks for
+  `sandbox.profile = "disabled"`; one whose spec is exactly the built-in
+  `local` with nothing changing it asks for a sandbox with no settings; any
+  other spec (another profile, or `local` changed by a `[sandbox]` key or an
+  `AH_SANDBOX_*` variable) is refused before anything starts, naming the
+  profile and whether it came from the environment or the configuration.
+  The agent is never run under another sandbox than the launch resolved.
+  Before this a supervised launch sent no `sandbox` for `--no-sandbox`
+  (which the daemon then ran under `local`) and a plain sandbox for every
+  other resolution, dropping a configured or environment profile. Closing
+  the viewer's terminal ends only the viewer: the runner,
+  its agent and the `live` obligation keep running, and `ah session attach`
+  reattaches to the same execution
+  ([Live-Upgrades.md](Live-Upgrades.md) OD-1). As built, the daemon runs the
+  request's task single-turn and without a terminal: a session created from
+  a task keeps no output configuration, so its agent is launched
+  non-interactive (Claude with `--print`) and no keystroke a viewer sends
+  reaches it. Whether a supervised direct launch is to be an interactive
+  terminal session, and how the request then carries that, is an open
+  question for the operator (milestone M4, deliverable 2).
+
+_Manager decision 2026-11-26, not yet seen by the operator._ **Where no
+identity can be verified** (macOS and Windows until M4m and M4w, §3.1 rule
+5), there is no supervised launch yet: the CLI refuses `--supervised` there
+and the daemon answers `identity-unverifiable`, launching nothing; launches
+without it are unchanged. What a supervised launch answers on those platforms
+is an open question for M4m and M4w.
+
+### 3.3 Runner heartbeats and lifecycle reports
+
+_Operator decision 2026-11-25._ These are authoritative requirements. The
+implementation details after them were approved by the operator on
+2026-11-26, with the configuration-key condition: every user-facing knob is a
+configuration key declared as [Configuration.md](Configuration.md) requires
+(its scope, its flag form, its inventory entry, a test), and no ad-hoc
+environment variable configures a runner.
+
+1. **Heartbeat.** A runner sends a heartbeat every 5 seconds. It carries the
+   runner's execution epoch and the state of its containment: the session
+   cgroup, whether it is populated, and its `memory.events` OOM counters
+   (`oom_kill`, `oom_group_kill`) as last read.
+2. **Staleness.** A runner is stale after 3 missed heartbeats, 15 seconds after
+   the last one the daemon stored. 15 seconds is inside the salvage window
+   ([Daemon-Hot-Upgrades.md § Phase 4b](Daemon-Hot-Upgrades.md#phase-4b-instance-lease-re-adoption-remote--cloud-executors):
+   at least the 120-second `reattach_window`). Read with SS-6 and §4 (this
+   reading is an amendment, M4 P3, 2026-11-25), staleness alone never proves
+   the runner gone: a stale runner is one that may still reconnect during
+   salvage (§4 step 3), not one the supervisor may replace.
+3. **Storage.** The daemon stores the latest heartbeat in one column of the
+   obligation (`session_obligations.latest_heartbeat_json`, SQLite and
+   PostgreSQL), and its arrival time in the existing `latest_heartbeat_at`.
+4. **The end record.** The runner's end record (the classified end of its
+   execution, §5 "Implementation") travels to the daemon through the runner's
+   in-memory replay buffer as a never-published carrier frame of sequence
+   number 0, as the usage-timing carrier does
+   ([Daemon-Hot-Upgrades.md § Daemon Recording Aggregator](Daemon-Hot-Upgrades.md#daemon-recording-aggregator)).
+   A daemon that predates it ignores it.
+5. **Disk spool.** A runner may also spool its reports to disk, in its runtime
+   directory. The spool is optional and off by default, configurable, capped
+   in size, and cleaned up.
+
+The details below were settled in implementing these requirements (M4 P3,
+2026-11-25); they were amendments, and are now approved by the operator
+(2026-11-26, with the configuration-key condition above):
+
+- **One report type.** A heartbeat and the end record are both a _runner
+  report_ (`RunnerReport`, `crates/ah-domain-types/src/session_supervision/runner_report.rs`):
+  its `kind` is `heartbeat` or `ended`, and both carry the session, the epoch,
+  the runner's pid and host boot id, the time it was sent and the containment
+  state; an `ended` report also carries the end record. The column holds the
+  latest report, so after the end it holds the end record. A stored `ended`
+  report of an epoch is never replaced by a heartbeat of that epoch.
+- **Only the current epoch writes.** The daemon stores a report only for an
+  open obligation whose `execution_epoch` is the report's epoch. A report of
+  another epoch, of a session with no obligation, or of a terminal obligation
+  is not stored. The runner learns its epoch from its launch arguments
+  (`ah agent record --execution-epoch <n>`), which the daemon's launch (§3.2)
+  takes from the launch fence it consumed. The epoch is the execution's, not
+  the launch's: it is appended at the spawn and is not part of the capsule the
+  launch attested (§3.1 rule 4), whose command a relaunch under a later epoch
+  reuses. A runner that does not know its epoch (it was not launched through
+  §3.2) reports none, and its reports are not stored. _Amendment (M4 P3b,
+  2026-11-26): the environment variable is replaced by the argument, since
+  [Configuration.md](Configuration.md) provides no internal handshake
+  variables._ Storing a report
+  changes neither the obligation's `revision` nor its observed state: it is
+  evidence for reconciliation (§4), not a transition, and it must not make the
+  compare-and-swap of a concurrent claim fail.
+- **Only the runner reports.** The carrier travels on the runner's recorder
+  control connection, which the kernel attests outside every sandbox
+  ([Auto-Daemonization.md § The two-process model](Auto-Daemonization.md#the-two-process-model)).
+  The daemon ignores a report on an event-producer connection, which any
+  process may open in a session's name: a forged heartbeat would keep a dead
+  runner looking alive. A report outside its carrier (an event of its own, or
+  under a sequence number of its own) is dropped on any connection, never
+  stored, written, uploaded or served: it carries PIDs and a cgroup path,
+  which product events keep out. _Amendment (M4 P3 review, 2026-11-25)._
+- **Replay.** The runner keeps its latest report (an `ended` one is never
+  replaced by a heartbeat) and sends it again after every registration of its
+  control connection; storing the same report twice changes nothing.
+- **Settings.** The knobs are the host-scoped keys of
+  [Configuration.md § `[supervision]`](Configuration.md#supervision-section):
+  `supervision.report-spool` (default `false`),
+  `supervision.report-spool-max-bytes` (default 64 KiB),
+  `supervision.report-spool-dir` (default: beside the runner manifest),
+  `supervision.heartbeat-interval` (default 5 s),
+  `supervision.stale-after` (default three intervals, 15 s) and
+  `supervision.report-spool-retention` (default 7 days). The daemon reads
+  them from the host's own layers when it starts and passes the runner's
+  ones as its flags (`--report-spool`, `--report-spool-max-bytes`,
+  `--report-spool-dir`, `--heartbeat-interval`); a runner reads only its
+  flags. Rule 1's 5 seconds and rule 2's three missed heartbeats are the
+  defaults. Bounds keep rule 2 true: the interval is 1 to 30 s, and the stale
+  threshold at least two intervals and under 120 s, inside the salvage
+  window. A value out of bounds is logged and its default kept.
+  (`crates/ah-session-supervision/src/runner_settings.rs`.) _Amendment (M4
+  P3b, 2026-11-26), under the operator's configuration-key condition._
+- **Spool.** `supervision.report-spool` enables it, and
+  `supervision.report-spool-max-bytes` caps it. It is the file
+  `{session_id}.reports.jsonl` in `supervision.report-spool-dir`, or beside
+  the runner manifest (the id encoded as
+  in the manifest's own file name, so the file never leaves that directory),
+  created `0600`, one report per line, written through a temporary file
+  renamed into place. A report is appended when it is made; once a report is
+  written to a connection the spool is emptied, since the latest report
+  supersedes the ones before it. When an append would pass the cap the spool
+  keeps the newest reports that fit, an `ended` one first; a single report
+  larger than the cap is still kept, alone, so the cap never costs the latest
+  report. A runner that starts finds its session's spool and replays its
+  latest report first. A spool whose last report was delivered is gone when
+  the runner exits; one whose last report never reached a daemon stays, for
+  the session's next runner. _Amendments (M4 P3 review, 2026-11-25): the
+  encoded name, the single-report case and the undelivered spool._
+- **Spool cleanup.** _Manager decision 2026-11-26, not yet seen by the
+  operator._ Rehydration removes the spool of a session whose obligation is
+  terminal when the file holds no report or its latest report was delivered
+  (the stored report is that report, or the end record of its epoch). It
+  removes an undelivered spool only once the file is older than
+  `supervision.report-spool-retention` (default 7 days). A spool of an open
+  obligation, or of a session no obligation names, stays. Each spool it
+  considers is recorded (removed and why, kept and why, or a failed removal),
+  as the cgroup removals of §3.4 rule 4 are
+  (`ah_session_supervision::runner_reports::clean_spool_directory`). No
+  production rehydration path calls it yet, as for the cgroup removals.
+
+### 3.4 What a supervisor reads from a runner's containment after its memory is lost
+
+The fence of §4 step 6 and the cleanup of an ended execution follow these
+rules (_operator decisions 2026-11-25_; the limits after rule 4 are
+amendments):
+
+1. **A zombie is not gone.** A member of the execution that has exited and
+   not been reaped still counts as present; the confirmation that the tree is
+   gone waits for its reap. This can delay a replacement, never permit an
+   early one.
+2. **The process-group fallback may confirm a replacement.** Where no session
+   cgroup can be had, a confirmation from the root's process group and the
+   remembered members (tier `ProcessGroupOnly`) is accepted for a replacement.
+   That tier cannot see a member that double-forked out of the process group
+   between two observations (an escapee): such a process is outside what the
+   confirmation proves absent.
+3. **The fence says which tier proved absence.** A confirmation that the
+   execution is gone reports the tier that proved it: the session cgroup, or
+   the process group.
+4. **Rehydration removes the empty cgroups of ended executions.** When
+   rehydration (milestone M4, deliverable 7) classifies a recorded execution
+   as ended, it removes the empty runner and session cgroups of that
+   execution, and records each removal.
+
+The limits of rule 4, settled in implementing it (_amendment, M4 P3,
+2026-11-25_): an execution is ended when its root is gone and its session
+cgroup empty. The runner's cgroups are its empty leaf and its subtree
+(`ah-runner-<session>-<pid>`), removed only once the runner is gone too.
+Nothing that holds a process is removed: the kernel refuses to remove a
+populated cgroup, and rehydration also leaves a session cgroup alone while its
+runner still runs, since that runner removes it itself. A subtree that is a
+systemd unit (a runner started as its own transient unit) is not removed: its
+unit's stop removes it.
+
+_Manager decision 2026-11-26, not yet seen by the operator._ Removing the
+empty session cgroup inside a runner's own systemd unit is not touching the
+unit's cgroup: rehydration removes the session cgroup the runner created
+there (and the runner's empty leaf), and leaves the unit's own directory for
+the unit's stop. This is what the implementation does.
+
 ## 4. Reconciliation and exclusive recovery
 
 The daemon runs the supervisor before accepting new work at startup, then
@@ -562,19 +906,21 @@ STONITH rule defined by [Task & Branch Resource Management](Task-Resource-Manage
 
 The supervisor selects one action from durable and substrate evidence.
 
-| Evidence                                                           | Required action                                                                                        | Recovery input                                            |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Completion proof or authorized terminal action                     | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
-| Awaiting input or suspended                                        | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
-| Same current-epoch execution reconnects during salvage             | Validate and adopt it.                                                                                 | None                                                      |
-| Planned daemon upgrade with a surviving execution                  | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
-| Provider proves the same remote job or thread is active            | Reconnect or poll that identity.                                                                       | None                                                      |
-| Host boot identity changed and a local execution could not survive | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
-| Kernel, cgroup, Job Object, or provider evidence proves OOM        | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
-| Crash signal, panic evidence, or explicit abnormal process result  | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
-| Process vanished without stronger evidence                         | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
-| Planned maintenance checkpoint stopped the execution               | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
-| Liveness or request outcome is ambiguous                           | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| Evidence                                                                                       | Required action                                                                                        | Recovery input                                            |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------- |
+| Completion proof or authorized terminal action                                                 | Commit terminal state; confirm execution stopped when required; release only session-scoped resources. | None                                                      |
+| Awaiting input or suspended                                                                    | Keep the session dormant and addressable.                                                              | None until authorized input arrives                       |
+| Same current-epoch execution reconnects during salvage                                         | Validate and adopt it.                                                                                 | None                                                      |
+| Planned daemon upgrade with a surviving execution                                              | Adopt through the handoff/reconnect protocol.                                                          | None                                                      |
+| Provider proves the same remote job or thread is active                                        | Reconnect or poll that identity.                                                                       | None                                                      |
+| Host boot identity changed and a local execution could not survive                             | Fence the old record, restore, and resume.                                                             | System-restart instruction only if the strategy needs one |
+| Kernel, cgroup, Job Object, or provider evidence proves OOM                                    | Fence, apply resource/backoff policy, restore, and resume.                                             | OOM-specific instruction only if needed                   |
+| Crash signal, panic evidence, or explicit abnormal process result                              | Fence, restore, and resume.                                                                            | Crash-specific instruction only if needed                 |
+| Process vanished without stronger evidence                                                     | After salvage, treat as unexpected termination and recover.                                            | Generic unexpected-termination instruction only if needed |
+| Planned maintenance checkpoint stopped the execution                                           | Resume from the checkpoint after maintenance.                                                          | Maintenance instruction only if needed                    |
+| Liveness or request outcome is ambiguous                                                       | Preserve state, reconcile, fence, and confirm exclusivity before replacement.                          | None while ambiguous                                      |
+| An admitted in-place continuation operation fenced the source generation (§7.8)                | Recover nothing for the fenced generation; the operation launches its target or rolls back durably.    | None; the target consumes the operation's launch spec     |
+| A completion proof names a generation a transition superseded, or a fork child's parent (§7.8) | Refuse the proof and record it; it closes nothing.                                                     | None                                                      |
 
 Every "restore and resume" row above (crash, OOM, vanished process, host
 reboot, maintenance) resumes with the binaries
@@ -613,13 +959,116 @@ to the execution counts:
 
 A deliberate stop is decided by its stop record (SS-6), before any of these.
 
+**Transition and fork evidence.** Two evidence classes record the races of
+§7.8, so the supervisor and the terminal write judge them from the same typed
+record as every other row:
+
+- **Continuation source fenced** (`ContinuationSourceFenced`). An admitted
+  in-place continuation operation (§7.5) fenced the session's source
+  generation. Its execution ending, vanishing or being lost is not a
+  recovery incident: the operation owns the session until it commits its
+  target or rolls back durably (a cancellation after fencing, §7.8), and
+  the record names the operation and the fenced generation. It proves no
+  `RecoveryCause` and selects no instruction.
+- **Stale continuation proof** (`StaleContinuationProof`). A completion
+  proof, or a terminal end observed of an execution, names a generation that
+  an admitted transition superseded, or names the parent's identities for a
+  fork child (§7.6). It is refused and recorded with the generation or child
+  it was presented for; it never closes the transitioned generation or the
+  child, and it proves no `RecoveryCause`.
+
+A terminal proof committed before an operation's admission is not one of
+these classes: it is an ordinary completion proof, and the operation's
+admission is what it rejects (§7.8).
+
+**Persistence.** Every `RecoveryEvidence` the supervisor acts on is stored as
+its own durable, append-only record of the session (its class, epoch or
+generation, the identities it names and its source), before the action it
+selects is taken, whether or not that action has an instruction; a
+`RecoveryInstruction` refers to the record instead of carrying the only copy.
+A supervisor that lost its memory then reads the evidence behind a dormant,
+blocked, refused or fenced outcome as well as behind a resume.
+
+_Amendment (M3 closure, 2026-12-03), approved by the operator on 2026-12-05:
+the two classes above, their rows in the table, and the persistence rule._
+
 **Implementation.** The evidence classes and the classification are
 `RecoveryEvidence` and `classify_termination` in
 `crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`; the
-cgroup reader is `crates/ah-session-supervision/src/oom_evidence.rs`. No
-production path reads a session's cgroup, a kernel record, a service result or
-a Job Object notification yet, and production OOM evidence collection is not
-yet assigned to a milestone.
+cgroup reader is `crates/ah-session-supervision/src/oom_evidence.rs`. Collection
+is milestone M4's on Linux, M4w's for the Job Object and M4m's on macOS. On
+Linux, `crates/ah-session-supervision/src/session_oom.rs` takes the baseline of
+the session cgroup that the containment controller
+(`crates/ah-proc-contain/src/linux/session.rs`) creates, before the execution
+starts, reads it again when the execution ends or is lost, and, only when a
+counter moved, reads the kernel's `oom-kill:` record for that cgroup from
+`/dev/kmsg` or the system journal, where this user may read either. A session
+cgroup is not a systemd unit, so no service result applies to it. No path
+reads a Job Object notification yet.
+
+The runner of a recorded session creates the session cgroup
+(`crates/ah-tui/src/record/session_containment.rs`). It runs in a systemd unit
+with `Delegate=yes`: its own transient unit
+([Live-Upgrades.md § Who starts the runner](Live-Upgrades.md#who-starts-the-runner)),
+or the daemon's unit when the daemon forks it; the daemon's per-user unit
+(the CLI's registration, the NixOS and Home Manager modules) declares
+`Delegate=yes`, and the daemon moves itself into the unit's `daemon` leaf at
+startup. Delegation is read from the unit's manager, never assumed from
+ownership of the cgroup files. The runner makes its own subtree in the unit
+(the unit itself when the unit is the runner's), moves into its `runner`
+leaf, and creates the session cgroup beside the leaf with the memory
+controller. Before the agent starts, it confirms the session cgroup empty,
+takes the OOM baseline and writes both to its manifest. The agent's PTY child
+joins the session cgroup before it executes anything
+(`crates/ah-proc-contain/src/session_join.rs`) and starts nothing when the
+join fails. The runner then records the agent's PID and start time. When the
+agent ends, the runner collects the evidence against the baseline, classifies
+it, records the result in its manifest, kills what the session left in its
+cgroup and removes the cgroup once it is confirmed empty. It signals nothing
+for an agent it never saw in the session cgroup, whose recorded PID may by
+then name another process. Where no delegated
+unit exists (another platform, no systemd, a unit without `Delegate=yes`),
+the agent runs as before and the manifest says why. A runner that is lost
+leaves the baseline and the identity in its manifest, from which a
+supervisor collects the evidence. _Amendment (M4 P2, 2026-11-24), approved by the operator on 2026-11-25._
+
+From that record alone a supervisor that lost its memory tells the execution
+(§4 step 3, the containment part) and fences it (§4 step 6)
+(`crates/ah-session-supervision/src/recorded_execution.rs`, through the
+controller's `SessionContainer::reattach_cgroup` and `adopt_recorded_root`):
+
+- An execution recorded in another boot is gone, and nothing is signalled:
+  no process or cgroup survives a reboot, and whatever now holds its PID or
+  its cgroup path belongs to this boot.
+- The root is the process with the recorded PID and start time. A process
+  that holds the PID with another start time is not the root and is never
+  signalled; the root then counts as gone.
+- A root present under its identity outside the recorded session cgroup (it
+  never joined, or it moved out), and an execution whose `/proc` entry or
+  cgroup cannot be read, are not fenced and not confirmed gone: the boundary
+  the confirmation reads would not cover the tree, so replacement stays
+  blocked (§12.1).
+- The recorded cgroup path is read from a file, so before anything is read
+  or signalled through it, it must be under the cgroup v2 mount, normalized,
+  end in a plain name that is not a systemd unit or slice, and not be the
+  supervisor's own cgroup or an ancestor of it; when the supervisor's own
+  cgroup cannot be read, the path is refused. Before a fence signals through
+  it, the path must also be its own canonical form (nothing on it is a link),
+  and a cgroup whose existence cannot be read is not taken as removed.
+- The fence kills the session cgroup's members and the root by identity and
+  confirms the tree gone as for any execution; it leaves the cgroup in place.
+  Its confirmation names the tier that proved absence (§3.4 rule 3): for a
+  recorded execution that is always the session cgroup, since a runner records
+  an execution only when it has one.
+- Removing the empty cgroups of an execution classified as ended is
+  rehydration's (§3.4 rule 4): `ExecutionContainmentRecord::remove_ended_cgroups`
+  removes the session cgroup, then the runner's leaf and its
+  `ah-runner-<session>-<pid>` subtree, each only when it holds no process and
+  only while the runner's leaf is empty, and returns a record of each removal
+  or why it was not made. _Amendment (M4 P3, 2026-11-25)._
+
+Deciding to fence is not part of this: the recovery claim and epoch advance
+come first (§4 step 5). _Amendment (M4 P2b, 2026-11-24)._
 
 Recovery messages are system-authored instructions, not anonymous user input.
 They carry a stable instruction identity, cause, recovery generation, and
@@ -786,13 +1235,25 @@ in the recovery decision, which starts nothing.
 and `waits_for_operator`; `decide_recovery` keeps it dormant awaiting input.
 The request and the reason are `ZERO_EXIT_WITHOUT_PROOF_WAIT_REQUEST` and
 `ZERO_EXIT_WITHOUT_PROOF_REASON` in
-`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`. The
-REST server's ACP bridge (`classify_acp_execution_end`, `waits_for_manager`)
-publishes the wait and `interrupted` for a supervised session. The recorder
-path (the recorder's terminal status, the REST executor's settlement of a
-recorder's status and of the launcher's exit, and a launch's own settlement)
-still publishes `completed` for such an exit; it is recorded in the
-Outstanding Tasks of milestone M3.
+`crates/ah-domain-types/src/session_supervision/recovery_evidence.rs`, and
+`SessionEvent::zero_exit_without_proof_wait` builds the wait's events (the
+reason as the error, then the awaiting-input pair), which precede the
+`interrupted` status. Every path that settles an execution's end publishes the
+wait and `interrupted` for a supervised session: the REST server's ACP bridge
+(`classify_acp_execution_end`, `waits_for_manager`); the recorder's terminal
+status (`settle_terminal_status`, `crates/ah-tui/src/record/terminal_status.rs`),
+when its launch handed it an execution epoch (§3.3), which only a supervised
+launch does; and the REST executor's settlement of the launcher's exit
+(`cleanup_completed_tasks`), which reads the obligation
+(`SessionObligationStore::supervises`). The REST executor's publication of a
+recorder's status and a launch's own settlement (`LaunchSettlement`) publish
+the status that recorder sent, so the session row and the event stream agree.
+A runner given no epoch cannot tell that its session is supervised: on macOS
+and Windows a managed launch withholds the epoch until milestones M4m and M4w,
+and there a supervised session's exit 0 is still published `completed`
+(Outstanding Tasks of milestone M3). _Amendment (M3 P5, 2026-12-02): the
+paragraph named the recorder and the executor's publication of its status
+without saying how they know the session is supervised._
 
 ### SS-12: A recovery instruction is persisted before delivery and consumed at most once per generation
 
@@ -843,8 +1304,10 @@ recovery attempt ledger and in the sends the store grants.
   reason `ambiguous_instruction_delivery`, shown to the user. It records no
   attempt, launches nothing and sends nothing, the block is not retried
   automatically, and the obligation stays open until someone resolves the
-  ambiguity. The ledger keeps the ambiguity visible. The action that resolves
-  it (§14 invariant 9) is milestone M8's (candidate), not this requirement's.
+  ambiguity. The ledger keeps the ambiguity visible. An authorized session
+  control resolves it (§14 invariant 9): it records the resolution, delivered
+  or accepted as not delivered, and clears the block under the claim's
+  revision fence, after which the next generation proceeds as above.
 - **Cancelled before sending.** A winning terminal commit, or a fence of the
   attempt's replacement, cancels an instruction that was not consumed
   (SS-14).
@@ -1363,12 +1826,31 @@ an enrolled executor that the server asks over the enrollment control channel
 (`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
 launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
-events and the imported history is not recorded again. They are not yet steps
-of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, they do not run the preflight above, and a resumed session
-is a new session linked by `continues_from`. A native session imported into
+events and the imported history is not recorded again. A resumed session is a
+new session linked by `continues_from`, so the resume is a fork (§7.6) of the
+archived session: it is admitted and run by the `SessionContinuationOperation`
+coordinator, with the preflight above and the child's own obligation. An
+archived source has no live execution, so nothing is fenced. A native session imported into
 the server is an ordinary recorded session with an AHR, so it resumes through
 this capability like any recorded one.
+
+✓ `ah session new --seed-from`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session);
+approved 2026-11-29 by the operator, relayed by fm-mgr, FM2 Spec Changes record
+11; built in FM2 slice S3, 2026-11-29, `crates/ah-cli/src/session_seed.rs`) is a
+second consumer: it imports the parent's AHR up to its
+latest completed turn into the agent `--agent` names, same agent or not, through
+this capability. Unlike the resume above, it runs the preflight first, so a
+`native` target (Claude Code, Codex, Grok Build) is admitted from any agent. A
+seed into Gemini CLI, Qwen Code, goose or opencode from a session of the same
+agent is exempt from the refusal of a lossless `structured_context` import while
+the target's context limit is undeclared; a seed into them from another agent is
+still refused, and so is a lossy `structured_context` result (this text's reading
+of the ruling's "context-limit refusal", confirmed 2026-11-29 by the operator,
+relayed by fm-mgr). The
+seeded session is linked by `forkedFrom`, not
+`continues_from`, and, like the resume, is not yet a step of the durable
+operation (§7.6).
 
 ### 7.4 AHR continuation checkpoint
 
@@ -1527,7 +2009,9 @@ A transition/fork racing completion uses the committed session generation and
 AHR cut: a terminal proof committed before operation admission rejects the
 transition; an admitted current-head operation fences the source generation
 before its target can publish; and a stale completion proof cannot close either
-the transitioned session generation or a child fork. Cancellation before
+the transitioned session generation or a child fork. The fenced source and the stale proof are
+recorded as the `ContinuationSourceFenced` and `StaleContinuationProof`
+evidence classes (§5). Cancellation before
 source fencing leaves an in-place source unchanged. Cancellation after fencing
 is itself a durable rollback/terminal-control operation and may not discard the
 open session or executor cleanup obligations.

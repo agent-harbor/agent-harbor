@@ -412,13 +412,23 @@ async fn execute(runs: &RunSessions, op: SessionOp) -> SessionWriteReply {
             provider,
             mount_path,
             bound_clone,
+            working_copy,
         } => {
             runs.record_workspace(
                 &provider,
                 &mount_path,
                 bound_clone.as_ref().map(|(path, name)| (path.as_path(), name.as_str())),
+                working_copy.as_deref(),
             )
             .await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RecordSandboxSpec { spec, digest } => {
+            runs.record_sandbox_spec_text(&spec, &digest).await;
+            SessionWriteReply::Done
+        }
+        SessionOp::RecordSeed { seed, affinity } => {
+            runs.record_seed(&seed, affinity).await;
             SessionWriteReply::Done
         }
         SessionOp::RefuseAHeldName { requested } => {
@@ -735,6 +745,69 @@ mod tests {
             },
             "the row, not the daemon's memory, holds the outcome"
         );
+    }
+
+    /// A seeded session's record (`ah session new --seed-from`) is written
+    /// by the daemon that owns the database: a wrapper whose daemon performs
+    /// its writes has no pool of its own to write it with.
+    #[tokio::test]
+    async fn a_seed_record_is_written_through_the_writer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let database = dir.path().join("daemon.sqlite");
+        let writer = DaemonSessionWriter::new(&database);
+        let registered = writer
+            .perform(&request(
+                &database,
+                "seeded-1",
+                SessionOp::RegisterRun {
+                    summary: "seed writer test".to_string(),
+                    repo_root: dir.path().to_path_buf(),
+                    agent: AgentSoftware::Claude,
+                    reviewers: Vec::new(),
+                },
+            ))
+            .await;
+        assert_eq!(registered, SessionWriteReply::Done);
+        let seed = crate::session_seed::SeededFrom {
+            parent_session_id: "parent-1".to_string(),
+            mode: ah_domain_types::AhrImportMode::Native,
+            source_agent: Some("claude-code".to_string()),
+            target_agent: "claude-code".to_string(),
+            covered_event_seq: 3,
+            capability_revision: "rev-1".to_string(),
+            artifact_digest: Some("sha256:00".to_string()),
+            lossless: true,
+            native_session_id: Some("11111111-2222-4333-8444-555555555555".to_string()),
+        };
+        let mut affinity = ah_domain_types::SessionAccountAffinity::default();
+        affinity.bind(
+            "work",
+            None,
+            ah_domain_types::AccountLineageReason::ForkInherited,
+            1,
+        );
+        let recorded = writer
+            .perform(&request(
+                &database,
+                "seeded-1",
+                SessionOp::RecordSeed {
+                    seed: seed.clone(),
+                    affinity: Some(affinity),
+                },
+            ))
+            .await;
+        assert_eq!(recorded, SessionWriteReply::Done);
+        let runs = RunSessions::with_database_path(&database, "seeded-1").await.expect("open");
+        let tenant = ah_local_db::TenantContext::default();
+        let store =
+            ah_local_db::SessionStore::new(runs.database_for_tests().database().pool(), &tenant);
+        let row = store.get("seeded-1").await.expect("read").expect("the row");
+        assert_eq!(row.forked_from_session_id.as_deref(), Some("parent-1"));
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().expect("runtime_config"))
+                .expect("JSON");
+        assert_eq!(cfg["seededFrom"]["parentSessionId"], "parent-1", "{cfg}");
+        assert_eq!(row.associated_account.as_deref(), Some("work"));
     }
 
     /// Two wrappers' runs share the daemon's one pool and do not see each

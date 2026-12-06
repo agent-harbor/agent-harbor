@@ -1607,6 +1607,11 @@ impl<'a> AccountLimitStore<'a> {
             .bind(now_ms)
             .execute(self.pool)
             .await?;
+        // RA-M1b S4b: the daemon is the only writer of these tables, so every write it
+        // makes is announced, not discovered by a watcher. The sync worker wakes on its
+        // own cursor write (and finds nothing to send); one notification asks every
+        // subscriber to re-read, as for the rosters' and statuses' writes.
+        self.announce(org_id, "");
         Ok(())
     }
 

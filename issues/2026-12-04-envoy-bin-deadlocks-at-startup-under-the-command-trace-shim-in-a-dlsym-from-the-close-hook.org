@@ -1,0 +1,128 @@
+#+TITLE: envoy-bin 1.36.5 deadlocks at startup under the command-trace shim: the close hook's first-call dlsym re-enters envoy's own malloc
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: nixos-ci-bare-001 (x86_64-linux, Linux 6.18.55), a Claude Code session launched by ah 0.6.19 (=LD_PRELOAD=/nix/store/rvvr2dd3cyzll7w7lcy71vzwvx5hf8wc-agent-harbor-cli-0.6.19/lib/libah_command_trace_shim.so=), running =/nix/store/vply6qrqmdi3n5vpsn1kpqysr4n1j5fv-envoy-bin-1.36.5/bin/envoy= (nixpkgs 0c88e1f2, glibc 2.40)
+  :area: =crates/stackable-hooks/src/ld_preload.rs= (=later_copy_original= → =count_copies=, which calls =dlsym=); the shim's =close= hook
+  :related: [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]], [[file:2026-11-13-the-electron-gui-sometimes-dies-of-sigill-in-its-allocator-at-startup.org]]
+  :END:
+
+* Observed
+
+  =envoy --version= never returns inside an ah-launched session: one thread,
+  blocked in =futex(FUTEX_WAIT_PRIVATE)= right after =rseq= registration, at
+  0 % CPU. =env -i= does not help, because the shim re-propagates
+  =LD_PRELOAD= into the child (=env -i … bash -c 'echo $LD_PRELOAD'= prints
+  the shim's path). =GLIBC_TUNABLES=glibc.pthread.rseq=0= does not help.
+
+  Backtrace (gdb started the process, so ptrace scope was not in the way):
+
+  #+begin_example
+  #0  syscall () from glibc-2.40-224/lib/libc.so.6          (futex wait)
+  #1-#5  ?? ()                                              (envoy's allocator)
+  #6  malloc ()                                             (envoy's, not glibc's)
+  #7  _dl_exception_create_format () from ld-linux-x86-64.so.2
+  #8  _dl_lookup_symbol_x ()
+  #9  do_sym () / #10 dlsym_doit () / ... / #14 dlsym@GLIBC_2.2.5 ()
+  #15 stackable_hooks::ld_preload::count_copies () from libah_command_trace_shim.so
+  #16 stackable_hooks::ld_preload::later_copy_original ()
+  #17 close () from libah_command_trace_shim.so
+  #18 ?? ()                                                 (envoy, early init)
+  #+end_example
+
+  So envoy's allocator calls =close= while it is initialising (it reads
+  =/sys/devices/system/cpu/possible= and =online=), the shim's =close= hook
+  resolves the next copy with =dlsym=, the failing lookup allocates its
+  exception with =malloc=, and that =malloc= is envoy's allocator, which is
+  not yet initialised and waits on itself.
+
+* Effect
+
+  Every Metacraft API spike that runs the gateway (metacraft-pm
+  =infrastructure/spikes/api-m4-pat= to =api-m8-audit=, =api-m10-mcl=,
+  =api-m11-mcl-verbs=) fails "the gateway did not become ready" in 30 s under
+  an ah session, with empty Envoy logs, independent of what the spike tests.
+  Found while re-running them for SSO-M9 of metacraft-pm
+  =infrastructure/customer-identity-sso.milestones.org= on 2026-12-04.
+
+* Expected
+
+  The shim must not change whether a program starts.
+  =specs/Command-Execution-Tracing.md= § 9 "Signal-context safety": "Tracing
+  must never crash or corrupt the traced process", and § 2's descriptor rule
+  already states, for =close_range= and =closefrom=, that whether a next
+  definition exists "is looked up once, in a constructor (a hook never calls
+  =dlsym=, whose loader lock a forked child can find held forever)". The
+  =close= hook's =later_copy_original= → =count_copies= path calls =dlsym=
+  from inside the hook, which is the same hazard with the host program's
+  allocator in place of the loader lock. Resolving the originals eagerly (at
+  the shim's own constructor) or with a non-allocating lookup would avoid it.
+
+* What does start it
+
+  The leave-session marker of the same spec (§ "Runtime Modes",
+  =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=) starts the child without the shim,
+  and then envoy starts: re-measured in review the same day, in the same kind
+  of session, =env AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 timeout 15 "$E"
+  --version= prints =1.36.5/Clean/RELEASE/BoringSSL= and exits 0, while the
+  plain invocation and =env -u LD_PRELOAD= both time out (rc 124). That takes
+  the whole subtree out of tracing, so it is a way to run such a program, not
+  a fix of the hook.
+
+* Reproduce
+
+  #+begin_src sh
+  E=/nix/store/vply6qrqmdi3n5vpsn1kpqysr4n1j5fv-envoy-bin-1.36.5/bin/envoy
+  timeout 20 "$E" --version; echo "rc=$?"     # rc=124 inside an ah session
+  #+end_src
+
+* Also observed: the =write= hook's =dlsym= overflows the stack (2026-12-05)
+
+  The same first-call =dlsym= from a hook, through the =write= hook this
+  time, and with a different outcome. Observed on nixos-ci-bare-003
+  (x86_64-linux, Linux 6.18.55, glibc 2.42) in a Claude Code session launched
+  by ah 0.6.20
+  (=LD_PRELOAD=/nix/store/pfvvzwa6r9762hws30i5cl8z5jigy0s8-agent-harbor-cli-0.6.20/lib/libah_command_trace_shim.so=).
+
+  The program is reprobuild's test fixture
+  =tests/fixtures/preload-host-allocator/clock_under_allocator_lock.c=
+  (reprobuild =agents= =59a372d3b=). It replaces =malloc= and reads the clock
+  under its allocator lock, and when its allocator is re-entered it reports
+  that with =write(2, …)= and exits 3. Preloaded with the fixture
+  =allocating_clock_hook.c=, whose =clock_gettime= calls =malloc=, it must
+  exit 3. Under the shim it dies of SIGSEGV (status 139) instead. The
+  backtrace has 68 724 frames, and this cycle repeats until the stack runs
+  out:
+
+  #+begin_example
+  write ()                          from libah_command_trace_shim.so
+  stackable_hooks::ld_preload::later_copy_original ()
+  stackable_hooks::ld_preload::count_copies ()
+  dlsym@GLIBC_2.2.5 () / _dl_lookup_symbol_x () / _dl_exception_create_format ()
+  allocate ()                       (the program's malloc)
+  clock_gettime ()                  from liballocating_clock_hook.so
+  allocate ()                       (re-entered: the program calls write_stderr)
+  write_stderr () → write ()        from libah_command_trace_shim.so
+  …
+  #+end_example
+
+  The first cycle starts in the shim's own constructor
+  (=__stackable_register_posix_spawn_file_actions_init…= → =find_original= →
+  =count_copies= → =dlsym=). There the lookup's =malloc= reaches the
+  program's allocator. From then on every =write= the program makes to
+  report the re-entry goes back through =dlsym= and allocates again.
+
+  Run outside the session with =systemd-run --user --pipe --wait -E
+  LD_PRELOAD=<allocating_clock_hook.so> clock-under-allocator-lock=, the same
+  binaries print "the allocator was re-entered while it held its lock" and
+  exit 3. Reprobuild's
+  =tests/integration/t_preloaded_monitor_shim_keeps_out_of_the_host_allocator.nim=
+  then passes all three cases. Inside the session its negative-control case
+  fails, so a reprobuild change can look as if it broke the test when the
+  cause is the session shim.
+
+  The remedy the Expected section names covers this case too: resolve the
+  next copy once, eagerly, without allocating through the host program, and
+  never from inside a hook.

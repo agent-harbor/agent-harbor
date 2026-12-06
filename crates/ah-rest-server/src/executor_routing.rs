@@ -179,6 +179,16 @@ pub trait ExecutorSessionRouter: Send + Sync {
     /// [`register_executor_route`] — default no-op for the same reason.
     async fn forget_session_route(&self, _session_id: &str) {}
 
+    /// Tell `observer` of every change of the executor a session is routed
+    /// to, from now on, and return whether this router reports every route
+    /// it serves (Hub Hot-Path Performance L9: the lifecycle feed then names
+    /// a session's executor without a lookup per frame). A router whose
+    /// routes another process writes (the hosted gateway's, read from the
+    /// database) cannot, and returns `false`.
+    fn observe_executor_routes(&self, _observer: ExecutorRouteObserver) -> bool {
+        false
+    }
+
     /// Drop a route only if it still points at `expected_executor_id`.
     ///
     /// This protects alias routes that can be rebound by a newer child
@@ -334,6 +344,14 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
                 execution.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
             }
         }
+        PullRpcRequest::ResumeAgent(resume) => {
+            for entry in resume.credential_env.iter_mut() {
+                entry.value = REDACTED_CREDENTIAL.to_string();
+            }
+            if resume.credential_reference.is_some() {
+                resume.credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+            }
+        }
         _ => {}
     }
     redacted
@@ -354,7 +372,9 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
 ///
 /// An `ExecuteOperation` is sealed the same way: a registered command's
 /// execution carries the SDK token bound to its operation (Graph-Workflows
-/// GW4), which a durable command must not hold either.
+/// GW4), which a durable command must not hold either. So is a `ResumeAgent`:
+/// the continuation of a Manager session carries the Manager's credential
+/// (FM23 step 5).
 pub fn seal_execute_agent_credentials(
     mut request: PullRpcRequest,
     key: Option<&ah_local_db::ExecutorCredentialKey>,
@@ -372,6 +392,11 @@ pub fn seal_execute_agent_credentials(
             &mut execution.credential_env,
             &mut no_files,
             &mut execution.credential_reference,
+        ),
+        PullRpcRequest::ResumeAgent(resume) => (
+            &mut resume.credential_env,
+            &mut no_files,
+            &mut resume.credential_reference,
         ),
         _ => return Ok((request, None)),
     };
@@ -486,7 +511,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         // finished, a payload without it.
         let execute_agent = matches!(
             &request,
-            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+            PullRpcRequest::ExecuteAgent { .. }
+                | PullRpcRequest::ExecuteOperation(_)
+                | PullRpcRequest::ResumeAgent(_)
         );
         // An agent or an operation's program: the placement's own launch.
         let launch = request.is_launch();
@@ -947,7 +974,15 @@ impl<'a> TypedPullClient<'a> {
 /// column lands.
 pub struct StaticExecutorRouter {
     routes: RwLock<std::collections::HashMap<String, RouteEntry>>,
+    /// Told of every change of a session's executor
+    /// ([`ExecutorSessionRouter::observe_executor_routes`]), under the
+    /// routes' lock, so a session's changes reach it in order.
+    observer: std::sync::OnceLock<ExecutorRouteObserver>,
 }
+
+/// Told that the router now routes a session (the first argument) to an
+/// enrolled executor (the second; `None`: to none).
+pub type ExecutorRouteObserver = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
 
 #[derive(Clone)]
 struct RouteEntry {
@@ -965,6 +1000,14 @@ impl StaticExecutorRouter {
     pub fn new() -> Self {
         Self {
             routes: RwLock::new(std::collections::HashMap::new()),
+            observer: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Tell the observer that `session_id` is now routed to `executor_id`.
+    fn report(&self, session_id: &str, executor_id: Option<&str>) {
+        if let Some(observer) = self.observer.get() {
+            observer(session_id, executor_id);
         }
     }
 
@@ -995,6 +1038,7 @@ impl StaticExecutorRouter {
         let executor_id = executor_id.into();
         let mut routes = self.routes.write().await;
         let previous_tenant = routes.get(&route_session_id).and_then(|entry| entry.org_id.clone());
+        self.report(&route_session_id, Some(&executor_id));
         routes.insert(
             route_session_id,
             RouteEntry {
@@ -1016,10 +1060,14 @@ impl StaticExecutorRouter {
         org_id: impl Into<String>,
         client: Arc<dyn ExecutorPullClient>,
     ) {
-        self.routes.write().await.insert(
-            route_session_id.into(),
+        let route_session_id = route_session_id.into();
+        let executor_id = executor_id.into();
+        let mut routes = self.routes.write().await;
+        self.report(&route_session_id, Some(&executor_id));
+        routes.insert(
+            route_session_id,
             RouteEntry {
-                executor_id: Some(executor_id.into()),
+                executor_id: Some(executor_id),
                 executor_session_id: Some(executor_session_id.into()),
                 client: Some(client),
                 org_id: Some(org_id.into()),
@@ -1052,8 +1100,11 @@ impl StaticExecutorRouter {
 
     /// Explicitly mark `session_id` as server-resident.
     pub async fn set_local_route(&self, session_id: impl Into<String>) {
-        self.routes.write().await.insert(
-            session_id.into(),
+        let session_id = session_id.into();
+        let mut routes = self.routes.write().await;
+        self.report(&session_id, None);
+        routes.insert(
+            session_id,
             RouteEntry {
                 executor_id: None,
                 executor_session_id: None,
@@ -1092,6 +1143,7 @@ impl StaticExecutorRouter {
         let count = victims.len();
         for victim in victims {
             routes.remove(&victim);
+            self.report(&victim, None);
         }
         count
     }
@@ -1106,6 +1158,7 @@ impl StaticExecutorRouter {
             == Some(expected_executor_id);
         if should_remove {
             routes.remove(session_id);
+            self.report(session_id, None);
         }
         should_remove
     }
@@ -1124,6 +1177,7 @@ impl StaticExecutorRouter {
         });
         if should_remove {
             routes.remove(session_id);
+            self.report(session_id, None);
         }
         should_remove
     }
@@ -1196,7 +1250,16 @@ impl ExecutorSessionRouter for StaticExecutorRouter {
     }
 
     async fn forget_session_route(&self, session_id: &str) {
-        self.routes.write().await.remove(session_id);
+        let mut routes = self.routes.write().await;
+        if routes.remove(session_id).is_some() {
+            self.report(session_id, None);
+        }
+    }
+
+    fn observe_executor_routes(&self, observer: ExecutorRouteObserver) -> bool {
+        // One observer: the server's lifecycle journal. A second server on
+        // the same router is not told, and looks executors up per frame.
+        self.observer.set(observer).is_ok()
     }
 
     async fn forget_session_route_if_executor_matches(
@@ -1704,6 +1767,79 @@ mod tests {
         // A second call is a no-op (idempotent).
         let removed_again = router.forget_routes_for_executor("doomed-exec", "org").await;
         assert_eq!(removed_again, 0);
+    }
+
+    /// Hub Hot-Path Performance L9: the router tells its observer of every
+    /// change of the executor a session is routed to, so the lifecycle feed
+    /// names it without a lookup per frame; a second observer is refused
+    /// (that server keeps looking executors up).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_static_router_reports_every_route_change() {
+        let router = StaticExecutorRouter::new();
+        let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
+            diff: SessionDiffPayload {
+                session_id: "ignored".into(),
+                from_snapshot_id: "a".into(),
+                to_snapshot_id: "b".into(),
+                diff: "".into(),
+                stat: "".into(),
+                files_changed: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                files: Vec::new(),
+            },
+        });
+        let reported = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+        let seen = Arc::clone(&reported);
+        assert!(
+            router.observe_executor_routes(Arc::new(move |session, executor| {
+                seen.lock()
+                    .expect("reports")
+                    .push((session.to_string(), executor.map(str::to_string)));
+            }))
+        );
+        assert!(
+            !router.observe_executor_routes(Arc::new(|_, _| {})),
+            "one observer"
+        );
+
+        router.set_executor_route("s-a", "exec-1", stub.clone()).await;
+        router
+            .set_executor_route_alias_with_tenant("s-b", "child-b", "exec-2", "org", stub.clone())
+            .await;
+        router
+            .set_executor_route_with_tenant("s-c", "exec-3", "org", stub.clone())
+            .await;
+        router.set_local_route("s-a").await;
+        router.set_executor_route("s-a", "exec-1", stub.clone()).await;
+        assert!(!router.forget_session_route_if_executor_matches("s-b", "exec-9").await);
+        assert!(router.forget_session_route_if_executor_matches("s-b", "exec-2").await);
+        assert!(
+            router
+                .forget_session_route_if_executor_binding_matches("s-c", "exec-3", "s-c")
+                .await
+        );
+        router.forget_routes_for_executor("exec-1", "org").await;
+        ExecutorSessionRouter::forget_session_route(&router, "s-gone").await;
+
+        let some = |session: &str, executor: Option<&str>| {
+            (session.to_string(), executor.map(str::to_string))
+        };
+        assert_eq!(
+            *reported.lock().expect("reports"),
+            vec![
+                some("s-a", Some("exec-1")),
+                some("s-b", Some("exec-2")),
+                some("s-c", Some("exec-3")),
+                some("s-a", None),
+                some("s-a", Some("exec-1")),
+                some("s-b", None),
+                some("s-c", None),
+                some("s-a", None),
+            ],
+            "each change once, a refused forget and an unknown session not at all"
+        );
     }
 
     /// Hosted-Tenant-Isolation Batch 11d: two organizations' executors under

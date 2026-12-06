@@ -396,6 +396,10 @@
       description: nix build of the pinned zcode reports its declared version
       status: pending
       file: nix/package-sets/tools.nix
+    - test_name: zcode_health_probe_reports_path_candidate_as_unverified
+      description: A script on PATH named zcode that prints "0.18.0" is reported with provenance unverified, and a launch policy that requires verified provenance refuses it; the derivation's zcode and an AH_ZCODE_BINARY binary are reported verified (Zai-ZCode.md § Identifying the first-party agent)
+      status: pending
+      file: crates/ah-agents/src/zcode.rs
 
 ** M17: Transparent MITM, LLM Request Capture, and AHR Event Fusion
    :PROPERTIES:
@@ -452,12 +456,17 @@
 
 *** Deliverables
     - [ ] Audit every agent vector list for zcode; live smoke policy documented
+    - [ ] Obligation 7's human path ([[file:../specs/3rd-Party-Agents/Zai-ZCode.md][Zai-ZCode.md]] § Agent-Question Automation, item 7): a =human_question_agent_test!= row for =AgentType::Zcode= in =matrix_native_tui.rs=, the real =zcode= picker answered by keys delivered through the recorder, its =Review answers= step included; tracked skip when the binary is absent. M12 closed with the Manager path only
 
 *** Verification
     - test_name: zcode_vector_audit
       description: Every extended matrix lists zcode or a tracked skip
       status: pending
       file: tests/e2e-tests/
+    - test_name: e2e_native_tui_question_human_path_zcode
+      description: The real ZCode TUI parks a genuine AskUserQuestion, the human answer delivered through the recorder answers it, and ZCode continues past the review step
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
 
 ** M21: Rolling-Window Release Tracking
    :PROPERTIES:

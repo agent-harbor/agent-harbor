@@ -108,8 +108,7 @@
 //! }
 //! ```
 
-// Backwards-compatible alias for consuming modules expecting `ah_extras`
-pub use ah_extensions as ah_extras;
+// Backwards-compatible alias for consuming modules expecting `ah_extensions`
 
 // `<agent> --version` probing for version-stamped session formats
 pub mod installed_version;
@@ -155,18 +154,15 @@ pub mod acp_pool;
 pub mod acp_running_agent;
 pub mod acp_session;
 pub mod agent_compaction;
+pub mod agent_config;
 pub mod agent_fork;
 pub mod agent_init;
 pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
-pub mod extras_fixture;
-pub mod extras_install;
-pub mod extras_translate;
-pub use extras_fixture as extensions_fixture;
-pub use extras_install as extensions_install;
-pub use extras_translate as extensions_translate;
+pub mod extensions_fixture;
+pub mod extensions_translate;
 pub mod fake_agent_cli;
 /// An agent `exec`ed by a launcher re-run inside a branch view dies with the
 /// launcher.
@@ -201,6 +197,7 @@ pub mod terminal_executor;
 pub mod terminal_interceptor;
 pub mod traits;
 pub mod tui_session;
+pub mod turn_control;
 
 // Shared utilities.
 //
@@ -312,6 +309,10 @@ pub mod muse;
 #[cfg(feature = "zcode")]
 pub mod zcode;
 
+// The ZCode version probe guard (also used by the recovery probe, which is
+// not feature-gated): never run the ZCode desktop app.
+pub mod zcode_probe;
+
 // ZCode session writer
 #[cfg(feature = "zcode")]
 pub mod zcode_session;
@@ -336,24 +337,13 @@ pub use traits::{
     SkillConfig,
 };
 
-// Re-export the Plugin-Framework ExtraBundle → agent-skill landing (X7d)
-pub use extras_install::{
-    LandedAgentSkill, install_extra_agent_skills, skill_capable_agents,
-    uninstall_extra_agent_skills,
-};
-pub use extras_install::{
-    install_extra_agent_skills as install_extension_agent_skills,
-    uninstall_extra_agent_skills as uninstall_extension_agent_skills,
-};
-
 // Re-export the Extras per-agent translation layer (EX2)
-pub use extras_translate::{
-    ArtifactKind, ExtraPieceKind, ExtraSource, MaterializedArtifact, McpDelivery,
+pub use extensions_translate::{
+    ArtifactKind, ExtensionPayload, ExtensionPieceKind, MaterializedArtifact, McpDelivery,
     PlannedCredential, PlannedPlugin, TranslationError, TranslationOutcome, UnsupportedPiece,
     UnsupportedReason, apply_to_launch_config, launch_mcp_delivery, materialize, teardown,
     translate,
 };
-pub use extras_translate::{ExtraPieceKind as ExtensionPieceKind, ExtraSource as ExtensionSource};
 
 // Re-export ACP session types
 pub use acp_pool::AcpAgentPool;
@@ -767,6 +757,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

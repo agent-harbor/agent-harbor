@@ -3,7 +3,7 @@
 <!-- cspell:words fixpoint -->
 
 > **Status:** ☐ Proposed `agents` → `dev` promotion workflow and persistent-agent
-> lifecycle. A generic level-triggered controller framework is deferred.
+> lifecycle.
 
 ## Overview
 
@@ -25,8 +25,9 @@ They reuse ordinary task creation, [Session Lifecycle](Session-Lifecycle.md),
 
 Periodic re-evaluation by a schedule plus an idempotent workflow gives the
 level-triggered property this needs — a lost or duplicated notification cannot
-lose or duplicate work — without a separate controller framework. Such a
-framework is deferred (see [below](#deferred-generic-level-triggered-controllers)).
+lose or duplicate work — without a separate controller framework. A condition
+that needs a reaction faster than a schedule is a level-triggered trigger
+binding ([Trigger Bindings → Level-triggered campaigns](Trigger-Bindings.md#level-triggered-campaigns)).
 
 ## Goals [status:proposed]
 
@@ -89,13 +90,21 @@ the server.
 
 The `agents-branch-workflow` practice, for a repository whose
 `repository-class` is `product`, owns a schedule that runs this workflow every
-`promotion-check-interval` with the `Forbid` concurrency policy. The workflow
-returns immediately unless:
+`promotion-check-interval` with the `Forbid` concurrency policy. A fire is a
+short reconciliation pass, not the promotion: it ends as soon as it has
+created, adopted or woken the promotion, so `Forbid` only keeps two passes from
+overlapping and never skips a fire that would find a waiting promotion ready.
+The pass returns immediately unless:
 
 ```text
 commits reachable from origin/agents but not origin/dev > 0
 OR an unfinished promotion, back-merge or cleanup exists
 ```
+
+The promotion is a durable task of its own with its own wait state (required
+checks, approvals, a stabilization gate). The forge's check and review events
+wake it, and so does every pass, so a lost event delays it by at most one
+interval. A duplicate or missed fire is harmless.
 
 It uses remote refs after a fetch, never a workstation's local branches, and
 follows the Metacraft
@@ -108,12 +117,18 @@ follows the Metacraft
    pull request; never create another, and never delete, merge or rename them.
    If none exists, first finish a predecessor: when `agents` does not contain
    `dev`, complete step 5 for the landed predecessor before anything else. Then
-   create `agents-to-dev-<YYYY-MM-DD>` (UTC creation date) from the observed
-   `agents` tip and publish it at once, before any stabilization, with the
-   forge's create-only-if-absent ref operation. On a creation race, rediscover
-   and adopt the winner, and report the race. If the name is held by a landed
-   branch from earlier the same day that was never deleted, create with the
-   suffix `-2`, then `-3`, and so on.
+   claim the promotion: insert the one unfinished-promotion record allowed per
+   (organization, repository, source ref `agents`, destination ref `dev`),
+   under a uniqueness constraint, holding the observed `agents` tip as the cut
+   and the chosen branch name. A contender that loses the claim adopts the
+   winner's record instead. Only the claim's holder creates
+   `agents-to-dev-<YYYY-MM-DD>` (UTC date of the claim) at the recorded cut and
+   publishes it at once, before any stabilization, with the forge's
+   create-only-if-absent ref operation; if the name is held by a landed branch
+   from earlier the same day that was never deleted, it uses the suffix `-2`,
+   then `-3`, and so on, and records the name it got. A promotion branch found
+   on the forge with no claim (one started by hand) is adopted into a new claim
+   before any other step.
 2. Record the cut SHA and keep it fixed. Features that land on `agents` meanwhile
    belong to the next promotion; promotion commits are stabilization fixes only.
 3. Iterate local verification, review and fixes until the promotion gates pass,
@@ -129,38 +144,36 @@ follows the Metacraft
    placeholder, since the published branch is what concurrent runs find. Its body
    names the cut SHA and the platforms verified and not verified. Wait for
    required checks and approvals; repair failures and reverify. Merge only with a
-   merge commit on an up-to-date branch. A pull request closed without merging
+   merge commit on an up-to-date branch, naming the head SHA that was verified
+   as the merge's expected head. A pull request closed without merging
    does not discharge the promotion: it is reported, and neither reopened nor
    deleted without direction.
 5. Confirm the merge on the remote, merge `dev` back into the current `agents`
    (preserving features landed since the cut), verify containment, and delete the
-   landed promotion branch.
+   landed promotion branch only if its tip is still the merged head; then close
+   the claim. A ref whose tip differs from the recorded head is reported, never
+   merged or deleted.
 6. Re-evaluate. If `agents` still has commits `dev` lacks, the next fire starts
    the next cut. With finite incoming work and available gates the sequence
    reaches zero divergence; continuous feature arrival does not starve the current
    cut, because the cut is fixed.
 
-The workflow persists the cut SHA, branch, pull request, tested heads and
+The claim persists the cut SHA, branch, pull request, tested heads and
 back-merge and cleanup progress, so a restart resumes the same promotion. Each
-promotion is one durable task, found by repository and promotion branch, that
-every later fire adopts. Each external write is a
+promotion is one durable task, found through its claim, that every later pass
+adopts. Each external write is a
 [durable operation](Graph-Workflows.md#shared-operation-api) of that task, keyed
 by its effect within one run scope fixed for the promotion, so intent and
-idempotency key are recorded before the write; the operation store executes only
-session operations today, so the forge-write effect is a new operation kind.
-Because
-it coordinates through remote branch and pull-request state, a promotion started
-by hand is adopted rather than duplicated.
+idempotency key are recorded before the write; a forge write is an operation
+kind of its own. Because it coordinates through remote branch and pull-request
+state, a promotion started by hand is adopted rather than duplicated.
 
-**Prerequisite:** a forge write client able to create a branch only if it is
-absent, list branches by prefix, create and look up pull requests by head branch
-in any state, read required check and approval status, merge with a merge commit
-and delete branches, with every write resolvable by lookup after an ambiguous
-outcome. The current Rust GitHub client reads issues and pull requests and posts
-comments only; it makes no ref, pull-request or merge writes.
-
-Forge writes live in a Rust forge write client beside that client in
-`ah-bot-manager`, behind a forge-neutral trait with a GitHub implementation and a
+Forge writes live in a Rust forge write client beside the GitHub adapter in
+`ah-bot-manager` (`ForgeWriteClient`). It creates a branch only if it is absent,
+lists branches by prefix, creates and looks up pull requests by head branch in
+any state, reads required check and approval status, merges with a merge commit
+and deletes branches, and every write is resolvable by lookup after an ambiguous
+outcome. It sits behind a forge-neutral trait with a GitHub implementation and a
 fake for tests. The promotion workflow, landing-branch publication and other
 server-side writers run in the Rust server, persist intent in the server
 database, and share the GitHub adapter's installation tokens, rate limiter and
@@ -208,18 +221,6 @@ which no agent driver has today.
   reopening.
 - Persistent-agent acceptance criteria are those of
   [Persistent Agents](Persistent-Agents.md#acceptance-criteria).
-
-## Deferred: Generic Level-Triggered Controllers
-
-☐ A general controller — declared condition, durable binding, fenced lease,
-generation, launch intent — would let any Extension maintain an arbitrary
-condition reactively instead of periodically. It is deferred until a use case
-needs lower latency than a schedule provides. [Trigger Bindings](Trigger-Bindings.md)
-and [Graph Workflows](Graph-Workflows.md) are the expected home for it: bind
-conditions and actions to pinned graph or program workflow revisions, with the
-shared operation API supplying observations, durable waits and effect receipts.
-The promotion and persistent-agent rules above remain authoritative if that
-happens; per-event and scheduled runs keep separate identities.
 
 ## Planned Changes: Shared Execution Profile
 

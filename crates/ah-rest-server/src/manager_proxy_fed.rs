@@ -182,6 +182,15 @@ impl AdoptedBaselineSlot {
         self.lock().clone()
     }
 
+    /// Let go of `conversation` if it is still the adopted one (a later
+    /// registration is kept).
+    pub fn let_go(&self, conversation: &str) {
+        let mut slot = self.lock();
+        if slot.as_ref().is_some_and(|adopted| adopted.conversation == conversation) {
+            *slot = None;
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<AdoptedBaseline>> {
         // A panic while holding it cannot leave a half-written value: the
         // only writes are whole replacements.
@@ -450,16 +459,39 @@ impl ManagerSessionHost for ProxyFedBaselineHost {
         // context: the event forks it directly. ☐ No journal items are fed to
         // it; the event part still carries the standing state and the
         // uncommitted entries, and a relaunch re-seeds.
-        if let Some(adopted) = self.adopted.as_ref().and_then(AdoptedBaselineSlot::get) {
-            return self
-                .launcher
-                .launch(
-                    spawn.event_part.clone(),
-                    EVALUATION_ROLE,
-                    self.adopted_fork_settings(&adopted),
-                    None,
-                )
-                .await;
+        //
+        // An adopted S whose state directory is gone (its launch ended and
+        // was cleaned up) is let go, and so is one whose fork fails to
+        // launch: the next event then runs on the host's own baseline rather
+        // than failing until the server restarts (FM14 review, 2026-11-26).
+        if let Some(slot) = &self.adopted {
+            if let Some(adopted) = slot.get() {
+                if adopted.state_dir.is_dir() {
+                    let fork = self
+                        .launcher
+                        .launch(
+                            spawn.event_part.clone(),
+                            EVALUATION_ROLE,
+                            self.adopted_fork_settings(&adopted),
+                            None,
+                        )
+                        .await;
+                    if fork.is_err() {
+                        tracing::warn!(
+                            conversation = %adopted.conversation,
+                            "a fork of the adopted Manager baseline failed to launch; letting it go"
+                        );
+                        slot.let_go(&adopted.conversation);
+                    }
+                    return fork;
+                }
+                tracing::warn!(
+                    conversation = %adopted.conversation,
+                    state_dir = %adopted.state_dir.display(),
+                    "the adopted Manager baseline's state directory is gone; letting it go"
+                );
+                slot.let_go(&adopted.conversation);
+            }
         }
         let wanted: Vec<&str> =
             std::iter::once(spawn.seed.start()).chain(spawn.seed.journal_items()).collect();

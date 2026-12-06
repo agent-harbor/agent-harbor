@@ -221,6 +221,7 @@ impl Fixture {
             &[
                 "agent",
                 "start",
+                "--no-sandbox",
                 "--agent",
                 "gemini",
                 "--non-interactive",
@@ -833,7 +834,7 @@ fn e2e_practices_duration_option_validated() {
 /// reads its options from: `AH_DAEMON_DB_PATH`, else `$AH_HOME/daemon.sqlite`
 /// (`ah_local_db::Database::default_daemon_path`). The fixture removes
 /// `AH_DAEMON_DB_PATH` and sets `AH_HOME`, so it is `daemon.sqlite` in the
-/// fixture's home (`tests/extras_options.rs` pins that location).
+/// fixture's home (`tests/extensions_options.rs` pins that location).
 fn stored_org_fragment(home: &Path) -> (Value, i64) {
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
@@ -1242,6 +1243,7 @@ fn e2e_practices_builtin_resolves_through_the_ah_lib_overlay_flag() {
         &[
             "agent",
             "start",
+            "--no-sandbox",
             "--ah-lib-overlay",
             &overlay,
             "--agent",

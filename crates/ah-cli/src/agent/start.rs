@@ -706,19 +706,55 @@ pub(crate) fn manager_feed_fork_check(
     Ok(())
 }
 
+/// Put the armed broker's preambles in front of the launch's prompt: the
+/// privileged-commands one (sudo) and the network-access one (domain), each
+/// present only when its vertical is armed. The domain preamble ends up
+/// first, as it is prepended last.
+///
+/// Not under `--acp-stdio` (`acp_stdio`): that launch has no prompt of its
+/// own (the caller is the agent's ACP client and sends its prompts), and a
+/// prompt would be refused next to `ah tui acp-client --stdio-bridge`. The
+/// broker stays armed; telling the agent about it is left to the client.
+#[cfg(unix)]
+pub(crate) fn apply_broker_preambles(
+    prompt: &mut Option<String>,
+    sudo: Option<String>,
+    domain: Option<String>,
+    acp_stdio: bool,
+) {
+    if acp_stdio {
+        if sudo.is_some() || domain.is_some() {
+            tracing::info!(
+                "--acp-stdio: the broker is armed, but its prompt preamble is left to the ACP \
+                 client"
+            );
+        }
+        return;
+    }
+    for preamble in [sudo, domain].into_iter().flatten() {
+        *prompt = Some(match prompt.take() {
+            Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
+            _ => preamble,
+        });
+    }
+}
+
 /// `--acp-stdio` hands the agent's stdio to the caller (`specs/Manager-Agent.md`
 /// § "The long-lived ACP agent host", "Start"), so it needs an ACP agent to
-/// hand over, has no prompt of its own to send, and must run where its
+/// hand over, has no prompt of its own to send nor a model to select (the
+/// caller opens the sessions and chooses their models), and must run where its
 /// caller's pipes are: not handed to a server, not in a devcontainer or VM.
 /// A `--manager-feed` of role `host` (`feed_host`) is the long-lived ACP
 /// host's launch, whose stdio the host must be handed, so it needs
 /// `--acp-stdio`.
+#[allow(clippy::too_many_arguments)] // one flag per refusal, as the call site reads them
 pub(crate) fn acp_stdio_launch_check(
     acp_stdio: bool,
     feed_host: bool,
     agent: AgentSoftware,
     acp_agent_cmd: Option<&str>,
     has_prompt: bool,
+    has_model: bool,
     handed_to_server: bool,
     in_container: bool,
 ) -> anyhow::Result<()> {
@@ -741,6 +777,15 @@ pub(crate) fn acp_stdio_launch_check(
         anyhow::bail!(
             "--acp-stdio takes no --prompt: the caller is the agent's ACP client and sends its \
              own prompts"
+        );
+    }
+    if has_model {
+        // The bridge opens no ACP session, so a model would be dropped in
+        // silence: the caller chooses each session's model with
+        // `session/set_model` (specs/CLI/server.md, "ACP stdio").
+        anyhow::bail!(
+            "--acp-stdio takes no --model: the caller is the agent's ACP client and chooses each \
+             session's model itself (session/set_model)"
         );
     }
     if handed_to_server {
@@ -912,6 +957,107 @@ pub(crate) async fn monitor_bootstrap_for_launch(
     Some((spec, launch))
 }
 
+/// `[notifications] monitor-rearm-min-interval`: set in the file layers only
+/// (no flag or environment variable maps it).
+const MONITOR_REARM_MIN_INTERVAL_SETTING: crate::layered_setting::LayeredSetting =
+    crate::layered_setting::LayeredSetting::file_only(
+        ah_config_types::notifications::MONITOR_REARM_MIN_INTERVAL_KEY,
+        "[notifications] monitor-rearm-min-interval",
+        "a duration such as 5m, or a whole number of seconds",
+    );
+
+/// `[notifications] monitor-rearm-max`: set in the file layers only.
+const MONITOR_REARM_MAX_SETTING: crate::layered_setting::LayeredSetting =
+    crate::layered_setting::LayeredSetting::file_only(
+        ah_config_types::notifications::MONITOR_REARM_MAX_KEY,
+        "[notifications] monitor-rearm-max",
+        "a whole number of re-arms",
+    );
+
+/// The bounds on the LLM API proxy's re-arm of this session's monitor
+/// (`[notifications] monitor-rearm-min-interval` and `monitor-rearm-max`;
+/// `specs/Agent-Notification-Channel.md` § "Keeping the monitor armed: proxy
+/// re-arm after expiry"), resolved through the merged configuration of the
+/// session's repository, with the defaults for the keys no layer sets.
+///
+/// A malformed value follows the `slow-threshold` rule
+/// (`specs/Configuration.md` § "`[notifications]` Section"): it is reported
+/// against the layer that set it rather than silently replaced, so this is an
+/// error naming the key and that layer, and the launch is refused; a typo in a
+/// repository's file cannot restore the default while the file says otherwise.
+/// Every layer's value is checked, including one a higher layer overrides
+/// ([`crate::layered_setting::LayeredSetting::effective`]), and so is a value
+/// of a type the schema rejects, which drops its whole layer. When the root key
+/// holds `ah task`'s scalar toggle instead of the table, or the configuration
+/// does not load at all, both keys keep their defaults.
+fn configured_monitor_rearm_bounds(
+    repo_root: Option<&str>,
+) -> anyhow::Result<ah_domain_types::monitor_bootstrap::MonitorRearmBounds> {
+    use ah_config_types::notifications::{MonitorRearmMax, MonitorRearmMinInterval};
+    let mut bounds = ah_domain_types::monitor_bootstrap::MonitorRearmBounds::default();
+    // A configuration that does not load at all is not a malformed re-arm
+    // value: what fails to load is reported by the commands that need it, and
+    // the re-arm keeps its defaults rather than refusing the launch over it.
+    // (A file setting `ah task`'s toggle as a string fails ah-cli's typed
+    // configuration today; see the issue on the shared `notifications` key.)
+    let config = match crate::config::load_config(repo_root, None, None) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "monitor_bootstrap",
+                "cannot load the configuration; the monitor re-arm keeps its default bounds: \
+                 {error:#}"
+            );
+            return Ok(bounds);
+        }
+    };
+    // A value of a type the schema rejects (`monitor-rearm-max = -3`, `= true`,
+    // `= 1.5`) never reaches the provenance: config-core drops the whole layer
+    // and records it in `layer_errors`, so the merged document would silently
+    // give the defaults. The layer's fault on a re-arm key is refused here as a
+    // malformed value, naming the key and the layer.
+    for layer in &config.layer_errors {
+        for fault in &layer.faults {
+            let config_core::LayerFault::Key { key, problem } = fault else {
+                continue;
+            };
+            let setting = if key == ah_config_types::notifications::MONITOR_REARM_MIN_INTERVAL_KEY {
+                &MONITOR_REARM_MIN_INTERVAL_SETTING
+            } else if key == ah_config_types::notifications::MONITOR_REARM_MAX_KEY {
+                &MONITOR_REARM_MAX_SETTING
+            } else {
+                continue;
+            };
+            anyhow::bail!(
+                "invalid {} in {} ({}): {problem}; expected {}",
+                setting.file_label,
+                setting.layer_label(layer.scope),
+                layer.path.display(),
+                setting.expected
+            );
+        }
+    }
+    if !config
+        .resolved_json
+        .get("notifications")
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Ok(bounds);
+    }
+    if let Some((_, MonitorRearmMinInterval(interval))) =
+        MONITOR_REARM_MIN_INTERVAL_SETTING.effective_count(&config.provenance)?
+    {
+        bounds.min_interval_secs = interval.as_secs();
+    }
+    if let Some((_, MonitorRearmMax(max))) =
+        MONITOR_REARM_MAX_SETTING.effective_count(&config.provenance)?
+    {
+        bounds.max = max;
+    }
+    Ok(bounds)
+}
+
 /// The Active Proxy response note for this launch (Agent Notification Channel
 /// M5, `proxy-inject`; `specs/Agent-Notification-Channel.md` § "Active Proxy
 /// delivery (`proxy-inject`)"), or `None` when the session is delivered to
@@ -1009,6 +1155,26 @@ pub(crate) async fn proxy_note_for_launch(
         ledger: Some(ledger),
         endpoint: None,
     })
+}
+
+/// Whether the notification hook `hook` describes is one the adapter installs:
+/// the agent's reported version is inside the hook contract's verified range
+/// (`NotificationCapability::verified_hook`). A hook launch is configured for
+/// every Codex and Gemini CLI launch; the adapter installs it only then.
+pub(crate) fn notification_hook_is_verified(
+    agent: AgentSoftware,
+    hook: &ah_agents::notification_capability::NotificationHookLaunch,
+) -> bool {
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    ah_agents::notification_capability::notification_capability_for_key(
+        &key,
+        hook.agent_version.as_deref(),
+    )
+    .verified_hook()
+    .is_some()
 }
 
 /// The TUI-injection decision for this launch (Agent Notification Channel M6,
@@ -1546,7 +1712,7 @@ impl RecorderLifecycleSink {
     }
 }
 
-async fn emit_session_log_to_task_manager_socket(
+pub(crate) async fn emit_session_log_to_task_manager_socket(
     socket_path: &Path,
     session_id: &str,
     message: String,
@@ -2773,7 +2939,7 @@ const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
 /// skipping URLs without an authority component.
 #[cfg(target_os = "linux")]
 fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
-    if let Some(host) = crate::agent::extras_launch::egress_host_from_url(url) {
+    if let Some(host) = crate::agent::extensions_launch::egress_host_from_url(url) {
         if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&host)) {
             hosts.push(host);
         }
@@ -2782,11 +2948,11 @@ fn push_egress_host(hosts: &mut Vec<String>, url: &str) {
 
 /// EG3: the DNS host(s) the launched agent's own LLM traffic will reach.
 ///
-/// The deny-by-default egress firewall (a third-party-Extra clamp, or
+/// The deny-by-default egress firewall (a third-party-Extension clamp, or
 /// `--allow-dynamic-domains`, which forces deny-by-default even with an empty
-/// Extra host list) must ALWAYS admit these so the sandboxed agent can actually
+/// Extension host list) must ALWAYS admit these so the sandboxed agent can actually
 /// talk to its model — otherwise the feature breaks the agent it is meant to
-/// protect. Everything ELSE stays gated behind an Extra declaration or a runtime
+/// protect. Everything ELSE stays gated behind an Extension declaration or a runtime
 /// domain grant.
 ///
 /// Resolution order (first authoritative source wins):
@@ -2837,7 +3003,7 @@ fn llm_endpoint_urls(
         .iter()
         .filter(|(key, _)| LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()))
         .map(|(_, value)| value.trim())
-        .filter(|value| crate::agent::extras_launch::egress_host_from_url(value).is_some())
+        .filter(|value| crate::agent::extensions_launch::egress_host_from_url(value).is_some())
         .map(str::to_string)
         .collect();
 
@@ -2937,7 +3103,7 @@ enum NoConnectorBroker {}
 
 #[cfg(not(unix))]
 impl NoConnectorBroker {
-    fn access(&self) -> &crate::agent::extras_launch::ConnectorBrokerAccess {
+    fn access(&self) -> &crate::agent::extensions_launch::ConnectorBrokerAccess {
         match *self {}
     }
 
@@ -2983,16 +3149,10 @@ pub fn sandbox_daemon_session_access(
     let Some(mut url) = session_url.and_then(|url| url::Url::parse(url.trim()).ok()) else {
         return access;
     };
-    let loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(domain)) => domain == "localhost",
-        None => false,
-    };
     let Some(port) = url.port() else {
         return access;
     };
-    if !loopback || url.scheme() != "http" {
+    if !url_names_loopback(&url) || url.scheme() != "http" {
         return access;
     }
     if url.set_host(Some(&sandbox_core::SLIRP_HOST_ADDR.to_string())).is_err() {
@@ -3002,6 +3162,13 @@ pub fn sandbox_daemon_session_access(
     access.host_loopback_port = Some(port);
     access
 }
+
+#[cfg(target_os = "linux")]
+use super::necessary_services::url_names_loopback;
+/// The necessary services of a sandboxed session (§7), kept in their own
+/// module; re-exported here beside [`sandbox_daemon_session_access`].
+#[cfg(target_os = "linux")]
+pub use super::necessary_services::{sandbox_capture_route_access, sandbox_sdk_base_url};
 
 /// How long a launch waits for the daemon to start its agent's browser
 /// session ([`AgentStartArgs::start_direct_browser_session`]), the daemon's
@@ -3040,7 +3207,7 @@ pub(crate) fn direct_browser_session_network(
 
 /// Whether a sandboxed launch must tell the daemon its session's browser has
 /// no network (`ah_rest_server::browser_network`): its sandbox gives the
-/// browser none ([`direct_browser_session_network`]: no network, an Extras
+/// browser none ([`direct_browser_session_network`]: no network, an Extensions
 /// clamp, a Linux egress allowlist), and the session is not the direct one
 /// this launch itself started with that network
 /// (`started_direct_session`). The report is made whatever the launch
@@ -3115,17 +3282,15 @@ async fn mint_limit_ingest_capability(
     session_id: String,
     account: String,
     bind_to_connection: bool,
-) -> Option<(
-    ah_server::rpc::client::SessionIngestCapability,
-    Option<LimitIngestLeaseConnection>,
-)> {
+) -> LimitIngestMint {
+    use ah_server::rpc::client::MintFailure;
     let mint = async {
         let options = crate::rest_cli::observer_local_daemon_ensure_options()
-            .map_err(|error| format!("{error:#}"))?;
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
         let mut stream = crate::daemon::launchd_start::ensure_daemon_running(options)
             .await
-            .map_err(|error| format!("{error:#}"))?;
-        let capability = ah_server::rpc::client::request_session_capability_on_stream(
+            .map_err(|error| MintFailure::Unavailable(format!("{error:#}")))?;
+        let capability = ah_server::rpc::client::request_session_capability_typed(
             &mut stream,
             &session_id,
             std::slice::from_ref(&account),
@@ -3135,28 +3300,48 @@ async fn mint_limit_ingest_capability(
         let lease = bind_to_connection.then(|| {
             LimitIngestLeaseConnection(std::sync::Arc::new(std::sync::Mutex::new(stream)))
         });
-        Ok::<_, String>((capability, lease))
+        Ok::<_, MintFailure>((capability, lease))
     };
     match tokio::time::timeout(LIMIT_INGEST_MINT_TIMEOUT, mint).await {
-        Ok(Ok(minted)) => Some(minted),
-        Ok(Err(reason)) => {
+        Ok(Ok((capability, lease))) => LimitIngestMint::Minted(capability, lease),
+        Ok(Err(MintFailure::Unavailable(reason))) => {
             tracing::debug!(
                 %account,
                 %reason,
-                "account limits: the daemon gave no limit-ingest capability, so the sandboxed \
-                 capture wrapper records no limits"
+                "account limits: the daemon was not reached for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
+        }
+        Ok(Err(MintFailure::Refused(reason))) => {
+            tracing::debug!(
+                %account,
+                %reason,
+                "account limits: the daemon refused a limit-ingest capability"
+            );
+            LimitIngestMint::Refused
         }
         Err(_) => {
             tracing::debug!(
                 %account,
-                "account limits: the daemon did not answer in time, so the sandboxed capture \
-                 wrapper records no limits"
+                "account limits: the daemon did not answer in time for a limit-ingest capability"
             );
-            None
+            LimitIngestMint::NotReached
         }
     }
+}
+
+/// How the daemon answered a request for a limit-ingest capability
+/// ([`mint_limit_ingest_capability`]): it minted one, it was not reached (none
+/// runs, or it did not answer in time), or it answered and refused. A launch on
+/// the host writes the database itself only in the second case (RA-M1b S4a: a
+/// refusal is not a daemon to go around).
+enum LimitIngestMint {
+    Minted(
+        ah_server::rpc::client::SessionIngestCapability,
+        Option<LimitIngestLeaseConnection>,
+    ),
+    NotReached,
+    Refused,
 }
 
 /// The ingest coordinates a sandboxed capture wrapper gets on Linux
@@ -3240,84 +3425,8 @@ fn egress_agent_software(
         .unwrap_or(agent_software)
 }
 
-/// EG3: assemble the sandbox's deny-by-default base egress allowlist.
-///
-/// The list is the third-party-Extra-declared MCP hosts (`extras_hosts`) plus —
-/// whenever the egress firewall will actually be active — the agent's own LLM
-/// endpoint host(s) (`llm_hosts`). When the firewall is inactive the LLM hosts
-/// are NOT added, so a plain open-network launch is never silently forced onto
-/// the deny-by-default dynamic path (a non-empty host list is one of the two
-/// triggers for that path; see `sandbox_core::process` `dynamic` gating).
-///
-/// `firewall_active` mirrors that gate: true when a resolver control channel is
-/// wired (`--allow-dynamic-domains`) or an Extra already declared egress hosts.
 #[cfg(target_os = "linux")]
-fn assemble_base_egress_allowlist(
-    extras_hosts: &[String],
-    llm_hosts: &[String],
-    firewall_active: bool,
-) -> Vec<String> {
-    let mut hosts: Vec<String> = extras_hosts.to_vec();
-    if firewall_active {
-        for llm_host in llm_hosts {
-            if !hosts.iter().any(|existing| existing.eq_ignore_ascii_case(llm_host)) {
-                hosts.push(llm_host.clone());
-            }
-        }
-    }
-    hosts
-}
-
-/// Resolve the uplink and deny-by-default allowlists for a Linux agent sandbox.
-///
-/// A network-isolated coding agent still needs to reach its own model endpoint.
-/// Giving the namespace an unrestricted slirp uplink would also let agent tools
-/// reach arbitrary hosts, so restricted launches enable the uplink only together
-/// with an nftables allowlist. Hostnames use the DNS-informed dynamic allowlist;
-/// IP-literal endpoints (notably hermetic test proxies) use the static IP list
-/// because an IP-literal connection performs no DNS lookup that could populate
-/// the dynamic sets.
-#[cfg(target_os = "linux")]
-#[derive(Debug, PartialEq, Eq)]
-struct SandboxEgressPlan {
-    allow_internet: bool,
-    allowlist_hosts: Vec<String>,
-    allowlist_ips: Vec<std::net::IpAddr>,
-}
-
-#[cfg(target_os = "linux")]
-fn sandbox_egress_plan(
-    unrestricted_network: bool,
-    resolver_control_active: bool,
-    extras_hosts: &[String],
-    llm_hosts: &[String],
-) -> SandboxEgressPlan {
-    let firewall_active =
-        !unrestricted_network || resolver_control_active || !extras_hosts.is_empty();
-    let combined = assemble_base_egress_allowlist(extras_hosts, llm_hosts, firewall_active);
-
-    let mut allowlist_hosts = Vec::new();
-    let mut allowlist_ips = Vec::new();
-    for host in combined {
-        match host.parse::<std::net::IpAddr>() {
-            Ok(ip) if !allowlist_ips.contains(&ip) => allowlist_ips.push(ip),
-            Ok(_) => {}
-            Err(_) => allowlist_hosts.push(host),
-        }
-    }
-
-    // A resolver control channel itself activates the dynamic firewall even
-    // before the first domain grant. Otherwise a restricted launch only gets a
-    // slirp uplink when at least one concrete destination can be enforced.
-    let enforceable_firewall =
-        resolver_control_active || !allowlist_hosts.is_empty() || !allowlist_ips.is_empty();
-
-    SandboxEgressPlan {
-        allow_internet: unrestricted_network || enforceable_firewall,
-        allowlist_hosts,
-        allowlist_ips,
-    }
-}
+use super::necessary_services::{SandboxEgressPlan, sandbox_egress_plan};
 
 #[derive(Debug, Clone)]
 struct ProxyCredentialSessionMaterials {
@@ -3722,6 +3831,12 @@ pub struct AgentStartArgs {
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
 
+    /// Labels (`k=v`) for the task a Direct API launch creates. Set by the
+    /// launchers' `--label` ([`crate::common_agent_flags::CommonAgentFlags`]);
+    /// `ah agent start` itself takes none.
+    #[arg(skip)]
+    pub labels: Vec<String>,
+
     /// A prompt snapshot the launching server already assembled for this
     /// session (`specs/Enabled-Practices.md` § "Prompt assembly"). Its system
     /// text and task-turn text are delivered verbatim and nothing is
@@ -3826,6 +3941,24 @@ pub struct AgentStartArgs {
     #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
     pub resume_session_file: Option<PathBuf>,
 
+    /// The working directory of the execution a relaunch continues: the
+    /// workspace the session's lost process ran in. The launcher resumes that
+    /// execution's own transcript, kept in the agent's home under this
+    /// directory's project key, when it holds more of the conversation than
+    /// the seeded session (`ah_agents::resumed_session::recover_lost_claude_session`).
+    /// Internal surface of the REST server's dormant-session relaunch.
+    #[arg(long = "resume-recover-cwd", value_name = "PATH", hide = true)]
+    pub resume_recover_cwd: Option<PathBuf>,
+
+    /// `ah session new --seed-from`: the `.ah-seed-<uuid>` directory holding
+    /// the seed [`Self::resume_session_file`] names (`crate::session_seed`).
+    /// A seeded launch is a new session, not a continuation: its role and
+    /// task are composed into its first turn as a fresh launch's are, and the
+    /// directory is removed once the agent's adapter has carried the seed
+    /// into the agent's home. Set by the launcher, never parsed.
+    #[arg(skip)]
+    pub seed_dir: Option<PathBuf>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -3862,13 +3995,37 @@ pub struct AgentStartArgs {
     #[arg(long = "starting-point", value_name = "MODE|ID")]
     pub starting_point: Option<StartingPointMode>,
 
-    /// Enable sandbox mode
-    #[arg(long)]
-    pub sandbox: bool,
+    /// The sandbox selection flags every launching command shares
+    /// (`crate::sandbox_selection`, `specs/CLI/sandbox.md` § Sandbox Profile
+    /// Selection). With no selection the launch runs under the built-in
+    /// `local` profile; `--no-sandbox` runs it unsandboxed.
+    #[command(flatten)]
+    pub sandbox_selection: crate::sandbox_selection::SandboxSelectionArgs,
 
-    /// Sandbox type (when sandbox is enabled)
-    #[arg(long, default_value = "local")]
-    pub sandbox_type: String,
+    /// The sandbox override flags every launching command shares (`--mode`,
+    /// `--allow-network`, `--mount-rw`, `--pids-max`, …). `--mode` keeps the
+    /// `--sandbox-mode` spelling the REST server's launch surface uses.
+    #[command(flatten)]
+    pub sandbox_overrides: crate::sandbox_selection::SandboxOverrideArgs,
+
+    /// The spec this launch runs under, once [`Self::resolve_sandbox`] reduced
+    /// the flags above (or read the parent's `--resolved-sandbox-spec`). Every
+    /// sandbox decision of the launch reads it, never the flags.
+    #[arg(skip)]
+    pub resolved_sandbox: Option<crate::sandbox_selection::ResolvedSandbox>,
+
+    /// The `[sandbox]` settings the resolved spec lowers to
+    /// (`crate::sandbox_selection::lower_to_sandbox_config`): what the local
+    /// sandbox, the VM and devcontainer launches and the egress planner read.
+    /// Default (all unset) until [`Self::resolve_sandbox`] runs.
+    #[arg(skip)]
+    pub sandbox_settings: ah_config_types::sandbox::SandboxConfig,
+
+    /// The configuration layers the sandbox resolves against, when the caller
+    /// already loaded them (a direct launcher); otherwise `run` loads them for
+    /// `--cwd`.
+    #[arg(skip)]
+    pub sandbox_config: Option<std::sync::Arc<ah_config_types::sandbox_profiles::EffectiveConfig>>,
 
     /// Where this session's safety measurements live
     /// (`specs/Agent-Safety-Prompts.md`).
@@ -3887,24 +4044,6 @@ pub struct AgentStartArgs {
         env = "AH_SESSION_STATE_DIR"
     )]
     pub session_state_dir: Option<PathBuf>,
-
-    /// The posture a `--sandbox --sandbox-type local` launch builds.
-    ///
-    /// `dynamic` (the default, and the behaviour before this flag existed)
-    /// keeps the host's tree writable and gates reads interactively, which is
-    /// what an interactive agent keeping state under `$HOME` needs.
-    ///
-    /// `static` seals the whole mount tree read-only and re-opens only the
-    /// workspace, the private `/tmp` and the directories the launch binds
-    /// read-write. It is the posture the safety-prompt gate's third condition
-    /// is *satisfiable* in: the dynamic posture does not remount the host's
-    /// root read-only, so `ah_recorder::filesystem_sandbox`'s probe correctly
-    /// reports a writable host view there and every destructive-command prompt
-    /// parks (`specs/Agent-Safety-Prompts.md`, milestone S4). Choosing it
-    /// means the agent's `$HOME` is read-only unless the launch also isolates
-    /// it (`--home-isolation`), which binds the managed home read-write.
-    #[arg(long = "sandbox-mode", value_enum, default_value = "dynamic")]
-    pub sandbox_mode: crate::sandbox::SandboxModeArg,
 
     /// VM orchestrator backend to use when --sandbox-type vm is specified.
     ///
@@ -3945,6 +4084,9 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "auto")]
     pub vm_guest_os: String,
 
+    #[command(flatten)]
+    pub aws_doctor: crate::cloud::aws::AwsStartFlags,
+
     /// Name of an existing VM to use for VM-based sandboxing.
     ///
     /// When specified, uses the named VM instead of creating a temporary one.
@@ -3955,22 +4097,6 @@ pub struct AgentStartArgs {
     /// cleaned up after execution completes.
     #[arg(long)]
     pub vm_name: Option<String>,
-
-    /// Allow network access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_network: Option<bool>,
-
-    /// Allow container access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_containers: Option<bool>,
-
-    /// Allow VM workloads in sandbox
-    #[arg(long = "allow-vms", value_parser = parse_bool)]
-    pub allow_vms: Option<bool>,
-
-    /// Allow KVM access in sandbox
-    #[arg(long, value_parser = parse_bool)]
-    pub allow_kvm: Option<bool>,
 
     /// Enable seccomp filtering
     #[arg(long, value_parser = parse_bool)]
@@ -4034,14 +4160,6 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub minimax_code_model: Option<String>,
 
-    /// Additional writable paths to bind mount
-    #[arg(long)]
-    pub mount_rw: Vec<PathBuf>,
-
-    /// Paths to promote to copy-on-write overlays
-    #[arg(long)]
-    pub overlay: Vec<PathBuf>,
-
     /// Mount the workspace read-only inside the sandbox (bound read-only onto
     /// itself after the writable areas are opened), so the agent changes
     /// nothing in it; `--mount-rw` paths outside it stay writable. Needs
@@ -4049,15 +4167,6 @@ pub struct AgentStartArgs {
     /// `sandbox.read-only-workspace` here.
     #[arg(long = "read-only-workspace")]
     pub read_only_workspace: bool,
-
-    /// Hide a path inside the sandbox (repeatable): a directory is covered by
-    /// an empty one, a file by an empty file. A `--mount-rw`, `--mount-ro` or
-    /// workspace path below it stays reachable with its own class. Needs the
-    /// Linux sandbox in the static posture (`--sandbox --sandbox-mode
-    /// static`), the only posture that hides; refused otherwise rather than
-    /// ignored. The REST server passes a task's `sandbox.blacklist-paths` here.
-    #[arg(long = "blacklist", value_name = "PATH")]
-    pub blacklist: Vec<PathBuf>,
 
     /// Bind a path read-only onto itself inside the sandbox (repeatable),
     /// sealed after the writable areas are opened; below a `--blacklist` path
@@ -4186,10 +4295,10 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
-    /// Add an Extra (by `name` or `name@version`) to the effective set for this
+    /// Add an Extension (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
     /// `--auto-answer`: `effective = (layered [extensions] default ∪ --with) \
-    /// --without`. See `specs/Extras.md`.
+    /// --without`. See `specs/Extensions.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -4198,21 +4307,26 @@ pub struct AgentStartArgs {
     #[arg(long, hide = true)]
     pub print_launch_secret_needs: bool,
 
-    /// Remove an Extra (by name, version-agnostic) from the effective set for
+    /// Print the `[agent-config]` launch report before the agent starts
+    /// (`specs/CLI/agent-config.md`).
+    #[arg(long = "show-agent-config")]
+    pub show_agent_config: bool,
+
+    /// Remove an Extension (by name, version-agnostic) from the effective set for
     /// this launch. Repeatable. Removals always win. See `--with`.
     #[arg(long = "without", value_name = "EXTRA")]
     pub without_extras: Vec<String>,
 
-    /// **EX14** — attach a session-affecting Extra to a specific ROLE (a
+    /// **EX14** — attach a session-affecting Extension to a specific ROLE (a
     /// session-loop sub-agent `planning`/`implementation`/`reviewer`/… or a review
     /// role) for this launch. Format `ROLE:EXTRA[:key=value]`; repeatable. The
     /// role's effective set is `UNION(task session-affecting set, role set)`; only
-    /// `affects_sessions = true` Extras are eligible per-role. See
-    /// `specs/Extras.md` §"Per-Role & Sub-Agent Extras".
+    /// `affects_sessions = true` Extensions are eligible per-role. See
+    /// `specs/Extensions.md` §"Per-Role & Sub-Agent Extensions".
     #[arg(long = "role-with", value_name = "ROLE:EXTRA")]
     pub role_with_extras: Vec<String>,
 
-    /// **EX14** — remove a named Extra from a ROLE's set for this launch. Format
+    /// **EX14** — remove a named Extension from a ROLE's set for this launch. Format
     /// `ROLE:EXTRA`; repeatable. Removes from that role's union. See `--role-with`.
     #[arg(long = "role-without", value_name = "ROLE:EXTRA")]
     pub role_without_extras: Vec<String>,
@@ -4301,6 +4415,14 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The session prompt's notification section (ANC-AREQ4;
+    /// [`super::notification_prompt`]) when it could not be delivered at
+    /// launch because the launch had no initial turn: it rides the first
+    /// follow-up with the rest of the system text
+    /// ([`Self::role_preamble_for_first_follow_up`]). Set by `run`, not a flag.
+    #[arg(skip)]
+    pub notification_section_follow_up: Option<String>,
 
     /// The session row this launch registered for itself and must settle when
     /// its agent exits: under a bare recorder that reports to the local daemon,
@@ -4468,16 +4590,15 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     // (so its priority is stored); true of this hop only, never of a launch
     // the agent makes of its own.
     crate::session_priority::LAUNCH_SESSION_REGISTERED_ENV,
-    // The command supervisor that started this launch, named to it on macOS
-    // so that a stop the supervisor sent the whole tree is not forwarded to
-    // the agent a second time (`ah_proc_contain::walk::tree_signal_sender`).
-    // Read once, at this scrub, and kept for the launch's own stop-signal
-    // handling and its capture wrapper (`launch_tree_signal_sender`); true of
-    // this hop only — an agent's own launches run under no
-    // such supervisor, and one that inherited the pid would read that
-    // process's every `kill(2)` as tree-wide and swallow it. Spelled out
-    // because the constant's module is Unix-only; a test pins the two.
-    "AH_TREE_SIGNAL_SENDER",
+    // The record of the tree-wide stops of the command supervisor that
+    // started this launch, named to it on macOS so that a stop the supervisor
+    // sent the whole tree is not forwarded to the agent a second time
+    // (`ah_proc_contain::tree_stops`). Read once, at this scrub, and kept for
+    // the launch's own stop-signal handling and its capture wrapper
+    // (`launch_tree_stop_record`); true of this hop only — an agent's own
+    // launches run under no such supervisor. Spelled out because the
+    // constant's module is Unix-only; a test pins the two.
+    "AH_TREE_STOP_RECORD",
     // Consumed by the re-run they were meant for; never the agent's.
     RERUN_PREPARED_WORKSPACE_ENV,
     // SDS7: the daemon's data-source grant for this launch, read before the
@@ -4530,7 +4651,7 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
 fn scrub_internal_env_vars() {
     // Read before it goes: the launch still needs it after the scrub.
     #[cfg(unix)]
-    let _ = launch_tree_signal_sender();
+    let _ = launch_tree_stop_record();
     crate::agent_launchers::withhold_shield_values_from_the_environment();
     crate::telemetry::withhold_vendor_credentials_from_the_environment();
     for var in INTERNAL_ENV_VARS {
@@ -4555,36 +4676,37 @@ fn scrub_internal_env_vars_after<T>(resolve: impl FnOnce() -> T) -> T {
     resolved
 }
 
-/// The command supervisor this launch runs under, as it named itself in
-/// `AH_TREE_SIGNAL_SENDER` (macOS; `ah_proc_contain::walk::tree_signal_sender`),
-/// read once: [`scrub_internal_env_vars`] takes the variable out of this
-/// process's environment, and the launch still needs it afterwards, to tell
-/// the supervisor's tree-wide stop from one addressed to it alone.
+/// The record of the tree-wide stops of the command supervisor this launch
+/// runs under, as it named it in `AH_TREE_STOP_RECORD` (macOS;
+/// `ah_proc_contain::tree_stops::tree_stop_record`), read once:
+/// [`scrub_internal_env_vars`] takes the variable out of this process's
+/// environment, and the launch still needs it afterwards, to tell the
+/// supervisor's tree-wide stop from one addressed to it alone.
 #[cfg(unix)]
-pub(crate) fn launch_tree_signal_sender() -> Option<libc::pid_t> {
-    static SENDER: std::sync::OnceLock<Option<libc::pid_t>> = std::sync::OnceLock::new();
-    *SENDER.get_or_init(ah_proc_contain::walk::tree_signal_sender)
+pub(crate) fn launch_tree_stop_record() -> Option<&'static std::path::Path> {
+    static RECORD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    RECORD.get_or_init(ah_proc_contain::tree_stops::tree_stop_record).as_deref()
 }
 
-/// Name `sender`, the command supervisor this launch runs under, to the
-/// request-capture wrapper `command` starts (`llm-api-proxy
-/// raw-tls-mitm-launch`), which forwards stops to the agent as this launch
-/// forwards them to it, and must tell the supervisor's tree-wide stop apart
-/// as well (specs/LLM-Request-Capture.md, "When capture runs"). The wrapper
-/// reads the name and does not pass it to the agent. A command that is the
-/// agent itself is not given it: the agent's own launches run under no such
-/// supervisor ([`INTERNAL_ENV_VARS`]).
+/// Name `record`, the record of the tree-wide stops of the command supervisor
+/// this launch runs under, to the request-capture wrapper `command` starts
+/// (`llm-api-proxy raw-tls-mitm-launch`), which forwards stops to the agent as
+/// this launch forwards them to it, and must tell the supervisor's tree-wide
+/// stop apart as well (specs/LLM-Request-Capture.md, "When capture runs").
+/// The wrapper reads the name and does not pass it to the agent. A command
+/// that is the agent itself is not given it: the agent's own launches run
+/// under no such supervisor ([`INTERNAL_ENV_VARS`]).
 #[cfg(unix)]
-pub(crate) fn name_tree_signal_sender_to_capture_wrapper(
+pub(crate) fn name_tree_stop_record_to_capture_wrapper(
     command: &mut std::process::Command,
-    sender: Option<libc::pid_t>,
+    record: Option<&std::path::Path>,
 ) {
-    let Some(sender) = sender else {
+    let Some(record) = record else {
         return;
     };
     // The subcommand `agent_launchers` builds the wrapper with.
     if command.get_args().any(|arg| arg == "raw-tls-mitm-launch") {
-        command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        command.env(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, record);
     }
 }
 
@@ -5042,11 +5164,6 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn default_allow_kvm() -> bool {
-    Path::new("/dev/kvm").exists()
-}
-
 /// The headline a failed Linux sandbox launch is reported under.
 ///
 /// It is built from the [`SandboxEgressPlan`] the sandbox was actually
@@ -5139,36 +5256,26 @@ pub(crate) enum ExecutionTarget {
 }
 
 impl ExecutionTarget {
-    /// Resolve the execution target from the two flags that select it.
-    ///
-    /// `sandbox_type` is the already-normalized launcher spelling (`local`,
-    /// `devcontainer`, `vm`); `ah review` normalizes its `remote-*` aliases
-    /// through `review_launcher_sandbox_type` before calling in. Unrecognized
-    /// values resolve to [`Self::LocalSandbox`] because that is where the
-    /// dispatch in `run()` sends them (and where `validate_args` rejects them).
-    pub(crate) fn resolve(sandbox_enabled: bool, sandbox_type: &str) -> Self {
-        if !sandbox_enabled {
-            return Self::Host;
-        }
-        match sandbox_type {
-            "vm" => Self::Vm,
-            "devcontainer" => Self::Devcontainer,
-            _ => Self::LocalSandbox,
+    /// The execution target of a resolved sandbox kind.
+    pub(crate) fn resolve(kind: ah_domain_types::sandbox::SandboxKind) -> Self {
+        match kind {
+            ah_domain_types::sandbox::SandboxKind::Disabled => Self::Host,
+            ah_domain_types::sandbox::SandboxKind::Local => Self::LocalSandbox,
+            ah_domain_types::sandbox::SandboxKind::Devcontainer => Self::Devcontainer,
+            ah_domain_types::sandbox::SandboxKind::Vm => Self::Vm,
         }
     }
 
-    /// Human-readable description of the resolved target, including the flag
-    /// state that produced it, for the refusal message.
-    fn describe(self, sandbox_type: &str) -> String {
+    /// Human-readable description of the resolved target, naming the
+    /// selection that produced it (`flag` is the command's selection flag,
+    /// `--sandbox-profile`, or `ah review`'s `--sandbox-type`), for the refusal
+    /// message.
+    fn describe(self, flag: &str, profile: &str) -> String {
         match self {
             Self::Host => "the host itself (no sandbox is enabled)".to_string(),
-            Self::LocalSandbox => {
-                format!("the host-local sandbox (--sandbox-type {sandbox_type})")
-            }
-            Self::Devcontainer => {
-                "a devcontainer executor (--sandbox-type devcontainer)".to_string()
-            }
-            Self::Vm => "a VM executor (--sandbox-type vm)".to_string(),
+            Self::LocalSandbox => format!("the host-local sandbox ({flag} {profile})"),
+            Self::Devcontainer => format!("a devcontainer executor ({flag} {profile})"),
+            Self::Vm => format!("a VM executor ({flag} {profile})"),
         }
     }
 
@@ -5238,14 +5345,16 @@ pub(crate) struct ExecutionTargetSelectors<'a> {
 /// request is refused rather than coerced, because silently upgrading an
 /// invocation to a VM would be just as surprising as silently downgrading it.
 pub(crate) fn ensure_execution_target_honors_selectors(
-    sandbox_enabled: bool,
-    sandbox_type: &str,
+    kind: ah_domain_types::sandbox::SandboxKind,
+    flag: &str,
+    profile: &str,
     selectors: ExecutionTargetSelectors<'_>,
 ) -> anyhow::Result<()> {
-    let target = ExecutionTarget::resolve(sandbox_enabled, sandbox_type);
+    let target = ExecutionTarget::resolve(kind);
+    let sandbox_enabled = kind != ah_domain_types::sandbox::SandboxKind::Disabled;
 
     // Selectors only the VM executor reads. Evidence: `--vm-orchestrator` and
-    // `--vm-guest-os` are read by `validate_args` (under `sandbox_type == "vm"`),
+    // `--vm-guest-os` are read by `validate_args` (under the `vm` kind),
     // `resolve_vm_starting_point_image`, and `create_vm_orchestrator`;
     // `--vm-name` by `resolve_vm_starting_point_image` and `run_in_vm`. None of
     // them is read on the devcontainer or host-local paths.
@@ -5308,18 +5417,14 @@ pub(crate) fn ensure_execution_target_honors_selectors(
     // When any VM-only selector is present only `vm` will do; otherwise either
     // image-backed executor satisfies the request.
     let needed = if vm_only.is_empty() {
-        "--sandbox-type vm (or --sandbox-type devcontainer)"
+        format!("{flag} vm (or {flag} devcontainer)")
     } else {
-        "--sandbox-type vm"
+        format!("{flag} vm")
     };
     let remedy = if sandbox_enabled {
         format!("Pass {needed} to run there")
     } else {
-        format!(
-            "Enable the sandbox and pass {needed} to run there \
-             (`ah agent start` spells this `--sandbox {needed}`; the direct launchers \
-             such as `ah codex` and `ah review` sandbox by default, so drop `--no-sandbox`)"
-        )
+        format!("Enable the sandbox and pass {needed} to run there (drop --no-sandbox)")
     };
 
     let offending_flags: Vec<&str> = vm_only
@@ -5334,7 +5439,7 @@ pub(crate) fn ensure_execution_target_honors_selectors(
          would run {} while the requested executor was ignored. \
          {}, or drop {} to run on the resolved target on purpose.",
         requirements.join("; "),
-        target.describe(sandbox_type),
+        target.describe(flag, profile),
         target.execution_locus(),
         remedy,
         offending_flags.join(", ")
@@ -5463,7 +5568,7 @@ impl AgentStartArgs {
     /// it is sandboxed and has no session token of its own; `None` otherwise.
     fn direct_browser_profiles(&self) -> Option<Vec<String>> {
         use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
-        if !self.sandbox
+        if !self.sandboxed()
             || ah_proc_contain::server_secrets::var(SESSION_TOKEN_ENV)
                 .is_ok_and(|token| !token.trim().is_empty())
         {
@@ -5475,11 +5580,12 @@ impl AgentStartArgs {
 
     /// Report to the daemon that this launch's sandbox has no network for
     /// the session's browser ([`executor_session_must_narrow_browser_network`]).
-    /// A launch without a session token (no daemon session) has nothing to
-    /// narrow. Any failure stops the launch: starting the agent un-narrowed
-    /// would let its browser reach a network its sandbox does not.
+    /// A launch without a session token or listener has nothing to narrow
+    /// ([`crate::browser_session::SessionBrowserClient::for_narrowing`]).
+    /// Any failure stops the launch: starting the agent un-narrowed would
+    /// let its browser reach a network its sandbox does not.
     async fn narrow_executor_session_browser_network(&self) -> anyhow::Result<()> {
-        let Some(client) = crate::browser_session::SessionBrowserClient::from_env()? else {
+        let Some(client) = crate::browser_session::SessionBrowserClient::for_narrowing()? else {
             return Ok(());
         };
         client.narrow_network().await.map_err(|failure| {
@@ -5593,8 +5699,8 @@ impl AgentStartArgs {
     fn llm_traffic_route(
         &self,
         agent_software: AgentSoftware,
-    ) -> crate::agent::extras_launch::LlmTrafficRoute {
-        use crate::agent::extras_launch::LlmTrafficRoute;
+    ) -> crate::agent::extensions_launch::LlmTrafficRoute {
+        use crate::agent::extensions_launch::LlmTrafficRoute;
         if self.remote_llm_proxy.is_some() {
             return LlmTrafficRoute::Unshielded {
                 why: "the agent's LLM traffic goes through the remote LLM proxy's device relay, \
@@ -5830,7 +5936,7 @@ impl AgentStartArgs {
         mut cmd: tokio::process::Command,
         context: &'static str,
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
-        mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        mut extras_teardown_guard: Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
         git_worktree: Option<PreparedWorkspace>,
         limit_rollover: Option<crate::agent::limit_rollover::LimitRolloverWatch>,
@@ -5841,7 +5947,7 @@ impl AgentStartArgs {
         }
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
         #[cfg(unix)]
-        name_tree_signal_sender_to_capture_wrapper(cmd.as_std_mut(), launch_tree_signal_sender());
+        name_tree_stop_record_to_capture_wrapper(cmd.as_std_mut(), launch_tree_stop_record());
         // Stdin is the one stream that must NOT be blindly inherited: agents that
         // take their prompt on stdin (Claude Code / Codex in `--print` mode) have
         // a redirect to a prompt file, and an unconditional `Stdio::inherit()`
@@ -5900,11 +6006,11 @@ impl AgentStartArgs {
             Some(waited) => waited.exit_code(),
             None => {
                 let mut std_cmd = cmd.into_std();
-                let tree_sender = launch_tree_signal_sender();
+                let tree_stops = launch_tree_stop_record();
                 let status = tokio::task::spawn_blocking(move || {
                     ah_proc_contain::forward_signals::run_as_stand_in_under(
                         &mut std_cmd,
-                        tree_sender,
+                        tree_stops,
                     )
                 })
                 .await
@@ -5935,9 +6041,9 @@ impl AgentStartArgs {
         // release it (a no-op for any other launch).
         Self::release_host_home_projections_of_this_process().await;
         // The child has exited; this process is about to `process::exit`, which
-        // bypasses the Extras teardown guard's `Drop`. Run teardown explicitly
+        // bypasses the Extensions teardown guard's `Drop`. Run teardown explicitly
         // now — mirroring the agent-home cleanup above — so the foreground
-        // spawn-wait-exit launch leaves no materialized Extra artifacts behind.
+        // spawn-wait-exit launch leaves no materialized Extension artifacts behind.
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
@@ -6017,14 +6123,14 @@ impl AgentStartArgs {
         // The re-run is this launch again, under the same supervisor: it
         // reads the name and takes it out of its environment as this one did.
         #[cfg(unix)]
-        if let Some(sender) = launch_tree_signal_sender() {
-            command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        if let Some(record) = launch_tree_stop_record() {
+            command.env(ah_proc_contain::tree_stops::TREE_STOP_RECORD_ENV, record);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            let tree_sender = launch_tree_signal_sender();
+            let tree_stops = launch_tree_stop_record();
             let status = tokio::task::spawn_blocking(move || {
-                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_sender)
+                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_stops)
             })
             .await
             .context("the launch thread panicked")?
@@ -6113,7 +6219,7 @@ impl AgentStartArgs {
         // proxy. Every route below that does not build the capture wrapper
         // with them refuses the launch instead of running it unshielded.
         let department_shield_patterns =
-            crate::agent::extras_launch::exported_department_shield_patterns();
+            crate::agent::extensions_launch::exported_department_shield_patterns();
         let refuse_unshielded = |why: &str| -> anyhow::Error {
             anyhow::anyhow!(
                 "refusing to launch: this launch's connectors declare shield_patterns {:?}, \
@@ -6147,8 +6253,8 @@ impl AgentStartArgs {
                 // (Credential-Switching-Shim.md Q2), nor on a Windows host
                 // without a sandbox (decision Q97).
                 super::remote_llm_proxy::RelayPlacement::for_launch(
-                    self.sandbox,
-                    cfg!(target_os = "linux") && self.sandbox_type == "local",
+                    self.sandboxed(),
+                    cfg!(target_os = "linux") && self.sandboxed_locally(),
                     cfg!(windows),
                 ),
             ))
@@ -6242,6 +6348,9 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // The adapter has carried a seeded session into the agent's home: its
+        // seed directory leaves the working directory before the agent runs.
+        self.remove_carried_seed();
         if self.acp_stdio {
             // `ah tui acp-client` hands the agent its own stdin and stdout
             // instead of driving it (`acp_stdio_launch_check` made sure this
@@ -6320,9 +6429,7 @@ impl AgentStartArgs {
             // The Linux sandbox arm runs this command (the wrapper) inside the
             // namespace sandbox, as it does the remote relay above, and the
             // macOS one inside the Seatbelt profile.
-            crate::agent_launchers::WrapperSandbox::for_local_launch(
-                self.sandbox && self.sandbox_type == "local",
-            ),
+            crate::agent_launchers::WrapperSandbox::for_local_launch(self.sandboxed_locally()),
         );
         let Some(crate::agent_launchers::TransparentCaptureWrapper {
             program: proxy_program,
@@ -6519,7 +6626,7 @@ impl AgentStartArgs {
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
-        extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        extras_teardown_guard: Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
         git_worktree: Option<PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
@@ -6538,8 +6645,9 @@ impl AgentStartArgs {
         // stage is in `prepare_agent_command_with_optional_request_capture`,
         // and a baseline exec'd past it would send its feed turns to the
         // model. Nor, for the same reason, a prefix-normalization launch
-        // (FM-AREQ37).
+        // (FM-AREQ37). Nor one whose agent-config delivery ends with the agent.
         if !self.request_capture_should_wrap_agent(agent_software)
+            && !extras_teardown_guard.as_ref().is_some_and(|g| g.must_outlive_agent())
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
@@ -6548,7 +6656,7 @@ impl AgentStartArgs {
             // `--acp-stdio` adds its bridge flag to the prepared command.
             && !self.acp_stdio
         {
-            // Raw `exec` replaces the process image, so the materialized Extra
+            // Raw `exec` replaces the process image, so the materialized Extension
             // artifacts must remain on disk for the agent to read them for the
             // whole session; there is no post-child point at which to tear them
             // down (this process becomes the agent). Teardown here is therefore
@@ -6878,6 +6986,12 @@ impl AgentStartArgs {
             repository = %source_path.display(),
             "running the agent launch inside the clone's path-preserving view"
         );
+        // Recorded before the agent starts (`specs/CLI/README.md` § "Session
+        // Workspace Recording"): the row the launcher registered names the
+        // source checkout and no provider, and the re-run, which only finds
+        // itself inside a branch, prepares nothing it could record.
+        self.record_bound_launch_workspace(provider, &workspace, exec_path, source_path)
+            .await;
         // The re-run sees a branch it did not prepare, and so would not know
         // the workspace exists; what it reports about it (the ACP
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
@@ -6930,6 +7044,58 @@ impl AgentStartArgs {
             }
         }
         crate::agent::launch_wait::exit_like(ended.status)
+    }
+
+    /// Record the clone this launch prepared, and bound over `source_path` for
+    /// its agent, on the session row its launcher registered for it
+    /// (`specs/CLI/README.md` § "Session Workspace Recording"): the resolved
+    /// `provider` and working-copy mode, `source_path` as the workspace path
+    /// (where the agent sees its files, and the checkout the session's other
+    /// readers keep using once the clone is gone), and the clone's own path
+    /// and dataset as its bound clone. `ah session show` reports it as an
+    /// isolated run, and `ah session run` enters the same view of it
+    /// (`crate::session_run`).
+    ///
+    /// Only a row registered for this very launch is written: the recording
+    /// launcher's (`AH_LAUNCH_SESSION_REGISTERED`), a detached launch's, or
+    /// the one this launch adopted. An inherited `AH_SESSION_ID` may name an
+    /// enclosing session, whose workspace this is not. Without such a row
+    /// (a bare `--no-record` launch) nothing is recorded.
+    async fn record_bound_launch_workspace(
+        &self,
+        provider: &str,
+        workspace: &PreparedWorkspace,
+        exec_path: &Path,
+        source_path: &Path,
+    ) {
+        let session_id = self
+            .adopted_session_row
+            .as_ref()
+            .map(|row| row.session_id.clone())
+            .or_else(crate::detach::detached_child_session_id)
+            .or_else(crate::session_priority::launch_registered_session_id);
+        let Some(session_id) = session_id else {
+            tracing::debug!(
+                clone = %exec_path.display(),
+                "no session row was registered for this launch; its workspace is not recorded"
+            );
+            return;
+        };
+        let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await else {
+            return;
+        };
+        // Empty when the provider's cleanup token names no dataset; the
+        // contract says so (`BoundClone::dataset`).
+        let dataset =
+            crate::run_sessions::clone_dataset_from_cleanup_token(&workspace.cleanup_token)
+                .unwrap_or_default();
+        runs.record_workspace(
+            provider,
+            source_path,
+            Some((exec_path, dataset.as_str())),
+            Some(workspace.working_copy.as_str()),
+        )
+        .await;
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -7037,7 +7203,7 @@ impl AgentStartArgs {
     }
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
-        self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+        self.sandboxed_in_guest()
     }
 
     /// Take over the stop-signal handling this launch installed before it
@@ -7096,7 +7262,7 @@ impl AgentStartArgs {
     /// `run()` branches on exactly this value, so a test that pins this pins
     /// the real dispatch decision without booting anything.
     pub(crate) fn execution_target(&self) -> ExecutionTarget {
-        ExecutionTarget::resolve(self.sandbox, &self.sandbox_type)
+        ExecutionTarget::resolve(self.sandbox_kind())
     }
 
     /// How the devcontainer or VM guest this launch runs the agent in
@@ -7140,7 +7306,7 @@ impl AgentStartArgs {
     }
 
     fn vm_recipe_guest_workdir(&self, start_dir: &Path) -> Option<String> {
-        if !(self.sandbox && self.sandbox_type == "vm") {
+        if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Vm {
             return None;
         }
         let recipe_path = match discover_linux_vm_recipe(start_dir) {
@@ -7183,10 +7349,13 @@ impl AgentStartArgs {
     }
 
     fn vm_session_runtime_env(&self, start_dir: &Path) -> BTreeMap<String, String> {
-        let recipe_path = match self.sandbox_type.as_str() {
-            "vm" if self.sandbox => discover_linux_vm_recipe(start_dir),
-            "devcontainer" if self.sandbox => discover_devcontainer_recipe(start_dir),
-            _ => return BTreeMap::new(),
+        let recipe_path = match self.sandbox_kind() {
+            ah_domain_types::sandbox::SandboxKind::Vm => discover_linux_vm_recipe(start_dir),
+            ah_domain_types::sandbox::SandboxKind::Devcontainer => {
+                discover_devcontainer_recipe(start_dir)
+            }
+            ah_domain_types::sandbox::SandboxKind::Disabled
+            | ah_domain_types::sandbox::SandboxKind::Local => return BTreeMap::new(),
         };
         let Ok(recipe_path) = recipe_path else {
             return BTreeMap::new();
@@ -7215,7 +7384,7 @@ impl AgentStartArgs {
     }
 
     fn devcontainer_image_workdir(&self, image_ref: &str) -> Option<String> {
-        if !(self.sandbox && self.sandbox_type == "devcontainer") {
+        if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Devcontainer {
             return None;
         }
         let runtime = if which::which("docker").is_ok() {
@@ -8567,9 +8736,9 @@ impl AgentStartArgs {
         // `--api-base-url` wins over every other target source
         // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
         // §3.5) names the server otherwise. Either way this launch is a thin
-        // REST client of that server.
-        crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
-            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
+        // REST client of that server. The launchers decide by the same rule,
+        // which keeps a recorded launch here.
+        crate::common_agent_flags::launch_server_target(self.no_record, self.server.as_deref())
     }
 
     /// `--priority` for the **`ah agent start` command** run locally: resolve
@@ -8675,14 +8844,95 @@ impl AgentStartArgs {
     /// to, or whenever no role was selected. So the preamble rides exactly the
     /// turn the specification calls "the initial user turn" — which for a
     /// session started empty is the first thing anybody says to it.
+    /// Whether the launch's prompt is composed into a first turn with the
+    /// session's role and task fragments: a fresh launch and a seeded one
+    /// (`--seed-from`, whose seed carries only the parent's history), not a
+    /// continuation, whose restored session already holds its first turn.
+    pub(crate) fn composes_first_turn(&self) -> bool {
+        self.resume_session_file.is_none() || self.seed_dir.is_some()
+    }
+
+    /// Remove a seeded launch's seed directory ([`Self::seed_dir`]) once its
+    /// adapter has carried the seed: the directory is in the working
+    /// directory the agent works in, and the agent's own session is now in
+    /// its home. A failure is logged; the launcher removes it again when the
+    /// launch ends.
+    fn remove_carried_seed(&self) {
+        let Some(dir) = self.seed_dir.as_deref().filter(|dir| dir.exists()) else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(dir) {
+            tracing::warn!(dir = %dir.display(), "could not remove the carried seed: {error}");
+        }
+    }
+
     pub(crate) fn role_preamble_for_first_follow_up(&self) -> anyhow::Result<Option<String>> {
         if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
         }
-        match self.resolve_prompt_snapshot()? {
-            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent),
-            None => Ok(None),
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let preamble = match &snapshot {
+            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent)?,
+            None => None,
+        };
+        // The notification section rides with the system text it belongs
+        // after (ANC-AREQ4), when the launch had no initial turn to carry it.
+        Ok(match (&self.notification_section_follow_up, preamble) {
+            (Some(section), Some(preamble)) => {
+                Some(super::notification_prompt::insert_after_system_text(
+                    &preamble,
+                    snapshot.as_ref().map_or("", |snapshot| snapshot.system_text.as_str()),
+                    section,
+                ))
+            }
+            (Some(section), None) => Some(section.clone()),
+            (None, preamble) => preamble,
+        })
+    }
+
+    /// Deliver the session prompt's notification section for `tier`
+    /// (ANC-AREQ4; [`super::notification_prompt`]) on the channel the
+    /// session's system text travels on. A `none` session gets none.
+    ///
+    /// # Errors
+    ///
+    /// A section that cannot be loaded, and a prompt snapshot whose recorded
+    /// delivery is unknown.
+    pub(crate) fn deliver_notification_section(
+        &mut self,
+        config: &mut AgentLaunchConfig,
+        tier: ah_agents::notification_capability::NotificationTier,
+    ) -> anyhow::Result<()> {
+        use super::notification_prompt::{SectionDelivery, deliver_section, load_section};
+        let Some(section) = load_section(&self.ah_lib, tier)? else {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_prompt",
+                tier = tier.as_str(),
+                "no notification reader reaches the session, so its prompt has no notification \
+                 section"
+            );
+            return Ok(());
+        };
+        let snapshot = self.resolve_prompt_snapshot()?;
+        let delivery = deliver_section(
+            config,
+            self.agent,
+            snapshot.as_ref(),
+            self.resume_session_file.is_some(),
+            &section,
+        )?;
+        if delivery == SectionDelivery::FirstFollowUp {
+            self.notification_section_follow_up = Some(section);
         }
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_prompt",
+            tier = tier.as_str(),
+            delivery = ?delivery,
+            "the session prompt carries the notification section of its tier"
+        );
+        Ok(())
     }
 
     /// Resolve the model string for the remote `AgentChoice`.
@@ -8707,6 +8957,50 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
+    }
+
+    /// `--label k=v` values as the request's label map.
+    ///
+    /// Strict: a value without `=`, an empty key, a key with whitespace or
+    /// control characters, and one key given two different values are refused
+    /// with the syntax. Keys in a namespace the server writes or polices are
+    /// refused here too (`ah.manager.*`, `ah.workspace.*`, `ah.launch.*`,
+    /// `agentHarbor*`, any case): the server would refuse them, and a worker
+    /// launch is the wrong place to learn that late. The dedicated flags
+    /// (`--executor`, `--role`, ...) set the labels those namespaces mean.
+    pub(crate) fn parse_launch_labels(
+        labels: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, String>> {
+        let mut parsed = std::collections::HashMap::new();
+        for label in labels {
+            let Some((key, value)) = label.split_once('=') else {
+                anyhow::bail!("Invalid label '{label}'. Use k=v syntax.");
+            };
+            if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "Invalid label '{label}'. Use k=v syntax: the key is non-empty and has no \
+                     whitespace."
+                );
+            }
+            let lower = key.to_ascii_lowercase();
+            if lower.starts_with("ah.manager.")
+                || lower.starts_with("ah.workspace.")
+                || lower.starts_with("ah.launch.")
+                || lower.starts_with("agentharbor")
+            {
+                anyhow::bail!(
+                    "label '{key}' is in a namespace the server owns (ah.manager.*, \
+                     ah.workspace.*, ah.launch.*, agentHarbor*) and cannot be set with --label; \
+                     use the launch flag that means it (--executor, --role, ...)"
+                );
+            }
+            if let Some(previous) = parsed.insert(key.to_string(), value.to_string()) {
+                if previous != value {
+                    anyhow::bail!("label '{key}' is given two different values");
+                }
+            }
+        }
+        Ok(parsed)
     }
 
     /// Build the [`CreateTaskRequest`] a Direct API `agent start` POSTs to the
@@ -8740,22 +9034,16 @@ impl AgentStartArgs {
         // creating any task until these settings can be faithfully forwarded.
         // `--read-only-workspace` and a non-default `--sandbox-mode` are
         // listed too: a per-agent launcher with a server target drops its
-        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandbox`
+        // implicit local sandbox (Self-Hosted-Fleet M14), so `self.sandboxed()`
         // alone no longer catches them there.
-        if self.sandbox
+        // What the invocation asked for, not what it resolved to: a launch
+        // with no selection resolves to the `local` profile, which is this
+        // machine's default and not a request about the server's.
+        if self.sandbox_explicitly_requested()
             || self.read_only_workspace
-            || !self.blacklist.is_empty()
             || !self.mount_ro.is_empty()
-            || self.sandbox_mode != crate::sandbox::SandboxModeArg::Dynamic
-            || !matches!(self.sandbox_type.as_str(), "" | "local")
-            || self.allow_network.is_some()
-            || self.allow_containers.is_some()
-            || self.allow_vms.is_some()
-            || self.allow_kvm.is_some()
             || self.seccomp.is_some()
             || self.seccomp_debug.is_some()
-            || !self.mount_rw.is_empty()
-            || !self.overlay.is_empty()
             || self.allowed_sudo_commands.is_some()
             || self.allow_dynamic_sudo
             || self.sudo_run_as.is_some()
@@ -8870,7 +9158,8 @@ impl AgentStartArgs {
             delivery: None,
             output,
             task_executor,
-            extras: None,
+            // Unresolved; see `start_direct_remote_extensions.rs`.
+            extensions: self.direct_remote_extensions_request()?,
             manager,
             // Agentic-UX M9: `--executor <id>` rides the placement label the
             // hosted task path already reads
@@ -8879,7 +9168,9 @@ impl AgentStartArgs {
             // already there. Inventing a second field would have given the
             // server two places to look and the two a chance to disagree.
             labels: {
-                let mut labels = std::collections::HashMap::new();
+                // The caller's `--label k=v` first, so the labels the other
+                // flags mean (placement, role) cannot be overridden by one.
+                let mut labels = Self::parse_launch_labels(&self.labels)?;
                 if let Some(executor_id) =
                     self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty())
                 {
@@ -8973,8 +9264,13 @@ impl AgentStartArgs {
     /// helper (same auth resolution as every other REST-backed command) and
     /// never touches the local daemon: no PID file is read or written, and
     /// `ah_server::ensure_daemon_running` is unreachable from here.
+    ///
+    /// It refuses a session under a third-party grant first, then caps the
+    /// launch's Extension selection (`start_direct_remote_extensions.rs`).
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
+        Self::refuse_direct_remote_under_third_party_grant(base_url)?;
         let mut request = self.build_direct_remote_task_request()?;
+        Self::cap_direct_remote_extensions(base_url, &mut request)?;
         // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
         // is resolved and authenticated by the resolver every REST-backed
         // command shares: the session `ah login` stored for it (renewed when
@@ -9133,7 +9429,7 @@ impl AgentStartArgs {
     /// `--cwd`.
     ///
     /// The policy-floor gate and the session must read the **same** repository
-    /// layers. The session's own resolutions (Extras, role Extras, credential
+    /// layers. The session's own resolutions (Extensions, role Extensions, credential
     /// projection, the role prompt) used to take `--cwd` literally while the gate
     /// walked up from it, so a launch from a subdirectory was gated on one
     /// repository's `.agents/config.toml` and configured by another's (or by
@@ -9276,25 +9572,28 @@ impl AgentStartArgs {
                 SecurityValue::text("disabled"),
             );
         }
-        if let Some(allow_network) = self.allow_network {
+        // The invocation's own flags; the configuration's values are already
+        // in `requests` above.
+        let flags_given = &self.sandbox_overrides;
+        if let Some(allow_network) = flags_given.allow_network {
             push_flag(
                 SecurityCriticalKey::SandboxAllowNetwork,
                 SecurityValue::Bool(allow_network),
             );
         }
-        if let Some(allow_containers) = self.allow_containers {
+        if let Some(allow_containers) = flags_given.allow_containers {
             push_flag(
                 SecurityCriticalKey::SandboxContainers,
                 SecurityValue::Bool(allow_containers),
             );
         }
-        if let Some(allow_vms) = self.allow_vms {
+        if let Some(allow_vms) = flags_given.allow_vms {
             push_flag(
                 SecurityCriticalKey::SandboxVm,
                 SecurityValue::Bool(allow_vms),
             );
         }
-        if let Some(allow_kvm) = self.allow_kvm {
+        if let Some(allow_kvm) = flags_given.allow_kvm {
             push_flag(
                 SecurityCriticalKey::SandboxAllowKvm,
                 SecurityValue::Bool(allow_kvm),
@@ -9354,6 +9653,21 @@ impl AgentStartArgs {
             .context("writing the launch's secret needs to stdout")?;
             return Ok(());
         }
+        // The sandbox spec, reduced once before any side effect (or taken
+        // from the parent's `--resolved-sandbox-spec`): every sandbox decision
+        // below reads it, never the flags (`specs/Sandboxing/Sandbox-Spec.md`
+        // § Reduction at the edge). A direct launcher resolved it already,
+        // with its implied selections.
+        // It is lowered (and a field no launch path enforces refused) after
+        // the policy floor and the argument validation, which report first.
+        if self.resolved_sandbox.is_none() {
+            let resolved = self.resolve_sandbox_spec(&[])?;
+            self.adopt_sandbox(resolved)?;
+        }
+        if self.sandbox_selection.print_sandbox_spec {
+            let spec = &self.resolved_sandbox.as_ref().expect("resolved above").spec;
+            return crate::sandbox_selection::print_spec(spec);
+        }
         // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
         // bare: reduced to the bare name every reader below takes, or refused
         // with the reason, before any side effect (a remote proxy would
@@ -9381,6 +9695,7 @@ impl AgentStartArgs {
             self.agent,
             self.acp_agent_cmd.as_deref(),
             self.prompt.is_some(),
+            self.model.is_some(),
             self.direct_remote_base_url().is_some(),
             self.skips_host_workspace_prep_for_remote_sandbox(),
         )?;
@@ -9455,6 +9770,17 @@ impl AgentStartArgs {
         // marker here and carries this root through to sandbox construction.
         self.validate_args()?;
 
+        self.lower_sandbox()?;
+
+        // The session record stores the spec this session runs under and its
+        // digest (`Sandbox-Spec.md` § Crossing process boundaries), so audit
+        // and `ah session show` report what it actually ran under.
+        if let (Some(session_id), Some(resolved)) = (&self.session_id, &self.resolved_sandbox) {
+            if let Some(runs) = crate::run_sessions::RunSessions::open(session_id).await {
+                runs.record_sandbox_spec(&resolved.spec).await;
+            }
+        }
+
         // `--branch <id>`: run **in** a branch `ah branch create` already made,
         // rather than provisioning a workspace of this launch's own. Resolved
         // here — after validation, before the cgroup scope, credentials or
@@ -9493,7 +9819,7 @@ impl AgentStartArgs {
         };
 
         #[cfg(target_os = "linux")]
-        let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
+        let delegated_cgroup_root = if self.sandboxed_locally() {
             Some(self.acquire_delegated_cgroup_root().await?)
         } else {
             None
@@ -9512,7 +9838,7 @@ impl AgentStartArgs {
 
         // Where this launch runs. Settled here — after the delegated scope, so
         // a scope relaunch cannot prepare a second workspace, and before
-        // credentials, Extras or a desktop session, so a re-run inside a
+        // credentials, Extensions or a desktop session, so a re-run inside a
         // branch view does not duplicate any of them. This either returns the
         // workspace this process prepared and owns, or (for a clone, which is
         // presented at the repository path) re-runs the launch inside the view
@@ -9610,11 +9936,7 @@ impl AgentStartArgs {
                 &granted,
                 &self.data_sources_write,
             )?;
-            grant::require_path_hiding_sandbox(
-                &self.directory_exposure,
-                self.sandbox,
-                &self.sandbox_type,
-            )?;
+            grant::require_path_hiding_sandbox(&self.directory_exposure, self.sandbox_kind())?;
         }
 
         // The launch's account (remote or local), selected and recorded on the
@@ -9731,7 +10053,7 @@ impl AgentStartArgs {
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
-            self.sandbox,
+            self.sandboxed(),
         ) && self.remote_llm_proxy.is_none()
             && !self.acp_stdio;
 
@@ -9912,6 +10234,8 @@ impl AgentStartArgs {
             super::monitor::session_database_path(),
             &super::monitor::authenticated_org(),
         );
+        // After the session id is adopted, before the arguments are read below.
+        config = self.recover_lost_execution(agent_software, config)?;
 
         // Agent notification channel M4 (`native-hook`): for an agent with a
         // hook contract, ask its adapter to install the notification hook.
@@ -9971,8 +10295,7 @@ impl AgentStartArgs {
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
-            && self.sandbox
-            && self.sandbox_type == "local"
+            && self.sandboxed_locally()
             && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
         {
             bind_notification_drain_endpoint(session_binding)
@@ -9997,8 +10320,9 @@ impl AgentStartArgs {
         // to the proxy below (managed proxy) or by the capture wrapper.
         //
         // The agent is launched for it too: the adapter starts the conversation
-        // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // under the id the spec pinned and allows the bootstrapped command,
+        // alone or with further arguments such as the re-arm's `--since`
+        // (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
         // launch (decided above) has no local MITM to start it.
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()
@@ -10034,12 +10358,14 @@ impl AgentStartArgs {
         )
         .await
         {
-            Some((spec, launch)) => {
+            Some((mut spec, launch)) => {
+                spec.rearm = configured_monitor_rearm_bounds(self.session_repo_root().as_deref())?;
                 config = config.monitor_bootstrap(launch);
                 Some(spec)
             }
             None => None,
         };
+        self.attribute_launch_transcript(agent_software, &config);
         // Agent notification channel M5 (`proxy-inject`): for an agent with
         // neither of the native tiers, the proxy appends the session's queued
         // events to its responses as an Agent Harbor note.
@@ -10098,9 +10424,8 @@ impl AgentStartArgs {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut proxy_note_drain_endpoint = None;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let proxy_runs_in_local_sandbox = self.sandbox
-            && self.sandbox_type == "local"
-            && self.request_capture_should_wrap_agent(agent_software);
+        let proxy_runs_in_local_sandbox =
+            self.sandboxed_locally() && self.request_capture_should_wrap_agent(agent_software);
         if let Some(spec) = self.proxy_note.as_mut() {
             if let Some(socket) = inherited_proxy_drain_socket.as_ref() {
                 tracing::info!(
@@ -10139,9 +10464,8 @@ impl AgentStartArgs {
         // every session it sandboxes, not only for one with a note.
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut monitor_drain_endpoint = None;
-        let own_monitor_is_sandboxed = cfg!(any(target_os = "linux", target_os = "macos"))
-            && self.sandbox
-            && self.sandbox_type == "local";
+        let own_monitor_is_sandboxed =
+            cfg!(any(target_os = "linux", target_os = "macos")) && self.sandboxed_locally();
         let monitor_socket = if self.proxy_note.is_some()
             || self.monitor_bootstrap.is_some()
             || tui_inject_armed
@@ -10150,7 +10474,7 @@ impl AgentStartArgs {
             match inherited_monitor_socket.clone() {
                 Some(socket) => Some(socket),
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                None if self.sandbox && self.sandbox_type == "local" => {
+                None if self.sandboxed_locally() => {
                     monitor_drain_endpoint =
                         session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
                     monitor_drain_endpoint
@@ -10179,9 +10503,8 @@ impl AgentStartArgs {
                 // profile) is one this arm builds around the agent with the
                 // database hidden; the other arms leave the agent this
                 // process's own access (`own_monitor_can_record`).
-                let agent_in_local_sandbox = cfg!(any(target_os = "linux", target_os = "macos"))
-                    && self.sandbox
-                    && self.sandbox_type == "local";
+                let agent_in_local_sandbox =
+                    cfg!(any(target_os = "linux", target_os = "macos")) && self.sandboxed_locally();
                 if let Some(spec) = self.proxy_note.as_ref() {
                     if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
                         tracing::warn!(
@@ -10231,15 +10554,36 @@ impl AgentStartArgs {
         // Hand the decision to the recorder that owns the agent's PTY now,
         // before the agent starts: the recorder accepts one decision per
         // recording, and its IPC socket is reachable from the agent.
-        if let Some(decision) = tui_inject.as_ref() {
-            send_tui_inject_decision(
-                decision,
-                std::env::var_os("AH_RECORDER_IPC_SOCKET")
-                    .filter(|value| !value.is_empty())
-                    .map(PathBuf::from),
-            )
-            .await;
-        }
+        let tui_inject_accepted = match tui_inject.as_ref() {
+            Some(decision) => {
+                send_tui_inject_decision(
+                    decision,
+                    std::env::var_os("AH_RECORDER_IPC_SOCKET")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from),
+                )
+                .await
+            }
+            None => false,
+        };
+
+        // ANC-AREQ4: the session prompt's notification section, for the tier
+        // the readers armed above deliver at — now that every one of them is
+        // decided (the note and TUI injection can still be withheld just
+        // above) and before the agent starts.
+        let armed_readers = super::notification_prompt::ArmedReaders {
+            monitor_bootstrap: self.monitor_bootstrap.is_some(),
+            verified_hook: config
+                .notification_hook
+                .as_ref()
+                .is_some_and(|hook| notification_hook_is_verified(agent_software, hook)),
+            proxy_note: self.proxy_note.is_some(),
+            tui: tui_inject
+                .as_ref()
+                .filter(|_| tui_inject_accepted)
+                .and_then(|decision| decision.boundary),
+        };
+        self.deliver_notification_section(&mut config, armed_readers.tier())?;
 
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
@@ -10305,13 +10649,13 @@ impl AgentStartArgs {
         #[cfg(unix)]
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
-        // Extras (EX4): resolve the effective Extra set from the layered config
+        // Extensions (EX4): resolve the effective Extension set from the layered config
         // (`[extensions] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
         // required vault credentials into the child env, and arm teardown for
-        // session end. This is a strict no-op when no Extras are configured or
+        // session end. This is a strict no-op when no Extensions are configured or
         // requested, and it fails closed (bubbling through `run`) — before any
-        // vault open — on a withheld or unresolvable Extra, so a launch never
+        // vault open — on a withheld or unresolvable Extension, so a launch never
         // partially injects. The returned guard removes materialized artifacts
         // on drop (session end), mirroring the sudo-broker guard above.
         //
@@ -10323,15 +10667,25 @@ impl AgentStartArgs {
         // exits and before `process::exit` (see the desktop path below and
         // `run_prepared_command_and_exit`), so a foreground launch also leaves a
         // clean tree. Keep the guard mutable and in scope so those sites reach it.
-        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port) =
+        let (mut extras_teardown_guard, extras_sandbox_posture, connector_broker_port, resolved) =
             self.apply_launch_extras(agent_software, &mut config).await?;
+        // SAC-M2 (`crate::agent_config_launch`): fails before the agent starts
+        // on an undeliverable `required` item; teardown follows the agent.
+        self.attach_agent_config(
+            agent_software,
+            agent.as_ref(),
+            &resolved,
+            &mut config,
+            &mut extras_teardown_guard,
+        )
+        .await?;
         // The broker's port is admitted by the Linux and macOS sandboxes; no
         // other platform runs a broker.
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = connector_broker_port;
 
         // EX7/EX8: the effective `allow_network` after the trust-tier posture.
-        // A third-party Extra set narrows network egress; this can only ever
+        // A third-party Extension set narrows network egress; this can only ever
         // narrow, never widen, the requested `--allow-network`.
         //
         // Linux realizes the EX8b DNS-informed dynamic per-host allowlist
@@ -10359,7 +10713,7 @@ impl AgentStartArgs {
         // `AH_SANDBOX_NET_POLICY` handed to the injected interpose shim.
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let extras_effective_allow_network = extras_sandbox_posture
-            .coarse_effective_allow_network(self.allow_network.unwrap_or(false));
+            .coarse_effective_allow_network(self.sandbox_settings.effective_allow_network());
         // Linux binds its own `extras_effective_allow_network` above from
         // `resolve_extras_egress`, so the posture is consumed on every platform
         // that has a sandbox launcher. Keep the binding alive for any other
@@ -10429,12 +10783,11 @@ impl AgentStartArgs {
 
         let agent_home_cleanup =
             self.agent_home_session_cleanup_target(agent_software, &config.home_dir);
-        let vm_session_daemon_context =
-            if self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm") {
-                Some(vm_session_daemon_context_from_current_env())
-            } else {
-                None
-            };
+        let vm_session_daemon_context = if self.sandboxed_in_guest() {
+            Some(vm_session_daemon_context_from_current_env())
+        } else {
+            None
+        };
 
         // WHERE THE FORK CAPABILITY'S SERVER WILL BE FOUND, captured before the
         // scrub because the scrub is what takes it away (agentic-UX M10).
@@ -10588,14 +10941,14 @@ impl AgentStartArgs {
         // like the hidden state, before the scrub removes the daemon
         // coordinates they are read from.
         #[cfg(target_os = "macos")]
-        let daemon_private_sockets = if self.sandbox {
+        let daemon_private_sockets = if self.sandboxed() {
             recording_daemon_private_sockets()
         } else {
             Vec::new()
         };
         #[cfg(target_os = "macos")]
         let hidden_state_paths = scrub_internal_env_vars_after(|| {
-            if self.sandbox {
+            if self.sandboxed() {
                 crate::sandbox::agent_harbor_hidden_state_paths(
                     &session_binding
                         .as_ref()
@@ -10754,7 +11107,7 @@ impl AgentStartArgs {
         }
 
         // Execute the agent (replace current process)
-        if self.sandbox {
+        if self.sandboxed() {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
 
             // AQ6: a sandboxed launch granted a browser profile gets a
@@ -10763,7 +11116,7 @@ impl AgentStartArgs {
             // exits: the session ends when the connection closes.
             //
             // The browser's network is `public` or `none`: a Linux sandbox
-            // whose egress Extras restrict to a host allowlist reaches less
+            // whose egress Extensions restrict to a host allowlist reaches less
             // than the public network, so its browser gets none rather than
             // more than the sandbox.
             #[cfg(target_os = "linux")]
@@ -11107,13 +11460,14 @@ impl AgentStartArgs {
                 // directory (`crate::sandbox::agent_exec_dirs`).
                 let extra_exec_allowlist: Vec<std::path::PathBuf> = agent_exec_dirs;
 
+                // The resolved spec's writable paths (`--mount-rw` and
+                // `sandbox.rw-paths`, reduced once at the edge), as on Linux.
                 // SDS7: a directory data source granted read-write is a write
-                // carve-out like `--mount-rw`.
+                // carve-out like them.
                 let macos_mount_rw: Vec<PathBuf> = self
-                    .mount_rw
-                    .iter()
-                    .chain(self.directory_exposure.read_write.iter())
-                    .cloned()
+                    .sandbox_rw_paths()
+                    .into_iter()
+                    .chain(self.directory_exposure.read_write.iter().cloned())
                     .collect();
                 let mut launcher_config = crate::sandbox::configure_macos_launcher(
                     full_cmd,
@@ -11275,12 +11629,12 @@ impl AgentStartArgs {
                 // Validate sandbox type for Linux namespace sandbox path.
                 // The devcontainer and VM sandbox types are handled in separate code
                 // paths (run_in_devcontainer, run_in_vm) before reaching this block.
-                if self.sandbox_type != "local" {
+                if self.sandbox_kind() != ah_domain_types::sandbox::SandboxKind::Local {
                     return Err(anyhow::anyhow!(
-                        "Linux namespace sandbox only supports 'local' type, got '{}'. \
-                         Use --sandbox-type devcontainer for container-based isolation \
-                         or --sandbox-type vm for VM-based isolation.",
-                        self.sandbox_type
+                        "Linux namespace sandbox only supports the local kind, got '{}'. \
+                         Use --sandbox-profile devcontainer for container-based isolation \
+                         or --sandbox-profile vm for VM-based isolation.",
+                        self.sandbox_kind()
                     ));
                 }
 
@@ -11306,7 +11660,7 @@ impl AgentStartArgs {
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
 
                 // Collect additional paths that need to be bind-mounted into the sandbox.
-                let mut extended_mount_rw: Vec<PathBuf> = self.mount_rw.clone();
+                let mut extended_mount_rw: Vec<PathBuf> = self.sandbox_rw_paths();
                 // The directories of the Agent Harbor endpoints the agent
                 // connects to: the task manager's socket (so the sandboxed
                 // agent can send its events back), the command-trace and
@@ -11564,14 +11918,9 @@ impl AgentStartArgs {
                     extended_mount_rw.push(config.home_dir.clone());
                 }
 
-                let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
-                let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
-                    if allow_vms {
-                        default_allow_kvm()
-                    } else {
-                        false
-                    }
-                });
+                // The resolved spec's nesting (`allow-kvm` is off unless the
+                // profile, the configuration or `--allow-kvm` turns it on).
+                let allow_kvm = self.sandbox_settings.effective_allow_kvm();
 
                 let delegated_cgroup_root = delegated_cgroup_root.ok_or_else(|| {
                     anyhow::anyhow!(
@@ -11614,7 +11963,7 @@ impl AgentStartArgs {
                 let safety_preflight = self
                     .session_state_dir
                     .clone()
-                    .filter(|_| self.sandbox_mode == crate::sandbox::SandboxModeArg::Static)
+                    .filter(|_| self.sandbox_mode() == crate::sandbox::SandboxModeArg::Static)
                     .and_then(|state_dir| {
                         let scratch = ah_managed_state_root()
                             .ok()?
@@ -11638,19 +11987,22 @@ impl AgentStartArgs {
 
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
-                    self.allow_containers.unwrap_or(true),
+                    self.sandbox_settings.effective_containers(),
                     allow_kvm,
                     self.seccomp.unwrap_or(false),
                     self.seccomp_debug.unwrap_or(false),
                     &extended_mount_rw,
-                    &self.overlay,
+                    &self.sandbox_overlay_paths(),
                     Some(&config.working_dir),
                     &ipc_endpoint_dirs,
                     &self.directory_exposure.hidden,
                     &read_only_paths,
-                    &self.blacklist,
+                    &self.sandbox_blacklist(),
                     delegated_cgroup_root,
-                    self.sandbox_mode.into(),
+                    // The spec's `tmpfs-size` and `limits` (issue
+                    // 2026-10-13-configured-sandbox-limits-never-reach-an-agent-start-sandbox).
+                    &self.sandbox_settings,
+                    self.sandbox_mode().into(),
                     agent_harbor_daemon_dir.as_deref(),
                 )?
                 // The agent's sandbox never outlives this launcher, even when
@@ -11788,7 +12140,7 @@ impl AgentStartArgs {
                 // EG3: a network-isolated agent still requires its model endpoint.
                 // Give the namespace a slirp uplink guarded by the existing
                 // deny-by-default firewall, admitting the LLM endpoint while all
-                // other agent/tool traffic stays blocked. A third-party Extra or
+                // other agent/tool traffic stays blocked. A third-party Extension or
                 // runtime domain broker activates the same firewall for an
                 // otherwise open-network launch.
                 // An ACP launch runs a concrete agent behind its adapter; its
@@ -11876,8 +12228,47 @@ impl AgentStartArgs {
                     key != ah_rest_server::data_auth::SESSION_TOKEN_ENV
                         && key != ah_rest_server::data_auth::SESSION_URL_ENV
                 });
+                // Necessary services (§7): the REST server is the session's
+                // as its session listener, authenticated by the session's
+                // own token; the main REST port stays closed.
+                let sandbox_session_url = daemon_access
+                    .env
+                    .iter()
+                    .find(|(key, _)| key == ah_rest_server::data_auth::SESSION_URL_ENV)
+                    .map(|(_, value)| value.clone());
+                use ah_rest_server::operation_execution::SDK_BASE_URL_ENV;
+                let launch_sdk_base_url = env_vars
+                    .iter()
+                    .find(|(key, _)| key == SDK_BASE_URL_ENV)
+                    .map(|(_, value)| value.clone())
+                    .or_else(|| std::env::var(SDK_BASE_URL_ENV).ok());
+                if let Some(base_url) = sandbox_sdk_base_url(
+                    launch_sdk_base_url.as_deref(),
+                    sandbox_session_url.as_deref(),
+                ) {
+                    env_vars.retain(|(key, _)| key != SDK_BASE_URL_ENV);
+                    env_vars.push((SDK_BASE_URL_ENV.to_string(), base_url));
+                }
+                // Telemetry leaves only through the session listener (§7).
+                super::necessary_services::carry_session_telemetry(
+                    &mut env_vars,
+                    sandbox_session_url.as_deref(),
+                    |name| std::env::var(name).ok(),
+                );
                 env_vars.extend(daemon_access.env);
                 if let Some(port) = daemon_access.host_loopback_port {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
+                }
+                // Necessary services (§7): the session's upstream LLM, as
+                // the capture wrapper inside the sandbox dials its routes.
+                let capture_route_ports = if capture_wrapped {
+                    sandbox_capture_route_access(&mut full_cmd, egress_plan.allow_internet)
+                } else {
+                    Vec::new()
+                };
+                for port in capture_route_ports {
                     if !host_loopback_ports.contains(&port) {
                         host_loopback_ports.push(port);
                     }
@@ -11959,7 +12350,7 @@ impl AgentStartArgs {
                     // the static launch-time allowlist.
                     egress_allowlist_ips: egress_plan.allowlist_ips,
                     // EX8b/EG3: deny-by-default DNS-informed dynamic per-host
-                    // egress allowlist. Assembled above from any third-party-Extra
+                    // egress allowlist. Assembled above from any third-party-Extension
                     // declared MCP hosts PLUS — whenever the egress firewall is
                     // active — the agent's own LLM endpoint host (EG3), so the
                     // sandboxed agent can always reach its model. Empty when the
@@ -12291,6 +12682,19 @@ impl AgentStartArgs {
                 let interpose_dll_refs: Vec<&std::path::Path> =
                     interpose_dlls.iter().map(|p| p.as_path()).collect();
 
+                // The agent-sandbox marker (SDS3, `specs/Encrypted-Chat-History-Database.md`
+                // § "Who loads the daemon key"): a process in the sandbox
+                // never tries to load the daemon key itself. Set last, so
+                // nothing pushed above can unset it, mirroring the Linux
+                // setup helper's placement.
+                env_vars.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case(ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV)
+                });
+                env_vars.push((
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV.to_string(),
+                    ah_domain_types::agent_harbor_state::AGENT_SANDBOX_ENV_VALUE.to_string(),
+                ));
+
                 launch_preparation.handoff();
                 let exit_code = ah_sandbox_windows::run_in_job_object_with_dlls(
                     &full_cmd,
@@ -12379,10 +12783,10 @@ impl AgentStartArgs {
                     .await;
                 }
                 Self::release_host_home_projections_of_this_process().await;
-                // The child has exited; `process::exit` bypasses the Extras
+                // The child has exited; `process::exit` bypasses the Extensions
                 // teardown guard's `Drop`, so tear down explicitly now (mirroring
                 // the agent-home cleanup above) — a foreground desktop launch
-                // leaves no materialized Extra artifacts behind.
+                // leaves no materialized Extension artifacts behind.
                 if let Some(guard) = extras_teardown_guard.as_mut() {
                     guard.teardown_now();
                 }
@@ -12775,16 +13179,26 @@ impl AgentStartArgs {
                         projected_account,
                         self.launch_affinity.daemon_database.as_deref(),
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
+                            match mint_limit_ingest_capability(
                                 session_id,
                                 account,
                                 LIMIT_INGEST_BIND_TO_CONNECTION,
                             )
-                            .await?;
-                            if let Ok(mut slot) = lease.lock() {
-                                *slot = connection;
+                            .await
+                            {
+                                LimitIngestMint::Minted(capability, connection) => {
+                                    if let Ok(mut slot) = lease.lock() {
+                                        *slot = connection;
+                                    }
+                                    crate::agent_launchers::CapabilityAnswer::Minted(capability)
+                                }
+                                LimitIngestMint::NotReached => {
+                                    crate::agent_launchers::CapabilityAnswer::NotReached
+                                }
+                                LimitIngestMint::Refused => {
+                                    crate::agent_launchers::CapabilityAnswer::Refused
+                                }
                             }
-                            Some(capability)
                         },
                         Self::proxy_limit_device_id,
                     )
@@ -12819,12 +13233,16 @@ impl AgentStartArgs {
                         agent_software,
                         projected_account,
                         |account| async {
-                            let (capability, connection) = mint_limit_ingest_capability(
-                                session_id,
-                                account,
-                                LIMIT_INGEST_BIND_TO_CONNECTION,
-                            )
-                            .await?;
+                            let LimitIngestMint::Minted(capability, connection) =
+                                mint_limit_ingest_capability(
+                                    session_id,
+                                    account,
+                                    LIMIT_INGEST_BIND_TO_CONNECTION,
+                                )
+                                .await
+                            else {
+                                return None;
+                            };
                             if let Ok(mut slot) = lease.lock() {
                                 *slot = connection;
                             }
@@ -13283,6 +13701,17 @@ impl AgentStartArgs {
 
     /// Validate command-line arguments
     fn validate_args(&self) -> anyhow::Result<()> {
+        // `--label k=v` rides the task request of a server launch. A launch on
+        // this machine creates no such request, so a label there would be
+        // dropped without a word; it is refused instead.
+        Self::parse_launch_labels(&self.labels)?;
+        if !self.labels.is_empty() && self.direct_remote_base_url().is_none() {
+            anyhow::bail!(
+                "--label labels the task a server launch creates; name the server with --server, \
+                 --api-base-url or AH_API_BASE_URL (a launch on this machine records no labels)"
+            );
+        }
+
         // `--non-interactive` with no prompt is an **empty start**: a live
         // session with an id that has run no turn, waiting for
         // `ah session prompt`. It used to be refused outright here, which is
@@ -13358,76 +13787,50 @@ impl AgentStartArgs {
             }
         }
 
-        // Validate sandbox type. The supported values are "local" (Linux namespace
-        // sandbox or macOS Seatbelt), "devcontainer" (Docker/Podman container),
-        // and "vm" (virtual machine via VmOrchestrator).
-        if self.sandbox {
-            match self.sandbox_type.as_str() {
-                "local" | "devcontainer" | "vm" => {}
+        // The sandbox kind is the resolved spec's (`resolve_sandbox`), so it
+        // is one of the four kinds by construction. Validate the VM
+        // orchestrator flags when the launch runs in a VM.
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Vm {
+            match self.vm_orchestrator.as_str() {
+                // Local backends.
+                "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
+                // gosti `vm-harness` subprocess binding (opt-in; not in the
+                // `auto` sweep). Constructed in `create_vm_orchestrator`.
+                | "gosti"
+                // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
+                // These are constructed in `create_vm_orchestrator`; keep
+                // this whitelist in sync with that match's arms.
+                | "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute"
+                | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
+                | "kube-pod" | "kubevirt" | "nomad-job" => {}
                 other => {
                     return Err(anyhow::anyhow!(
-                        "Unsupported --sandbox-type '{}'. Supported values: local, devcontainer, vm",
+                        "Unsupported --vm-orchestrator '{}'. \
+                         Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
+                         gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
+                         digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
                         other
                     ));
                 }
             }
-
-            // Validate VM orchestrator flag when using VM sandbox type.
-            if self.sandbox_type == "vm" {
-                match self.vm_orchestrator.as_str() {
-                    // Local backends.
-                    "auto" | "tart" | "lima" | "qemu" | "hyperv" | "virtualbox"
-                    // gosti `vm-harness` subprocess binding (opt-in; not in the
-                    // `auto` sweep). Constructed in `create_vm_orchestrator`.
-                    | "gosti"
-                    // SC13 cloud adapters + SC14 Kubernetes/Nomad adapters.
-                    // These are constructed in `create_vm_orchestrator`; keep
-                    // this whitelist in sync with that match's arms.
-                    | "aws-ec2" | "gcp-compute" | "azure-vm" | "oci-compute"
-                    | "hetzner-cloud" | "digitalocean" | "ovh-cloud" | "openstack"
-                    | "kube-pod" | "kubevirt" | "nomad-job" => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "Unsupported --vm-orchestrator '{}'. \
-                             Supported values: auto, tart, lima, qemu, hyperv, virtualbox, \
-                             gosti, aws-ec2, gcp-compute, azure-vm, oci-compute, hetzner-cloud, \
-                             digitalocean, ovh-cloud, openstack, kube-pod, kubevirt, nomad-job",
-                            other
-                        ));
-                    }
-                }
-                match self.vm_guest_os.as_str() {
-                    "auto" | "macos" | "linux" => {}
-                    other => {
-                        return Err(anyhow::anyhow!(
-                            "Unsupported --vm-guest-os '{}'. \
-                             Supported values: auto, macos, linux",
-                            other
-                        ));
-                    }
+            match self.vm_guest_os.as_str() {
+                "auto" | "macos" | "linux" => {}
+                other => {
+                    return Err(anyhow::anyhow!(
+                        "Unsupported --vm-guest-os '{}'. \
+                         Supported values: auto, macos, linux",
+                        other
+                    ));
                 }
             }
-        } else if !matches!(self.sandbox_type.as_str(), "" | "local") {
-            // `--sandbox-type` without `--sandbox` selects an executor that is
-            // never reached: `run()` dispatches on `execution_target()`, which
-            // is `Host` whenever the sandbox is off. Refuse instead of running
-            // on the host under a VM/devcontainer-shaped invocation.
-            return Err(anyhow::anyhow!(
-                "refusing to launch: --sandbox-type {} selects a non-local execution target, \
-                 but no sandbox is enabled, so the agent would run directly on the host. \
-                 Pass --sandbox alongside --sandbox-type {} (the direct launchers such as \
-                 `ah codex` sandbox by default; drop --no-sandbox instead), or drop \
-                 --sandbox-type to run on the host on purpose.",
-                self.sandbox_type,
-                self.sandbox_type
-            ));
         }
 
         // Fail closed when an execution-target-specific selector cannot be
         // honoured by the target this invocation actually dispatches to.
         ensure_execution_target_honors_selectors(
-            self.sandbox,
-            &self.sandbox_type,
+            self.sandbox_kind(),
+            "--sandbox-profile",
+            &self.sandbox_profile_name(),
             self.execution_target_selectors(),
         )?;
 
@@ -13514,32 +13917,12 @@ impl AgentStartArgs {
             config.env_vars.push((k, v));
         }
 
-        // Inject the privileged-commands preamble (sudo) and the network-access
-        // preamble (domain), each gated on its own vertical being armed. Not
-        // under `--acp-stdio`: that launch has no prompt of its own (the
-        // caller is the agent's ACP client and sends its prompts), and a
-        // prompt would be refused next to `ah tui acp-client --stdio-bridge`.
-        if self.acp_stdio {
-            if armed.prompt_preamble().is_some() || armed.domain_preamble().is_some() {
-                tracing::info!(
-                    "--acp-stdio: the broker is armed, but its prompt preamble is left to the \
-                     ACP client"
-                );
-            }
-            return Ok(Some(armed));
-        }
-        if let Some(preamble) = armed.prompt_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
-        if let Some(preamble) = armed.domain_preamble() {
-            config.prompt = Some(match config.prompt.take() {
-                Some(existing) if !existing.is_empty() => format!("{preamble}\n{existing}"),
-                _ => preamble,
-            });
-        }
+        apply_broker_preambles(
+            &mut config.prompt,
+            armed.prompt_preamble(),
+            armed.domain_preamble(),
+            self.acp_stdio,
+        );
 
         Ok(Some(armed))
     }
@@ -13568,20 +13951,20 @@ impl AgentStartArgs {
         DomainSettings::resolve(config.as_ref(), &flags)
     }
 
-    /// Resolve, materialize, inject, and arm teardown for the effective Extra
+    /// Resolve, materialize, inject, and arm teardown for the effective Extension
     /// Whether this launch targets a REMOTE executor (devcontainer / VM /
     /// cloud) rather than the local host. Remote launches deliver + materialize
-    /// the effective Extra set inside the executor (see [`Self::run_vm_task`]),
+    /// the effective Extension set inside the executor (see [`Self::run_vm_task`]),
     /// not on the local host.
-    fn is_remote_executor_launch(&self) -> bool {
-        self.sandbox && matches!(self.sandbox_type.as_str(), "devcontainer" | "vm")
+    pub(crate) fn is_remote_executor_launch(&self) -> bool {
+        self.sandboxed_in_guest()
     }
 
-    /// Resolve the effective Extra set for this launch from the layered
+    /// Resolve the effective Extension set for this launch from the layered
     /// `[extensions] default` config plus the `--with`/`--without` launch flags,
     /// **failing closed** (before any vault access) on a withheld / missing /
-    /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
-    /// trust-tier posture) and the resolved set, or `None` when no Extras are
+    /// unresolvable / revoked Extension. Returns the per-scope contributions (for the
+    /// trust-tier posture) and the resolved set, or `None` when no Extensions are
     /// configured/requested (a strict no-op).
     ///
     /// Shared by the LOCAL-executor materialization ([`Self::apply_launch_extras`])
@@ -13594,37 +13977,37 @@ impl AgentStartArgs {
         Option<(
             Vec<(config_core::Scope, Vec<String>)>,
             config_core::provenance::Provenance,
-            Vec<crate::agent::extras_launch::ResolvedExtra>,
+            Vec<crate::agent::extensions_launch::ResolvedExtension>,
             serde_json::Value,
         )>,
     > {
-        use crate::agent::extras_entitlement;
-        use crate::agent::extras_launch;
-        use ah_extras::RevocationList;
-        use ah_extras::fragment::enabled_flags;
+        use crate::agent::extensions_entitlement;
+        use crate::agent::extensions_launch;
+        use ah_extensions::RevocationList;
+        use ah_extensions::fragment::enabled_flags;
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
         // model (`extensions.<name>.enabled` / `.disabled` / `.options`) the EX12
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
-        // must not break a launch that uses no Extras.
+        // must not break a launch that uses no Extensions.
         let repo_path = self.session_repo_root();
         let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
             Ok(result) => result,
             Err(error) => {
                 if self.with_extras.is_empty() {
                     tracing::debug!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         error = %error,
-                        "Config load failed while resolving Extras; no --with requested, continuing without Extras"
+                        "Config load failed while resolving Extensions; no --with requested, continuing without Extensions"
                     );
                     return Ok(None);
                 }
-                return Err(error).context("loading config to resolve launch Extras");
+                return Err(error).context("loading config to resolve launch Extensions");
             }
         };
         let per_scope =
-            crate::extras_resolve::layered_default_contributions(&config_result.provenance);
+            crate::extensions_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
         // `[extensions] default` array at any scope, no merged `extensions.<name>.enabled`
@@ -13635,43 +14018,43 @@ impl AgentStartArgs {
             return Ok(None);
         }
 
-        let store_roots = self.extras_store_roots();
+        let store_roots = self.extensions_store_roots();
         // The launch-time revocation list (`$AH_HOME/extras/revocations.toml`):
         // a compromised/withdrawn version is refused before any vault access.
         let revocations = store_roots
             .first()
             .map(|root| RevocationList::load_from_root(root))
             .transpose()
-            .context("loading Extra revocation list")?
+            .context("loading Extension revocation list")?
             .unwrap_or_default();
         // Installed Extensions, with the built-ins of the trusted ah-lib chain
         // beneath them ("installed by default", Enabled-Practices EP1).
-        let store = crate::extras_resolve::resolution_store_over(&config_result, store_roots);
-        let describe_scope = crate::extras_resolve::scope_describer(&config_result);
+        let store = crate::extensions_resolve::resolution_store_over(&config_result, store_roots);
+        let describe_scope = crate::extensions_resolve::scope_describer(&config_result);
 
-        // EX9: the paid-Extra entitlement source. Production selects the platform
+        // EX9: the paid-Extension entitlement source. Production selects the platform
         // entitlement endpoint client (`GET /api/v1/orgs/:org/entitlements/:sku`,
         // PM1), built from `[network] service-base-url` + `AH_PLATFORM_ORG` /
-        // `AH_PLATFORM_TOKEN`; with no platform configured a paid Extra resolves
-        // fail-closed and is refused. Free Extras (no sku) never consult it. The
+        // `AH_PLATFORM_TOKEN`; with no platform configured a paid Extension resolves
+        // fail-closed and is refused. Free Extensions (no sku) never consult it. The
         // gate now runs INSIDE the EX12 resolver as its entitlement clamp — the
         // single production chokepoint feeding both the local materialization and
-        // the remote-executor delivery — so an UNENTITLED paid Extra is refused
+        // the remote-executor delivery — so an UNENTITLED paid Extension is refused
         // (fail-closed) before any materialization / bundling.
-        let platform_source = extras_entitlement::PlatformEntitlementSource::new(
+        let platform_source = extensions_entitlement::PlatformEntitlementSource::new(
             config_result.config.network().service_base_url.clone(),
-            extras_entitlement::platform_token_from_env(),
+            extensions_entitlement::platform_token_from_env(),
         );
         // Asking what the launch needs comes before there is a token to check
-        // with, so every paid Extra counts; the launch itself still checks.
+        // with, so every paid Extension counts; the launch itself still checks.
         let assume_entitled = AssumeEntitled;
-        let entitlement_source: &(dyn ah_extras::EntitlementSource + Send + Sync) =
+        let entitlement_source: &(dyn ah_extensions::EntitlementSource + Send + Sync) =
             if self.print_launch_secret_needs {
                 &assume_entitled
             } else {
                 &platform_source
             };
-        let org = extras_entitlement::platform_org_from_env()
+        let org = extensions_entitlement::platform_org_from_env()
             .or_else(|| self.print_launch_secret_needs.then(|| "assumed".to_string()));
 
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
@@ -13679,7 +14062,7 @@ impl AgentStartArgs {
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
         // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
-        let launch = extras_launch::resolve_launch_enablement(
+        let launch = extensions_launch::resolve_launch_enablement(
             &config_result.resolved_json,
             &per_scope,
             &config_result.provenance,
@@ -13695,9 +14078,9 @@ impl AgentStartArgs {
 
         for exclusion in &launch.enablement.disabled {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 extra = %exclusion.name,
-                "Disabled Extra excluded from the launch set (EX16 fail-safe); nothing materialized"
+                "Disabled Extension excluded from the launch set (EX16 fail-safe); nothing materialized"
             );
         }
 
@@ -13717,7 +14100,7 @@ impl AgentStartArgs {
     }
 
     /// What the effective Extension set needs handed over: the vault passphrase
-    /// if it declares credentials, the platform token if it holds a paid Extra.
+    /// if it declares credentials, the platform token if it holds a paid Extension.
     fn launch_secret_needs(
         &self,
     ) -> anyhow::Result<ah_proc_contain::launch_secrets::LaunchSecretNeeds> {
@@ -13738,7 +14121,7 @@ impl AgentStartArgs {
     ///
     /// The whole launch resolution ([`Self::resolve_effective_extras`]) runs
     /// here and again where the Extensions are materialized; only a
-    /// [`crate::agent::extras_launch::FinalStepRefusal`] is acted on here, so
+    /// [`crate::agent::extensions_launch::FinalStepRefusal`] is acted on here, so
     /// every other resolution failure (a withheld privileged grant, a missing
     /// or revoked Extension, a refused paid SKU) keeps the place in the launch
     /// it always had. A Direct API launch never reaches this: the remote server
@@ -13747,7 +14130,7 @@ impl AgentStartArgs {
         match self.resolve_effective_extras() {
             Err(error)
                 if error
-                    .downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>()
+                    .downcast_ref::<crate::agent::extensions_launch::FinalStepRefusal>()
                     .is_some() =>
             {
                 Err(error)
@@ -13789,10 +14172,10 @@ impl AgentStartArgs {
     /// grant (the session is `third_party_no_store`), no connector declaring a
     /// credential is delivered to an executor, until the out-of-uid broker
     /// serves connector hosts (M8). The shared refusal the local launch
-    /// (`extras_launch`) and the REST server apply.
+    /// (`extensions_launch`) and the REST server apply.
     fn refuse_third_party_connector_credentials_remotely(
         &self,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
     ) -> anyhow::Result<()> {
         ah_extensions::gateway_launch::refuse_credentialed_connectors_in_third_party_session(
             resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
@@ -13807,15 +14190,15 @@ impl AgentStartArgs {
     /// bundles, so no bundle carrying a pattern-declaring connector is built.
     fn refuse_shield_patterns_delivered_to_a_remote_executor(
         &self,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
     ) -> anyhow::Result<()> {
-        crate::agent::extras_launch::department_shield_for_launch(
+        crate::agent::extensions_launch::department_shield_for_launch(
             resolved,
-            &crate::agent::extras_launch::LlmTrafficRoute::Unshielded {
+            &crate::agent::extensions_launch::LlmTrafficRoute::Unshielded {
                 why: format!(
-                    "the agent runs in a remote executor (--sandbox-type {}), and the Extension \
-                     delivery to it carries no shield patterns to an LLM proxy there",
-                    self.sandbox_type
+                    "the agent runs in a remote executor (--sandbox-profile {}), and the \
+                     Extension delivery to it carries no shield patterns to an LLM proxy there",
+                    self.sandbox_profile_name()
                 ),
             },
         )?;
@@ -13823,12 +14206,12 @@ impl AgentStartArgs {
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
-    /// Extra set, or `None` when there is nothing to deliver. Reuses the SAME
+    /// Extension set, or `None` when there is nothing to deliver. Reuses the SAME
     /// resolve → translate → confine → materialize as the local seam
     /// ([`Self::resolve_effective_extras`] +
-    /// [`crate::agent::extras_remote::build_remote_extras_bundle`]), targeted at
+    /// [`crate::agent::extensions_remote::build_remote_extras_bundle`]), targeted at
     /// the remote HOME rather than the local host. **Fails closed** on a
-    /// withheld / revoked / unresolvable Extra or an EX7 confinement violation,
+    /// withheld / revoked / unresolvable Extension or an EX7 confinement violation,
     /// before the executor boots.
     ///
     /// Credentials are NOT in the bundle: the secret material rides the existing
@@ -13840,7 +14223,7 @@ impl AgentStartArgs {
         &self,
         agent_software: AgentSoftware,
     ) -> anyhow::Result<Option<(String, String)>> {
-        use crate::agent::{extras_launch, extras_remote};
+        use crate::agent::{extensions_launch, extensions_remote};
 
         let Some((_per_scope, _resolution, resolved, merged)) = self.resolve_effective_extras()?
         else {
@@ -13853,15 +14236,15 @@ impl AgentStartArgs {
         self.refuse_shield_patterns_delivered_to_a_remote_executor(&resolved)?;
         let caps = agent_software.extra_translation_capability();
 
-        // EX12/EX13: the per-Extra option override map threaded into the remote
+        // EX12/EX13: the per-Extension option override map threaded into the remote
         // translator — the SAME map the local seam builds (stored per-scope
         // `extensions.<name>.options.<key>` values from the merged fragment with the
         // per-task `--with name:key=value` overrides layered on top) — so the
         // remote executor materializes exactly the interpolated `${options.<key>}`
         // artifacts the local executor would, not just the manifest defaults.
         let option_overrides =
-            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
-        let bundle = match extras_remote::build_remote_extras_bundle_with_options(
+            extensions_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+        let bundle = match extensions_remote::build_remote_extras_bundle_with_options(
             &resolved,
             agent_software,
             caps.verified_version,
@@ -13873,27 +14256,27 @@ impl AgentStartArgs {
 
         let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             extras = ?effective,
             agent = ?agent_software,
-            "Prepared Extra delivery bundle for the remote executor"
+            "Prepared Extension delivery bundle for the remote executor"
         );
 
         Ok(Some((
-            extras_remote::EXTRAS_BUNDLE_ENV.to_string(),
-            extras_remote::encode_bundle(&bundle),
+            extensions_remote::EXTRAS_BUNDLE_ENV.to_string(),
+            extensions_remote::encode_bundle(&bundle),
         )))
     }
 
-    /// Resolve, translate, materialize, and inject the effective Extra
+    /// Resolve, translate, materialize, and inject the effective Extension
     /// set at launch (EX4). Returns a teardown guard held for the session, or
-    /// `None` when no Extras are configured/requested (a strict no-op: no
+    /// `None` when no Extensions are configured/requested (a strict no-op: no
     /// materialization, no vault access).
     ///
     /// Fails closed (bubbling through `run`'s `anyhow::Result`) — before any
-    /// vault open — on an Extra the monotonic policy floor withholds, or a
-    /// requested Extra that is missing/unresolvable, so a launch never partially
-    /// injects. See `specs/Extras.md` §"Per-Agent Translation" /
+    /// vault open — on an Extension the monotonic policy floor withholds, or a
+    /// requested Extension that is missing/unresolvable, so a launch never partially
+    /// injects. See `specs/Extensions.md` §"Per-Agent Translation" /
     /// §"Credential Integration".
     ///
     /// Department SaaS Connectors M7d: when the set (or the connectors a REST
@@ -13907,31 +14290,39 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: &mut AgentLaunchConfig,
     ) -> anyhow::Result<(
-        Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
-        crate::agent::extras_launch::ExtrasSandboxPosture,
+        Option<crate::agent::extensions_launch::ExtensionsTeardownGuard>,
+        crate::agent::extensions_launch::ExtensionsSandboxPosture,
         Option<u16>,
+        Vec<crate::agent::extensions_launch::ResolvedExtension>,
     )> {
-        use crate::agent::extras_launch::{
-            self, ExtrasProvenance, ExtrasSandboxPosture, ExtrasTeardownGuard,
+        use crate::agent::extensions_launch::{
+            self, ExtensionsProvenance, ExtensionsSandboxPosture, ExtensionsTeardownGuard,
             trust_tier_for_launch,
         };
 
-        let unrestricted = || (None, ExtrasSandboxPosture::unrestricted(), None);
+        let unrestricted = || {
+            (
+                None,
+                ExtensionsSandboxPosture::unrestricted(),
+                None,
+                Vec::new(),
+            )
+        };
         // M7f: no department patterns unless this launch's connectors declare
         // them below; a previous launch in this process leaves none behind.
-        extras_launch::export_department_shield_patterns(&[]);
+        extensions_launch::export_department_shield_patterns(&[]);
 
         // M7d: the credentialed connectors a REST server's task launch handed
         // to this launch (the server materialized them; their credentials and
         // their broker are this process's). Read and consumed first, on every
         // path: the agent, and any launch it makes, is not handed this
         // session's connectors.
-        let handed_off = extras_launch::handed_off_connectors();
+        let handed_off = extensions_launch::handed_off_connectors();
         std::env::remove_var(ah_extensions::gateway_launch::HANDED_OFF_CONNECTORS_ENV);
         let handed_off = handed_off?;
 
         // Remote executors (devcontainer / VM / cloud) deliver + materialize the
-        // effective Extra set INSIDE the executor where the agent runs (see
+        // effective Extension set INSIDE the executor where the agent runs (see
         // `run_vm_task` → `AH_EXTRAS_BUNDLE_BASE64` → the in-container
         // materialize hook), reusing the SAME resolve/translate/materialize. Skip
         // the LOCAL-executor materialization + credential injection here so a
@@ -13945,18 +14336,18 @@ impl AgentStartArgs {
             if !handed_off.is_empty() {
                 anyhow::bail!(
                     "refusing to launch: connector(s) {:?} were handed over for brokering, and \
-                     a remote executor (--sandbox-type {}) runs no connector egress broker \
+                     a remote executor (--sandbox-profile {}) runs no connector egress broker \
                      (Department SaaS Connectors M7d)",
                     handed_off.iter().map(|item| item.extra.name()).collect::<Vec<_>>(),
-                    self.sandbox_type
+                    self.sandbox_profile_name()
                 );
             }
             return Ok(unrestricted());
         }
 
-        // Resolve the effective Extra set (fail-closed) through the EX12 enablement
+        // Resolve the effective Extension set (fail-closed) through the EX12 enablement
         // resolver over the merged `extensions` fragment + `--with`/`--without`. `None`
-        // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
+        // ⇒ strict no-op (no Extensions configured/requested). `merged` is the resolved
         // fragment (with the file-array bridge overlaid) — the source of the stored
         // per-extra `options` values threaded into materialization.
         let (per_scope, resolution, resolved, merged) = match self.resolve_effective_extras()? {
@@ -13964,35 +14355,40 @@ impl AgentStartArgs {
             None if handed_off.is_empty() => return Ok(unrestricted()),
             None => {
                 let (broker, _) = self.start_connector_broker(&handed_off, config).await?;
-                let injection = extras_launch::apply_handed_off_connectors(
+                let injection = extensions_launch::apply_handed_off_connectors(
                     &handed_off,
                     config,
                     self.session_id.as_deref(),
                     broker.as_ref().map(|broker| broker.access()),
                 )?;
-                let mut guard = ExtrasTeardownGuard::for_injected(injection.secrets);
+                let mut guard = ExtensionsTeardownGuard::for_injected(injection.secrets);
                 let port = broker.as_ref().map(|broker| broker.port());
                 if let Some(broker) = broker {
                     guard.hold(Box::new(broker));
                 }
-                return Ok((Some(guard), ExtrasSandboxPosture::unrestricted(), port));
+                return Ok((
+                    Some(guard),
+                    ExtensionsSandboxPosture::unrestricted(),
+                    port,
+                    Vec::new(),
+                ));
             }
         };
 
         // EX7/EX8: derive the sandbox egress posture from the effective set's
-        // trust tier. A third-party Extra (introduced by an untrusted workspace
+        // trust tier. A third-party Extension (introduced by an untrusted workspace
         // scope) that declares `http`/`sse` MCP servers restricts the session's
         // egress to exactly those declared hosts (EX8 per-host allowlist,
         // enforced by the sandbox nftables ruleset on Linux); a third-party set
         // with no reachable MCP host keeps the coarse EX7 clamp (network off).
         // Applied by the caller before sandbox setup.
-        let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
-        let posture = ExtrasSandboxPosture::for_tier(
+        let egress_hosts = extensions_launch::declared_egress_hosts(&resolved);
+        let posture = ExtensionsSandboxPosture::for_tier(
             trust_tier_for_launch(&per_scope, &resolution, &resolved),
             egress_hosts,
         );
         for note in &posture.notes {
-            tracing::info!(target: "ah::agent::extras", "{note}");
+            tracing::info!(target: "ah::agent::extensions", "{note}");
         }
 
         // Department SaaS Connectors M7f (decision E): the connectors'
@@ -14000,7 +14396,7 @@ impl AgentStartArgs {
         // before anything is materialized or injected: an unknown pattern name
         // refuses the launch, and so does a launch whose LLM traffic does not
         // pass through the shielding proxy while a connector declares one.
-        let department_shield_patterns = extras_launch::department_shield_for_launch(
+        let department_shield_patterns = extensions_launch::department_shield_for_launch(
             &resolved,
             &self.llm_traffic_route(agent_software),
         )?;
@@ -14009,20 +14405,20 @@ impl AgentStartArgs {
         let version = caps.verified_version;
         let root = config.working_dir.clone();
 
-        // EX12/EX13: the per-Extra option override map threaded into the
+        // EX12/EX13: the per-Extension option override map threaded into the
         // translator — the stored per-scope `extensions.<name>.options.<key>` values
         // from the merged fragment with the per-task `--with name:key=value`
         // overrides layered on top — so an operator-selected option value reaches
         // the materialized skill / MCP artifact via `${options.<key>}`.
         let option_overrides =
-            extras_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
+            extensions_launch::build_launch_option_overrides(&merged, &resolved, &self.with_extras);
 
         // M7d (decisions F and G): the session's egress broker, bound to
         // exactly the credentialed connectors of this launch (and of a REST
         // server's hand-over), started before anything is materialized. A
         // credential that cannot be bound, or a broker that cannot start,
         // refuses the launch here.
-        let broker_set: Vec<extras_launch::ResolvedExtra> =
+        let broker_set: Vec<extensions_launch::ResolvedExtension> =
             resolved.iter().chain(handed_off.iter()).cloned().collect();
         let (connector_broker, vault_passphrase) =
             self.start_connector_broker(&broker_set, config).await?;
@@ -14034,7 +14430,7 @@ impl AgentStartArgs {
         // vault, …) the just-materialized artifacts are torn down before the
         // error propagates, so a fail-closed launch never leaves stale
         // skill/MCP files on disk.
-        let materialized = extras_launch::materialize_apply_and_inject_with_options(
+        let materialized = extensions_launch::materialize_apply_and_inject_with_options(
             &resolved,
             agent_software,
             version,
@@ -14048,7 +14444,7 @@ impl AgentStartArgs {
         )?;
 
         for diagnostic in &materialized.unsupported {
-            tracing::warn!(target: "ah::agent::extras", "{diagnostic}");
+            tracing::warn!(target: "ah::agent::extensions", "{diagnostic}");
         }
         // The capture wrapper's command line carries them to the proxy
         // (`secret_shielding_launch_args`), and the wrapper step refuses the
@@ -14058,10 +14454,10 @@ impl AgentStartArgs {
             materialized.department_shield_patterns,
             department_shield_patterns
         );
-        extras_launch::export_department_shield_patterns(&department_shield_patterns);
+        extensions_launch::export_department_shield_patterns(&department_shield_patterns);
         if !department_shield_patterns.is_empty() {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 patterns = ?department_shield_patterns
                     .iter()
                     .map(|pattern| pattern.name())
@@ -14073,27 +14469,28 @@ impl AgentStartArgs {
         // Effective-set provenance for audit (names, versions, credential
         // scopes; never secret material), written under the session's isolated
         // home so it is torn down with the session.
-        let provenance = ExtrasProvenance::from_resolved(agent_software, version, &resolved);
-        let provenance_path = config.home_dir.join(".ah").join("extras").join("effective-set.json");
+        let provenance = ExtensionsProvenance::from_resolved(agent_software, version, &resolved);
+        let provenance_path =
+            config.home_dir.join(".ah").join("extensions").join("effective-set.json");
         if let Err(error) = provenance.write_to(&provenance_path) {
             tracing::warn!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 error = %error,
-                "Failed to write Extras effective-set provenance"
+                "Failed to write Extensions effective-set provenance"
             );
         }
 
         let effective: Vec<String> = resolved.iter().map(|item| item.reference.clone()).collect();
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             extras = ?effective,
             agent = ?agent_software,
-            "Resolved effective Extra set for launch"
+            "Resolved effective Extension set for launch"
         );
 
-        let mut guard = ExtrasTeardownGuard::new(&materialized);
+        let mut guard = ExtensionsTeardownGuard::new(&materialized);
         if !handed_off.is_empty() {
-            let injection = extras_launch::apply_handed_off_connectors(
+            let injection = extensions_launch::apply_handed_off_connectors(
                 &handed_off,
                 config,
                 self.session_id.as_deref(),
@@ -14113,7 +14510,7 @@ impl AgentStartArgs {
         // role.without` under a role-scoped root, torn down with the session.
         // Best-effort: a config/role hiccup never fails a launch whose per-task set
         // already resolved.
-        self.apply_launch_role_extras(
+        self.apply_launch_role_extensions(
             &effective,
             agent_software,
             version,
@@ -14122,24 +14519,24 @@ impl AgentStartArgs {
             &mut guard,
         );
 
-        Ok((Some(guard), posture, connector_broker_port))
+        Ok((Some(guard), posture, connector_broker_port, resolved))
     }
 
-    /// EX14: resolve, record, AND materialize the per-role effective Extra sets for
+    /// EX14: resolve, record, AND materialize the per-role effective Extension sets for
     /// this launch.
     ///
     /// Folds the config-declared session-loop role config (`[roles.<role>]`) and
     /// the `[[review_agents]]` entries with the launch `--role-with` /
     /// `--role-without` selections, then resolves each role's effective set
-    /// against `task_session` (the task's session-affecting Extra set) via the
-    /// shared [`ah_extras::role`] resolver:
+    /// against `task_session` (the task's session-affecting Extension set) via the
+    /// shared [`ah_extensions::role`] resolver:
     /// `UNION(task session set, role set) \ role.without`, with any
-    /// non-`affects_sessions` Extra named for a role reported as ineligible.
+    /// non-`affects_sessions` Extension named for a role reported as ineligible.
     ///
     /// Best-effort and side-effect-free beyond logging: a config-load failure or a
     /// malformed CLI selection is logged, never propagated, so it cannot break a
     /// launch whose per-task effective set already resolved.
-    fn apply_launch_role_extras(
+    fn apply_launch_role_extensions(
         &self,
         task_session: &[String],
         agent_software: AgentSoftware,
@@ -14149,10 +14546,10 @@ impl AgentStartArgs {
             String,
             std::collections::BTreeMap<String, String>,
         >,
-        guard: &mut crate::agent::extras_launch::ExtrasTeardownGuard,
+        guard: &mut crate::agent::extensions_launch::ExtensionsTeardownGuard,
     ) {
-        use crate::agent::extras_launch::{self, DirExtraStore};
-        use ah_extras::enablement::ExtraFacts;
+        use crate::agent::extensions_launch::{self, DirExtensionStore};
+        use ah_extensions::enablement::ExtensionFacts;
 
         // Load the merged config to read the role config sources. A load hiccup with
         // no CLI role flags is a strict no-op.
@@ -14162,8 +14559,8 @@ impl AgentStartArgs {
             match crate::config::load_config(repo_path.as_deref(), None, None) {
                 Ok(result) => {
                     let roles = (
-                        crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
-                        crate::role_extras::review_agents_from_json(&result.resolved_json),
+                        crate::role_extensions::session_loop_roles_from_json(&result.resolved_json),
+                        crate::role_extensions::review_agents_from_json(&result.resolved_json),
                     );
                     loaded_config = Some(result);
                     roles
@@ -14173,16 +14570,16 @@ impl AgentStartArgs {
                         return;
                     }
                     tracing::debug!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         error = %error,
-                        "Config load failed while resolving per-role Extras; using CLI role flags only"
+                        "Config load failed while resolving per-role Extensions; using CLI role flags only"
                     );
                     (std::collections::BTreeMap::new(), Vec::new())
                 }
             }
         };
 
-        let roles = match crate::role_extras::collect_role_extras(
+        let roles = match crate::role_extensions::collect_role_extensions(
             &session_loop_roles,
             &review_agents,
             &self.role_with_extras,
@@ -14191,9 +14588,9 @@ impl AgentStartArgs {
             Ok(roles) => roles,
             Err(error) => {
                 tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     error = %error,
-                    "Invalid --role-with/--role-without selection; skipping per-role Extras"
+                    "Invalid --role-with/--role-without selection; skipping per-role Extensions"
                 );
                 return;
             }
@@ -14202,33 +14599,34 @@ impl AgentStartArgs {
             return;
         }
 
-        // Classify an Extra by loading its manifest from the store (an unresolvable
+        // Classify an Extension by loading its manifest from the store (an unresolvable
         // name is treated conservatively as session-affecting, matching the resolver).
         // The built-in Extensions resolve beneath the installed ones, through the
         // ah-lib chain the loaded configuration's trusted layers select.
-        let store: Box<dyn ah_extras::store::ExtensionStore> = match &loaded_config {
-            Some(config) => Box::new(crate::extras_resolve::resolution_store_over(
+        let store: Box<dyn ah_extensions::store::ExtensionStore> = match &loaded_config {
+            Some(config) => Box::new(crate::extensions_resolve::resolution_store_over(
                 config,
-                self.extras_store_roots(),
+                self.extensions_store_roots(),
             )),
-            None => Box::new(DirExtraStore::new(self.extras_store_roots())),
+            None => Box::new(DirExtensionStore::new(self.extensions_store_roots())),
         };
-        let facts = |name: &str| ExtraFacts::from_store(&*store, name);
+        let facts = |name: &str| ExtensionFacts::from_store(&*store, name);
 
-        let resolved = crate::role_extras::resolve_launch_role_extras(&roles, task_session, facts);
+        let resolved =
+            crate::role_extensions::resolve_launch_role_extensions(&roles, task_session, facts);
         for (role, out) in &resolved {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 role = %role,
                 extras = ?out.effective,
-                "Resolved per-role effective Extra set for launch"
+                "Resolved per-role effective Extension set for launch"
             );
             for ineligible in &out.ineligible {
                 tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     role = %role,
                     extra = %ineligible.extra,
-                    "Per-role Extra rejected: {}",
+                    "Per-role Extension rejected: {}",
                     ineligible.reason
                 );
             }
@@ -14242,7 +14640,7 @@ impl AgentStartArgs {
             if out.effective.is_empty() {
                 continue;
             }
-            match extras_launch::materialize_role_extras(
+            match extensions_launch::materialize_role_extensions(
                 role,
                 &out.effective,
                 store.as_ref(),
@@ -14253,19 +14651,19 @@ impl AgentStartArgs {
             ) {
                 Ok(role_materialized) => {
                     tracing::info!(
-                        target: "ah::agent::extras",
+                        target: "ah::agent::extensions",
                         role = %role,
                         root = %role_materialized.root.display(),
                         artifacts = role_materialized.artifacts.len(),
-                        "Materialized per-role effective Extra set"
+                        "Materialized per-role effective Extension set"
                     );
                     guard.push_materialization(role_materialized.outcome, role_materialized.root);
                 }
                 Err(error) => tracing::warn!(
-                    target: "ah::agent::extras",
+                    target: "ah::agent::extensions",
                     role = %role,
                     error = %error,
-                    "Failed to materialize per-role Extra set; skipping role artifacts"
+                    "Failed to materialize per-role Extension set; skipping role artifacts"
                 ),
             }
         }
@@ -14286,15 +14684,15 @@ impl AgentStartArgs {
     #[cfg(target_os = "linux")]
     fn resolve_extras_egress(
         &self,
-        posture: &crate::agent::extras_launch::ExtrasSandboxPosture,
+        posture: &crate::agent::extensions_launch::ExtensionsSandboxPosture,
     ) -> (bool, Vec<String>) {
-        let requested = self.allow_network.unwrap_or(false);
+        let requested = self.sandbox_settings.effective_allow_network();
         let effective = posture.effective_allow_network(requested);
         if !effective || posture.egress_hosts.is_empty() {
             return (effective, Vec::new());
         }
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             hosts = ?posture.egress_hosts,
             "EX8b: restricting session egress to the declared MCP host(s) via the \
              in-netns filtering DNS resolver (dynamic allowlist, CDN-rotation aware)"
@@ -14302,7 +14700,7 @@ impl AgentStartArgs {
         (true, posture.egress_hosts.clone())
     }
 
-    /// Resolve every credential target the resolved Extras declare from the
+    /// Resolve every credential target the resolved Extensions declare from the
     /// vault: `env` placeholders folded into `config.env_vars`, `file` targets
     /// written under the isolated home (0600), and `keychain` targets stored in
     /// the OS/session keystore. A **no-op** (opening no vault) when the effective
@@ -14319,22 +14717,22 @@ impl AgentStartArgs {
     fn inject_launch_credentials(
         &self,
         config: &mut AgentLaunchConfig,
-        resolved: &[crate::agent::extras_launch::ResolvedExtra],
+        resolved: &[crate::agent::extensions_launch::ResolvedExtension],
         passphrase: Option<zeroize::Zeroizing<String>>,
-    ) -> anyhow::Result<crate::agent::extras_launch::CredentialInjection> {
+    ) -> anyhow::Result<crate::agent::extensions_launch::CredentialInjection> {
         // A credential of ANY target kind (env/file/keychain) requires the vault;
         // a skills-only / MCP-only effective set declares none and stays a no-op.
         let has_credentials =
             resolved.iter().any(|item| !item.extra.manifest.credentials.is_empty());
         if !has_credentials {
-            return Ok(crate::agent::extras_launch::CredentialInjection::default());
+            return Ok(crate::agent::extensions_launch::CredentialInjection::default());
         }
-        if !crate::agent::extras_launch::launch_needs_vault(resolved) {
+        if !crate::agent::extensions_launch::launch_needs_vault(resolved) {
             // Only connectors' credentials: placeholders, no vault.
             let injection =
-                crate::agent::extras_launch::inject_credentials_with(resolved, config, None)?;
+                crate::agent::extensions_launch::inject_credentials_with(resolved, config, None)?;
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 env_injected = injection.env_injected,
                 secrets = injection.secrets.len(),
                 "Materialized brokered connector credentials as broker placeholders"
@@ -14343,12 +14741,12 @@ impl AgentStartArgs {
         }
         let (mut vault, _) = self.open_launch_vault(passphrase.map(|p| p.to_string()))?;
         let injection =
-            crate::agent::extras_launch::inject_credentials(resolved, config, &mut vault)?;
+            crate::agent::extensions_launch::inject_credentials(resolved, config, &mut vault)?;
         tracing::info!(
-            target: "ah::agent::extras",
+            target: "ah::agent::extensions",
             env_injected = injection.env_injected,
             secrets = injection.secrets.len(),
-            "Injected Extra credentials from the vault (env placeholders + file/keychain secrets)"
+            "Injected Extension credentials from the vault (env placeholders + file/keychain secrets)"
         );
         Ok(injection)
     }
@@ -14365,10 +14763,10 @@ impl AgentStartArgs {
     /// broker is Unix-only: elsewhere a credentialed connector is refused.
     async fn start_connector_broker(
         &self,
-        set: &[crate::agent::extras_launch::ResolvedExtra],
+        set: &[crate::agent::extensions_launch::ResolvedExtension],
         config: &AgentLaunchConfig,
     ) -> anyhow::Result<(ConnectorBrokerSlot, Option<zeroize::Zeroizing<String>>)> {
-        crate::agent::extras_launch::refuse_connectors_before_launch(
+        crate::agent::extensions_launch::refuse_connectors_before_launch(
             set,
             self.session_id.as_deref(),
             cfg!(unix),
@@ -14379,12 +14777,13 @@ impl AgentStartArgs {
                 broker_ca_dir, start_session_connector_broker,
             };
             if !set.iter().any(|item| {
-                crate::agent::extras_launch::is_credentialed_connector(&item.extra.manifest)
+                crate::agent::extensions_launch::is_credentialed_connector(&item.extra.manifest)
             }) {
                 return Ok((None, None));
             }
             #[cfg(target_os = "linux")]
-            let reach = self.sandbox.then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
+            let reach =
+                self.sandboxed().then_some(std::net::IpAddr::V4(sandbox_core::SLIRP_HOST_ADDR));
             #[cfg(not(target_os = "linux"))]
             let reach: Option<std::net::IpAddr> = None;
             let mut passphrase = None;
@@ -14428,14 +14827,14 @@ impl AgentStartArgs {
         )
     }
 
-    /// Directories searched for Extra source trees (`<root>/<name>/extra.toml`),
+    /// Directories searched for Extension source trees (`<root>/<name>/extra.toml`),
     /// rooted at the AH home's `extras/` directory (honoring `AH_HOME`).
     ///
-    /// Shares one definition with the `ah extras` CLI
-    /// ([`crate::extras::extras_store_roots`]) so the store contract does not
+    /// Shares one definition with the `ah extensions` CLI
+    /// ([`crate::extensions::extensions_store_roots`]) so the store contract does not
     /// diverge between the launch path and the management commands.
-    pub(crate) fn extras_store_roots(&self) -> Vec<PathBuf> {
-        crate::extras::extras_store_roots()
+    pub(crate) fn extensions_store_roots(&self) -> Vec<PathBuf> {
+        crate::extensions::extensions_store_roots()
     }
 
     /// Adopt the session this launch runs as, then bind the session's
@@ -14463,7 +14862,7 @@ impl AgentStartArgs {
             self.session_id = Some(id.clone());
         }
         if let Some(artifacts) = crate::sub_session_reporting::artifacts_dir(config) {
-            self.mount_rw.push(artifacts);
+            self.sandbox_settings.rw_paths.push(artifacts.to_string_lossy().into_owned());
         }
     }
 
@@ -14566,8 +14965,10 @@ impl AgentStartArgs {
             }
             // A continuation (a resumed session, a fork resuming its seeded
             // native session) already carries its first turn in the restored
-            // session; only the system text is applied again.
-            if self.resume_session_file.is_none() {
+            // session; only the system text is applied again. A relaunch that
+            // recovers its lost execution's transcript becomes one later
+            // (`recover_lost_execution`), which puts the prompt back as given.
+            if self.composes_first_turn() {
                 if let Some(prompt) = config.prompt.take() {
                     config.prompt = Some(snapshot.compose_first_turn_for(self.agent, &prompt)?);
                 }
@@ -14588,7 +14989,7 @@ impl AgentStartArgs {
         // A sandboxed launch reaches a loopback endpoint at the slirp host
         // address (`sandbox_reachable_llm_api`).
         if let Some(api) = &self.llm_api {
-            config = config.api_server(if self.sandbox {
+            config = config.api_server(if self.sandboxed() {
                 sandbox_reachable_llm_api(api)
             } else {
                 api.clone()
@@ -14621,18 +15022,22 @@ impl AgentStartArgs {
         // A SANDBOXED launch at a custom endpoint carries the endpoint's key the
         // launch was given. The sandbox clears the inherited environment down
         // to an allow-list that holds no credential
-        // (`sandbox_parent_env_is_allowed`), and an inherited key
-        // is applied at the command boundary only when it is CONFIGURED
-        // (`llm_credentials::apply_credential_role_to_command`). So a key the
+        // (`sandbox_parent_env_is_allowed`), and until 2026-12-03 an
+        // inherited key was applied at the command boundary only when it was
+        // CONFIGURED (`llm_credentials::apply_credential_role_to_command` now
+        // also writes an operator's own spellings). So a key the
         // REST server exported for a task's `llmProvider`, which an
         // unsandboxed launch inherits, never reached a sandboxed agent:
         // Claude Code answered "Not logged in" without sending a request
         // (measured at agent-harbor f9d303ac3 with a task sandbox and a local
-        // provider). The key is the one the operator exported for this agent
+        // provider). Promoting it to the configured credential still matters:
+        // a configured credential displaces the role's other spellings, so
+        // the endpoint's key is the one the agent sends. The key is the one
+        // the operator exported for this agent
         // (its credential role's own variable), promoted to the configured
         // credential for the endpoint the launch names, so it crosses as a
         // command variable; nothing else from the parent does.
-        if self.sandbox && self.llm_api.is_some() && self.llm_api_key.is_none() {
+        if self.sandboxed() && self.llm_api.is_some() && self.llm_api_key.is_none() {
             if let Some(key) =
                 ah_agents::llm_credentials::credential_roles(agent_software.cli_arg())
                     .iter()
@@ -14682,6 +15087,7 @@ impl AgentStartArgs {
             .transpose()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         config = config.resumed_session_file(resume_session_file);
+        self.check_resume_recover_cwd()?; // `launch_transcript`
 
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
@@ -14808,7 +15214,7 @@ impl AgentStartArgs {
 
         // Set unrestricted mode when running in sandbox
         // TODO: Remove this once sandbox is properly integrated
-        //if self.sandbox {
+        //if self.sandboxed() {
         config = config.unrestricted(true);
         //}
 
@@ -14819,16 +15225,16 @@ impl AgentStartArgs {
         // the caller believed it bounded (`AgentSoftware::supports_tool_allow_list`).
         // `--read-only-workspace` is enforced by the Linux sandbox alone; a
         // launch that has none would run with a writable workspace.
-        if self.read_only_workspace && (!self.sandbox || !cfg!(target_os = "linux")) {
+        if self.read_only_workspace && (!self.sandboxed() || !cfg!(target_os = "linux")) {
             anyhow::bail!(
                 "--read-only-workspace needs the Linux sandbox (--sandbox); without it the \
                  workspace would stay writable"
             );
         }
         sandbox_path_classes_problem(
-            self.sandbox && cfg!(target_os = "linux"),
-            self.sandbox_mode,
-            &self.blacklist,
+            self.sandboxed() && cfg!(target_os = "linux"),
+            self.sandbox_mode(),
+            &self.sandbox_blacklist(),
             &self.mount_ro,
         )
         .map_or(Ok(()), |problem| Err(anyhow::anyhow!(problem)))?;
@@ -15629,7 +16035,7 @@ impl AgentStartArgs {
                 );
             }
         }
-        if self.sandbox {
+        if self.sandboxed() {
             // The projection home lives under the AH state root and is
             // released when this process has waited for its agent; neither is
             // arranged for a sandboxed launch.
@@ -15875,7 +16281,7 @@ impl AgentStartArgs {
     fn host_home_keeps_its_own_login(&self) -> bool {
         !self.home_isolation.enabled()
             && self.account.is_none()
-            && (self.sandbox
+            && (self.sandboxed()
                 || !host_home_projection::has_host_home_carrier(self.credential_agent()))
     }
 
@@ -16061,7 +16467,7 @@ impl AgentStartArgs {
             }
             tracing::debug!(
                 agent = ?self.agent,
-                sandbox = self.sandbox,
+                sandbox = self.sandboxed(),
                 "Host-home launch without --account and no host-home carrier: the agent keeps its own login"
             );
             return Ok((ResolvedCredentials::EnvironmentFallback, None));
@@ -16256,7 +16662,7 @@ impl AgentStartArgs {
     {
         // `$AH_HOME`, else `<effective config dir>/agent-harbor`. One shared
         // definition — this rule used to be open-coded here, in `review.rs`, in
-        // `health/credentials.rs` and in the Extras store, each ending in a
+        // `health/credentials.rs` and in the Extensions store, each ending in a
         // `/tmp` fallback that is not a real location on Windows.
         let base_config_dir = ah_core::ah_base_config_dir()
             .context("could not determine the Agent Harbor configuration directory")?;
@@ -18101,14 +18507,15 @@ impl AgentStartArgs {
         // This configuration is passed to the TerminalCommandExecutor which wraps
         // terminal commands (like `terminal/executeCommand` requests from the ACP agent)
         // with `ah sandbox` to enforce isolation.
-        let sandbox_config = if self.sandbox {
-            let allow_vms = self.allow_vms.or_else(|| self.allow_kvm.filter(|kvm| *kvm));
+        let sandbox_config = if self.sandboxed() {
+            // The resolved spec's network, nesting and writable paths.
+            let settings = &self.sandbox_settings;
             Some(SandboxConfig {
-                allow_network: self.allow_network,
-                containers: self.allow_containers,
-                vm: allow_vms,
-                allow_kvm: self.allow_kvm,
-                rw_paths: self.mount_rw.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                allow_network: settings.allow_network,
+                containers: settings.containers,
+                vm: settings.vm,
+                allow_kvm: settings.allow_kvm,
+                rw_paths: settings.rw_paths.clone(),
                 ..SandboxConfig::default()
             })
         } else {
@@ -18294,7 +18701,13 @@ impl AgentStartArgs {
             if let Some(runs) = crate::run_sessions::RunSessions::open(&session_id).await {
                 let bound =
                     clone_dataset.as_deref().map(|dataset| (ws.exec_path.as_path(), dataset));
-                runs.record_workspace(&recorded_provider, &ws.exec_path, bound).await;
+                runs.record_workspace(
+                    &recorded_provider,
+                    &ws.exec_path,
+                    bound,
+                    Some(ws.working_copy.as_str()),
+                )
+                .await;
             }
         }
 
@@ -18304,6 +18717,11 @@ impl AgentStartArgs {
 
         // Start the session
         info!("Starting ACP session...");
+        // Held permission gates and interrupts (`ah_agents::turn_control`):
+        // opened before the session starts, as the first prompt goes then.
+        let mut turn_control =
+            ah_agents::turn_control::open(&session, socket_path, &session_id).await;
+
         if let Err(error) = session.start().await {
             session.detach_sinks();
             drop(session);
@@ -18585,6 +19003,9 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                control = ah_agents::turn_control::next(&mut turn_control) => {
+                    ah_agents::turn_control::apply(&mut session, control).await;
+                }
                 res = session.run_until_ended() => {
                     // Successful turns remain repromptable. Process termination
                     // or a failed turn ends this consumer so the owner publishes
@@ -18593,6 +19014,8 @@ impl AgentStartArgs {
                 }
             }
         };
+
+        drop(turn_control);
 
         if session_result.is_ok() {
             info!("ACP session completed");
@@ -19395,21 +19818,26 @@ impl AgentStartArgs {
                 "LR3: launching VM session via daemon REST endpoint"
             );
             let agent_label = agent_software.to_string().to_ascii_lowercase();
-            let image_workdir_owned = match args.sandbox_type.as_str() {
-                "devcontainer" => args.devcontainer_image_workdir(vm_id),
-                "vm" => args.vm_recipe_guest_workdir(&config.working_dir),
-                _ => None,
+            let image_workdir_owned = match args.sandbox_kind() {
+                ah_domain_types::sandbox::SandboxKind::Devcontainer => {
+                    args.devcontainer_image_workdir(vm_id)
+                }
+                ah_domain_types::sandbox::SandboxKind::Vm => {
+                    args.vm_recipe_guest_workdir(&config.working_dir)
+                }
+                ah_domain_types::sandbox::SandboxKind::Disabled
+                | ah_domain_types::sandbox::SandboxKind::Local => None,
             };
             let cwd_owned = args.cwd_for_vm_session_rest(image_workdir_owned.as_deref());
             let mut runtime_env = args.vm_session_runtime_env(&config.working_dir);
-            // EX4/D6: deliver the effective Extra set into the remote executor.
+            // EX4/D6: deliver the effective Extension set into the remote executor.
             // The non-secret, per-agent-translated skill/MCP bundle rides in
             // `AH_EXTRAS_BUNDLE_BASE64` (relayed as `docker run --env` via the
             // launcher's `runtime_env` loop); the in-container agent-launch hook
             // (`install_remote_extras_bundle`) materializes it into the agent
             // HOME. Credentials ride the vault sync, not the bundle. Fail-closed
             // (before the executor boots) on a withheld/revoked/unresolvable
-            // Extra or an EX7 confinement violation.
+            // Extension or an EX7 confinement violation.
             if let Some((key, value)) = args.remote_extras_bundle_env(agent_software)? {
                 runtime_env.insert(key, value);
             }
@@ -19475,7 +19903,8 @@ impl AgentStartArgs {
             let req = vm_provisioning::VmSessionLaunchRestRequest {
                 vm_orchestrator: &args.vm_orchestrator,
                 vm_name: vm_id,
-                allow_kvm: args.allow_kvm,
+                // Only an explicit `--allow-kvm` is a request about the guest.
+                allow_kvm: args.sandbox_overrides.allow_kvm,
                 base_image: starting_point.base_image,
                 starting_point_selection: starting_point.selection,
                 cpus: None,
@@ -19639,7 +20068,7 @@ impl AgentStartArgs {
     }
 
     fn validate_lr2_fallback_supported(&self) -> anyhow::Result<()> {
-        if self.sandbox_type == "devcontainer"
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Devcontainer
             || matches!(
                 self.vm_orchestrator.as_str(),
                 "devcontainer" | "docker" | "podman"
@@ -19651,7 +20080,7 @@ impl AgentStartArgs {
                  cannot boot devcontainers. Restart the Agent Harbor daemon/server and retry."
             );
         }
-        if self.sandbox_type == "vm"
+        if self.sandbox_kind() == ah_domain_types::sandbox::SandboxKind::Vm
             && (matches!(
                 self.vm_orchestrator.as_str(),
                 "qemu" | "lima" | "hyperv" | "virtualbox"
@@ -19931,15 +20360,14 @@ impl AgentStartArgs {
             // credentials; richer credential discovery (file + IMDS)
             // is in the per-adapter `CloudCredentials` impl.
             "aws-ec2" => {
-                use ah_cloud_vm::aws::AwsEc2Orchestrator;
                 // `AWS_EC2_ENDPOINT` points the adapter at a mock EC2
                 // server (Moto in the SC15 mock-cloud lane); unset in
                 // production, where the regional endpoint is computed
                 // from the resolved credentials' region.
                 // `[cloud.aws]` supplies the launch parameters.
-                let config = crate::agent::cloud_vm_session_launcher::aws_ec2_config_from_host()?;
-                let orch =
-                    AwsEc2Orchestrator::from_default_chain_with_config(config).map_err(|e| {
+                let config = self.aws_doctor.config()?;
+                let orch = crate::agent::cloud_vm_session_launcher::aws_ec2_orchestrator(config)
+                    .map_err(|e| {
                         anyhow::anyhow!(
                             "AWS EC2 orchestrator failed to initialize: {}. \
                          Provide credentials through AWS_ACCESS_KEY_ID + \
@@ -20849,7 +21277,7 @@ async fn cleanup_prepared_workspace_with(
 /// a stop signal that arrives after the launch prepared its workspace and
 /// before it spawned its agent
 /// (`crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs`). Every launch
-/// has that window — its credentials, Extras, sandbox and desktop session are
+/// has that window — its credentials, Extensions, sandbox and desktop session are
 /// prepared in it — but in a test launch it lasts milliseconds, too short for
 /// a test to land a signal in reliably. Set to a path, the launch notes that
 /// it holds (it creates `<path>.held`) and then waits for `<path>` to exist,
@@ -21168,7 +21596,10 @@ fn task_event_to_session_event(
                 ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
             ))
         } // Resolved in the viewing process; it has no wire form.
-        CoreSessionEvent::CostLineage { .. } => None,
+        CoreSessionEvent::CostLineage { .. }
+        // The published prevented-halts level (PHM-AREQ1) travels the other
+        // way: a host publishes it TO a view, which never re-emits it.
+        | CoreSessionEvent::PreventedHalts { .. } => None,
     }
 }
 
@@ -21740,17 +22171,17 @@ fn command_redirect_from_config(config: &AgentLaunchConfig) -> ah_running_agent:
     }
 }
 
-/// Answers every paid Extra entitled, only to learn what a launch would need
+/// Answers every paid Extension entitled, only to learn what a launch would need
 /// ([`AgentStartArgs::launch_secret_needs`]); it never gates a launch.
 struct AssumeEntitled;
 
-impl ah_extras::EntitlementSource for AssumeEntitled {
+impl ah_extensions::EntitlementSource for AssumeEntitled {
     fn is_entitled(
         &self,
         _org: &str,
         _sku: &str,
-    ) -> anyhow::Result<ah_extras::EntitlementDecision> {
-        Ok(ah_extras::EntitlementDecision::Entitled)
+    ) -> anyhow::Result<ah_extensions::EntitlementDecision> {
+        Ok(ah_extensions::EntitlementDecision::Entitled)
     }
 }
 
@@ -21907,6 +22338,18 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
 #[path = "start_host_home_projection.rs"]
 mod host_home_projection;
 
+// The launch's sandbox selection, reduced to one spec (SBP-M3).
+#[path = "start_sandbox.rs"]
+mod sandbox_spec;
+
+// A relaunch's lost-execution recovery and the launch transcript's attribution.
+#[path = "start_launch_transcript.rs"]
+mod launch_transcript;
+
+// The Extension selection a Direct API `agent start` delivers to its server.
+#[path = "start_direct_remote_extensions.rs"]
+mod direct_remote_extensions;
+
 #[cfg(test)]
 #[path = "start_tests.rs"]
 mod tests;
@@ -21942,7 +22385,7 @@ pub(crate) fn open_launch_vault_with(
     let mut vault = ah_vault::Vault::open(&vault_dir);
     if !vault.is_initialized() {
         anyhow::bail!(
-            "refusing to launch: the effective Extra set requires vault credentials but no \
+            "refusing to launch: the effective Extension set requires vault credentials but no \
              vault is enrolled on this device (run `ah login` first)"
         );
     }
@@ -21965,7 +22408,7 @@ pub(crate) fn open_launch_vault_with(
     match ah_native_root::launch::native_client_root() {
         Ok(Some(root)) => {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 client_root = %root.describe(),
                 "Native root of trust verified; credential unwrap is gated on the measured \
                  artifact"
@@ -21974,7 +22417,7 @@ pub(crate) fn open_launch_vault_with(
         }
         Ok(None) => {
             tracing::info!(
-                target: "ah::agent::extras",
+                target: "ah::agent::extensions",
                 policy_env = ah_native_root::launch::POLICY_PATH_ENV,
                 "No native-root pin policy is installed; unlocking without a declared client \
                  root, and the operator-non-exfiltration claim does NOT apply to this launch"
@@ -22010,6 +22453,7 @@ pub(crate) fn cli_launcher_branch_create(
 ) -> ah_core::branch_ops::BranchCreate {
     ah_core::branch_ops::BranchCreate {
         branch_id: None,
+        name: None,
         working_copy: (working_copy != WorkingCopyMode::Isolated)
             .then(|| working_copy.as_str().to_string()),
         fs_snapshots: (fs_snapshots != FsSnapshotsType::Auto)

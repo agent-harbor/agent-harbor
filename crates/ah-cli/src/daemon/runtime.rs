@@ -54,8 +54,9 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
-    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, configured_manager,
+    configured_semantic_index_embedding, handle_acp_connection, load_daemon_rendezvous_url,
+    resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
 use super::startup_progress::StartupProgress;
@@ -91,6 +92,12 @@ pub struct UnifiedServerConfig {
     /// When `true`, the REST listener is not bound and no
     /// `webui.pid` shim is written.
     pub no_rest: bool,
+    /// HTTPS for the REST listener from `<dir>/server-chain.crt` and
+    /// `<dir>/server.key` (`ah server start --rest-tls-dir`, M7).
+    pub rest_tls_dir: Option<PathBuf>,
+    /// Allow a non-loopback REST bind without TLS on a hub serving the
+    /// bootstrap-token redemption (`--rest-allow-plain-http`, M7).
+    pub rest_allow_plain_http: bool,
     /// Override path for the legacy `webui.pid` shim.
     pub webui_pid_file: Option<PathBuf>,
     /// Override path for the recordings directory.
@@ -1196,8 +1203,9 @@ fn opened_daemon_database() -> std::path::PathBuf {
 /// `daemon.sqlite` (SDS3)"): load the daemon key, open `daemon.sqlite` under
 /// it, and install it for every later open of the file in this process
 /// (`ah_local_db::daemon_db_key`). Nothing happens unless
-/// [`ah_local_db::daemon_db_key::keying_enabled`], which is false in every
-/// release build until the openers outside the daemon are migrated.
+/// [`ah_local_db::daemon_db_key::keying_enabled`]: on in a release build on
+/// Linux (plan step 6), off in a release build elsewhere, and in a debug
+/// build only under the test hook.
 ///
 /// A still-plaintext file is converted only when no other process has it
 /// open (decision 3b); otherwise the daemon runs on it as before, logs why,
@@ -1243,18 +1251,36 @@ static KEYED_DATABASES: std::sync::Mutex<KeyedDatabases> = std::sync::Mutex::new
 /// daemon key"): key `daemon.sqlite` before a caller outside the unified
 /// server opens it. The fleet hub's access point (`ah server start
 /// --fleet-listen --db-path`) opens the file for its fleet service before it
-/// runs the unified server; opened first, that pool would be "another
-/// process's" to the conversion, which would then never run. The unified
-/// server's own keying is the same call and does nothing a second time.
+/// runs the unified server; opened first, a new file would be created
+/// without the daemon key installed for it. The unified server's own keying
+/// is the same call and does nothing a second time. (Until 2026-12-01 this
+/// keying also converted a plaintext file; no start converts one now,
+/// SDS-AREQ14.)
 pub(crate) async fn key_daemon_database_before_opening() -> Result<()> {
     key_daemon_database().await
 }
 
 /// [`key_daemon_database`]'s one keying of `path`.
+///
+/// An existing plaintext file is left as it is, and the key is not loaded
+/// for it: no start converts an existing database, on any platform
+/// (SDS-AREQ14, `specs/Encrypted-Chat-History-Database.md` § "Converting an
+/// existing database is a gated step"). It is converted only by `ah server
+/// encrypt-database`, which an operator runs with a backup and a key escrow.
 async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", path.display()))?;
+    }
+    if ah_local_db::sqlite_file_is_plaintext(&path)
+        .with_context(|| format!("reading the header of {}", path.display()))?
+    {
+        warn!(
+            path = %path.display(),
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
+        );
+        return Ok(());
     }
     let loader = crate::chat_history_cmd::host_daemon_database_key_loader(&path);
     let loaded = tokio::task::spawn_blocking(move || loader.load_or_provision())
@@ -1290,12 +1316,14 @@ async fn key_daemon_database_at(path: std::path::PathBuf) -> Result<()> {
             info!(path = %path.display(), "daemon.sqlite is encrypted under the daemon key (SDS3)");
         }
         // Logged here as well as by `open_daemon_database`: the daemon's log
-        // filter need not include `ah_local_db`'s target.
+        // filter need not include `ah_local_db`'s target. Reached when the
+        // file became plaintext after the check above (another process
+        // created it meanwhile).
         ah_local_db::DaemonDatabaseKeying::LeftPlaintext(reason) => warn!(
             path = %path.display(),
             %reason,
-            "daemon.sqlite is open in another process and stays plaintext until a later daemon \
-             start finds it unused (SDS3)"
+            "daemon.sqlite is plaintext and stays plaintext: a start never converts an existing \
+             database; an operator converts it with `ah server encrypt-database` (SDS-AREQ14)"
         ),
     }
     Ok(())
@@ -1408,11 +1436,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // migrating them until it commits, right before it serves: until then a
     // failure runs the previous build again, which must find its database as
     // it left it (`specs/Daemon-Hot-Upgrades.md` § "In-place hand-over
-    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps run
-    // against the schema as the previous build left it (a step a new
-    // migration breaks fails, and the previous build runs); the REST server
-    // serves only after `database_ready`, as the accept loops start only
-    // after the commit.
+    // (macOS)", step 6, "The database"; DBISO-AREQ1). The startup steps
+    // before the commit run against the schema as the previous build left
+    // it, so a step that reads or writes the rows of a table a migration may
+    // change runs at the commit instead, right after the held-back migrations
+    // are applied: the start-up reconciliation of the persisted sessions. The
+    // REST server serves only after `database_ready`, as the accept loops
+    // start only after the commit.
+    // Test hook of the in-place hand-over: while the named file exists, this
+    // daemon's opens hold back pending migrations, standing in for a previous
+    // build that does not know them (`TEST_HOLD_MIGRATIONS_ENV`).
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os(ah_server::exec_handover::TEST_HOLD_MIGRATIONS_ENV) {
+        ah_local_db::connection::deferred_migrations::hold_while_file_exists(PathBuf::from(path));
+    }
     let (database_ready, mut database_ready_init) = if super::exec_in_place::started_as_new_build()
     {
         ah_local_db::connection::deferred_migrations::defer();
@@ -1509,6 +1546,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         rest_host,
         rest_port_pref,
         no_rest,
+        rest_tls_dir,
+        rest_allow_plain_http,
         webui_pid_file,
         recordings_dir,
         remote_server,
@@ -1530,6 +1569,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         metrics_listen,
     } = config;
 
+    // The sessions a previous run left in the recordings directory, taken
+    // before this start serves anything: its REST API answers well before the
+    // recording aggregator is built below, and a session launched in between
+    // (a task posted as soon as `/healthz` answers) is not a leftover for the
+    // startup grace to judge (`specs/Auto-Daemonization.md`, the start's
+    // recovery of sessions awaiting a recorder).
+    let startup_reconciliation_candidates = task_manager_sock_path.as_ref().map(|_| {
+        ah_server::recorder::capture_startup_reconciliation_candidates(
+            &recordings_dir
+                .clone()
+                .unwrap_or_else(ah_server::recorder::default_recordings_dir),
+        )
+    });
+
     // Account limits (AL11): the REST refresh routes run on the refresh
     // scheduler, which starts after the REST server; both hold this shared
     // handle, and the scheduler is installed into it once it runs. Without a
@@ -1541,6 +1594,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // the device daemon's sync worker (started beside the scheduler) and
     // served by the REST list and stream as `sync_status`. Empty in a server.
     let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
+    // Account limits (AL40): a device daemon answers the account limits reads
+    // through its hub, and the sync worker (OBS-M16 (g)) listens to the same
+    // relay's stream, so one value is shared by the REST server's config and
+    // the worker. A server (the hub itself) has none.
+    let account_limits_hub_relay =
+        account_limits_scheduler.then(crate::daemon::account_limits_sync::hub_relay_setup);
     // Self-Hosted-Fleet M14: the REST API's view of the connected servers
     // (the local WebUI's fleet target and executor picker, and a task
     // created on a server through this daemon). The upstream broker starts
@@ -1926,6 +1985,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let env_jwt_secret =
         session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
+    // The scheme of this daemon's own REST URL (M7: HTTPS with `--rest-tls-dir`).
+    let rest_scheme = if rest_tls_dir.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     // The daemon database the recording aggregator indexes recordings in:
     // the handle, not only its pool, so the aggregator's marks go through
     // the database's group committer (RA-M1a).
@@ -2009,6 +2074,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shutdown_).
     let activity = crate::daemon::idle::DaemonActivity::new();
     startup.step("binding the REST listener and building the REST stack");
+    // The supervised-launch gate the control socket serves; none without the
+    // REST stack, whose task executor performs the launch.
+    let mut supervised_launch_gate: Option<
+        std::sync::Arc<ah_server::supervised_launch::SupervisedLaunchGate>,
+    > = None;
+    // The start-up reconciliation of the persisted sessions, when the image
+    // started as the new build of an in-place hand-over must run it after its
+    // commit (it is then run right after the held-back migrations are applied).
+    let mut session_reconciliation_after_commit: Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<StartupSessionReconciliation>> + Send>,
+        >,
+    > = None;
+    // What the start-up reconciliation decided, once it ran (before the REST
+    // stack is built on a fresh start, at the commit in the image started as
+    // the new build of an in-place hand-over); `None` when it did not run.
+    let mut startup_sessions: Option<StartupSessionReconciliation> = None;
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -2018,6 +2100,61 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                  set AH_API_KEY or AH_JWT_SECRET, or bind REST to 127.0.0.1/::1"
             );
         }
+
+        // M7: a hub that serves the bootstrap redemption sends the token and
+        // the owner key it mints over this listener; off loopback that must
+        // not be clear text unless the operator says so.
+        if rest_tls_dir.is_none()
+            && !rest_host.is_loopback()
+            && bootstrap_state.is_some()
+            && !rest_allow_plain_http
+        {
+            bail!(
+                "refusing to serve the bootstrap-token hub over plain HTTP on non-loopback host \
+                 {rest_host}; pass --rest-tls-dir <DIR> (or AH_REST_TLS_DIR), or \
+                 --rest-allow-plain-http when TLS ends in front of the hub"
+            );
+        }
+
+        // M7: the first-start init of a hub without a first-boot unit (the
+        // container image): certificates for an empty `--rest-tls-dir` and the
+        // pinned bootstrap token. After the refusals above (a refused start
+        // leaves no state behind) and before the certificate directory is
+        // opened and anything listens. A failure stops the start. Idempotent,
+        // so the appliance's own run (its first-boot unit runs `Before=` the
+        // hub) changes nothing. The outcome is logged without any secret.
+        match crate::server::first_start::run_from_env(rest_tls_dir.as_deref(), rest_host)
+            .context("first-start init of the hub (AH_HUB_STATE_DIR)")?
+        {
+            crate::server::first_start::FirstStart::NotAHub => {}
+            crate::server::first_start::FirstStart::Claimed => {
+                info!("first-start init: the hub is claimed, nothing changed");
+            }
+            crate::server::first_start::FirstStart::Initialised {
+                certificates_created,
+                outcome,
+            } => info!(
+                certificates_created,
+                token = match outcome {
+                    crate::server::bootstrap_token::Outcome::Initialised { .. } =>
+                        "a new bootstrap token was minted",
+                    _ => "the pending bootstrap token was left unchanged",
+                },
+                "first-start init done"
+            ),
+        }
+
+        // M7: HTTPS from the certificate directory. Opened before anything
+        // binds so a missing file, a key of the wrong owner or mode, or a key
+        // that does not match refuses the start with the reason.
+        let rest_tls = match &rest_tls_dir {
+            Some(dir) => Some(Arc::new(
+                ah_rest_server::tls_serve::TlsDirSource::open(dir).with_context(|| {
+                    format!("loading the REST TLS files from {}", dir.display())
+                })?,
+            )),
+            None => None,
+        };
 
         // The listener an in-place exec passed (the same port, never closed
         // in between), else a fresh bind.
@@ -2131,68 +2268,42 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // so it runs on every start; it never fails the daemon.
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
-        startup.step("marking stale persisted sessions interrupted");
-        if let Some(live_runners) = startup_reconciliation.as_ref() {
-            let db_url = hub_database.redacted_url();
-            let db = hub_database.open().await.with_context(|| {
-                format!("opening daemon DB for session reconciliation at {db_url}")
-            })?;
-            let ended_at = Utc::now().to_rfc3339();
-            let (failed_vm_sessions, stopped_sessions) = {
-                let tenant = ah_local_db::TenantContext::default();
-                let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
-                // First, a `running` row whose event log says the session
-                // ended (a server stopped between the two writes) takes that
-                // end, so the marking below does not make a finished session
-                // Dormant (`ah_rest_server::startup_reconciliation`).
-                let settled_sessions =
-                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
-                        db.pool(),
-                        &tenant,
+        if let Some(live_runners) = startup_reconciliation.clone() {
+            // A row whose recording still awaits its recorder is left to the
+            // recording aggregator's grace-aware reconciliation, which stops
+            // it only if no recorder returns and adopts it if one does
+            // (Auto-Daemonization.md § Foreground reconnection).
+            let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                recordings_dir
+                    .clone()
+                    .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+            });
+            if database_ready_init.is_some() {
+                // The image started as the new build of an in-place hand-over
+                // still has the previous build's schema here: the reconciliation
+                // reads and writes `sessions`, so it runs once the commit has
+                // applied the migrations held back (`specs/Daemon-Hot-Upgrades.md`
+                // § "In-place hand-over (macOS)", step 6, "The database"). Run
+                // here, a build that changes that table (FES-M2's
+                // `origin_front_end`) could never be handed over in place.
+                let hub_database = hub_database.clone();
+                session_reconciliation_after_commit = Some(Box::pin(async move {
+                    reconcile_persisted_sessions_at_startup(
+                        &hub_database,
+                        &live_runners,
+                        aggregated_recordings.as_deref(),
                     )
                     .await
-                    .context("settling persisted running sessions whose event logs ended")?;
-                if settled_sessions > 0 {
-                    info!(
-                        settled_sessions,
-                        "settled persisted running sessions whose event logs had ended"
-                    );
-                }
-                let failed_vm_sessions = session_store
-                    .mark_active_vm_sessions_failed(&ended_at)
-                    .await
-                    .context("marking stale persisted VM sessions failed")?;
-                // A row whose recording still awaits its recorder is left to
-                // the recording aggregator's grace-aware reconciliation, which
-                // stops it only if no recorder returns and adopts it if one
-                // does (Auto-Daemonization.md § Foreground reconnection).
-                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
-                    recordings_dir
-                        .clone()
-                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
-                });
-                let stopped_sessions = mark_stale_persisted_running_sessions_interrupted(
-                    db.pool(),
-                    &tenant,
-                    aggregated_recordings.as_deref(),
-                    &live_runners.sessions(),
-                    &ended_at,
-                )
-                .await?;
-                (failed_vm_sessions, stopped_sessions)
-            };
-            reconcile_startup_image_artifacts(&db).await;
-            db.close().await;
-            if failed_vm_sessions > 0 {
-                info!(
-                    failed_vm_sessions,
-                    "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
-                );
-            }
-            if stopped_sessions > 0 {
-                info!(
-                    stopped_sessions,
-                    "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+                }));
+            } else {
+                startup.step("marking stale persisted sessions interrupted");
+                startup_sessions = Some(
+                    reconcile_persisted_sessions_at_startup(
+                        &hub_database,
+                        &live_runners,
+                        aggregated_recordings.as_deref(),
+                    )
+                    .await?,
                 );
             }
         }
@@ -2275,12 +2386,17 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             history_index_features: crate::chat_history_cmd::configured_history_index_features(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            semantic_index_embedding: configured_semantic_index_embedding(),
             manager_agent: Some(manager.agent),
             manager_account: manager.account,
             manager_executor: manager.executor,
             manager_acp_command: manager.acp_command,
             manager_agent_ui_style: manager.agent_ui_style,
             manager_event_forks: manager.event_forks,
+            // `manager.acting-lifetime` and `manager.acting-bias`, applied to
+            // the Manager's setup when the scheduler starts; none when the
+            // host sets neither.
+            manager_schedule: (!manager.schedule.is_empty()).then(|| Box::new(manager.schedule)),
             inbox_claims: manager.claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
@@ -2339,8 +2455,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // Account limits (AL40): a device daemon answers the account limits
             // reads through its hub (the `sync-server`), with its own store as
             // the marked fallback; a server (the hub itself) serves its store.
-            account_limits_hub: account_limits_scheduler
-                .then(crate::daemon::account_limits_sync::hub_relay_setup),
+            account_limits_hub: account_limits_hub_relay.clone(),
             breakage_reports: breakage_reports.clone(),
             fleet_upstream: fleet_upstream.clone(),
             badge_observation_delivery: badge_observation_delivery.clone(),
@@ -2362,6 +2477,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // for the device daemon and `ah server start` alike (one set of
             // defaults); `None`, the detector off, when it is refused.
             badge_merge_detector: crate::badges_config::configured_detector_settings(),
+            // VAM-M1: the `[vcs-activity-metrics]` section of the same host
+            // files (counting off by default); `None`, the consumer off, when
+            // it is refused.
+            vcs_activity_metrics: crate::vcs_activity_config::configured_settings(),
+            // VAM-M2: the daemon's host emitter, through which the consumer
+            // exports when `export = ["otlp"]` (never a session's table).
+            vcs_activity_telemetry: daemon_telemetry.emitter(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2404,6 +2526,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // standalone `ah-rest-server` binary reads, so a host configured once
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
+        // The call engine's settings (`[voice.call]`), the same way.
+        server_config.voice_call.apply_env_overrides();
 
         startup.step("REST server dependencies (database, background workers)");
         // NSP10: the task executor's `cloud-vm-image` route launches through a
@@ -2411,23 +2535,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // just before the REST server is built).
         let cloud_vm_image_backend =
             ah_rest_server::cloud_vm_image_launcher::CloudVmImageBackendSlot::new();
-        let deps = match per_host_database_path {
-            Some(per_host_database_path) => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_single_owner_postgres(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                    per_host_database_path,
-                )
-                .await
-            }
-            None => {
-                ah_rest_server::dependencies::DefaultServerDependencies::new_with_cloud_vm_image_backend(
-                    server_config.clone(),
-                    cloud_vm_image_backend.clone(),
-                )
-                .await
-            }
-        }
+        // Agent Session Supervision §3.3: the `[supervision]` keys of the
+        // runners this daemon starts, from the host's own layers, once.
+        let runner_supervision = crate::daemon::supervision_settings::runner_supervision_settings();
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_daemon(
+            server_config.clone(),
+            cloud_vm_image_backend.clone(),
+            per_host_database_path,
+            runner_supervision,
+        )
+        .await
         .context("constructing REST server dependencies")?;
         let mut state = deps.into_state();
         // ServerConfig already carries the concrete address assigned to the
@@ -2443,6 +2560,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             session_capability_minter_for(std::sync::Arc::clone(&state.sdk_tokens), session_bound);
         // AQ6: and a directly launched sandboxed agent's browser session.
         let browser_session_minter = browser_session_minter_for(state.clone(), session_bound);
+        // Agent Session Supervision §3.2: the control socket's supervised
+        // launch, performed by this REST stack's task executor.
+        supervised_launch_gate = Some(std::sync::Arc::new(
+            ah_server::supervised_launch::SupervisedLaunchGate::new(std::sync::Arc::new(
+                ah_rest_server::supervised_launch::SupervisedLaunchService::new(state.clone()),
+            )),
+        ));
         recording_index_db = Some(ah_local_db::Database::clone(&state.db));
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
@@ -3317,7 +3441,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 );
             } else {
                 let prewarm_database = hub_database.clone();
-                let server_url = format!("http://{bound}");
+                let server_url = format!("{rest_scheme}://{bound}");
                 tokio::spawn(async move {
                     let prewarm_cloud = std::env::var("AH_PREWARM_CLOUD")
                         .ok()
@@ -3478,11 +3602,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             if rest_database_ready.get().await.is_none() {
                 return Ok(());
             }
-            let bound_server = server
+            let mut bound_server = server
                 .bind_with_listener(rest_listener)
                 .await
                 .context("attaching retained REST listener to daemon-hosted server")?
                 .with_session_listener(session_listener);
+            if let Some(tls) = rest_tls {
+                bound_server = bound_server.with_tls(tls);
+            }
             bound_server.serve().await.context("daemon REST server exited with error")
         });
 
@@ -3599,7 +3726,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // user is logged in, an auto-spawned daemon enables session persistence and
     // workspace proxying automatically even when `--remote-server` was not
     // passed on the CLI).
-    let loaded_config = match crate::config::load_config(None, None, None) {
+    let loaded_config = match daemon_configuration() {
         Ok(cfg) => {
             heal_stale_autostart_registration(&cfg);
             Some(cfg)
@@ -3710,7 +3837,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
     // Federated-Remote-Daemon M3: route session commands — local when this
     // daemon's REST store holds the session, else to its connected server.
-    if let Some(store) = local_session_store {
+    if let Some(store) = local_session_store.clone() {
         upstream = upstream.with_local_sessions(Arc::new(
             ah_server::session_router::StoreSessionLookup(store),
         ));
@@ -3722,6 +3849,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
     // so the local WebUI launches on the fleet through this daemon.
     fleet_upstream.install(Arc::new(upstream.clone()));
+    // FES-M2: and put the fleet's sessions on this daemon's own lifecycle
+    // feed, with their front-ends, so a surface following the local daemon
+    // sees the federated fleet appear, change and go (OPERATOR DECISION, Note
+    // 373: the local daemon must be properly federated).
+    let fleet_lifecycle_relay = local_session_store.and_then(|store| {
+        ah_rest_server::fleet_lifecycle_relay::spawn_fleet_lifecycle_relay(
+            store,
+            Arc::new(upstream.clone()),
+        )
+    });
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -3748,7 +3885,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // The declarations (`[servers.<name>] enroll = true`,
                     // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
                     // poke after a configuration change applies the change.
-                    match crate::config::load_config(None, None, None) {
+                    match daemon_configuration() {
                         Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
@@ -3809,6 +3946,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // shared by every control connection (`specs/Handling-AH-URL-Scheme.md`
     // § "The primary dashboard", decision L6).
     let dashboards_for_loop = ah_server::dashboards::DashboardService::for_this_daemon();
+    let supervised_launch_for_loop = supervised_launch_gate.clone();
+    // The control socket's closure moves `dashboards_for_loop`; the direct upstream
+    // delivers `viewerIntent` into the same registry through this clone.
+    let dashboards_for_upstream = dashboards_for_loop.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -3825,6 +3966,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let dashboards = dashboards_for_loop.clone();
+                let supervised_launch = supervised_launch_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter, browser_session_minter) =
                     match credential_minters.clone() {
                         Some((ui, session, browser)) => (Some(ui), Some(session), Some(browser)),
@@ -3838,7 +3980,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .with_fleet_status(Some(fleet_status))
                         .with_queue_writer(Some(queue_writer))
                         .with_session_writer(Some(session_writer))
-                        .with_dashboards(Some(dashboards));
+                        .with_dashboards(Some(dashboards))
+                        .with_supervised_launch(supervised_launch);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -3909,8 +4052,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
         // are still consumed by the ACP gateway path; the M10 uploader is
         // strictly REST-based.
-        let self_rest_url =
-            rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
+        let self_rest_url = rest_endpoint
+            .as_ref()
+            .map(|rest| format!("{rest_scheme}://{}:{}", rest.host, rest.port));
         let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
@@ -4002,9 +4146,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     crate::daemon::account_limits_import::daemon_device_id()
                         .map_err(|err| format!("{err:#}"))
                 },
-                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
-                    state,
-                )),
+                Arc::new(
+                    ah_server::direct_upstream::AppStateLocalSessions::new(state)
+                        .with_dashboards(dashboards_for_upstream),
+                ),
                 ah_server::direct_upstream::DirectUpstreamConfig {
                     reverse_stream,
                     daemon: registered_daemon(reverse_stream),
@@ -4036,6 +4181,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 Some(tray_metrics.clone()),
                 uploader,
                 recording_index_db.clone(),
+            )
+            .with_startup_reconciliation_candidates(
+                startup_reconciliation_candidates.unwrap_or_default(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream)
@@ -4159,7 +4307,28 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         ah_local_db::connection::deferred_migrations::apply()
             .await
             .context("applying the database migrations deferred until the hand-over committed")?;
+        if let Some(reconciliation) = session_reconciliation_after_commit.take() {
+            startup.step("marking stale persisted sessions interrupted (after the commit)");
+            startup_sessions = Some(reconciliation.await?);
+        }
         init.set(());
+    }
+
+    // The sessions the start-up's database pass interrupted are marked in
+    // their recordings as the start's own interruption, so a recorder that
+    // registers for one later revives it (`specs/Auto-Daemonization.md`
+    // § Adoption, steps 1 and 3; G7). Before the accept loops start, so no
+    // recorder registers between the pass and its mark.
+    if let Some(sessions) = startup_sessions.as_ref() {
+        if shutdown_aggregator.is_some() && !sessions.interrupted.is_empty() {
+            startup.step("marking the start's interruptions in the sessions' recordings");
+        }
+        apply_startup_reconciliation(
+            sessions,
+            shutdown_aggregator.as_ref().map(|aggregator| &aggregator.0),
+            shutdown_direct_upstream.as_ref(),
+        )
+        .await;
     }
 
     startup.step("spawning the accept loop and publishing the PID file");
@@ -4404,6 +4573,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             &ah_server::recorder::default_daemon_db_path(),
             account_limits_sync.clone(),
             account_limits_manual_refresh.clone(),
+            account_limits_hub_relay.clone(),
         )
         .await
     } else {
@@ -4701,6 +4871,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // The elevated streams and the lifecycle feeds ride those connections;
     // stop them first.
     watchdog.phase("upstream-shutdown");
+    if let Some(relay) = fleet_lifecycle_relay {
+        relay.abort();
+    }
     upstream.shutdown();
     // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
     // first. What they still owe is on disk and paid by the next daemon.
@@ -4952,6 +5125,18 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
+/// The configuration the daemon reads its own settings from: the autostart
+/// self-heal (`daemon.autostart`), fleet reconciliation
+/// (`daemon.accept-remote-tasks`, the `[servers.<name>]` declarations) and the
+/// remote-server resolution. The host's configuration
+/// ([`crate::config::load_host_config`]), never the configuration of the
+/// directory the daemon was started in (`specs/Configuration.md` § "Key
+/// scopes": the daemon applies the same host values whatever workspace it
+/// serves).
+pub(crate) fn daemon_configuration() -> anyhow::Result<crate::config::ConfigResult> {
+    crate::config::load_host_config()
+}
+
 /// Rewrite a stale login registration in place, once, at daemon start.
 ///
 /// Only when the user actually asked for autostart (`daemon.autostart`), **and**
@@ -5153,19 +5338,181 @@ fn autostart_self_heal_targets_this_daemon(
 /// `interrupted` (a lost execution nobody decided:
 /// `specs/Session-Activity-States.md` § A stop or a lost execution does not
 /// end a session), before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder and those in
-/// `live_runner_sessions`, whose runner lives
+/// `recordings_dir` still awaits its recorder, those in
+/// `live_runner_sessions`, whose runner lives, and the direct sessions other
+/// machines registered here, which their origins decide
 /// (`ah_server::session_adoption::interrupt_persisted_running_sessions`),
 /// logging each one it marks
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
 /// Returns how many it marked.
+/// The start-up reconciliation of the sessions a previous daemon left in the
+/// database: a `running` row whose event log says the session ended takes
+/// that end, active VM sessions are marked failed, the other running rows
+/// are marked interrupted unless their runner lives (`live_runners`) or their
+/// recording awaits its recorder (`aggregated_recordings`), and the image
+/// artifacts are reconciled. It reads and writes `sessions`, so it needs the
+/// schema of this build: a fresh start runs it after its open migrated the
+/// database, the new build of an in-place hand-over after its commit.
+async fn reconcile_persisted_sessions_at_startup(
+    hub_database: &super::hub_database::HubDatabase,
+    live_runners: &LiveRunners,
+    aggregated_recordings: Option<&Path>,
+) -> Result<StartupSessionReconciliation> {
+    let db_url = hub_database.redacted_url();
+    let db = hub_database
+        .open()
+        .await
+        .with_context(|| format!("opening daemon DB for session reconciliation at {db_url}"))?;
+    // When this reconciliation began: a row started after it is not one a
+    // previous daemon left (G7), and no end it writes precedes it.
+    let ended_at = Utc::now().to_rfc3339();
+    let (failed_vm_sessions, stopped_sessions, outcome) = {
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        // Undo what an earlier start got wrong before judging again (G7): a
+        // row it interrupted with an end before its start, and a row it
+        // interrupted although the session's runner or agent lives.
+        let reopened = session_store
+            .reopen_sessions_interrupted_before_they_started()
+            .await
+            .context("reopening sessions interrupted before they started")?;
+        if !reopened.is_empty() {
+            info!(
+                ?reopened,
+                "reopened sessions an earlier start had interrupted before they started; judging them again"
+            );
+        }
+        let live_runner_sessions = live_runners.sessions();
+        let mut revived = Vec::new();
+        for row in session_store
+            .list_by_status("interrupted")
+            .await
+            .context("listing interrupted sessions")?
+        {
+            if (live_runner_sessions.contains(&row.id)
+                || ah_server::session_adoption::agent_process_lives(row.pid_agent, &row.started_at))
+                && session_store
+                    .revive_interrupted_session(&row.id)
+                    .await
+                    .context("reviving an interrupted session whose runner or agent lives")?
+            {
+                revived.push(row.id);
+            }
+        }
+        if !revived.is_empty() {
+            info!(
+                ?revived,
+                "revived interrupted sessions whose runner or agent lives"
+            );
+        }
+        // First, a `running` row whose event log says the session ended (a
+        // server stopped between the two writes) takes that end, so the
+        // marking below does not make a finished session Dormant
+        // (`ah_rest_server::startup_reconciliation`).
+        let settled_sessions =
+            ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                db.pool(),
+                &tenant,
+            )
+            .await
+            .context("settling persisted running sessions whose event logs ended")?;
+        if settled_sessions > 0 {
+            info!(
+                settled_sessions,
+                "settled persisted running sessions whose event logs had ended"
+            );
+        }
+        let failed_vm_sessions = session_store
+            .mark_active_vm_sessions_failed(&ended_at)
+            .await
+            .context("marking stale persisted VM sessions failed")?;
+        let interrupted = mark_stale_persisted_running_sessions_interrupted(
+            db.pool(),
+            &tenant,
+            aggregated_recordings,
+            &live_runner_sessions,
+            &ended_at,
+        )
+        .await?;
+        let mut left_running: Vec<String> = session_store
+            .list_by_status("running")
+            .await
+            .context("listing the sessions the start-up reconciliation left running")?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        left_running.sort();
+        let stopped_sessions = interrupted.len() as u64;
+        (
+            failed_vm_sessions,
+            stopped_sessions,
+            StartupSessionReconciliation {
+                left_running,
+                interrupted,
+            },
+        )
+    };
+    reconcile_startup_image_artifacts(&db).await;
+    db.close().await;
+    if failed_vm_sessions > 0 {
+        info!(
+            failed_vm_sessions,
+            "marked stale persisted VM sessions as failed before publishing daemon REST endpoint"
+        );
+    }
+    if stopped_sessions > 0 {
+        info!(
+            stopped_sessions,
+            "marked stale persisted running sessions as stopped before publishing daemon REST endpoint"
+        );
+    }
+    Ok(outcome)
+}
+
+/// What the start-up reconciliation of the persisted sessions decided
+/// ([`reconcile_persisted_sessions_at_startup`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct StartupSessionReconciliation {
+    /// The sessions it left `running`, in id order: those whose runner or
+    /// agent lives, whose recording awaits its recorder, direct sessions, and
+    /// those started after it began.
+    pub(crate) left_running: Vec<String>,
+    /// The sessions it interrupted, in id order. Their recordings are marked
+    /// as the start's own interruption once the recording aggregator runs
+    /// (`RecordingAggregator::mark_sessions_interrupted_by_startup`).
+    pub(crate) interrupted: Vec<String>,
+}
+
+/// What the start's reconciliation leaves to the recording aggregator and the
+/// upstream once both run, before the accept loops start:
+/// - the sessions it interrupted are marked in their recordings as the start's
+///   own interruption, so a recorder that registers for one later revives it
+///   (G7, `RecordingAggregator::mark_sessions_interrupted_by_startup`);
+/// - the sessions it left running are owed to the servers now (G1 f1,
+///   `DirectUpstream::sessions_owed_at_start`), not only when each recorder
+///   registers again, which an idle session does with its next event.
+async fn apply_startup_reconciliation(
+    sessions: &StartupSessionReconciliation,
+    aggregator: Option<&ah_server::recorder::RecordingAggregator>,
+    upstream: Option<&ah_server::direct_upstream::DirectUpstream>,
+) {
+    if let Some(aggregator) = aggregator {
+        if !sessions.interrupted.is_empty() {
+            aggregator.mark_sessions_interrupted_by_startup(&sessions.interrupted).await;
+        }
+    }
+    if let Some(upstream) = upstream {
+        upstream.sessions_owed_at_start(&sessions.left_running);
+    }
+}
+
 async fn mark_stale_persisted_running_sessions_interrupted(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
     live_runner_sessions: &HashSet<String>,
     ended_at: &str,
-) -> Result<u64> {
+) -> Result<Vec<String>> {
     let stopped = ah_server::session_adoption::interrupt_persisted_running_sessions(
         pool,
         tenant,
@@ -5184,11 +5531,14 @@ async fn mark_stale_persisted_running_sessions_interrupted(
             "marked a stale persisted session interrupted"
         );
     }
-    Ok(stopped.len() as u64)
+    Ok(stopped)
 }
 
 #[cfg(test)]
 mod reconciliation_logging_tests;
+
+#[cfg(test)]
+mod startup_reconciliation_upstream_tests;
 
 #[cfg(test)]
 mod tests {
@@ -5590,6 +5940,8 @@ mod tests {
             rest_host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             rest_port_pref: Some(0),
             no_rest: false,
+            rest_tls_dir: None,
+            rest_allow_plain_http: false,
             webui_pid_file: None,
             recordings_dir: None,
             remote_server: None,
@@ -5786,9 +6138,11 @@ mod tests {
         let credentials_dir = config_dir.join("credentials");
         std::fs::create_dir_all(&credentials_dir).expect("create credentials dir");
         let user_config_path = config_dir.join("config.toml");
+        // A stand-in on loopback: under a test run the CLI refuses a server off
+        // this host (Self-Hosted-Fleet.md §"Under a test run").
         std::fs::write(
             &user_config_path,
-            "[servers.hub]\nurl = \"https://agent-harbor.example\"\nauth_mode = \"oauth2\"\n",
+            "[servers.hub]\nurl = \"https://127.0.0.1:39030\"\nauth_mode = \"oauth2\"\n",
         )
         .expect("write user config");
 
@@ -5809,7 +6163,7 @@ mod tests {
         // 2. Store a logged-in session for the configured server -> activates automatically!
         let mut store = crate::login::session::SessionStore::default();
         store.upsert(crate::login::session::SessionEntry {
-            server: "https://agent-harbor.example".to_string(),
+            server: "https://127.0.0.1:39030".to_string(),
             access_token: "jwt-access".to_string(),
             refresh_token: "jwt-refresh".to_string(),
             access_token_expires_at: Some(chrono::Utc::now().timestamp() + 3600),
@@ -5823,7 +6177,7 @@ mod tests {
             .expect("save session store");
 
         let (url, access) = resolve_daemon_remote_server(None, Some(&cfg));
-        assert_eq!(url.as_deref(), Some("https://agent-harbor.example"));
+        assert_eq!(url.as_deref(), Some("https://127.0.0.1:39030"));
         let access = access.expect("authenticated ServerAccess should be returned");
         assert!(
             access.renewal.is_some(),

@@ -64,6 +64,9 @@ ah-llm-usage = { workspace = true }
 # its environment names (`ah-local-db`).
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# The recorder records its memory guard's soft-limit warning in its session
+# (specs/Process-Memory-Bounds.md § Escalation).
+ah-memory-guard = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }
 ah-mux-core = { workspace = true }
@@ -79,6 +82,10 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-server = { workspace = true }
+# The runner's session cgroup and OOM evidence (`record/session_containment.rs`,
+# Linux) and its reports to the daemon (`recorder_control_link.rs`), Agent
+# Session Supervision §3.3 and §5, milestone M4.
+ah-session-supervision = { workspace = true }
 ah-sudo-broker = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ah-tui-multiplexer = { workspace = true }
@@ -101,6 +108,9 @@ mock-agent = { workspace = true }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 once_cell = "1.0"
+# The account poll's jitter draws (`view_model::account_popup`, RA-M11),
+# seedable so a test draws the same waits every run.
+rand = { version = "0.8", features = ["std", "std_rng"] }
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
 # The model names and the activity presentation rules are regex tables shared

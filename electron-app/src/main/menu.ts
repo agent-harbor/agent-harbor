@@ -11,6 +11,7 @@ import { Menu, shell, app } from 'electron';
 import { BACKGROUND_PROCESS_STATUS_MENU_LABEL } from './background-process-status';
 import { REPORT_ISSUE_URL } from './external-links';
 import { showWizard } from './onboarding-wizard/wizard-window';
+import type { UpdateMenuItem } from './windows-updater';
 
 /** The id of the "Account limits" menu item, for tests and lookups. */
 export const ACCOUNT_LIMITS_MENU_ITEM_ID = 'account-limits';
@@ -20,6 +21,9 @@ export const HEALTH_MENU_ITEM_ID = 'health';
 
 /** The id of the Help menu's "Background Process Status…" item. */
 export const BACKGROUND_PROCESS_STATUS_MENU_ITEM_ID = 'background-process-status';
+
+/** The id of the Help menu's Windows update item. */
+export const UPDATE_MENU_ITEM_ID = 'windows-update';
 
 /** What the application menu's own entries do. */
 export interface ApplicationMenuActions {
@@ -39,10 +43,17 @@ export interface ApplicationMenuActions {
    * so a caller without the window still gets a menu; the item is then left out.
    */
   openHealth?: () => void;
+  /**
+   * The Windows updater's item ("Install Agent Harbor <ver>…", or why updates
+   * cannot install now; specs/Packaging.md § "Windows Updates"), read each
+   * time the menu is built. Absent, or returning `null`, leaves it out.
+   */
+  updateMenuItem?: () => UpdateMenuItem | null;
 }
 
 export function createApplicationMenu(actions: ApplicationMenuActions): void {
   const isMac = process.platform === 'darwin';
+  const update = actions.updateMenuItem?.() ?? null;
 
   const template: Electron.MenuItemConstructorOptions[] = [
     // App menu (macOS only)
@@ -160,6 +171,17 @@ export function createApplicationMenu(actions: ApplicationMenuActions): void {
           },
         },
         { type: 'separator' as const },
+        ...(update
+          ? [
+              {
+                id: UPDATE_MENU_ITEM_ID,
+                label: update.label,
+                enabled: update.enabled,
+                click: () => update.click?.(),
+              },
+              { type: 'separator' as const },
+            ]
+          : []),
         ...(actions.showBackgroundProcessStatus
           ? [
               {

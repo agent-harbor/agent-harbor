@@ -87,6 +87,8 @@ tokio = { workspace = true, features = [
 ] }
 tracing = { workspace = true }
 url = { workspace = true }
+# Agent Session Supervision §3.2: a front-end's `control_command_id`.
+uuid = { workspace = true }
 
 [dev-dependencies]
 # Badge M6 (D6): `tests/badge_observations_reach_streamed_servers.rs` runs the
@@ -97,6 +99,10 @@ ah-badge-attribution = { workspace = true }
 # stand-in enrollment connection) and bridge a real recorder session socket over
 # it, proving the cross-machine leg of `--remote-via-daemon`.
 ah-connectivity = { workspace = true }
+# FM25 S3b: `tests/direct_upstream_m20.rs` runs a hub's and a daemon's
+# evaluation schedulers over a scripted Manager LLM
+# (`ah_manager_agent::decision::ScriptedManagerLlm`).
+ah-manager-agent = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-process-output = { workspace = true }
 # Badge M6 (D6): the same test's fetcher (see ah-badge-attribution above).
@@ -106,6 +112,8 @@ ah-repository-fetcher = { workspace = true }
 # module is cfg'd out of the test build and its regression coverage silently
 # never executes. Same pattern as `ah-delegated-agent-session`.
 ah-server = { path = ".", features = ["test-support"] }
+# The completion-spool test spools through the runner's own spool.
+ah-session-supervision = { workspace = true }
 # Used to stand up an in-process mock `POST /recording/append` server for the
 # synchronous flush-and-block-until-acked tests (mock only the network boundary).
 axum = { version = "0.7", features = ["tokio", "json"] }

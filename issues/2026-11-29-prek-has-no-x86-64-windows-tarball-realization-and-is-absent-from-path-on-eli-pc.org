@@ -1,0 +1,65 @@
+#+TITLE: prek has no x86_64-windows tarball realization and is absent from PATH on eli-pc, so no Windows session can run the real pre-commit orchestration
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ sds3-windows (SDS3 Windows driver, eli-pc)
+  :area: repro.nim dev-env tool provisioning (x86_64-windows); AGENTS.md's documented pre-commit step ("run the single cross-platform hook configuration inside the development environment", `repro exec -- prek run --files ...` on Windows)
+  :END:
+
+* Observed
+
+  AGENTS.md says the pre-commit hook configuration runs the same way on every
+  platform, through =repro exec -- prek run --files ...= on Windows. On
+  eli-pc, every =repro exec= / =just= invocation (any recipe; this is not
+  specific to a prek-only command) prints:
+
+  #+begin_example
+  repro dev-env: warning: tarball provisioning could not realize prek (tool-resolution failed: package "prek" has no tarball realization for x86_64-windows requested by uses "prek >=0.3": no tarball realization satisfies range '>=0.3' for x86_64-windows (offered: unversioned)); that tool will resolve from the ambient PATH if it is there at all.
+  #+end_example
+
+  It is not on the ambient =PATH= either (checked: =which prek=, a scan of
+  =scoop list=, and =pip show prek= on this host's Python all come back
+  empty/not-found), and =repro exec -- prek run cspell prettier --files ...=
+  fails outright:
+
+  #+begin_example
+  repro exec: error: The system cannot find the file specified.
+  Additional info: Requested command not found: 'prek'. OS error:
+  #+end_example
+
+  Worked around for this driver's own changes by calling =cspell= and
+  =rustfmt --check= directly (via =npx cspell= and =rustfmt=, since neither
+  needs =prek= as an orchestrator); =prettier= was not run at all (not locally
+  installed in this checkout, and =npx prettier= wants to fetch it, which
+  this host's network/approval posture did not allow in the moment). This is
+  a workaround for one driver's two files, not a fix: nothing restores the
+  real =prek run --all-files= gate AGENTS.md documents for Windows sessions
+  generally.
+
+* Expected
+
+  Either =prek= gets a tarball realization for =x86_64-windows= in the
+  catalog it is provisioned from (so =repro exec -- prek run ...= works on
+  Windows the way it does on Linux/macOS), or AGENTS.md's Windows pre-commit
+  step names a concrete, working alternative (a pinned =pip install prek=,
+  a Scoop manifest, or similar) instead of a command that silently cannot
+  resolve the tool it names. Until one of those lands, every Windows driver
+  session re-discovers this the same way: by running a =just= recipe and
+  reading past a dozen other "could not realize ... for x86_64-windows"
+  warnings (see the companion issue for those) to notice this one is fatal
+  rather than cosmetic.
+
+* Notes
+
+  - Companion issue (same root cause, different packages, not fatal the same
+    way): =issues/2026-11-29-x86-64-windows-has-no-tarball-realization-for-shfmt-tmux-and-every-agent-cli-in-repros-dev-env.org=.
+  - Checked =metacraft-labs/reprobuild-pm= (its =issues/= directory and the
+    =Profile-Packages-Drive-Nix= milestone, which does discuss per-tool
+    realization gaps) before filing: nothing there names =prek= or an
+    =x86_64-windows= tarball-realization gap for it specifically. That
+    milestone's "no from-source realization," "no catalog realization" and
+    closure-manifest findings are about the coding-agent catalog
+    (reprobuild-llm-agent-packages), a different concern from a single
+    dev-tool package's per-platform tarball coverage.

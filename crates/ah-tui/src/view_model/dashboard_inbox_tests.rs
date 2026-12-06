@@ -51,6 +51,15 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
         cache_warmth: None,
         budget: None,
         server: server.map(str::to_string),
+        request_id: None,
+        manager: None,
+        manager_role: None,
+        manager_composing: None,
+        security: None,
+        areq: None,
+        command: None,
+        last_message: None,
+        manager_disposition: None,
     }
 }
 
@@ -234,6 +243,7 @@ fn test_item_for_reads_this_servers_items_only() {
             degraded: Vec::new(),
             backfill: None,
             unknown: 0,
+            cursor: None,
         },
         start,
     );

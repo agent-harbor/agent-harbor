@@ -5,8 +5,10 @@
  * promotion-monitor — where each repository's `agents` -> `dev` promotion
  * stands (milestones/2026-11-04-Promotion-Monitor.milestones.org).
  *
- * The phase model (`phases.mjs`) runs over the facts the GitHub GraphQL reader
- * (`github-graphql.mjs`) returns; the rows become a panel state
+ * The phase model (`phases.mjs`) runs over the facts the repository state
+ * reader (`repo-state-reader.mjs`, PMON-M6) returns: Git-visible facts from
+ * the Repository State Fetcher, pull requests from the forge reader
+ * (`forge-reader.mjs`); the rows become a panel state
  * (`panel-state.mjs`) that the pure renderers turn into the web frame
  * (`render-web.mjs`) and the TUI frame (`render-tui.mjs`). PMON-P1 shows those
  * renderers as StoryBook prototypes. Its settings are plugin options the host
@@ -36,9 +38,24 @@
  * seen to clear. A host with no session source (code `unavailable`, an older
  * host or core) is shown as owners not read, with no error.
  *
- * For the live tests the host's environment may name recorded GitHub
- * responses (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`), read instead of
- * the network.
+ * Forge access (PMON-M4, the operator's decision (2) of 2026-11-22): the
+ * monitor consumes `forge.provider@1.1` through the host broker and holds no
+ * token; on a server with a GitHub token configured the host offers the
+ * server's own provider, `core:github`, which makes the GitHub calls. For the
+ * live tests the host's environment may select a recorded `core:github` and
+ * the capture's clock (`AH_PLUGIN_HTTP_FIXTURES`, `fixture-reader.mjs`).
+ *
+ * Repository state (PMON-M6, the operator's decisions of 2026-11-26): the
+ * branches, tips and comparisons come from the server's Repository State
+ * Fetcher through the `repositories.read` capability (the manifest declares
+ * `"repositories": ["read"]`), and the forge is polled at `refresh-interval`
+ * for pull requests and their checks only. The monitor registers the
+ * fetcher's interest in the repositories its options name by URL, and a
+ * `repositories/changed` notice that moves one of a repository's `dev`,
+ * `agents` or `agents-to-dev-*` branches re-reads that repository alone at
+ * once. Where the fetcher cannot answer (none on this server, the grant
+ * missing, or a repository it has not fetched), the forge is read for the
+ * whole fact set as in PMON-M4 (see `repo-state-reader.mjs`).
  *
  * Like every plugin it runs only when the server enables `experimental.plugins`
  * and the plugin is installed with its capabilities granted.
@@ -47,12 +64,12 @@
  */
 
 import { byUrgency, classify } from './phases.mjs';
-import { createGithubReader } from './github-graphql.mjs';
+import { createRepoStateReader, canonicalOf, noticeTouchesPromotion } from './repo-state-reader.mjs';
 import { panelState, reduceEvent, withSessions } from './panel-state.mjs';
 import { PANEL_ID, renderWeb } from './render-web.mjs';
 import { renderTui } from './render-tui.mjs';
-import { Poller, monitorSettings, sameRepos } from './settings.mjs';
-import { recordingFromEnv, replayFetch } from './fixture-reader.mjs';
+import { Poller, monitorSettings, sameRepos, urlNamedRepos } from './settings.mjs';
+import { recordedClockMs } from './fixture-reader.mjs';
 import {
   INBOX_CONTRIBUTION_ID,
   heldWhileSessionsUnknown,
@@ -125,14 +142,21 @@ export function boxOfResize(event) {
 
 /**
  * @typedef {object} ActivateDeps test seams; the plugin host passes none
- * @property {{ fetchRepos(repos: string[]): Promise<Map<string, { facts: any, errors: string[] }>> }} [reader]
- *   the GitHub reader (default: the GraphQL reader with the `github_token` secret)
+ * @property {MonitorReader} [reader]
+ *   the reader (default: `createRepoStateReader` over the context's
+ *   `repositories.read` and broker)
  * @property {(fn: () => void, ms: number) => unknown} [setTimer]
  * @property {(handle: unknown) => void} [clearTimer]
  * @property {() => number} [now]
  * @property {Record<string, string | undefined>} [env] the host's environment
- *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only (see
- *   `fixture-reader.mjs`)
+ *   (default `process.env`), read for `AH_PLUGIN_HTTP_FIXTURES` only: the
+ *   capture clock of the live tests (see `fixture-reader.mjs`)
+ */
+
+/**
+ * @typedef {object} MonitorReader
+ * @property {(repos: string[]) => Promise<Map<string, { facts: any, errors: string[] }>>} fetchRepos
+ * @property {(urls: string[]) => Promise<unknown>} [registerInterest]
  */
 
 /**
@@ -179,11 +203,11 @@ export async function activate(ctx, deps = {}) {
     title: 'Promotions',
     minSize: { w: PANEL_MIN_SIZE.w, h: PANEL_MIN_SIZE.h },
   });
-  // A recording the host's environment selects (the live tests; never set in
-  // production) replaces GitHub, and its capture clock replaces the wall clock,
-  // so the phases are the ones the capture had.
-  const recording = deps.reader ? null : recordingFromEnv(deps.env ?? process.env);
-  const now = deps.now ?? (recording ? () => recording.clockMs : () => Date.now());
+  // A capture clock the host's environment selects (the live tests, whose
+  // host offers a recorded provider; never set in production) replaces the
+  // wall clock, so the phases are the ones the capture had.
+  const recordedClock = deps.now ? null : recordedClockMs(deps.env ?? process.env);
+  const now = deps.now ?? (recordedClock !== null ? () => recordedClock : () => Date.now());
 
   // Owning sessions are known only once a read of them succeeded; until then,
   // and after a failed read, they are unknown and the Session column shows "—".
@@ -267,10 +291,8 @@ export async function activate(ctx, deps = {}) {
     }
     if ('sessions' in read) {
       sessionsKnown = true;
-      return {
-        rows: withSessions(rows, joinSessions(settings.campaigns, read.sessions, now())),
-        note: null,
-      };
+      lastOwners = joinSessions(settings.campaigns, read.sessions, now());
+      return { rows: withSessions(rows, lastOwners), note: null };
     }
     // Unknown, not absent: the rows show "—", no owner-dependent item is
     // raised, and those already held are kept.
@@ -281,29 +303,50 @@ export async function activate(ctx, deps = {}) {
     const why = read.error instanceof Error ? read.error.message : String(read.error);
     return { rows, note: `Reading sessions failed: ${why}. Sessions show as unknown.` };
   };
-  /** @type {ReturnType<typeof createGithubReader> | undefined} */
+  /** @type {MonitorReader | undefined} */
   let reader = deps.reader;
+
+  // One read at a time, a full refresh or a repository's re-read, in the
+  // order asked: a re-read for a change notice never overtakes a refresh that
+  // started before it, nor is overwritten by one.
+  /** @type {Promise<unknown>} */
+  let tail = Promise.resolve();
+  const exclusive = (/** @type {() => Promise<void>} */ fn) => {
+    const run = tail.then(fn, fn);
+    tail = run.catch(() => {});
+    return run;
+  };
+
+  /** The sessions joined to the rows by the last read that knew them. */
+  /** @type {Map<string, any> | null} */
+  let lastOwners = null;
+
+  /** Create the reader once; false (and the error shown) when there is none. */
+  const ensureReader = () => {
+    // No token, no network: the forge is read through the host broker
+    // (`forge.provider@1.1`), whose provider holds the credential, and the
+    // repositories' Git state through `repositories.read`.
+    if (!reader) {
+      try {
+        reader = createRepoStateReader(ctx);
+      } catch (err) {
+        poller.stop();
+        const why = err instanceof Error ? err.message : String(err);
+        show(panelState({ status: 'forge-error', message: `Reading GitHub failed: ${why}`, sessionsKnown }));
+        return false;
+      }
+    }
+    return true;
+  };
 
   const refresh = async () => {
     const repos = settings.repos;
-    if (!reader && recording) {
-      reader = createGithubReader({ token: 'recorded', fetch: replayFetch(recording) });
-    }
-    if (!reader) {
-      const token = ctx.secret('github_token');
-      if (!token) {
-        poller.stop();
-        show(
-          panelState({
-            status: 'forge-error',
-            message: 'The github_token secret is not granted.',
-            sessionsKnown,
-          }),
-        );
-        return;
-      }
-      reader = createGithubReader({ token });
-    }
+    if (!ensureReader()) return;
+    const current = /** @type {MonitorReader} */ (reader);
+    // The fetcher's interest in the repositories the options name by URL
+    // (renewed by the core while the options name them); a refusal or a
+    // server without a fetcher changes nothing here.
+    void current.registerInterest?.(urlNamedRepos(ctx.options)).catch(() => {});
     // Only the first read shows the loading state; a refresh keeps the rows.
     if (state.rows.length === 0) {
       show(panelState({ status: 'loading', filter: state.filter, sessionsKnown }));
@@ -312,7 +355,7 @@ export async function activate(ctx, deps = {}) {
     // extra wait; a GitHub failure discards it with the rows.
     const sessionsRead = startSessionsRead();
     try {
-      const { rows, note } = attachSessions(await collectRows(reader, repos, now()), await sessionsRead);
+      const { rows, note } = attachSessions(await collectRows(current, repos, now()), await sessionsRead);
       show(
         panelState({
           rows,
@@ -346,8 +389,61 @@ export async function activate(ctx, deps = {}) {
     }
   };
 
+  /**
+   * Re-read some repositories only (a change notice moved one of their
+   * promotion branches) and put their rows in place of the old ones, keeping
+   * every other row, the owners already joined and the refresh times. Before
+   * the first read has rows there is nothing to update: the read in flight or
+   * the next one shows them.
+   *
+   * @param {string[]} specs
+   */
+  const rereadRepos = async specs => {
+    if (state.rows.length === 0 || specs.length === 0 || !ensureReader()) return;
+    try {
+      const fresh = await collectRows(/** @type {MonitorReader} */ (reader), specs, now());
+      const owned = sessionsKnown && lastOwners ? withSessions(fresh, lastOwners) : fresh;
+      const byRepo = new Map(owned.map(r => [r.repo, r]));
+      const rows = state.rows.map(r => {
+        const next = byRepo.get(r.repo);
+        if (!next) return r;
+        byRepo.delete(r.repo);
+        return 'session' in r && !('session' in next) ? { ...next, session: r.session } : next;
+      });
+      show(panelState({ ...state, rows: [...rows, ...byRepo.values()], message: state.message }));
+      syncInbox(state);
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      show({ ...state, message: `Re-reading ${specs.join(', ')} failed: ${why}.` });
+    }
+  };
+
+  // Change notices (protocol 1.8): a hint to re-read, never the state itself.
+  // Notices are not durable, so every poll re-reads the fetcher's model too.
+  /** @type {Set<string>} */
+  const changed = new Set();
+  if (typeof ctx.repositories?.onChanged === 'function') {
+    ctx.repositories.onChanged((/** @type {any} */ notice) => {
+      if (!noticeTouchesPromotion(notice)) return;
+      const specs = settings.repos.filter(spec => {
+        try {
+          return canonicalOf(spec) === notice.canonical;
+        } catch {
+          return false;
+        }
+      });
+      if (specs.length === 0) return;
+      for (const spec of specs) changed.add(spec);
+      void exclusive(async () => {
+        const batch = [...changed];
+        changed.clear();
+        await rereadRepos(batch);
+      });
+    });
+  }
+
   const poller = new Poller({
-    run: refresh,
+    run: () => exclusive(refresh),
     ...(deps.setTimer ? { setTimer: deps.setTimer } : {}),
     ...(deps.clearTimer ? { clearTimer: deps.clearTimer } : {}),
     // A poll armed for another time than the frame shows (the interval

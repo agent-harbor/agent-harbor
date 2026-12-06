@@ -206,8 +206,11 @@ the `401` the version was measured re-reading its login on; the table refuses
 a credential status on any other row and a `401` as any row's retryable
 status, and the gate fails when the row's credential status is not the one
 the version's `401` records were faulted with. A Claude Code or grok version
-outside the measured ranges is substituted and never answered with a `401`:
-whether it re-reads its login on one is not known until it is measured.
+outside the measured ranges is never answered with a `401`: whether it
+re-reads its login on one is not known until it is measured. Like every
+version no row covers, it is switched as
+[`substitution`](#configuration-flags-acs-m2) decides: by substitution under
+`unrestricted`, by stop and resume (rule 4) under `recorded`.
 
 ## Relation to the existing switching paths
 
@@ -277,7 +280,10 @@ From the operator's decision Q4 (2026-11-03).
   device's part (2026-11-06, § Configuration flags (ACS-M2)).
 - **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
   combination the flags allow works: the source studies, the blessings
-  (Q5), stop and resume, and the cloaking opt-in (with its host default and
+  (Q5), the account identity fields a substitution rewrites with the
+  credential (Claude Code's `metadata.user_id`, which today keeps the
+  account the session started on: review Finding 2), stop and resume, and
+  the cloaking opt-in (with its host default and
   per-account override, Q8). When stop and resume works, the default of
   `substitution` becomes `recorded` (Q7). ☐ The designs of stop and resume
   and of the per-account cloaking override are proposed (§ Stop and resume
@@ -373,15 +379,17 @@ cloaking = "off"                   # off (default) | on
 cloaking-risk-acknowledged = false # must be true for cloaking = "on" to take effect
 ```
 
-- **`substitution`** (remote proxy host; review rows 1, 7, 8).
-  `unrestricted` is today's behaviour (Q4). With `recorded`, the proxy
+- **`substitution`** (the remote proxy host and the device's base-URL
+  proxy; review rows 1, 7, 8 and the switch of row 10, Q6).
+  `unrestricted` is today's behaviour (Q4). With `recorded`, a proxy
   substitutes only for an agent version whose row in
   `agent-credential-switching/strategy.toml` records an
   `intervention` (`kind = "source-study"` for an open-source agent,
   `"blessing"` for a closed-source one, with `record`, the path of the study
-  or of the captured requests and their review, Q5). The version is the one
-  the session's credential shim reported; a session without a shim has no
-  known version and counts as unrecorded. Where substitution is not
+  or of the captured requests and their review, Q5). On the remote proxy
+  host the version is the one the session's credential shim reported; on
+  the device it is the version the launch resolved. A session with no known
+  version counts as unrecorded. Where substitution is not
   allowed, a switch is not made by substitution: the pending request gets
   the provider's own answer, and the session keeps its account until rule 4
   (stop and resume, ACS-M3) can move it. The shim reports the version only
@@ -483,9 +491,7 @@ acknowledgement, and both cloaking keys are honoured from trusted layers
 only (`crates/llm-api-proxy/tests/local_base_url_interventions.rs`,
 `crates/ah-cli/tests/acs_m2_base_url_cloaking.rs`). Rows 2, 6, 11 and 12
 get no flag (see the review's § What ACS-M2 puts behind flags). The
-base-URL proxy's own credential switch (row 10, column S) is not under
-`substitution`, which governs the remote proxy host only. The default of
-`substitution` flips to `recorded` with ACS-M3 (Q7).
+default of `substitution` flips to `recorded` with ACS-M3 (Q7).
 
 ## Stop and resume (ACS-M3, proposed)
 
@@ -520,8 +526,10 @@ switch is made by stop and resume when the switch is needed and the row
 selects no agent-side method (M1, M1′, M2 or M4) that applies to this
 session, and substitution is not allowed: `substitution = "recorded"` and
 the version records no intervention, or the session has no known version
-(no shim). The reasons are those of today's switches (`rate_limit`,
-`usage_limit`, `account_unhealthy`, `selection_moved`).
+(no shim). The reasons are those of every switch the coordinator makes,
+an account that left the pool or is no longer active among them
+([Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](../Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets),
+decision Q118).
 _Rejected:_ restarting whenever a switch is needed (an agent-side method
 keeps the turn and the prompt cache, and a recorded substitution is
 allowed by rule 2 or 3); falling back to substitution when a restart is
@@ -570,9 +578,18 @@ in local mode the device's proxy reaches the runner through the daemon,
 by the session binding it already holds (`SessionAccountBinding.session_id`).
 The runner answers `accepted` (and restarts), or `refused { reason }`
 (no resume declaration for the version, a restart already running, the
-runner is not the session's); on a refusal or no answer within 10 s the
-proxy answers the pending request with the provider's own answer and the
-session keeps its account (P6). The new binding is recorded with
+runner is not the session's). On a refusal the proxy answers the pending
+request with the provider's own answer and the session keeps its account
+(P6). No answer within 10 s is not a refusal: the proxy answers the
+pending request the same way, but the outcome is unknown, and the switch
+stays open under its `request_id` until the runner replacement's own
+outcome settles it (the hand-off file carries the `request_id`): the
+resume confirmed (`session.upgrade.completed`), the replacement failed or
+was rolled back (`session.upgrade.failed`), or no replacement of that
+`request_id` started within Live-Upgrades.md's stop and resume budgets.
+The proxy reads that outcome from the session's events, never from the
+missing answer, and starts no other switch of the session while one is
+open. The new binding is recorded with
 `SessionAccountSwitched(reason, method = "stop_and_resume")` when the
 resume is confirmed, not before.
 _Rejected:_ the proxy killing the agent itself (it holds none of what the
@@ -581,17 +598,30 @@ daemon deciding switches (the proxy is where limits and health are seen).
 
 **P6: when a restart is not possible, the session waits.** An agent
 version without a resume declaration (Amp today), a refused or failed
-restart, or no admissible account leaves the session on its account,
-and it waits as RAR5 parks a session whose policy permits no alternate:
-`Dormant` until the reset, then resumed on the same account; for an
-`account_unhealthy` switch it is parked with the reason and needs an
-operator. The event names why the restart was not made.
+restart, or no admissible account leaves the session `Dormant`, as RAR5
+parks a session whose policy permits no alternate, with one of three
+reasons, each with what wakes it:
+
+- `limit_reset`: its account is limited with a known reset time and may
+  still serve the session. It is resumed on that account at the reset.
+- `no_permitted_account`: its account may no longer serve it (removed from
+  the pool, not active, unhealthy, or excluded by the session's policy),
+  or its limit has no known reset time. It is woken when an account
+  becomes admissible for the session (added, re-activated, healthy again
+  or reset) and is moved to it as P2 says.
+- `restart_failed`: the restart was refused, failed or rolled back. It
+  needs an operator.
+
+The event names the reason and why the restart was not made.
 _Rejected:_ substitution as the fallback (rule 4); ending the session
 (the work so far is kept by waiting).
 
 **P7: rollback and limits.** If the resume is not confirmed within the
-Live-Upgrades budget, the old runner's rollback resumes the agent on the
-old account's start-up credential and the session waits as P6. A session
+Live-Upgrades budget, the old runner's rollback restores the runner's
+state. It resumes the agent on the old account's start-up credential only
+when that account may still serve the session, checked again at the
+rollback (in the pool, active, and permitted by the session's policy);
+otherwise it leaves the agent stopped. The session then waits as P6. A session
 is restarted for credentials at most once per 10 minutes and three times
 per hour; past that it waits as P6, so two refusing accounts cannot make
 it restart in a loop. Both numbers are configuration

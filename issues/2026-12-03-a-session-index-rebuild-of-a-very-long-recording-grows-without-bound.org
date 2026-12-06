@@ -1,0 +1,66 @@
+#+TITLE: A session-index rebuild of a very long recording grows without bound
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-12-03) by this branch
+  :recorded: 2026-12-03
+  :observed_in: nixos-ci-bare-004, the user daemon of the 0.6.19 client candidate (agents 6077dc1a1cbd) and of 0.6.17; code read on agents 06590749e4
+  :area: crates/ah-rest-server/src/session_index.rs (=IndexAccumulator=)
+  :related: [[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §4 "Bounds", [[file:../specs/Process-Memory-Bounds.md][Process-Memory-Bounds.md]]
+  :END:
+
+* Observed
+
+  The user daemon on nixos-ci-bare-004 grew past 5 GB within 11 to 20
+  minutes of every start and was stopped by the host's RSS guard, again and
+  again (five times between 03:27 and 04:41; the 0.6.17 daemon that replaced
+  it reached 1.58 GB in 45 s). Every sample was dirty anonymous memory
+  (=Pss_Dirty= 5.25 GB of 5.32 GB), with 58 SQLite worker threads, so not a
+  connection storm.
+
+  Followed through one start (pid 841870, 0.6.19, from 04:42):
+  - For about 12 minutes RSS stayed at about 350 MB while two readers went
+    through one recording, =bafcad90…/events.ahr=: 11.57 GB, a finished
+    session.
+  - At 04:54:40 the same file was read again from its first byte by two
+    =ah-blocking= threads at one core each (about 30 MB/s each), and RSS grew
+    by about 40 MB/s (377 MB to 1036 MB in 15 s) until the guard stopped it.
+
+* Cause
+
+  =index_session_full= rebuilds a session's search-index entry by reading its
+  whole =events.ahr= into an =IndexAccumulator= on a blocking thread. The
+  accumulator stops keeping *text* past =SESSION_INDEX_MAX_TEXT_BYTES= (16 MiB)
+  but still pushed one =SessionIndexEntry= per event past it (empty text, its
+  kind, its index and a timestamp string), and it kept every distinct URL
+  in a vector and a set. A recording of tens of millions of events makes that
+  gigabytes. The rebuild was killed before it wrote the entry, so the entry
+  stayed missing and the next daemon's catch-up (the search and chat-history
+  routes, and the background backlog) started the same rebuild: a loop on
+  every host with one such recording.
+
+  The store itself was bounded already: it keeps at most 16 MiB of text and
+  4,096 URLs, and of the events past the text bound only how far they reach.
+
+* Resolution
+
+  The accumulator holds no more than the store keeps: the entries within the
+  text bound, at most =SESSION_INDEX_MAX_URLS= URLs, and of the events past
+  the bound only the newest one, without text, handed to the store last, so
+  the entry still records how far the recording was indexed and is not taken
+  for one older than its recording. Fleet-Session-Archive.md §4 "Bounds"
+  states it.
+
+  Stopgap until the client pin carrying this ships: the finished (or
+  orphaned) sessions' recordings over 2 GB on bare-004, bare-001,
+  gpu-server-001 and gpu-server-002 were moved, not deleted, to
+  =~/.local/share/agent-harbor/recordings-parked/= with a README line each.
+  Two live sessions over 2 GB (bare-003, xps-nixos) were left in place; they
+  need this fix before they finish.
+
+* Tests
+
+  =session_index::tests::a_recording_far_past_the_text_bound_keeps_the_accumulator_bounded=:
+  past the bound, 500,000 more events each naming its own URL leave the
+  entries and the URLs bounded, and the newest event's position is kept. On
+  the previous code it fails (one entry and one URL per event).

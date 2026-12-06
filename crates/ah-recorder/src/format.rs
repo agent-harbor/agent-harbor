@@ -124,7 +124,21 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SessionDeepResearchCompleted(_)
         | SessionEvent::AgentCacheReport(_)
         | SessionEvent::AgentSessionReport(_)
-        | SessionEvent::LlmUsageTiming(_) => EVENT_TAG_SESSION_INFO,
+        | SessionEvent::LlmUsageTiming(_)
+        // The derived prevented-halts level (PHM-AREQ1). It is published on a
+        // session's channel and never written to an AHR, so no writer reaches
+        // this arm; it is tagged as session info for the sake of a reader that
+        // is handed one anyway.
+        | SessionEvent::PreventedHalts(_)
+        | SessionEvent::RunnerReport(_)
+        // The session's account handoff (FM2 Spec Changes record 20).
+        | SessionEvent::SessionAccountHandoff(_) => EVENT_TAG_SESSION_INFO,
+        // A command handed to a person and its return (ICH1 D0,
+        // `specs/Agent-Anti-Halting.md` § "Handing a command to a person"):
+        // session lifecycle facts, recorded by the live recorder.
+        SessionEvent::CommandHandedToPerson(_) | SessionEvent::CommandReturned(_) => {
+            EVENT_TAG_SESSION_INFO
+        }
     }
 }
 

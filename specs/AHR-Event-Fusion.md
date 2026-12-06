@@ -247,6 +247,18 @@ LLM API Proxy                Command Trace Shim           Session File Watcher
                     (append-only, no back-patching)
 ```
 
+The buffer pairs a snapshot with the session event that reports its tool's
+result. Per `tool_use_id` it holds at most one `ToolResult` session event and
+one snapshot. A `ToolUse` session event (the call, which the agent writes before
+the tool runs) is written to AHR at once and never buffered, so it cannot take
+the result's slot. After a flush the `tool_use_id` stays known as flushed until
+its timeout ([Timeout Handling](#timeout-handling)): a later snapshot for it,
+such as the follow-up of a `quiescence: "partial"` snapshot
+([Top-Level vs Transitive Executions](#top-level-vs-transitive-executions)), is
+written as a further `RecSnapshot` of that execution rather than buffered as a
+new pending pair, and a repeated `ToolResult` for it is a duplicate and is
+dropped.
+
 #### Inputs
 
 - **Expected events** from LLM proxy: `(event_index, tool_name, tool_use_id)`
@@ -283,6 +295,18 @@ For a local launch, native discovery is fail-closed and requires all of:
    Grok's UUIDv7 session directory, but MUST NOT be synthesized from discovery
    time or a mutable filesystem timestamp. Implementations MUST bound accepted
    future clock skew; an arbitrarily future timestamp is not ownership proof.
+
+   Rules 1 and 2 decide a session. A sub-agent's transcript does not pass
+   them: it joins a followed session by lineage. For Claude Code that is
+   `<session>/subagents/agent-<id>.jsonl` beside the session's transcript,
+   whose records declare `isSidechain: true` and the session's `sessionId`.
+   It joins whatever workspace it declares (the agent may have moved into a
+   checkout below the launch's) and however long after the launch it starts
+   (the agent starts sub-agents for as long as the session runs); one whose
+   first record predates the launch is the history of a resumed session and is
+   not followed. An agent whose sub-agent declares its parent only inside the
+   file (Codex) passes rules 1 and 2 as a session does.
+
 3. **Every recording follows its own child's sessions, and each native
    session is followed by one recording** (operator decision, 2026-11-12).
    A shared native home can hold the sessions of several live agents of the
@@ -1121,8 +1145,12 @@ Fusion:
 
 In both cases:
 
-- The snapshot captures the **exact filesystem state** after the side
-  effect (because the shim triggers it at completion)
+- The snapshot captures the workspace **at the trigger**: after the tool's
+  own side effects once its execution has quiesced, together with whatever
+  else the session wrote meanwhile. It is evidence of one tool's result only
+  when nothing else wrote: a snapshot taken while another tool execution of
+  the session was running, or while a process the tool left behind still
+  held a workspace descriptor, is marked `quiescence: "partial"`
 - The `anchor_byte` is from the **shim completion time** (not the session
   event time) because that's when the filesystem was captured
 - The records are written to AHR only when both pieces are available
@@ -1496,8 +1524,12 @@ root of the tool execution tree.
 
 With hooks, the agent itself decides when to call `ah agent fs snapshot`.
 Claude Code calls it in `PostToolUse`, which fires after the tool handler
-returns — by which point all transitive operations are complete. The shim's
-process tree tracking is unnecessary.
+returns, so the shim does not have to find the top-level execution or wait
+for its tree. A handler can return while a process it started keeps running,
+and other tool executions of the session can overlap it; the shim still
+tracks both, and a hook-triggered snapshot taken while either holds a
+workspace descriptor is marked `quiescence: "partial"` as a shim-triggered
+one is.
 
 #### File Edit Scope — Workspace-Only Snapshots
 

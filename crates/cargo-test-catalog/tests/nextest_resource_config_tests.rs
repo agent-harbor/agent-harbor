@@ -162,7 +162,7 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(acp-client-runs-scenario) & binary(scenario_task_only_llm_mocked_m29)",
     "package(ah-cli) & binary(/^(executor_gateway_org_lease|guest_session_kvm_e2e|hosted_executor_identity|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant)$/)",
+    "package(ah-rest-server) & binary(/^(chat_history_sync_state_tenant_pg|chat_history_tenant_scope_pg|draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot|manager_conversation_tenants|manager_fork_reply|manager_multi_tenant|manager_session_env)$/)",
 ];
 /// Platform selectors that must appear in the ROOT config as well as the
 /// platform one, because the package is reachable from the parent's cargo graph
@@ -361,6 +361,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         package: "ah-rest-server",
         cargo_target_args: &["--test", "manager_multi_tenant"],
         nextest_target: "ah-rest-server::manager_multi_tenant",
+    },
+    PgcryptoMutationTarget {
+        source: "crates/ah-rest-server/tests/common/hosted_pg_hub.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "manager_session_env"],
+        nextest_target: "ah-rest-server::manager_session_env",
     },
     PgcryptoMutationTarget {
         // Support module for the hosted `task_wait_events` request-login
@@ -651,6 +657,27 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // mouse move/click text primitives; PTY-heavy under nextest scheduling.
         path: "crates/tui-testing/tests/mouse_primitives_test.rs",
         filter_fragments: &["package(tui-testing)", "binary(mouse_primitives_test)"],
+    },
+    CoveredPtySource {
+        // Private real-tmux terminal oracle and raw byte-stream replay helper
+        // used by screen-parity tests across the workspace.
+        path: "crates/tui-testing/src/tmux_oracle.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Integration tests for `tui_testing::tmux_oracle` driving private tmux
+        // servers with owner watchdogs.
+        path: "crates/tui-testing/tests/tmux_oracle_test.rs",
+        filter_fragments: &["package(tui-testing)", "binary(tmux_oracle_test)"],
+    },
+    CoveredPtySource {
+        // Multi-agent real-terminal screen-parity suite: runs each third-party
+        // coding agent directly in tmux and under `ah agent record` in tmux.
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/screen_parity_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(screen_parity_matrix)",
+        ],
     },
     CoveredPtySource {
         path: "crates/ah-recorder/src/passthrough_recorder.rs",
@@ -1126,6 +1153,13 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // (CRED-AREQ11).
         path: "crates/ah-cli/tests/credentials_secret_prompts.rs",
         filter_fragments: &["package(ah-cli)", "binary(credentials_secret_prompts)"],
+    },
+    CoveredPtySource {
+        // `Store::on_pty` runs the real `ah credentials passphrase change` on
+        // an openpty pair as its stdin, stderr and controlling terminal, to
+        // type the current and new vault passphrases (CRED-AREQ12).
+        path: "crates/ah-cli/tests/credentials_passphrase_change.rs",
+        filter_fragments: &["package(ah-cli)", "binary(credentials_passphrase_change)"],
     },
     CoveredPtySource {
         // `run_on_terminal` runs the traced `ah` under a native PTY. Moved out
@@ -7675,6 +7709,101 @@ fn run_test_suite_replaces_an_inherited_ah_log_file() {
         !inherited.exists(),
         "nothing may write the inherited log file"
     );
+}
+
+/// `scripts/run-test-suite.sh` gives every process of the run an
+/// `AH_MANAGED_CONFIG` naming a missing file inside the run's own temp root,
+/// unless the caller named one.
+///
+/// With the variable unset, `ah` loads the host's per-account managed layer
+/// (`/etc/agent-harbor/users/<account>.toml`, `config_core::paths::
+/// managed_config_path`), which neither `HOME` nor `AH_HOME` moves. On a
+/// NixOS fleet host that file declares a real server with an API key and
+/// `enroll = true`, and test daemons signed in to it and asked to enroll
+/// (specs/Local-State-Channels.md § "Test processes"). A named file that is
+/// absent is no layer and no error, so the exported file must not exist.
+///
+/// Three starts: none named (the run's own absent file), one named by the
+/// caller (kept), and one inherited from an enclosing run's default (that is
+/// the outer run's, not the caller's choice, so it is replaced as `AH_HOME`
+/// and the socket paths are). Every value is a path in this test's scratch
+/// directory; nothing reads the host's managed file.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_points_the_managed_config_into_its_temp_root() {
+    let root = workspace_root();
+    let scratch = tempfile::tempdir().expect("create scratch directory");
+    let named = scratch.path().join("caller/managed.toml");
+    let outer_tmpdir = scratch.path().join("outer-run");
+    let outer_default = outer_tmpdir.join("no-managed-config.toml");
+
+    let run = |label: &str, configure: &dyn Fn(&mut Command)| {
+        let (mut command, temp) = run_test_suite_env_probe(&root);
+        command.env_remove("AH_MANAGED_CONFIG");
+        configure(&mut command);
+        let output = command.reliable_output().expect("run test suite wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-managed-config-{label}"),
+            format!(
+                "status={}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "run-test-suite.sh env failed ({label}); log={}",
+            log.display()
+        );
+        (stdout, log, temp)
+    };
+    // The run's own absent file: inside AH_TEST_TMPDIR, and not there.
+    let assert_runs_own = |stdout: &str, log: &Path, label: &str| {
+        let test_tmpdir = env_line(stdout, "AH_TEST_TMPDIR").expect("AH_TEST_TMPDIR exported");
+        let managed = env_line(stdout, "AH_MANAGED_CONFIG").unwrap_or_else(|| {
+            panic!(
+                "AH_MANAGED_CONFIG must be exported ({label}), or every `ah` of the run \
+                 loads the host's managed layer; log={}",
+                log.display()
+            )
+        });
+        assert!(
+            Path::new(managed).starts_with(test_tmpdir),
+            "AH_MANAGED_CONFIG={managed} must be inside the run's temp root {test_tmpdir} \
+             ({label}); log={}",
+            log.display()
+        );
+        assert!(
+            Path::new(managed).is_absolute() && !Path::new(managed).exists(),
+            "AH_MANAGED_CONFIG={managed} must name an absolute path that does not exist \
+             ({label}); log={}",
+            log.display()
+        );
+    };
+
+    let (stdout, log, _temp) = run("unset", &|_| {});
+    assert_runs_own(&stdout, &log, "unset");
+
+    let (stdout, log, _temp) = run("named", &|command| {
+        command.env("AH_MANAGED_CONFIG", &named);
+    });
+    assert_eq!(
+        env_line(&stdout, "AH_MANAGED_CONFIG").map(PathBuf::from),
+        Some(named.clone()),
+        "a caller's AH_MANAGED_CONFIG must be kept; log={}",
+        log.display()
+    );
+
+    let (stdout, log, _temp) = run("nested", &|command| {
+        command
+            .env("AH_TEST_SUITE_RUN_ID", "outer-run")
+            .env("AH_TEST_TMPDIR", &outer_tmpdir)
+            .env("AH_MANAGED_CONFIG", &outer_default);
+    });
+    // Inside this run's temp root, so not the enclosing run's file.
+    assert_runs_own(&stdout, &log, "nested");
 }
 
 /// Builds a `run-test-suite.sh` invocation over a throwaway git checkout that

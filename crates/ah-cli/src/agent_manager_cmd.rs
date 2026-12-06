@@ -632,7 +632,8 @@ pub async fn run_areq(command: AreqCommands, config: &Config, json: bool) -> Res
                     .with_context(|| format!("reading {}", file.display()))?,
                 (None, None) => bail!("give --text or --text-file"),
             };
-            let policy = crate::areq_ledger_settings::configured_approval_policy();
+            let policy =
+                crate::areq_ledger_settings::configured_approval_policy_for(&args.repo, &args.spec);
             let status = match args.status {
                 ProposeStatus::Proposed => CardStatus::Proposed,
                 ProposeStatus::Approved => {

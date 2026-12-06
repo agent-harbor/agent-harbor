@@ -568,7 +568,16 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         // de-duplicates by request id, is where usage records are summed.
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
-        | SessionEvent::LlmUsageTiming(_) => 0,
+        | SessionEvent::LlmUsageTiming(_)
+        // The derived prevented-halts level (PHM-AREQ1) is a published number,
+        // not activity the tray counts.
+        | SessionEvent::PreventedHalts(_)
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
+        // A command handed to a person, and its return, is a wait on a person,
+        // not activity of the agent's (ICH1 D0).
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_) => 0,
     }
 }
 

@@ -41,7 +41,7 @@ use crate::state::{
 };
 
 const FIXTURE_TRANSCRIPT_ENV: &str = "AH_VOICE_TRANSCRIPTION_FIXTURE_TEXT";
-const VOICE_REST_CONFIG_ENV: &str = "AH_VOICE_REST_CONFIG";
+pub(crate) const VOICE_REST_CONFIG_ENV: &str = "AH_VOICE_REST_CONFIG";
 const VOICE_REST_ARTIFACT_DIR_ENV: &str = "AH_VOICE_REST_ARTIFACT_DIR";
 const CONTEXT_ID_MAX_CHARS: usize = 128;
 const CONTEXT_SUMMARY_MAX_CHARS: usize = 512;
@@ -1148,7 +1148,7 @@ async fn build_context_snapshot(
     })
 }
 
-async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
+pub(crate) async fn transcribe_audio_bytes(wav_data: &[u8]) -> ServerResult<TranscriptionResponse> {
     validate_audio_size(wav_data)?;
     let (samples, sample_rate) = decode_non_empty_wav(wav_data)?;
 
@@ -2585,7 +2585,7 @@ fn voice_pipeline_error(err: VoiceError) -> ServerError {
     }
 }
 
-fn is_wav_content_type(content_type: &str) -> bool {
+pub(crate) fn is_wav_content_type(content_type: &str) -> bool {
     let mime = content_type.split(';').next().unwrap_or("").trim();
     matches!(
         mime,

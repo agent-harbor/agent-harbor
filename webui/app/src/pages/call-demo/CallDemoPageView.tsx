@@ -50,10 +50,9 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           <select
             class={select}
             value={vm.talker()}
-            onChange={e => vm.setTalker(e.currentTarget.value as 'minicpm')}
+            onChange={e => vm.setTalker(e.currentTarget.value)}
           >
-            <option value="minicpm">MiniCPM-o speech-to-speech</option>
-            <option value="cascade">Cascaded (Whisper → Qwen → Kokoro)</option>
+            <For each={vm.talkers()}>{t => <option value={t.id}>{t.label}</option>}</For>
           </select>
         </label>
         <label class="text-sm">
@@ -103,6 +102,13 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
               : w().state === 'ready'
                 ? `The call is ready (prepared in ${(w().secs ?? 0).toFixed(1)} s).`
                 : `Preparing the call failed: ${w().error ?? 'unknown error'}`}
+            {w().opening === 'preparing'
+              ? ' Making the opening…'
+              : w().opening === 'ready'
+                ? ` Its opening is ready (made in ${(w().opening_secs ?? 0).toFixed(1)} s).`
+                : w().opening === 'failed'
+                  ? ' Its opening could not be made ahead; it opens live.'
+                  : ''}
           </p>
         )}
       </Show>
@@ -149,6 +155,7 @@ export function CallDemoPageView(vm: CallDemoPageVM) {
           state={vm.callState()}
           endedReason={vm.endedReason()}
           talker={vm.talkerInCall()}
+          talkerLabel={vm.talkerLabel()}
           entries={vm.entries()}
           brain={vm.brain()}
           timings={vm.timings()}

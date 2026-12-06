@@ -280,6 +280,24 @@ pub fn is_session_ledger_route(path: &str) -> bool {
     })
 }
 
+/// The base of the session telemetry ingest
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Exporter Lifecycle",
+/// "Telemetry from inside a sandbox"): a process inside a session's sandbox
+/// exports OTLP/HTTP here (`…/v1/traces`, `…/v1/metrics`) with the session's
+/// capability token, and the daemon forwards it to the session's collector
+/// ([`crate::handlers::telemetry_ingest`]). It is what a sandboxed session's
+/// `AH_TELEMETRY_RELAY` names.
+pub const SESSION_TELEMETRY_INGEST_PATH: &str = "/api/v1/telemetry/otel/ingest";
+
+/// Whether `path` is one of the session telemetry ingest's two routes
+/// ([`SESSION_TELEMETRY_INGEST_PATH`] `/v1/traces` and `/v1/metrics`). Like
+/// the session ledger routes they take a session capability token and nothing
+/// else, and the handlers attribute everything to the token's session.
+pub fn is_session_telemetry_route(path: &str) -> bool {
+    path.strip_prefix(SESSION_TELEMETRY_INGEST_PATH)
+        .is_some_and(|signal| signal == "/v1/traces" || signal == "/v1/metrics")
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -501,6 +519,12 @@ pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
 /// The data-source audit view (`ah audit data-sources`, the WebUI).
 pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
 
+/// The adoption of a Manager baseline seeded by `ah manager tui`
+/// (`handlers::manager_baseline`): its launch configuration chooses what the
+/// Manager's forks run under the Manager's account, so an agent's session or
+/// SDK token, or the no-credential single-user path, never reaches it.
+pub const MANAGER_BASELINE_PATH: &str = "/api/v1/manager/baseline";
+
 /// The segment of a session's endpoint-approval routes (SDS10):
 /// `/api/v1/sessions/{id}/endpoint-approvals[/…]`. Approving is a human's
 /// act, so an agent's session token (or any other non-UI caller) never
@@ -509,10 +533,13 @@ pub const ENDPOINT_APPROVALS_SEGMENT: &str = "endpoint-approvals";
 
 /// Whether `path` is a route only a human UI credential may call.
 pub fn is_human_ui_route(path: &str) -> bool {
-    let prefixed = [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
-        path.strip_prefix(prefix)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    });
+    let prefixed =
+        [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH, MANAGER_BASELINE_PATH]
+            .iter()
+            .any(|prefix| {
+                path.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
     // Enrolling a passkey is a sign-in factor, so only a human UI credential may
     // add one. An API key or a login code would otherwise mint a passkey that
     // signs in to the WebUI without the password (Self-Hosted-Fleet §3.9).
@@ -961,6 +988,16 @@ pub fn presents_agent_credential(headers: &HeaderMap) -> bool {
         presented_credential(headers),
         Presented::SessionToken(_) | Presented::SdkToken(_)
     )
+}
+
+/// Whether the request presents a person's UI credential: an `AhUiToken`
+/// or the WebUI's session cookie. A page does not act as a Manager's
+/// scheduler, so the routes reserved to one refuse it
+/// (`specs/REST-Service/API.md` § Deliver a Manager decision, "Who may
+/// call").
+pub fn presents_ui_credential(headers: &HeaderMap) -> bool {
+    matches!(presented_credential(headers), Presented::UiToken(_))
+        || ui_session_cookie(headers).is_some()
 }
 
 /// Classify the `Authorization` header as `<scheme> <credential>`.
@@ -1458,7 +1495,7 @@ pub fn presents_only_webui_session_cookie(headers: &HeaderMap) -> bool {
 /// ([`authorize_proxy_history_read`]), and it refuses a session capability
 /// token on every other route.
 pub async fn data_endpoint_auth_middleware(
-    State(state): State<AppState>,
+    State(state): State<std::sync::Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -1469,7 +1506,7 @@ pub async fn data_endpoint_auth_middleware(
     if is_session_browser_route(&path) {
         return authorize_session_browser_route(&state, req, next, &path).await;
     }
-    if is_session_ledger_route(&path) {
+    if is_session_ledger_route(&path) || is_session_telemetry_route(&path) {
         return authorize_session_ledger_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
@@ -2199,11 +2236,13 @@ async fn authorize_session_browser_route(
 }
 
 /// Admit a request to a session ledger route ([`is_session_ledger_route`])
-/// only with a session capability token of a recorded session, on a
-/// single-user daemon. The layer requires no data source: the routes serve
-/// the token's own session's rows and nothing else. An ended session's token
-/// is admitted: its own monitor reads the end of its stream here, and the
-/// handlers act only on that session's rows. Every other credential, and
+/// or to the session telemetry ingest ([`is_session_telemetry_route`]) only
+/// with a session capability token of a recorded session, on a single-user
+/// daemon. The layer requires no data source: the routes serve the token's
+/// own session's rows, or forward its own telemetry, and nothing else. An
+/// ended session's token is admitted: its own monitor reads the end of its
+/// stream here, a capture wrapper flushes its last spans as the session ends,
+/// and the handlers act only on that session. Every other credential, and
 /// none, is refused (`401`).
 async fn authorize_session_ledger_route(
     state: &AppState,
@@ -2213,7 +2252,8 @@ async fn authorize_session_ledger_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "a session's own ledger is served by a single-user daemon only".to_string(),
+            "a session's own ledger and telemetry ingest are served by a single-user daemon only"
+                .to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -2221,8 +2261,8 @@ async fn authorize_session_ledger_route(
                 authorize_session_token_of(state, token, &[], true, SessionState::Recorded).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a session's own ledger routes take the session's capability token \
-                 (AH_SESSION_TOKEN)"
+                "a session's own ledger and telemetry ingest routes take the session's \
+                 capability token (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
         }
@@ -2332,6 +2372,7 @@ pub async fn session_listener_gate(
                 && !is_session_tool_route(req.method(), req.uri().path())
                 && !is_session_browser_route(req.uri().path())
                 && !is_session_ledger_route(req.uri().path())
+                && !is_session_telemetry_route(req.uri().path())
                 && !is_session_manager_route(req.method(), req.uri().path())
             {
                 return ServerError::Forbidden(
@@ -2467,6 +2508,9 @@ pub struct SessionCapabilities {
     policy: std::sync::Arc<ah_config_types::data_sources::DataAccessPolicy>,
     /// SDS10: the brokers of granted endpoint sources.
     endpoint_brokers: Option<std::sync::Arc<crate::endpoint_brokers::EndpointBrokers>>,
+    /// FM23: what a Manager session's launch gets besides its capability
+    /// token: the credentials of the ordinary CLI.
+    manager_credentials: Option<crate::manager_consent::ManagerCredentials>,
 }
 
 impl std::fmt::Debug for SessionCapabilities {
@@ -2489,7 +2533,23 @@ impl SessionCapabilities {
             session_url: session_listener.map(session_listener_url),
             policy: std::sync::Arc::default(),
             endpoint_brokers: None,
+            manager_credentials: None,
         }
+    }
+
+    /// FM23: give every Manager session this executor launches a Bearer JWT
+    /// and the server's URL ([`crate::manager_consent::ManagerCredentials`]).
+    pub fn with_manager_credentials(
+        mut self,
+        credentials: crate::manager_consent::ManagerCredentials,
+    ) -> Self {
+        self.manager_credentials = Some(credentials);
+        self
+    }
+
+    /// The Manager credentials, when the daemon mints them.
+    pub fn manager_credentials(&self) -> Option<&crate::manager_consent::ManagerCredentials> {
+        self.manager_credentials.as_ref()
     }
 
     /// The data-source policy that decides which granted sources a token may
@@ -2649,6 +2709,29 @@ mod tests {
             (Method::GET, "/areqs"),
         ] {
             assert!(!is_areq_ledger_read_route(&method, path), "{method} {path}");
+        }
+    }
+
+    /// The session telemetry ingest is exactly its two signal routes: nothing
+    /// under or beside them takes the session-token-only gate by accident.
+    #[test]
+    fn the_session_telemetry_ingest_is_its_two_signal_routes_only() {
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/traces"
+        ));
+        assert!(is_session_telemetry_route(
+            "/api/v1/telemetry/otel/ingest/v1/metrics"
+        ));
+        for path in [
+            "/api/v1/telemetry/otel/ingest",
+            "/api/v1/telemetry/otel/ingest/",
+            "/api/v1/telemetry/otel/ingest/v1/logs",
+            "/api/v1/telemetry/otel/ingest/v1/traces/",
+            "/api/v1/telemetry/otel/ingest/v1/traces/x",
+            "/api/v1/telemetry/otel/test-export",
+            "/telemetry/otel/ingest/v1/traces",
+        ] {
+            assert!(!is_session_telemetry_route(path), "{path}");
         }
     }
 

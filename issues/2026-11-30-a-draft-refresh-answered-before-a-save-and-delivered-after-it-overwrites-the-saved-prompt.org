@@ -1,0 +1,73 @@
+#+TITLE: A draft refresh answered before a save and delivered after it overwrites the saved prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-30
+  :observed_in: agent-harbor @ 1a3df2db91e3
+  :area: webui/app/src/state/live-store.ts (refreshDrafts); webui/shared/src/components/task-feed/draft/useDraftPromptAutoSave.ts; webui/app/src/contexts/DraftContext.tsx
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review, batch d032), checked by an independent reader 2026-11-30
+  :END:
+
+* Observed
+
+  LiveStore.refreshDrafts clears the local drafts and replaces them with
+  whatever listDrafts returned, marking each `saved`, with no comparison of
+  the returned draft's updatedAt against the newest draft the client already
+  accepted. DraftContext republishes the store draft as the textarea's
+  initialPrompt, and useDraftPromptAutoSave applies any incoming prompt once
+  its status is `saved`, again without a revision or timestamp check (no
+  updatedAt or revision appears in the hook). A GET issued before a successful
+  PUT and answered after it therefore replaces the saved prompt with the older
+  one, and the textarea shows (and a later submit sends) the stale text. The
+  hook test "preserves an in-flight edit and only reconciles a later clean
+  publication" (useDraftPromptAutoSave.test.ts) asserts that any publication
+  arriving after the save is accepted; no test releases a stale GET after a
+  successful PUT.
+
+* Expected
+
+  specs/WebUI-PRD.md § Optimistic UI for Draft Auto-Save, "Server Refresh
+  Ordering": a refreshed draft replaces the local prompt only while there are
+  no unsaved or in-flight edits, and only when its updatedAt is not older than
+  that of the newest server draft the client has already accepted from a save
+  response or an earlier refresh.
+
+* Evidence
+
+  Measured by search on 2026-11-30 against agents 1a3df2db91e3. Nothing ran.
+  An independent reader upheld the finding as written. The rule was added to
+  the spec in 63edea473 (branch campaign/spec-review-d032).
+  webui/app/status.org (MV03) records the clean-only rule that this record
+  narrows.
+
+  #+begin_example
+  $ git show 1a3df2db91e3:webui/app/src/state/live-store.ts | sed -n 550,571p | grep -n -e listDrafts -e clear -e "status: 'saved'" -e updatedAt
+  4:      // `currentRequestScope`) — this clears and replaces local state, so an
+  6:      const response = yield* this.apiClient.listDrafts(currentRequestScope());
+  9:      this.drafts.clear();
+  10:      this.draftSaveState.clear();
+  16:          status: 'saved',
+  $ git show 1a3df2db91e3:webui/shared/src/components/task-feed/draft/useDraftPromptAutoSave.ts | grep -n -e updatedAt -e revision -c
+  0
+  #+end_example
+
+* Related
+
+  - webui/app/status.org § Product-readiness update: MV03 dirty draft-prompt
+    refresh reconciliation.
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test owed by the
+  fix is a LiveStore test with a fake API client (Effect TestClock, as the
+  existing draft tests use): start refreshDrafts with listDrafts held, run a
+  debounced save whose PUT returns updatedAt T2, then release listDrafts with
+  the same draft at updatedAt T1 < T2 and an empty prompt → the store's draft
+  keeps the saved prompt and updatedAt T2. Control: a refresh carrying
+  updatedAt T3 > T2 is applied. A vitest `test.fails` marker can keep it in
+  the suite until the fix flips it. No test was written in this batch: node
+  and yarn exist only in the repository's dev shell, which this host could not
+  start.

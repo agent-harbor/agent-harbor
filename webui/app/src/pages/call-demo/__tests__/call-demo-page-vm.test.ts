@@ -46,7 +46,8 @@ describe('createCallDemoPageVM', () => {
     expect(client.stage).toHaveBeenCalledWith({
       kind: 'urgent',
       delaySeconds: 0,
-      talker: 'minicpm',
+      // The cascade is the default (the operator after window 4b, 2026-11-28).
+      talker: 'cascade',
       arm: 'long',
     });
   });
@@ -143,6 +144,47 @@ describe('createCallDemoPageVM', () => {
     expect(vm.warming()).toEqual({ state: 'preparing', talker: 'cascade' });
     emit({ type: 'warming', state: 'ready', talker: 'cascade', secs: 26.4 });
     expect(vm.warming()).toEqual({ state: 'ready', talker: 'cascade', secs: 26.4 });
+    // Question 17, A (approved 2026-11-28): the opening's own state, made while it rings.
+    emit({
+      type: 'warming',
+      state: 'ready',
+      talker: 'cascade',
+      secs: 2.1,
+      opening: 'ready',
+      opening_secs: 5.4,
+    });
+    expect(vm.warming()?.opening).toBe('ready');
+    expect(vm.warming()?.opening_secs).toBe(5.4);
+  });
+
+  it('offers the talkers the server is configured with, and labels the one in the call', () => {
+    const { vm, emit } = setup();
+    expect(vm.talkers().map(t => t.id)).toEqual(['cascade', 'minicpm']);
+    expect(vm.talker()).toBe('cascade');
+    emit({
+      type: 'hello',
+      kinds: ['urgent', 'call_request'],
+      talkers: [
+        { id: 'minicpm', label: 'MiniCPM-o speech-to-speech' },
+        { id: 'cascade', label: 'Cascaded (Whisper → Qwen → Kokoro)' },
+        { id: 'cascade-bg-piper', label: 'Cascade (bg, Piper)' },
+      ],
+    });
+    expect(vm.talkers().map(t => t.label)).toContain('Cascade (bg, Piper)');
+    vm.setTalker('cascade-bg-piper');
+    expect(vm.talker()).toBe('cascade-bg-piper');
+    emit({
+      type: 'ring',
+      call_id: 'b',
+      kind: 'urgent',
+      talker: 'cascade-bg-piper',
+      talker_label: 'Cascade (bg, Piper)',
+      title: 'T',
+      situation: 'S',
+      questions: [],
+      brief: 'B',
+    });
+    expect(vm.talkerLabel()).toBe('Cascade (bg, Piper)');
   });
 
   it('a new ring starts a clean call view', () => {

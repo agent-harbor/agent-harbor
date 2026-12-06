@@ -441,8 +441,9 @@ async fn a_card_follows_its_session_without_loading_history() {
     let auth = Env::auth(&env.alice_key);
     let session = env.create_session("alice").await;
     env.append_usage(&session, &[record("req_f8_1", 60_000)]).await;
-    // A question loads history elsewhere in the server (not for a card):
-    // count it on a session with no card open, the control.
+    // A session's first live event loads its history elsewhere in the
+    // server (the cache-warmth tracker's hydration, not a card): count it
+    // on a session with no card open, whose first event is the question.
     let control = env.create_session("alice").await;
     let question = || {
         ah_rest_api_contract::SessionEvent::agent_question(
@@ -570,4 +571,111 @@ async fn an_ended_cards_figures_are_read_once() {
     assert_eq!(again["cost"], data["cost"], "{again}");
     let summary = env.summary_ok(&session).await;
     assert!(same_list_cost(&data["cost"], &summary));
+}
+
+/// GET `path` as `auth`, as JSON.
+async fn get_json(env: &Env, path: &str, auth: &str) -> Value {
+    env.client
+        .get(env.url(path))
+        .header("authorization", auth)
+        .send()
+        .await
+        .expect("request")
+        .json()
+        .await
+        .expect("JSON")
+}
+
+/// HHP-M6: a card opened right after a restart, before its session has a
+/// topic (the roster's seed or the session's next event enters one), reads no
+/// history: on a session of 10,000 events, the snapshot comes from the row,
+/// the wait row and the usage fold, with the figures the folding stream gives
+/// (the usage summary's cost, the session's status). Once the session's next
+/// upload enters its topic, the card follows the topic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_opened_before_its_session_has_a_topic_reads_no_history() {
+    let mut log = TestLog::new("a_card_opened_before_its_session_has_a_topic_reads_no_history");
+    let env = Env::start(Some(SHORT_KEEP_ALIVE)).await;
+    let auth = Env::auth(&env.alice_key);
+    let session = env.create_session("alice").await;
+    // 10,000 events: activity, with a usage record every 100th.
+    for batch in 0..20 {
+        let events: Vec<ah_rest_api_contract::SessionEvent> = (0..500)
+            .map(|offset| {
+                let n = batch * 500 + offset;
+                if n % 100 == 0 {
+                    ah_rest_api_contract::SessionEvent::LlmUsage(record(
+                        &format!("req_long_{n}"),
+                        60_000,
+                    ))
+                } else {
+                    ah_rest_api_contract::SessionEvent::thought(
+                        format!("step {n}"),
+                        None,
+                        now_ms() - 120_000 + u64::try_from(n).unwrap(),
+                    )
+                }
+            })
+            .collect();
+        env.append_events(&session, &events).await;
+    }
+    // The usage fold is current once the list's cost (read from it) is the
+    // usage summary's.
+    let summary = env.summary_ok(&session).await;
+    let mut listed = Value::Null;
+    for _ in 0..100 {
+        let list = get_json(&env, "/api/v1/sessions", &auth).await;
+        listed = list["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(session)).cloned())
+            .map(|item| item["cost"].clone())
+            .unwrap_or(Value::Null);
+        if same_list_cost(&listed, &summary) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        same_list_cost(&listed, &summary),
+        "the usage fold is current: {listed}"
+    );
+    let detail = get_json(&env, &format!("/api/v1/sessions/{session}"), &auth).await;
+
+    // A restart: the session has no topic yet.
+    let topics = env.state.session_store.active_sessions().expect("topics");
+    topics.remove(&session);
+    let loads = ah_rest_server::handlers::sessions::history_loads();
+    let mut card = env
+        .open_sse(&watch_path(&session, "card"), Some(&auth), &[])
+        .await
+        .expect("card stream");
+    let snapshot = snapshot_of(&mut card).await;
+    log.line(format!("snapshot: {snapshot}"));
+    assert_eq!(
+        ah_rest_server::handlers::sessions::history_loads(),
+        loads,
+        "the card read no history"
+    );
+    assert!(
+        same_list_cost(&snapshot["cost"], &summary),
+        "the summary's cost: {snapshot}"
+    );
+    assert_eq!(snapshot["status"], detail["status"], "the session's status");
+    assert_eq!(snapshot["awaitsInput"], json!(false));
+
+    // The next upload enters the session's topic; the card follows it.
+    env.append_usage(&session, &[record("req_after_restart", 60_000)]).await;
+    let changes = changes_within(&mut card, Duration::from_secs(6)).await;
+    log.line(format!("after the next upload: {changes:?}"));
+    assert!(
+        topics.get(&session).is_some(),
+        "the upload entered the topic"
+    );
+    let moved = changes.last().expect("the new record reaches the card");
+    assert_ne!(moved["cost"], snapshot["cost"], "the displayed cost moved");
+    assert_eq!(
+        ah_rest_server::handlers::sessions::history_loads(),
+        loads,
+        "the card read no history after the topic appeared either"
+    );
 }

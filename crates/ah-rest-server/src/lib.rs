@@ -7,7 +7,6 @@
 //! the REST-Service specification. It provides endpoints for task creation,
 //! session management, real-time event streaming, and capability discovery.
 
-pub extern crate ah_extensions as ah_extras;
 pub use ah_extensions;
 
 pub mod account_limits;
@@ -33,6 +32,7 @@ pub mod areq_ledger;
 pub mod ask_service;
 pub mod auth;
 pub mod auto_snapshot;
+pub mod background_pace;
 pub mod badge_forge_webhook;
 pub mod badge_periodic_merge;
 pub mod binding_ledger;
@@ -57,6 +57,7 @@ pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
+pub(crate) mod coalesce;
 pub mod coding_history;
 pub mod compute_orders;
 pub mod config;
@@ -83,6 +84,7 @@ pub mod email_agent_threads;
 pub mod email_correspondence;
 pub mod email_first_message;
 pub mod email_inbound;
+pub(crate) mod ended_cards;
 pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
@@ -90,14 +92,16 @@ pub mod evaluation_scheduler;
 pub mod executor;
 pub mod executor_presence;
 pub mod executor_routing;
-pub mod extras_consume;
-pub mod extras_entitlement;
+pub mod extensions_consume;
+pub mod extensions_entitlement;
 pub mod feedback_channels;
 pub mod feedback_relay;
 pub mod fleet_assignment;
 pub mod fleet_balance;
 pub mod fleet_feed;
+pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
+pub mod gate_decisions;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -116,6 +120,7 @@ pub mod inbound_email;
 pub mod inbound_messages;
 pub mod inbox;
 pub mod inbox_claims;
+pub mod inbox_cursors;
 pub mod inbox_upkeep;
 pub mod ingest_facts;
 pub mod irc_inbound;
@@ -142,32 +147,42 @@ pub mod mock_account_limits;
 pub mod mock_control;
 pub mod mock_control_store;
 pub mod mock_dependencies;
+pub mod mock_fleet;
 pub mod mock_spend_ledger;
 pub mod models;
 pub mod named_starting_point_maintenance;
 pub mod named_starting_point_sessions;
+pub mod notification_reach;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
+/// WA3b — the operations a session subset is composed of, through `ah`.
+pub mod subset_operations;
+pub(crate) mod unknown_sessions;
 /// The outbound address policy, moved to `ah-outbound-address` so the
 /// repository state fetcher shares it; re-exported under its old path.
 pub use ah_outbound_address as outbound_address;
 /// RA-M1a (Auto-Daemonization R1): when each session's runner last repeated
 /// its unchanged safe-checkpoint report, held in memory instead of recorded.
 pub mod checkpoint_liveness;
+pub mod extension_install;
 pub mod output_schema;
 pub mod payment_methods;
 pub mod perf;
 pub mod person_credential;
 pub mod person_passkey;
 pub mod placement;
+pub mod plugin_core_services;
+pub mod plugin_forge_github;
 pub mod plugin_frame_relay;
 pub mod plugin_frames;
 pub mod plugin_host_supervisor;
-pub mod plugin_install;
+pub mod plugin_intent_grants;
 pub mod plugin_intents;
+pub mod plugin_repositories;
 pub mod plugin_sessions;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
@@ -178,11 +193,13 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+pub mod recent_recordings;
 /// Live-Upgrades OD-5: the sessions a restarted daemon has not heard from yet.
 pub mod reconnect_window;
 pub mod recording_summaries;
 pub mod recording_upload_auth;
 pub mod registry_credentials_provider;
+pub mod report_outcomes;
 pub mod repository_fetcher;
 pub mod request_activity;
 pub mod resume_machinery;
@@ -203,11 +220,13 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_deletion;
 pub mod session_delivery;
+pub(crate) mod session_event_cache;
 pub mod session_git;
 pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_lifecycle_persist;
+pub mod session_list_cursor;
 pub mod session_list_filters;
 pub mod session_presence;
 pub(crate) mod session_prompt;
@@ -217,12 +236,14 @@ pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod side_effects;
 pub mod slack_inbound;
+pub(crate) mod spend_admission;
 pub(crate) mod spend_dispatch;
 pub mod starting_point_image_launcher;
 pub mod startup_reconciliation;
 pub mod state;
 pub mod sub_session_workspace;
 pub mod sudo_approvals;
+pub mod supervised_launch;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor
 /// provisioning via the durable-lease + orchestrator path, source-lease
@@ -260,15 +281,21 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tls_internal;
+pub mod tls_serve;
 pub mod tray_metrics;
 pub mod upgrade_marks;
 pub mod usage_summary;
+pub mod vcs_activity_consumer;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the
 /// boot step (which needs `ah-vm` + `ah-cloud-bootstrap`, both CLI-side
 /// dependencies).
 pub mod vm_session_launcher;
+pub mod voice_engine;
+pub mod voice_notes;
+pub mod voice_rings;
+pub(crate) mod wait_facts_watch;
 pub mod wait_state;
 pub mod watch;
 pub mod webui_assets;
@@ -288,6 +315,12 @@ pub mod workflow_run;
 /// The Workspace-Template spend circuit breaker measured at dispatch
 /// (`specs/Spend-Circuit-Breakers.md` §"Workspace-Template Circuit Breaker").
 pub(crate) mod workspace_breaker;
+/// The approval of a tripped workspace circuit breaker's window (Spend
+/// Circuit-Breakers M7 part 2).
+pub(crate) mod workspace_breaker_approval;
+/// The escalation page of a tripped workspace circuit breaker (Spend
+/// Circuit-Breakers M7).
+pub mod workspace_breaker_escalation;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;
@@ -313,4 +346,4 @@ pub use dependencies::{
 pub use error::{ServerError, ServerResult};
 pub use middleware::TenantMiddlewareConfig;
 pub use security_audit::SecurityAuditLogger;
-pub use server::{BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};
+pub use server::{BadgeOrgInclusionsReader, BoundServer, PORT_ANNOUNCEMENT_PREFIX, Server};

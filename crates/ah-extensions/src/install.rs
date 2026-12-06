@@ -4,7 +4,7 @@
 //! The EX18 **atomic installed-store / config-fragment transaction**.
 //!
 //! An install moves two pieces of durable state that must never disagree: the
-//! Extra's byte tree in the installed store, and the `extras` configuration
+//! Extension's byte tree in the installed store, and the `extras` configuration
 //! fragment that records the revision, the approvals that were used, the
 //! resolved per-part state and the update policy. This module moves them
 //! together.
@@ -14,7 +14,7 @@
 //! - **One artifact.** Every installed byte comes from a single
 //!   [`VerifiedArtifact`] snapshot, materialized into a private staging
 //!   directory. The live tree is *replaced by rename*, never written into, so a
-//!   tree that mixes files from two Extra versions cannot be produced.
+//!   tree that mixes files from two Extension versions cannot be produced.
 //! - **All or nothing.** The fragment is committed only after the store rename
 //!   succeeds; a failure at any earlier point leaves both sides untouched, and a
 //!   failure of the fragment commit rolls the store back.
@@ -22,7 +22,7 @@
 //!   parts this revision actually contains, inside the same commit.
 //! - **Honest failure.** A part whose *required* grant is missing is installed
 //!   and recorded as `grant-blocked`; it is not skipped, and the other parts of
-//!   the same Extra keep their honest state. An optional facility that was not
+//!   the same Extension keep their honest state. An optional facility that was not
 //!   approved is simply absent from the effective envelope.
 //! - **Crash recovery.** A journal describes the in-flight move and the intended
 //!   fragment, so [`recover_interrupted_installs`] can complete or undo an
@@ -32,7 +32,7 @@
 //!   than to a fall-through. See [`recover_interrupted_installs`] for the table.
 //! - **No lost grant record.** The fragment half is an optimistic
 //!   compare-and-swap on [`FragmentGeneration`], so two concurrent installs of
-//!   different Extras cannot erase each other's `installed` / `grants` / `parts`
+//!   different Extensions cannot erase each other's `installed` / `grants` / `parts`
 //!   records. The loser is refused with [`InstallError::FragmentConflict`] and
 //!   its store move is rolled back.
 //!
@@ -47,7 +47,7 @@
 //! [`crate::runtime_grant_projection`]. A `Granted` row is therefore an upper
 //! bound on later authority, never a standing permission.
 //!
-//! See [Extras](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extras.md#capability-bearing-parts-and-grants).
+//! See [Extensions](https://github.com/agent-harbor/agent-harbor/blob/dev/specs/Public/Extensions.md#capability-bearing-parts-and-grants).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -61,10 +61,10 @@ use serde_json::{Map, Value as J};
 use crate::capability::CapabilitySubject;
 use crate::grants::{
     GrantError, PartGrantState, RepositoryNarrowing, ResolvedPart, RuntimeSupport, TrustedGrants,
-    effective_update_policy, resolve_part, write_installed, write_part_states,
+    TrustedScope, effective_update_policy, resolve_part, write_installed, write_part_states,
 };
 use crate::market::VerifiedArtifact;
-use crate::provenance::{ExtraProvenance, InstallSource};
+use crate::provenance::{ExtensionProvenance, InstallSource};
 use crate::update_policy::{CheckStatus, HardCheck, PartKey, UpdatePolicy};
 
 /// Scratch directory for in-flight transactions, inside the store root so every
@@ -90,7 +90,7 @@ const FRAGMENT_LOCK_POLL: Duration = Duration::from_millis(20);
 const RECOVERY_CAS_ATTEMPTS: u32 = 8;
 
 /// One configuration fragment layer: the `extras`-rooted document plus its
-/// `enforced` pins array, exactly the pair [`crate::fragment::ExtrasFragment`]
+/// `enforced` pins array, exactly the pair [`crate::fragment::ExtensionsFragment`]
 /// produces and the CFG3 `config_fragments` store persists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FragmentDocument {
@@ -118,7 +118,7 @@ impl Default for FragmentDocument {
 /// store that has never been committed to. A caller reads a generation with the
 /// document and hands it back to [`FragmentStore::commit`], which refuses the
 /// write if the store has moved on. This is what stops two concurrent installs
-/// of *different* Extras from erasing each other's grant records — see
+/// of *different* Extensions from erasing each other's grant records — see
 /// [`InstallError::FragmentConflict`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -418,7 +418,7 @@ pub struct InstallRequest<'a> {
 /// The committed result of an install.
 #[derive(Clone, Debug)]
 pub struct InstallOutcome {
-    /// Extra name.
+    /// Extension name.
     pub extra: String,
     /// Installed version string.
     pub version: String,
@@ -441,12 +441,14 @@ impl InstallOutcome {
     }
 }
 
-/// Install one verified Extra, moving the store and the fragment together.
+/// Install one verified Extension, moving the store and the fragment together.
 ///
 /// Every validation that can refuse the whole artifact happens before a single
 /// byte is written. After that the commit is a rename sequence with a journal;
 /// see the module documentation for the exact failure behaviour.
-pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutcome, InstallError> {
+pub fn install_verified_extension(
+    request: InstallRequest<'_>,
+) -> Result<InstallOutcome, InstallError> {
     let artifact = request.artifact;
     let name = artifact.identity().name.clone();
     let revision = artifact.revision().to_string();
@@ -536,6 +538,11 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
             "publisher-key": artifact.publisher_key(),
             "version-identity": artifact.identity().to_string(),
             "payload-digest": snapshot.payload_digest(),
+            // The link of each UI plugin the plugin host runs: its manifest id
+            // to its part (`specs/Intents.md` § Capabilities, "Whose grant").
+            UI_PLUGINS_KEY: artifact.ui_plugin_ids().iter()
+                .map(|(path, id)| (id.clone(), J::String(path.clone())))
+                .collect::<Map<String, J>>(),
         }),
     );
     write_part_states(
@@ -562,9 +569,6 @@ pub fn install_verified_extra(request: InstallRequest<'_>) -> Result<InstallOutc
     })
 }
 
-/// Alias for `install_verified_extra` under the `Extension` terminology.
-pub use install_verified_extra as install_verified_extension;
-
 /// The rename sequence. Returns the live store directory on success.
 fn commit(
     name: &str,
@@ -588,7 +592,7 @@ fn commit(
         artifact.materialize(&staging).map_err(|error| {
             InstallError::Derivation(format!("materialize verified artifact: {error:#}"))
         })?;
-        ExtraProvenance::known_publisher(
+        ExtensionProvenance::known_publisher(
             InstallSource::Marketplace,
             publisher,
             artifact.identity().to_string(),
@@ -753,7 +757,7 @@ impl PendingEntry {
 pub struct UnresolvedJournal {
     /// Where the journal now lives (the quarantine path when `quarantined`).
     pub path: PathBuf,
-    /// Extra the journal names, when it could be parsed at all.
+    /// Extension the journal names, when it could be parsed at all.
     pub extra: Option<String>,
     /// Operator-facing explanation.
     pub detail: String,
@@ -764,11 +768,11 @@ pub struct UnresolvedJournal {
 /// The outcome of one recovery sweep.
 ///
 /// A sweep is *complete* when nothing is left unresolved. An unresolved entry
-/// is never a silently dropped journal: it names the file, the Extra (when
-/// known) and the reason, so `ah extras doctor` can surface it.
+/// is never a silently dropped journal: it names the file, the Extension (when
+/// known) and the reason, so `ah extensions doctor` can surface it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecoveryReport {
-    /// Extras whose interrupted transaction reached a terminal state, in the
+    /// Extensions whose interrupted transaction reached a terminal state, in the
     /// order the journals were processed.
     pub recovered: Vec<String>,
     /// The subset of `recovered` that was completed by committing the intended
@@ -960,7 +964,7 @@ fn resolve_journal(
 /// missing or stale sidecar can do is force a roll back, which records nothing.
 fn staging_rename_landed(journal: &PendingInstall) -> bool {
     !journal.staging.exists()
-        && ExtraProvenance::load_from_store_dir(&journal.live)
+        && ExtensionProvenance::load_from_store_dir(&journal.live)
             .and_then(|provenance| provenance.version_identity)
             .is_some_and(|identity| identity == journal.version_identity)
 }
@@ -1050,7 +1054,7 @@ fn quarantine(path: &Path) -> (PathBuf, bool) {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PendingInstall {
-    /// Extra the transaction belongs to.
+    /// Extension the transaction belongs to.
     pub extra: String,
     /// Live store directory the transaction installs into.
     pub live: PathBuf,
@@ -1188,7 +1192,7 @@ pub enum InstallError {
     /// The artifact carries only a legacy signature, which authenticates the
     /// key tuple but not the publisher account, so it cannot seed grants.
     #[error(
-        "Extra '{0}' was not published with an account-authenticated signature; a legacy \
+        "Extension '{0}' was not published with an account-authenticated signature; a legacy \
          artifact cannot seed account-bound capability grants"
     )]
     UnauthenticatedPublisher(String),
@@ -1203,12 +1207,12 @@ pub enum InstallError {
     /// Two declarations claim the same typed part identity.
     #[error("duplicate capability-bearing part identity '{0}'")]
     DuplicatePart(String),
-    /// An approval names a different Extra than the one being installed.
-    #[error("owner approval for Extra '{subject_extra}' cannot be applied to '{extra}'")]
+    /// An approval names a different Extension than the one being installed.
+    #[error("owner approval for Extension '{subject_extra}' cannot be applied to '{extra}'")]
     ForeignGrant {
-        /// Extra being installed.
+        /// Extension being installed.
         extra: String,
-        /// Extra the stray approval belongs to.
+        /// Extension the stray approval belongs to.
         subject_extra: String,
     },
     /// Grant persistence/authority failure, including the repository invariant.
@@ -1259,7 +1263,7 @@ pub enum InstallError {
          {journal} describes the pending transaction: {detail}"
     )]
     Unrecovered {
-        /// Extra whose transaction is pending.
+        /// Extension whose transaction is pending.
         extra: String,
         /// Retained journal path.
         journal: PathBuf,
@@ -1300,6 +1304,239 @@ pub fn installed_part_states(document: &J, extra: &str) -> BTreeMap<PartKey, Par
         }
     }
     states
+}
+
+/// A change to an installed Extension's approvals: given the approvals the
+/// owner layer holds now and the installed parts' envelopes, the approvals in
+/// force from now on.
+pub type ApprovalChange<'f> = dyn Fn(
+        &TrustedGrants,
+        &[crate::capability::CapabilityEnvelope],
+    ) -> Result<TrustedGrants, InstallError>
+    + 'f;
+
+/// Everything re-resolving an installed Extension's grants needs.
+pub struct RegrantRequest<'a> {
+    /// The Extension's name.
+    pub extra: &'a str,
+    /// The live store directory of its installed tree.
+    pub store_dir: &'a Path,
+    /// The owner layer holding its install record and approvals, committed
+    /// into.
+    pub fragment: &'a dyn FragmentStore,
+    /// How the owner layer is classified; it must approve.
+    pub owner_scope: TrustedScope,
+    /// The change: given the approvals the owner layer holds now and the
+    /// installed parts' envelopes, the approvals in force from now on. Each
+    /// must be bound to the installed revision.
+    pub change: &'a ApprovalChange<'a>,
+    /// Administrator ceiling.
+    pub admin: &'a TrustedGrants,
+    /// What each runtime declares it can confine.
+    pub runtime: &'a RuntimeSupport,
+}
+
+/// The signed request envelope of each capability-bearing part of the
+/// installed Extension, rebuilt from its installed tree at `store_dir`. The
+/// tree must be exactly the bytes the install record in `document` verified
+/// (its version identity, which names their content hash); a tree replaced
+/// since is refused rather than read.
+pub fn installed_part_envelopes(
+    document: &J,
+    extra: &str,
+    store_dir: &Path,
+) -> Result<
+    (
+        Vec<crate::capability::CapabilityEnvelope>,
+        crate::update_policy::ExtensionRevision,
+    ),
+    InstallError,
+> {
+    let installed = document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+        .ok_or_else(|| InstallError::Fragment(format!("'{extra}' is not installed")))?;
+    let text = |key: &str| {
+        installed.get(key).and_then(J::as_str).ok_or_else(|| {
+            InstallError::Fragment(format!("the install record of '{extra}' has no {key}"))
+        })
+    };
+    let (identity, publisher, key) = (
+        text("version-identity")?,
+        text("publisher")?,
+        text("publisher-key")?,
+    );
+    let snapshot = crate::payload::PayloadSnapshot::capture(store_dir)
+        .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+    let captured = snapshot.extra().version_identity();
+    if captured.to_string() != identity {
+        return Err(InstallError::Derivation(format!(
+            "the installed tree of '{extra}' is {captured}, not the recorded {identity}; install it \
+             again"
+        )));
+    }
+    let envelopes = crate::part_requests::derive_part_requests(snapshot.extra())
+        .map_err(|error| InstallError::Derivation(format!("{error:#}")))?
+        .into_iter()
+        .map(|part| {
+            let subject =
+                CapabilitySubject::new(extra, part.part_type, &part.part_id, publisher, key)
+                    .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+            crate::capability::CapabilityEnvelope::new(subject, part.requests)
+                .map_err(|error| InstallError::Derivation(format!("{error:#}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let revision = crate::revision::derive(
+        snapshot.extra(),
+        &captured,
+        publisher,
+        key,
+        snapshot.files(),
+        snapshot.executables(),
+    )
+    .map_err(|error| InstallError::Derivation(format!("{error:#}")))?;
+    Ok((envelopes, revision))
+}
+
+/// Change an installed Extension's owner approvals with `request.change` and
+/// re-resolve every part's recorded state against them, in one
+/// compare-and-swap commit of the owner layer. This is how an approval given,
+/// narrowed or revoked after the install takes effect: the recorded rows are
+/// the upper bound the runtime broker projects from.
+pub fn regrant_installed(request: RegrantRequest<'_>) -> Result<Vec<ResolvedPart>, InstallError> {
+    let extra = request.extra;
+    let LoadedFragment {
+        generation,
+        fragment: mut next,
+    } = request.fragment.load()?;
+    let (envelopes, snapshot) = installed_part_envelopes(&next.document, extra, request.store_dir)?;
+    let revision = next
+        .document
+        .get("extensions")
+        .and_then(|e| e.get(extra))
+        .and_then(|e| e.get(crate::grants::INSTALLED_KEY))
+        .and_then(|installed| installed.get("revision"))
+        .and_then(J::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut installed: BTreeMap<PartKey, CapabilitySubject> = BTreeMap::new();
+    for envelope in &envelopes {
+        let subject = envelope.subject();
+        installed.insert(
+            PartKey {
+                part_type: subject.part_type(),
+                part_id: subject.part_id().to_string(),
+            },
+            subject.clone(),
+        );
+    }
+    let current = TrustedGrants::from_document(&next.document, extra, request.owner_scope)?;
+    let owner = (request.change)(&current, &envelopes)?;
+    for grant in owner.grants().values() {
+        if grant.subject().extra() != extra {
+            return Err(InstallError::ForeignGrant {
+                extra: extra.to_string(),
+                subject_extra: grant.subject().extra().to_string(),
+            });
+        }
+    }
+    let mut parts = Vec::with_capacity(envelopes.len());
+    for envelope in &envelopes {
+        parts.push(resolve_part(
+            envelope,
+            &revision,
+            &owner,
+            request.admin,
+            &RepositoryNarrowing::unrestricted(),
+            request.runtime,
+        )?);
+    }
+    // The old approvals are replaced whole: a record the new view lacks is a
+    // revocation.
+    if let Some(entry) = next
+        .document
+        .get_mut("extensions")
+        .and_then(|e| e.get_mut(extra))
+        .and_then(J::as_object_mut)
+    {
+        entry.remove(crate::grants::GRANTS_KEY);
+    }
+    let mut pruned = owner;
+    pruned.retain_installed(&installed);
+    pruned.write_into(&mut next.document, &mut next.enforced, extra);
+    write_part_states(
+        &mut next.document,
+        &mut next.enforced,
+        extra,
+        &parts,
+        &snapshot,
+    )?;
+    request.fragment.commit(generation, &next)?;
+    Ok(parts)
+}
+
+/// Key of the installed record's map from each UI plugin's `ah-plugin.json` id
+/// to its part id (the plugin's `path`).
+pub const UI_PLUGINS_KEY: &str = "ui-plugins";
+
+/// The installed Extension a plugin the plugin host runs belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiPluginLink {
+    /// The installed Extension's name.
+    pub extension: String,
+    /// The `ui_plugin` part id (its `path` in `extension.toml`).
+    pub part_id: String,
+    /// The publisher account that signed the installed revision.
+    pub publisher: String,
+    /// The installed revision.
+    pub revision: String,
+}
+
+/// Find the installed Extension whose install record names `plugin_id` (an
+/// `ah-plugin.json` id) among its UI plugins. A plugin no installed Extension
+/// names, or one that two installed Extensions both name, has no link.
+pub fn ui_plugin_link(document: &J, plugin_id: &str) -> Option<UiPluginLink> {
+    let extensions = document.get("extensions")?.as_object()?;
+    let mut found = None;
+    for (extension, entry) in extensions {
+        let Some(installed) = entry.get(crate::grants::INSTALLED_KEY) else {
+            continue;
+        };
+        let Some(part_id) = installed
+            .get(UI_PLUGINS_KEY)
+            .and_then(|plugins| plugins.get(plugin_id))
+            .and_then(J::as_str)
+        else {
+            continue;
+        };
+        let text = |key: &str| installed.get(key).and_then(J::as_str).map(str::to_string);
+        let link = UiPluginLink {
+            extension: extension.clone(),
+            part_id: part_id.to_string(),
+            publisher: text("publisher")?,
+            revision: text("revision")?,
+        };
+        if found.replace(link).is_some() {
+            return None;
+        }
+    }
+    found
+}
+
+/// Remove everything `document` records for `extra` (its install record,
+/// approvals, part states and policies) together with its pins. Returns
+/// whether there was anything to remove.
+pub fn forget_installed(document: &mut J, enforced: &mut Vec<String>, extra: &str) -> bool {
+    let removed = document
+        .get_mut("extensions")
+        .and_then(J::as_object_mut)
+        .and_then(|extensions| extensions.remove(extra))
+        .is_some();
+    let prefix = format!("extensions.{extra}.");
+    let before = enforced.len();
+    enforced.retain(|pin| !pin.starts_with(&prefix) && pin != &format!("extensions.{extra}"));
+    removed || enforced.len() != before
 }
 
 /// Every capability atom the fragment records as effective for `extra`.

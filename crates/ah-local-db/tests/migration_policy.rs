@@ -68,7 +68,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "6452c1fd694ad297e24ee7b16abe77105347e322ffe983673a201c251727af506c7ca4ead41b2a07133cbd0c9104bb65";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "077e1283d2dd67c03b1d05da640b63a056963a90898eb0970b6ccd1d494e1e0ef6fcf947790b6453287c534780b6c10e";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.
@@ -577,7 +577,29 @@ fn new_migrations_are_not_back_dated_against_the_agents_history() {
         .map(|(path, _)| path)
         .filter(|path| is_pinned_migration_file(path))
         .collect();
-    let known: BTreeSet<&str> = baseline.iter().copied().collect();
+    // What the reference released is what its tree holds, pinned or not: a
+    // migration that reached `agents` without its manifest line (as
+    // `20261204001000_llm_proxy_usage_records` did, landed before
+    // `20261205000100`) was released in its place in the sequence, and pinning
+    // it afterwards adds no back-dated file.
+    let listed = git(
+        &repository_root,
+        &["ls-tree", "-r", "--name-only", &commit, "--", "crates"],
+    )
+    .expect("run git ls-tree for the baseline's migration files");
+    assert!(
+        listed.status.success(),
+        "git ls-tree {commit}: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let baseline_tree = String::from_utf8(listed.stdout).expect("git ls-tree output is UTF-8");
+    let mut known: BTreeSet<&str> = baseline.iter().copied().collect();
+    known.extend(
+        baseline_tree
+            .lines()
+            .map(str::trim)
+            .filter(|path| is_pinned_migration_file(path)),
+    );
     let added: Vec<&str> = current.iter().copied().filter(|path| !known.contains(path)).collect();
     log.record(format!(
         "{} migration files in the baseline, {} added on top of it: {added:?}",
@@ -648,10 +670,17 @@ fn python_hook_computes_the_same_checksums_for_the_real_migration_files() {
         files.extend(sql_files_on_disk(&repository_root, root.path));
     }
     assert!(!files.is_empty());
+    // The pinned roots alone are already tens of KB of relative paths, which
+    // crosses Windows' ~32,767-character CreateProcess command-line limit
+    // when passed as plain argv (`ERROR_FILENAME_EXCED_RANGE` from
+    // `std::process::Command`). `@listfile` is the hook's argparse
+    // `fromfile_prefix_chars` escape: one path per line, read instead of argv.
+    let list_file = log.path().with_extension("filelist.txt");
+    std::fs::write(&list_file, files.join("\n")).expect("write the checksum file list");
     let output = std::process::Command::new("python3")
         .arg(&hook)
         .arg("--checksum")
-        .args(&files)
+        .arg(format!("@{}", list_file.display()))
         .current_dir(&repository_root)
         .reliable_output()
         .expect("run the migrations hook in --checksum mode (python3 must be on PATH)");

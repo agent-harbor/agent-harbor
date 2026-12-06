@@ -8,7 +8,8 @@ Quick setup guide for Agent Harbor PostgreSQL backup and recovery system.
 2. [Local Development Setup](#local-development-setup)
 3. [Production Kubernetes Setup](#production-kubernetes-setup)
 4. [Docker Compose Setup](#docker-compose-setup)
-5. [Verification](#verification)
+5. [Base Backups and WAL](#base-backups-and-wal)
+6. [Verification](#verification)
 
 ---
 
@@ -160,21 +161,39 @@ kubectl create namespace agent-harbor
 
 ### 2. Create Secrets
 
+Run steps 2 and 3 in the same shell: the backup user's password is generated
+once, stored in the Secret here and given to the database role in step 3.
+
 ```bash
+# One password for the Secret and the database role (step 3)
+BACKUP_PASSWORD="$(openssl rand -base64 32)"
+
 # PostgreSQL backup credentials
 kubectl create secret generic postgres-backup-credentials \
     --from-literal=PGHOST=postgres \
     --from-literal=PGPORT=5432 \
     --from-literal=PGDATABASE=agent_harbor \
     --from-literal=PGUSER=backup_user \
-    --from-literal=PGPASSWORD="$(openssl rand -base64 32)" \
+    --from-literal=PGPASSWORD="$BACKUP_PASSWORD" \
     -n agent-harbor
 
-# AWS S3 credentials
-kubectl create secret generic aws-credentials \
-    --from-literal=AWS_ACCESS_KEY_ID=your_access_key \
-    --from-literal=AWS_SECRET_ACCESS_KEY=your_secret_key \
-    --from-literal=AWS_S3_BUCKET=s3://agent-harbor-backups \
+# S3 credentials: one Secret per identity of step 4, each holding only that
+# identity's access key. The backup CronJobs and WAL archiving mount
+# aws-backup-writer; restores and the restore-verify CronJob mount
+# aws-restore-reader. No workload mounts both. The Secrets carry no bucket
+# URL: each workload sets AWS_S3_BUCKET to its own prefix (s3://agent-harbor-backups/dumps
+# for the dump CronJobs and the restore-verify CronJob,
+# s3://agent-harbor-backups/wal_archive for WAL archiving and WAL restore),
+# because the scripts write and read directly under that URL.
+kubectl create secret generic aws-backup-writer \
+    --from-literal=AWS_ACCESS_KEY_ID=backup_writer_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=backup_writer_secret_key \
+    --from-literal=AWS_DEFAULT_REGION=us-east-1 \
+    -n agent-harbor
+
+kubectl create secret generic aws-restore-reader \
+    --from-literal=AWS_ACCESS_KEY_ID=restore_reader_access_key \
+    --from-literal=AWS_SECRET_ACCESS_KEY=restore_reader_secret_key \
     --from-literal=AWS_DEFAULT_REGION=us-east-1 \
     -n agent-harbor
 
@@ -187,17 +206,18 @@ kubectl patch secret postgres-backup-credentials \
 ### 3. Create Backup User in PostgreSQL
 
 ```bash
-# Connect to PostgreSQL
-kubectl exec -it postgres-0 -n agent-harbor -- psql -U postgres -d agent_harbor
-
-# Create backup user
-CREATE USER backup_user WITH PASSWORD 'secure_password';
+# Create the backup user with the password stored in the Secret (step 2)
+kubectl exec -i postgres-0 -n agent-harbor -- \
+    psql -U postgres -d agent_harbor -v ON_ERROR_STOP=1 \
+    -v backup_password="$BACKUP_PASSWORD" <<'SQL'
+CREATE USER backup_user WITH PASSWORD :'backup_password';
 GRANT CONNECT ON DATABASE agent_harbor TO backup_user;
 GRANT USAGE ON SCHEMA public TO backup_user;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO backup_user;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO backup_user;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO backup_user;
-\q
+SQL
+unset BACKUP_PASSWORD
 ```
 
 ### 4. Create S3 Bucket
@@ -222,14 +242,18 @@ aws s3api put-bucket-encryption \
         }]
     }'
 
-# Set lifecycle policy (30-day retention)
+# Expire SQL dumps after 30 days, and keep an overwritten dump's earlier
+# version for the same 30 days. The rule is limited to dumps/: base
+# backups (base/) and WAL (wal_archive/) are retained by chain, never by age
+# (see "Base Backups and WAL").
 cat > /tmp/lifecycle.json <<EOF
 {
   "Rules": [{
-    "Id": "DeleteOldBackups",
+    "Id": "DeleteOldDumps",
     "Status": "Enabled",
+    "Filter": { "Prefix": "dumps/" },
     "Expiration": { "Days": 30 },
-    "NoncurrentVersionExpiration": { "NoncurrentDays": 7 }
+    "NoncurrentVersionExpiration": { "NoncurrentDays": 30 }
   }]
 }
 EOF
@@ -238,6 +262,33 @@ aws s3api put-bucket-lifecycle-configuration \
     --bucket agent-harbor-backups \
     --lifecycle-configuration file:///tmp/lifecycle.json
 ```
+
+The bucket holds every tenant's data, so it is reachable only by four
+identities, each with the least it needs:
+
+| Identity       | Used by                            | May                                                                 |
+| -------------- | ---------------------------------- | ------------------------------------------------------------------- |
+| Backup writer  | The backup CronJobs, WAL archiving | `s3:PutObject` and `s3:ListBucket` on the backup prefix             |
+| Restore reader | Restores and restore tests         | `s3:GetObject` and `s3:ListBucket` on the backup prefix             |
+| Chain pruner   | The base-backup pruning step       | `s3:DeleteObject` and `s3:ListBucket` on `base/` and `wal_archive/` |
+| Bucket admin   | A person, for exceptional deletion | Deleting objects and versions; changing the bucket's policy         |
+
+- The writer cannot delete a backup: retention of uploaded dumps is the
+  lifecycle rule above, retention of base backups and WAL is the chain
+  pruning of "Base Backups and WAL", and `pg-backup.sh --retention-days`
+  removes only local backups. A leaked writer or application credential can
+  add objects; overwriting one leaves the earlier backup as a noncurrent
+  version, which the bucket's versioning keeps. Under `dumps/` the lifecycle
+  rule keeps it for `NoncurrentDays` (30), no shorter than a dump's own
+  retention, so an overwrite cannot remove a genuine dump before its
+  retention ends.
+- Restore tests run with the restore reader, never with the writer, so a
+  passing restore test also shows the backups are readable without the
+  writer's credentials.
+- The bucket blocks public access (`aws s3api put-public-access-block` with
+  all four settings on), and its policy refuses requests that are not over
+  TLS.
+- The admin identity's credentials are not given to any workload.
 
 ### 5. Update PostgreSQL ConfigMap for WAL Archiving
 
@@ -284,6 +335,15 @@ volumes:
     configMap:
       name: postgres-wal-scripts
       defaultMode: 0755
+
+# Add to the postgres container: WAL goes under wal_archive/, which the
+# chain pruner manages and the dumps/ lifecycle rule does not expire
+env:
+  - name: AWS_S3_BUCKET
+    value: s3://agent-harbor-backups/wal_archive
+envFrom:
+  - secretRef:
+      name: aws-backup-writer
 ```
 
 ### 7. Deploy Backup CronJobs
@@ -388,10 +448,10 @@ Create a cron job on the host:
 crontab -e
 
 # Add daily backup at 2 AM
-0 2 * * * cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 2 * * * cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 
 # Add weekly tenant backup on Sunday at 3 AM
-0 3 * * 0 cd /path/to/agent-harbor/fleets && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
+0 3 * * 0 cd /path/to/agent-harbor && ./scripts/pg-backup.sh --type=tenant --compression=zstd --upload --output-dir=/var/backups/postgres >> /var/log/postgres-backup.log 2>&1
 ```
 
 Or use systemd timers:
@@ -405,17 +465,22 @@ After=docker.service
 
 [Service]
 Type=oneshot
-ExecStart=/path/to/agent-harbor/fleets/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
+ExecStart=/path/to/agent-harbor/scripts/pg-backup.sh --type=full --compression=zstd --upload --output-dir=/var/backups/postgres
 User=postgres
 Environment="PGHOST=localhost"
 Environment="PGPORT=5432"
 Environment="PGDATABASE=agent_harbor"
-Environment="PGUSER=agent_harbor"
-Environment="PGPASSWORD=agent_harbor_dev"
-Environment="AWS_S3_BUCKET=s3://agent-harbor-backups"
+# PGUSER=backup_user, PGPASSWORD, AWS_S3_BUCKET and the backup writer's
+# AWS identity (AWS_PROFILE, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)
+EnvironmentFile=/etc/agent-harbor/postgres-backup.env
 StandardOutput=journal
 StandardError=journal
 EOF
+
+# The credentials file is readable by root only; systemd reads it before
+# dropping to User=. Create backup_user as step 3 of the Kubernetes setup does.
+sudo install -d -m 0755 /etc/agent-harbor
+sudo install -m 0600 -o root -g root /dev/null /etc/agent-harbor/postgres-backup.env
 
 # Create timer
 sudo tee /etc/systemd/system/postgres-backup.timer <<EOF
@@ -441,6 +506,38 @@ sudo systemctl start postgres-backup.timer
 sudo systemctl status postgres-backup.timer
 sudo systemctl list-timers
 ```
+
+---
+
+## Base Backups and WAL
+
+☐ Not built: [record](../../issues/2026-11-30-postgresql-point-in-time-recovery-has-no-physical-base-backup-to-replay-archived-wal-onto.org).
+
+Point-in-time recovery starts from a physical base backup and replays archived
+WAL up to a recovery target. A base backup is taken with
+`pg_basebackup -D - -Ft -X none` daily, and its label, start and stop LSN and
+timeline are stored beside it. WAL is kept from the start LSN of the oldest
+retained base backup; deleting a base backup releases the WAL before the next
+one, never by age alone. SQL dumps (`pg-backup.sh --type=full|tenant`) are
+exports: they restore a database as of the dump and cannot be the base for WAL
+replay. A restore test unpacks the newest base backup into an empty data
+directory with `restore_command` and `recovery_target_time` set to a time after
+the base backup, and checks a row written after it.
+
+The base backup runs as its own role, not as `backup_user`: `pg_basebackup`
+uses the replication protocol, which the dump role's `CONNECT` and `SELECT`
+grants do not open. The role is created `LOGIN REPLICATION` with no table
+grants (`CREATE ROLE basebackup_user WITH LOGIN REPLICATION PASSWORD ...`),
+`pg_hba.conf` admits it on the replication pseudo-database only
+(`host replication basebackup_user <backup job network> scram-sha-256`), and its
+password lives in its own Secret, read only by the base-backup job. The restore
+test runs the job with exactly these credentials.
+
+The bucket keeps each kind under its own prefix: SQL dumps under `dumps/`, base
+backups under `base/` and archived WAL under `wal_archive/`. The age-based expiry
+([step 4 of the Kubernetes setup](#4-create-s3-bucket)) is filtered to `dumps/`.
+Base backups and WAL are retained by chain, as above, and nothing under `base/`
+or `wal_archive/` expires by age.
 
 ---
 
@@ -555,9 +652,24 @@ kubectl exec -it postgres-0 -n agent-harbor -- \
 
 **Prometheus Metrics:**
 
-Add PostgreSQL exporter if not already present:
+Add PostgreSQL exporter if not already present. It connects as its own
+`monitoring_user`, a member of the built-in `pg_monitor` role with no other
+grants, over TLS, with the password read from a Secret:
 
 ```bash
+MONITORING_PASSWORD="$(openssl rand -base64 32)"
+kubectl exec -i postgres-0 -n agent-harbor -- \
+    psql -U postgres -d agent_harbor -v ON_ERROR_STOP=1 \
+    -v monitoring_password="$MONITORING_PASSWORD" <<'SQL'
+CREATE USER monitoring_user WITH PASSWORD :'monitoring_password';
+GRANT pg_monitor TO monitoring_user;
+SQL
+kubectl create secret generic postgres-exporter-credentials \
+    --from-literal=DATA_SOURCE_USER=monitoring_user \
+    --from-literal=DATA_SOURCE_PASS="$MONITORING_PASSWORD" \
+    -n agent-harbor
+unset MONITORING_PASSWORD
+
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Service
@@ -590,12 +702,15 @@ spec:
     spec:
       containers:
       - name: postgres-exporter
-        image: prometheuscommunity/postgres-exporter:latest
+        image: prometheuscommunity/postgres-exporter:v0.20.1
         ports:
         - containerPort: 9187
         env:
-        - name: DATA_SOURCE_NAME
-          value: "postgresql://agent_harbor:password@postgres:5432/agent_harbor?sslmode=disable"
+        - name: DATA_SOURCE_URI
+          value: "postgres:5432/agent_harbor?sslmode=require"
+        envFrom:
+        - secretRef:
+            name: postgres-exporter-credentials
 EOF
 ```
 
@@ -604,7 +719,9 @@ EOF
 - `pg_stat_archiver_archived_count` - Number of WAL files archived
 - `pg_stat_archiver_failed_count` - Number of failed archive attempts
 - `pg_stat_archiver_last_archived_age` - Time since last successful archive
-- Backup job completion (via Kubernetes events)
+- `kube_cronjob_status_last_successful_time` (kube-state-metrics) - When each
+  backup CronJob last completed. A backup Job completes only after the dump is
+  written and uploaded, since `pg-backup.sh` exits non-zero on an upload failure.
 - S3 bucket size and object count
 
 ### Set Up Alerts
@@ -637,14 +754,25 @@ EOF
 
 **Alert: No Recent Backup**
 
+The freshness signal is kube-state-metrics' record of the full-backup CronJob's
+last successful run. A CronJob that has never succeeded has no such series, so a
+second rule fires on its absence.
+
 ```yaml
 - alert: PostgreSQLNoRecentBackup
-  expr: time() - pg_last_backup_timestamp > 86400 * 2
+  expr: time() - kube_cronjob_status_last_successful_time{namespace="agent-harbor", cronjob="postgres-backup-full"} > 86400 * 2
   labels:
     severity: warning
   annotations:
     summary: 'No PostgreSQL backup in 48 hours'
     description: 'Last backup was {{ $value | humanizeDuration }} ago'
+- alert: PostgreSQLBackupNeverSucceeded
+  expr: absent(kube_cronjob_status_last_successful_time{namespace="agent-harbor", cronjob="postgres-backup-full"})
+  for: 2d
+  labels:
+    severity: warning
+  annotations:
+    summary: 'The PostgreSQL full-backup CronJob has no successful run on record'
 ```
 
 ---

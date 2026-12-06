@@ -151,6 +151,14 @@ impl ResolvedPriority {
 /// one hop.
 pub const LAUNCH_SESSION_REGISTERED_ENV: &str = "AH_LAUNCH_SESSION_REGISTERED";
 
+/// The session whose row the recording launcher that re-exec'd this process
+/// registered for it ([`LAUNCH_SESSION_REGISTERED_ENV`]), while this process
+/// still has the variable (it is scrubbed before the agent starts).
+#[must_use]
+pub fn launch_registered_session_id() -> Option<String> {
+    non_empty_env(LAUNCH_SESSION_REGISTERED_ENV)
+}
+
 /// The task-manager socket a recorder exports to the command it records, next
 /// to [`SESSION_ID_ENV`] (`ah_tui::record`, whenever the recorder reports to a
 /// task manager).
@@ -333,6 +341,21 @@ pub struct AdoptedRowLocation {
 }
 
 impl AdoptedRowLocation {
+    /// The row a recorded foreground launch registered, for the stop-signal
+    /// handling it installed before the registration to settle
+    /// (`crate::agent::launch_wait::PendingStopSignals::watch`) until its
+    /// recorder handles stop signals itself (G5).
+    pub(crate) fn of_registered_row(
+        sessions: &crate::run_sessions::RunSessions,
+        session_id: &str,
+    ) -> Self {
+        Self {
+            session_id: session_id.to_string(),
+            database_path: sessions.database_path().to_path_buf(),
+            stop_signals: None,
+        }
+    }
+
     /// The row of `session_id` in the daemon database at `database_path`, with
     /// no stop-signal handling: what a test that settles a real row needs.
     #[cfg(all(test, unix))]

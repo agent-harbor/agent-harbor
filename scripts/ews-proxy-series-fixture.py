@@ -13,7 +13,9 @@ Run it as ``python3 -I scripts/ews-proxy-series-fixture.py <command> ...``.
 Commands:
 
 ``export``
-    Reads the five ``ah_llm_proxy_account_*`` gauges with Prometheus
+    Reads the five ``ah_llm_proxy_account_*`` gauges, and the
+    ``ah_llm_proxy_account_tokens_total`` counter the window meter's weight fit
+    reads (milestone M6c, ``crates/ah-credentials/src/meter_fit.rs``), with Prometheus
     ``/api/v1/query_range`` (HTTP GET only; nothing is written to the server)
     and stores the raw responses, one JSON file per metric in the
     ``query_range`` result format, under ``--out``. The time range is cut into
@@ -25,7 +27,9 @@ Commands:
     de-duplicated by series and timestamp; two different values for the same
     series and timestamp are an error), replaces every account name by an
     invented opaque id (``acct-001`` ...) through a private mapping file, keeps
-    only the label values ``agent``, ``window`` and ``scope``, and writes the
+    only the label values ``agent``, ``window``, ``scope``, ``direction`` (the
+    token kind of the counter) and ``plan`` (the counter's priced plan, a
+    closed set of plan ids or ``unmapped``), and writes the
     fixture as gzip-compressed JSON lines. The mapping file holds the real
     names and must never be committed (MAS-CON2: metadata only, no credential,
     no content).
@@ -60,10 +64,25 @@ METRICS = {
     "ah_llm_proxy_account_live_sessions": "live_sessions",
     "ah_llm_proxy_account_limited": "limited",
     "ah_llm_proxy_account_healthy": "healthy",
+    # A counter of the tokens served per account and kind (M6c); its raw values
+    # are exported, and the fit takes their increases.
+    "ah_llm_proxy_account_tokens_total": "account_tokens_total",
 }
 
+# Metrics an export made before the proxy exported them does not have; such a
+# raw directory still merges, without their series.
+OPTIONAL_METRICS = ("ah_llm_proxy_account_tokens_total",)
+
 # Labels copied into the fixture. `account` is replaced by its opaque id.
-KEPT_LABELS = ("agent", "window", "scope")
+# `plan` (the token counter's, M6c) is a priced plan id such as `claude-max`
+# or `unmapped`, never an account's own name: a value outside that closed set
+# is refused (`_plan_ids`).
+KEPT_LABELS = ("agent", "window", "scope", "direction", "plan")
+# The priced plans the proxy's `plan` label takes its values from (the `plan`
+# of each `[[prior]]` row, through `ah_llm_cost::plan_priors::plan_for`).
+PRIORS_PATH = Path(__file__).resolve().parent.parent / "crates/ah-llm-cost/data/plan-capacity-priors.toml"
+# The proxy's label for an account whose tier maps to no priced plan.
+UNMAPPED_PLAN = "unmapped"
 # Labels dropped on purpose: they name the scrape target, not the account.
 DROPPED_LABELS = ("__name__", "instance", "job", "account")
 
@@ -73,6 +92,18 @@ FORMAT_VERSION = 1
 
 class FixtureError(Exception):
     """A raw export cannot be turned into a fixture without losing or leaking data."""
+
+
+def _plan_ids() -> frozenset[str]:
+    """The values a `plan` label may have: every priced plan of the priors file, and `unmapped`."""
+    import tomllib
+
+    try:
+        with open(PRIORS_PATH, "rb") as handle:
+            priors = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise FixtureError(f"cannot read the plan ids from {PRIORS_PATH}: {error}") from error
+    return frozenset(row["plan"] for row in priors.get("prior", [])) | {UNMAPPED_PLAN}
 
 
 def _query_range(base_url: str, query: str, start: int, end: int, step: int) -> list[dict]:
@@ -120,11 +151,14 @@ def export(base_url: str, out_dir: Path, start: int, end: int, step: int, chunk_
 def _load_raw(dirs: list[Path]) -> dict[str, dict[tuple, dict[int, float]]]:
     """Union of the samples of every raw export, by metric, series labels and timestamp."""
     merged: dict[str, dict[tuple, dict[int, float]]] = {}
+    plan_ids: frozenset[str] | None = None
     for metric in METRICS:
         by_series = merged.setdefault(metric, {})
         for directory in dirs:
             path = directory / f"{metric}.json"
             if not path.exists():
+                if metric in OPTIONAL_METRICS:
+                    continue
                 raise FixtureError(f"{path} is missing")
             with open(path, encoding="utf-8") as handle:
                 document = json.load(handle)
@@ -137,6 +171,14 @@ def _load_raw(dirs: list[Path]) -> dict[str, dict[tuple, dict[int, float]]]:
                     raise FixtureError(f"{path}: unknown labels {sorted(unknown)}")
                 if "account" not in labels or "agent" not in labels:
                     raise FixtureError(f"{path}: a series without account or agent label")
+                if "plan" in labels:
+                    if metric != "ah_llm_proxy_account_tokens_total":
+                        raise FixtureError(f"{path}: a plan label on a series other than the token counter")
+                    if plan_ids is None:
+                        plan_ids = _plan_ids()
+                    if labels["plan"] not in plan_ids:
+                        # Only a known plan id may pass; anything else could identify.
+                        raise FixtureError(f"{path}: a plan label that is not a priced plan id or {UNMAPPED_PLAN!r}")
                 key = (labels["account"],) + tuple(labels.get(name, "") for name in KEPT_LABELS)
                 samples = by_series.setdefault(key, {})
                 for ts, text in result["values"]:
@@ -219,23 +261,36 @@ def sanitize(dirs: list[Path], mapping_path: Path, out_path: Path, step: int) ->
             "step_seconds": step,
             "start": min(stamps),
             "end": max(stamps),
-            "source": "ah_llm_proxy_account_* gauges of the remote LLM proxy, Prometheus query_range",
-            "sanitized": "account names replaced by opaque ids; only agent, window and scope labels kept",
+            "source": "ah_llm_proxy_account_* gauges and token counter of the remote LLM proxy, Prometheus query_range",
+            "sanitized": "account names replaced by opaque ids; only agent, window, scope, direction and plan labels kept",
         }
     ]
     counts = {}
     for metric, short in METRICS.items():
         counts[short] = 0
         records = []
-        for (name, agent, window, scope), samples in merged[metric].items():
+        for (name, agent, window, scope, direction, plan), samples in merged[metric].items():
             record = {"kind": "series", "metric": short, "account": mapping[name], "agent": agent}
             if window or scope:
                 record["window"] = window
                 record["scope"] = scope
+            if direction:
+                record["direction"] = direction
+            if plan:
+                record["plan"] = plan
             record["runs"] = _runs(samples, step)
             counts[short] += len(samples)
             records.append(record)
-        records.sort(key=lambda r: (r["account"], r["agent"], r.get("window", ""), r.get("scope", "")))
+        records.sort(
+            key=lambda r: (
+                r["account"],
+                r["agent"],
+                r.get("window", ""),
+                r.get("scope", ""),
+                r.get("direction", ""),
+                r.get("plan", ""),
+            )
+        )
         lines.extend(records)
     payload = "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines).encode()
     out_path.parent.mkdir(parents=True, exist_ok=True)

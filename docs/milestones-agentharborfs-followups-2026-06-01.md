@@ -46,7 +46,7 @@ for it" before `umount(workspace)`. Without this, future fd-caching work
   workspace, creates a passthrough file, calls close_session, verifies
   the branch is gone and the file's upper node was evicted, verifies
   the call is idempotent.
-- Existing bench-nim full matrix still passes 11/11. The status table on
+- Every cell of the existing bench-nim full matrix still passes. The status table on
   re-run shows the same OK results.
 
 **Commits:** `a2c672dbd`
@@ -101,7 +101,8 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 2 — `MetadataOnlyFd` + cached passthrough fds
 
-**Status:** DONE
+**Status:** OPEN (the single-open criterion and test (d) are not met:
+`issues/2026-11-30-agentharborfs-caches-its-metadata-fd-by-a-second-open-of-the-path-so-a-rename-between-the-opens-binds-it-to-another-file.org`)
 
 **Goal.** Daemon caches a `MetadataOnlyFd` on workspace-passthrough File
 nodes so `lstat`/`stat`/`fstat` answer from the cached fd via `fstat(2)`
@@ -118,10 +119,13 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
   carries the "never add `read`/`write`/`lseek`/`pread`/`pwrite`/
   `readv`/`writev`/`sendfile`" invariant.
 - `fd_open` create branch (interpose + HostFs backstore) opens the
-  workspace file twice: one fd shipped to the caller via SCM_RIGHTS,
-  one `MetadataOnlyFd` retained on the upper VFS node. (`dup(2)` on the
-  shipped fd works too — same OFD, shared offset; daemon must not
-  `lseek` it. See memory note on shared offset.)
+  workspace file once: that fd is shipped to the caller via SCM_RIGHTS,
+  and the `MetadataOnlyFd` retained on the upper VFS node is `dup(2)` of
+  it (same OFD, shared offset; the daemon never `lseek`s it). Both
+  therefore name the same inode. A second open by path is not used: a
+  rename or replace of the path between two opens would cache a
+  different file, and the daemon's `fstat`, `fchmod` and `futimens`
+  would then report or change that file for the rest of the session.
 - `lstat`/`stat` for nodes with a cached `MetadataOnlyFd` answer from
   the cached fd. Existing `overlay_workspace_size_if_passthrough` (from
   commit `7e94b3a4a`) becomes a no-op for these nodes — kept as the
@@ -132,8 +136,11 @@ into_raw_for_scm_rights(self) -> RawFd` is the only exit; doc-comment
   verifies: (a) cached fd answers stat correctly after the app writes
   via the SCM_RIGHTS'd fd, (b) daemon's fd doesn't shift the shared
   offset, (c) close-session evicts the fd and frees the inode (umount
-  succeeds).
-- Bench-nim full matrix still passes 11/11.
+  succeeds), (d) a file renamed away and replaced at the same path right
+  after the create leaves the cached fd's `(st_dev, st_ino)` equal to the
+  shipped fd's, and a `chmod` through the daemon changes the shipped
+  file, not the replacement.
+- Every cell of the bench-nim full matrix still passes.
 
 **Commits:** `5f4d44eb5`
 
@@ -187,10 +194,10 @@ the FUSE backend. Interpose mode stays metadata-only by design.
   reports 0/0; snapshot with one fresh 1KB file reports 1024/1024; a
   second snapshot taken without changes reports 0 used + 1024
   referenced (everything shared with parent).
-- Bench-nim full matrix still passes 11/11. `disk=` column for
+- Every cell of the bench-nim full matrix still passes. `disk=` column for
   `sandbox-agentharborfs-fuse / snap=taken` now shows non-`--` values.
 
-**Commits:** _populated after commit_
+**Commits:** `12ecb5c44`
 
 **Review summary (2026-06-02).** Acceptance criteria walk-through:
 
@@ -221,7 +228,8 @@ Status: PASS — proceeding to commit.
 
 ## Milestone 4 — Btrfs per-snapshot byte counter
 
-**Status:** DONE
+**Status:** OPEN (the full-matrix criterion was not run after this change;
+the other criteria are met)
 
 **Goal.** Replace the btrfs provider's default `snapshot_usage`
 (unknown + note) with `btrfs qgroup show -e` output. Requires
@@ -237,10 +245,10 @@ Status: PASS — proceeding to commit.
   qgroups on the test subvolume.
 - New unit test that parses a captured `qgroup show -e` output and
   asserts the numbers.
-- Bench-nim full matrix still passes 11/11. `disk=` column for
+- Every cell of the bench-nim full matrix still passes. `disk=` column for
   `sandbox-btrfs / snap=taken` now shows non-`--` values.
 
-**Commits:** _populated after commit_
+**Commits:** `b2ac6fab2`
 
 **Review summary (2026-06-02).** Acceptance criteria walk-through:
 
@@ -276,7 +284,7 @@ snapshots-daemon` (interactive sudo for fs-bootstrap) will
   surface the non-`None` btrfs `phase_snap_usage` values that
   Milestone 5's renderer column will display.
 
-Status: PASS — proceeding to commit.
+Status: PASS for every criterion but the full matrix, which is still to run.
 
 ## Milestone 5 — Bench renderer column for `phase_snap_usage.used`
 
@@ -299,7 +307,7 @@ exposes them.
 - HTML report (`bench-nim-bootstrap.html`) also surfaces the new
   data.
 - Existing bench-nim output formatting tests (if any) updated.
-- Bench-nim full matrix still passes 11/11.
+- Every cell of the bench-nim full matrix still passes.
 
 **Implementation notes.**
 
@@ -326,4 +334,4 @@ exposes them.
   `python3 -c` smoke test; no pre-existing pytest harness in
   `bench/` to extend.
 
-**Commits:** _pending review_
+**Commits:** `9e4229874`

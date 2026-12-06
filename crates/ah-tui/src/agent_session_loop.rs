@@ -179,6 +179,7 @@ fn apply_agent_grid_resizes(
         match update {
             FollowerUpdate::AgentGridResize(resize) => sequencer.push(resize),
             FollowerUpdate::MomentIndex(index) => indexes.push(*index),
+            FollowerUpdate::Intent(intent) => session.apply_viewer_intent(intent),
         }
     }
     for (cols, rows) in sequencer.due() {
@@ -282,6 +283,9 @@ fn build_viewer_session(
     // SVSB-AREQ1, SVSB-AREQ5).
     session.set_status_row_agent(status_row_facts.agent_software);
     session.set_fs_snapshot_mode(status_row_facts.fs_snapshot_mode);
+    // A built-in indicator the agent already shows on its own screen is
+    // hidden from the native row (SVSB-AREQ16, ACM-AREQ2).
+    session.set_agent_screen_facts(status_row_facts.agent_screen_facts);
     // For structured-only ACP sessions (no native view), name the bridged ACP
     // agent in the passive footer label (e.g. " Codex (ACP) "). A no-op for
     // record/replay sessions (`None`), which draw the switch affordance instead.
@@ -1537,6 +1541,10 @@ fn run_agent_activity_loop_sync(
                         );
                         needs_redraw = true;
                     }
+                    Ok(crate::follower_updates::FollowerUpdate::Intent(intent)) => {
+                        session.apply_viewer_intent(intent);
+                        needs_redraw = true;
+                    }
                     Ok(crate::follower_updates::FollowerUpdate::MomentIndex(index)) => {
                         install_rpc_moment_index(
                             &mut session,
@@ -1579,6 +1587,11 @@ fn run_agent_activity_loop_sync(
                 // present its final terminal frame, then close it on a later tick
                 // when its child exits. No-op when no editor pane is open.
                 if session.pump_and_reap_editors() {
+                    needs_redraw = true;
+                }
+                // A link confirmation left unanswered for 60 s is cancelled
+                // (M9i, `specs/Intents.md` § Deciding, "Asking").
+                if session.tick_link_confirmation() {
                     needs_redraw = true;
                 }
             }

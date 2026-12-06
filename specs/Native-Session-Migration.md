@@ -201,7 +201,8 @@ Before a JSONL-based parser starts, the input is sniffed. A SQLite header
 the command fail before parsing begins. The error says what the file is and,
 for AntiGravity, names the transcript that R1 resolves it to. Formats whose
 native store really is SQLite (OpenCode, Goose's `sessions.db`, Cursor's
-`store.db` and the Cursor IDE's `state.vscdb`) are exempt, as are the
+`store.db` and the Cursor IDE's `state.vscdb`, and ZCode's
+`.zcode/cli/db/db.sqlite`) are exempt, as are the
 formats read whole rather than line by line (a VS Code Copilot Chat session,
 flat or replayed from its log, a Windsurf Cascade's sealed `.pb`, and Zed's
 `threads.db`, legacy LMDB `data.mdb` and `*.zed.json` text threads).
@@ -618,8 +619,10 @@ held by a running agent. For AntiGravity, that means an `agy` process whose
 arguments name the conversation, or a held `presence/<id>.lock`. If it is, the
 output says the copy is a fork of a live conversation, that history added to
 the source afterwards will not reach the copy, and that the source should be
-stopped before the copy is used for anything but reading. A source agent is
-never stopped automatically.
+stopped before the copy is used for anything but reading. When the copy has
+recurring schedules to re-arm (R7), it also says that they still run under the
+source, so a resume with the re-arm prompt before the source stops runs each of
+them twice. A source agent is never stopped automatically.
 
 ### R7 — Carry live state over, or report what was dropped (T8)
 

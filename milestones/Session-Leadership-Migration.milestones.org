@@ -124,6 +124,35 @@
       status: passing
       file: crates/ah-rest-server/tests/switch_os_placement.rs
 
+** M4: Execution-epoch fence at the switch
+   :PROPERTIES:
+   :status: planned
+   :complexity: medium
+   :depends_on: M1
+   :END:
+
+   The switch must leave one leader even when the source crashes or is
+   partitioned after the server confirms (spec § Migration Flow, steps 3 and
+   6; =Task-Resource-Management.md= §8.2-§8.6). Today =SwitchOsOrchestrator=
+   (=crates/ah-rest-server/src/switch_os.rs=) relies on the source agent
+   exiting and retires the source lease next to provisioning the target; it
+   bumps no execution epoch.
+
+*** Deliverables
+    - [ ] The server's switch confirmation bumps the session's execution epoch
+      and marks the source lease desired-terminated in the same transaction.
+    - [ ] Every AH sink the source writes to (recording append, branch
+      snapshot, result publication, notification registration) rejects an
+      effect carrying the superseded epoch.
+    - [ ] The target launches under the bumped epoch from the fenced snapshot;
+      the source substrate is torn down and confirmed gone through the
+      operations ledger.
+
+*** Verification
+    - test_name: switch_os_fences_a_source_that_keeps_running_after_confirmation
+      description: the source agent is held alive (no exit) after the server confirms the switch; its recording appends and a snapshot publication under the old epoch are refused while the target's are accepted. Control: a source that exits at confirmation leaves the same target state.
+      status: pending
+
 * Reachability (wiring) — findings
 
   M0-M3 were all marked =completed= with their verification tests =passing= while

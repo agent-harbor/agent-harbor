@@ -69,9 +69,22 @@ use chrono::{DateTime, Utc};
 
 use crate::account_limits::AccountLimitSink;
 
-/// A capture session counts toward its account's live load while it was
-/// used within this long (`concurrent_sessions` of the scored selection).
-pub const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
+/// A capture session counts toward its account's live load (the
+/// per-account cap and `concurrent_sessions` of the scored selection) until
+/// this long after its last answered inference request (MAS-AREQ10: "a
+/// session truly idle after 3 hours of no inference").
+pub const LIVE_INFERENCE_WINDOW: Duration = Duration::from_secs(3 * 60 * 60);
+
+/// A capture session that has made no inference request yet counts toward
+/// its account's live load for this long after it was issued (MAS-AREQ10's
+/// proposed grace).
+pub const LIVE_GRACE_WITHOUT_INFERENCE: Duration = Duration::from_secs(30 * 60);
+
+/// A reopening of an AH session continues its capture session (no new
+/// binding) when that session is open and was used within this long
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` step 3); unchanged by
+/// MAS-AREQ10, whatever the session's inference age.
+pub const CONTINUING_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
 
 /// How long an account that hit a limit without a reset time, or answered
 /// an account-level `403` (suspended, out of credit), is held back from
@@ -825,7 +838,7 @@ pub struct OrderInputs<'a> {
     pub session_affinity: Option<&'a str>,
     /// The AH session still has a live capture session on the
     /// [`Self::session_affinity`] account (used within
-    /// [`LIVE_SESSION_WINDOW`]): the opening continues a session already
+    /// [`CONTINUING_SESSION_WINDOW`]): the opening continues a session already
     /// live there (a relay that reopens it, crash restore, `switch-os`), so it
     /// is no new binding and is never refused by the account's concurrency
     /// bound or its gate. `false` makes the affinity a new binding like any
@@ -911,6 +924,12 @@ pub struct AdmittedOrder {
     /// hard exclusions to, by account name (the library's
     /// [`ah_credentials::AdmittedSelection::bounds`]); empty without the stage.
     pub bounds: Vec<(String, u32)>,
+    /// The gate's decision on every account it tested for this opening (the
+    /// library's [`ah_credentials::AdmittedSelection::evaluations`] of the
+    /// first pass, on the opening's snapshot), for the proxy host's store of
+    /// each account's latest admission (`ah_credentials::account_admissions`,
+    /// `MAS-AREQ9` Observation). It decides nothing.
+    pub evaluations: Vec<ah_credentials::AccountEvaluation>,
 }
 
 /// What `rank_candidates` collects beside the order.
@@ -923,6 +942,7 @@ struct RankNotes {
     gate_states: Vec<(String, Option<GateStateRow>)>,
     reset_order: ResetOrderFacts,
     bounds: Vec<(String, u32)>,
+    evaluations: Vec<ah_credentials::AccountEvaluation>,
 }
 
 // --- The reset-order outcome of a binding (OBS-AREQ17 § 4.9 item 1, EWS11). ---
@@ -1086,6 +1106,56 @@ impl AdmissionCause {
             Self::MaxConcurrent
         } else {
             Self::Other
+        }
+    }
+}
+
+/// The window that gated the account an opening's decision is about
+/// (`ah_llm_proxy_admission_decisions_total{window}`, `MAS-AREQ9`
+/// Observation: admissions and refusals by gating window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AdmissionWindow {
+    /// The 5-hour gate decided the account.
+    FiveHour,
+    /// The weekly gate decided the account.
+    Weekly,
+    /// The decision is about no one account's gate: an opening refused with
+    /// no account (`denied`), the wait of an opening whose every account is
+    /// at its bound (`deferred` with `max_concurrent`), or a load-fallback
+    /// binding the admission stage did not rank.
+    None,
+}
+
+impl AdmissionWindow {
+    /// Every window, in exposition order: the closed label set.
+    pub const ALL: [Self; 3] = [Self::FiveHour, Self::Weekly, Self::None];
+
+    /// The `window` label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveHour => "five_hour",
+            Self::Weekly => "weekly",
+            Self::None => "none",
+        }
+    }
+
+    /// The label of a gate decision on `window`, or of no gate decision.
+    pub fn of(window: Option<ah_credentials::admission::GatingWindow>) -> Self {
+        match window {
+            Some(ah_credentials::admission::GatingWindow::FiveHour) => Self::FiveHour,
+            Some(ah_credentials::admission::GatingWindow::Weekly) => Self::Weekly,
+            None => Self::None,
+        }
+    }
+
+    /// The window of a deferred opening, from its wait's cause
+    /// ([`AdmissionCause::of_deferral`]): the gate that denied the account the
+    /// eta belongs to, none for the concurrency-cap wait.
+    pub fn of_deferral(cause: &str) -> Self {
+        match AdmissionCause::of_deferral(cause) {
+            AdmissionCause::FiveHour => Self::FiveHour,
+            AdmissionCause::Weekly => Self::Weekly,
+            _ => Self::None,
         }
     }
 }
@@ -1423,6 +1493,15 @@ impl BindingDecision {
         }
     }
 
+    /// The `window` label of the admission decision this binding records
+    /// ([`Self::admission_decision`]): the window that gated the bound
+    /// account when the admission stage ranked it (whatever the outcome,
+    /// `cap_override` included), [`AdmissionWindow::None`] for a binding the
+    /// stage did not rank (the load fallback).
+    pub fn admission_window(&self) -> AdmissionWindow {
+        AdmissionWindow::of(self.admission.map(|admission| admission.window()))
+    }
+
     /// The days-to-reset bucket of the account's **weekly** window: the metric
     /// label ([`ah_account_limits::DAYS_TO_RESET_BUCKETS`]).
     pub fn days_to_reset_bucket(&self) -> &'static str {
@@ -1593,6 +1672,7 @@ fn explain(
         gate_states: notes.gate_states,
         reset_order: notes.reset_order,
         bounds: notes.bounds,
+        evaluations: notes.evaluations,
     })
 }
 
@@ -1791,6 +1871,7 @@ fn rank_candidates(
                     bounds.extend(selection.bounds.iter().cloned());
                     notes.bounds = selection.bounds.clone();
                     notes.gate_states = selection.gate_states.clone();
+                    notes.evaluations = selection.evaluations.clone();
                 }
                 if !hints_placed {
                     place_hints(&mut order, &denied);
@@ -2060,16 +2141,36 @@ pub fn order_by_strategy(
 /// each candidate account).
 pub type LiveBindings = HashMap<(AgentSoftware, String), u32>;
 
+/// Whether a capture session is live load at `now` (MAS-AREQ10): its last
+/// answered inference is less than [`LIVE_INFERENCE_WINDOW`] old, or, with
+/// none yet, it was issued less than [`LIVE_GRACE_WITHOUT_INFERENCE`] ago.
+/// The grace is only for a session without inference: one whose inference is
+/// older than the window is idle however recently it was issued.
+pub fn is_live_load(
+    last_inference_at: Option<DateTime<Utc>>,
+    issued_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    let within = |since: DateTime<Utc>, window: Duration| {
+        now.signed_duration_since(since)
+            < chrono::Duration::from_std(window).unwrap_or(chrono::Duration::MAX)
+    };
+    match last_inference_at {
+        Some(at) => within(at, LIVE_INFERENCE_WINDOW),
+        None => within(issued_at, LIVE_GRACE_WITHOUT_INFERENCE),
+    }
+}
+
 /// The live load of a capture session table: how many sessions bound to
-/// each account were used within [`LIVE_SESSION_WINDOW`] of `now`.
+/// each account are live load at `now` ([`is_live_load`]), from each bound
+/// session's (account, last inference, issue time).
 pub fn live_counts<'a>(
-    bound: impl IntoIterator<Item = (&'a str, DateTime<Utc>)>,
+    bound: impl IntoIterator<Item = (&'a str, Option<DateTime<Utc>>, DateTime<Utc>)>,
     now: DateTime<Utc>,
 ) -> LiveSessionCounts {
-    let window = chrono::Duration::from_std(LIVE_SESSION_WINDOW).unwrap_or(chrono::Duration::MAX);
     let mut counts = LiveSessionCounts::new();
-    for (account, last_used) in bound {
-        if now.signed_duration_since(last_used) < window {
+    for (account, last_inference_at, issued_at) in bound {
+        if is_live_load(last_inference_at, issued_at, now) {
             *counts.entry(account.to_string()).or_insert(0) += 1;
         }
     }
@@ -2495,9 +2596,19 @@ mod tests {
             SelectionSettings::default()
         );
 
+        // MAS-AREQ10: by the last inference within 3 hours; with none, by
+        // the issue time within the 30-minute grace.
         let t = |minutes: i64| now() - chrono::Duration::minutes(minutes);
+        let long_ago = t(10 * 60);
         let counts = live_counts(
-            [("a", t(1)), ("a", t(29)), ("a", t(31)), ("b", t(0))],
+            [
+                ("a", Some(t(1)), long_ago),
+                ("a", Some(t(179)), long_ago),
+                ("a", Some(t(180)), long_ago),
+                ("a", Some(t(181)), t(1)),
+                ("b", None, t(29)),
+                ("b", None, t(30)),
+            ],
             now(),
         );
         assert_eq!(counts.get("a"), Some(&2));

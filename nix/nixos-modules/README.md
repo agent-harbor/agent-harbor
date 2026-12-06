@@ -19,6 +19,43 @@ Production-ready PostgreSQL database with connection pooling, backups, and monit
 - SSL/TLS configuration for secure connections
 - Comprehensive backup retention policies
 
+### `ah-hub-database`, `ah-hub-etcd`, `ah-hub-database-router` - the hub's HA PostgreSQL pair
+
+The hub's highly available database (specs/Durable-Execution-State-and-HA.md
+§ 10, FHA-M6): PostgreSQL 17 under Patroni with etcd, synchronous replication
+that degrades to asynchronous while the standby is away, TLS with
+`verify-full` and a `hostssl`-only `pg_hba`, pgBackRest with an encrypted
+off-host repository and continuous WAL archiving, a monthly restore drill,
+volume options with a separate-and-encrypted check, and Prometheus alert
+rules (`monitoring.rulesFile`). `ah-hub-etcd` is the etcd member that the
+database hosts and a witness run. `ah-hub-database-router` is the HAProxy
+on a hub replica host that follows Patroni's `GET /primary`. The fleet hub
+turns it on with `database.backend = "postgresql-cluster"`. Point-in-time
+restores bootstrap a new cluster behind a restore-barrier hook. Topology,
+certificates, secrets and the restore procedure:
+[docs/PostgreSQL-Deployment.md § High availability](../../docs/PostgreSQL-Deployment.md#high-availability-the-nixos-database-pair).
+
+```nix
+services.agent-harbor.hub-database = {
+  enable = true;
+  name = "db-a";
+  members = { db-a.address = "10.0.0.11"; db-b.address = "10.0.0.12"; };
+  hub.clientNetworks = [ "10.0.1.21/32" "10.0.1.22/32" ];
+  hub.passwordFile = "/run/secrets/hub-db/hub-password";
+  secrets = { replicationPasswordFile = ...; rewindPasswordFile = ...; restApiPasswordFile = ...; };
+  tls = { caFile = ...; certFile = ...; keyFile = ...; };   # names the node and the router's serviceName
+  etcd = { endpoints = [ "10.0.0.11:2379" "10.0.0.12:2379" "10.0.0.13:2379" ]; tls = { ... }; };
+  backup = {
+    repository = { type = "s3"; path = "/hub"; s3-bucket = "..."; s3-endpoint = "..."; s3-region = "..."; };
+    environmentFile = "/run/secrets/hub-db/pgbackrest.env";   # PGBACKREST_REPO1_S3_KEY=...
+    cipherPassFile = "/run/secrets/hub-db/repo-cipher-pass";
+  };
+};
+```
+
+Tests: `just test-nixos-hub-pg-failover`, `just test-nixos-hub-pg-backup-restore`,
+`just test-hub-database-modules-nix`.
+
 ### `ah-access-point` - Access Point Service
 
 Production-ready systemd service for the Agent Harbor REST API server with multi-tenant support.
@@ -361,9 +398,14 @@ Create a secrets file at `/etc/secrets/agent-harbor.env` (encrypted with sops):
 ```bash
 AH_JWT_SECRET=your-secret-key-here
 AH_API_KEY=your-api-key-here
-# Optional: Override database URL with credentials
-AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 ```
+
+The secrets file does not name the database: the server reads it from
+`settings.databaseUrl` alone, and that value is also what decides the
+default `deploymentMode`. The generated configuration lives in the
+world-readable Nix store, so `settings.databaseUrl` carries no password:
+connect over the Unix socket with peer authentication, as the example
+above does.
 
 ## Configuration Options
 
@@ -396,6 +438,17 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 | `pgbouncer.defaultPoolSize` | int  | 20            | Connections per database                  |
 | `pgbouncer.reservePoolSize` | int  | 5             | Reserved connections                      |
 
+Each hop to the database is protected on its own. PgBouncer reaches
+PostgreSQL over the local Unix socket. A client reaches PgBouncer over its
+Unix socket or loopback, which `pgbouncer.listenAddress` (default
+`127.0.0.1`) gives. A non-loopback `pgbouncer.listenAddress` requires client
+TLS on the pool's own listener: a certificate and key for PgBouncer,
+`client_tls_sslmode = require` or stricter, and `hostssl` rules with
+`scram-sha-256` for the admitted networks in the pool's HBA file. The module
+refuses a non-loopback listener without them; PostgreSQL's
+`database.enableSSL` does not satisfy this, because it protects only
+PostgreSQL's own listener. Remote clients connect with `sslmode=verify-full`.
+
 #### Backup Options
 
 | Option                         | Type   | Default                 | Description                    |
@@ -408,6 +461,15 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 | `backup.schedule.differential` | string | "Mon-Sat 02:00"         | Differential backup schedule   |
 | `backup.schedule.incremental`  | string | "_-_-\* 02,08,14,20:00" | Incremental backup schedule    |
 
+With `backup.encryption.enable` (the default), the repository is
+encrypted with the passphrase in `backup.encryption.passphraseFile`.
+Every pgBackRest process that reads or writes the repository receives
+it: the stanza, full, differential and incremental units, and the
+`archive-push` that PostgreSQL's `archive_command` runs inside
+`postgresql.service`, so archived WAL is encrypted like the backups and
+point-in-time recovery reaches past the last backup. A restore needs
+the same passphrase; keep a copy outside the host.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description              |
@@ -415,6 +477,44 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 | `monitoring.enable`        | bool   | false       | Enable postgres_exporter |
 | `monitoring.port`          | port   | 9187        | Metrics endpoint port    |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address   |
+
+postgres_exporter reads the database over the local Unix socket, never
+over TCP to another host.
+
+#### Streaming Replication
+
+With `replication.enable`, this instance is a streaming-replication primary
+for the hosts in `replication.replicas`.
+
+Replication carries the WAL of every tenant, so it runs only over TLS.
+`replication.enable` requires `database.enableSSL`. The `pg_hba.conf` rule
+for each replica is `hostssl replication <replicationUser> <address>
+scram-sha-256`, and no `host` rule admits the `replication` pseudo-database.
+`<address>` is the replica's `host` in `pg_hba.conf` form: an IPv4 address
+with `/32`, an IPv6 address with `/128`, a CIDR as written, and a host name as
+written, with no mask.
+A replica connects with `sslmode=verify-full` against the CA that signed
+`database.sslCert`, so it refuses a primary it cannot authenticate.
+
+The replication role's password comes from `replication.passwordFile`, which
+`replication.enable` requires. The setup unit fails when the file is missing,
+unreadable or empty. It runs every statement with `psql -X -v ON_ERROR_STOP=1`
+and passes the password as a psql variable (`ALTER ROLE ... PASSWORD :'pw'`),
+never spliced into the SQL text. It reports success only after an
+authenticated replication connection as the replication user
+(`IDENTIFY_SYSTEM` over `replication=database`) succeeds.
+
+Each listed replica has one physical replication slot, named after it, so a
+replica's `name` is a valid slot name: lowercase letters, digits and
+underscores, at most 63 characters (`replica_01`). Evaluation fails, naming
+the replica, when it is not. The
+list is the set of slots the module owns: the setup unit creates the slot of
+every listed replica, records the names it created, and drops each recorded
+slot whose replica has left the list. It never drops a slot it did not create.
+A slot retains at most `replication.maxSlotWalKeepSize` of WAL
+(`max_slot_wal_keep_size`, finite by default): a replica that falls further
+behind loses its slot and is re-seeded, instead of filling the primary's
+disk. The lag alerts fire well before that limit.
 
 ### `services.agent-harbor.access-point`
 
@@ -435,11 +535,19 @@ AH_DATABASE_URL=postgresql://user:pass@host:port/dbname
 
 | Option                                        | Type   | Default | Description                 |
 | --------------------------------------------- | ------ | ------- | --------------------------- |
-| `settings.execution.allowedWorkspacePrefixes` | list   | []      | Allowed workspace paths     |
+| `settings.execution.allowedWorkspacePrefixes` | list   | []      | Allowed workspace paths (1) |
 | `settings.execution.defaultAgent`             | string | null    | Default agent name          |
 | `settings.execution.defaultModel`             | string | null    | Default model name          |
 | `settings.execution.sandboxEnabled`           | bool   | true    | Enable sandbox execution    |
 | `settings.execution.fsSnapshotsEnabled`       | bool   | true    | Enable filesystem snapshots |
+
+(1) A service-wide bound on where the server may create or open a
+workspace, against accidental damage to the host. It names no tenant,
+so it does not separate one tenant's workspaces from another's: every
+tenant may name any path under any prefix. Tenants that must not reach
+each other's workspaces run on their own executors, and the server
+never opens its own filesystem for them
+([Hosted-Tenant-Isolation.md](../../specs/Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
 ### ACP Gateway Settings
 
@@ -596,6 +704,13 @@ services.agent-harbor.access-point = {
 | `securityHeaders.xContentTypeOptions` | bool   | true     | Enable X-Content-Type-Options |
 | `securityHeaders.xXssProtection`      | bool   | true     | Enable X-XSS-Protection       |
 
+The load balancer sets no `Content-Security-Policy` on a proxied response, and
+no `X-Content-Security-Policy`, which current browsers do not enforce. The hub sets each
+route's policy itself (`crates/ah-rest-server/src/webui_assets.rs`, the badge,
+feedback and handoff-view handlers), and a browser enforces every policy a
+response carries, so a second one at the proxy would block what the route's
+own policy allows, such as the WebUI's inline hydration script.
+
 #### Monitoring Options
 
 | Option                     | Type   | Default     | Description                      |
@@ -603,6 +718,32 @@ services.agent-harbor.access-point = {
 | `monitoring.enable`        | bool   | true        | Enable nginx-prometheus-exporter |
 | `monitoring.port`          | port   | 9113        | Metrics endpoint port            |
 | `monitoring.listenAddress` | string | "127.0.0.1" | Metrics listen address           |
+
+### `services.agent-harbor.observability`
+
+The observability stack (Prometheus, Alertmanager, Grafana, Loki, Promtail and
+Tempo) holds every tenant's metrics, logs and traces, and Loki, Tempo,
+Prometheus and Alertmanager have no authentication of their own. So every
+listener the module starts binds `127.0.0.1` unless the operator sets that
+component's listen address: Prometheus, Alertmanager, Grafana, Loki's HTTP and
+gRPC ports, Promtail, and Tempo's HTTP port and each trace receiver it enables.
+The firewall is not the boundary. A component bound to another address is
+exposed on purpose, and its operator puts authentication and TLS in front of
+it. The stack is the operator's: no tenant is given access to Grafana or to
+a store behind it, because a tenant filter in a dashboard query is
+presentation, not access control, and whoever can query a datasource reads
+every tenant's data. The module's VM test asserts that no listener of the stack is bound to a
+non-loopback address in the default configuration.
+
+The module's dashboards and alert rules read the hub's request families,
+`ah_hub_http_requests_total{method,route,status_class}` and
+`ah_hub_http_request_duration_seconds` (`crates/ah-rest-server/src/perf.rs`).
+Every query aggregates explicitly; a legend never stands in for it. A ratio
+sums its numerator and its denominator over the same labels
+(`sum(rate(ah_hub_http_requests_total{status_class="5xx"}[5m])) / sum(rate(ah_hub_http_requests_total[5m]))`),
+so over no traffic it returns no series and its alert does not fire. A quantile
+sums its buckets by `le` before `histogram_quantile`. The VM test evaluates the
+error-rate rule over one `5xx` response in 1000 and asserts 0.001.
 
 ## Security Considerations
 

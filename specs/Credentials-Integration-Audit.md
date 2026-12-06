@@ -44,26 +44,16 @@ reconnect callback with exponential backoff.
 `IdentityProviderKind` (`Spiffe`, `Files`, `Vault`, `Exec`) — the
 on-disk discriminator the daemon branches on.
 
-### 1.3 Production dispatch (the gap)
+### 1.3 Production dispatch
 
-`crates/ah-cli/src/server/enrollment_pool.rs:1310`–`1317`:
-
-```rust
-IdentityProviderKind::Vault | IdentityProviderKind::Exec => {
-    anyhow::bail!(
-        "M14: identity-provider `{}` for enrollment '{}' is not \
-         yet implemented in the production connector.",
-        ...
-    );
-}
-```
-
-So although the `vault_provider` and `exec_provider` modules compile
-and have unit tests, **`Vault` and `Exec` are unreachable from the
-running daemon today.** `Files` works end-to-end (lines 1212–1245);
-`Spiffe` works only on the bootstrap-from-carrier path that materializes
-files first (lines 1246–1308) and bails on the SPIRE Workload API
-path (line 1256 message).
+The production connector (`ProductionConnector::connect` in
+`crates/ah-cli/src/server/enrollment_pool.rs`) dispatches every
+`IdentityProviderKind`: `Files` loads the SVID files; `Spiffe` redeems the
+bundled bootstrap JWT and then loads the files it persisted (an entry with no
+bootstrap source, which would need the SPIRE Workload API, is refused); `Vault` uses
+`ah_identity_provider::vault_provider` with the entry's `identity-vault-*`
+fields; `Exec` runs `ah_identity_provider::exec_provider` with the entry's
+`identity-exec-command`.
 
 ### 1.4 Consumers
 
@@ -260,8 +250,8 @@ What's wired today:
 - **Vault PKI** — the `vault_provider` module
   (`crates/ah-identity-provider/src/vault_provider.rs`) implements
   AppRole / Token / JWT / Kubernetes auth and `pki/issue/<role>`
-  request/response parsing with TTL-based renewal. **Not reachable
-  from the daemon** — see §1.3.
+  request/response parsing with TTL-based renewal; the production
+  connector dispatches to it (§1.3).
 - **AWS Secrets Manager** — not integrated. AWS adapter consumes
   static IAM credentials.
 - **GCP Secret Manager** — not integrated.
@@ -326,19 +316,17 @@ deployments but needs a retention policy for enterprise.
 
 ## 8. Summary of gaps (input to Phase 3)
 
-| Gap                                                     | Phase | Location                                           |
-| ------------------------------------------------------- | ----- | -------------------------------------------------- |
-| Per-cloud `CredentialChain` (only AWS today)            | A     | `crates/ah-cloud-vm/src/creds.rs`                  |
-| OIDC JWT middleware with JWKS validation                | B     | `crates/ah-rest-server/src/auth.rs`                |
-| Generic per-route RBAC engine                           | C     | absent — needs new crate or addition to existing   |
-| K8s/KubeVirt ServiceAccount + Role/RoleBinding gen      | D     | `crates/ah-cloud-vm/src/kubernetes.rs:161`         |
-| `IdentityProviderKind::Vault` dispatched to live impl   | E     | `crates/ah-cli/src/server/enrollment_pool.rs:1310` |
-| `IdentityProviderKind::Exec` dispatched to live impl    | F     | same as above                                      |
-| Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:284`            |
-| Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`                |
-| Server logs WARN when `requires_auth()` is false        | minor | `crates/ah-rest-server/src/auth.rs:103`            |
-| K8s adapter drops `danger_accept_invalid_certs(true)`   | minor | `crates/ah-cloud-vm/src/kubernetes.rs:87`          |
-| Audit-log retention / off-host shipping                 | minor | `crates/ah-local-db/src/models.rs`                 |
+| Gap                                                     | Phase | Location                                         |
+| ------------------------------------------------------- | ----- | ------------------------------------------------ |
+| Per-cloud `CredentialChain` (only AWS today)            | A     | `crates/ah-cloud-vm/src/creds.rs`                |
+| OIDC JWT middleware with JWKS validation                | B     | `crates/ah-rest-server/src/auth.rs`              |
+| Generic per-route RBAC engine                           | C     | absent — needs new crate or addition to existing |
+| K8s/KubeVirt ServiceAccount + Role/RoleBinding gen      | D     | `crates/ah-cloud-vm/src/kubernetes.rs:161`       |
+| Auth + authz events emitted into audit log from auth.rs | G     | `crates/ah-rest-server/src/auth.rs:284`          |
+| Docs reflect shipped vs planned                         | H     | `specs/Executor-Enrollment.md §3.5`              |
+| Server logs WARN when `requires_auth()` is false        | minor | `crates/ah-rest-server/src/auth.rs:103`          |
+| K8s adapter drops `danger_accept_invalid_certs(true)`   | minor | `crates/ah-cloud-vm/src/kubernetes.rs:87`        |
+| Audit-log retention / off-host shipping                 | minor | `crates/ah-local-db/src/models.rs`               |
 
 ## See also
 

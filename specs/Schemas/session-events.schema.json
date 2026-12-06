@@ -22,7 +22,7 @@
         "transport": { "type": "string", "enum": ["ssh"] },
         "seq": { "type": "integer", "minimum": 0 }
       },
-      "additionalProperties": false
+      "required": ["ts", "seq"]
     },
     "followersCatalog": {
       "allOf": [
@@ -46,11 +46,11 @@
                 "additionalProperties": false
               }
             }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "fenceStarted": {
       "allOf": [
@@ -60,11 +60,11 @@
           "properties": {
             "type": { "const": "fenceStarted" },
             "snapshotId": { "type": "string", "minLength": 1 }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "fenceResult": {
       "allOf": [
@@ -87,11 +87,11 @@
                 "additionalProperties": false
               }
             }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "hostStarted": {
       "allOf": [
@@ -101,11 +101,11 @@
           "properties": {
             "type": { "const": "hostStarted" },
             "host": { "type": "string", "minLength": 1 }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "hostLog": {
       "allOf": [
@@ -117,11 +117,11 @@
             "host": { "type": "string", "minLength": 1 },
             "stream": { "type": "string", "enum": ["stdout", "stderr"] },
             "message": { "type": "string" }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "hostExited": {
       "allOf": [
@@ -132,11 +132,11 @@
             "type": { "const": "hostExited" },
             "host": { "type": "string", "minLength": 1 },
             "code": { "type": "integer" }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "summary": {
       "allOf": [
@@ -147,11 +147,11 @@
             "type": { "const": "summary" },
             "passed": { "type": "array", "items": { "type": "string" } },
             "failed": { "type": "array", "items": { "type": "string" } }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     },
     "note": {
       "allOf": [
@@ -161,11 +161,11 @@
           "properties": {
             "type": { "const": "note" },
             "message": { "type": "string" }
-          },
-          "additionalProperties": false
+          }
         },
         { "$ref": "#/definitions/base" }
-      ]
+      ],
+      "unevaluatedProperties": false
     }
   }
 }

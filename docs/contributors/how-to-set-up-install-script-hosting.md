@@ -35,7 +35,7 @@ then `generate-install-script` bundles `--without-windows`. See
 │                         ▼                                                   │
 │   ┌─────────────────────────────────────────────────────────────────────┐   │
 │   │                    Cloudflare Pages                                 │   │
-│   │                 (install-agent-harbor-com)                            │   │
+│   │                 (agent-harbor-install)                                │   │
 │   │                         │                                           │   │
 │   │                         ▼                                           │   │
 │   │                  bundled install.sh                                 │   │
@@ -184,11 +184,15 @@ just test-install-script-windows-served --base-url https://install.agent-harbor.
 ### Test Non-Interactive Mode
 
 ```bash
-# Non-interactive (piped) mode defaults to accepting changes
-curl -fsSL https://install.agent-harbor.com | sh
+# No controlling terminal (CI, a detached job): confirmations take their default
+curl -fsSL https://install.agent-harbor.com | setsid sh
 ```
 
-This should proceed with installation (if not already installed) since piped mode defaults to "yes" for confirmations.
+Piping the script into `sh` does not by itself make it non-interactive: with a
+controlling terminal it asks on `/dev/tty`. Only with no controlling terminal
+does each confirmation take its default. A new installation proceeds; an
+installed Agent Harbor is left unchanged and the script asks for `--yes` to
+upgrade it.
 
 ### Test Help Output
 
@@ -196,9 +200,11 @@ This should proceed with installation (if not already installed) since piped mod
 curl -fsSL https://install.agent-harbor.com | sh -s -- --help
 ```
 
-## Step 4 — Set Up Automated Deployment (Optional)
+## Step 4 — Enable Automated Deployment
 
-For automatic updates when the install script changes, configure CI/CD deployment.
+`release.yml` job `generate-install-script` deploys the bundle on each release, and `nix-ci.yml`
+job `build-install-script` deploys branch previews (see § Overview). Both deploy with the token and
+the account ID below; there is no other deployment job to add.
 
 ### Create Cloudflare API Token
 
@@ -218,68 +224,6 @@ Add these secrets to your repository:
 | ----------------------- | -------------------------- |
 | `CLOUDFLARE_API_TOKEN`  | API token from above       |
 | `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
-
-### Add Workflow Job
-
-Add this job to `.github/workflows/release.yml`:
-
-```yaml
-deploy-install-script:
-  name: Deploy install script to Cloudflare Pages
-  runs-on: ubuntu-latest
-  needs: [verify-linux-packages] # Only deploy after packages are verified
-
-  steps:
-    - uses: actions/checkout@v5
-
-    - name: Prepare deployment
-      run: |
-        mkdir -p deploy
-        scripts/bundle-install-script.sh deploy-install-script
-        cp deploy-install-script/install.sh deploy/index.html
-        cat > deploy/_headers << 'EOF'
-        /*
-          Content-Type: text/plain; charset=utf-8
-          X-Content-Type-Options: nosniff
-        EOF
-
-    - name: Deploy to Cloudflare Pages
-      uses: cloudflare/pages-action@v1
-      with:
-        apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        projectName: agent-harbor-install
-        directory: deploy
-```
-
-## Alternative: Cloudflare R2 Hosting
-
-If you prefer to use R2 (consistent with package repositories), you can host
-the install script there instead of Pages.
-
-### Create R2 Bucket
-
-1. Go to **R2** > **Create bucket**
-2. Name: `agent-harbor-install`
-3. Enable public access in Settings
-4. Add custom domain: `install.agent-harbor.com`
-
-### Upload Script
-
-```bash
-# Configure rclone (if not already done)
-export CLOUDFLARE_ACCOUNT_ID="your-account-id"
-export R2_ACCESS_KEY_ID="your-access-key"
-export R2_SECRET_ACCESS_KEY="your-secret-key"
-
-# Upload with correct content-type
-scripts/bundle-install-script.sh deploy-install-script
-rclone copyto deploy-install-script/install.sh r2:install-agent-harbor-com/index.html \
-  --header-upload "Content-Type: text/plain; charset=utf-8"
-```
-
-> **Note:** R2 doesn't support `_headers` files, so you need to set headers
-> via the API or use Cloudflare Transform Rules.
 
 ## Updating the Install Script
 
@@ -356,11 +300,15 @@ If showing `text/html`, redeploy with the `_headers` file.
 
 ### Script Integrity
 
-Users piping to shell should verify:
-
-1. The URL uses HTTPS (enforced by Cloudflare)
-2. The domain is correct (`install.agent-harbor.com`)
-3. The script shows confirmation prompts before making system changes
+`curl … | sh` and `irm … | iex` run whatever `install.agent-harbor.com` serves at that moment. HTTPS
+and the domain name prove where the script came from, not what it contains: anyone who can deploy to
+the Pages project `agent-harbor-install` can replace it, and a replaced script can skip every package
+and publisher check the real one makes. Every job that holds `CLOUDFLARE_API_TOKEN` (§ Step 4)
+can therefore change the live script; treat that token as a release credential. The packages the
+script installs carry their own signatures (the signed APT, YUM and Arch repositories and the signed Windows
+MSIs, see
+[Packaging.md § Public Release Channels](../../specs/Packaging.md#public-release-channels)), which a
+user who installs from those channels directly can verify without trusting this origin.
 
 ### Alternative Installation
 

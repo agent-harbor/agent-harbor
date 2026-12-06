@@ -2,10 +2,12 @@
 
 > **Status:** areqs PMB-AREQ1..3 stated by the operator on 2026-11-23
 > (relayed from the operator-side managers with the AH-MEM-CAP brief);
-> PMB-AREQ4 relayed on 2026-11-25 with the placement brief.
+> PMB-AREQ4 relayed on 2026-11-25 with the placement brief; PMB-AREQ5
+> relayed on 2026-12-03 with the AH-WRAPPER-ARENAS brief.
 > Design: § [Bounded structures](#bounded-structures) ✓ terminal parser OSC
 > limit, ☐ per-command sets; § [The memory guard](#the-memory-guard) ✓
-> implemented for the agent wrappers, `ah agent record` and the daemon.
+> implemented for the agent wrappers, `ah agent record` and the daemon;
+> § [The allocator's arenas](#the-allocators-arenas) ✓ implemented.
 
 Namespace `PMB`. Applies to every long-lived `ah` process: the agent wrappers
 (`ah claude`, `ah codex`, … — the recorder and the `--no-record` launcher it
@@ -92,6 +94,24 @@ launchd already places the daemon. _Observed by:_ the spawn test
 spawn starts has a `/proc/<pid>/cgroup` different from its spawner's, its
 unit's `MemoryMax` is the one § [Placement](#placement) gives, and with no user
 manager the daemon still starts.
+
+### PMB-AREQ5: A wrapper bounds its allocator's arenas, and only its own `[status:implemented]`
+
+On Linux with glibc, every long-lived `ah` process, the agent wrappers
+included, limits glibc's `malloc` to a small fixed number of arenas
+(`M_ARENA_MAX`) before it starts its async runtime or any other thread.
+Elsewhere the limit is not set. The agent a wrapper launches does not get
+the limit: `ah` sets no `MALLOC_ARENA_MAX` and adds none to the agent's
+environment.
+_Why:_ the agent-upgrades request after the bare-001 finding (2026-11-29,
+issue branch `issue/daemon-rss-2026-11-29`, Finding 3): an `ah claude`
+wrapper (0.6.17) held 5.49 GB resident after 15 h, all of it anonymous heap
+and about 4 GB of it in 62 glibc arena heaps of 64 MiB across 56 threads.
+The other wrappers on that host held 0.45 to 0.69 GB. The agent is a
+separate program with its own allocator needs, so the wrapper's limit is not
+the agent's.
+_Observed by:_ `crates/ah-cli/tests/wrapper_malloc_arenas.rs`
+(§ [Key Integration Tests](#key-integration-tests)).
 
 ## Bounded structures
 
@@ -190,6 +210,65 @@ recording](#the-daemons-upload-of-a-sessions-recording). The daemon's terminal
 models (the agent-screen collector, recording replays) use the same bounded
 parser, and its memory guard bounds it either way.
 
+## The allocator's arenas
+
+Serves: PMB-AREQ5.
+
+<!-- cspell:ignore mallopt preparse -->
+
+glibc's `malloc` gives each thread that allocates an arena of its own, up to
+eight per core (`M_ARENA_MAX`,
+<https://man7.org/linux/man-pages/man3/mallopt.3.html>). An arena keeps the
+memory freed into it, so a process whose many threads each allocate and free
+transient buffers holds the high-water mark of each thread. glibc applies
+`M_ARENA_MAX` only to arenas created after the call. A thread that has
+already taken an arena keeps it, so a limit set after the runtime's workers
+start bounds nothing (FSA13 measured this for the daemon,
+[Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4 "Memory while
+indexing").
+
+**Which processes.** `ah`'s `main` parses the command line before it builds
+the runtime (`ah_cli::preparse_command_line`), and then calls
+`mallopt(M_ARENA_MAX, 2)` (`ah_rest_server::allocator::bound_malloc_arenas`)
+for every command whose runtime is sized `Session` or `Host`
+(`ah_cli::RuntimeSize`). Those are the long-lived commands: the agent
+wrappers (`ah claude`, `ah codex`, …, the recorder and its `--no-record`
+launcher), `ah agent record`, the TUI, and the daemon. A short command keeps
+glibc's default, because it ends before the extra arenas can matter. The
+standalone `ah-rest-server` binary sets the same limit first in its own
+`main`.
+
+**Not inherited.** `mallopt` changes only the calling process. `exec`
+replaces the allocator's state, and `ah` does not set `MALLOC_ARENA_MAX` or
+`GLIBC_TUNABLES`. The agent therefore runs with whatever allocator settings
+the operator gave the wrapper.
+
+**Effect.** The first case below was measured on nixos-ci-bare-002
+(2026-12-03) with a debug `ah` built from `agents` at `19a0bd5460`, once
+without the change and once with it. It ran a busy `ah claude` session for
+120 s, with a stand-in agent writing lines of 80 B to
+40 KB with cursor moves, about one every 2 ms:
+
+| Process (threads)           | Arena heaps, before → after | `RssAnon` at 120 s, before → after |
+| --------------------------- | --------------------------- | ---------------------------------- |
+| recorder (`ah claude`, ~19) | 20 → 1                      | 85 → 75 MiB                        |
+| `--no-record` launcher (~9) | 12 → 1                      | 50 → 49 MiB                        |
+
+A 64 MiB heap is mostly reserved address space. It costs resident memory
+only for the part an arena has used and not given back. So the saving grows
+with the transient buffers each thread has held at its peak. It is the
+pattern of the 62 heaps on bare-001, not a constant per heap.
+
+The limit is not free in every allocation pattern. In a C program on the
+same host, 56 threads each kept one block in 256 alive and freed the rest,
+with blocks of 64 B to 256 KiB. That program ended at 250–290 MiB of
+`RssAnon` with glibc's default, 500–515 MiB with two arenas and about
+550 MiB with four, because the long-lived blocks of all threads share the
+arenas and stop them from shrinking. With only transient blocks it ended at
+7–18 MiB either way. The wrappers and the daemon, as measured above and in
+FSA13, gain from the limit. A wrapper whose memory grows in a way the
+limit does not help is still stopped by its memory guard (PMB-AREQ2).
+
 ## The memory guard
 
 Serves: PMB-AREQ2, PMB-AREQ3.
@@ -281,6 +360,16 @@ transcript, which grows for as long as the session does.
    footprint and the cap. It sheds and warns again only after the footprint
    has gone back below the soft limit. No component registers a shedder yet,
    so shedding is the allocator trim alone.
+   _Amended (2026-12-05, issue
+   `2026-12-04-the-recorders-memory-guard-ends-the-whole-agent-session-when-its-agent-builds`):_
+   while the footprint stays above the soft limit, the guard also returns
+   freed heap to the system at every check, not only when the limit is
+   crossed. glibc keeps freed heap in its arenas, and one recorder on
+   nixos-ci-bare-003 fell from 8.7 GB to 4.7 GB on its first trim, at its
+   cap. The crossing is also told to the process's warning listeners
+   (`ah_memory_guard::add_warning_listener`). The recorder records it in its
+   session as a warning log event, so the operator sees it before any stop
+   at the cap.
 2. _Cap_: the guard sheds, measures again, and if the footprint is still at
    or above the cap it logs an error and asks the process to stop the way an
    operator would: it sends the process `SIGTERM`, but only once the process
@@ -363,6 +452,8 @@ there, so the daemon's limit never covers an agent's processes:
 
 - `crates/ah-memory-guard`: the cap, the probe, the escalation and the guard
   thread.
+- `crates/ah-cli/src/main.rs` (after `preparse_command_line`) and
+  `crates/ah-rest-server/src/allocator.rs`: the arena limit (PMB-AREQ5).
 - `crates/ah-cli/src/memory_guard.rs` (started from `crates/ah-cli/src/main.rs`):
   which commands run a guard, under which component.
 - `blocksense-network/vt100-rust` (branch `agent-harbor`), `src/parser.rs`:
@@ -395,3 +486,8 @@ there, so the daemon's limit never covers an agent's processes:
   over its cap stops itself through its `SIGTERM` path, stops its agent with
   `SIGTERM`, keeps the agent's output to its last line in the recording, and
   exits cleanly.
+- `crates/ah-cli/tests/wrapper_malloc_arenas.rs`: an `ah claude` wrapper, with
+  a stand-in agent, has at most `SERVER_MALLOC_ARENAS - 1` glibc arena heaps
+  (64 MiB-aligned anonymous reservations in `/proc/<pid>/maps`) in each of
+  its multi-threaded `ah` processes once it has run for a few seconds, and
+  the agent's environment has no `MALLOC_ARENA_MAX`.

@@ -34,7 +34,17 @@
 //!   in requests of at most `max_export_batch_size` points. A failed metrics
 //!   request counts its points as dropped (`upstream_error` / `timeout`);
 //!   the series stay marked changed, so the next accepted export carries
-//!   their cumulative values. See [`crate::metrics`].
+//!   their cumulative values. See [`crate::metrics`]. A producer with many
+//!   series of its own records them under a named series budget
+//!   ([`ExportPipeline::set_series_budget`]), apart from `max_queue_size`;
+//!   a retired series ([`ExportPipeline::retire_metric`]) is removed once an
+//!   export carrying its last point was accepted.
+//! - **Resource.** Every request carries `service.name`,
+//!   `deployment.environment.name` when configured and, for a pipeline
+//!   started with one ([`ExportPipeline::start_with_instance_id`]), the
+//!   stable `service.instance.id` of the process's host role (the daemon's),
+//!   which a Prometheus backend receiving OTLP maps to the `instance` label
+//!   (<https://prometheus.io/docs/guides/opentelemetry/>).
 //! - **Drop counter.** `ah.otel.exporter.dropped_items` is kept per
 //!   (`ah.otel.signal`, `ah.otel.reason`), readable through
 //!   [`ExportPipeline::stats`], and exported as a cumulative monotonic OTLP
@@ -46,9 +56,19 @@
 //!   [`crate::status::STATUS_INTERVAL`] and once more, `stopped`, at
 //!   shutdown; `ah telemetry status` reads those files ([`crate::status`]).
 //!
-//! Nothing in this module scrubs: the only way into the queue is
-//! `pub(crate)` and is used solely by [`crate::TelemetryEmitter`], which
-//! scrubs first.
+//! - **Forwarded telemetry.** Spans and metric points another process
+//!   exported to this one (the session listener's ingest of a sandboxed
+//!   process's telemetry, [`crate::relay`]) wait in a second bounded queue,
+//!   in the OTLP form they arrived in, and are exported as they are, under the
+//!   resource they arrived with, so their trace context and `service.name`
+//!   reach the collector unchanged. The bound is `max_queue_size` items
+//!   (spans plus points); the oldest request is dropped first and its items
+//!   are counted as `queue_full` on their signal. A failed forwarded request
+//!   is dropped and counted like a failed batch of this process's own.
+//!
+//! Nothing in this module scrubs: the only ways into the queues are
+//! `pub(crate)` and are used solely by [`crate::TelemetryEmitter`] and
+//! [`crate::relay`], which scrub first.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -218,11 +238,20 @@ impl ExporterSettings {
     /// `std::fs`). `env` looks up environment variables (the process
     /// environment in production). The result reports no status; see
     /// [`Self::with_status`].
+    ///
+    /// When `env` names a telemetry relay ([`crate::relay::TELEMETRY_RELAY_ENV`],
+    /// set for a process inside a local sandbox), the table's endpoint,
+    /// protocol and credentials are not used: the process exports OTLP/HTTP
+    /// to the relay, authenticated as its session
+    /// ([`crate::relay::relayed_settings`]).
     pub fn from_config(
         config: &OtelConfig,
         env: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, SettingsError> {
         config.validate()?;
+        if let Some(relay) = crate::relay::relay_endpoint(&env) {
+            return crate::relay::relayed_settings(config, &relay, &env);
+        }
         let resolved =
             crate::vendor::resolve_preset(config, &env, &|path| std::fs::read_to_string(path))?;
         Ok(Self {
@@ -267,6 +296,9 @@ pub struct PipelineStats {
     pub exported_metric_points: u64,
     /// Distinct metric series held for export.
     pub metric_series: usize,
+    /// Live metric series per named series budget
+    /// ([`ExportPipeline::set_series_budget`]).
+    pub budget_series: BTreeMap<&'static str, usize>,
     /// `ah.otel.exporter.dropped_items` per (signal, reason).
     pub dropped: BTreeMap<(Signal, DropReason), u64>,
     /// Secret occurrences the scrubber replaced before queueing.
@@ -321,8 +353,40 @@ enum Control {
     Flush(oneshot::Sender<()>),
 }
 
+/// Telemetry another process exported to this one, already scrubbed
+/// ([`crate::relay`]), waiting to be exported as it arrived.
+pub(crate) enum Forwarded {
+    /// One resource's spans, and how many.
+    Spans(ResourceSpans, u64),
+    /// One resource's metrics, and how many points.
+    Metrics(metrics_proto::ResourceMetrics, u64),
+}
+
+impl Forwarded {
+    fn items(&self) -> u64 {
+        match self {
+            Forwarded::Spans(_, n) | Forwarded::Metrics(_, n) => *n,
+        }
+    }
+
+    fn signal(&self) -> Signal {
+        match self {
+            Forwarded::Spans(..) => Signal::Spans,
+            Forwarded::Metrics(..) => Signal::Metrics,
+        }
+    }
+}
+
+/// The bounded queue of [`Forwarded`] telemetry: at most `capacity` items.
+#[derive(Default)]
+struct ForwardQueue {
+    entries: VecDeque<Forwarded>,
+    items: u64,
+}
+
 struct Shared {
     queue: Mutex<VecDeque<SpanRecord>>,
+    forwarded: Mutex<ForwardQueue>,
     metrics: Mutex<MetricStore>,
     counters: Counters,
     wake: Notify,
@@ -335,10 +399,12 @@ struct Shared {
 impl Shared {
     fn stats(&self) -> PipelineStats {
         PipelineStats {
-            queue_depth: self.queue.lock().map(|q| q.len()).unwrap_or(0),
+            queue_depth: self.queue.lock().map(|q| q.len()).unwrap_or(0)
+                + self.forwarded.lock().map(|q| q.items as usize).unwrap_or(0),
             exported_spans: self.counters.exported_spans.load(Ordering::Relaxed),
             exported_metric_points: self.counters.exported_metric_points.load(Ordering::Relaxed),
             metric_series: self.metrics.lock().map(|m| m.len()).unwrap_or(0),
+            budget_series: self.metrics.lock().map(|m| m.budget_usage()).unwrap_or_default(),
             dropped: self.counters.snapshot(),
             redactions_applied: self.counters.redactions.load(Ordering::Relaxed),
         }
@@ -353,6 +419,7 @@ static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
 pub struct ExportPipeline {
     shared: Arc<Shared>,
     settings: ExporterSettings,
+    service_instance_id: Option<String>,
 }
 
 impl std::fmt::Debug for ExportPipeline {
@@ -378,7 +445,19 @@ pub enum StartError {
 impl ExportPipeline {
     /// Start the pipeline and its worker thread.
     pub fn start(settings: ExporterSettings) -> Result<Arc<Self>, StartError> {
-        let (pipeline, mut worker) = Self::build(settings)?;
+        Self::start_with_instance_id(settings, None)
+    }
+
+    /// [`Self::start`], with `service_instance_id` on the resource of every
+    /// request (`service.instance.id`,
+    /// <https://opentelemetry.io/docs/specs/semconv/resource/#service>): a
+    /// stable id of the exporting process's role on this host, so two
+    /// machines exporting the same series stay two Prometheus `instance`s.
+    pub fn start_with_instance_id(
+        settings: ExporterSettings,
+        service_instance_id: Option<String>,
+    ) -> Result<Arc<Self>, StartError> {
+        let (pipeline, mut worker) = Self::build(settings, service_instance_id)?;
         worker.write_status(false, true);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         std::thread::Builder::new()
@@ -388,9 +467,14 @@ impl ExportPipeline {
     }
 
     /// The pipeline and its (not yet running) worker.
-    fn build(settings: ExporterSettings) -> Result<(Arc<Self>, Worker), StartError> {
+    fn build(
+        settings: ExporterSettings,
+        service_instance_id: Option<String>,
+    ) -> Result<(Arc<Self>, Worker), StartError> {
+        let service_instance_id = service_instance_id.filter(|id| !id.trim().is_empty());
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::with_capacity(settings.max_queue_size.min(1024))),
+            forwarded: Mutex::new(ForwardQueue::default()),
             metrics: Mutex::new(MetricStore::new(settings.max_queue_size)),
             counters: Counters::new(),
             wake: Notify::new(),
@@ -402,7 +486,7 @@ impl ExportPipeline {
         let worker = Worker {
             shared: Arc::clone(&shared),
             transport: Transport::new(&settings)?,
-            resource: resource(&settings),
+            resource: resource(&settings, service_instance_id.as_deref()),
             scheduled_delay: settings.scheduled_delay,
             export_timeout: settings.export_timeout,
             start_unix_nanos: now_unix_nanos(),
@@ -438,12 +522,53 @@ impl ExportPipeline {
                 last_write: None,
             }),
         };
-        Ok((Arc::new(Self { shared, settings }), worker))
+        Ok((
+            Arc::new(Self {
+                shared,
+                settings,
+                service_instance_id,
+            }),
+            worker,
+        ))
+    }
+
+    /// A pipeline whose worker never runs, so its queues are observed as
+    /// they fill (tests of this crate).
+    #[cfg(test)]
+    pub(crate) fn build_idle(settings: ExporterSettings) -> Arc<Self> {
+        Self::build(settings, None).expect("the test pipeline builds").0
     }
 
     /// The settings this pipeline runs with.
     pub fn settings(&self) -> &ExporterSettings {
         &self.settings
+    }
+
+    /// The `service.instance.id` on this pipeline's resource, if any.
+    pub fn service_instance_id(&self) -> Option<&str> {
+        self.service_instance_id.as_deref()
+    }
+
+    /// Give the producer `budget` a series limit of its own,
+    /// `max_series`, apart from `max_queue_size` (see [`crate::metrics`]);
+    /// setting it again replaces the limit.
+    pub fn set_series_budget(&self, budget: &'static str, max_series: usize) {
+        self.shared
+            .metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_budget(budget, max_series);
+    }
+
+    /// Retire the (already scrubbed) series of `instrument` with
+    /// `attributes`: exported once more, then removed. Returns whether the
+    /// series was held.
+    pub(crate) fn retire_metric(&self, instrument: &Instrument, attributes: &[Attribute]) -> bool {
+        self.shared
+            .metrics
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire(instrument, attributes)
     }
 
     /// Queue one (already scrubbed) span. Never blocks on I/O; evicts the
@@ -463,6 +588,35 @@ impl ExportPipeline {
         }
     }
 
+    /// Queue telemetry another process exported (already scrubbed by
+    /// [`crate::relay`]). Never blocks on I/O. When the forwarded items would
+    /// exceed `max_queue_size`, the oldest forwarded requests are dropped and
+    /// counted (`queue_full`); a single request larger than the whole bound
+    /// is dropped itself.
+    pub(crate) fn enqueue_forwarded(&self, entry: Forwarded) {
+        let capacity = self.shared.capacity as u64;
+        let items = entry.items();
+        if items == 0 {
+            return;
+        }
+        if items > capacity {
+            self.shared.counters.drop_items(entry.signal(), DropReason::QueueFull, items);
+            return;
+        }
+        let mut queue = self.shared.forwarded.lock().unwrap_or_else(|p| p.into_inner());
+        while queue.items + items > capacity {
+            let Some(oldest) = queue.entries.pop_front() else {
+                break;
+            };
+            queue.items -= oldest.items();
+            self.shared
+                .counters
+                .drop_items(oldest.signal(), DropReason::QueueFull, oldest.items());
+        }
+        queue.items += items;
+        queue.entries.push_back(entry);
+    }
+
     /// Fold one (already scrubbed) measurement into its metric series.
     /// Never blocks on I/O; a measurement past the series bound is dropped
     /// and counted (`metrics` / `queue_full`). `exemplar` is the trace the
@@ -470,18 +624,21 @@ impl ExportPipeline {
     /// when the preset asks for exemplars ([`VendorProfile::exemplars`]).
     pub(crate) fn record_metric(
         &self,
+        budget: Option<&'static str>,
         instrument: &Instrument,
         value: f64,
         attributes: Vec<Attribute>,
         exemplar: Option<&TraceContext>,
     ) -> RecordOutcome {
         let exemplar = exemplar.filter(|_| self.settings.vendor.exemplars());
-        let outcome = self
-            .shared
-            .metrics
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_with_exemplar(instrument, value, attributes, now_unix_nanos(), exemplar);
+        let outcome = self.shared.metrics.lock().unwrap_or_else(|p| p.into_inner()).record_in(
+            budget,
+            instrument,
+            value,
+            attributes,
+            now_unix_nanos(),
+            exemplar,
+        );
         match outcome {
             RecordOutcome::DroppedSeriesLimit => {
                 self.shared.counters.drop_items(Signal::Metrics, DropReason::QueueFull, 1)
@@ -562,10 +719,13 @@ fn string_kv(key: &str, value: &str) -> KeyValue {
     }
 }
 
-fn resource(settings: &ExporterSettings) -> Resource {
+fn resource(settings: &ExporterSettings, service_instance_id: Option<&str>) -> Resource {
     let mut attributes = vec![string_kv("service.name", &settings.service_name)];
     if let Some(environment) = &settings.environment {
         attributes.push(string_kv("deployment.environment.name", environment));
+    }
+    if let Some(instance) = service_instance_id {
+        attributes.push(string_kv("service.instance.id", instance));
     }
     Resource {
         attributes,
@@ -818,8 +978,9 @@ impl Worker {
             }
             let spans_ok = self.export_queued().await;
             let metrics_ok = self.export_instruments().await;
+            let forwarded_ok = self.export_forwarded().await;
             self.export_drop_metric().await;
-            let ok = spans_ok && metrics_ok;
+            let ok = spans_ok && metrics_ok && forwarded_ok;
             next_export = tokio::time::Instant::now() + self.scheduled_delay;
             if ok {
                 backoff = None;
@@ -893,6 +1054,70 @@ impl Worker {
         }
     }
 
+    /// Export the forwarded telemetry ([`ExportPipeline::enqueue_forwarded`])
+    /// one request per entry, each under the resource it arrived with, until
+    /// the queue is empty. The first failed request is dropped and counted,
+    /// and the rest stays queued for the next attempt. Returns `false` on
+    /// failure.
+    async fn export_forwarded(&mut self) -> bool {
+        loop {
+            let entry = {
+                let mut queue = self.shared.forwarded.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = queue.entries.pop_front();
+                if let Some(entry) = &entry {
+                    queue.items -= entry.items();
+                }
+                entry
+            };
+            let Some(entry) = entry else {
+                return true;
+            };
+            let (signal, items) = (entry.signal(), entry.items());
+            let export = async {
+                match entry {
+                    Forwarded::Spans(resource_spans, _) => {
+                        self.transport
+                            .export_traces(ExportTraceServiceRequest {
+                                resource_spans: vec![resource_spans],
+                            })
+                            .await
+                    }
+                    Forwarded::Metrics(resource_metrics, _) => {
+                        self.transport
+                            .export_metrics(ExportMetricsServiceRequest {
+                                resource_metrics: vec![resource_metrics],
+                            })
+                            .await
+                    }
+                }
+            };
+            let result = match tokio::time::timeout(self.export_timeout, export).await {
+                Ok(result) => result,
+                Err(_) => Err(ExportFailure::Timeout),
+            };
+            match result {
+                Ok(()) => {
+                    let counter = match signal {
+                        Signal::Spans => &self.shared.counters.exported_spans,
+                        Signal::Metrics => &self.shared.counters.exported_metric_points,
+                    };
+                    counter.fetch_add(items, Ordering::Relaxed);
+                }
+                Err(failure) => {
+                    let reason = match failure {
+                        ExportFailure::Timeout => DropReason::Timeout,
+                        ExportFailure::Upstream(detail) => {
+                            tracing::debug!(%detail, "OTLP export of forwarded telemetry failed");
+                            DropReason::UpstreamError
+                        }
+                    };
+                    self.shared.counters.drop_items(signal, reason, items);
+                    return false;
+                }
+            }
+        }
+    }
+
     /// Export every metric series that changed since its last accepted
     /// export, in requests of at most `max_export_batch_size` points.
     /// Returns `false` when a request failed: its points are counted as
@@ -920,6 +1145,12 @@ impl Worker {
                         .counters
                         .exported_metric_points
                         .fetch_add(points, Ordering::Relaxed);
+                    // A retired series' last point was accepted: drop it.
+                    self.shared
+                        .metrics
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .forget_retired(&keys);
                     continue;
                 }
                 Ok(Err(ExportFailure::Upstream(detail))) => {
@@ -1063,7 +1294,7 @@ mod tests {
             }
         });
         let (pipeline, worker) =
-            ExportPipeline::build(settings(format!("http://{address}"), 4)).unwrap();
+            ExportPipeline::build(settings(format!("http://{address}"), 4), None).unwrap();
         let start = std::time::Instant::now();
         for i in 0..10 {
             pipeline.enqueue(SpanRecord::root(format!("span-{i}"), SpanKind::Internal));

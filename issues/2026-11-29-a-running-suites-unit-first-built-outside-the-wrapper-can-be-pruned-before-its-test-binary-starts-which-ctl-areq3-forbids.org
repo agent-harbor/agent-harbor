@@ -1,0 +1,125 @@
+#+TITLE: A running suite's unit first built outside the wrapper can be pruned before its test binary starts, which CTL-AREQ3 forbids
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf9436fee2
+  :area: specs/Cargo-Target-Lifetime.md CTL-AREQ3, docs/contributors/Cargo-Target-Disk-Policy.md § 7, scripts/prune-cargo-target-units.sh, scripts/run-test-suite.sh
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the docs-contributors cluster, batch r3ap-batch-001), checked 2026-11-29
+  :END:
+
+* Observed
+
+  The requirement is unconditional. =specs/Cargo-Target-Lifetime.md= §
+  "CTL-AREQ3: Pruning never removes anything a live build, test or
+  session uses": "the units of a suite that is running are kept instead,
+  through the use-stamp `scripts/run-test-suite.sh` writes". The age rule
+  restates it: "Every protection of CTL-AREQ2 and CTL-AREQ3 applies: a
+  unit used within the hour, a unit of a running suite, a unit with a
+  held file, and every unit of a profile whose `.cargo-lock` is held
+  stay."
+
+  =docs/contributors/Cargo-Target-Disk-Policy.md= § "7. One target dir is
+  capped per profile, by pruning LRU units inside it" says the same in
+  "The rule", item 4 ("Never pruned: ... a unit of a suite that is still
+  running"), and then defines "a running suite" narrower, under
+  "Use-stamps and records": "While the owner lives, every unit written
+  since the stamp, every unit the checkout's last record names, and
+  everything those depend on belong to a running suite." Its "What is not
+  covered" paragraph states the hole: "The exception is a unit first
+  built outside the wrapper (`cargo build --tests`, or `cargo nextest
+  run` called directly) that a later suite of the same checkout finds
+  fresh: no record names it until a suite rebuilds it, so while that
+  suite runs it is protected only by its age and, once its test binary
+  runs, by being held."
+
+  So a test binary a suite will run, built more than an hour earlier
+  outside the wrapper and not yet started, is not "of a running suite" by
+  the policy's definition, and a prune under cap pressure may delete it.
+  The requirement says it stays.
+
+  The checker read the script and found it matches the policy, not the
+  requirement: =scripts/prune-cargo-target-units.sh= takes a running
+  suite's units from =find ... -newer "$stamp"= plus the checkout's
+  previous record. Not run.
+
+* Expected
+
+  CTL-AREQ3 as quoted: every unit of a running suite is kept, including
+  one the suite found fresh.
+
+* Evidence
+
+  Demonstrated by comparing the requirement with the policy at
+  agent-harbor =bf9436fee2= (=agents=); the review snapshot
+  =f75b7d7ab640= has the same text.
+
+  #+begin_src sh
+  grep -n -E 'that is running are kept instead|a unit of a$|running suite, a unit with a held file' specs/Cargo-Target-Lifetime.md
+  grep -n -E 'a unit of a suite that is still|belong to a running suite|first built outside the wrapper|protected only by its age' docs/contributors/Cargo-Target-Disk-Policy.md
+  #+end_src
+
+  #+begin_example
+  126:that is running are kept instead, through the use-stamp
+  243:CTL-AREQ2 and CTL-AREQ3 applies: a unit used within the hour, a unit of a
+  244:running suite, a unit with a held file, and every unit of a profile whose
+  473:   pruned: a unit used within the last hour; a unit of a suite that is still
+  499:depend on belong to a running suite. After the suite it records the units its
+  586:first built outside the wrapper (`cargo build --tests`, or `cargo nextest run`
+  589:protected only by its age and, once its test binary runs, by being held. A
+  #+end_example
+
+  What the deletion breaks (a suite that fails because a binary it
+  listed is gone) was inferred, not run. It needs a unit over an hour old
+  among the least recently used under cap pressure, which is why the
+  severity is medium.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =divergence=, severity
+  =medium= (the reviewer said high). It noted that the policy states the
+  hole openly.
+
+  Searched every version of every record under =issues/= on =agents= and
+  agent-harbor-pm =issues/= with =git log -i -S= for "first built
+  outside", =use-stamp= and "not covered", and the live records naming
+  =Cargo-Target-Disk-Policy=. Related records are about the sweep of
+  whole target directories, not this unit-level case (see Related). No
+  open item of =milestones/Cargo-Target-Lifetime.milestones.org= plans
+  it.
+
+  2026-12-06 (spec review r30d002, read at =agents= c396eaabe5a8, nothing
+  run): unchanged. The review met the defect again as "Cargo unit pruning
+  can delete artifacts belonging to a running test suite"; § 7 "What is not
+  covered" still names the exception (line 586). An independent reader
+  narrowed the trigger: the deleting prune is another session's, the dev
+  shell's or the scheduled one (the suite's own prune runs before its
+  build), only over the per-profile cap, and only between the build and the
+  binary's start, while the =.cargo-lock= is free.
+
+* Suggested direction
+
+  Before the suite's first test runs, write the complete set of units
+  the suite selected (=cargo nextest list= or the build's
+  =--message-format=json= artifacts, fresh ones included) into the
+  stamp, and treat that set as the suite's until it ends. The cost is one
+  listing per suite. The alternative, narrowing CTL-AREQ3 to the
+  policy's definition, changes an authoritative requirement and is the
+  developer's to decide.
+
+* Related
+
+  =issues/2026-11-17-the-cargo-target-sweep-evicts-targets-of-checkouts-in-use-when-the-sweep-or-the-checkout-predates-the-in-use-holds.org=
+  (whole-directory sweep, a different rule);
+  =milestones/Cargo-Target-Lifetime.milestones.org=.
+
+* Confirmation
+
+  The contradiction is demonstrated by the comparison under * Evidence.
+  The fix owes a test beside the existing prune tests
+  (=tests/prune-cargo-target-units-test=): build a test binary outside
+  the wrapper, age it past an hour, start a wrapped suite that finds it
+  fresh, run a zero-cap prune before that binary starts, and assert that
+  the binary still exists; the control is a unit the same suite rebuilt.

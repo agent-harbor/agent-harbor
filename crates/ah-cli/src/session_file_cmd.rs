@@ -1557,6 +1557,104 @@ pub(crate) fn ahr_events_to_timeline_with_coverage(
     Ok((timeline, identity, coverage))
 }
 
+/// Where an AHR recording's **latest completed turn** ends, the cut a seed
+/// takes (`specs/Persistent-Agents.md` § Seeding a session, "The cut, the
+/// task and the loss notice"): the prefix ending at the last agent message
+/// that follows a user input with no tool call of that turn still open.
+///
+/// A turn runs from one user input to the next. Its last agent message ends
+/// it as a completed turn when no call the turn opened is still open there
+/// and the turn opens no call after it; a turn that ends with an open call or
+/// with no agent message after its last call is in flight, and is left out
+/// with everything after the previous completed turn. A later user input
+/// with no answer yet is left out too. Thinking is not an agent message.
+///
+/// Events are decoded with the reader every import uses
+/// ([`ahr_events_to_timeline_with_coverage`]), so a call and its result are
+/// paired by `tool_execution_id` exactly as the import pairs them.
+///
+/// Returns `(end, event_idx)`: the cut is `events[..end]`, and `event_idx`
+/// is its highest agent-event sequence, the seed's covered sequence. `None`
+/// for a recording with no completed turn.
+///
+/// # Errors
+///
+/// An agent-event payload the reader cannot decode.
+pub(crate) fn latest_completed_turn_cut(events: &[AhrEvent]) -> Result<Option<(usize, u64)>> {
+    // The candidate end of the turn being read: the position and sequence of
+    // its last agent message, valid only while no call opened after it.
+    let mut candidate: Option<(usize, u64)> = None;
+    let mut completed: Option<(usize, u64)> = None;
+    let mut in_turn = false;
+    let mut open_calls: HashSet<String> = HashSet::new();
+    // Calls without a `tool_execution_id` cannot be paired; one counts as
+    // open until the turn ends.
+    let mut unnamed_open_calls = 0usize;
+    let settle = |candidate: Option<(usize, u64)>,
+                  open: &HashSet<String>,
+                  unnamed: usize,
+                  completed: &mut Option<(usize, u64)>| {
+        if let Some(end) = candidate.filter(|_| open.is_empty() && unnamed == 0) {
+            *completed = Some(end);
+        }
+    };
+    for (index, event) in events.iter().enumerate() {
+        let AhrEvent::AgentEvent {
+            event_idx,
+            event_kind_tag,
+            payload,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let decoded = match ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? {
+            DecodedAhrPayload::Kind(kind) => kind,
+            DecodedAhrPayload::ToolUse { execution_id, .. } => {
+                if in_turn {
+                    if execution_id.is_empty() {
+                        unnamed_open_calls += 1;
+                    } else {
+                        open_calls.insert(execution_id);
+                    }
+                    // A call after the candidate means the turn went on.
+                    candidate = None;
+                }
+                continue;
+            }
+            DecodedAhrPayload::RawNativeRecord | DecodedAhrPayload::NotImported(_) => continue,
+        };
+        if let Some(call) = decoded.tool_result_call_id() {
+            open_calls.remove(call);
+            continue;
+        }
+        match decoded {
+            ObservedEventKind::UserMessage { .. } => {
+                if in_turn {
+                    settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+                }
+                in_turn = true;
+                candidate = None;
+                open_calls.clear();
+                unnamed_open_calls = 0;
+            }
+            ObservedEventKind::AgentMessage {
+                is_thinking: false, ..
+            } if in_turn => {
+                // An answer given while a call is still open does not end
+                // the turn.
+                candidate = (open_calls.is_empty() && unnamed_open_calls == 0)
+                    .then(|| (index + 1, u64::from(*event_idx)));
+            }
+            _ => {}
+        }
+    }
+    if in_turn {
+        settle(candidate, &open_calls, unnamed_open_calls, &mut completed);
+    }
+    Ok(completed)
+}
+
 /// What one AHR agent-event payload is to the timeline.
 enum DecodedAhrPayload {
     /// A timeline event.
@@ -1783,8 +1881,17 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)
+        | SessionEvent::RunnerReport(_)
+        | SessionEvent::SessionAccountHandoff(_)
         | SessionEvent::SessionDeepResearchCompleted(_)
-        | SessionEvent::AgentCacheReport(_) => None,
+        | SessionEvent::AgentCacheReport(_)
+        // The derived prevented-halts level (PHM-AREQ1), not a timeline item.
+        | SessionEvent::PreventedHalts(_)
+        // A command handed to a person and its return (ICH1 D0) are a wait
+        // on a person, like the approval and login requests above; an
+        // observed-session import has no kind for them.
+        | SessionEvent::CommandHandedToPerson(_)
+        | SessionEvent::CommandReturned(_) => None,
     }
 }
 
@@ -2186,10 +2293,12 @@ const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 /// Does this agent read `path` as JSONL? Formats whose native store really is
 /// SQLite are exempt from sniffing: OpenCode always (its stores are SQLite or
-/// single JSON documents), and Goose's current `sessions.db`.
+/// single JSON documents), ZCode always (one `.zcode/cli/db/db.sqlite` per
+/// home, read through `ah_agents::session_watchers::zcode`), and Goose's
+/// current `sessions.db` (`specs/Native-Session-Migration.md` R2).
 pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
     match agent {
-        SessionFileAgent::Opencode => false,
+        SessionFileAgent::Opencode | SessionFileAgent::Zcode => false,
         SessionFileAgent::Goose => path.extension().is_none_or(|extension| extension != "db"),
         // A pre-0.4x session is one JSON document, read whole.
         SessionFileAgent::Gemini => !ah_agents::session_watchers::is_legacy_session_document(path),
@@ -3887,7 +3996,7 @@ impl SessionFileAgent {
         }
     }
 
-    fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
+    pub(crate) fn from_agent_type(agent_type: &AgentType) -> Option<Self> {
         match agent_type {
             AgentType::ClaudeCode => Some(SessionFileAgent::ClaudeCode),
             AgentType::Codex => Some(SessionFileAgent::Codex),
@@ -4671,6 +4780,10 @@ mod tests {
             SessionFileAgent::Goose,
             Path::new("/x/goose/sessions/20250101_000000.jsonl")
         ));
+        assert!(!reads_jsonl(
+            SessionFileAgent::Zcode,
+            Path::new("/x/.zcode/cli/db/db.sqlite")
+        ));
         for agent in [
             SessionFileAgent::ClaudeCode,
             SessionFileAgent::Codex,
@@ -4682,6 +4795,73 @@ mod tests {
                 "{agent:?}"
             );
         }
+    }
+
+    /// FSA8 (m4's dry run, 2026-12-05): a ZCode store, which is always one
+    /// SQLite database (`.zcode/cli/db/db.sqlite`), is read through the
+    /// ZCode watcher, not sniffed as JSONL. Before the fix every ZCode store
+    /// was refused as `sqlite-not-jsonl`, so `ah session import` reported
+    /// each one `unconvertible`. The store holds a prompt and a reply in
+    /// ZCode 0.18.0's shape (the columns and fields the watcher reads, as in
+    /// `ah_agents::session_watchers::zcode`'s own fixture).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_zcode_store_is_read_through_its_watcher_not_sniffed_as_jsonl() -> Result<()> {
+        let log = SessionFileTestLog::new("zcode-store-not-sniffed-as-jsonl")?;
+        let temp = TempDir::new()?;
+        let store = temp.path().join(".zcode/cli/db/db.sqlite");
+        std::fs::create_dir_all(store.parent().expect("store directory"))?;
+        let conn = rusqlite::Connection::open(&store)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id text primary key, project_id text not null, parent_id text,
+                slug text not null, directory text not null, title text not null,
+                version text not null, time_created integer not null,
+                time_updated integer not null);
+            CREATE TABLE message (
+                id text primary key, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+            CREATE TABLE part (
+                id text primary key, message_id text not null, session_id text not null,
+                time_created integer not null, time_updated integer not null,
+                data text not null, sequence integer);
+            INSERT INTO session VALUES ('ses_z', 'project', NULL, 'ses_z', '/workspace',
+                'say ok', '0.18.0', 1000, 2000);
+            INSERT INTO message VALUES ('msg_a', 'ses_z', 1001, 1001,
+                '{"role":"user","semantics":{"kind":"user_prompt"}}', 0);
+            INSERT INTO message VALUES ('msg_b', 'ses_z', 1002, 1002,
+                '{"role":"assistant","parentID":"msg_a","modelId":"glm-5.3"}', 1);
+            INSERT INTO part VALUES ('prt_a0', 'msg_a', 'ses_z', 1001, 1001,
+                '{"type":"text","text":"say ok","time":{"start":1,"end":1}}', 0);
+            INSERT INTO part VALUES ('prt_b0', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"step-start"}', 0);
+            INSERT INTO part VALUES ('prt_b1', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"text","text":"ok","blockIndex":0,"time":{"start":2,"end":3}}', 1);
+            INSERT INTO part VALUES ('prt_b2', 'msg_b', 'ses_z', 1002, 1002,
+                '{"type":"step-finish","reason":"stop"}', 2);
+            "#,
+        )?;
+        drop(conn);
+
+        let session = read_native_session(
+            &store,
+            NativeReadOptions {
+                source_agent: Some(SessionFileAgent::Zcode),
+                ..NativeReadOptions::default()
+            },
+        )
+        .await
+        .with_context(|| format!("read the ZCode store; {}", log.hint()))?;
+        log.append(format!("events={:#?}", session.events))?;
+        assert_eq!(
+            timeline_conversation(&session.timeline),
+            vec!["user:say ok", "assistant:ok"],
+            "{}",
+            log.hint()
+        );
+        Ok(())
     }
 
     /// FSA2m class M2: `ah session-file list` over an OpenCode data

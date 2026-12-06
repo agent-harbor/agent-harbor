@@ -2497,8 +2497,14 @@ async fn a_session_whose_recorder_never_returns_is_finalized_after_the_adoption_
         .await,
         "the recording is finalized after the window"
     );
+    // The hub counts the finalize when it receives it; the daemon records
+    // it in the outbox once it has read the answer, a moment later
+    // (issues/2026-12-06-the-adoption-window-finalize-test-read-the-outbox-before-the-daemon-wrote-it.org).
     assert!(
-        read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized),
+        wait_until(Duration::from_secs(20), || {
+            read_outbox(tmp.path(), "s-gone", "hub").is_some_and(|outbox| outbox.finalized)
+        })
+        .await,
         "nothing more is owed"
     );
     assert_eq!(ledger.last_status().as_deref(), Some("interrupted"));
@@ -3413,4 +3419,1539 @@ async fn a_session_deleted_on_the_hub_is_not_replicated_again() {
     assert!(!hub_row_exists(&db, session).await, "{report}");
     upstream.shutdown();
     pool.shutdown();
+}
+
+/// Running sessions that record every Manager decision a server relays to
+/// them, and answer it delivered.
+#[derive(Default)]
+struct DecidingSessions {
+    decisions: Mutex<Vec<(String, ah_rest_api_contract::ManagerDecisionDelivery)>>,
+}
+
+impl DecidingSessions {
+    fn decisions(&self) -> Vec<(String, ah_rest_api_contract::ManagerDecisionDelivery)> {
+        self.decisions.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalSessions for DecidingSessions {
+    async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
+        RunningSessions.describe(session_id).await
+    }
+    async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
+        RunningSessions.diff(session_id).await
+    }
+    async fn logs(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::LogQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.logs(session_id, query).await
+    }
+    async fn files(
+        &self,
+        session_id: &str,
+        query: &ah_rest_api_contract::ListSessionFilesQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.files(session_id, query).await
+    }
+    async fn file_metadata(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_metadata(session_id, path, query).await
+    }
+    async fn file_content(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_content(session_id, path, query).await
+    }
+    async fn file_diff(
+        &self,
+        session_id: &str,
+        path: &str,
+        query: &ah_rest_api_contract::SessionFileDiffQuery,
+    ) -> DaemonDiffAnswer {
+        RunningSessions.file_diff(session_id, path, query).await
+    }
+    async fn subscribe_pty(
+        &self,
+        session_id: &str,
+    ) -> Result<
+        (
+            Vec<TaskManagerMessage>,
+            tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+        ),
+        String,
+    > {
+        RunningSessions.subscribe_pty(session_id).await
+    }
+    async fn inject_bytes(&self, _session_id: &str, _bytes: &[u8]) {}
+    async fn inject_resize(&self, _session_id: &str, _cols: u16, _rows: u16) {}
+    async fn manager_decision(
+        &self,
+        session_id: &str,
+        request: ah_rest_api_contract::ManagerDecisionDelivery,
+    ) -> DaemonDiffAnswer {
+        let answer = serde_json::json!({
+            "sessionId": session_id,
+            "itemId": request.item_id,
+            "operationId": request.operation_id,
+            "outcome": "delivered",
+        });
+        self.decisions.lock().unwrap().push((session_id.to_string(), request));
+        DaemonDiffAnswer {
+            status: 200,
+            body: answer,
+        }
+    }
+}
+
+/// `POST /api/v1/sessions/{session_id}/manager-decision` on `hub` with an
+/// answer to `item`, as a scheduler holding `claimant`'s claim sends it.
+async fn post_decision(hub: &str, session_id: &str, item: &str) -> (u16, serde_json::Value) {
+    let response = reqwest::Client::new()
+        .post(format!(
+            "{hub}/api/v1/sessions/{session_id}/manager-decision"
+        ))
+        .json(&serde_json::json!({
+            "itemId": item,
+            "requestId": "toolu_01Relayed",
+            "kind": "blocked_question",
+            "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+            "claimant": "evaluation-scheduler:elsewhere",
+        }))
+        .send()
+        .await
+        .expect("POST manager-decision");
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or_default())
+}
+
+/// FM25 S3 (`specs/REST-Service/API.md` § Deliver a Manager decision, "A
+/// direct session"; daemon-channel kind `managerDecision`): a Manager
+/// decision a real hub is sent for a direct session goes down the origin's
+/// reverse stream, and the origin answers it, for a session it sends that
+/// hub: the decision reaches its local sessions as sent (the claimant
+/// relayed, an operation id the hub drew), and the origin's answer is
+/// relayed unchanged. A decision for a session the hub lists under this
+/// origin but the origin never sent there is answered `404
+/// session_not_found` and reaches nothing: a server may write only to what
+/// it was given.
+#[tokio::test(flavor = "current_thread")]
+async fn a_manager_decision_down_the_reverse_stream_is_delivered_only_for_a_session_sent_there() {
+    let log = TestLog::new("fm25-manager-decision-relay");
+    let daemon_dir = tempfile::tempdir().unwrap();
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub = RealHub::start(hub_dir.path()).await;
+    let sent = "s-fm25-sent-there";
+    let not_sent = "s-fm25-never-sent";
+    write_events(daemon_dir.path(), sent, 2);
+    let pool = pool_for(Some(&hub.url));
+    let sessions = Arc::new(DecidingSessions::default());
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        daemon_dir.path().to_path_buf(),
+        "device-a".to_string(),
+        sessions.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started(sent);
+    let mut registered = false;
+    for _ in 0..200 {
+        let status = reqwest::get(format!("{}/api/v1/sessions/{sent}", hub.url))
+            .await
+            .map(|response| response.status())
+            .ok();
+        if status == Some(reqwest::StatusCode::OK)
+            && outbox_path(daemon_dir.path(), sent, "hub").is_file()
+        {
+            registered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        registered,
+        "premise: the hub holds the direct session\n{}",
+        log.contents()
+    );
+    // The hub lists a second session under this origin, which this daemon
+    // never sent it.
+    let listed = reqwest::Client::new()
+        .put(format!("{}/api/v1/sessions/{not_sent}/direct", hub.url))
+        .header(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            "device-a",
+        )
+        .json(&DirectSessionRegistration {
+            agent: Some("codex".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        })
+        .send()
+        .await
+        .expect("PUT direct");
+    assert!(listed.status().is_success(), "premise: {}", listed.status());
+
+    let item = format!("{sent}@1700000000000");
+    let mut relayed = None;
+    for _ in 0..100 {
+        let (status, body) = post_decision(&hub.url, sent, &item).await;
+        // Until the reverse stream is open the hub answers 503
+        // origin_unreachable and sends nothing.
+        if status != 503 {
+            relayed = Some((status, body));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (status, body) = relayed.expect("the hub reaches the origin");
+    assert_eq!(
+        status,
+        200,
+        "the origin's answer is relayed: {body}\n{}",
+        log.contents()
+    );
+    assert_eq!(body["outcome"], "delivered", "{body}");
+    let decisions = sessions.decisions();
+    assert_eq!(decisions.len(), 1, "{decisions:?}\n{}", log.contents());
+    let (session_id, decision) = &decisions[0];
+    assert_eq!(session_id, sent);
+    assert_eq!(decision.item_id, item);
+    assert_eq!(decision.claimant, "evaluation-scheduler:elsewhere");
+    assert_eq!(decision.request_id.as_deref(), Some("toolu_01Relayed"));
+    assert_eq!(decision.action.answer.as_deref(), Some("JWT (Recommended)"));
+    let operation_id = decision.operation_id.clone().expect("the hub names the delivery");
+    assert_eq!(body["operationId"], operation_id.as_str(), "{body}");
+
+    let (status, body) =
+        post_decision(&hub.url, not_sent, &format!("{not_sent}@1700000000000")).await;
+    assert_eq!(status, 404, "{body}\n{}", log.contents());
+    assert_eq!(body["code"], "session_not_found", "{body}");
+    assert_eq!(
+        sessions.decisions().len(),
+        1,
+        "nothing reaches a session this machine did not send that hub"
+    );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// FM25 S3b: the claim of a direct session's item is taken at its origin.
+// ---------------------------------------------------------------------------
+
+/// How long a positive check of the claim relay waits for what is due.
+const RELAY_DUE: Duration = Duration::from_secs(20);
+
+/// How long a negative check of the claim relay waits for what must not come.
+const RELAY_QUIET: Duration = Duration::from_millis(1500);
+
+/// The origin's device id in the claim relay tests.
+const ORIGIN_DEVICE: &str = "device-b";
+
+/// The question the origin's session waits on, and the tool use it parked on.
+const RELAY_QUESTION: &str = "Which authentication method should I implement?";
+const RELAY_PARKED_ON: &str = "toolu_01RelayQuestion";
+
+/// A real REST server over its own database, built as the daemon and the hub
+/// build theirs (the production dependencies, without a task executor), whose
+/// state the test keeps: the hub, or the origin daemon's REST state, which
+/// `AppStateLocalSessions` answers the hub's reverse stream from. Its
+/// recorder is a `TestTaskController`, which records what a live session
+/// receives instead of running an agent.
+struct StateServer {
+    url: String,
+    /// Boxed: the state is large, and the test body's future stays small.
+    state: Box<ah_rest_server::state::AppState>,
+    claims: ah_rest_server::inbox_claims::InboxClaims,
+    controller: Arc<ah_rest_server::test_harness::test_controller::TestTaskController>,
+    task: tokio::task::JoinHandle<()>,
+    background: Vec<tokio::task::AbortHandle>,
+}
+
+impl StateServer {
+    /// A server over `dir`, running by `clock`; it keeps recordings (as a hub
+    /// keeps the uploads it is sent) when `recordings`, and its evaluation
+    /// scheduler decides with `manager` when given.
+    fn start(
+        dir: PathBuf,
+        clock: Arc<ah_rest_server::cache_warmth::ManualWarmthClock>,
+        recordings: bool,
+        manager: Option<ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Self> + Send>> {
+        Box::pin(async move {
+            std::fs::create_dir_all(&dir).expect("server dir");
+            let claims = ah_rest_server::inbox_claims::InboxClaims::default();
+            let config = ah_rest_server::ServerConfig {
+                bind_addr: "127.0.0.1:0".parse().unwrap(),
+                database_path: dir.join("server.sqlite").to_string_lossy().to_string(),
+                recordings_dir: recordings.then(|| dir.join("recordings")),
+                inbox_claims: claims.clone(),
+                acp: ah_rest_server::config::AcpConfig {
+                    enabled: false,
+                    bind_addr: "127.0.0.1:0".parse().unwrap(),
+                    ..ah_rest_server::config::AcpConfig::default()
+                },
+                ..ah_rest_server::ServerConfig::default()
+            };
+            if let Some(setup) = manager {
+                config.manager_evaluation.install(setup);
+            }
+            let (mut state, background) =
+                ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(
+                    config.clone(),
+                )
+                .await
+                .expect("the server's state")
+                .into_state_with_abort_handles();
+            let controller =
+                Arc::new(ah_rest_server::test_harness::test_controller::TestTaskController::new());
+            state.task_controller = Some(controller.clone());
+            state.cache_warmth.use_clock(clock);
+            let kept = Box::new(state.clone());
+            let bound = Box::pin(ah_rest_server::Server::with_state(config, state))
+                .await
+                .expect("the server")
+                .bind()
+                .await
+                .expect("bind the server");
+            let url = format!("http://{}", bound.local_addr());
+            let task = tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            Self {
+                url,
+                state: kept,
+                claims,
+                controller,
+                task,
+                background,
+            }
+        })
+    }
+
+    /// The live claim this server holds on `item` now, by claimant.
+    fn holder(&self, item: &str) -> Option<String> {
+        let now = u64::try_from(self.state.cache_warmth.clock().now().timestamp_millis())
+            .unwrap_or_default();
+        self.claims.holder(item, now).map(|claim| claim.claimant)
+    }
+
+    /// The ids this server's inbox lists.
+    async fn inbox_ids(&self) -> Vec<String> {
+        let Ok(response) = reqwest::get(format!("{}/api/v1/inbox", self.url)).await else {
+            return Vec::new();
+        };
+        let inbox: serde_json::Value = response.json().await.unwrap_or_default();
+        inbox["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `POST /api/v1/inbox/items/{item}/claim` here as `claimant`.
+    async fn claim(&self, item: &str, claimant: &str) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!("{}/api/v1/inbox/items/{item}/claim", self.url))
+            .json(&serde_json::json!({ "claimant": claimant }))
+            .send()
+            .await
+            .expect("POST claim");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    /// `DELETE /api/v1/inbox/items/{item}/claim?claimant=` here.
+    async fn release(&self, item: &str, claimant: &str) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .delete(format!("{}/api/v1/inbox/items/{item}/claim", self.url))
+            .query(&[("claimant", claimant)])
+            .send()
+            .await
+            .expect("DELETE claim");
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or_default())
+    }
+
+    /// Whether the origin's reverse stream to this server is live.
+    fn origin_connected(&self) -> bool {
+        let org = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        self.state.daemon_channels.is_connected(&org, ORIGIN_DEVICE)
+    }
+}
+
+impl Drop for StateServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        for handle in &self.background {
+            handle.abort();
+        }
+    }
+}
+
+/// Write `events` of `session_id` into the AHR recording under `recordings`
+/// that the origin's direct upstream uploads, as its recorder writes them.
+fn record_events(recordings: &Path, session_id: &str, events: &[SessionEvent]) {
+    let registry = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+        recordings.to_path_buf(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    for (seq, event) in events.iter().enumerate() {
+        registry
+            .write_event(session_id, event, u32::try_from(seq).unwrap())
+            .expect("record an event");
+    }
+    registry.flush_session(session_id);
+}
+
+/// A running session in `origin`'s store that consents to answered questions
+/// (`--auto-answer questions`), parked at `at_ms` on [`RELAY_QUESTION`], its
+/// events also recorded under `recordings` for the direct upstream to send.
+/// Returns the session and its item's id.
+async fn waiting_direct_session(
+    origin: &StateServer,
+    recordings: &Path,
+    at_ms: u64,
+) -> (String, String) {
+    let mut request =
+        ah_rest_server::test_harness::rest_harness::RestHarness::sample_task_request();
+    request.manager = Some(ah_rest_api_contract::ManagerRequest {
+        auto_answer: vec![ah_domain_types::AutoAnswerCategory::Questions],
+        ..ah_rest_api_contract::ManagerRequest::default()
+    });
+    let store = &origin.state.session_store;
+    let session_id = store
+        .create_session(&request)
+        .await
+        .expect("create session")
+        .into_iter()
+        .next()
+        .expect("one session");
+    let mut stored = store.get_session(&session_id).await.expect("read").expect("session");
+    stored.session.status = SessionStatus::Running;
+    store.update_session(&session_id, &stored).await.expect("running");
+    let events = [
+        SessionEvent::thought(
+            "I read auth.rs: sessions use cookies today".to_string(),
+            None,
+            at_ms - 1_000,
+        ),
+        SessionEvent::agent_question(
+            RELAY_PARKED_ON,
+            ah_rest_api_contract::SessionAgentQuestionKind::SingleChoice,
+            RELAY_QUESTION,
+            &[],
+            at_ms,
+        ),
+        SessionEvent::session_awaiting_input(RELAY_PARKED_ON, at_ms),
+    ];
+    for event in &events {
+        store.add_session_event(&session_id, event.clone()).await.expect("event");
+    }
+    record_events(recordings, &session_id, &events);
+    (session_id.clone(), format!("{session_id}@{at_ms}"))
+}
+
+/// A hub, a daemon B (the origin) holding a waiting direct session it
+/// registers with the hub and uploads to it, and B's reverse stream to the
+/// hub, live.
+struct ClaimRelay {
+    _dir: tempfile::TempDir,
+    clock: Arc<ah_rest_server::cache_warmth::ManualWarmthClock>,
+    now: chrono::DateTime<chrono::Utc>,
+    hub: StateServer,
+    origin: StateServer,
+    /// B's recordings, which its direct upstream sends.
+    recordings: PathBuf,
+    session: String,
+    item: String,
+    pool: ServerConnectionPool,
+    upstream: DirectUpstream,
+}
+
+impl ClaimRelay {
+    /// The fleet, the hub's scheduler deciding with `hub_manager` when given.
+    fn start(
+        hub_manager: Option<ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Self> + Send>> {
+        Box::pin(async move {
+            let dir = tempfile::tempdir().unwrap();
+            let now =
+                chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).expect("now");
+            let clock = Arc::new(ah_rest_server::cache_warmth::ManualWarmthClock::new(now));
+            let hub =
+                StateServer::start(dir.path().join("hub"), clock.clone(), true, hub_manager).await;
+            let origin =
+                StateServer::start(dir.path().join("origin"), clock.clone(), false, None).await;
+            let recordings = dir.path().join("origin-recordings");
+            let at_ms = u64::try_from(now.timestamp_millis()).unwrap();
+            let (session, item) = waiting_direct_session(&origin, &recordings, at_ms).await;
+            let pool = pool_for(Some(&hub.url));
+            let upstream = DirectUpstream::start(
+                pool.clone(),
+                recordings.clone(),
+                ORIGIN_DEVICE.to_string(),
+                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
+                    (*origin.state).clone(),
+                )),
+                fast_config(),
+            );
+            assert!(wait_until(RELAY_DUE, || !pool.status().is_empty()).await);
+            upstream.session_started(&session);
+            let fleet = Self {
+                _dir: dir,
+                clock,
+                now,
+                hub,
+                origin,
+                recordings,
+                session,
+                item,
+                pool,
+                upstream,
+            };
+            fleet.listed_on_the_hub(&fleet.item.clone()).await;
+            fleet
+        })
+    }
+
+    /// Wait until the hub lists `item`, uploaded by the origin, and holds
+    /// the origin's reverse stream.
+    async fn listed_on_the_hub(&self, item: &str) {
+        let until = tokio::time::Instant::now() + RELAY_DUE;
+        loop {
+            let ids = self.hub.inbox_ids().await;
+            if ids.iter().any(|id| id == item) && self.hub.origin_connected() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < until,
+                "premise: the hub lists the origin's item {item} (it lists {ids:?}) and holds \
+                 its reverse stream ({})",
+                self.hub.origin_connected()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn at(&self, after: chrono::Duration) {
+        self.clock.set(self.now + after);
+    }
+}
+
+/// FM25 S3b (`specs/REST-Service/API.md` § Claim an inbox item, the relay to
+/// a direct session's origin; daemon-channel kinds `claimItem` and
+/// `releaseClaim`). A claim on a direct session's item posted to the hub is
+/// taken at the session's origin, in the origin's own claims, and the
+/// origin's answer is relayed unchanged: `200` with the origin's lease, a
+/// second claimant's `409` naming the holder, a renewal's later
+/// `expiresAt`. A release is relayed too, and releases only the named
+/// claimant's claim. The hub keeps no claim of its own for the item. While
+/// the origin's reverse stream is down, a claim, a renewal and a release are
+/// answered `503 origin_unreachable`, and nothing changes at the origin.
+///
+/// @spec specs/REST-Service/API.md#claim-an-inbox-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hub_claims_a_direct_sessions_item_at_its_origin() {
+    let relay = ClaimRelay::start(None).await;
+    let item = relay.item.clone();
+    let (one, two) = ("evaluation-scheduler:one", "evaluation-scheduler:two");
+
+    let (status, first) = relay.hub.claim(&item, one).await;
+    assert_eq!(status, 200, "the origin's claim is relayed: {first}");
+    assert_eq!(first["claimant"], one, "{first}");
+    assert_eq!(
+        relay.origin.holder(&item).as_deref(),
+        Some(one),
+        "the claim is taken in the origin's own claims"
+    );
+    assert_eq!(
+        relay.hub.holder(&item),
+        None,
+        "the hub keeps no claim of its own"
+    );
+
+    let (status, held) = relay.hub.claim(&item, two).await;
+    assert_eq!(
+        status, 409,
+        "another claimant gets the origin's answer: {held}"
+    );
+    assert_eq!(
+        held["claimant"], one,
+        "the origin's holder is named: {held}"
+    );
+    assert_eq!(relay.hub.holder(&item), None);
+
+    relay.at(chrono::Duration::minutes(1));
+    let (status, renewed) = relay.hub.claim(&item, one).await;
+    assert_eq!(status, 200, "the renewal is relayed: {renewed}");
+    let lapse = |body: &serde_json::Value| {
+        chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().expect("expiresAt"))
+            .expect("an RFC 3339 expiresAt")
+    };
+    assert!(
+        lapse(&renewed) > lapse(&first),
+        "the renewal moves the origin's lease: {first} then {renewed}"
+    );
+
+    let (status, _) = relay.hub.release(&item, two).await;
+    assert_eq!(status, 204);
+    assert_eq!(
+        relay.origin.holder(&item).as_deref(),
+        Some(one),
+        "a release names its claimant: another's claim stays"
+    );
+    let (status, _) = relay.hub.release(&item, one).await;
+    assert_eq!(status, 204);
+    assert_eq!(
+        relay.origin.holder(&item),
+        None,
+        "the release reaches the origin"
+    );
+
+    let (status, body) = relay.hub.claim(&item, one).await;
+    assert_eq!(status, 200, "{body}");
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+    assert!(
+        wait_until(RELAY_DUE, || !relay.hub.origin_connected()).await,
+        "premise: the origin's reverse stream ends"
+    );
+    for (status, body) in [
+        relay.hub.claim(&item, one).await,
+        relay.hub.claim(&item, two).await,
+        relay.hub.release(&item, one).await,
+    ] {
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (503, Some("origin_unreachable")),
+            "{body}"
+        );
+    }
+    assert_eq!(
+        relay.origin.holder(&item).as_deref(),
+        Some(one),
+        "nothing is claimed or released at the origin while it cannot be reached"
+    );
+    assert_eq!(relay.hub.holder(&item), None, "and nothing on the hub");
+}
+
+/// How long the inbox stream takes to send a claim's change when it is woken:
+/// well within its `SAFETY_INTERVAL` (30 s), after which it would re-read
+/// without being woken.
+const STREAM_WOKEN: Duration = Duration::from_secs(10);
+
+/// An open `GET /api/v1/inbox/events` stream, read frame by frame.
+struct InboxStream {
+    response: reqwest::Response,
+    buffer: String,
+}
+
+impl InboxStream {
+    /// The stream of the server at `url`, past its first frame (`resync`).
+    async fn open(url: &str) -> Self {
+        let response = reqwest::get(format!("{url}/api/v1/inbox/events"))
+            .await
+            .expect("GET /api/v1/inbox/events");
+        assert!(response.status().is_success(), "{}", response.status());
+        let mut stream = Self {
+            response,
+            buffer: String::new(),
+        };
+        let (event, data) = stream.frame().await;
+        assert_eq!(event, "resync", "the stream starts with a resync: {data}");
+        stream
+    }
+
+    /// The next frame with an `event`, as its event and its `data`.
+    async fn frame(&mut self) -> (String, serde_json::Value) {
+        loop {
+            if let Some(end) = self.buffer.find("\n\n") {
+                let block: String = self.buffer.drain(..end + 2).collect();
+                let mut event = String::new();
+                let mut data = String::new();
+                for line in block.lines() {
+                    if let Some(value) = line.strip_prefix("event:") {
+                        event = value.trim().to_string();
+                    } else if let Some(value) = line.strip_prefix("data:") {
+                        data.push_str(value.trim());
+                    }
+                }
+                if !event.is_empty() {
+                    return (event, serde_json::from_str(&data).expect("a JSON frame"));
+                }
+                continue;
+            }
+            let chunk = self.response.chunk().await.expect("bytes").expect("the stream stays open");
+            self.buffer.push_str(&String::from_utf8_lossy(&chunk).replace("\r\n", "\n"));
+        }
+    }
+
+    /// The first `changed` frame naming a change of `item`'s claim within
+    /// `limit`, or `None`.
+    async fn claim_change(&mut self, item: &str, limit: Duration) -> Option<serde_json::Value> {
+        tokio::time::timeout(limit, async {
+            loop {
+                let (event, data) = self.frame().await;
+                let names_item = data["claims"]
+                    .as_array()
+                    .is_some_and(|claims| claims.iter().any(|claimed| claimed == item));
+                if event == "changed" && names_item {
+                    return data;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+}
+
+/// FM25 S3b with Hub Hot-Path Performance HHP-M3 (`specs/REST-Service/API.md`
+/// § The inbox stream: "each fleet server's own stream covers its own"; §
+/// Claim an inbox item, the relay to a direct session's origin). A claim on a
+/// direct session's item posted to the hub is taken at the origin, and the
+/// origin's inbox stream says so at once, as for a claim taken there: a
+/// `changed` frame naming the item's claim, for the claim and for its
+/// release. The hub's stream names no claim of the item: the hub holds none.
+///
+/// @spec specs/REST-Service/API.md#inbox-stream
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relayed_claim_wakes_the_origins_inbox_stream_and_not_the_hubs() {
+    let relay = ClaimRelay::start(None).await;
+    let item = relay.item.clone();
+    let claimant = "evaluation-scheduler:one";
+    let mut origin = InboxStream::open(&relay.origin.url).await;
+    let mut hub = InboxStream::open(&relay.hub.url).await;
+
+    let (status, body) = relay.hub.claim(&item, claimant).await;
+    assert_eq!(status, 200, "the origin's claim is relayed: {body}");
+    let claimed = origin.claim_change(&item, STREAM_WOKEN).await;
+    assert!(
+        claimed.is_some(),
+        "the origin's stream names the claim at once"
+    );
+
+    let (status, _) = relay.hub.release(&item, claimant).await;
+    assert_eq!(status, 204);
+    let released = origin.claim_change(&item, STREAM_WOKEN).await;
+    assert!(
+        released.is_some(),
+        "the origin's stream names the release at once"
+    );
+    assert_eq!(relay.origin.holder(&item), None);
+
+    assert_eq!(
+        hub.claim_change(&item, RELAY_QUIET * 2).await,
+        None,
+        "the hub's stream names no claim of the item: the hub holds none"
+    );
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+}
+
+/// FM25 S3b (daemon-channel kinds `claimItem` and `releaseClaim`, "the same
+/// session rule as for `prompt`"). The origin takes a relayed claim only for
+/// a session it sends that hub. The hub lists a second waiting session under
+/// the same origin device, uploaded by another daemon of that machine (an
+/// isolated one, which holds no reverse stream); the daemon holding the
+/// stream never sent it there, though its own inbox lists that item too.
+/// A claim and a release relayed for it are answered `404
+/// session_not_found`, and the origin's claims do not change; a claim for
+/// the session it sent is taken.
+///
+/// @spec specs/REST-Service/API.md#claim-an-inbox-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_down_the_reverse_stream_is_taken_only_for_a_session_sent_there() {
+    let relay = ClaimRelay::start(None).await;
+    let isolated_recordings = relay.recordings.with_file_name("isolated-recordings");
+    let at_ms = u64::try_from(relay.now.timestamp_millis()).unwrap() + 5_000;
+    let (other, other_item) =
+        waiting_direct_session(&relay.origin, &isolated_recordings, at_ms).await;
+    let isolated_pool = pool_for(Some(&relay.hub.url));
+    let isolated = DirectUpstream::start(
+        isolated_pool.clone(),
+        isolated_recordings,
+        ORIGIN_DEVICE.to_string(),
+        Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
+            (*relay.origin.state).clone(),
+        )),
+        DirectUpstreamConfig {
+            reverse_stream: false,
+            ..fast_config()
+        },
+    );
+    assert!(wait_until(RELAY_DUE, || !isolated_pool.status().is_empty()).await);
+    isolated.session_started(&other);
+    relay.listed_on_the_hub(&other_item).await;
+    assert!(
+        relay.origin.inbox_ids().await.contains(&other_item),
+        "premise: the origin's own inbox lists the item"
+    );
+    assert!(
+        !outbox_path(&relay.recordings, &other, "hub").exists(),
+        "premise: the daemon holding the stream never sent the session"
+    );
+
+    let (status, body) = relay.hub.claim(&other_item, "evaluation-scheduler:one").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("session_not_found")),
+        "{body}"
+    );
+    assert_eq!(relay.origin.holder(&other_item), None, "no claim is taken");
+    assert_eq!(relay.hub.holder(&other_item), None, "nor on the hub");
+
+    // The origin's own scheduler holds it; a relayed release does not free it.
+    let now = u64::try_from(
+        ah_rest_server::cache_warmth::WarmthClock::now(relay.clock.as_ref()).timestamp_millis(),
+    )
+    .unwrap();
+    relay
+        .origin
+        .claims
+        .claim(&other_item, "evaluation-scheduler:local", now)
+        .expect("claim");
+    let (status, body) = relay.hub.release(&other_item, "evaluation-scheduler:local").await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("session_not_found")),
+        "{body}"
+    );
+    assert_eq!(
+        relay.origin.holder(&other_item).as_deref(),
+        Some("evaluation-scheduler:local"),
+        "nothing is released for a session not sent there"
+    );
+
+    let (status, body) = relay.hub.claim(&relay.item, "evaluation-scheduler:one").await;
+    assert_eq!(status, 200, "the session sent there is claimed: {body}");
+    assert_eq!(
+        relay.origin.holder(&relay.item).as_deref(),
+        Some("evaluation-scheduler:one")
+    );
+    isolated.shutdown();
+    isolated_pool.shutdown();
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+}
+
+/// A Manager LLM that answers as its script says, but only once the test
+/// lets it, so the test can look at the claims while the Manager decides.
+struct GatedRelayLlm {
+    inner: Arc<ah_manager_agent::decision::ScriptedManagerLlm>,
+    asked: tokio::sync::Semaphore,
+    gate: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl ah_manager_agent::decision::ManagerLlm for GatedRelayLlm {
+    async fn respond(
+        &self,
+        situation: ah_manager_agent::decision::ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ah_manager_agent::decision::ManagerLlmError> {
+        self.asked.add_permits(1);
+        self.gate.acquire().await.expect("gate open").forget();
+        self.inner.respond(situation, prompt).await
+    }
+}
+
+/// A gated Manager that answers questions, and the scheduler setup over it.
+fn gated_manager() -> (
+    Arc<GatedRelayLlm>,
+    ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup,
+) {
+    let scripted = Arc::new(ah_manager_agent::decision::ScriptedManagerLlm::new().with(
+        ah_manager_agent::decision::ManagerSituation::AnswerImplementerQuestion,
+        r#"{"action":"answer_blocking_question","answer":"JWT (Recommended)"}"#,
+    ));
+    let llm = Arc::new(GatedRelayLlm {
+        inner: scripted,
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let setup = ah_rest_server::evaluation_scheduler::ManagerEvaluationSetup::new(llm.clone());
+    (llm, setup)
+}
+
+/// Wait until `llm` is asked once more; panics after [`RELAY_DUE`].
+async fn asked(llm: &GatedRelayLlm) {
+    tokio::time::timeout(RELAY_DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked")
+        .expect("open")
+        .forget();
+}
+
+/// The live claim `server` holds on `item` once `done` holds of it, or as it
+/// reads after [`RELAY_DUE`].
+async fn holder_once(
+    server: &StateServer,
+    item: &str,
+    done: impl Fn(&Option<String>) -> bool,
+) -> Option<String> {
+    let until = tokio::time::Instant::now() + RELAY_DUE;
+    loop {
+        let holder = server.holder(item);
+        if done(&holder) || tokio::time::Instant::now() >= until {
+            return holder;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// What `server`'s recorder received for `session_id` once something did,
+/// or after [`RELAY_DUE`].
+async fn frames_once(
+    server: &StateServer,
+    session_id: &str,
+) -> Vec<ah_rest_server::test_harness::test_controller::InjectedFrame> {
+    let until = tokio::time::Instant::now() + RELAY_DUE;
+    loop {
+        let frames = server.controller.injected_frames(session_id).await;
+        if !frames.is_empty() || tokio::time::Instant::now() >= until {
+            return frames;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The Manager's answer as the recorder's question pipe receives it.
+fn relayed_answer() -> Vec<ah_rest_server::test_harness::test_controller::InjectedFrame> {
+    vec![
+        ah_rest_server::test_harness::test_controller::InjectedFrame::ManagerQuestionAnswer(
+            b"JWT (Recommended)".to_vec(),
+        ),
+    ]
+}
+
+/// What a scheduler's Manager decided, and every scheduler's evaluation
+/// after it, for an item of a direct session: exactly one answer reaches
+/// the origin's recorder, nothing is delivered on the hub, the origin's
+/// claim is released, and past the scheduler's minute retry the Manager is
+/// not asked again.
+async fn answered_once(relay: &ClaimRelay, llm: &GatedRelayLlm, claimant: &str) {
+    let item = &relay.item;
+    let held = holder_once(&relay.origin, item, Option::is_some).await;
+    assert_eq!(
+        held.as_deref(),
+        Some(claimant),
+        "the scheduler's claim is held at the origin while its Manager decides"
+    );
+    assert_eq!(
+        relay.hub.holder(item),
+        None,
+        "the hub keeps no claim of its own"
+    );
+    llm.gate.add_permits(1);
+    let frames = frames_once(&relay.origin, &relay.session).await;
+    assert_eq!(
+        frames,
+        relayed_answer(),
+        "the origin's session receives the Manager's answer through its recorder"
+    );
+    assert!(
+        relay.hub.controller.injected_frames(&relay.session).await.is_empty(),
+        "nothing is delivered on the hub"
+    );
+    let released = holder_once(&relay.origin, item, Option::is_none).await;
+    assert_eq!(released, None, "the claim is released at the origin");
+    // Past `EVALUATION_RETRY`: a decision refused at the origin is evaluated
+    // again a minute later, asking the Manager again.
+    llm.gate.add_permits(4);
+    relay.at(chrono::Duration::minutes(54) + chrono::Duration::seconds(61));
+    tokio::time::sleep(RELAY_QUIET).await;
+    relay.at(chrono::Duration::minutes(56) + chrono::Duration::seconds(30));
+    tokio::time::sleep(RELAY_QUIET).await;
+    assert_eq!(
+        llm.asked.available_permits(),
+        0,
+        "the Manager is asked once in all, over more than a minute of the scheduler's time"
+    );
+    assert_eq!(
+        relay.origin.controller.injected_frames(&relay.session).await,
+        relayed_answer(),
+        "one answer, delivered once"
+    );
+}
+
+/// FM25 S3b, the daemon variant (`specs/Manager-Agent.md` § The evaluation
+/// scheduler, "Sessions on other servers"). A's scheduler, whose fleet is
+/// the hub (over the daemon's own connection pool, `UpstreamBroker`),
+/// evaluates an item of B's direct session, which the hub lists from B's
+/// upload. A claims it on the hub, and the hub takes the claim at B; A's
+/// Manager decides; the decision goes to the hub and down B's reverse
+/// stream, where B finds the claim held by A and delivers: B's recorder
+/// receives the answer exactly once, and the Manager is asked once.
+///
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+/// @spec specs/REST-Service/API.md#claim-an-inbox-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_daemons_manager_answers_a_direct_session_through_the_hub() {
+    let relay = ClaimRelay::start(None).await;
+    let (llm, setup) = gated_manager();
+    let claimant = setup.claimant.wire();
+    let a_pool = pool_for(Some(&relay.hub.url));
+    assert!(
+        wait_until(RELAY_DUE, || a_pool.status().iter().any(|status| status
+            .state
+            == ah_server::server_pool::ConnectionState::Online))
+        .await,
+        "premise: A reaches the hub"
+    );
+    let a_config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..ah_rest_server::config::AcpConfig::default()
+        },
+        ..ah_rest_server::ServerConfig::default()
+    };
+    a_config.manager_evaluation.install(setup);
+    a_config
+        .fleet_upstream
+        .install(Arc::new(ah_server::upstream::UpstreamBroker::start(
+            a_pool.clone(),
+        )));
+    let a_controller =
+        Arc::new(ah_rest_server::test_harness::test_controller::TestTaskController::new());
+    let a = Box::pin(
+        ah_rest_server::test_harness::rest_harness::RestHarness::start_with_config(
+            a_controller.clone(),
+            a_config,
+        ),
+    )
+    .await;
+    a.cache_warmth.use_clock(relay.clock.clone());
+    // The harness installs the clock after A started: a viewing heartbeat for
+    // a session of A's own wakes A's scheduler to read its fleet and plan on
+    // the test clock. That session never waits, so it holds nothing.
+    let idle = a.create_session().await;
+    a.set_session_status(&idle, SessionStatus::Running).await;
+    let viewed = reqwest::Client::new()
+        .put(format!("{}/api/v1/sessions/{idle}/viewing", a.rest_url))
+        .send()
+        .await
+        .expect("PUT viewing");
+    assert_eq!(viewed.status().as_u16(), 204);
+
+    relay.at(chrono::Duration::minutes(54));
+    asked(&llm).await;
+    answered_once(&relay, &llm, &claimant).await;
+    assert!(
+        a_controller.injected_frames(&relay.session).await.is_empty(),
+        "nothing is delivered on A"
+    );
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+    a_pool.shutdown();
+}
+
+/// FM25 S3b, the hub variant (`specs/Manager-Agent.md` § The evaluation
+/// scheduler, "Sessions on other servers": the claim of a direct session's
+/// item is taken at the session's origin, "so the hub's scheduler and the
+/// origin's scheduler never both decide the item"). The hub's own
+/// scheduler evaluates the direct session's item it lists: it claims it at
+/// B, down B's reverse stream, holds no claim of its own, and its decision
+/// goes down the same stream, where B finds the claim held and delivers once.
+///
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_hubs_manager_answers_a_direct_session_at_its_origin() {
+    let (llm, setup) = gated_manager();
+    let claimant = setup.claimant.wire();
+    let relay = ClaimRelay::start(Some(setup)).await;
+    relay.at(chrono::Duration::minutes(54));
+    asked(&llm).await;
+    answered_once(&relay, &llm, &claimant).await;
+    relay.upstream.shutdown();
+    relay.pool.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// OBS-M16 (l): the registrations a reconnect owes go in bulk
+// (`PUT /api/v1/direct-sessions`, specs/REST-Service/API.md as committed in
+// ada4c67d2151 and a0fa473cca2b on `hub-perf-direct-bulk-spec-wip`).
+//
+// Mocks: a loopback stand-in for the hub, because the hub's bulk route is the
+// hub owner's (roster's Build E) and does not exist yet. The stand-in answers
+// the way the spec says, and records what the daemon sent: how many requests
+// reached it and how large each was, which a real hub cannot say per test.
+// The daemon, its upload worker, the pool and the outbox files are real.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum BulkMode {
+    /// Every entry registered.
+    Accept,
+    /// An id containing `gone` is `gone`, one containing `refused` is
+    /// `refused`, the others registered.
+    Mixed,
+    /// A request of more than this many sessions is `413` with the limit.
+    Limit(usize),
+    /// No bulk route here: `404`.
+    Missing,
+    /// The first bulk request fails as a whole with `503`, writing nothing.
+    FailFirst,
+    /// Every bulk request is a whole-request `401` (an expired credential).
+    Unauthorized,
+    /// Every bulk request is a `400` (malformed: this daemon's bug).
+    Malformed,
+    /// Every bulk request is a whole-request `403`.
+    Forbidden,
+}
+
+#[derive(Default)]
+struct BulkCounts {
+    per_session: AtomicUsize,
+    bulk_requests: AtomicUsize,
+    /// The size of each bulk request the stand-in accepted.
+    accepted_sizes: Mutex<Vec<usize>>,
+    /// The health probe answers `503` while set (a staged outage).
+    unhealthy: std::sync::atomic::AtomicBool,
+}
+
+async fn start_bulk_server(mode: BulkMode, counts: Arc<BulkCounts>) -> String {
+    let per_session = counts.clone();
+    let health = counts.clone();
+    let bulk = counts;
+    let app = Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(move || {
+                let counts = health.clone();
+                async move {
+                    if counts.unhealthy.load(Ordering::SeqCst) {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        axum::Json(serde_json::json!({"status": "ok"})).into_response()
+                    }
+                }
+            }),
+        )
+        .route("/api/v1/metrics/tokens", get(idle_sse))
+        .route("/api/v1/daemon-channel", get(idle_sse))
+        .route(
+            "/api/v1/sessions/:id/direct",
+            put(move || {
+                let counts = per_session.clone();
+                async move {
+                    counts.per_session.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({"sessionId": "s", "origin": "o"})),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/api/v1/direct-sessions",
+            put(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let counts = bulk.clone();
+                async move {
+                    let nth = counts.bulk_requests.fetch_add(1, Ordering::SeqCst);
+                    let sessions = body["sessions"].as_array().cloned().unwrap_or_default();
+                    match mode {
+                        BulkMode::Missing => return StatusCode::NOT_FOUND.into_response(),
+                        BulkMode::Unauthorized => return StatusCode::UNAUTHORIZED.into_response(),
+                        BulkMode::Malformed => return StatusCode::BAD_REQUEST.into_response(),
+                        BulkMode::Forbidden => return StatusCode::FORBIDDEN.into_response(),
+                        BulkMode::FailFirst if nth == 0 => {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        BulkMode::Limit(limit) if sessions.len() > limit => {
+                            return (
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                axum::Json(serde_json::json!({
+                                    "code": "too_many_sessions",
+                                    "limit": limit,
+                                })),
+                            )
+                                .into_response();
+                        }
+                        _ => {}
+                    }
+                    counts.accepted_sizes.lock().unwrap().push(sessions.len());
+                    let results: Vec<serde_json::Value> = sessions
+                        .iter()
+                        .map(|session| {
+                            let id = session["id"].as_str().unwrap_or_default();
+                            if mode == BulkMode::Mixed && id.contains("gone") {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "gone",
+                                    "code": "session_deleted",
+                                    "message": "the session was deleted on this server",
+                                })
+                            } else if mode == BulkMode::Mixed && id.contains("refused") {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "refused",
+                                    "code": "session_conflict",
+                                    "message": "another origin holds the session",
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "id": id,
+                                    "outcome": "registered",
+                                    "handle": {
+                                        "scope": "host",
+                                        "qualifier": "hub",
+                                        "name": id,
+                                        "display": format!("hub:{id}"),
+                                    },
+                                })
+                            }
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({ "sessions": results })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/sessions/:id/recording/append",
+            post(|headers: axum::http::HeaderMap| async move {
+                let last_seq = headers
+                    .get("x-ah-last-event-seq")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_default();
+                axum::Json(ah_rest_api_contract::RecordingAppendResponse {
+                    acknowledged_seq: last_seq,
+                })
+                .into_response()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    url
+}
+
+/// A daemon whose live `ids` are all owed to the stand-in when its server joins
+/// the pool, so the first connection's pass sees every one of them.
+struct BulkRun {
+    tmp: tempfile::TempDir,
+    upstream: DirectUpstream,
+    pool: ServerConnectionPool,
+}
+
+async fn bulk_run(ids: &[String], mode: BulkMode, counts: Arc<BulkCounts>) -> BulkRun {
+    let url = start_bulk_server(mode, counts).await;
+    let tmp = tempfile::tempdir().unwrap();
+    for id in ids {
+        write_events(tmp.path(), id, 1);
+    }
+    let pool = empty_pool();
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    for id in ids {
+        upstream.session_started(id);
+    }
+    pool.reconcile(&catalog_of(&[("hub", &url)], None));
+    BulkRun {
+        tmp,
+        upstream,
+        pool,
+    }
+}
+
+impl BulkRun {
+    fn registered(&self, id: &str) -> bool {
+        read_outbox(self.tmp.path(), id, "hub").is_some_and(|outbox| outbox.is_registered())
+    }
+
+    fn abandoned(&self, id: &str) -> bool {
+        read_outbox(self.tmp.path(), id, "hub").is_some_and(|outbox| outbox.abandoned.is_some())
+    }
+
+    fn finish(self) {
+        self.upstream.shutdown();
+        self.pool.shutdown();
+    }
+}
+
+fn ids(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("s-{n:03}")).collect()
+}
+
+/// 250 live sessions on one reconnect are 3 requests (100, 100, 50), not 250.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reconnect_registers_250_sessions_in_three_requests() {
+    let _log = TestLog::new("bulk-250");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(250);
+    let run = bulk_run(&all, BulkMode::Accept, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(30), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![100, 100, 50]);
+    assert_eq!(counts.bulk_requests.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session PUT"
+    );
+    run.finish();
+}
+
+/// Each entry's outcome is applied to its own session: registered ones are
+/// registered, a `gone` one and a `refused` one end their upload, and none
+/// fails the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mixed_answer_is_applied_session_by_session() {
+    let _log = TestLog::new("bulk-mixed");
+    let counts = Arc::new(BulkCounts::default());
+    let all: Vec<String> = ["s-a", "s-b", "s-gone-1", "s-refused-1", "s-c", "s-d"]
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    let run = bulk_run(&all, BulkMode::Mixed, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            ["s-a", "s-b", "s-c", "s-d"].iter().all(|id| run.registered(id))
+                && run.abandoned("s-gone-1")
+                && run.abandoned("s-refused-1")
+        })
+        .await,
+        "registered ones registered, gone and refused ones given up"
+    );
+    assert!(!run.registered("s-gone-1") && !run.registered("s-refused-1"));
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "one request for all six"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 0);
+    run.finish();
+}
+
+/// A `413` names a smaller limit: the daemon sends the same sessions again in
+/// chunks of that size, and writes nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_413_with_a_smaller_limit_makes_the_daemon_chunk_to_it() {
+    let _log = TestLog::new("bulk-413");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(100);
+    let run = bulk_run(&all, BulkMode::Limit(40), counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![40, 40, 20]);
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        4,
+        "the 413 and three chunks"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 0);
+    run.finish();
+}
+
+/// A server without the route (`404`) is asked once on the connection; every
+/// session then registers on its own, and the bulk route is not tried again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_without_the_route_is_probed_once_and_gets_per_session_puts() {
+    let _log = TestLog::new("bulk-missing");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(5);
+    let run = bulk_run(&all, BulkMode::Missing, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered on its own"
+    );
+    // More passes happen; none asks the bulk route again.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "one probe per connection"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 5);
+    run.finish();
+}
+
+/// A failure of the whole request (`503`) writes nothing; the daemon asks
+/// again under its backoff and the sessions are registered by the next one,
+/// still in bulk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_request_failure_writes_nothing_and_is_retried() {
+    let _log = TestLog::new("bulk-5xx");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(8);
+    let run = bulk_run(&all, BulkMode::FailFirst, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered after the retry"
+    );
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        2,
+        "the failure and the retry"
+    );
+    assert_eq!(*counts.accepted_sizes.lock().unwrap(), vec![8]);
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session fallback on a 5xx"
+    );
+    run.finish();
+}
+
+/// An expired credential (`401` to the whole request) is not a missing route:
+/// no session falls back to its own PUT (that would be one failing request per
+/// session), nothing is registered, and the daemon asks again only under its
+/// backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_401_to_the_bulk_request_does_not_become_per_session_puts() {
+    let _log = TestLog::new("bulk-401");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(33);
+    let run = bulk_run(&all, BulkMode::Unauthorized, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await,
+        "the bulk request is made"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session flood"
+    );
+    assert!(
+        all.iter().all(|id| !run.registered(id)),
+        "nothing registered"
+    );
+    let asked = counts.bulk_requests.load(Ordering::SeqCst);
+    assert!(
+        asked <= 8,
+        "asked again only under the backoff, not once per pass ({asked} requests in ~1.2 s)"
+    );
+    run.finish();
+}
+
+/// A `400` is this daemon's own bug: the sessions still register, each on its
+/// own, for this connection, and the bulk route is asked once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_400_to_the_bulk_request_registers_per_session_for_the_connection() {
+    let _log = TestLog::new("bulk-400");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(4);
+    let run = bulk_run(&all, BulkMode::Malformed, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(20), || all
+            .iter()
+            .all(|id| run.registered(id)))
+        .await,
+        "every session is registered on its own"
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "asked once per connection"
+    );
+    assert_eq!(counts.per_session.load(Ordering::SeqCst), 4);
+    run.finish();
+}
+
+/// A whole-request `403` (valid credential, not allowed) is not retried: one
+/// request on the connection, no per-session PUT, nothing abandoned, and the
+/// next connection asks once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_403_to_the_bulk_request_ends_registering_for_the_connection_only() {
+    let _log = TestLog::new("bulk-403");
+    let counts = Arc::new(BulkCounts::default());
+    let all = ids(6);
+    let run = bulk_run(&all, BulkMode::Forbidden, counts.clone()).await;
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 1)
+        .await
+    );
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        counts.bulk_requests.load(Ordering::SeqCst),
+        1,
+        "exactly one request"
+    );
+    assert_eq!(
+        counts.per_session.load(Ordering::SeqCst),
+        0,
+        "no per-session PUT"
+    );
+    assert!(
+        all.iter().all(|id| !run.registered(id) && !run.abandoned(id)),
+        "nothing registered, nothing given up for good"
+    );
+    // A new connection: the hub goes unreachable and comes back.
+    let connects = run.pool.status().iter().map(|status| status.connects).max().unwrap_or(0);
+    counts.unhealthy.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            run.pool
+                .status()
+                .iter()
+                .any(|status| status.state != ah_server::server_pool::ConnectionState::Online)
+        })
+        .await,
+        "the pool notices the outage"
+    );
+    counts.unhealthy.store(false, Ordering::SeqCst);
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            run.pool.status().iter().any(|status| status.connects > connects)
+        })
+        .await,
+        "the pool connects again"
+    );
+    assert!(
+        wait_until(Duration::from_secs(10), || counts
+            .bulk_requests
+            .load(Ordering::SeqCst)
+            >= 2)
+        .await,
+        "the next connection asks again"
+    );
+    run.finish();
 }

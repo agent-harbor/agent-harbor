@@ -11,6 +11,7 @@ pub mod account_limits;
 pub mod account_standings;
 pub mod active_team;
 pub mod admission;
+pub mod approval_front_ends;
 pub mod binding_budgets;
 pub mod branch_workspaces;
 pub mod cache_gap_samples;
@@ -18,6 +19,7 @@ pub mod chat_history;
 pub mod chat_history_keys;
 pub mod chat_history_lock;
 pub mod chat_install_resolvers;
+pub mod cloud_launcher;
 pub mod cloud_session_watch;
 pub mod cloud_sessions;
 pub mod command_journal;
@@ -30,6 +32,7 @@ pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod credential_pool_claims;
+pub mod daemon_db_conversion;
 pub mod daemon_db_key;
 pub mod db_time;
 pub mod delegated_agents;
@@ -49,6 +52,7 @@ pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
+pub mod extension_owner_grants;
 pub mod fork_sessions;
 pub mod group_commit;
 pub mod history;
@@ -59,10 +63,13 @@ pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
+pub mod inbox_cursors;
 pub mod instance_leases;
 pub mod llm_proxy;
 pub mod llm_proxy_usage_bindings;
+pub mod llm_proxy_usage_records;
 pub mod manager_item_evaluations;
+pub mod manager_session_installers;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -89,12 +96,14 @@ pub mod session_git_state;
 pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
+pub mod session_responsibilities;
 pub mod session_suggestions;
 pub mod session_wait_state;
 pub mod session_workspace_cleanups;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod spend_admission_lock;
 pub mod spend_ledger;
 pub mod sqlcipher;
 pub mod starting_point_selection;
@@ -110,6 +119,7 @@ pub mod tenant;
 #[path = "../tests/support/test_log.rs"]
 mod test_log;
 pub mod vault_storage;
+pub mod vcs_activity;
 pub mod vm_lifecycle;
 pub mod webui_sessions;
 pub mod workflow_runs;
@@ -206,14 +216,21 @@ pub enum Error {
         reason: String,
     },
 
-    /// SDS3 decision 3b: a plaintext SQLite file was not converted to an
-    /// encrypted one because another connection has it open. Nothing changed.
-    #[error("{} is open elsewhere, so it was not encrypted: {reason}", path.display())]
-    DatabaseInUse {
+    /// SDS-AREQ14: an open with a key found the existing SQLite file still
+    /// plaintext. No open converts an existing file to encryption at rest;
+    /// that is the gated, operator-run step
+    /// ([`daemon_db_conversion::convert_database`], `ah server
+    /// encrypt-database`). Nothing was opened or changed
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Converting an existing
+    /// database is a gated step").
+    #[error(
+        "{} is plaintext; an open never converts it (it is converted only by `ah server \
+         encrypt-database`, run by an operator with a verified backup and a key escrow)",
+        path.display()
+    )]
+    PlaintextNotConverted {
         /// The file left plaintext.
         path: std::path::PathBuf,
-        /// What SQLite reported.
-        reason: String,
     },
 
     /// Session-Handles.md SH-AREQ5: the name is held by another live session
@@ -240,6 +257,13 @@ pub enum Error {
     /// Nothing was written.
     #[error("{0}")]
     CloudSessionInvalid(ah_domain_types::cloud_session::InvalidRecord),
+
+    /// CLD-M3: a preflight record or usage reading that may not be stored
+    /// (an invalid account label, a field that is not one short line,
+    /// secret-looking text). Nothing was written
+    /// (`cloud_launcher::CloudAccountRecordStore`).
+    #[error("{0}")]
+    CloudAccountInvalid(ah_domain_types::cloud_account::InvalidAccountRecord),
 }
 
 impl Error {
@@ -334,6 +358,12 @@ pub use account_standings::AccountStandingStore;
 /// which the cache-warmth estimate fits a surface's lifetime
 /// (specs/Inbox-Prioritization.md).
 pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
+/// The cloud-session launcher's account records and launch log
+/// (Claude-Code-Web.md § Design: preflight, launcher and depletion policy, CLD-M3).
+pub use cloud_launcher::{
+    CloudAccountRecordStore, CloudLaunchEnd, CloudLaunchOutcome, CloudLaunchRow, CloudLaunchStore,
+    NewCloudLaunch,
+};
 /// The cloud-session watcher's rows, event log and sink checkpoints
 /// (Claude-Code-Web.md § Design: events and waiting states, CLD-M4).
 pub use cloud_session_watch::{CloudWatchRow, CloudWatchStore, NewCloudEvent, StoredCloudEvent};
@@ -346,14 +376,20 @@ pub use credential_pool_claims::{
 /// The remote proxy's stored usage bindings (LRC-AREQ1, "A binding outlasts a
 /// hub restart").
 pub use llm_proxy_usage_bindings::{ProxyUsageBinding, ProxyUsageBindingStore};
+pub use llm_proxy_usage_records::{ProxyUsageRecordStore, StoredUsageRecord};
+/// The database's spend-admission locks: a transaction-scoped advisory lock
+/// per task and per organization on PostgreSQL (specs/Task-Orchestration-SDK.md
+/// "Spend budget").
+pub use spend_admission_lock::SpendAdmissionLock;
 /// The spend ledger: per-turn spend entries and the window rollups of every
 /// scope a turn falls under, written in one transaction
 /// (specs/Spend-Circuit-Breakers.md).
 pub use spend_ledger::{
-    BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp, BudgetApproval,
-    BudgetApprovalOutcome, BudgetCeilingBase, BudgetRaisedCeiling, SpendApprovalUnit,
-    SpendLedgerEntry, SpendLedgerStore, SpendRecordOutcome, SpendRollupKey, SpendTurn,
-    SpendTurnScopes, SpendWindowRollup, SpendWindowShare, below_hard_threshold, minimum_top_up,
+    AbsoluteTopUpFault, BudgetAncestorCeiling, BudgetAncestorGap, BudgetAncestorTopUp,
+    BudgetApproval, BudgetApprovalOutcome, BudgetCeilingBase, BudgetCeilingGap,
+    BudgetRaisedCeiling, BudgetTopUpAmount, SpendApprovalUnit, SpendLedgerEntry, SpendLedgerStore,
+    SpendRecordOutcome, SpendRollupKey, SpendTurn, SpendTurnScopes, SpendWindowRollup,
+    SpendWindowShare, below_hard_threshold, minimum_top_up,
 };
 /// The recorded state of each workspace's spend circuit breaker, one row per
 /// window epoch, written on a transition (specs/Spend-Circuit-Breakers.md
@@ -364,6 +400,10 @@ pub use workspace_breakers::{
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
+
+/// The installer of each Manager session (specs/Manager-Agent.md FM-AREQ52,
+/// FM23 step 5).
+pub use manager_session_installers::ManagerSessionInstallers;
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
@@ -386,6 +426,9 @@ pub use pending_drafts::{
     ListDraftsFilter, NewPendingDraft, PendingDraft,
 };
 
+pub use approval_front_ends::{
+    ApprovalFrontEnd, ApprovalFrontEnds, Enrolled as FrontEndEnrolled, MAX_FRONT_END_NAME_LEN,
+};
 /// The passkeys people register to confirm themselves on a hosted deployment
 /// (APR-AREQ6).
 pub use person_passkeys::{MAX_CREDENTIAL_ID_LEN, PersonPasskey, PersonPasskeys, Registered};
@@ -484,6 +527,9 @@ pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
     ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
 };
+/// Each organization's owner grants record: its approvals of installed
+/// Extensions' capabilities and their install records.
+pub use extension_owner_grants::{ExtensionOwnerGrantsStore, OwnerGrantsRecord};
 /// Persisted per-command consent records for untrusted `[branch]` lifecycle
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
@@ -492,6 +538,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use inbox_cursors::{InboxCursorKey, InboxCursorRecord, InboxCursorStore};
 pub use manager_item_evaluations::{ManagerItemEvaluationRecord, ManagerItemEvaluations};
 pub use recording_generations::RecordingGenerations;
 pub use recording_summaries::{
@@ -514,7 +561,8 @@ pub use session_suggestions::{
     NewSessionSuggestion, SessionSuggestionRecord, SessionSuggestionStore,
 };
 pub use session_wait_state::{
-    SessionWaitStateRecord, SessionWaitStateStore, StatusDrift, WaitStateOrigin, WaitStateProgress,
+    SessionCardRow, SessionPresence, SessionWaitStateRecord, SessionWaitStateStore, StatusDrift,
+    WaitStateOrigin, WaitStateProgress,
 };
 pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_ARGUMENTS, HOSTED_SHARE_GRANT_RESOLVER_BODY,
@@ -537,6 +585,10 @@ pub use task_operations::{
 /// conditional writes the database decides.
 pub use task_wait_events::{
     DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
+};
+pub use vcs_activity::{
+    VcsActivityCommit, VcsActivityStore, VcsActivityStoreError, VcsActivityStoreResult,
+    VcsAuthorFeatureRecord, VcsAuthorRecord, VcsAuthorStore, VcsForgeLookup,
 };
 /// Durable workflow-graph runs and their node instances (Graph-Workflows
 /// GW4): one row per (task, key), controller steps committed by
@@ -585,9 +637,10 @@ pub use session_obligations::{
     LaunchFenceAbsenceProof, LaunchModelSelection, MAX_RECOVERY_LEASE_SECONDS,
     NativeSessionIdentities, NewSessionObligation, ObligationManagementMode, PayloadPinState,
     PrerequisiteReadyProof, RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryLaunch,
-    RecoveryStatusUpdate, RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
-    SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
+    RecoveryStatusUpdate, RedactedLaunchCapsule, RunnerReportRecording,
+    RuntimePayloadClassification, SessionObligation, SessionObligationLifecycleOperation,
+    SessionObligationLifecycleProbe, SessionObligationStore, StartEffects, StartPhase,
+    StoredContinuationOperation, WORKSPACE_RESERVATION_LEDGER_ENV,
     ambiguous_instruction_generation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
@@ -605,11 +658,11 @@ pub use session_workspace_cleanups::{
 /// materialized per-user rollup.
 pub use telemetry_badges::{
     BADGE_REQUEST_EVENT_KINDS, BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore,
-    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeRequestEventPayload, BadgeSessionOwnership,
-    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
-    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
-    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, badge_owned_request_events_sql,
-    connect_badge_service_pool, hosted_badge_service_role,
+    BadgeOwnedSession, BadgeOwnedSessionRow, BadgeOwnerOrgStore, BadgeRequestEventPayload,
+    BadgeSessionOwnership, BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS,
+    HOSTED_BADGE_SERVICE_POLICY, HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    badge_owned_request_events_sql, connect_badge_service_pool, hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-
@@ -650,8 +703,9 @@ pub use org_cell_directory::{
 /// over the `shards`/`server_nodes` tables, plus the canonical `shard_id`
 /// constructor.
 pub use shards::{
-    ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND, SalvageWindowStore,
-    ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState, shard_id_for,
+    BusyBackoff, ClaimOutcome, DEFAULT_CELL_ID, DEFAULT_PARTITION_ID, DEFAULT_SHARD_KIND,
+    SalvageWindowStore, ServerNodeStore, Shard, ShardError, ShardResult, ShardStore, SplitState,
+    shard_id_for,
 };
 
 /// Team-actor shard ownership (Durable-Execution-State-and-HA M11 §4, axis 1):
@@ -885,6 +939,7 @@ pub use models::{
     FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
+    FeedbackRequestOrder,
     FeedbackRequestRecord,
     FeedbackRequestStore,
     FeedbackStatus,
@@ -921,6 +976,7 @@ pub use models::{
     RuntimeStore,
     SessionHandleFilter,
     SessionListFilter,
+    SessionListKey,
     SessionListPage,
     SessionRecord,
     SessionStore,
@@ -941,6 +997,7 @@ pub use models::{
     ZFS_STARTING_POINT_CANDIDATE_KIND,
     ZFS_STARTING_POINT_CLOSURE_KIND,
     ZfsStartingPointClosureIdentity,
+    recorded_session_deletions,
     test_insert_minimal_session_row,
 };
 
@@ -972,17 +1029,17 @@ pub use chat_history::session_index::{
     SessionIndexHit, SessionIndexMetadata, SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
-/// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
-/// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
+/// archive encryption at rest, search over the decrypted sessions, and
+/// background backfill cursor state machine
+/// ([`specs/Encrypted-Chat-History-Database.md`]).
 pub use chat_history::{
-    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
-    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
-    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
-    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
-    EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
-    INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
-    compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
+    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, ChatAeadCipher,
+    ChatCitation, ChatConversationPayload, ChatHistoryError, ChatHistoryKeyHierarchy,
+    ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole, ChatSearchHit, ChatSearchQuery,
+    ChatSessionAccount, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals, ChatSurface,
+    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
+    INFO_AHR_ARCHIVE, INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter,
+    UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
 };
@@ -1009,7 +1066,7 @@ pub use chat_history::{
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
     KeyStoreSource, KeystoreInteraction, TEST_INJECTED_KEYS_DIR_ENV, TEST_ISOLATED_OS_STORE_ENV,
-    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource,
+    TEST_RUN_MARKER_ENVS, TestKeyCustody, UnavailableKeySource, read_master_key_file,
 };
 
 #[cfg(test)]
@@ -3026,6 +3083,39 @@ mod workspace_breaker_tests {
         assert_eq!(rows.len(), 2, "{backend}: one row per epoch");
         assert_eq!(rows[0].reading.window_start_ms, NOVEMBER_MS);
         assert_eq!(rows[1].reading.window_start_ms, DECEMBER_MS);
+
+        // The tripped epochs from a window start on: the December trip, not
+        // November's (tripped too, but before the bound), and no armed or
+        // unlimited epoch. Filtered to this run's workspace, because the
+        // PostgreSQL database may hold other runs' rows.
+        let tripped_since = |bound: i64| {
+            let ws = ws.clone();
+            async move {
+                store
+                    .list_tripped_since(bound)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.reading.workspace_uid == ws)
+                    .map(|row| row.reading.window_start_ms)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(tripped_since(DECEMBER_MS).await, [DECEMBER_MS], "{backend}");
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS, DECEMBER_MS],
+            "{backend}: both epochs are tripped"
+        );
+        assert!(
+            store.record(&reading(&ws, DECEMBER_MS, armed, 20_000_000, 950)).await.unwrap(),
+            "{backend}: a raised ceiling re-arms December"
+        );
+        assert_eq!(
+            tripped_since(NOVEMBER_MS).await,
+            [NOVEMBER_MS],
+            "{backend}: an armed epoch is not listed"
+        );
 
         // An unlimited window records no ceiling.
         let other = format!("ws-{backend}-{run}-unlimited");

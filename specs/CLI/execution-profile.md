@@ -19,8 +19,10 @@ DESCRIPTION
   to its contract, and print the resolved fields with the layer each came from,
   the pinned sandbox profile, the workspace, the dependency closure (each
   repository with the reason it was added and whether the repository grant
-  covers it), the executor requirements, the credential references and
-  capabilities, the revision the profile would publish as, and field-level
+  covers it), the executor requirements, the credential references,
+  capabilities and standing approvals (each entry with every layer that set it,
+  and a note when a layer drops it), the
+  revision the profile would publish as, and field-level
   diagnostics.
 
   The preview is pure: nothing is fetched, cloned, run, released or created.
@@ -71,7 +73,12 @@ DESCRIPTION
   (POST /api/v1/execution-profiles/{name}/publish). The workspace is stored by
   its identity and the sandbox profile pinned to its catalog revision; the same
   definition published again is the same revision. Needs permission to manage
-  the team's resources. A profile with error diagnostics is refused with them.
+  the team's resources, which is also what writing a standing approval into the
+  profile needs (Execution Profiles, Standing approvals). A profile with error
+  diagnostics is refused with them. A standing-approvals entry is published as
+  written; an entry the launch will drop (an unknown key, or one reaching a
+  high-risk action) is reported as a warning, from the capability policy and
+  the installed connectors the server can read.
 
 OPTIONS
   --workspace <ID|NAME>      The workspace whose configuration scope the profile

@@ -456,7 +456,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -634,6 +634,7 @@ async fn create_feedback(
         .build()?
         .post(format!("{base_url}/api/v1/tasks/{task_id}/feedback"))
         .json(&CreateFeedbackRequest {
+            questions: None,
             feedback_type: FeedbackType::Question,
             question: FEEDBACK_QUESTION.to_string(),
             options: None,
@@ -644,6 +645,7 @@ async fn create_feedback(
             timeout: Some("10m".to_string()),
             expires_at: None,
             origin: None,
+            reframes: None,
         })
         .send()
         .await

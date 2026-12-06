@@ -195,7 +195,7 @@ impl ServiceCredentialInput {
 
 /// Open the local vault and unlock it, erroring when no vault is enrolled. The
 /// service-credential seal needs the live UMK to wrap the fresh per-secret DEK.
-fn open_unlocked_vault(
+pub(crate) fn open_unlocked_vault(
     config: &CredentialsConfig,
     vault_passphrase: Option<String>,
 ) -> Result<Vault> {
@@ -702,7 +702,7 @@ pub mod broker_bridge {
     /// by two connectors (the relay binds a placeholder once, and neither
     /// manifest's host list may widen or narrow the other's) are refused.
     pub fn connector_binding_specs<'a>(
-        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtensionManifest>,
     ) -> Result<Vec<ConnectorBindingSpec>> {
         let mut specs: Vec<ConnectorBindingSpec> = Vec::new();
         for manifest in extensions {
@@ -747,7 +747,7 @@ pub mod broker_bridge {
     /// refresh token is used once and re-sealed into this vault.
     pub fn load_connector_bindings<'a>(
         vault: Vault,
-        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtraManifest>,
+        extensions: impl IntoIterator<Item = &'a ah_extensions::schema::ExtensionManifest>,
     ) -> Result<(ConnectorRelay, VaultTokenService)> {
         let specs = connector_binding_specs(extensions)?;
         load_connector_relay(vault, &specs)
@@ -807,6 +807,22 @@ pub mod broker_bridge {
                 spec.credential
             )
         })?;
+        // An `aws-provisioner` secret is read only by the process that mints
+        // AWS sessions (AWC-AREQ2, Credential Threat Model control 15): the
+        // broker never lends it, whatever a manifest declares.
+        if payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .and_then(ServiceCredentialKind::parse)
+            .is_some_and(|kind| !kind.is_injectable())
+        {
+            bail!(
+                "{}:{} is an aws-provisioner credential: its secret only mints AWS sessions and \
+                 is never lent to a connector",
+                spec.service,
+                spec.credential
+            );
+        }
         if payload.get("oauth").is_some() {
             let bundle = OAuthBundle::from_payload(&payload)?;
             let profile = profile_for(&spec.service)
@@ -1994,6 +2010,48 @@ mod oauth_tests {
             manifest_hosts: None,
         };
         assert!(load_connector_relay(unlocked(&config), &[bare_spec]).is_err());
+    }
+
+    /// The endpoint broker refuses an `aws-provisioner` credential (AWC-AREQ2):
+    /// even a manifest that names it with an egress host gets no binding, and
+    /// the refusal does not quote the secret. Negative control: the same
+    /// binding of an ordinary static key under another name succeeds.
+    #[test]
+    fn the_broker_refuses_to_bind_an_aws_provisioner_credential() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = enrolled_vault(&dir);
+        let payload = json!({
+            "name": "prov", "service": "aws", "kind": "aws_provisioner",
+            "secret": "AWS-LONG-LIVED-SECRET-HALF",
+            "allowed_egress_hosts": ["sts.amazonaws.com"],
+        });
+        unlocked(&config)
+            .seal_service_credential("prov", "aws", payload.to_string().as_bytes())
+            .unwrap();
+        let mut plain = ServiceCredentialInput::new(
+            "plain".into(),
+            "aws".into(),
+            ServiceCredentialKind::ApiKey,
+            "PLAIN-KEY".into(),
+        );
+        plain.allowed_egress_hosts = vec!["sts.amazonaws.com".into()];
+        add_service_credential(&config, plain, Some(PASSPHRASE.into()), true, "added").unwrap();
+        let spec = |credential: &str| ConnectorBindingSpec {
+            connector: "fixture-connector".into(),
+            service: "aws".into(),
+            credential: credential.into(),
+            manifest_hosts: Some(vec!["sts.amazonaws.com".into()]),
+        };
+        let err = match load_connector_relay(unlocked(&config), &[spec("prov")]) {
+            Ok(_) => panic!("the provisioner credential must not be bound"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(err.contains("never lent"), "{err}");
+        assert!(!err.contains("AWS-LONG-LIVED-SECRET-HALF"), "{err}");
+        assert!(
+            load_connector_relay(unlocked(&config), &[spec("plain")]).is_ok(),
+            "negative control: an ordinary key binds"
+        );
     }
 
     /// The CLI's placeholder-component rule and the broker's must agree (the

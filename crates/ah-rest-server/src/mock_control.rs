@@ -50,6 +50,9 @@ pub struct MockControlState {
     /// `/__mock__/push-pty` and `/__mock__/terminal-input` endpoints feed and
     /// read the same PTY fan-out the `/sessions/{id}/terminal` WS relays.
     terminal_bridge: Arc<MockTerminalBridge>,
+    /// The clock of the fleet scenario the mock plays, when it plays one
+    /// (`GET /__mock__/state`, `specs/Scenario-Format.md` § Fleet scenarios).
+    fleet_clock: crate::mock_fleet::SharedFleetClock,
 }
 
 impl Default for MockControlState {
@@ -58,7 +61,16 @@ impl Default for MockControlState {
             tenants: Arc::new(DashMap::new()),
             session_index: Arc::new(DashMap::new()),
             terminal_bridge: Arc::new(MockTerminalBridge::default()),
+            fleet_clock: Default::default(),
         }
+    }
+}
+
+impl MockControlState {
+    /// The fleet clock this mock reports, which the scenario store that
+    /// plays a fleet sets.
+    pub fn fleet_clock(&self) -> &crate::mock_fleet::SharedFleetClock {
+        &self.fleet_clock
     }
 }
 
@@ -396,7 +408,7 @@ impl TenantMockState {
         if let Some(status) = status_filter {
             self.sessions
                 .values()
-                .filter(|s| s.status.to_string().to_lowercase() == status.to_lowercase())
+                .filter(|s| ah_rest_api_contract::session_status_filter_matches(status, &s.status))
                 .cloned()
                 .collect()
         } else {
@@ -1057,6 +1069,16 @@ async fn expect_request(
 
 /// Handler for setting initial mock state (sessions and drafts).
 /// Registers sessions in the global index for O(1) lookups.
+/// `GET /__mock__/state`: what a test waits on. `fleet` is the fleet clock
+/// of the fleet scenario being played (`specs/Scenario-Format.md` § Fleet
+/// scenarios), absent when none is, so a test can wait for a point in the
+/// fleet rather than for wall time.
+async fn get_state(State(state): State<MockControlState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "fleet": state.fleet_clock.get().map(|clock| clock.state()),
+    }))
+}
+
 async fn set_state(
     State(state): State<MockControlState>,
     Json(body): Json<StateRequestBody>,
@@ -1391,7 +1413,7 @@ async fn get_requests(
 pub fn mock_control_router() -> Router<MockControlState> {
     Router::new()
         .route("/__mock__/expect", post(expect_request))
-        .route("/__mock__/state", post(set_state))
+        .route("/__mock__/state", post(set_state).get(get_state))
         .route("/__mock__/emit-link-spans", post(emit_link_spans))
         .route("/__mock__/push-events", post(push_events))
         .route("/__mock__/push-pty", post(push_pty))
@@ -1626,6 +1648,7 @@ mod tests {
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),

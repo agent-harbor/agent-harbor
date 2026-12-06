@@ -461,7 +461,15 @@ fn run_agent_in_static_sandbox(
         ])
         .arg(&agents)
         .args(declared_session.map(|session| format!("--session-id={session}")))
-        .args(["--", AH, "agent", "start", "--agent", "codex"])
+        .args([
+            "--",
+            AH,
+            "agent",
+            "start",
+            "--no-sandbox",
+            "--agent",
+            "codex",
+        ])
         .args(["--prompt", "do the task", "--working-copy", "in-place"]);
     command
         .current_dir(&workspace)
@@ -982,9 +990,13 @@ async fn test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint() {
         .expect("the note is delivered through the endpoint");
     let note = note_of(&noted).expect("a trailing note block");
     log.note(&format!("note: {note}"));
-    assert!(
-        note.contains(&format!("[event {first}]")) && note.contains(&format!("[event {second}]")),
-        "{note}"
+    assert_eq!(
+        note,
+        format!(
+            "<harness-info>{KIND}: review run_1 finished</harness-info>\n\
+             <harness-info>{KIND}: review run_2 finished</harness-info>"
+        ),
+        "one harness element per event (ANC-AREQ5)"
     );
     let record: serde_json::Value = serde_json::from_str(
         std::fs::read_to_string(ledger_dir.join("synthesized-turns.jsonl"))
@@ -1030,7 +1042,11 @@ async fn test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint() {
     .await
     .expect("an unreachable endpoint falls back to the database");
     let note = note_of(&noted).expect("a trailing note block");
-    assert!(note.contains(&format!("[event {third}]")), "{note}");
+    assert_eq!(
+        note,
+        format!("<harness-info>{KIND}: review run_3 finished</harness-info>"),
+        "event {third}"
+    );
     drop(endpoint);
 }
 
@@ -1932,10 +1948,10 @@ async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_
     let note = note_of(&hosted[0]).unwrap_or_else(|| {
         panic!("the first response inside the static sandbox must carry the note: {hosted:?}")
     });
-    assert!(
-        note.contains(&format!("[event {event}]"))
-            && note.contains("builder-03 finished the integration run"),
-        "{note}"
+    assert_eq!(
+        note,
+        format!("<harness-info>{KIND}: builder-03 finished the integration run</harness-info>"),
+        "event {event}"
     );
     assert_eq!(
         note_of(&hosted[1]),
@@ -2100,6 +2116,7 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
     let note_ids = |injector: Arc<NoteInjector>| {
         let body = body.clone();
         async move {
+            let ledger = injector.spec().ledger.clone().expect("a ledger");
             let noted = note_complete_body(
                 injector,
                 NoteWire::AnthropicMessages,
@@ -2109,10 +2126,25 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
             .await?;
             let message: serde_json::Value = serde_json::from_slice(&noted).ok()?;
             let note = message["content"][1]["text"].as_str()?.to_string();
+            // The note's elements carry no event id (ANC-AREQ5): its audit
+            // record names the events it delivered.
+            let record = std::fs::read_to_string(&ledger)
+                .expect("ledger")
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .rfind(|record| record["kind"] == "notification_note")
+                .expect("a note record");
+            assert_eq!(
+                record["note_text"],
+                note.as_str(),
+                "the record is this note's"
+            );
             Some(
-                note.lines()
-                    .filter_map(|line| line.strip_prefix("[event "))
-                    .filter_map(|rest| rest.split(']').next()?.parse::<u64>().ok())
+                record["notification_ids"]
+                    .as_array()
+                    .expect("notification ids")
+                    .iter()
+                    .filter_map(serde_json::Value::as_u64)
                     .collect::<Vec<_>>(),
             )
         }

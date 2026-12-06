@@ -1,0 +1,77 @@
+#+TITLE: A malformed slow threshold falls back to the default instead of being reported against its layer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 9f3925b945 (=fm2=) and =origin/agents= @ 79a928ab07 (code read; not measured at runtime)
+  :area: crates/ah-cli/src/session_progress.rs (=slow_threshold_for=, =config_value=); crates/ah-notification-routing/src/agent_session_producers.rs (=resolve_slow_threshold=, =ThresholdError=)
+  :END:
+
+* Observed
+
+  =slow_threshold_for= resolves =session.slow='s soft threshold for =ah
+  review=. When =resolve_slow_threshold= returns an error (a value that is
+  not a duration, or zero), it logs a =warn!= line, "the configured
+  session.slow threshold is unusable, falling back to the built-in default",
+  and returns =DEFAULT_SLOW_THRESHOLD= (1 hour). Its doc comment states the
+  choice: "refusing to run =ah review= over a typo in a notification
+  threshold would be a worse trade than the signal firing at the wrong time".
+
+  The error does not name the configuration layer either. The file values
+  are read from the merged document (=config_value=), so =ThresholdError=
+  can only say =per-command config= or =global config=, not which file set
+  the value. And =config_value= turns a configuration that does not load
+  into "no value" (=load_config(...).ok()?=), with no message at all.
+
+* Expected
+
+  =specs/Configuration.md= § "=[notifications]= Section", after "Zero is
+  refused, not honoured":
+
+  #+begin_quote
+  A malformed value is reported against the layer that set it rather than
+  silently replaced, so a typo in a repo config cannot restore the default
+  while the file says otherwise.
+  #+end_quote
+
+  Zero is refused by =resolve_slow_threshold=, but the refusal then becomes
+  the default, so a repository's =slow-threshold = "0"= or ="5 minutes"=
+  runs with the 1-hour default while the file says otherwise, reported only
+  in a log line that names no layer. The operator ruled on 2026-11-29
+  (relayed by fm-mgr) that the two monitor re-arm keys of the same section
+  follow this rule; FM2 slice S2b implements it for them by resolving them
+  from the configuration provenance (=LayeredSetting=,
+  =configured_monitor_rearm_bounds= in =crates/ah-cli/src/agent/start.rs=),
+  which refuses =ah agent start= naming the key and the layer.
+
+  Whether =ah review= should then refuse to run, or report the value
+  against its layer some other way and still not use the default, is not
+  decided by the spec; the spec only rules out the silent replacement.
+
+* Evidence
+
+  - Read, not run: =slow_threshold_for= and =config_value=
+    (=crates/ah-cli/src/session_progress.rs=) and =resolve_slow_threshold=
+    and =ThresholdError=
+    (=crates/ah-notification-routing/src/agent_session_producers.rs=), at
+    =9f3925b945= (=fm2=) and =origin/agents= @ =79a928ab07=. The fallback,
+    the =warn!= text and the doc comment quoted under Observed are the
+    source's; that a repository's =slow-threshold = "0"= or ="5 minutes"=
+    runs with the 1-hour default is inferred from them, not measured.
+  - Found while reviewing FM2 slice S2b, which brought the re-arm keys under
+    the =slow-threshold= rule. Not changed there: the re-arm ruling does not
+    cover =slow-threshold=.
+
+* Related
+
+  - =specs/Configuration.md= § "=[notifications]= Section" (the
+    malformed-value rule).
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=: the
+    2026-11-29 operator rulings and the FM2-S2b note, which apply the rule
+    to the monitor re-arm keys (=configured_monitor_rearm_bounds=).
+  - =issues/2026-11-28-the-notifications-config-key-is-both-ah-tasks-os-notification-toggle-and-the-notifications-table.org=
+    (a configuration that does not load, which =config_value= also turns
+    into "no value").
+  - =issues/2026-10-12-session-slow-is-detected-only-for-ah-review.org=
+    (=session.slow= is resolved only for =ah review=).

@@ -631,6 +631,11 @@ enum LiveInput {
         ah_background_proc::ControlOp,
         std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
     ),
+    /// The recorded agent has exited: terminate every taken-over command now
+    /// ([`LiveAntiHaltingInput::end_taken_over`]), and answer once their
+    /// hand-over items are closed. The monitor keeps running until
+    /// [`Self::Shutdown`].
+    EndTakenOver(oneshot::Sender<()>),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
@@ -662,6 +667,19 @@ pub enum AgentActivity {
     /// The agent read a file (a successful read-tool call), with the path it
     /// read.
     FileRead(String),
+    /// The agent ran a command through its own command tool (Claude Code's
+    /// `Bash`, Gemini CLI's `run_shell_command`, …: [`command_run`]), with
+    /// the command string it gave the tool.
+    ///
+    /// The command-trace shim reports the same run when it can see it, but
+    /// it cannot always: on macOS Claude Code's binary is signed with the
+    /// hardened runtime and dyld never loads the shim into it, and an agent
+    /// whose commands run in a namespace or on another host is out of its
+    /// reach too. A command run is meaningful progress for the
+    /// thinking-stall detector whichever source saw it; the loop detector
+    /// keeps counting the shim's reports alone, so one run is never counted
+    /// twice as a repeat.
+    CommandRun(String),
     /// A human sent the agent a new instruction: a fresh start for both
     /// detectors.
     UserTurn,
@@ -764,6 +782,27 @@ impl LiveAntiHaltingInput {
     /// session's loop and thinking-stall detectors' input.
     pub fn record_agent_activity(&self, activity: AgentActivity) {
         let _ = self.sender.send(LiveInput::Activity(activity));
+    }
+
+    /// Terminate every command the session took over (`auto_background`),
+    /// as session end does, without stopping the monitor, and return once
+    /// that is done.
+    ///
+    /// For an owner whose recording closes before it stops the monitor (the
+    /// headless passthrough recorder): a command still **with a person**
+    /// closes its hand-over item when it is terminated, and the
+    /// `command_returned` `killed` that says so is sent to the session's
+    /// event sink before this returns, so the owner can record it while the
+    /// recording is still open (`specs/Agent-Anti-Halting.md` § "Handing a
+    /// command to a person"). Session end's own termination
+    /// ([`LiveAntiHalting::shutdown`]) then finds nothing left. Bounded: a
+    /// monitor that does not answer within the drain timeout is not waited
+    /// for.
+    pub async fn end_taken_over(&self) {
+        let (done, finished) = oneshot::channel();
+        if self.sender.send(LiveInput::EndTakenOver(done)).is_ok() {
+            let _ = tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT * 2, finished).await;
+        }
     }
 }
 
@@ -1126,6 +1165,60 @@ struct OpenIncident {
     preexisting: HashSet<u64>,
 }
 
+/// The session event a hand-over transition of the session's background
+/// manager is recorded as (ICH1 D0, `specs/Agent-Anti-Halting.md` §
+/// "Handing a command to a person"): `HandedOver` opens the inbox item
+/// (`command_handed_to_person`, `ts` its `enteredAt`); `HandedBack` and
+/// `Ended` close it (`command_returned`).
+#[cfg(unix)]
+fn handover_session_event(
+    transition: ah_background_proc::HandoverTransition,
+) -> RecordedSessionEvent {
+    use ah_background_proc::HandoverTransition;
+    use ah_rest_api_contract::{CommandReturnOutcome, HandedOverCommandFields};
+    match transition {
+        HandoverTransition::HandedOver { item } => RecordedSessionEvent::command_handed_to_person(
+            &item.session_id,
+            HandedOverCommandFields {
+                id: &item.command_id,
+                command_line: &item.command_line,
+                classification: item.classification.as_deref().unwrap_or_default(),
+                reason: &item.reason,
+                last_output: &item.last_output,
+            },
+            item.handed_over_at_ms,
+        ),
+        HandoverTransition::HandedBack {
+            item,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            CommandReturnOutcome::HandedBack,
+            None,
+            &last_output,
+            at_ms,
+        ),
+        HandoverTransition::Ended {
+            item,
+            exit_code,
+            terminated,
+            last_output,
+            at_ms,
+        } => RecordedSessionEvent::command_returned(
+            &item.command_id,
+            if terminated {
+                CommandReturnOutcome::Killed
+            } else {
+                CommandReturnOutcome::Exited
+            },
+            exit_code,
+            &last_output,
+            at_ms,
+        ),
+    }
+}
+
 /// The monitor task's state.
 struct LiveCommands {
     config: AntiHaltingConfig,
@@ -1161,6 +1254,8 @@ struct LiveCommands {
     ladder: Option<LadderEventForwarder>,
     /// Background-launch reports no monitored command matched yet.
     pending_launches: VecDeque<(Instant, BackgroundLaunch)>,
+    /// How many periodic checks ran: the idle floor's test counts them.
+    checks_run: Arc<std::sync::atomic::AtomicU64>,
     /// The taken-over commands of an `auto_background` delivery: Agent Harbor
     /// owns their trees, so [`Self::finish`] terminates and reaps them at
     /// session end ([`BackgroundProcessManager::terminate_all`]). Configured
@@ -1198,9 +1293,20 @@ struct LiveCommands {
     /// progress counter, so a command that prints while it works keeps the
     /// baseline moving.
     session_output_bytes: u64,
-    /// The last command the agent ran, as its monitor was told it. A new one
-    /// is meaningful progress; running the same one again is not.
+    /// The last command the command-trace shim reported the agent ran, as
+    /// its monitor was told it. A new one is meaningful progress; running
+    /// the same one again is not.
     last_command: Option<String>,
+    /// The last command the agent's own command tool call ran
+    /// ([`AgentActivity::CommandRun`]), compared the same way. Kept apart
+    /// from [`Self::last_command`] because the two sources spell one run
+    /// differently (the shell the shim saw, the command string the agent
+    /// wrote), so comparing across them would make every repeat look new.
+    last_command_call: Option<String>,
+    /// Commands run so far that were not a repeat of the one before them
+    /// from the same source: the thinking-stall detector's third progress
+    /// counter ([`AntiHaltingMonitor::update_workspace_progress`]).
+    new_commands: u64,
     /// Monitored commands recognised as **test runs**, by key: the test
     /// command, remembered until its exit code says whether it passed
     /// ([`AntiHaltingMonitor::record_test_run`]).
@@ -1295,6 +1401,28 @@ impl LiveCommands {
                 background
             }
         };
+        // A command handed to a person (`ah agent ask-user`) and its return
+        // are recorded with the session, where the inbox folds them into its
+        // `interactive_command` item (ICH1 D0). The manager calls the
+        // observer synchronously, from this task, so it only sends.
+        #[cfg(unix)]
+        let background = match &session_events {
+            Some(events) => {
+                let events = events.clone();
+                let session = session_id.clone();
+                background.with_handover_observer(Box::new(move |transition| {
+                    if events.send(handover_session_event(transition)).is_err() {
+                        warn!(
+                            component = "ah-agents",
+                            operation = "live_anti_halting",
+                            session_id = %session,
+                            "the session's event sink is gone; a hand-over event is not recorded"
+                        );
+                    }
+                }))
+            }
+            None => background,
+        };
         let process_timeouts = config.process_timeouts;
         // The session's behavioural detectors share the engine (it is never
         // asked for a diagnosis here) and every emitter, so their conclusions
@@ -1326,6 +1454,7 @@ impl LiveCommands {
             clock,
             ladder,
             pending_launches: VecDeque::new(),
+            checks_run: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             background,
             takeover,
             behaviour,
@@ -1333,6 +1462,8 @@ impl LiveCommands {
             session_writes: 0,
             session_output_bytes: 0,
             last_command: None,
+            last_command_call: None,
+            new_commands: 0,
             test_commands: HashMap::new(),
         }
     }
@@ -1340,7 +1471,13 @@ impl LiveCommands {
     async fn run(mut self, mut inputs: mpsc::UnboundedReceiver<LiveInput>) {
         let mut tick = tokio::time::interval(self.config.sampling_interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Whether an input arrived since the last check. A session with no
+        // command running, nothing taken over and nothing standing has
+        // nothing for a tick to decide, so it sleeps until its next input
+        // instead of waking every sampling interval.
+        let mut unchecked = true;
         loop {
+            let ticking = unchecked || self.needs_ticks();
             tokio::select! {
                 input = inputs.recv() => match input {
                     Some(LiveInput::Shutdown(done)) => {
@@ -1350,15 +1487,30 @@ impl LiveCommands {
                         }
                         return;
                     }
-                    Some(input) => self.handle(input),
+                    Some(input) => {
+                        self.handle(input);
+                        unchecked = true;
+                    }
                     None => {
                         self.finish().await;
                         return;
                     }
                 },
-                _ = tick.tick() => self.check(),
+                _ = tick.tick(), if ticking => {
+                    self.check();
+                    unchecked = false;
+                }
             }
         }
+    }
+
+    /// Whether a check has anything to find that only time can bring: a
+    /// command to watch, a taken-over tree's deadline, or a behavioural
+    /// conclusion that stands or may stand.
+    fn needs_ticks(&self) -> bool {
+        !self.commands.is_empty()
+            || !self.background.is_empty()
+            || self.behaviour.checks_need_time()
     }
 
     fn handle(&mut self, input: LiveInput) {
@@ -1398,6 +1550,10 @@ impl LiveCommands {
                 // The caller may have given up (its deadline, a Ctrl-C);
                 // the work is done either way.
                 let _ = reply.send(answer);
+            }
+            LiveInput::EndTakenOver(done) => {
+                self.terminate_taken_over();
+                let _ = done.send(());
             }
             LiveInput::Shutdown(_) => {}
         }
@@ -1593,6 +1749,9 @@ impl LiveCommands {
         self.behaviour.record_command_action(&description);
         if is_test_command(&description) {
             self.test_commands.insert(key, description.clone());
+        }
+        if self.last_command.as_deref() != Some(description.as_str()) {
+            self.new_commands = self.new_commands.saturating_add(1);
         }
         self.last_command = Some(description.clone());
         self.commands.insert(
@@ -1895,6 +2054,7 @@ impl LiveCommands {
 
     /// One tick: notice commands whose process is gone, and check the rest.
     fn check(&mut self) {
+        self.checks_run.fetch_add(1, Ordering::Relaxed);
         let mut gone = Vec::new();
         let mut exited = Vec::new();
         for (key, command) in &mut self.commands {
@@ -1967,7 +2127,7 @@ impl LiveCommands {
         self.behaviour.update_workspace_progress(
             self.session_writes,
             self.session_output_bytes,
-            self.last_command.as_deref(),
+            self.new_commands,
         );
         if let Some(feedback) = self.behaviour.check_loop_detection() {
             debug!(
@@ -2169,7 +2329,11 @@ impl LiveCommands {
             Some(prepared) => {
                 // Adopted under the id the block just printed, so every
                 // `ah agent …` command the agent was told to run resolves it.
-                self.background.adopt_prepared_as(prepared, block.command, command_id);
+                let key = self.background.adopt_prepared_as(prepared, block.command, command_id);
+                // The classification the block printed is what an inbox item
+                // shows if the command is later handed to a person
+                // (`ah agent ask-user`).
+                self.background.set_classification(key, &block.classification);
                 true
             }
             None => self.adopt_unreserved(pid, command_id, block.command),
@@ -2302,6 +2466,16 @@ impl LiveCommands {
             // A file read feeds both detectors: the loop detector's
             // `read_loop` and the thinking-stall detector's `research_loop`.
             AgentActivity::FileRead(path) => self.behaviour.record_file_read(path),
+            // A command the agent ran through its own tool is a new command
+            // run unless it repeats the one its last such call ran: the same
+            // progress a shim-reported command is, from the one source that
+            // sees the command when the shim cannot.
+            AgentActivity::CommandRun(command) => {
+                if self.last_command_call.as_deref() != Some(command.as_str()) {
+                    self.new_commands = self.new_commands.saturating_add(1);
+                }
+                self.last_command_call = Some(command);
+            }
             // A new human instruction is a fresh start: whatever the agent
             // was repeating, it was just told something else, and the clock
             // for "no meaningful progress" starts again. Both standing
@@ -2309,7 +2483,19 @@ impl LiveCommands {
             AgentActivity::UserTurn => {
                 self.behaviour.clear_loop_history();
                 self.behaviour.reset_stall_baseline();
+                // The reset baseline holds zero counters and the session's
+                // are cumulative: re-baseline at where they stand now, or the
+                // next tick would take everything the session ever wrote,
+                // printed or ran for progress made after the instruction, and
+                // clear what the agent did since (the reads a research loop
+                // is made of) along with it.
+                self.behaviour.update_workspace_progress(
+                    self.session_writes,
+                    self.session_output_bytes,
+                    self.new_commands,
+                );
                 self.last_command = None;
+                self.last_command_call = None;
             }
         }
     }
@@ -2392,6 +2578,23 @@ impl LiveCommands {
         };
     }
 
+    /// Terminate and reap every taken-over (`auto_background`) process tree:
+    /// session end, or the owner's [`LiveInput::EndTakenOver`] just before
+    /// it. A command still with a person closes its hand-over item here
+    /// (`HandoverTransition::Ended`, terminated).
+    fn terminate_taken_over(&mut self) {
+        let survivors = self.background.terminate_all();
+        if !survivors.is_empty() {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                ?survivors,
+                "some taken-over background process trees survived session-end teardown"
+            );
+        }
+    }
+
     /// Session end: stop every monitor (retracting standing conclusions),
     /// detach the class-1 producer and wait for it to drain.
     async fn finish(&mut self) {
@@ -2413,16 +2616,7 @@ impl LiveCommands {
         // 119, so terminate and reap them all before the session reaches a
         // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
         // Guarantees" item 2). A session with no takeover leaves nothing to do.
-        let survivors = self.background.terminate_all();
-        if !survivors.is_empty() {
-            warn!(
-                component = "ah-agents",
-                operation = "live_anti_halting",
-                session_id = %self.session_id,
-                ?survivors,
-                "some taken-over background process trees survived session-end teardown"
-            );
-        }
+        self.terminate_taken_over();
         if !self.incidents.is_empty() {
             debug!(
                 component = "ah-agents",
@@ -2869,7 +3063,12 @@ impl AgentActivityReader {
                     }
                     self.pending.insert(tool_id.clone(), path);
                 }
-                vec![AgentActivity::ToolCall]
+                // A command tool call is a turn and a command run: the turn
+                // is counted first, so the run that follows it ends the
+                // deliberation it would otherwise extend.
+                let mut activities = vec![AgentActivity::ToolCall];
+                activities.extend(command_run(tool_name, args).map(AgentActivity::CommandRun));
+                activities
             }
             SessionEntryType::ToolResult {
                 tool_id, is_error, ..
@@ -2982,6 +3181,52 @@ fn read_path(args: &serde_json::Value) -> Option<String> {
         }
     }
     None
+}
+
+/// The command this tool call runs, if its tool is one whose **whole job**
+/// is running a shell command: the command string, joined with
+/// [`shell_words::join`] when the tool takes an argument vector.
+///
+/// The spellings are the ones the watched agents put in their session files,
+/// each pinned by `the_command_tool_spellings_are_the_ones_the_watchers_emit`:
+///
+/// | Spelling | Agent | Command argument | Where it is seen |
+/// | --- | --- | --- | --- |
+/// | `Bash` | Claude Code, and Codex's `local_shell_call` and user shell commands | `command` | `session_watchers/claude_code.rs`, `session_watchers/codex.rs` |
+/// | `bash` | opencode | `command` | `session_watchers/opencode.rs` |
+/// | `exec_command` | Codex's unified exec | `cmd` | `session_watchers/codex.rs` (a `function_call` keeps its name), [`AgentBackgroundLaunches`] |
+/// | `shell`, `shell_command` | Codex's older `shell` function (an argument vector) and its `shell_command` (a string) | `command` | the shell tool names `codex-rs/protocol/src/openai_models/guardian.rs` lists beside `exec_command` |
+/// | `run_shell_command` | Gemini CLI, Qwen Code | `command` | `session_watchers/gemini.rs`, `session_watchers/qwen.rs` |
+/// | `developer__shell` | Goose | `command` | `session_watchers/goose.rs` |
+/// | `run_command` | AntiGravity | `CommandLine` | `session_watchers/agy.rs` |
+///
+/// A call that names no command (an empty or missing argument) is not a run:
+/// there is nothing to compare with the run before it, and a tool that was
+/// refused before it ran anything is not progress either.
+fn command_run(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    let runs_commands = matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "bash"
+            | "execcommand"
+            | "shell"
+            | "shellcommand"
+            | "runshellcommand"
+            | "developershell"
+            | "runcommand"
+    );
+    if !runs_commands {
+        return None;
+    }
+    ["command", "cmd", "CommandLine"].iter().find_map(|key| match args.get(key)? {
+        serde_json::Value::String(command) => {
+            Some(command.clone()).filter(|command| !command.trim().is_empty())
+        }
+        serde_json::Value::Array(argv) => {
+            let words: Vec<&str> = argv.iter().filter_map(serde_json::Value::as_str).collect();
+            (!words.is_empty()).then(|| shell_words::join(words))
+        }
+        _ => None,
+    })
 }
 
 /// The most file-writing tool calls awaiting their result at once.
@@ -4968,6 +5213,97 @@ mod tests {
         }
     }
 
+    /// The command-tool spellings are the ones the watched agents emit (the
+    /// table on [`command_run`]), each with the argument its command is in,
+    /// and every such call is a tool call **and** a command run; a tool that
+    /// does not run commands, or a command tool call that names none, is
+    /// only a tool call.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_command_tool_spellings_are_the_ones_the_watchers_emit() {
+        use crate::session_watchers::SessionEntryType;
+        let mut reader = AgentActivityReader::default();
+        let mut observe = |tool: &str, args: serde_json::Value| {
+            reader.observe(&SessionEntryType::ToolUse {
+                tool_name: tool.to_string(),
+                tool_id: Some("t".to_string()),
+                args,
+            })
+        };
+        for (tool, args, command) in [
+            // Claude Code, and Codex's shell calls as its watcher maps them.
+            (
+                "Bash",
+                serde_json::json!({"command": "ssh m4 true"}),
+                "ssh m4 true",
+            ),
+            // opencode.
+            ("bash", serde_json::json!({"command": "ls"}), "ls"),
+            // Codex's unified exec.
+            (
+                "exec_command",
+                serde_json::json!({"cmd": "cargo build"}),
+                "cargo build",
+            ),
+            // Codex's `shell_command`, and its older `shell` function's
+            // argument vector.
+            (
+                "shell_command",
+                serde_json::json!({"command": "git status"}),
+                "git status",
+            ),
+            (
+                "shell",
+                serde_json::json!({"command": ["bash", "-lc", "echo a b"]}),
+                "bash -lc 'echo a b'",
+            ),
+            // Gemini CLI and Qwen Code.
+            (
+                "run_shell_command",
+                serde_json::json!({"command": "npm test"}),
+                "npm test",
+            ),
+            // Goose.
+            (
+                "developer__shell",
+                serde_json::json!({"command": "printf 4"}),
+                "printf 4",
+            ),
+            // AntiGravity.
+            (
+                "run_command",
+                serde_json::json!({"CommandLine": "ls"}),
+                "ls",
+            ),
+        ] {
+            assert_eq!(
+                observe(tool, args),
+                vec![
+                    AgentActivity::ToolCall,
+                    AgentActivity::CommandRun(command.to_string())
+                ],
+                "{tool} runs a command"
+            );
+        }
+        for (tool, args) in [
+            ("Read", serde_json::json!({"file_path": "/r/a.rs"})),
+            (
+                "Edit",
+                serde_json::json!({"file_path": "/r/a.rs", "command": "x"}),
+            ),
+            ("Glob", serde_json::json!({"pattern": "**/*.rs"})),
+            ("Bash", serde_json::json!({})),
+            ("Bash", serde_json::json!({"command": "  "})),
+            ("shell", serde_json::json!({"command": []})),
+        ] {
+            assert_eq!(
+                observe(tool, args.clone()),
+                vec![AgentActivity::ToolCall],
+                "{tool} {args} runs no command"
+            );
+        }
+    }
+
     /// The read-tool spellings are the ones the watched agents emit, and an
     /// **overloaded** editor tool is a read only when its `command` says so.
     ///
@@ -5729,6 +6065,49 @@ mod tests {
     ///    something else, or it writes a file;
     ///  * its summary names the closed-vocabulary pattern and the count, and
     ///    carries none of the text the agent assembled.
+    /// RA-M4: a session with no command running, nothing taken over and
+    /// nothing standing does not tick; an input, or a command, wakes it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_idle_session_runs_no_periodic_checks() {
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default()
+            .with_sampling_interval(Duration::from_millis(20))
+            .with_evidence_dir(evidence.path());
+        let setup = LiveAntiHaltingSetup::new(config, "ses_idle_floor");
+        let live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        let checks = Arc::clone(&live.checks_run);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(live.run(receiver));
+
+        // The start-up check, then silence: 1 s is fifty sampling intervals.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let idle = checks.load(Ordering::Relaxed);
+        assert!(idle <= 2, "an idle session ran {idle} checks in 1 s");
+
+        // An input is checked promptly, once.
+        sender
+            .send(LiveInput::FileWrite {
+                command_id: UNATTRIBUTED_COMMAND_ID,
+                path: "a.txt".into(),
+                bytes_written: 1,
+            })
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let after_input = checks.load(Ordering::Relaxed);
+        assert!(after_input > idle, "an input must be checked");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            checks.load(Ordering::Relaxed) <= after_input + 1,
+            "the session kept ticking after its input was checked"
+        );
+
+        let (done, finished) = tokio::sync::oneshot::channel();
+        sender.send(LiveInput::Shutdown(Some(done))).expect("send");
+        let _ = finished.await;
+        task.await.expect("task");
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
@@ -5954,6 +6333,307 @@ mod tests {
         live.finish().await;
     }
 
+    /// The pace the two thinking-stall tests below keep, scaled down from
+    /// the observed session's: `[anti_halting.thinking_stall]` defaults
+    /// (`stall_timeout` 10 min, `warning_timeout` 5 min) become `STALL` and
+    /// `WARNING`, and one step of the session — a tool call, roughly once
+    /// a minute in the observed one — is `STEP`.
+    ///
+    /// The clock is the real one (the stall detector reads `Instant`), so
+    /// the margins are what make these tests rather than races: `STEPS`
+    /// steps run for well over twice `STALL`, and a step is a tenth of it,
+    /// so only a scheduling pause longer than `STALL` between two steps
+    /// could make a running session look stalled.
+    const THINKING_STALL_STALL: Duration = Duration::from_millis(1_000);
+    const THINKING_STALL_WARNING: Duration = Duration::from_millis(500);
+    const THINKING_STALL_STEP: Duration = Duration::from_millis(100);
+    const THINKING_STALL_STEPS: usize = 25;
+
+    /// A live session's behavioural detectors over a real
+    /// `AntiHaltingChannel` and a real SQLite `NotificationStore`, for the
+    /// two thinking-stall tests below: the `LiveCommands` task, its queue,
+    /// and the directories both live in.
+    ///
+    /// The `MockBackend` is the process inspector's: these tests start no
+    /// process, and none of the shim's reports they make names one, so an
+    /// inspector with no processes is the honest stand-in. Everything the
+    /// detectors decide is the production code's.
+    async fn thinking_stall_session(
+        org: &str,
+        session: &str,
+    ) -> (
+        LiveCommands,
+        ah_notification_routing::AgentEventQueue,
+        [tempfile::TempDir; 2],
+    ) {
+        use ah_hang_diag::EngineConfig;
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            NotificationStore, register_anti_halting_producer,
+        };
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.path().join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the session queue");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:hmsg5"),
+            org,
+            session,
+            session,
+        );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(ah_hang_diag::engine::mock::MockBackend::new()),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        // The hang ladder stays out of it (no command reaches its deadline),
+        // and so does the loop detector (no command is repeated three
+        // times): only the thinking-stall detector can publish.
+        let mut config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_secs(3_600))
+            .with_evidence_dir(evidence.path())
+            .with_stall_timeout(THINKING_STALL_STALL);
+        config.behaviour.stall_warning_timeout = THINKING_STALL_WARNING;
+        let setup = LiveAntiHaltingSetup::new(config, session)
+            .with_channel(channel)
+            .with_engine(engine);
+        (
+            LiveCommands::new(setup, Arc::new(AtomicUsize::new(0))),
+            queue,
+            [directory, evidence],
+        )
+    }
+
+    /// Hand `entries` — what a session watcher emitted for one step of the
+    /// agent's — to the live session the way the recorder does
+    /// (`ah-tui/src/record.rs`): through `AgentActivityReader`, every
+    /// activity it makes of them, then one sampling tick.
+    fn thinking_stall_step(
+        live: &mut LiveCommands,
+        reader: &mut AgentActivityReader,
+        entries: &[crate::session_watchers::SessionEntryType],
+    ) {
+        for entry in entries {
+            for activity in reader.observe(entry) {
+                live.agent_activity(activity);
+            }
+        }
+        live.check();
+    }
+
+    /// A session that runs a command every minute and writes no file is not
+    /// a thinking stall (`issues/2026-11-27-thinking-stall-fires-while-the-
+    /// agent-runs-a-command-every-minute.org`, milestone HMSG5;
+    /// specs/Agent-Notification-Channel.md § "The two behavioural detectors
+    /// (M12)", and `specs/Agent-Anti-Halting.md` § "How it is wired, and what
+    /// "meaningful progress" means here": a new command run is progress).
+    ///
+    /// The observed session was Claude Code 2.1.322 on macOS diagnosing an
+    /// unreachable host: for ten minutes it ran a Bash command about once a
+    /// minute — ssh attempts, a probe of the remote sshd, a terminal's
+    /// screen read — most of them failing or printing little, none writing
+    /// a file. Its commands never reached the command-trace shim: Claude
+    /// Code's macOS binary is signed with the hardened runtime and no
+    /// `com.apple.security.cs.allow-dyld-environment-variables`, so dyld
+    /// drops `DYLD_INSERT_LIBRARIES` and the shim never loads into it. What
+    /// the detectors saw was only the session file, and they took each Bash
+    /// call for a model turn without a change: `analysis_paralysis`.
+    ///
+    /// So the commands here reach the session the only way they did there:
+    /// as Claude Code `Bash` tool calls in its native session file (the
+    /// `ToolUse`/`ToolResult` pair `session_watchers/claude_code.rs` makes
+    /// of a `tool_use` block and its `tool_result`), with no report from the
+    /// shim, most results errors. The session runs them for more than twice
+    /// the stall timeout; nothing may be published.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_commands";
+        /// The observed session's commands, in kind: ssh attempts (one of
+        /// them run twice in a row, as a retry is), a probe of the remote
+        /// sshd, a terminal's screen read, a look at the ssh configuration.
+        const COMMANDS: [&str; 6] = [
+            "ssh -o ConnectTimeout=10 m4 'echo hello'",
+            "ssh -o ConnectTimeout=10 m4 'echo hello'",
+            "ssh -v -o ConnectTimeout=10 m4 'echo hello' 2>&1 | tail -30",
+            "ping -c 3 10.0.0.44 2>&1 | tail -3",
+            "nc -z -w 5 10.0.0.44 22; echo \"exit=$?\"",
+            "tmux capture-pane -p -t main:1 | tail -20",
+        ];
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            let command = COMMANDS[step % COMMANDS.len()];
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({
+                            "command": command,
+                            "description": "Probe the unreachable host",
+                        }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "ssh: connect to host m4 port 22: Operation timed out".to_string(),
+                        // Most of them failed.
+                        is_error: step % 4 != 0,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert!(
+            stalls.is_empty(),
+            "a session that ran a command every {THINKING_STALL_STEP:?} for \
+             {:?} (stall timeout {THINKING_STALL_STALL:?}) was told it made no progress: \
+             {stalls:#?}",
+            THINKING_STALL_STEP * THINKING_STALL_STEPS as u32
+        );
+        live.finish().await;
+    }
+
+    /// The other half of the same contract: a session whose tool calls run
+    /// nothing — no command, no file written, no output — for the same time
+    /// still gets its `thinking.stall`, classified as the observed one was.
+    /// It keeps the pace of
+    /// [`test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall`]
+    /// and differs from it only in the tool it calls: `Glob` runs no
+    /// command and reads no file.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_runs_nothing_still_gets_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_nothing";
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Glob".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({ "pattern": format!("**/*{step}*.rs") }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "No files found".to_string(),
+                        is_error: false,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(
+            stalls.len(),
+            1,
+            "a session that runs nothing is told so, once: {events:#?}"
+        );
+        assert!(
+            stalls[0].summary.contains("analysis_paralysis"),
+            "model turns without a change: {:#?}",
+            stalls[0]
+        );
+        live.finish().await;
+    }
+
+    /// Running the **same** command again is not progress, whichever source
+    /// saw it (`specs/Agent-Anti-Halting.md` § "How it is wired, and what
+    /// "meaningful progress" means here"): a session whose command tool
+    /// calls rerun one command, at the pace of
+    /// [`test_a_session_that_runs_a_command_every_minute_is_not_a_thinking_stall`],
+    /// still gets its `thinking.stall`. This pins the per-source repeat check
+    /// in `LiveCommands` (`last_command_call`), which the monitor's count
+    /// (`AntiHaltingMonitor::update_workspace_progress`) relies on its caller
+    /// to make.
+    ///
+    /// @tag anti-halting
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_session_that_reruns_one_command_still_gets_a_thinking_stall() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_notification_routing::THINKING_STALL;
+
+        const ORG: &str = "org-hmsg5";
+        const SESSION: &str = "ses_hmsg5_rerun";
+
+        let (mut live, queue, _directories) = thinking_stall_session(ORG, SESSION).await;
+        let mut reader = AgentActivityReader::default();
+        for step in 0..THINKING_STALL_STEPS {
+            let id = format!("toolu_{step:02}");
+            thinking_stall_step(
+                &mut live,
+                &mut reader,
+                &[
+                    SessionEntryType::ToolUse {
+                        tool_name: "Bash".to_string(),
+                        tool_id: Some(id.clone()),
+                        args: serde_json::json!({
+                            "command": "ssh -o ConnectTimeout=10 m4 'echo hello'",
+                        }),
+                    },
+                    SessionEntryType::ToolResult {
+                        tool_id: id,
+                        content: "ssh: connect to host m4 port 22: Operation timed out".to_string(),
+                        is_error: true,
+                    },
+                ],
+            );
+            tokio::time::sleep(THINKING_STALL_STEP).await;
+        }
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(
+            stalls.len(),
+            1,
+            "a session that reruns one command is told it made no progress, once: {events:#?}"
+        );
+        live.finish().await;
+    }
+
     /// Read the session's queue once the class-1 producer has had time to
     /// act on everything it was handed: for asserting that **nothing more**
     /// was published, where waiting for a condition would wait for the whole
@@ -6086,6 +6766,21 @@ mod tests {
         store: &ah_notification_routing::NotificationStore,
         mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
     ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        monitor_recording_to(pid, takeover, interactive, store, mode, None).await
+    }
+
+    /// [`monitor_with_mode`] whose session events go to `session_events`, as
+    /// the recorder hands its sender in
+    /// ([`LiveAntiHaltingSetup::with_session_events`]).
+    #[cfg(unix)]
+    async fn monitor_recording_to(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+        mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
+        session_events: Option<mpsc::UnboundedSender<RecordedSessionEvent>>,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
         use ah_command_trace_server::anti_halting::{ManualClock, ProcessTimeoutSettings};
         use ah_hang_diag::engine::LevelFindings;
         use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
@@ -6137,6 +6832,9 @@ mod tests {
             .with_clock(Arc::new(ManualClock::new()));
         if let Some(takeover) = takeover {
             setup = setup.with_takeover(takeover);
+        }
+        if let Some(events) = session_events {
+            setup = setup.with_session_events(events);
         }
         // Keep the evidence dir alive for the monitor's lifetime.
         std::mem::forget(evidence);
@@ -7016,6 +7714,18 @@ mod tests {
         );
         assert_eq!(live.background.taken_over_count(), 1, "{log}");
         let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        // The manager keeps the classification the block printed, for the
+        // inbox item of a later `ah agent ask-user`.
+        let printed = returned
+            .lines()
+            .find_map(|line| line.strip_prefix("CLASSIFICATION: "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("the block prints a classification");
+        assert_eq!(
+            live.background.get(id).and_then(|entry| entry.classification.as_deref()),
+            Some(printed),
+            "{log}"
+        );
         let events = queue
             .read_from(
                 "org-m11p2",
@@ -7208,6 +7918,347 @@ mod tests {
             eventually_terminated(pid).await,
             "session end must terminate the taken-over command (pid {pid}): {log}"
         );
+    }
+
+    /// A command on a terminal, taken over by the live monitor through the
+    /// production relay transport, with the monitor's session events going
+    /// to the returned receiver the way the recorder hands its sender in.
+    /// Everything the test must keep alive rides along.
+    #[cfg(unix)]
+    struct HandedOverFixture {
+        live: LiveCommands,
+        events: mpsc::UnboundedReceiver<RecordedSessionEvent>,
+        pid: u32,
+        command_id: String,
+        log: TakeoverLog,
+        _tree: ah_test_process_tree::ProcessTree,
+        _transport: Arc<crate::command_trace_bridge::relay_takeover::RelayTakeover>,
+        _sockets: tempfile::TempDir,
+        _queue_dir: tempfile::TempDir,
+    }
+
+    /// Relay `script` on a terminal, conclude it as interactive and let the
+    /// monitor take it over ([`in_band_monitor`]'s configuration, plus a
+    /// session event sink).
+    #[cfg(unix)]
+    async fn taken_over_with_session_events(name: &str, script: &str) -> HandedOverFixture {
+        let mut log = TakeoverLog::new(name);
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_terminal");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let (mut child, agent_terminal) =
+            spawn_relayed_on_a_terminal(&mut tree, &transport, &log, script);
+        // An agent reads its terminal as the command writes it.
+        let drain = {
+            let mut terminal = agent_terminal.try_clone().expect("the agent's terminal");
+            std::thread::spawn(move || {
+                use std::io::Read as _;
+                let mut buffer = [0u8; 4096];
+                while matches!(terminal.read(&mut buffer), Ok(read) if read > 0) {}
+            })
+        };
+        let pid = awaited_command(&transport, &mut log);
+        log.line(format!("the relayed command is pid {pid}"));
+
+        let queue_dir = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(queue_dir.path()).await;
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let (mut live, _queue) = monitor_recording_to(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+            ah_command_trace_server::anti_halting::ProcessTimeoutMode::AutoBackground,
+            Some(events_tx),
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        let status = released_within(&mut child, Duration::from_secs(30), &log).await;
+        log.line(format!("the agent's child ended: {status:?}"));
+        drop(agent_terminal);
+        let _ = drain.join();
+        let command_id = live
+            .background
+            .list()
+            .first()
+            .map(|entry| entry.command_id.clone())
+            .expect("the monitor took the command over");
+        log.line(format!("taken over as {command_id}"));
+        HandedOverFixture {
+            live,
+            events,
+            pid,
+            command_id,
+            log,
+            _tree: tree,
+            _transport: transport,
+            _sockets: sockets,
+            _queue_dir: queue_dir,
+        }
+    }
+
+    /// One control operation through the monitor task's own dispatch, as
+    /// `ah agent ask-user` / the inbox card's hand-back reach it over the
+    /// session's control endpoint.
+    #[cfg(unix)]
+    fn control(
+        live: &mut LiveCommands,
+        op: ah_background_proc::ControlOp,
+    ) -> ah_background_proc::ControlAnswer {
+        let (reply, answer) = std::sync::mpsc::channel();
+        live.handle(LiveInput::Control(op, reply));
+        answer.recv_timeout(Duration::from_secs(5)).expect("the monitor answers")
+    }
+
+    /// Every session event the monitor has sent so far.
+    #[cfg(unix)]
+    fn sent_events(
+        events: &mut mpsc::UnboundedReceiver<RecordedSessionEvent>,
+    ) -> Vec<RecordedSessionEvent> {
+        std::iter::from_fn(|| events.try_recv().ok()).collect()
+    }
+
+    /// ICH1 D0: a command handed to a person through the recorder's monitor
+    /// is recorded with the session as `command_handed_to_person`, with the
+    /// agreed fields (`ts` the hand-over's millisecond, the inbox item's
+    /// `enteredAt`, so the item id is `<session>@<ts>`; `pty` the command's
+    /// stream path); a hand-back as `command_returned` `handed_back`; and the
+    /// command exiting by itself while with the person — the person answered
+    /// its prompt — as `command_returned` `exited`, noticed by the watchdog.
+    ///
+    /// Real processes: the command runs on a real pseudo-terminal under the
+    /// production relay transport (`ah-command-relay`), is detached and taken
+    /// over by the real monitor, and the hand-over and hand-back go through
+    /// the monitor task's control dispatch. The sink is the channel the
+    /// recorder hands in (`record.rs` records what arrives on it in the AHR
+    /// and sends it to the daemon). The only stand-in is the hang engine's
+    /// backend, as in every takeover test here: it classifies the blocked
+    /// command as interactive at once instead of sampling the kernel.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_hand_over_and_its_returns_are_recorded_as_session_events() {
+        use ah_background_proc::{ControlAnswer, ControlOp, KeySequence};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_events",
+            "printf 'Password: '; IFS= read -r answer; echo \"accepted $answer\"; exit 0",
+        )
+        .await;
+        let session = live.session_id.clone();
+        assert!(
+            sent_events(&mut events).iter().all(|event| !matches!(
+                event,
+                RecordedSessionEvent::CommandHandedToPerson(_)
+                    | RecordedSessionEvent::CommandReturned(_)
+            )),
+            "nothing is with a person yet: {log}"
+        );
+
+        // The agent hands it to a person.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: Some("needs the password".to_string()),
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        let ControlAnswer::HandedToPerson { item, .. } = answer else {
+            panic!("the command is handed over: {log}");
+        };
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {log}");
+        };
+        assert_eq!(over.ts, item.handed_over_at_ms, "{log}");
+        assert_eq!(item.item_id, format!("{session}@{}", over.ts), "{log}");
+        assert_eq!(over.command.id, command_id.as_bytes(), "{log}");
+        assert_eq!(
+            over.command.command_line,
+            item.command_line.as_bytes(),
+            "{log}"
+        );
+        assert_eq!(over.command.classification, b"interactive", "{log}");
+        assert_eq!(over.command.reason, b"needs the password", "{log}");
+        assert!(
+            over.command
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the event quotes the prompt: {log}"
+        );
+        assert_eq!(
+            over.command.pty,
+            format!("/api/v1/sessions/{session}/commands/{command_id}/pty").as_bytes(),
+            "{log}"
+        );
+
+        // The person hands it back.
+        let answer = control(
+            &mut live,
+            ControlOp::HandBack {
+                id: command_id.clone(),
+            },
+        );
+        log.line(format!("hand-back: {answer:?}"));
+        assert!(matches!(answer, ControlAnswer::HandedBack { .. }), "{log}");
+        let sent = sent_events(&mut events);
+        log.line(format!("sent: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(back)] = sent.as_slice() else {
+            panic!("one command_returned: {log}");
+        };
+        assert_eq!(back.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(back.outcome, CommandReturnOutcome::HandedBack, "{log}");
+        assert_eq!(back.exit_status, None, "{log}");
+        assert!(back.ts >= over.ts, "{log}");
+        assert!(
+            back.last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("Password:")),
+            "the screen at the hand-back: {log}"
+        );
+
+        // Handed over again; the person answers the prompt, and the command
+        // exits by itself.
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        let ControlAnswer::HandedToPerson { item: again, .. } = answer else {
+            panic!("handed over again: {log}");
+        };
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over_again)] = sent.as_slice() else {
+            panic!("a second command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(over_again.ts, again.handed_over_at_ms, "{log}");
+        assert!(over_again.ts > over.ts, "a new wait, a new id: {log}");
+        let id = live.background.list().first().map(|entry| entry.id).expect("still managed");
+        live.background
+            .send_keys(id, &KeySequence::from_text("hunter2").enter())
+            .expect("the person types the answer");
+        let mut returned = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while returned.is_empty() && Instant::now() < deadline {
+            // The watchdog's tick, which notices the command has ended.
+            live.check();
+            returned = sent_events(&mut events);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        log.line(format!("sent after the answer: {returned:?}"));
+        let [RecordedSessionEvent::CommandReturned(exited)] = returned.as_slice() else {
+            panic!("one command_returned after the command exited: {log}");
+        };
+        assert_eq!(exited.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(exited.outcome, CommandReturnOutcome::Exited, "{log}");
+        assert!(
+            exited
+                .last_output
+                .iter()
+                .any(|line| String::from_utf8_lossy(line).contains("accepted hunter2")),
+            "the last screen lines at the end: {log}"
+        );
+        assert!(pid_terminated(pid), "{log}");
+
+        live.finish().await;
+        assert!(
+            sent_events(&mut events).is_empty(),
+            "a closed item is closed once: {log}"
+        );
+    }
+
+    /// ICH1 D0: a command still with a person when the session ends is
+    /// terminated by session-end teardown, and that is recorded as
+    /// `command_returned` `killed` — the event the recorder drains after the
+    /// monitor's shutdown. Same real boundaries as the test above.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_command_with_a_person_at_session_end_is_recorded_as_killed() {
+        use ah_background_proc::{ControlAnswer, ControlOp};
+        use ah_rest_api_contract::CommandReturnOutcome;
+
+        let HandedOverFixture {
+            mut live,
+            mut events,
+            pid,
+            command_id,
+            mut log,
+            // Bound, not `..`: dropping the process tree's guard would kill
+            // the command.
+            _tree,
+            _transport,
+            _sockets,
+            _queue_dir,
+        } = taken_over_with_session_events(
+            "hand_over_session_end",
+            "printf 'Password: '; IFS= read -r answer; exec sleep 100000",
+        )
+        .await;
+        let answer = control(
+            &mut live,
+            ControlOp::AskUser {
+                id: command_id.clone(),
+                reason: None,
+            },
+        );
+        log.line(format!("ask-user: {answer:?}"));
+        assert!(
+            matches!(answer, ControlAnswer::HandedToPerson { .. }),
+            "{log}"
+        );
+        let sent = sent_events(&mut events);
+        let [RecordedSessionEvent::CommandHandedToPerson(over)] = sent.as_slice() else {
+            panic!("one command_handed_to_person: {sent:?} {log}");
+        };
+        assert_eq!(
+            over.command.reason, b"Password:",
+            "without --reason, the last output line: {log}"
+        );
+
+        live.finish().await;
+        let sent = sent_events(&mut events);
+        log.line(format!("sent at session end: {sent:?}"));
+        let [RecordedSessionEvent::CommandReturned(killed)] = sent.as_slice() else {
+            panic!("one command_returned at session end: {log}");
+        };
+        assert_eq!(killed.command_id, command_id.as_bytes(), "{log}");
+        assert_eq!(killed.outcome, CommandReturnOutcome::Killed, "{log}");
+        assert_eq!(killed.exit_status, None, "{log}");
+        assert!(killed.ts >= over.ts, "{log}");
+        assert!(eventually_terminated(pid).await, "{log}");
     }
 
     /// The milestone's selection test (Agent Notification Channel M11), with

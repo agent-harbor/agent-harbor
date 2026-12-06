@@ -49,6 +49,13 @@
 //! agent, and the most recent `cap` of them are ranked as before. The
 //! count a search reports as its candidates is at most `cap + 1`.
 //!
+//! While a store is upgraded from the previous segment format
+//! (`super::fts_segment_upgrade`), each word's rows are read from the
+//! previous format's word table too, a record's segments carry their format,
+//! and a segment in the previous format is matched and ranked from those rows
+//! ([`ProbeRows::finds_previous`], [`ProbeRows::classes_previous`]). The
+//! caller reads everything in one snapshot.
+//!
 //! What still grows with the store: the FTS5 rows of step 1 are all read
 //! (a word held by every record costs a few rows per record, decoded by
 //! FTS5 in C, and a substring's trigram doclists are read whole by FTS5's
@@ -60,6 +67,7 @@ use std::collections::BTreeSet;
 
 use sqlx::{AnyConnection, Row as _};
 
+use super::fts_segment_upgrade::{NEUTRAL_CLASSES, PREVIOUS_WORDS};
 use super::fts_segments::word_alternatives;
 use super::query::fts_string;
 use super::segments::{ClassMask, HistoryIndexFeatures, WORD_ROWS_PER_SEGMENT, WordProbe};
@@ -96,10 +104,26 @@ pub(crate) struct ProbeRows {
     /// the segments whose full-trigram row holds it, and the word-table rows
     /// of its identifier phrase, which find it too.
     substring: Option<(Vec<i64>, Vec<i64>)>,
+    /// While a store is upgraded from the previous segment format: the rows
+    /// of the previous format's word table, for the segments still in it.
+    previous: Option<PreviousRows>,
+}
+
+/// The rows of the previous format's word table that find one query word:
+/// one row per segment, its rowid the segment (`super::fts_segment_upgrade`),
+/// ascending.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PreviousRows {
+    /// The segments whose row holds one of the word's alternatives.
+    words: Vec<i64>,
+    /// With the substring rule: the segments whose row holds the word's
+    /// identifier phrase.
+    phrase: Vec<i64>,
 }
 
 impl ProbeRows {
-    /// Whether the lookup rule finds the word in segment `seg`.
+    /// Whether the lookup rule finds the word in segment `seg` (in the
+    /// current format).
     pub(crate) fn finds(&self, seg: i64) -> bool {
         match &self.substring {
             Some((segments, phrase_rows)) => {
@@ -109,14 +133,55 @@ impl ProbeRows {
         }
     }
 
+    /// Whether the lookup rule finds the word in segment `seg`, a segment in
+    /// the previous format: the same rule over the previous word table's
+    /// rows (the full-trigram table is the same in both formats).
+    pub(crate) fn finds_previous(&self, seg: i64) -> bool {
+        let Some(previous) = &self.previous else {
+            return false;
+        };
+        match &self.substring {
+            Some((segments, _)) => {
+                segments.binary_search(&seg).is_ok() || previous.phrase.binary_search(&seg).is_ok()
+            }
+            None => previous.words.binary_search(&seg).is_ok(),
+        }
+    }
+
     /// The classes of segment `seg` whose word rows hold the word.
     pub(crate) fn classes(&self, seg: i64) -> ClassMask {
         classes_in(&self.words, seg)
     }
 
-    /// The segments the lookup rule finds the word in, ascending.
+    /// The classes segment `seg`, in the previous format, is ranked as for
+    /// the word: [`NEUTRAL_CLASSES`] when its word row holds it (the row
+    /// tells no class), none otherwise.
+    pub(crate) fn classes_previous(&self, seg: i64) -> ClassMask {
+        match &self.previous {
+            Some(previous) if previous.words.binary_search(&seg).is_ok() => NEUTRAL_CLASSES,
+            _ => 0,
+        }
+    }
+
+    /// The segments the lookup rule finds the word in, ascending: those of
+    /// either format, with [`Self::segment_lists`]'s caveat.
     pub(crate) fn segments(&self) -> Vec<i64> {
-        let mut out: Vec<i64> = match &self.substring {
+        let (any, previous) = self.segment_lists();
+        let mut out: Vec<i64> = any.into_iter().chain(previous).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The segments the lookup rule finds the word in, as two lists: those
+    /// found by rows that hold for a segment of either format (the current
+    /// word table holds rows of current-format segments only, and the
+    /// full-trigram table is the same in both), and those found by the
+    /// previous word table, which count only for a segment still in the
+    /// previous format (its rows of a record rebuilt or removed since are
+    /// left until the table is dropped).
+    pub(crate) fn segment_lists(&self) -> (Vec<i64>, Vec<i64>) {
+        let mut any: Vec<i64> = match &self.substring {
             Some((segments, phrase_rows)) => segments
                 .iter()
                 .copied()
@@ -124,10 +189,25 @@ impl ProbeRows {
                 .collect(),
             None => self.words.iter().map(|row| row / WORD_ROWS_PER_SEGMENT).collect(),
         };
-        out.sort_unstable();
-        out.dedup();
-        out
+        any.sort_unstable();
+        any.dedup();
+        let mut previous: Vec<i64> = match (&self.previous, &self.substring) {
+            (None, _) => Vec::new(),
+            (Some(previous), Some(_)) => previous.phrase.clone(),
+            (Some(previous), None) => previous.words.clone(),
+        };
+        previous.retain(|seg| any.binary_search(seg).is_err());
+        (any, previous)
     }
+}
+
+/// The rows that hold the whole query as a phrase, for the phrase flag of
+/// the ranking: the current word table's, and while a store is upgraded the
+/// previous one's (segments).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PhraseRows {
+    current: Vec<i64>,
+    previous: Vec<i64>,
 }
 
 /// The classes of segment `seg` among the word-table rows `rows`
@@ -185,15 +265,20 @@ fn parse_rowids(joined: &str) -> ChatHistoryResult<Vec<i64>> {
 /// word of three or more characters is a substring of a segment's title or
 /// body (`history_subs`) or its identifier phrase is a phrase of the word
 /// table; otherwise it is one of its word alternatives in the word table.
+///
+/// With `previous` (an upgrade from the previous segment format is in
+/// progress), the same rows of the previous format's word table too.
 pub(crate) async fn probe_rows(
     conn: &mut AnyConnection,
     features: HistoryIndexFeatures,
     probe: &WordProbe,
     expansion: &[String],
+    previous: bool,
 ) -> ChatHistoryResult<ProbeRows> {
-    let words =
-        matching_rowids(conn, "history_words", &word_alternatives(probe, expansion)).await?;
-    let substring = if features.full_trigrams && probe.has_trigrams() {
+    let alternatives = word_alternatives(probe, expansion);
+    let words = matching_rowids(conn, "history_words", &alternatives).await?;
+    let substring_rule = features.full_trigrams && probe.has_trigrams();
+    let substring = if substring_rule {
         let segments = matching_rowids(conn, "history_subs", &fts_string(&probe.word)).await?;
         let phrase_rows = match &probe.part_phrase {
             Some(phrase) => matching_rowids(conn, "history_words", &fts_string(phrase)).await?,
@@ -203,16 +288,41 @@ pub(crate) async fn probe_rows(
     } else {
         None
     };
-    Ok(ProbeRows { words, substring })
+    let previous = if previous {
+        let words = matching_rowids(conn, PREVIOUS_WORDS, &alternatives).await?;
+        let phrase = match (&probe.part_phrase, substring_rule) {
+            (Some(phrase), true) => {
+                matching_rowids(conn, PREVIOUS_WORDS, &fts_string(phrase)).await?
+            }
+            _ => Vec::new(),
+        };
+        Some(PreviousRows { words, phrase })
+    } else {
+        None
+    };
+    Ok(ProbeRows {
+        words,
+        substring,
+        previous,
+    })
 }
 
 /// The word-table rows holding `phrase` (the whole query), for the phrase
-/// flag of the ranking.
+/// flag of the ranking; with `previous`, the previous format's too.
 pub(crate) async fn phrase_rows(
     conn: &mut AnyConnection,
     phrase: &str,
-) -> ChatHistoryResult<Vec<i64>> {
-    matching_rowids(conn, "history_words", &fts_string(phrase)).await
+    previous: bool,
+) -> ChatHistoryResult<PhraseRows> {
+    let expression = fts_string(phrase);
+    Ok(PhraseRows {
+        current: matching_rowids(conn, "history_words", &expression).await?,
+        previous: if previous {
+            matching_rowids(conn, PREVIOUS_WORDS, &expression).await?
+        } else {
+            Vec::new()
+        },
+    })
 }
 
 /// What a lookup reads of a record: its row's columns in the clear and its
@@ -221,7 +331,17 @@ struct RecordRow {
     session_id: String,
     updated_at: String,
     agent: String,
+    /// Its segments in the current format.
     segments: Vec<i64>,
+    /// Its segments in the previous format (none once it is rebuilt; a
+    /// record is never in both, `super::fts_segment_upgrade`).
+    previous: Vec<i64>,
+}
+
+impl RecordRow {
+    fn has_segments(&self) -> bool {
+        !self.segments.is_empty() || !self.previous.is_empty()
+    }
 }
 
 /// Which records a lookup reads.
@@ -265,6 +385,7 @@ fn record_of(row: &sqlx::any::AnyRow) -> ChatHistoryResult<RecordRow> {
         updated_at: row.try_get("updated_at")?,
         agent: row.try_get("provider")?,
         segments: Vec::new(),
+        previous: Vec::new(),
     })
 }
 
@@ -282,11 +403,12 @@ async fn attach_segments(
     conn: &mut AnyConnection,
     records: &mut [RecordRow],
 ) -> ChatHistoryResult<()> {
-    let mut by_id: std::collections::HashMap<String, Vec<i64>> =
+    let mut by_id: std::collections::HashMap<String, (Vec<i64>, Vec<i64>)> =
         std::collections::HashMap::with_capacity(records.len());
+    let previous_format = i64::from(super::fts_segment_upgrade::PREVIOUS_FORMAT);
     for chunk in records.chunks(ID_CHUNK) {
         let sql = format!(
-            "SELECT session_id, seg FROM history_segments WHERE session_id IN ({})",
+            "SELECT session_id, seg, format FROM history_segments WHERE session_id IN ({})",
             vec!["?"; chunk.len()].join(", ")
         );
         let mut query = sqlx::query(&sql);
@@ -294,14 +416,19 @@ async fn attach_segments(
             query = query.bind(record.session_id.as_str());
         }
         for row in query.fetch_all(&mut *conn).await? {
-            by_id
-                .entry(row.try_get::<String, _>("session_id")?)
-                .or_default()
-                .push(row.try_get::<i64, _>("seg")?);
+            let entry = by_id.entry(row.try_get::<String, _>("session_id")?).or_default();
+            let seg = row.try_get::<i64, _>("seg")?;
+            if row.try_get::<i64, _>("format")? == previous_format {
+                entry.1.push(seg);
+            } else {
+                entry.0.push(seg);
+            }
         }
     }
     for record in records.iter_mut() {
-        record.segments = by_id.remove(&record.session_id).unwrap_or_default();
+        let (segments, previous) = by_id.remove(&record.session_id).unwrap_or_default();
+        record.segments = segments;
+        record.previous = previous;
     }
     Ok(())
 }
@@ -342,28 +469,32 @@ async fn walk_page(
     query.fetch_all(&mut *conn).await?.iter().map(record_of).collect()
 }
 
-/// The ids of the scope's records holding one of `segments`.
+/// The ids of the scope's records holding one of `segments` (of either
+/// format), or one of `previous` still in the previous format
+/// ([`ProbeRows::segment_lists`]).
 async fn sessions_of_segments(
     conn: &mut AnyConnection,
     scope: &LookupScope<'_>,
-    segments: &[i64],
+    (segments, previous): &(Vec<i64>, Vec<i64>),
 ) -> ChatHistoryResult<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
-    for chunk in segments.chunks(ID_CHUNK) {
-        // `+org_id` and `+source`: each listed segment is looked up by its
-        // key, not found by scanning the tenant's segments (see
-        // [`record_filter`]).
-        let sql = format!(
-            "SELECT DISTINCT session_id FROM history_segments \
-             WHERE +org_id = ? AND +source = ? AND seg IN ({})",
-            vec!["?"; chunk.len()].join(", ")
-        );
-        let mut query = sqlx::query(&sql).bind(scope.org_id).bind(scope.source);
-        for seg in chunk {
-            query = query.bind(*seg);
-        }
-        for row in query.fetch_all(&mut *conn).await? {
-            ids.insert(row.try_get::<String, _>("session_id")?);
+    for (list, rule) in [(segments, ""), (previous, " AND format = 2")] {
+        for chunk in list.chunks(ID_CHUNK) {
+            // `+org_id` and `+source`: each listed segment is looked up by
+            // its key, not found by scanning the tenant's segments (see
+            // [`record_filter`]).
+            let sql = format!(
+                "SELECT DISTINCT session_id FROM history_segments \
+                 WHERE +org_id = ? AND +source = ?{rule} AND seg IN ({})",
+                vec!["?"; chunk.len()].join(", ")
+            );
+            let mut query = sqlx::query(&sql).bind(scope.org_id).bind(scope.source);
+            for seg in chunk {
+                query = query.bind(*seg);
+            }
+            for row in query.fetch_all(&mut *conn).await? {
+                ids.insert(row.try_get::<String, _>("session_id")?);
+            }
         }
     }
     Ok(ids)
@@ -396,9 +527,13 @@ async fn records_by_id(
     Ok(records)
 }
 
-/// Whether every word's rows find one of `record`'s segments.
+/// Whether every word's rows find one of `record`'s segments, each by the
+/// rows of its format.
 fn is_candidate(record: &RecordRow, probes: &[ProbeRows]) -> bool {
-    probes.iter().all(|rows| record.segments.iter().any(|seg| rows.finds(*seg)))
+    probes.iter().all(|rows| {
+        record.segments.iter().any(|seg| rows.finds(*seg))
+            || record.previous.iter().any(|seg| rows.finds_previous(*seg))
+    })
 }
 
 /// The order the cap keeps: the most recently updated first, then the id
@@ -418,7 +553,7 @@ pub(crate) async fn bounded_candidates(
     conn: &mut AnyConnection,
     scope: &LookupScope<'_>,
     probes: &[ProbeRows],
-    phrase: &[i64],
+    phrase: &PhraseRows,
     cap: usize,
 ) -> ChatHistoryResult<Vec<IndexCandidate>> {
     bounded_candidates_paged(conn, scope, probes, phrase, cap, WALK_PAGE).await
@@ -430,17 +565,22 @@ async fn bounded_candidates_paged(
     conn: &mut AnyConnection,
     scope: &LookupScope<'_>,
     probes: &[ProbeRows],
-    phrase: &[i64],
+    phrase: &PhraseRows,
     cap: usize,
     page_size: usize,
 ) -> ChatHistoryResult<Vec<IndexCandidate>> {
     let page_size = page_size.max(1);
     let want = cap.saturating_add(1);
     // The smallest word's segments: every candidate holds one of them.
-    let Some(smallest) = probes.iter().map(ProbeRows::segments).min_by_key(Vec::len) else {
+    let Some(smallest) = probes
+        .iter()
+        .map(ProbeRows::segment_lists)
+        .min_by_key(|(any, previous)| any.len() + previous.len())
+    else {
         return Ok(Vec::new());
     };
-    if smallest.is_empty() {
+    let smallest_len = smallest.0.len() + smallest.1.len();
+    if smallest_len == 0 {
         return Ok(Vec::new());
     }
     let single = probes.len() == 1;
@@ -453,7 +593,7 @@ async fn bounded_candidates_paged(
     // density of candidates it has seen, would read more records than the
     // smallest word has segments. Then the smallest word's own records
     // are the cheaper read of the rest (phase 2).
-    if smallest.len() > page_size {
+    if smallest_len > page_size {
         loop {
             let mut page = walk_page(conn, scope, after.as_ref(), page_size).await?;
             let last = page.len() < page_size;
@@ -469,7 +609,7 @@ async fn bounded_candidates_paged(
             // ([`WALK_COST_RATIO`]).
             let still =
                 (want - candidates.len()).saturating_mul(walked.len()) / candidates.len().max(1);
-            if still > smallest.len().saturating_mul(WALK_COST_RATIO) {
+            if still > smallest_len.saturating_mul(WALK_COST_RATIO) {
                 break;
             }
         }
@@ -508,7 +648,7 @@ async fn bounded_candidates_paged(
         if single {
             // The walk's candidates came first and have their segments.
             let (with, mut without): (Vec<RecordRow>, Vec<RecordRow>) =
-                candidates.into_iter().partition(|record| !record.segments.is_empty());
+                candidates.into_iter().partition(RecordRow::has_segments);
             without.truncate(want.saturating_sub(with.len()));
             attach_segments(conn, &mut without).await?;
             candidates = with;
@@ -520,10 +660,14 @@ async fn bounded_candidates_paged(
 
 /// `candidates` in recency order, at most `want`, each ranked from the
 /// classes of its segments.
+///
+/// A record in the previous format is ranked from the previous word table's
+/// rows, each word it holds as [`NEUTRAL_CLASSES`] (the evidence that format
+/// lacks takes the neutral value), and by the same ranker.
 fn ranked(
     mut candidates: Vec<RecordRow>,
     probes: &[ProbeRows],
-    phrase: &[i64],
+    phrase: &PhraseRows,
     want: usize,
 ) -> Vec<IndexCandidate> {
     candidates.sort_by(recency_order);
@@ -531,14 +675,24 @@ fn ranked(
     candidates
         .into_iter()
         .map(|record| {
+            let previous_phrase =
+                record.previous.iter().any(|seg| phrase.previous.binary_search(seg).is_ok());
             let evidence = IndexEvidence {
                 words: probes
                     .iter()
                     .map(|rows| {
                         record.segments.iter().fold(0, |mask, seg| mask | rows.classes(*seg))
+                            | record
+                                .previous
+                                .iter()
+                                .fold(0, |mask, seg| mask | rows.classes_previous(*seg))
                     })
                     .collect(),
-                phrase: record.segments.iter().fold(0, |mask, seg| mask | classes_in(phrase, *seg)),
+                phrase: record
+                    .segments
+                    .iter()
+                    .fold(0, |mask, seg| mask | classes_in(&phrase.current, *seg))
+                    | if previous_phrase { NEUTRAL_CLASSES } else { 0 },
             };
             IndexCandidate {
                 rank: index_rank(&evidence),
@@ -550,26 +704,29 @@ fn ranked(
         .collect()
 }
 
-/// Whether the scope's tenant and source hold one of `segments` (a word's
-/// segments, for the did-you-mean rule: a word no entry of the tenant holds
-/// gets suggestions).
+/// Whether the scope's tenant and source hold one of the segments a word's
+/// `rows` find it in (for the did-you-mean rule: a word no entry of the
+/// tenant holds gets suggestions), each by the rows of its format.
 pub(crate) async fn scope_holds_any(
     conn: &mut AnyConnection,
     scope: &LookupScope<'_>,
-    segments: &[i64],
+    rows: &ProbeRows,
 ) -> ChatHistoryResult<bool> {
-    for chunk in segments.chunks(ID_CHUNK) {
-        let sql = format!(
-            "SELECT 1 AS one FROM history_segments \
-             WHERE +org_id = ? AND +source = ? AND seg IN ({}) LIMIT 1",
-            vec!["?"; chunk.len()].join(", ")
-        );
-        let mut query = sqlx::query(&sql).bind(scope.org_id).bind(scope.source);
-        for seg in chunk {
-            query = query.bind(*seg);
-        }
-        if query.fetch_optional(&mut *conn).await?.is_some() {
-            return Ok(true);
+    let (segments, previous) = rows.segment_lists();
+    for (list, rule) in [(&segments, ""), (&previous, " AND format = 2")] {
+        for chunk in list.chunks(ID_CHUNK) {
+            let sql = format!(
+                "SELECT 1 AS one FROM history_segments \
+                 WHERE +org_id = ? AND +source = ?{rule} AND seg IN ({}) LIMIT 1",
+                vec!["?"; chunk.len()].join(", ")
+            );
+            let mut query = sqlx::query(&sql).bind(scope.org_id).bind(scope.source);
+            for seg in chunk {
+                query = query.bind(*seg);
+            }
+            if query.fetch_optional(&mut *conn).await?.is_some() {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -595,6 +752,7 @@ mod tests {
         let rows = ProbeRows {
             words: vec![8, 13],
             substring: Some((vec![2, 9], vec![12])),
+            previous: None,
         };
         // Found by the full-trigram table, by the identifier phrase (row 12
         // is segment 3's), not by the word rows alone (row 8, segment 2, is
@@ -615,6 +773,7 @@ mod tests {
         let rows = ProbeRows {
             words: vec![1, 3, 17],
             substring: None,
+            previous: None,
         };
         assert!(rows.finds(0));
         assert!(rows.finds(4));
@@ -697,8 +856,6 @@ mod tests {
                     session_id: doc.session_id.clone(),
                     payload: entry_payload(&doc),
                     sealed: None,
-                    tokens: Vec::new(),
-                    plain_tokens: Vec::new(),
                     source_seq: 0,
                 })
                 .await
@@ -721,16 +878,22 @@ mod tests {
             word: word.to_string(),
             part_phrase: None,
         };
-        let zebra = probe_rows(&mut conn, features, &probe("zebra"), &[]).await.expect("rows");
-        let quokka = probe_rows(&mut conn, features, &probe("quokka"), &[]).await.expect("rows");
-        let narwhal = probe_rows(&mut conn, features, &probe("narwhal"), &[]).await.expect("rows");
+        let zebra = probe_rows(&mut conn, features, &probe("zebra"), &[], false)
+            .await
+            .expect("rows");
+        let quokka = probe_rows(&mut conn, features, &probe("quokka"), &[], false)
+            .await
+            .expect("rows");
+        let narwhal = probe_rows(&mut conn, features, &probe("narwhal"), &[], false)
+            .await
+            .expect("rows");
         // Every read is reached across the page sizes below: the walk with
         // segments (any word with more segments than a page), its switch to
         // the smallest word's records, those read by id (when no more than
         // a page) and the walk over the index that keeps them (when more).
         assert!(narwhal.segments().len() > 2 && narwhal.segments().len() < 1_024);
         assert!(zebra.segments().len() > 4);
-        let phrase = phrase_rows(&mut conn, "zebra quokka").await.expect("phrase");
+        let phrase = phrase_rows(&mut conn, "zebra quokka", false).await.expect("phrase");
         let id = |n: usize| format!("00000000-0000-4000-8000-{n:012}");
         for agent in [None, Some("beta")] {
             let scope = LookupScope {
@@ -781,9 +944,15 @@ mod tests {
             source: super::super::fts_segments::CODING_SOURCE,
             agent: None,
         };
-        let found = bounded_candidates(&mut conn, &scope, std::slice::from_ref(&quokka), &[], 100)
-            .await
-            .expect("lookup");
+        let found = bounded_candidates(
+            &mut conn,
+            &scope,
+            std::slice::from_ref(&quokka),
+            &PhraseRows::default(),
+            100,
+        )
+        .await
+        .expect("lookup");
         let rank_of = |n: usize| {
             found
                 .iter()
@@ -807,13 +976,19 @@ mod tests {
             ..scope
         };
         assert!(
-            bounded_candidates(&mut conn, &other, std::slice::from_ref(&zebra), &[], 100)
-                .await
-                .expect("lookup")
-                .is_empty()
+            bounded_candidates(
+                &mut conn,
+                &other,
+                std::slice::from_ref(&zebra),
+                &PhraseRows::default(),
+                100
+            )
+            .await
+            .expect("lookup")
+            .is_empty()
         );
-        assert!(!scope_holds_any(&mut conn, &other, &zebra.segments()).await.expect("holds"));
-        assert!(scope_holds_any(&mut conn, &scope, &zebra.segments()).await.expect("holds"));
+        assert!(!scope_holds_any(&mut conn, &other, &zebra).await.expect("holds"));
+        assert!(scope_holds_any(&mut conn, &scope, &zebra).await.expect("holds"));
         // Close the pool before the process exits: a pool whose SQLCipher
         // connections are still open on their worker threads when the
         // process tears down aborted the test binary ("double free or

@@ -10,9 +10,9 @@ import Footer from '../components/layout/Footer';
 import MarketplaceBrowser from '../components/marketplace/MarketplaceBrowser';
 
 export const metadata: Metadata = {
-  title: 'Extras Marketplace — Agent Harbor',
+  title: 'Extensions Marketplace — Agent Harbor',
   description:
-    'Browse and search Extras published to the Agent Harbor Marketplace. Review each Extra’s declared capabilities and credential scopes before installing.',
+    'Browse and search Extensions published to the Agent Harbor Marketplace. Review each Extension’s declared capabilities and credential scopes before installing.',
 };
 
 export default function Marketplace() {
@@ -25,12 +25,12 @@ export default function Marketplace() {
 
       <main className="relative z-10 min-h-screen pt-32 pb-16">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
-          <h1 className="text-4xl font-bold text-white mb-3">Extras Marketplace</h1>
+          <h1 className="text-4xl font-bold text-white mb-3">Extensions Marketplace</h1>
           <p className="text-gray-300 mb-8 max-w-2xl">
-            Browse Extras published to a signed Marketplace registry. Each Extra lists its available
-            versions and publisher, and — before you install — its declared capabilities: the MCP
-            servers it reaches, the credentials it requires (with their scopes), and the plugins it
-            installs.
+            Browse Extensions published to a signed Marketplace registry. Each Extension lists its
+            available versions and publisher, and — before you install — its declared capabilities:
+            the MCP servers it reaches, the credentials it requires (with their scopes), and the
+            plugins it installs.
           </p>
 
           <MarketplaceBrowser />

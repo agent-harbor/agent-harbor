@@ -222,10 +222,6 @@ vi.mock('../../../components/task-details/ManagerPopupHeader', () => ({
   ManagerPopupHeader: () => <div data-testid="manager-popup-header" />,
 }));
 
-vi.mock('@agent-harbor/webui-shared/components/task-details/SessionTimelineScrubber', () => ({
-  SessionTimelineScrubber: () => <div data-testid="session-timeline-scrubber" />,
-}));
-
 vi.mock('../../../components/task-details/OpenInIdeButton', () => ({
   OpenInIdeButton: () => <button data-testid="open-in-ide" />,
 }));

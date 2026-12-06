@@ -101,8 +101,15 @@
 //! Manager as an `ah agent record` session. So the test mints the Manager's
 //! token with the function those launches use
 //! (`sdk_auth::manager_sdk_environment_for_session_launch`) once the task
-//! exists, and delivers exactly that environment in a file the scripted
-//! command sources (`M5_SDK_ENV`); the call itself is the production route.
+//! exists, and delivers that environment in a file the scripted command
+//! sources (`sdk.env` in the scratch root, named in the command itself: the
+//! sandbox carries no test variable into the session), all but its
+//! `AH_SDK_BASE_URL`: the Manager runs in
+//! the local sandbox, which reaches the REST server only as the daemon's
+//! session listener and names that to the session as its `AH_SDK_BASE_URL`
+//! (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §7, "Necessary
+//! services"). The call itself is the production route, authenticated with
+//! the session's SDK token.
 //!
 //! Mocks, and why (the only two the plan allows):
 //!
@@ -409,15 +416,20 @@ async fn start_scenario_server(
     }
 }
 
+/// Stands for the SDK environment file's path in [`SPAWN_SUB_SESSIONS`].
+const SDK_ENV_PLACEHOLDER: &str = "@SDK_ENV@";
+
 /// The Manager's first command: spawn the Implementer (Codex) and the
 /// Reviewer through the TaskOrchestrationSDK, with the SDK environment of a
-/// manager launch (`AH_SDK_BASE_URL`, `AH_SDK_TOKEN`, `AH_TASK_ID`, from
-/// `$M5_SDK_ENV`; see the module documentation), naming the Manager
+/// manager launch (`AH_SDK_TOKEN` and `AH_TASK_ID` from the file
+/// [`SDK_ENV_PLACEHOLDER`] stands for, see the module documentation;
+/// `AH_SDK_BASE_URL` from the sandbox, which gives the session its REST
+/// server as the session listener), naming the Manager
 /// (`$AH_SESSION_ID`) as the parent. The role markers are assembled at run
 /// time, so neither sub-session's marker ever appears in the Manager's own
 /// conversation. It prints only the spawned session ids.
-const SPAWN_SUB_SESSIONS: &str = r#"for i in $(seq 600); do [ -s "$M5_SDK_ENV" ] && break; sleep 0.1; done
-. "$M5_SDK_ENV"
+const SPAWN_SUB_SESSIONS: &str = r#"for i in $(seq 600); do [ -s "@SDK_ENV@" ] && break; sleep 0.1; done
+. "@SDK_ENV@"
 python3 - <<'PY'
 import json, os, urllib.request
 base, token, task = os.environ["AH_SDK_BASE_URL"], os.environ["AH_SDK_TOKEN"], os.environ["AH_TASK_ID"]
@@ -541,7 +553,7 @@ fn task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::from([("role".to_string(), "manager".to_string())]),
         webhooks: Vec::new(),
@@ -672,6 +684,15 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     ));
 
     // --- The collector and the scenario servers. ---
+    // Where the Manager's SDK environment is delivered (see the module
+    // documentation). The path is written into the scripted command, so it
+    // must need no shell quoting there.
+    let sdk_env_file = scratch.path("sdk.env");
+    assert!(
+        !sdk_env_file.to_string_lossy().contains(['"', '$', '`', '\\']),
+        "the scratch path needs no quoting: {}",
+        sdk_env_file.display()
+    );
     let collector = OtlpHttpReceiver::start().await;
     // Every answer's usage is distinct, so each LLM span can be matched to
     // the answer it priced.
@@ -680,7 +701,11 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         model: model_defaults::ANTHROPIC,
         overload_first: false,
         answers: vec![
-            Answer::tool(SPAWN_SUB_SESSIONS, 1107, 40),
+            Answer::tool(
+                SPAWN_SUB_SESSIONS.replace(SDK_ENV_PLACEHOLDER, &sdk_env_file.to_string_lossy()),
+                1107,
+                40,
+            ),
             Answer::tool("echo campaign-started > manager.txt", 1207, 41),
             Answer::done(1307, 42),
         ],
@@ -782,7 +807,6 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     .unwrap();
 
     // --- The launch environment every session gets. ---
-    let sdk_env_file = scratch.path("sdk.env");
     let s = |path: PathBuf| path.to_string_lossy().into_owned();
     let host_of = |url: &str| url.trim_start_matches("http://").to_string();
     let node_connect_shim = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -859,7 +883,6 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         ("DISABLE_ERROR_REPORTING".into(), "1".into()),
         ("NO_PROXY".into(), "localhost,127.0.0.1,::1".into()),
         ("no_proxy".into(), "localhost,127.0.0.1,::1".into()),
-        ("M5_SDK_ENV".into(), s(sdk_env_file.clone())),
         ("NO_COLOR".into(), "1".into()),
     ];
     for name in [
@@ -913,11 +936,21 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         ..ServerConfig::default()
     };
     config.execution.agent_env_overrides = env.clone();
+    // A session listener of the server's own, as the daemon binds one (`ah
+    // daemon`, `BoundServer::with_session_listener`): the task names no
+    // sandbox, so its agents run under the launcher's default profile, `local`
+    // (`specs/CLI/sandbox.md` § Sandbox Profile Selection and Shared Flags),
+    // and a sandboxed session holding a capability token reaches the daemon
+    // only through that listener, never through the main REST port.
+    let session_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the session listener");
+    config.session_listener_addr = Some(session_listener.local_addr().expect("listener address"));
     let deps = DefaultServerDependencies::new(config.clone()).await.expect("dependencies");
     let (state, executor) = deps.into_state_with_abort_handles();
     let sdk_tokens = state.sdk_tokens.clone();
     let server = Server::with_state(state.config.clone(), state).await.expect("server");
-    let bound = server.bind().await.expect("bind");
+    let bound = server.bind().await.expect("bind").with_session_listener(session_listener);
     let base_url = format!("http://{}", bound.local_addr());
     let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
@@ -963,6 +996,18 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
     )
     .expect("the manager SDK environment");
     sdk_env.push(("AH_TASK_ID".to_string(), task.task_id.clone()));
+    // The base URL is not delivered: the Manager runs in the local sandbox,
+    // which gives the session its REST server itself, as the session
+    // listener (`AH_SDK_BASE_URL`; `specs/Sandboxing/Local-Sandboxing-on-Linux.md`
+    // §7, "Necessary services"). The main REST port this one names is not
+    // reachable from there.
+    assert!(
+        sdk_env.iter().any(
+            |(name, value)| name == "AH_SDK_BASE_URL" && value == &format!("{base_url}/api/v1")
+        ),
+        "the launch's SDK environment names the main port: {sdk_env:?}"
+    );
+    sdk_env.retain(|(name, _)| name != "AH_SDK_BASE_URL");
     let sdk_env_text: String = sdk_env
         .iter()
         .map(|(name, value)| format!("export {name}='{value}'\n"))

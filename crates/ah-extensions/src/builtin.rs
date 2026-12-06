@@ -34,7 +34,7 @@
 //! # The embedded tier on disk
 //!
 //! The payload loader reads a real directory through held handles
-//! ([`crate::load_extra`]), so an embedded built-in is written once to a
+//! ([`crate::load_extension`]), so an embedded built-in is written once to a
 //! content-addressed cache directory (`$AH_HOME/cache/builtin-extensions/<hash>/<name>`)
 //! when something needs its payload. Its manifest alone is read straight from
 //! the embedded bytes, so computing the default-enablement layer — which every
@@ -50,7 +50,7 @@ use ah_lib_loader::{AhLib, AssetDir, AssetTier};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value as J};
 
-use crate::schema::{ExtraManifest, WORKSPACE_TEMPLATE_CATEGORY};
+use crate::schema::{ExtensionManifest, WORKSPACE_TEMPLATE_CATEGORY};
 use crate::store::ExtensionStore;
 
 /// The ah-lib category built-in Extensions live under.
@@ -82,7 +82,7 @@ pub struct BuiltinExtension {
     /// The overlay-chain tier it resolved from.
     pub tier: AssetTier,
     /// The parsed, validated manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     location: Location,
 }
 
@@ -98,7 +98,7 @@ impl BuiltinExtension {
     }
 
     /// A directory holding this built-in's manifest and payload, for
-    /// [`crate::load_extra`]: the overlay's or base's own directory, or — for
+    /// [`crate::load_extension`]: the overlay's or base's own directory, or — for
     /// an embedded built-in — its content-addressed copy under `cache_root`,
     /// written on first use.
     pub fn materialize(&self, cache_root: &Path) -> Result<PathBuf> {
@@ -325,7 +325,7 @@ pub struct CategorizedExtension {
     /// The Extension name.
     pub name: String,
     /// The parsed, validated manifest.
-    pub manifest: ExtraManifest,
+    pub manifest: ExtensionManifest,
     /// Whether it is installed or built in.
     pub source: ExtensionSource,
 }
@@ -398,7 +398,7 @@ impl LayeredExtensionStore<'_> {
     /// mistaken for the Extension it replaced. Unlike
     /// [`ExtensionStore::extension_dir`] this never writes an embedded
     /// built-in's payload to disk.
-    pub fn manifest(&self, name: &str) -> Result<Option<ExtraManifest>> {
+    pub fn manifest(&self, name: &str) -> Result<Option<ExtensionManifest>> {
         Ok(self.resolve(name)?.map(|(manifest, _)| manifest))
     }
 
@@ -409,7 +409,7 @@ impl LayeredExtensionStore<'_> {
     /// (`specs/Department-SaaS-Connectors.md` § The connector server,
     /// decision S), while an installed Extension's command is resolved as
     /// usual.
-    pub fn resolve(&self, name: &str) -> Result<Option<(ExtraManifest, ExtensionSource)>> {
+    pub fn resolve(&self, name: &str) -> Result<Option<(ExtensionManifest, ExtensionSource)>> {
         if let Some(dir) = self.installed.extension_dir(name) {
             return read_installed_manifest(&dir)
                 .map(|manifest| Some((manifest, ExtensionSource::Installed(dir.clone()))))
@@ -423,13 +423,13 @@ impl LayeredExtensionStore<'_> {
 }
 
 /// Read and validate an installed Extension's manifest.
-fn read_installed_manifest(dir: &Path) -> Result<ExtraManifest> {
+fn read_installed_manifest(dir: &Path) -> Result<ExtensionManifest> {
     let path = ah_config_types::extensions::discover_manifest_in(dir)
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .with_context(|| format!("no manifest in {}", dir.display()))?;
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let manifest: ExtraManifest = toml::from_str(&text).context("parse the manifest")?;
+    let manifest: ExtensionManifest = toml::from_str(&text).context("parse the manifest")?;
     manifest.validate()?;
     Ok(manifest)
 }
@@ -640,7 +640,8 @@ fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
             (text, Location::Embedded(files))
         }
     };
-    let manifest: ExtraManifest = toml::from_str(&manifest_text).context("parse the manifest")?;
+    let manifest: ExtensionManifest =
+        toml::from_str(&manifest_text).context("parse the manifest")?;
     manifest.validate()?;
     if manifest.name != name {
         bail!(
@@ -950,7 +951,7 @@ mod tests {
             "figma-wireframing is not on by default"
         );
         let first = catalog.materialized_dir("figma-wireframing").unwrap().unwrap();
-        let loaded = crate::load_extra(&first).expect("the materialized copy loads");
+        let loaded = crate::load_extension(&first).expect("the materialized copy loads");
         assert_eq!(loaded.name(), "figma-wireframing");
         let second = catalog.materialized_dir("figma-wireframing").unwrap().unwrap();
         assert_eq!(first, second, "the copy is reused");
@@ -1077,7 +1078,7 @@ mod tests {
             );
             // The payload loader accepts the materialized copy and finds its README.
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(
                 dir.join("README.md").is_file(),
@@ -1407,7 +1408,7 @@ mod department_practice_support {
         );
 
         let dir = catalog.materialized_dir(name).unwrap().unwrap();
-        let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(loaded.name(), name);
         assert!(dir.join("README.md").is_file(), "{name} ships its README");
 
@@ -1611,7 +1612,7 @@ mod finance_connector_tests {
             }
 
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -1971,7 +1972,7 @@ mod finance_connector_tests {
             ]
         );
 
-        let stack: Vec<(&str, &ExtraManifest)> = members
+        let stack: Vec<(&str, &ExtensionManifest)> = members
             .iter()
             .map(|name| (*name, &catalog.get(name).unwrap().manifest))
             .collect();
@@ -2081,7 +2082,7 @@ mod marketing_connector_tests {
         (catalog, cache)
     }
 
-    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtensionManifest {
         &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
     }
 
@@ -2148,7 +2149,7 @@ mod marketing_connector_tests {
             }
 
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -2656,7 +2657,7 @@ mod marketing_connector_tests {
             ]
         );
 
-        let stack: Vec<(&str, &ExtraManifest)> =
+        let stack: Vec<(&str, &ExtensionManifest)> =
             members.iter().map(|name| (*name, manifest(&catalog, name))).collect();
         assert!(matches!(
             refuse_cleartext_write_gated_credentials(stack, ConnectorCredentialDelivery::Cleartext),
@@ -2727,9 +2728,11 @@ mod legal_connector_tests {
     use super::*;
     use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
     use crate::gateway_launch::{
-        ConnectorCredentialDelivery, refuse_cleartext_write_gated_credentials,
+        ConnectorCredentialDelivery, GatewayLaunchError, refuse_cleartext_write_gated_credentials,
     };
-    use crate::schema::{DEPARTMENT_PRESET_CATEGORY, FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY};
+    use crate::schema::{
+        CredentialKind, DEPARTMENT_PRESET_CATEGORY, FORBID_ALL_TOOLS, SAAS_CONNECTOR_CATEGORY,
+    };
     use crate::store::DirExtensionStore;
     use crate::with_selection::expand_connector_selection_in;
 
@@ -2741,27 +2744,136 @@ mod legal_connector_tests {
         ("notion-knowledge", "notion", "ops"),
     ];
 
-    /// The write tools whose approval category waits on operator decision O
-    /// (the catalog's conditional or two-category wording, or, for Notion, a
-    /// category no row states), per connector.
-    const UNCLASSIFIED: [(&str, &[&str]); 3] = [
-        (
-            "google-workspace-docs",
-            &["gdocs.comments.reply", "gdocs.suggestions.create"],
-        ),
-        (
-            "docusign-pandadoc-legal",
-            &[
-                "pandadoc.documents.create_from_template",
-                "docusign.envelopes.create_draft",
-                "pandadoc.documents.send",
-                "docusign.envelopes.send",
+    /// The write tools that waited on operator decision O (the catalog's
+    /// conditional or two-category wording) and whose slice of M6's write
+    /// tools is not built yet, per connector. The Notion writes left this list
+    /// with M6 S1, the PandaDoc writes with M6 S2 and the DocuSign writes with
+    /// M6 S3a ([`WRITE_TIERS`]).
+    const UNCLASSIFIED: [(&str, &[&str]); 1] = [(
+        "google-workspace-docs",
+        &["gdocs.comments.reply", "gdocs.suggestions.create"],
+    )];
+
+    /// One write-gated rule of § Legal and knowledge connector handlers,
+    /// "Write tools": `(tool, capability, artifact_dir, idempotent)`.
+    type WriteRule = (&'static str, &'static str, &'static str, bool);
+
+    /// One credential as its table gives it: `(name, service, kind, scopes,
+    /// inject_as env)`.
+    type DeclaredCredential = (
+        &'static str,
+        &'static str,
+        CredentialKind,
+        &'static [&'static str],
+        &'static str,
+    );
+
+    /// A connector whose write tier is built: its `ah-mcp-connector`
+    /// handler, its rules, its session credentials (unchanged by the write
+    /// tier) and its executor credentials, each exactly as the subsection's
+    /// tables give them. M6 S1 builds Notion, M6 S2 the PandaDoc tools of
+    /// `docusign-pandadoc-legal` and M6 S3a its DocuSign tools (their rules
+    /// only); the Google Workspace slice adds its row here. Until M6 S3b
+    /// (operator decision (a): no DocuSign session credential) the session
+    /// credentials keep `docusign-oauth`, and `docusign-write-oauth` is not
+    /// declared: the executor binds every executor credential of a
+    /// connector, so declaring it would fail an approved PandaDoc write for
+    /// an operator who sealed only PandaDoc (§ Legal and knowledge connector
+    /// handlers, "When `docusign-write-oauth` is declared").
+    struct WriteTier {
+        connector: &'static str,
+        handler: &'static str,
+        rules: &'static [WriteRule],
+        session_credentials: &'static [DeclaredCredential],
+        executor_credentials: &'static [DeclaredCredential],
+    }
+
+    const WRITE_TIERS: &[WriteTier] = &[
+        WriteTier {
+            connector: "notion-knowledge",
+            handler: "notion",
+            rules: &[
+                (
+                    "notion.pages.update",
+                    "knowledge.write",
+                    "departments/ops/outbox/notion-page-updates",
+                    true,
+                ),
+                (
+                    "notion.databases.create_row",
+                    "knowledge.write",
+                    "departments/ops/outbox/notion-rows",
+                    false,
+                ),
             ],
-        ),
-        (
-            "notion-knowledge",
-            &["notion.pages.update", "notion.databases.create_row"],
-        ),
+            session_credentials: &[(
+                "notion-integration-token",
+                "notion",
+                CredentialKind::BearerToken,
+                &["read_content"],
+                "NOTION_ACCESS_TOKEN",
+            )],
+            executor_credentials: &[(
+                "notion-write-token",
+                "notion",
+                CredentialKind::BearerToken,
+                &["update_content", "insert_content"],
+                "NOTION_ACCESS_TOKEN",
+            )],
+        },
+        WriteTier {
+            connector: "docusign-pandadoc-legal",
+            handler: "docusign-pandadoc",
+            rules: &[
+                (
+                    "pandadoc.documents.create_from_template",
+                    "contracts.draft",
+                    "departments/legal/outbox/contract-drafts",
+                    false,
+                ),
+                (
+                    "pandadoc.documents.send",
+                    "contracts.send",
+                    "departments/legal/outbox/signature-requests",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.create_draft",
+                    "contracts.draft",
+                    "departments/legal/outbox/contract-drafts",
+                    false,
+                ),
+                (
+                    "docusign.envelopes.send",
+                    "contracts.send",
+                    "departments/legal/outbox/signature-requests",
+                    false,
+                ),
+            ],
+            session_credentials: &[
+                (
+                    "docusign-oauth",
+                    "docusign",
+                    CredentialKind::OauthSubscription,
+                    &["signature"],
+                    "DOCUSIGN_ACCESS_TOKEN",
+                ),
+                (
+                    "pandadoc-oauth",
+                    "pandadoc",
+                    CredentialKind::BearerToken,
+                    &["read"],
+                    "PANDADOC_ACCESS_TOKEN",
+                ),
+            ],
+            executor_credentials: &[(
+                "pandadoc-write-oauth",
+                "pandadoc",
+                CredentialKind::BearerToken,
+                &["read", "write"],
+                "PANDADOC_ACCESS_TOKEN",
+            )],
+        },
     ];
 
     fn catalog() -> (BuiltinCatalog, tempfile::TempDir) {
@@ -2771,7 +2883,7 @@ mod legal_connector_tests {
         (catalog, cache)
     }
 
-    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtraManifest {
+    fn manifest<'c>(catalog: &'c BuiltinCatalog, name: &str) -> &'c ExtensionManifest {
         &catalog.get(name).unwrap_or_else(|| panic!("{name} is a built-in")).manifest
     }
 
@@ -2838,7 +2950,7 @@ mod legal_connector_tests {
                 );
             }
             let dir = catalog.materialized_dir(name).unwrap().unwrap();
-            let loaded = crate::load_extra(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let loaded = crate::load_extension(&dir).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(loaded.name(), name);
             assert!(dir.join("README.md").is_file(), "{name} ships its README");
             assert!(!manifest.skills.is_empty(), "{name} ships a skill");
@@ -2853,11 +2965,13 @@ mod legal_connector_tests {
         }
     }
 
-    /// The tool tiers as M6 packages them. None of the three connectors has
-    /// a write tier yet (every write tool waits on decision O), so each mode
-    /// is fixed at `read-only` with no `access_mode` option, and none forbids
-    /// `"*"`: the catch-all would classify the decision-O tools as forbidden
-    /// rather than leave them undecided.
+    /// The read and forbidden tiers as M6 packages them, and none of the
+    /// three forbids `"*"`: the catch-all would classify the tools still
+    /// waiting on their slice as forbidden rather than leave them undecided.
+    /// A connector without a write tier yet (Google Workspace until its
+    /// slice) fixes its mode at `read-only` with no `access_mode` option; one
+    /// with a write tier (Notion, M6 S1; PandaDoc/DocuSign, M6 S2) is checked
+    /// by `legal_connector_tiers_capabilities_and_modes`.
     #[test]
     fn test_legal_connector_tiers_and_fixed_read_only_modes() {
         let (catalog, _cache) = catalog();
@@ -2905,9 +3019,11 @@ mod legal_connector_tests {
                 read,
                 "{name}"
             );
-            assert!(
+            let write_tier = WRITE_TIERS.iter().any(|tier| tier.connector == name);
+            assert_eq!(
                 policy.write_gated_tools.is_empty(),
-                "{name} has no write tier while decision O is open"
+                !write_tier,
+                "{name}: a write tier exactly when its slice is built"
             );
             assert_eq!(policy.forbidden_tools, forbidden, "{name}");
             assert!(
@@ -2930,23 +3046,29 @@ mod legal_connector_tests {
                     "{name}: {tool}"
                 );
             }
-            let manifest = manifest(&catalog, name);
-            assert!(manifest.option("access_mode").is_none(), "{name}");
-            assert_eq!(
-                manifest.mcp_servers[0].args.as_ref().unwrap()[2],
-                "read-only",
-                "{name}"
-            );
+            if !write_tier {
+                let manifest = manifest(&catalog, name);
+                assert!(manifest.option("access_mode").is_none(), "{name}");
+                assert_eq!(
+                    manifest.mcp_servers[0].args.as_ref().unwrap()[2],
+                    "read-only",
+                    "{name}"
+                );
+            }
         }
     }
 
     /// Operator decision O: the Google Docs suggestions and comment replies
     /// ("`legal.approve` for legal folders") and the DocuSign and PandaDoc
     /// drafts and sends (the column "`legal.approve` /
-    /// `publication.approve`") have conditional categories, and the Notion
-    /// writes a category no row states. No tier names any of them, so the
-    /// gateway refuses each as unclassified (fail closed, `Unlisted`, not
-    /// `CatchAll`); the clause diff, which sends nothing, is a read tool.
+    /// `publication.approve`") wait on their slice of M6's write tools. No
+    /// tier names any of them, so the gateway refuses each as unclassified
+    /// (fail closed, `Unlisted`, not `CatchAll`); the clause diff, which
+    /// sends nothing, is a read tool. The Notion writes have their rules
+    /// since M6 S1, the PandaDoc writes since M6 S2 and the DocuSign writes
+    /// since M6 S3a (`legal_connector_tiers_capabilities_and_modes`); changed
+    /// with S3a: the DocuSign row of [`UNCLASSIFIED`] is gone, and the test
+    /// asserts instead that both DocuSign writes are write-gated.
     #[test]
     fn test_legal_decision_o_tools_are_unclassified() {
         let (catalog, _cache) = catalog();
@@ -2976,6 +3098,13 @@ mod legal_connector_tests {
             .tier(),
             Some(crate::connector_capability::ConnectorTier::ReadOnly)
         );
+        for tool in ["docusign.envelopes.create_draft", "docusign.envelopes.send"] {
+            assert_eq!(
+                evaluate_connector_tool(policy(&catalog, "docusign-pandadoc-legal"), tool).tier(),
+                Some(crate::connector_capability::ConnectorTier::WriteGated),
+                "{tool} left the unclassified tools with M6 S3a"
+            );
+        }
     }
 
     /// The egress hosts are the fixed hosts of each handler's compile-time
@@ -3079,38 +3208,260 @@ mod legal_connector_tests {
 
     /// Operator decision C, on a launch path that cannot broker (M7d brokers
     /// the local and REST launches), refuses a credentialed connector with a
-    /// write tier. None of the three
-    /// legal connectors has one while decision O is open, so each launches,
-    /// and so does `legal-suite`'s stack.
+    /// write tier. The legal connector without one yet (Google Workspace,
+    /// until its slice) launches. Notion has a write tier since M6 S1 and
+    /// PandaDoc/DocuSign since M6 S2, so each of them and `legal-suite` are
+    /// refused on such a path (`legal_connector_tiers_capabilities_and_modes`).
     #[test]
     fn test_decision_c_lets_the_read_only_legal_connectors_launch() {
         let (catalog, _cache) = catalog();
-        let legal = manifest(&catalog, "docusign-pandadoc-legal");
         let docs = manifest(&catalog, "google-workspace-docs");
-        let notion = manifest(&catalog, "notion-knowledge");
-        for (name, manifest) in [
-            ("docusign-pandadoc-legal", legal),
-            ("google-workspace-docs", docs),
-            ("notion-knowledge", notion),
-        ] {
-            assert!(!manifest.credentials.is_empty(), "{name} is credentialed");
+        assert!(!docs.credentials.is_empty(), "it is credentialed");
+        assert_eq!(
+            refuse_cleartext_write_gated_credentials(
+                [("google-workspace-docs", docs)],
+                ConnectorCredentialDelivery::Cleartext
+            ),
+            Ok(())
+        );
+    }
+
+    /// § Legal and knowledge connector handlers, "The write-gated mode" and
+    /// "Write tools", for each connector whose write tier is built
+    /// ([`WRITE_TIERS`]; M6 S1 is Notion, M6 S2 the PandaDoc tools, M6 S3a
+    /// the DocuSign tools):
+    ///
+    /// - its `write_gated_tools` are exactly the subsection's rules, in
+    ///   order: capability, `artifact_dir`, `idempotent`, no `amount_field`
+    ///   (none moves money) and no `escalate`; the gateway puts each in the
+    ///   write tier under that capability, whose class and bundle are the
+    ///   capability section's: `record` and `publication.approve` for
+    ///   `knowledge.write`, `draft` and `legal.approve` for `contracts.draft`,
+    ///   `binding` and `legal.approve` for `contracts.send`;
+    /// - it declares `access_mode` exactly as `stripe-finance` does (an enum
+    ///   of `read-only` and `write-gated`, default `write-gated`, label
+    ///   "Connector access policy mode") and starts its server with
+    ///   `<handler> --mode ${options.access_mode}`, which resolves to
+    ///   `write-gated` by default and `read-only` when chosen;
+    /// - its session credentials are unchanged and its executor credentials
+    ///   are exactly the subsection's table;
+    /// - operator decision C, as M7d left it: on a launch path that cannot
+    ///   broker, it is refused naming the connector and its session
+    ///   credential, whatever `access_mode` says (the refusal is about the
+    ///   declared write tier), and so is the `legal-suite` stack; a brokered
+    ///   launch (the local and REST task launches) lets both through. The
+    ///   credential named is the first session credential, never an
+    ///   executor credential (no launch puts one into the sandbox):
+    ///   `docusign-oauth` for `docusign-pandadoc-legal` until M6 S3b drops
+    ///   it, `pandadoc-oauth` after.
+    #[test]
+    fn legal_connector_tiers_capabilities_and_modes() {
+        use crate::connector_capability::{CapabilityClass, ConnectorTier};
+
+        let (catalog, _cache) = catalog();
+        let credentials = |declared: &[crate::schema::Credential]| {
+            declared
+                .iter()
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.service.clone(),
+                        c.kind,
+                        c.scopes.clone(),
+                        c.inject_as.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_credentials = |table: &[DeclaredCredential]| {
+            table
+                .iter()
+                .map(|(name, service, kind, scopes, env)| {
+                    (
+                        name.to_string(),
+                        Some(service.to_string()),
+                        *kind,
+                        scopes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                        crate::schema::InjectTarget::Env(env.to_string()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for tier in WRITE_TIERS {
+            let name = tier.connector;
+            let manifest = manifest(&catalog, name);
+            let policy = policy(&catalog, name);
+
+            // The rules.
+            for rule in &policy.write_gated_tools {
+                assert_eq!(rule.amount_field, None, "{name}: {}", rule.tool);
+                assert!(rule.escalate.is_empty(), "{name}: {}", rule.tool);
+            }
+            let declared: Vec<(&str, &str, &str, bool)> = policy
+                .write_gated_tools
+                .iter()
+                .map(|rule| {
+                    (
+                        rule.tool.as_str(),
+                        rule.capability.as_str(),
+                        rule.artifact_dir.as_str(),
+                        rule.idempotent,
+                    )
+                })
+                .collect();
+            assert_eq!(declared, tier.rules, "{name}: the rules, in order");
+            for (tool, capability, _, _) in tier.rules {
+                let decision = evaluate_connector_tool(policy, tool);
+                assert_eq!(
+                    decision.tier(),
+                    Some(ConnectorTier::WriteGated),
+                    "{name}: {tool}"
+                );
+                let entry = decision.capability().unwrap_or_else(|| panic!("{tool}"));
+                assert_eq!(entry.name, *capability, "{name}: {tool}");
+                let (class, bundle) = match *capability {
+                    "knowledge.write" => (CapabilityClass::Record, "publication.approve"),
+                    "contracts.draft" => (CapabilityClass::Draft, "legal.approve"),
+                    "contracts.send" => (CapabilityClass::Binding, "legal.approve"),
+                    other => panic!("{name}: {tool}: no expectation for {other}"),
+                };
+                assert_eq!(entry.class, class, "{tool}");
+                assert_eq!(entry.bundle.as_str(), bundle, "{tool}");
+                assert!(entry.limit_fields.is_empty(), "{tool}");
+            }
+
+            // The mode option and the server's arguments.
+            let option = manifest
+                .option("access_mode")
+                .unwrap_or_else(|| panic!("{name} declares access_mode"));
+            assert_eq!(
+                option.option_type,
+                crate::schema::OptionType::Enum,
+                "{name}"
+            );
+            assert_eq!(option.enum_values, ["read-only", "write-gated"], "{name}");
+            assert_eq!(
+                option.default,
+                Some(crate::schema::OptionValue::Str("write-gated".into())),
+                "{name}"
+            );
+            assert_eq!(
+                option.label.as_deref(),
+                Some("Connector access policy mode"),
+                "{name}"
+            );
+            let args = manifest.mcp_servers[0].args.clone().unwrap_or_default();
+            assert_eq!(
+                args,
+                [tier.handler, "--mode", "${options.access_mode}"],
+                "{name}"
+            );
+            for (chosen, mode) in [(None, "write-gated"), (Some("read-only"), "read-only")] {
+                let mut given = BTreeMap::new();
+                if let Some(chosen) = chosen {
+                    given.insert("access_mode".to_string(), chosen.to_string());
+                }
+                let values =
+                    manifest.resolve_options(&given).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let resolved: Vec<String> = args
+                    .iter()
+                    .map(|arg| crate::schema::interpolate_options(arg, &values).unwrap())
+                    .collect();
+                assert_eq!(resolved, [tier.handler, "--mode", mode], "{name}");
+            }
+
+            // The credentials.
+            assert_eq!(
+                credentials(&manifest.credentials),
+                expected_credentials(tier.session_credentials),
+                "{name}: the session's credentials are unchanged"
+            );
+            assert_eq!(
+                credentials(&manifest.executor_credentials),
+                expected_credentials(tier.executor_credentials),
+                "{name}: the executor credentials"
+            );
+            // What the approved-call executor binds for any call of the
+            // connector: exactly its executor credentials, each into its
+            // declared variable, and never a session credential (for
+            // `docusign-pandadoc-legal` since M6 S3a: only
+            // `pandadoc-write-oauth`, so a DocuSign call carries no
+            // DocuSign credential at all until S3b, and a PandaDoc write
+            // needs only PandaDoc's).
+            let plan = crate::approved_call::plan_approved_call(
+                name,
+                "prop_01JE6D0C5GN000000000000001",
+                manifest,
+                true,
+                crate::approved_call::ApprovedCallSandbox::default(),
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let planned: Vec<(&str, &str, &str)> = plan
+                .credentials
+                .iter()
+                .map(|b| (b.credential.as_str(), b.service.as_str(), b.env.as_str()))
+                .collect();
+            let expected_plan: Vec<(&str, &str, &str)> = tier
+                .executor_credentials
+                .iter()
+                .map(|(name, service, _, _, env)| (*name, *service, *env))
+                .collect();
+            assert_eq!(planned, expected_plan, "{name}: the executor's bindings");
+            for (session, ..) in tier.session_credentials {
+                assert!(
+                    !planned.iter().any(|(bound, ..)| bound == session),
+                    "{name}: the executor never binds the session's {session}"
+                );
+            }
+
+            // Operator decision C, as M7d left it.
+            let session_credential = tier.session_credentials[0].0;
             assert_eq!(
                 refuse_cleartext_write_gated_credentials(
                     [(name, manifest)],
                     ConnectorCredentialDelivery::Cleartext
                 ),
+                Err(GatewayLaunchError::CleartextWriteGatedCredential {
+                    extension: name.to_string(),
+                    credential: session_credential.to_string(),
+                }),
+                "{name}: refused where it cannot be brokered"
+            );
+            assert_eq!(
+                refuse_cleartext_write_gated_credentials(
+                    [(name, manifest)],
+                    ConnectorCredentialDelivery::Brokered
+                ),
                 Ok(()),
-                "{name}"
+                "{name}: a brokered launch lets it through"
             );
         }
+
+        // `legal-suite`: its stack is refused where it cannot be brokered,
+        // naming the first member with a write tier, and launches brokered.
+        let suite = manifest(&catalog, "legal-suite");
+        let members: Vec<(&str, &ExtensionManifest)> = suite
+            .depends_on
+            .iter()
+            .map(|member| (member.as_str(), manifest(&catalog, member)))
+            .collect();
+        let first_with_a_write_tier = members
+            .iter()
+            .find(|(member, _)| WRITE_TIERS.iter().any(|tier| tier.connector == *member))
+            .map(|(member, _)| *member)
+            .expect("a legal-suite member has a write tier");
+        assert!(matches!(
+            refuse_cleartext_write_gated_credentials(
+                members.iter().copied(),
+                ConnectorCredentialDelivery::Cleartext
+            ),
+            Err(GatewayLaunchError::CleartextWriteGatedCredential { extension, .. })
+                if extension == first_with_a_write_tier
+        ));
         assert_eq!(
             refuse_cleartext_write_gated_credentials(
-                [
-                    ("google-workspace-docs", docs),
-                    ("docusign-pandadoc-legal", legal),
-                    ("notion-knowledge", notion),
-                ],
-                ConnectorCredentialDelivery::Cleartext
+                members.iter().copied(),
+                ConnectorCredentialDelivery::Brokered
             ),
             Ok(())
         );
@@ -3231,12 +3582,12 @@ mod connector_capability_registry_tests {
         ("salesforce-crm", "salesforce.notes.create", "crm.record.update", W),
         ("google-workspace-docs", "gdocs.suggestions.create", "docs.suggest", None),
         ("google-workspace-docs", "gdocs.comments.reply", "docs.suggest", None),
-        ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", None),
-        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", None),
-        ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", None),
-        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", None),
-        ("notion-knowledge", "notion.pages.update", "knowledge.write", None),
-        ("notion-knowledge", "notion.databases.create_row", "knowledge.write", None),
+        ("docusign-pandadoc-legal", "pandadoc.documents.create_from_template", "contracts.draft", W),
+        ("docusign-pandadoc-legal", "docusign.envelopes.create_draft", "contracts.draft", W),
+        ("docusign-pandadoc-legal", "pandadoc.documents.send", "contracts.send", W),
+        ("docusign-pandadoc-legal", "docusign.envelopes.send", "contracts.send", W),
+        ("notion-knowledge", "notion.pages.update", "knowledge.write", W),
+        ("notion-knowledge", "notion.databases.create_row", "knowledge.write", W),
     ];
 
     /// The request category each connector's `write_gated_tools` rules
@@ -3249,6 +3600,19 @@ mod connector_capability_registry_tests {
         ("hubspot-crm", "publication.approve"),
         ("salesforce-crm", "publication.approve"),
         ("cms-social-publisher", "publication.approve"),
+    ];
+
+    /// The connectors that gained their first rules after capabilities
+    /// replaced `approval_category`, with the bundle their rules route to
+    /// (M6's write tools: § Legal and knowledge connector handlers, "Write
+    /// tools"). They had no category before, so their routing is the
+    /// capability's bundle as the section's write table gives it: Notion's
+    /// (M6 S1) and the writes of `docusign-pandadoc-legal` (PandaDoc's, M6
+    /// S2, and DocuSign's, M6 S3a; `contracts.draft` and `contracts.send` are
+    /// both `legal.approve`). The Google Workspace slice adds its own.
+    const CATEGORY_SINCE: &[(&str, &str)] = &[
+        ("notion-knowledge", "publication.approve"),
+        ("docusign-pandadoc-legal", "legal.approve"),
     ];
 
     const CONNECTORS: [&str; 11] = [
@@ -3373,7 +3737,7 @@ mod connector_capability_registry_tests {
 
     /// The manifests of every built-in connector, as the server's catalog
     /// lists them.
-    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtraManifest> {
+    fn builtin_connectors(catalog: &BuiltinCatalog) -> Vec<&ExtensionManifest> {
         catalog
             .entries()
             .filter(|entry| entry.manifest.has_category(SAAS_CONNECTOR_CATEGORY))
@@ -3612,12 +3976,15 @@ mod connector_capability_registry_tests {
     }
 
     /// Every rule routes, through its capability's bundle, to the request
-    /// category it named before, so proposal routing is unchanged; and every
-    /// rule whose capability takes amount limits has its `amount_field`.
+    /// category it named before, so proposal routing is unchanged; a
+    /// connector whose rules are newer routes to the bundle the section
+    /// gives ([`CATEGORY_SINCE`]); and every rule whose capability takes
+    /// amount limits has its `amount_field`.
     #[test]
     fn test_every_builtin_rule_routes_to_the_category_it_routed_to_before() {
         let (catalog, _cache) = catalog();
-        let before: BTreeMap<&str, &str> = CATEGORY_BEFORE.iter().copied().collect();
+        let before: BTreeMap<&str, &str> =
+            CATEGORY_BEFORE.iter().chain(CATEGORY_SINCE).copied().collect();
         for name in CONNECTORS {
             let policy = catalog.get(name).unwrap().manifest.connector_policy.as_ref().unwrap();
             match before.get(name) {

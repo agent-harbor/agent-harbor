@@ -1495,3 +1495,482 @@ async fn a_link_at_the_pools_lock_file_is_not_followed() {
     );
     assert_eq!(fx.forge.git(&fx.pool, &["for-each-ref"]), refs_before);
 }
+
+// The keep copy (`specs/Repository-State-Fetcher.md` § "Reading and
+// subscribing", the keep paragraph;
+// `issues/2026-11-24-a-keeps-copy-into-a-blob-less-mirror-fails-on-a-delta-against-a-blob-it-lacks.org`).
+
+/// The fixture's `prepare`: the upstream's `main` gains [`large_file`], so a
+/// later one-line change to it is sent as a delta against the old blob,
+/// which a blob-less mirror lacks.
+fn add_large_file(upstream: &Remote) {
+    std::fs::write(upstream.work.join("large.txt"), large_file(None)).expect("write");
+    common::git(&upstream.work, &["add", "large.txt"]);
+    common::git(&upstream.work, &["commit", "-q", "-m", "large file"]);
+    upstream.push("main");
+}
+
+/// Commit, in `checkout` (through `git`), a change of one line of the large
+/// file; answer the commit and the file's new blob.
+fn change_one_line(
+    git: impl Fn(&Path, &[&str]) -> String,
+    checkout: &Path,
+    line: &str,
+) -> (String, String) {
+    std::fs::write(checkout.join("large.txt"), large_file(Some(line))).expect("write");
+    git(checkout, &["commit", "-q", "-a", "-m", line]);
+    (
+        git(checkout, &["rev-parse", "HEAD"]),
+        git(checkout, &["rev-parse", "HEAD:large.txt"]),
+    )
+}
+
+/// Make the upstream unreachable: its bare repository is renamed, so every
+/// URL that leads to it (the forge URL through the test's `insteadOf`, and
+/// its path) names nothing. No test contacts a real host.
+fn cut_off_the_upstream(fx: &Fixture) {
+    std::fs::rename(&fx.upstream.bare, fx.upstream.bare.with_extension("gone"))
+        .expect("rename the upstream");
+}
+
+/// Whether `repo` holds `commit` and its whole closure, Git's own way of
+/// telling: `rev-list --objects` over every object the commit reaches, with
+/// no lazy fetch, where a blob-less mirror may lack only the objects its
+/// promisor remote promised (`--missing=allow-promisor`,
+/// <https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---missingltmissing-actiongt>).
+/// The commit itself is checked first: `rev-list` passes over a missing
+/// commit named on its command line under that option (measured on Git
+/// 2.54.0).
+fn holds_closure(repo: &Path, commit: &str) -> bool {
+    holds_object(repo, &format!("{commit}^{{commit}}"))
+        && Command::new(real_git())
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "rev-list",
+                "--quiet",
+                "--objects",
+                "--missing=allow-promisor",
+                commit,
+            ])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .reliable_output()
+            .expect("run git")
+            .status
+            .success()
+}
+
+/// The files of `repo`'s `objects/pack` with `extension`.
+fn pack_files_with(repo: &Path, extension: &str) -> BTreeSet<String> {
+    std::fs::read_dir(repo.join("objects/pack"))
+        .expect("packs")
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| name.ends_with(extension))
+        .collect()
+}
+
+/// What a keep may change in a pool: objects and the fetcher's refs only
+/// (rules 1, 2 and 7). Taken before a keep, compared after it.
+struct PoolSnapshot {
+    config: Vec<u8>,
+    files: BTreeMap<String, Vec<u8>>,
+    state: PoolState,
+}
+
+impl PoolSnapshot {
+    fn take(fx: &Fixture) -> Self {
+        Self {
+            config: std::fs::read(fx.pool.join("config")).expect("config"),
+            files: pool_files_outside_objects_and_ours(&fx.pool),
+            state: pool_state(&fx.forge, &fx.pool),
+        }
+    }
+
+    fn assert_unchanged(&self, fx: &Fixture) {
+        let config = std::fs::read(fx.pool.join("config")).expect("config");
+        assert!(
+            config == self.config,
+            "the pool's configuration is byte for byte as before:\nbefore:\n{}\nafter:\n{}",
+            String::from_utf8_lossy(&self.config),
+            String::from_utf8_lossy(&config)
+        );
+        assert_eq!(
+            pool_files_outside_objects_and_ours(&fx.pool),
+            self.files,
+            "nothing but objects and the fetcher's refs changed in the pool"
+        );
+        assert_eq!(pool_state(&fx.forge, &fx.pool), self.state);
+        assert!(
+            pack_files_with(&fx.pool, ".keep").is_empty(),
+            "no pack is locked against Reprobuild's repacking"
+        );
+    }
+}
+
+/// The keep copy, step 1 (decided 2026-11-29): the issue's reproduction. A
+/// one-line change to a large file, committed in a full checkout, is kept
+/// into a blob-less pool (configured as the fleet's are) and into a
+/// blob-less daemon-owned mirror, with the upstream unreachable. The copy is
+/// a pack that is not thin, so no delta is based on the old blob the mirrors
+/// lack: it succeeds from the checkout alone, brings the new blob and the
+/// commit's whole closure, and writes nothing to the pool but objects and
+/// the fetcher's refs (no staging ref, no `.keep` file). Before the fix the
+/// thin copy failed with "unresolved deltas left after unpacking".
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_copies_a_commit_that_changes_a_file_into_a_blob_less_mirror_without_the_network() {
+    let mut log = TestLog::new("keep_copies_a_commit_that_changes_a_file_into_a_blob_less_mirror");
+    let fx = Fixture::with_pool(PoolObjects::BlobLessWithFilterKey, add_large_file);
+    // A checkout naming the upstream by its path: a local-path remote gets a
+    // daemon-owned mirror (rule 3), blob-less (`MirrorFilter::BlobNone`).
+    let by_path = fx.upstream.clone_to(&fx.root.join("by-path/widget"));
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let pooled = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register the leaf")
+        .remote_id;
+    let owned = fetcher
+        .register_checkout(ORG, &by_path, "origin", None, None)
+        .await
+        .expect("register the path checkout")
+        .remote_id;
+    let first = recorded(fetcher.run_round(ORG, &pooled).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    assert_eq!(first.record.mirror_kind, MirrorKind::ReprobuildPool);
+    let first = recorded(fetcher.run_round(ORG, &owned).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    assert_eq!(first.record.mirror_kind, MirrorKind::Daemon);
+    let pool = fetcher.mirror(ORG, &pooled).expect("pool");
+    let daemon = fetcher.mirror(ORG, &owned).expect("daemon-owned mirror");
+    assert_eq!(pool.path, fx.pool);
+    assert_eq!(daemon.path, fx.daemon_mirror(&owned));
+    let old_blob = common::git(&fx.upstream.work, &["rev-parse", "HEAD:large.txt"]);
+    for mirror in [&pool.path, &daemon.path] {
+        assert!(
+            !holds_object(mirror, &old_blob),
+            "{} is blob-less: it lacks the large file's blob",
+            mirror.display()
+        );
+    }
+
+    let (in_leaf, leaf_blob) = change_one_line(
+        |dir, args| fx.forge.git(dir, args),
+        &fx.leaf,
+        "changed in the leaf",
+    );
+    let (in_path, path_blob) = change_one_line(common::git, &by_path, "changed by path");
+    cut_off_the_upstream(&fx);
+    let offline = recorded(fetcher.run_round(ORG, &pooled).await.expect("round"));
+    log.record(format_args!("round without the upstream: {offline:?}"));
+    assert_ne!(
+        offline.record.state,
+        RemoteState::Ok,
+        "the upstream is unreachable"
+    );
+
+    let before = PoolSnapshot::take(&fx);
+    let kept = fetcher.keep(ORG, &pooled, "badges", &in_leaf, "pr-1", Some(&fx.leaf)).await;
+    log.record(format_args!("keep into the pool: {kept:?}"));
+    assert_eq!(
+        kept.expect("keep into the pool"),
+        KeepOutcome::CopiedFromCheckout
+    );
+    let kept = fetcher.keep(ORG, &owned, "badges", &in_path, "pr-2", Some(&by_path)).await;
+    log.record(format_args!("keep into the daemon-owned mirror: {kept:?}"));
+    assert_eq!(
+        kept.expect("keep into the daemon-owned mirror"),
+        KeepOutcome::CopiedFromCheckout
+    );
+
+    for (mirror, commit, blob) in [
+        (&pool, &in_leaf, &leaf_blob),
+        (&daemon, &in_path, &path_blob),
+    ] {
+        let pin = format!("{}/keep/badges/{commit}", mirror.namespace);
+        assert_eq!(fx.forge.git(&mirror.path, &["rev-parse", &pin]), **commit);
+        assert!(
+            holds_object(&mirror.path, blob),
+            "{}: the new blob came from the checkout",
+            mirror.path.display()
+        );
+        assert!(
+            holds_closure(&mirror.path, commit),
+            "{}: the kept commit's closure is complete",
+            mirror.path.display()
+        );
+        assert!(
+            !fx.forge
+                .git(&mirror.path, &["for-each-ref", "--format=%(refname)"])
+                .contains("/staging/"),
+            "no staging ref is left"
+        );
+        assert!(pack_files_with(&mirror.path, ".keep").is_empty());
+    }
+    before.assert_unchanged(&fx);
+}
+
+/// The keep copy, step 2 (decided 2026-11-29): the checkout cannot supply
+/// the commit's contents. It is a blob-less clone that fetched a pull
+/// request's head (a ref no round fetches, as forges keep them under
+/// `refs/pull/<n>/head`): it holds the commit and its trees, but not the
+/// changed file's new blob, which its own promisor remote promised, and its
+/// `upload-pack` runs without lazy fetch. The copy from it fails, and only
+/// then does the keep fetch the commit from the pool's promisor `origin`,
+/// blob-less, with `remote.origin.partialclonefilter=blob:none` declared on
+/// that fetch's command line, as a round of a blob-less pool does. The pool
+/// (one whose configuration sets no filter, §3.1) gains the commit and its
+/// trees and not the blob, which stays promised; its configuration is byte
+/// for byte as before (a filter recorded there would make every later
+/// Reprobuild refresh blob-less), and the checkout gains nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn keep_fetches_only_what_the_checkout_cannot_supply() {
+    let mut log = TestLog::new("keep_fetches_only_what_the_checkout_cannot_supply");
+    let fx = Fixture::with_pool(PoolObjects::BlobLessWithoutFilterKey, add_large_file);
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    let first = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    let pool = fetcher.mirror(ORG, &id).expect("pool");
+
+    // The pull request's head, on the upstream only under refs/pull/1/head.
+    common::git(&fx.upstream.work, &["checkout", "-q", "-b", "pr"]);
+    let (head, new_blob) =
+        change_one_line(common::git, &fx.upstream.work, "changed in a pull request");
+    common::git(
+        &fx.upstream.work,
+        &[
+            "push",
+            "-q",
+            &fx.upstream.bare.display().to_string(),
+            "pr:refs/pull/1/head",
+        ],
+    );
+    common::git(&fx.upstream.work, &["checkout", "-q", "main"]);
+    let checkout = fx.root.join("blob-less/widget");
+    std::fs::create_dir_all(checkout.parent().expect("parent")).expect("mkdir");
+    fx.forge.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--filter=blob:none",
+            &Forge::url("widget"),
+            &checkout.display().to_string(),
+        ],
+    );
+    fx.forge.git(
+        &checkout,
+        &["fetch", "-q", "origin", "+refs/pull/1/head:refs/heads/pr"],
+    );
+    assert!(holds_object(&checkout, &head));
+    assert!(
+        !holds_object(&checkout, &new_blob),
+        "the checkout lacks the changed file's blob"
+    );
+    assert!(
+        !holds_object(&pool.path, &head),
+        "no round fetched the head"
+    );
+
+    let before = PoolSnapshot::take(&fx);
+    let kept = fetcher.keep(ORG, &id, "badges", &head, "pr-1", Some(&checkout)).await;
+    log.record(format_args!("keep: {kept:?}"));
+    assert_eq!(kept.expect("keep"), KeepOutcome::CompletedFromUpstream);
+    let pin = format!("{}/keep/badges/{head}", pool.namespace);
+    assert_eq!(fx.forge.git(&fx.pool, &["rev-parse", &pin]), head);
+    assert!(holds_closure(&fx.pool, &head), "the closure is complete");
+    assert!(
+        !holds_object(&fx.pool, &new_blob),
+        "the upstream sent the commit and its trees, blob-less"
+    );
+    assert!(
+        !holds_object(&checkout, &new_blob),
+        "the keep only reads the checkout"
+    );
+    before.assert_unchanged(&fx);
+}
+
+/// The keep copy's partial-commit defect (decided 2026-11-29). A keep before
+/// the fix copied with a thin pack; when it failed on the delta,
+/// `unpack-objects` had already written the commit object, so the mirror
+/// held the commit without its new blob, and the next keep of the commit
+/// took it as held and pinned it. Reproduced here by running that copy
+/// itself in the pool (it fails as the issue records). The commit is only
+/// in the leaf. A keep naming no checkout then fails and pins nothing; a
+/// keep naming the leaf copies the commit again and pins it with its whole
+/// closure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_a_failed_copy_left_loose_is_not_kept() {
+    let mut log = TestLog::new("a_commit_a_failed_copy_left_loose_is_not_kept");
+    let fx = Fixture::with_pool(PoolObjects::BlobLessWithFilterKey, add_large_file);
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    let first = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    let pool = fetcher.mirror(ORG, &id).expect("pool");
+    let (local, new_blob) = change_one_line(
+        |dir, args| fx.forge.git(dir, args),
+        &fx.leaf,
+        "changed in the leaf",
+    );
+
+    // The copy a keep made before the fix.
+    let failed = Command::new(real_git())
+        .arg("-C")
+        .arg(&fx.pool)
+        .args([
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            "--refmap=",
+            "--",
+            &fx.leaf.display().to_string(),
+            &format!("+refs/heads/main:{}/staging/badges/{local}", pool.namespace),
+        ])
+        .env("GIT_CONFIG_GLOBAL", &fx.forge.global)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .reliable_output()
+        .expect("run git");
+    log.record(format_args!(
+        "the thin copy: {} {}",
+        failed.status,
+        String::from_utf8_lossy(&failed.stderr)
+    ));
+    assert!(!failed.status.success(), "the thin copy fails on the delta");
+    assert!(
+        holds_object(&fx.pool, &local),
+        "the failed copy left the commit object"
+    );
+    assert!(!holds_object(&fx.pool, &new_blob));
+    assert!(!holds_closure(&fx.pool, &local));
+
+    let pin = format!("{}/keep/badges/{local}", pool.namespace);
+    let without = fetcher.keep(ORG, &id, "badges", &local, "pr-1", None).await;
+    log.record(format_args!("keep naming no checkout: {without:?}"));
+    assert!(
+        without.is_err(),
+        "a commit whose closure is incomplete is not held: {without:?}"
+    );
+    assert!(
+        !fx.forge.git(&fx.pool, &["for-each-ref", "--format=%(refname)"]).contains(&pin),
+        "nothing is pinned"
+    );
+
+    let with = fetcher.keep(ORG, &id, "badges", &local, "pr-1", Some(&fx.leaf)).await;
+    log.record(format_args!("keep naming the leaf: {with:?}"));
+    assert_eq!(with.expect("keep"), KeepOutcome::CopiedFromCheckout);
+    assert_eq!(fx.forge.git(&fx.pool, &["rev-parse", &pin]), local);
+    assert!(holds_object(&fx.pool, &new_blob));
+    assert!(holds_closure(&fx.pool, &local));
+}
+
+/// The keep copy, step 3 (decided 2026-11-29): the result is verified, not
+/// assumed. A shallow checkout (a `--depth=1` fetch of a pull request's
+/// head) gives a complete pack that holds the head without the commits
+/// before it, and Git takes that pack without complaint (measured on Git
+/// 2.54.0; nothing is written to the pool's `shallow` file). The keep finds
+/// the closure incomplete and completes it from the upstream; with the
+/// upstream unreachable, a second such head is not pinned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_from_a_shallow_checkout_is_completed_from_the_upstream_or_not_kept() {
+    let mut log = TestLog::new("a_copy_from_a_shallow_checkout_is_completed_from_the_upstream");
+    let fx = Fixture::with_pool(PoolObjects::BlobLessWithFilterKey, |_| {});
+    let db = database(&fx.root).await;
+    let fetcher = fx.fetcher(Arc::clone(&db), Duration::from_secs(30));
+    let id = fetcher
+        .register_checkout(ORG, &fx.leaf, "origin", None, None)
+        .await
+        .expect("register")
+        .remote_id;
+    let first = recorded(fetcher.run_round(ORG, &id).await.expect("round"));
+    assert_eq!(first.record.state, RemoteState::Ok, "{first:?}");
+    let pool = fetcher.mirror(ORG, &id).expect("pool");
+
+    // Two pull requests of two commits each, on the upstream only under
+    // refs/pull/<n>/head.
+    let bare = fx.upstream.bare.display().to_string();
+    let mut heads = Vec::new();
+    for (number, files) in [(1, ["pr1-a", "pr1-b"]), (2, ["pr2-a", "pr2-b"])] {
+        common::git(
+            &fx.upstream.work,
+            &["checkout", "-q", "-b", &format!("pr{number}"), "main"],
+        );
+        let mut head = String::new();
+        for file in files {
+            head = fx.upstream.commit(file);
+        }
+        common::git(
+            &fx.upstream.work,
+            &[
+                "push",
+                "-q",
+                &bare,
+                &format!("pr{number}:refs/pull/{number}/head"),
+            ],
+        );
+        heads.push(head);
+    }
+    common::git(&fx.upstream.work, &["checkout", "-q", "main"]);
+    let shallow = fx.root.join("shallow/widget");
+    std::fs::create_dir_all(shallow.parent().expect("parent")).expect("mkdir");
+    fx.forge.git(
+        &fx.root,
+        &[
+            "clone",
+            "-q",
+            "--depth=1",
+            &Forge::url("widget"),
+            &shallow.display().to_string(),
+        ],
+    );
+    for number in [1, 2] {
+        fx.forge.git(
+            &shallow,
+            &[
+                "fetch",
+                "-q",
+                "--depth=1",
+                "origin",
+                &format!("+refs/pull/{number}/head:refs/heads/pr{number}"),
+            ],
+        );
+    }
+
+    let before = PoolSnapshot::take(&fx);
+    let kept = fetcher.keep(ORG, &id, "badges", &heads[0], "pr-1", Some(&shallow)).await;
+    log.record(format_args!("keep with the upstream: {kept:?}"));
+    assert_eq!(kept.expect("keep"), KeepOutcome::CompletedFromUpstream);
+    assert!(holds_closure(&fx.pool, &heads[0]));
+    assert!(!fx.pool.join("shallow").exists(), "the pool stays complete");
+
+    cut_off_the_upstream(&fx);
+    let kept = fetcher.keep(ORG, &id, "badges", &heads[1], "pr-2", Some(&shallow)).await;
+    log.record(format_args!("keep without the upstream: {kept:?}"));
+    assert!(
+        kept.is_err(),
+        "an incomplete closure is not pinned: {kept:?}"
+    );
+    let refs = fx.forge.git(&fx.pool, &["for-each-ref", "--format=%(refname)"]);
+    assert!(refs.contains(&format!("{}/keep/badges/{}", pool.namespace, heads[0])));
+    assert!(!refs.contains(&heads[1]), "{refs}");
+    assert!(!fx.pool.join("shallow").exists(), "the pool stays complete");
+    before.assert_unchanged(&fx);
+}

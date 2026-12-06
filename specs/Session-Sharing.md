@@ -283,7 +283,9 @@ origin resolution as the CLI and WebUI; only the presentation differs.
 ## Permalink and Token Model
 
 A permalink identifies a shared session and encodes the capability to open it. The
-session itself is addressed by its existing **ULID** session id; the share adds a
+session itself is addressed by its existing session id, an opaque string compared exactly
+(a top-level id or a child id `<parent>.<suffix>`, see
+[CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes)); the share adds a
 **capability token** that authorizes a scope against that id.
 
 ```
@@ -324,7 +326,7 @@ view.
 ```
 share_grant:
   id            ULID
-  session_id    ULID
+  session_id    the session id (opaque string)
   tenant_id     the owning tenant
   created_by    ah_user_id (the owner who shared)
   mode          view | suggest | drive
@@ -378,7 +380,14 @@ same components the owner's own timeline uses, in a non-interactive shell:
   `/sessions/{id}/diff`, `/files`, `/snapshots` endpoints, filtered to what the
   scope permits.
 - **Completed**: serve the AHR recording — `/sessions/{id}/conversation`, the
-  timeline, and diffs — as a replay the viewer can scrub and seek.
+  timeline, and diffs — as a replay the viewer can scrub and seek. In the
+  WebUI the recording's moments are drawn on the owner's activity strip
+  (`ActivityStrip`, [TDP-AREQ7](WebUI-Task-Details-Page.md#tdp-areq7-the-session-timeline-is-a-discreet-activity-strip-on-the-top-bar)),
+  one tick per moment, under the feed (`SharedSessionTimeline`); a click on
+  the strip or a moment's "See the agent's screen then" seeks to the moment
+  at that time and shows the terminal grid there, with the filesystem
+  browse/diff and the read-only snapshot tree. The strip offers no "Fork
+  here": a follower starts no branch.
 
 The viewer shell **hides interactive affordances** (no InstructionsCard, no
 fork/branch controls, no Manager popup) and shows a **"viewing a shared session"**
@@ -418,7 +427,13 @@ authoritative or still-live state lives there. Concretely, for the native
 - The **live terminal** rides the low-latency passthrough follower
   ([`ah_passthrough_protocol`](../crates/ah-passthrough-protocol/src/lib.rs)):
   `PtyData` (live + a backlog window) + `Resize`, forwarded into the grid via
-  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path.
+  `feed_pty_bytes`. This is the fast, byte-accurate live view and the input path,
+  for a follower who may see the session without redaction (the owner, an `org_members`
+  grantee). A grantee whose view is externally redacted never receives `PtyData`
+  or backlog bytes ([Access Control](#baseline-enforced-by-the-oss-server)): the
+  server feeds the passthrough into its own terminal state and sends that
+  grantee the grid, rows and deltas, through the same authorize-and-redact step
+  as an external seek.
 - The **snapshot-moment index** and **scrubbing** are RPCs, because the passthrough
   carries no `Snapshot` frames and a follower may not hold history back to a given
   moment. The follower lists moments and seeks to one through the existing
@@ -468,7 +483,12 @@ driver at any time.
 ### Owner authority
 
 The **Owner** always outranks collaborators. The owner can pause driving (downgrade
-a link to view), remove an individual driver, or revoke the link. A collaborator's
+a link to view), remove an individual driver, or revoke the link. Removing a person
+is durable and covers the whole session: the session's roster records the person,
+by the identity their join carried, as removed, and every link of the session
+refuses them, at join and on every request, with `participant_removed` until the
+owner re-admits them. Revoking a link and removing a person are separate: the
+link stays valid for everyone else. A collaborator's
 drive grant is bounded by the owner's own access — it can never exceed what the
 owner may do to the session, and it ends when the owner's access ends.
 
@@ -499,12 +519,19 @@ rather than adding a parallel one:
 2. An approver resolves it: **Approve** → deliver verbatim; **Edit & approve** →
    deliver the edited text; **Dismiss** → record the rejection (with an optional
    reason returned to the suggester). Batch approve/dismiss is available when
-   proposals pile up.
+   proposals pile up. A proposal takes exactly one decision: the first to commit
+   moves it from pending to approved or dismissed, and a later decision on it is
+   refused as a conflict (`409`) naming the decision that won.
 3. On approval, the message is delivered through
    [`Session::deliver`](Session-Lifecycle.md#unified-delivery) with **nested
    attribution** that preserves the originator and names the approver — e.g.
    `[from: Carol (suggested), approved by Alice]` — so the agent and the audit log
-   both see who proposed it and who let it through.
+   both see who proposed it and who let it through. The decision (its approver,
+   the text approved, verbatim or edited) and the message's entry in the
+   session's durable inbox are committed in one transaction, with the
+   suggestion's id as the inbox entry's idempotency key: a crash leaves either
+   an undecided proposal or an approved message that will be delivered, never
+   one without the other, and a retried approval delivers nothing twice.
 
 ### Approval as a trust gate
 
@@ -634,12 +661,25 @@ top.
   external viewer's stream with category placeholders (`[FILE_PATH_REDACTED]`,
   `[TOOL_OUTPUT_REDACTED]`, `[FILE_CONTENT_REDACTED]`). Secrets are always scrubbed
   regardless of this setting. Owner / `org_members` views are never redacted.
-  External redaction is currently wired on the **live SSE stream** and the
-  **recording seek/moments grid**; the diff, snapshot, conversation-export, and
-  file-content builders carry the same redaction plumbing but remain owner-only
-  until externally wired, and **raw recording bytes stay owner-only** (an external
+  External redaction applies to every surface a grantee reaches: the **live SSE
+  stream**, the **recording seek/moments grid**, and the diff, file, file-content,
+  snapshot and conversation-export responses, all through one authorize-and-redact
+  step, and **raw recording bytes stay owner-only** (an external
   seek is grid-only — the base64 PTY byte stream is never scrubbed and never
   served externally, because byte-level secret scrubbing is not reliable).
+- **Authority is checked per request, and a changed grant reaches open
+  connections.** The descriptor a join resolved is not a standing
+  credential: every steering message, suggestion, approval, export and
+  stream subscription resolves the grant again, as permalink resolution
+  does, and is refused when the grant no longer allows it. When a grant is
+  revoked, downgraded or expires, a participant is removed, or the session
+  ends (a completed session offers View only), the server closes that
+  grantee's open event streams and command channels at once with a reason
+  (`share_revoked`, `share_expired`, `participant_removed`,
+  `share_downgraded`, `session_ended`). A downgraded or ended grantee may
+  reconnect, and is then served at the new mode; a removed participant may
+  not ([Owner authority](#owner-authority)); a draft in a composer the
+  new mode no longer allows stays in the viewer's browser and is not sent.
 - **Audit.** Minting, opening, viewing, suggesting, driving, approving, downgrading,
   and revoking are recorded (who, which grant, when, from where) in the session /
   server audit log and surfaced in the Manage panel. Every co-driver steering message

@@ -142,7 +142,7 @@ impl Report {
                 .map(|r| r as f64 / outcome.ingested_bytes as f64),
             max_rss_mb: (outcome.max_rss_kb > 0).then(|| outcome.max_rss_kb as f64 / 1024.0),
         };
-        let workload = serde_json::json!({
+        let mut workload = serde_json::json!({
             "scale": args.scale,
             "historical": args.historical_count(),
             "active": args.active,
@@ -167,6 +167,18 @@ impl Report {
             "fresh_appending": args.fresh_appending,
             "warmup_secs": args.warmup_secs,
         });
+        // Only non-default options (ended-session cards, a herd model) are
+        // named, so the default workload (and the CI gate's stored baseline)
+        // is unchanged.
+        if args.resume_follow_cursors.is_some() {
+            workload["follow_cursors"] = serde_json::Value::from("resumed");
+        }
+        if args.watch_ended_cards != 0 {
+            workload["watch_ended_cards"] = serde_json::Value::from(args.watch_ended_cards);
+        }
+        if args.wrapper_herd != crate::WrapperHerd::Spread {
+            workload["wrapper_herd"] = serde_json::Value::from(args.wrapper_herd.as_str());
+        }
         Self {
             generated_at: chrono::Utc::now().to_rfc3339(),
             workload,

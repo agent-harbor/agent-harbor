@@ -8430,3 +8430,55 @@ Three reasons, and the third is the deciding one:
 - [X] Preflight exercised in both directions, exit codes captured directly (no pipe) — =AH_TEST_MIN_FREE_DISK_GB=999999 ./scripts/run-test-suite.sh echo ...= exited **78** against 126 GiB free; =AH_TEST_MIN_FREE_DISK_GB=none= exited **0** and printed =disk-preflight: disabled= plus the command's own output; a third control at the default 20 GiB floor exited **0** with =free=126GiB required=20GiB=
 - [X] Nothing older than an hour running from under =$CARGO_TARGET_DIR= at the close of the work. Commands recorded so they can be re-run: =ps -eo pid,etime,command | grep "$CARGO_TARGET_DIR" | grep -v grep= (exit 1, no match), and =just reap-orphan-test-binaries --all --min-age-minutes=60= (exit 0, "0 process(es) running from the root, 0 orphaned"). Also checked at =--min-age-minutes=0=, which reports every process from the root at any age: still zero
 - [X] N/A by its own condition — =CARGO_INCREMENTAL=0= was NOT adopted, so the full =just test-rust= before/after this box requires is not owed. The decision not to adopt it is backed by the per-crate measurements in the deliverable above rather than by assumption, and the one sub-question that WOULD need the full-suite number (setting it for the test-suite runner specifically) is left explicitly open with its measurement design written down, not asserted
+
+** M44: the SDK append refuses a =milestone_completed= the completion gate has not made
+:PROPERTIES:
+:status: planned
+:END:
+
+=specs/Task-Orchestration-SDK.md= § =appendMilestoneEntry= ("=milestone_completed=
+follows the completion gate, never replaces it"). Today
+=validate_milestone_entry_type= in =crates/ah-rest-server/src/handlers/sdk.rs=
+accepts =milestone_completed= for any milestone a manager or supervisor names, and
+the entry lands as an =*** SDK Entry= block whatever the milestone's =:status:= is.
+The native loop driver already appends it only after the gate accepted (M10).
+
+*** Deliverables
+- [ ] =POST /api/v1/tasks/{tid}/milestones/append= with =type: milestone_completed= answers =409= =milestone-not-completed=, naming =ah milestone complete=, and appends nothing, unless the milestone file records the milestone =:status: completed=; local servers and hosted executors (=WorkspaceOp::AppendMilestoneEntry=) alike.
+
+*** Verification
+- test_name: sdk_append_refuses_milestone_completed_before_the_gate
+  description: A manager-role append of =milestone_completed= for a milestone still =in_progress= is refused with =409 milestone-not-completed= and the file is byte-identical afterwards; after =ah milestone complete= closes it, the same append succeeds. Control: a =supervisor_decision= append on the open milestone succeeds.
+  status: pending
+
+** M45: =:external_prereqs:= gates admission
+:PROPERTIES:
+:status: planned
+:END:
+
+=ah-lib/specs/Milestones-Files.md= § Ordered Milestone Extraction (dependency
+gating) and the property table: a milestone starts only when every
+=:external_prereqs:= entry, a =<file>#<ID>= reference resolved relative to the
+directory of the plan that names it, names a milestone that is =completed= or
+=done=; an entry that does not resolve blocks admission. Today only
+=:depends_on:= gates: =ah implement='s selection and =ah milestone check= in
+=crates/ah-cli/src/milestone.rs= never read =:external_prereqs:=, and the
+property is written in many forms across =milestones/= (=<file>#<ID>=,
+=<plan>/<ID>=, a spec name such as =Fleet-Balance.md=, another repository's
+plan, free text, =none=), so =Fleet-and-Campaign-Manager= FM9 is not held
+back by =Task-Details-Review-Sidebar.milestones.org#RS2=.
+
+*** Deliverables
+- [ ] Parse =:external_prereqs:= (space- or comma-separated) into =<file>#<ID>= references, resolve each file against the plan's directory, and read the named milestone's status from that plan, in the inline and the split layouts.
+- [ ] =ah implement='s selection skips a milestone with an external prerequisite that is not =completed= or =done=, or that does not resolve, and says which entry holds it back.
+- [ ] =ah milestone check= reports each such entry as blocking, with the file and ID it could not resolve or the status it found; =ah lint= rejects an entry that is not of the form =<file>#<ID>=.
+- [ ] Rewrite the existing =:external_prereqs:= values under =milestones/= to =<file>#<ID>= references; a prerequisite that is a specification, an initiative or another repository's work either becomes a milestone reference or moves to the plan's prose or =:related_specs:=.
+
+*** Verification
+- test_name: external_prereqs_hold_back_admission_until_completed
+  description: Two plan files in a temporary repository; plan A's M2 names =B.milestones.org#M1= in =:external_prereqs:=. With B's M1 =in_progress=, =ah implement='s selection over A skips M2 and =ah milestone check= on A reports the entry as blocking; after B's M1 is =completed=, M2 is selected and the check passes. An entry naming =B.milestones.org#M9= (absent) blocks M2 and is reported as unresolved. Both in the inline and the split layout.
+  status: pending
+  vacuity_guard: A's M2 is selected when its =:external_prereqs:= is empty, so the skip is caused by the entry.
+  negative_control: A's M3, with no external prerequisites and its =:depends_on:= met, is selected in every case.
+  falsifying_mutation: Ignoring =:external_prereqs:= in the selection selects M2 while B's M1 is =in_progress=.
+  allowed_mocks: None.

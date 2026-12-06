@@ -706,6 +706,32 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
   until a new member is minted. This also prevents an accidental fall to a paid
   API key.
 
+## Cloud provisioner credentials (`aws-provisioner`)
+
+The AWS account contract
+([Cloud-VM-AWS-Account-Contract.md](Cloud-VM-AWS-Account-Contract.md),
+AWC-AREQ2) adds a credential kind that is not an agent login: the long-lived
+material from which launches mint short-lived AWS sessions. It is not an
+account of the two-level model above (no agent, no subscription, no limits
+or selection): it is a **named service credential** of the personal vault,
+service `aws`, so it takes the vault's ordinary behaviour without new
+machinery:
+
+- **Status:** `ah credentials list --services` lists its object
+  (`svc_<name>_aws`); `ah credentials aws show <name>` prints its metadata
+  (account id, role ARN, region, key id, created and rotated times), never
+  the secret half.
+- **Merge and sync:** it is a sealed personal object with a version in the
+  vault's sync state, so `ah credentials push` and `pull` carry it and the
+  vault's per-object merge applies. A rotation is a new sealed version of the
+  same object.
+- **Custody:** every vault device that holds the object can mint sessions
+  from it; the secret half is read only inside the minting process and is
+  refused by the Extras injector and the endpoint brokers
+  ([Credential-Threat-Model.md](Credential-Threat-Model.md) control 16).
+- **Rotation:** `ah credentials aws rotate` (the contract's
+  [rotation](Cloud-VM-AWS-Account-Contract.md#rotation)).
+
 ## Pooled credentials, admission and central assignment (VAR-AREQ3)
 
 _Approved 2026-11-16 by Zahary Karadjov, on the terms of Q120-Q126. Partly

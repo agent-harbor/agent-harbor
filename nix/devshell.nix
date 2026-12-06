@@ -509,6 +509,11 @@
           pkgs.apk-tools # Alpine APK repository management (apk index command)
           pkgs.pacman # Arch Linux repository management (repo-add command)
           pkgs.rclone # Cloud storage sync (for Cloudflare R2 uploads)
+          # osslsigncode verifies the Windows MSIs' Authenticode signatures on
+          # Linux before the release publishes them, and openssl makes the test
+          # certificates of its test (scripts/verify-windows-msi-authenticode.sh)
+          pkgs.osslsigncode
+          pkgs.openssl.bin
           pkgs.p7zip # 7za for electron-builder (ELECTRON_BUILDER_7ZIP_PATH in the Linux recipes; its own 7-Zip is dynamically linked)
           pkgs.fpm # Ruby-based packaging tool for electron-builder (USE_SYSTEM_FPM=true avoids dynamically linked fpm)
           pkgs.rpm # rpmbuild for creating .rpm packages (required by fpm when building RPMs)
@@ -929,7 +934,36 @@
         # such as sccache in RUSTC_WRAPPER, which Cargo nests outside this one.
         export RUSTC_WORKSPACE_WRAPPER="$_ah_repo_root/scripts/rustc-workspace-wrapper.sh"
 
-        export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
+        # The cargo shim (reprobuild `repro-cargo-shim`, installed as
+        # libexec/repro-cargo-shim/cargo beside the `repro` that ships it)
+        # records which units of the target directory a build keeps live, so
+        # `repro cargo gc` (the daily timer) can free the rest. Without a
+        # recorded live set gc never touches a target directory. See
+        # reprobuild docs/cargo-gc.md.
+        #
+        # It goes AFTER dev-bin, not before: dev-bin/cargo finds the real cargo
+        # by taking the first `cargo` on PATH that is not itself, so with the
+        # shim first it would pick the shim, and the shim would pick dev-bin/cargo
+        # again. dev-bin/cargo -> shim -> the toolchain's cargo is the only order
+        # that terminates.
+        #
+        # Only where the shim exists (a `repro` older than the one that ships
+        # it leaves the shell unchanged), and only on Linux until the shim is
+        # verified byte-identical on macOS (the same condition as dotfiles
+        # scripts/cargo-shim-path.sh). REPRO_CARGO_SHIM_DIR names the directory
+        # explicitly and opts in on any host; REPRO_CARGO_RECORD=0 switches
+        # recording off at run time.
+        _ah_cargo_shim_dir="''${REPRO_CARGO_SHIM_DIR:-}"
+        if [[ -z "$_ah_cargo_shim_dir" && "$(uname -s)" == Linux ]]; then
+          if _ah_repro_bin="$(command -v repro 2>/dev/null)" \
+             && _ah_repro_bin="$(readlink -f "$_ah_repro_bin" 2>/dev/null)"; then
+            _ah_cargo_shim_dir="$(dirname "$(dirname "$_ah_repro_bin")")/libexec/repro-cargo-shim"
+          fi
+        fi
+        [[ -x "$_ah_cargo_shim_dir/cargo" ]] || _ah_cargo_shim_dir=""
+
+        export PATH="$_ah_repo_root/dev-bin''${_ah_cargo_shim_dir:+:$_ah_cargo_shim_dir}:$PATH:$CARGO_TARGET_DIR/debug"
+        unset _ah_cargo_shim_dir _ah_repro_bin
 
         # Put NixOS's setuid wrappers ahead of everything. On NixOS `sudo`,
         # `mount`, `umount` and `fusermount3` exist twice — the plain store

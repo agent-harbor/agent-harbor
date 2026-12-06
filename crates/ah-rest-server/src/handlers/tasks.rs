@@ -187,8 +187,8 @@ pub(crate) fn hosted_task_session(
     agent.count = 1;
     let status = SessionStatus::Queued;
     InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -246,6 +246,7 @@ pub(crate) fn hosted_task_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
@@ -486,7 +487,7 @@ async fn place_hosted_task_session(
             // The task request's Extension selection shapes the session's
             // assembled prompt, which is assembled and recorded as it is
             // placed (Enabled-Practices EP2).
-            extras_request: request.extras.clone(),
+            extensions_request: request.extensions.clone(),
             workspace_uid: workspace_uid.map(str::to_string),
         },
     )
@@ -614,8 +615,8 @@ async fn create_executor_startup_anchor_session(
     labels.insert("sdk.role".to_string(), "startup".to_string());
 
     let internal_session = InternalSession {
-        extras_request: crate::models::StoredExtrasRequest::from_task_request(
-            request.extras.as_ref(),
+        extensions_request: crate::models::StoredExtensionsRequest::from_task_request(
+            request.extensions.as_ref(),
         ),
         manager_request: request.manager.clone(),
         provisioned_workspace_cleanup: None,
@@ -671,6 +672,7 @@ async fn create_executor_startup_anchor_session(
             description: None,
             handle: None,
             withheld: Vec::new(),
+            manager: None,
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
@@ -959,6 +961,31 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
         })
 }
 
+/// Whether a create-task body still sends the per-task Extension overrides
+/// under their retired top-level key `extras`.
+///
+/// The key is `extensions` since the Extensions rebrand
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M5), with no read alias:
+/// serde drops unknown fields on `CreateTaskRequest`, so without this check an
+/// old client's `{"extras": {"without": [...]}}` would launch the task with the
+/// Extensions it asked to remove, and tell it nothing.
+fn request_uses_retired_extras_key(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|body| task_payload_uses_retired_extras_key(&body))
+}
+
+/// [`request_uses_retired_extras_key`] for a task request already parsed as
+/// JSON: a scheduled task's payload and an Extension's schedule template are
+/// refused the same way, so neither launches without the Extensions it names.
+pub(crate) fn task_payload_uses_retired_extras_key(payload: &serde_json::Value) -> bool {
+    payload.get("extras").is_some()
+}
+
+/// The refusal [`request_uses_retired_extras_key`] answers with.
+pub(crate) const RETIRED_EXTRAS_KEY_REFUSAL: &str = "the per-task Extension overrides are the field \"extensions\"; \"extras\" is its retired \
+     name and is not read";
+
 // =============================================================================
 // Task Endpoints
 // =============================================================================
@@ -1215,6 +1242,56 @@ pub(crate) fn validate_sandbox_posture(request: &CreateTaskRequest) -> ServerRes
     Ok(())
 }
 
+/// Refuse a sandbox request that names `profile = "disabled"` together with
+/// any other posture key: another `sandbox` key, or a top-level `sudo` (which
+/// the task route folds into `sandbox.sudo`). `disabled` runs the agents
+/// without a sandbox: the launcher gets `--no-sandbox` alone
+/// (`executor::sandbox_extra_cli_args_for_session`), so a posture key beside it
+/// (`allow-network`, `rw-paths`, `limits`, `sudo`, …) could never apply. Until
+/// 2026-12-02 such keys were dropped without a word; the caller now learns
+/// which keys conflict (`specs/REST-Service/API.md`, `sandbox.profile`).
+/// `POST /api/v1/tasks` and `POST /api/v1/sessions` (which has no top-level
+/// `sudo`) both call this on the request as the caller sent it, before the
+/// server folds a top-level `sudo` or its host defaults into the sandbox.
+pub(crate) fn refuse_posture_with_disabled_sandbox(
+    sandbox: Option<&ah_rest_api_contract::SandboxConfig>,
+    top_level_sudo: Option<&ah_rest_api_contract::SudoConfig>,
+) -> ServerResult<()> {
+    let Some(sandbox) = sandbox else {
+        return Ok(());
+    };
+    if sandbox.profile.as_deref() != Some(ah_core::agent_executor::DISABLED_SANDBOX_PROFILE) {
+        return Ok(());
+    }
+    // Every `SandboxConfig` field skips serialization when unset, so the keys
+    // of its wire form are exactly the keys the caller set, in the caller's
+    // own spelling.
+    let wire = serde_json::to_value(sandbox).map_err(|error| {
+        ServerError::Internal(format!("failed to serialize the sandbox request: {error}"))
+    })?;
+    let mut conflicting: Vec<String> = wire
+        .as_object()
+        .map(|fields| {
+            fields
+                .keys()
+                .filter(|key| key.as_str() != "profile")
+                .map(|key| format!("sandbox.{key}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if top_level_sudo.is_some() {
+        conflicting.push("sudo".to_string());
+    }
+    if conflicting.is_empty() {
+        return Ok(());
+    }
+    Err(ServerError::BadRequest(format!(
+        "sandbox.profile \"disabled\" runs the agents without a sandbox, so no other sandbox \
+         posture can apply; remove {} or choose a sandboxed profile",
+        conflicting.join(", ")
+    )))
+}
+
 /// Create a new task and spawn session(s)
 ///
 /// POST /api/v1/tasks
@@ -1404,6 +1481,11 @@ pub(crate) async fn create_task_from_body(
                 .to_string(),
         ));
     }
+    if request_uses_retired_extras_key(body_bytes) {
+        return Err(ServerError::BadRequest(
+            RETIRED_EXTRAS_KEY_REFUSAL.to_string(),
+        ));
+    }
     if let Some(key) = misspelled_budget_field_in(body_bytes) {
         return Err(ServerError::BadRequest(format!(
             "unknown field '{key}'. The spend ceiling is the typed field \"budget\": {{ \"total\": \
@@ -1485,6 +1567,7 @@ pub(crate) async fn create_task_from_body(
         };
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
+    refuse_posture_with_disabled_sandbox(request.sandbox.as_ref(), request.sudo.as_ref())?;
     // The workspace the task runs for, by its catalog identity (WA1). It must
     // be a workspace of the caller's team; its sessions then resolve that
     // workspace's DB workspace configuration layer.
@@ -2162,9 +2245,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking
@@ -2458,9 +2545,13 @@ pub(crate) async fn create_task_from_body(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let mut semantic_results =
-                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
-                    .await;
+            let mut semantic_results = super::manager_agent::query_semantic_index(
+                &workspace_path,
+                &request.prompt,
+                5,
+                state.config.semantic_index_embedding.clone(),
+            )
+            .await;
 
             // Step 1b: Merge client-provided context_files with semantic results.
             // Reading the client files is blocking fs I/O; run it on a blocking
@@ -2654,8 +2745,8 @@ pub(crate) async fn create_task_from_body(
         }
     };
 
-    // EX13/EX14: the structured `ExtrasRequest` is stored with each created
-    // session (`InternalSession::extras_request`, set by the session store from
+    // EX13/EX14: the structured `ExtensionsRequest` is stored with each created
+    // session (`InternalSession::extensions_request`, set by the session store from
     // the request), and the executor consumes it from there on every launch of
     // the session, a relaunch included. A session placed on an organization's
     // executor consumed its selection when it was placed, where its prompt was
@@ -2806,6 +2897,19 @@ pub(crate) async fn create_task_from_body(
             session_count = session_ids.len(),
             "Registered parent-child session relationships for event fan-out"
         );
+    }
+
+    // FM23 step 5 (Q3): a Manager session's installer is stored with its
+    // durable record before anything launches or dispatches it, so the
+    // credential its launch, dispatch or recovery mints names the installer
+    // even after a restart. Only the Manager's own launches carry it.
+    if origin.caller.kind == LaunchCallerKind::Manager {
+        crate::manager_consent::record_manager_session_installers(
+            &state,
+            &tenant_ctx,
+            &session_ids,
+        )
+        .await;
     }
 
     // The placed sessions start only now, after their task is `running`: a
@@ -5799,6 +5903,7 @@ fn merge_context_files(
             score: 1.0,
             snippet,
             match_type: MatchType::Keyword,
+            section: None,
         });
     }
 
@@ -6123,6 +6228,77 @@ mod tests {
             validate_sandbox_posture(&request).is_ok(),
             "nothing to enforce"
         );
+    }
+
+    /// `sandbox.profile = "disabled"` beside any other `sandbox` key is a 400
+    /// naming every such key in its wire spelling; `disabled` alone, no
+    /// sandbox, and another profile with posture keys are not refused here
+    /// (Sandbox Profiles SBP-M3, approved 2026-12-02).
+    #[test]
+    fn a_disabled_sandbox_with_posture_keys_is_refused_naming_them() {
+        use ah_rest_api_contract::{SandboxConfig, SandboxLimits};
+        let refusal = |sandbox: &SandboxConfig| match refuse_posture_with_disabled_sandbox(
+            Some(sandbox),
+            None,
+        ) {
+            Err(ServerError::BadRequest(message)) => message,
+            other => panic!("expected a 400, got {other:?}"),
+        };
+        let disabled = SandboxConfig {
+            profile: Some("disabled".to_string()),
+            ..Default::default()
+        };
+        assert!(refuse_posture_with_disabled_sandbox(Some(&disabled), None).is_ok());
+        assert!(refuse_posture_with_disabled_sandbox(None, None).is_ok());
+        let sudo = ah_rest_api_contract::SudoConfig::default();
+        assert!(
+            refuse_posture_with_disabled_sandbox(None, Some(&sudo)).is_ok(),
+            "a top-level sudo with no sandbox request keeps today's behaviour"
+        );
+        // A top-level `sudo` is a posture key in the request as sent.
+        match refuse_posture_with_disabled_sandbox(Some(&disabled), Some(&sudo)) {
+            Err(ServerError::BadRequest(message)) => {
+                assert!(message.contains("remove sudo"), "{message}")
+            }
+            other => panic!("expected a 400 for a top-level sudo, got {other:?}"),
+        }
+
+        let message = refusal(&SandboxConfig {
+            allow_network: Some(true),
+            rw_paths: vec!["/srv/cache".to_string()],
+            ..disabled.clone()
+        });
+        assert!(message.contains("sandbox.allow-network"), "{message}");
+        assert!(message.contains("sandbox.rw-paths"), "{message}");
+        assert!(!message.contains("sandbox.profile,"), "{message}");
+        // A key set to its default value is still a key the caller sent.
+        let message = refusal(&SandboxConfig {
+            allow_network: Some(false),
+            ..disabled.clone()
+        });
+        assert!(message.contains("sandbox.allow-network"), "{message}");
+        let message = refusal(&SandboxConfig {
+            limits: Some(SandboxLimits {
+                pids_max: Some(64),
+                ..Default::default()
+            }),
+            ..disabled.clone()
+        });
+        assert!(message.contains("sandbox.limits"), "{message}");
+
+        for profile in [None, Some("local".to_string())] {
+            let sandboxed = SandboxConfig {
+                profile,
+                allow_network: Some(true),
+                rw_paths: vec!["/srv/cache".to_string()],
+                ..Default::default()
+            };
+            assert!(refuse_posture_with_disabled_sandbox(Some(&sandboxed), None).is_ok());
+            assert!(
+                refuse_posture_with_disabled_sandbox(Some(&sandboxed), Some(&sudo)).is_ok(),
+                "a sandboxed profile with a top-level sudo keeps today's behaviour"
+            );
+        }
     }
 
     /// `blacklist-paths` and `ro-paths` are accepted only where the launch can
@@ -7234,6 +7410,7 @@ mod tests {
                 score: 0.8,
                 snippet: "Auth snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
             RankedResult {
                 document: DocumentMeta {
@@ -7247,6 +7424,7 @@ mod tests {
                 score: 0.6,
                 snippet: "Other snippet".to_string(),
                 match_type: MatchType::Semantic,
+                section: None,
             },
         ];
 

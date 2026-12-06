@@ -212,11 +212,27 @@ before any side effect and refuses to start on an unknown name.
 - A launch whose connectors declare patterns is refused when its LLM traffic
   does not pass through this proxy, and in a `third_party_no_store` session the
   Connector Tool Gateway refuses a tool call whose arguments carry a token
-  (`specs/Department-SaaS-Connectors.md` § Where the patterns run). Only the
-  local `ah <agent>` launch hands the patterns to the proxy today, so a task
-  the REST server launches and a launch on a remote executor
-  (`--sandbox-type devcontainer` or `vm`) refuse such connectors before any
-  side effect of the launch.
+  (`specs/Department-SaaS-Connectors.md` § Where the patterns run).
+- **Every launch path.** The side that starts the agent derives the patterns
+  from the session's own Extension selection (the set it resolved, or the
+  selection a hand-off delivered) and passes them to the proxy it wraps the
+  agent in; every side resolves them with one shared function
+  (`ah_extensions::gateway_launch::connector_shield_patterns`), so an unknown
+  name refuses the launch wherever it is found, and a hand-off that cannot
+  deliver the selection refuses the task (Department SaaS Connectors M8). The
+  local `ah <agent>` launch and a task the REST server launches itself (whose
+  launcher is handed the task's pattern-declaring connectors) do so, and so,
+  since 2026-12-04 (Department SaaS Connectors M7f slice S2), does a task an
+  image starting point hands to a remote REST access point, whose hand-off
+  delivers the selection to a server that launches it as its own. A task an
+  image starting point may run in a delegated cloud VM, a launch on a remote
+  executor (`--sandbox-type devcontainer` or `vm`) and a role's Extension set
+  still refuse such connectors before any side effect of the launch, because
+  their hand-off does not deliver the selection yet. A hosted placement
+  (`ah agent start --executor` against a server) is not shielded either: it
+  does not deliver the selection to its executor, so none of its connectors
+  runs there. M7f slice S3 lifts those refusals, and shields the hosted
+  placement, once M8 delivers the selection.
 
 ## Tokenization engine
 

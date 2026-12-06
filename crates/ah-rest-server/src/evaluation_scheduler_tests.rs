@@ -155,6 +155,65 @@ fn test_the_first_evaluation_is_the_acting_point() {
     );
 }
 
+/// The host's `manager.acting-lifetime` and `manager.acting-bias`
+/// (`specs/Configuration.md` → `[manager]` Section) replace the installed
+/// setup's defaults when the scheduler starts, and a key left unset keeps
+/// the setup's own value. The schedule the scheduler then plans with acts
+/// at the configured lifetime's acting point; a lifetime shorter than the
+/// one-minute fire margin acts as the item enters.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn test_the_configured_schedule_replaces_the_setups_defaults() {
+    let setup = ManagerEvaluationSetup::new(Arc::new(
+        ah_manager_agent::decision::ScriptedManagerLlm::new(),
+    ));
+    assert!(ManagerScheduleSettings::default().is_empty());
+    let unset = ManagerScheduleSettings::default().apply(setup.clone());
+    assert_eq!(unset.acting_lifetime, DEFAULT_ACTING_LIFETIME);
+    assert_eq!(unset.acting_bias, DEFAULT_ACTING_BIAS);
+
+    let lifetime_only = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(10 * 60)),
+        acting_bias: None,
+    };
+    assert!(!lifetime_only.is_empty());
+    let configured = lifetime_only.apply(setup.clone());
+    assert_eq!(configured.acting_lifetime, Duration::from_secs(10 * 60));
+    assert_eq!(configured.acting_bias, DEFAULT_ACTING_BIAS, "unset: kept");
+    // What the scheduler plans with ([`run`]'s `Schedule`): the configured
+    // lifetime's acting point, 10 min minus the 1-minute margin.
+    let planned = |setup: &ManagerEvaluationSetup| {
+        let schedule = Schedule {
+            curve: setup.curve,
+            acting_bias: setup.acting_bias,
+            acting_lifetime: setup.acting_lifetime,
+            decision_p90: Duration::ZERO,
+        };
+        let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::Earliest);
+        timer.plan(&schedule, None);
+        at(&timer)
+    };
+    assert_eq!(
+        planned(&configured),
+        Some((9 * MIN, EvaluationReason::Elapsed))
+    );
+
+    let both = ManagerScheduleSettings {
+        acting_lifetime: Some(Duration::from_secs(30)),
+        acting_bias: Some(0.8),
+    }
+    .apply(setup);
+    assert_eq!(both.acting_lifetime, Duration::from_secs(30));
+    assert_eq!(both.acting_bias, 0.8);
+    assert_eq!(
+        planned(&both),
+        Some((0, EvaluationReason::Elapsed)),
+        "a lifetime below the margin acts as the item enters"
+    );
+}
+
 /// The acting point's lifetime is capped at `manager.acting-lifetime`
 /// (operator decision, 2026-11-11): an estimate longer than it acts as the
 /// cap would, a shorter one keeps its own lifetime. A cache deadline
@@ -411,6 +470,8 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
         status: ah_rest_api_contract::SessionStatus::Running,
         warmth: Some(warmth(state)),
         manager_role: None,
+        server: None,
+        manager: None,
     };
     let mut entry = Tracked::new(
         item(WarmthState::Warm),
@@ -514,5 +575,62 @@ fn test_a_resumed_timer_keeps_what_it_evaluated_and_how_long_it_was_held() {
         resumed.plan(&schedule(), None),
         None,
         "a delivered item plans nothing"
+    );
+}
+
+/// The scheduler claims under a key that names its server
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "The claimant names
+/// its server"): on the wire `evaluation-scheduler:<server>`, which reads back
+/// as the same key, and two servers' keys differ, even two servers started
+/// on one host (a hub and a daemon). A Manager session's hold, whose
+/// claimant is the session's own id, keeps working beside it: the session
+/// holds its items against the scheduler, and may claim them itself.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[test]
+fn the_scheduler_claimant_names_its_server_and_a_session_hold_still_works() {
+    let claimant = SchedulerClaimant::for_server("01JSERVERINSTANCE");
+    assert_eq!(claimant.wire(), "evaluation-scheduler:01JSERVERINSTANCE");
+    assert_eq!(claimant.to_string(), claimant.wire());
+    assert_eq!(claimant.server(), "01JSERVERINSTANCE");
+    assert_eq!(
+        SchedulerClaimant::parse("evaluation-scheduler:01JSERVERINSTANCE"),
+        Some(claimant.clone())
+    );
+    assert_eq!(SchedulerClaimant::parse("evaluation-scheduler"), None);
+    assert_eq!(SchedulerClaimant::parse("evaluation-scheduler:"), None);
+    assert_eq!(SchedulerClaimant::parse("campaign-manager"), None);
+    let hub = SchedulerClaimant::for_this_server();
+    let daemon = SchedulerClaimant::for_this_server();
+    assert_ne!(
+        hub.wire(),
+        daemon.wire(),
+        "two servers on one host claim under different keys"
+    );
+    assert_eq!(SchedulerClaimant::parse(&hub.wire()), Some(hub.clone()));
+
+    let claims = crate::inbox_claims::InboxClaims::default();
+    const NOW: u64 = ENTERED;
+    let item = format!("spawned@{NOW}");
+    claims
+        .hold_session("spawned", "spawned", NOW)
+        .expect("the session holds itself");
+    let refused = claims.claim(&item, &hub.wire(), NOW + 1).expect_err("held by the session");
+    assert_eq!(refused.claimant, "spawned");
+    assert!(
+        claims.claim(&item, "spawned", NOW + 1).is_ok(),
+        "the session may claim its item"
+    );
+    assert!(claims.release(&item, "spawned"));
+    assert!(claims.release_session("spawned", "spawned"));
+    assert!(
+        claims.claim(&item, &hub.wire(), NOW + 2).is_ok(),
+        "released, the scheduler may claim it"
+    );
+    assert!(
+        claims.claim(&item, &daemon.wire(), NOW + 3).is_err(),
+        "and the other server may not"
     );
 }

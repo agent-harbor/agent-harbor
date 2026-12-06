@@ -478,6 +478,73 @@ where
     Ok((serving_url, worker_url, maintenance_url))
 }
 
+/// The call settings of `[voice.call]` the hub applies
+/// (`specs/Voice-Channel.md` § Configuration; the rings: [`crate::voice_rings`]).
+///
+/// Milliseconds in a `u32`, not a `Duration`, for the reason
+/// `ServerConfig::usage_summary_keep_alive_millis` gives: the server
+/// configuration is copied through many frames of a test thread's stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceCallServerConfig {
+    /// `ring_timeout_s`: how long a call rings before it ends unanswered.
+    pub ring_timeout_millis: u32,
+    /// `engine_url`: the call engine's WebSocket base, to which
+    /// `/calls/{ringId}` is appended (`crate::voice_engine`); `None`: no
+    /// engine, so calls ring but cannot be taken here.
+    pub engine_url: Option<std::sync::Arc<str>>,
+    /// The bearer token the hub sends on each engine connection, from the
+    /// environment only (`AH_VOICE_ENGINE_TOKEN`, a server secret taken out
+    /// of the environment at start-up; never in a configuration file).
+    pub engine_token: Option<std::sync::Arc<str>>,
+}
+
+impl VoiceCallServerConfig {
+    /// A configuration whose calls ring for `ring_timeout` (at most
+    /// `u32::MAX` milliseconds, about 49 days).
+    pub fn with_ring_timeout(ring_timeout: std::time::Duration) -> Self {
+        Self {
+            ring_timeout_millis: u32::try_from(ring_timeout.as_millis()).unwrap_or(u32::MAX),
+            engine_url: None,
+            engine_token: None,
+        }
+    }
+
+    /// The same configuration with the call engine at `url`.
+    pub fn with_engine_url(mut self, url: impl Into<std::sync::Arc<str>>) -> Self {
+        self.engine_url = Some(url.into());
+        self
+    }
+
+    /// The call engine's settings from the environment, where they are set:
+    /// `AH_VOICE_ENGINE_URL` and the secret `AH_VOICE_ENGINE_TOKEN`
+    /// (read through `ah_proc_contain::server_secrets`, which takes it out of
+    /// the environment so no child inherits it). An empty value is unset.
+    pub fn apply_env_overrides(&mut self) {
+        if let Some(url) =
+            std::env::var("AH_VOICE_ENGINE_URL").ok().filter(|value| !value.is_empty())
+        {
+            self.engine_url = Some(url.into());
+        }
+        if let Some(token) = ah_proc_contain::server_secrets::var_os("AH_VOICE_ENGINE_TOKEN")
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+        {
+            self.engine_token = Some(token.into());
+        }
+    }
+
+    /// `ring_timeout_s` as a `Duration`.
+    pub fn ring_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.ring_timeout_millis))
+    }
+}
+
+impl Default for VoiceCallServerConfig {
+    fn default() -> Self {
+        Self::with_ring_timeout(crate::voice_rings::DEFAULT_RING_TIMEOUT)
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -560,6 +627,12 @@ pub struct ServerConfig {
 
     /// Rate limiting configuration
     pub rate_limit: RateLimitConfig,
+
+    /// The per-host limits of the two session-import routes
+    /// (`specs/Fleet-Session-Archive.md` §3, "Request limits of the import
+    /// routes"). Not read from the TOML file: the defaults are the decided
+    /// limits, and tests lower them to keep their windows short.
+    pub session_import_rate_limit: SessionImportRateLimitConfig,
 
     /// Agent Client Protocol gateway configuration
     pub acp: AcpConfig,
@@ -878,6 +951,15 @@ pub struct ServerConfig {
     /// `conversation-stickiness-secs` (`specs/Manager-Agent.md` FM-AREQ25,
     /// FM-AREQ27). The default is one fresh fork per event.
     pub manager_event_forks: crate::manager_event_forks::EventForkSettings,
+
+    /// The evaluation scheduler's `manager.acting-lifetime` and
+    /// `manager.acting-bias` (`specs/Configuration.md` → `[manager]`
+    /// Section), applied to the installed Manager's setup when the scheduler
+    /// starts. `None` by default, and when the host sets neither: the
+    /// setup's own defaults (1 h, 0.5) apply. Boxed: every byte this struct
+    /// gains is copied into each unoptimized `Router::layer` frame of the
+    /// server's middleware stack (FM25 S3's stack note).
+    pub manager_schedule: Option<Box<crate::evaluation_scheduler::ManagerScheduleSettings>>,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1223,23 +1305,17 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
-    /// How often the workspace feed's commit sweep runs
-    /// (`specs/Coordinator-Agent.md` §"What it is fed";
-    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
-    /// tracked branches of every enrolled workspace's repositories and records
-    /// what changed. The first sweep runs when the server starts, so this
-    /// bounds how late a push reaches the workspace log.
-    pub workspace_feed_sweep_interval: std::time::Duration,
-
-    /// The non-global hosts and networks a multi-tenant server's workspace
-    /// feed sweep may fetch from (`[workspace-feed] fetch-allow`,
-    /// `specs/Configuration.md`; `specs/Hosted-Tenant-Isolation.md` § "The
-    /// server's network position"). A multi-tenant sweep resolves every
-    /// tenant repository's host and refuses it when any address is not
-    /// globally routable (loopback, private, link-local and the cloud
-    /// metadata address, unique-local, CGNAT, …) unless it is listed here —
-    /// an operator's own internal forge. Empty by default. A single-tenant
-    /// server does not vet its operator's repositories, so it ignores this.
+    /// The non-global hosts and networks a multi-tenant server's repository
+    /// state fetcher, which the workspace feed consumes, may fetch from
+    /// (`[workspace-feed] fetch-allow`, `specs/Configuration.md`;
+    /// `specs/Hosted-Tenant-Isolation.md` § "The server's network position";
+    /// [`crate::repository_fetcher::server_fetcher_parts`]). A multi-tenant
+    /// fetcher resolves every tenant repository's host and refuses it when
+    /// any address is not globally routable (loopback, private, link-local
+    /// and the cloud metadata address, unique-local, CGNAT, …) unless it is
+    /// listed here — an operator's own internal forge. Empty by default. A
+    /// single-tenant server does not vet its operator's repositories, so it
+    /// ignores this.
     pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
 
     /// `[repository-fetcher]`: the repository state fetcher's settings
@@ -1262,6 +1338,26 @@ pub struct ServerConfig {
     /// refused: the detector does not start, and the rest of the server
     /// runs.
     pub badge_merge_detector: Option<crate::badge_periodic_merge::DetectorSettings>,
+
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer's settings
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section",
+    /// VAM-M1). The default is the built-in one (counting off), with the
+    /// section of the server's TOML file laid over it
+    /// ([`Self::load_toml_file`]); the per-user daemon and `ah server start`
+    /// lay the section of the user's own host files over it instead. `None`
+    /// when that section was refused: the consumer does not start, and the
+    /// rest of the server runs. A multi-tenant server refuses
+    /// `enabled = true` ([`crate::vcs_activity_consumer::check_vcs_activity_deployment`]).
+    pub vcs_activity_metrics: Option<ah_vcs_activity::EngineSettings>,
+
+    /// The daemon's host OTLP emitter (`ah_cli::telemetry::DaemonTelemetry`,
+    /// from the host's own `[telemetry.otel]` layers; never a session's
+    /// table), through which the VCS activity metrics consumer exports when
+    /// `vcs-activity-metrics.export` includes `otlp`
+    /// (`specs/VCS-Activity-Metrics.md` § "Where the series are exported",
+    /// VAM-M2). `None` (the default, and whenever the host configures no
+    /// exporter): nothing is exported.
+    pub vcs_activity_telemetry: Option<ah_otel::TelemetryEmitter>,
 
     /// `[named-starting-points]`: keep the named starting points of enrolled
     /// workspaces prepared and current on this server
@@ -1286,6 +1382,19 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// `[llm-proxy] persist-usage`: commit each usage record the remote proxy
+    /// posts (`POST /api/v1/llm-proxy/usage`) as a database row before
+    /// answering the post, so a hub restart, or a session no recorder reads,
+    /// loses none (`specs/LLM-Request-Capture.md` LRC-AREQ7). `false` by
+    /// default: the records are kept in memory only (LRC-AREQ1).
+    pub llm_proxy_persist_usage: bool,
+
+    /// `[llm-proxy] usage-retention-days`: with
+    /// [`Self::llm_proxy_persist_usage`] on, how many days a stored usage
+    /// record is kept after it was written (LRC-AREQ7, "A retention bound").
+    /// [`DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS`] by default.
+    pub llm_proxy_usage_retention_days: std::num::NonZeroU32,
+
     /// How often the usage-summary stream
     /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
     /// `: keep-alive` comment while it has nothing else to send, so a quiet
@@ -1299,6 +1408,10 @@ pub struct ServerConfig {
     /// frames of a test thread's small stack (servers started from a test
     /// body overflow it with little growth).
     pub usage_summary_keep_alive_millis: u32,
+
+    /// The call settings of `[voice.call]` the hub applies
+    /// (`specs/Voice-Channel.md` § Configuration).
+    pub voice_call: VoiceCallServerConfig,
 
     /// How often a session watch stream (`GET /api/v1/sessions/{id}/watch`)
     /// sends a `: keep-alive` comment while it has nothing else to send
@@ -1374,10 +1487,37 @@ pub struct ServerConfig {
     pub feedback_respond_probe:
         Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
 
+    /// The responsibility bindings declared in the server's configuration,
+    /// `[session-directory.responsibilities]` (`specs/Session-Handles.md`
+    /// SH-AREQ9): each label to the full handle `<qualifier>:<name>` it is
+    /// bound to, validated when the configuration is read. They bind in the
+    /// default tenant (a single-user hub's only one), beside the bindings
+    /// `ah session responsibility bind` stores, which may not take a label
+    /// declared here.
+    pub responsibility_bindings: std::collections::BTreeMap<String, String>,
+
+    /// Test-support seam: the sources other than the operator's binding a
+    /// `responsibility:<label>` reference is looked up in (a Delegated
+    /// Agent's purpose, a Scheduled-Task's owner role, `org.toml` people;
+    /// `specs/Cross-Agent-Messaging.md` § The Recipient Directory). `None`
+    /// outside the tests of a label found in several sources: the live
+    /// directory sources are used.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub responsibility_sources: Option<crate::session_handles::ResponsibilitySources>,
+
     /// The `[inbox]` options the next-item selector orders with
     /// (`specs/Inbox-Prioritization.md` § "Configuration"); the embedding
     /// daemon resolves them from its configuration layers.
     pub inbox: crate::inbox::InboxSettings,
+
+    /// The embedding provider semantic searches rank with
+    /// (`specs/Semantic-Index.md` § Configuration), resolved by the embedding
+    /// daemon from the host's own configuration layers: the daemon serves
+    /// every repository, so no repository's configuration chooses where its
+    /// text is sent (SI-AREQ6). `None` ranks by keywords, and the response
+    /// says so.
+    pub semantic_index_embedding: Option<ah_semantic_index::EmbeddingSettings>,
 
     /// The environment the OpenTelemetry health endpoints read
     /// (`GET /api/v1/telemetry/otel/status`, `POST
@@ -1602,6 +1742,7 @@ impl Default for ServerConfig {
             hub_mountinfo_path: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
+            session_import_rate_limit: SessionImportRateLimitConfig::default(),
             acp: AcpConfig::default(),
             execution: ExecutionConfig::default(),
             starting_point: None,
@@ -1650,6 +1791,7 @@ impl Default for ServerConfig {
             manager_acp_command: None,
             manager_agent_ui_style: Default::default(),
             manager_event_forks: Default::default(),
+            manager_schedule: None,
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
@@ -1718,13 +1860,17 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
-            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             repository_fetcher: ah_repository_fetcher::FetcherConfig::server(),
             badge_merge_detector: Some(Default::default()),
+            vcs_activity_metrics: Some(ah_vcs_activity::EngineSettings::default()),
+            vcs_activity_telemetry: None,
             named_starting_points: None,
             llm_proxy_allow_plain_http: false,
+            llm_proxy_persist_usage: false,
+            llm_proxy_usage_retention_days: DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS,
             usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
+            voice_call: VoiceCallServerConfig::default(),
             watch_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
@@ -1736,7 +1882,11 @@ impl Default for ServerConfig {
             workflow_run_probe: None,
             #[cfg(feature = "test-support")]
             feedback_respond_probe: None,
+            responsibility_bindings: std::collections::BTreeMap::new(),
+            #[cfg(feature = "test-support")]
+            responsibility_sources: None,
             inbox: crate::inbox::InboxSettings::default(),
+            semantic_index_embedding: None,
             telemetry_environment: None,
         }
     }
@@ -1787,12 +1937,6 @@ impl NamedStartingPointsConfig {
 /// The environment of [`NamedStartingPointsConfig::environment`] when none is
 /// configured: the server's own executor.
 pub const DEFAULT_NAMED_STARTING_POINT_ENVIRONMENT: &str = "local";
-
-/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
-/// reaches the workspace log within a minute, and an idle repository costs
-/// one `git ls-remote` a minute.
-pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
 /// deadline or timeout fires, and an interrupted run or abandoned dispatch is
@@ -2506,6 +2650,57 @@ impl Default for RateLimitConfig {
     }
 }
 
+/// The per-host request limits of `POST /api/v1/sessions/import/held` and
+/// `POST /api/v1/sessions/import` (`specs/Fleet-Session-Archive.md` §3,
+/// "Request limits of the import routes";
+/// [`crate::middleware::session_import_rate_limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionImportRateLimitConfig {
+    /// Held lookups (up to 500 keys each) one device, or one token's
+    /// executor, may make per [`Self::window`]. Default 12.
+    pub held_per_window: u32,
+    /// Registrations (one session each) one device, or one token's executor,
+    /// may make per [`Self::window`]. Default 120.
+    pub register_per_window: u32,
+    /// Held lookups all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential (tokens are not
+    /// counted). Default 60.
+    pub held_backstop_per_window: u32,
+    /// Registrations all of a tenant's devices may make together per
+    /// [`Self::window`] with the owner's credential. Default 600.
+    pub register_backstop_per_window: u32,
+    /// The sliding window every limit counts over. Default one minute.
+    pub window: std::time::Duration,
+    /// The clock the limits read. The system clock; a test passes
+    /// [`crate::middleware::rate_limit::LimiterClock::manual`] to cross a window without waiting.
+    pub clock: crate::middleware::rate_limit::LimiterClock,
+}
+
+/// The decided limit of the held lookup, per device or token and minute.
+pub const SESSION_IMPORT_HELD_PER_MINUTE: u32 = 12;
+
+/// The decided limit of the registration, per device or token and minute.
+pub const SESSION_IMPORT_REGISTER_PER_MINUTE: u32 = 120;
+
+/// The decided backstop of the held lookup, per tenant and minute.
+pub const SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE: u32 = 60;
+
+/// The decided backstop of the registration, per tenant and minute.
+pub const SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE: u32 = 600;
+
+impl Default for SessionImportRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            held_per_window: SESSION_IMPORT_HELD_PER_MINUTE,
+            register_per_window: SESSION_IMPORT_REGISTER_PER_MINUTE,
+            held_backstop_per_window: SESSION_IMPORT_HELD_BACKSTOP_PER_MINUTE,
+            register_backstop_per_window: SESSION_IMPORT_REGISTER_BACKSTOP_PER_MINUTE,
+            window: std::time::Duration::from_secs(60),
+            clock: crate::middleware::rate_limit::LimiterClock::system(),
+        }
+    }
+}
+
 // ============================================================================
 // TOML Configuration File Support
 // ============================================================================
@@ -2560,6 +2755,13 @@ pub struct TomlConfig {
     #[serde(default)]
     pub badges: Option<ah_config_types::badges::BadgesConfig>,
 
+    /// `[vcs-activity-metrics]`: the VCS activity metrics consumer
+    /// (`specs/Configuration.md` § "`[vcs-activity-metrics]` Section"), the
+    /// section type the daemon's configuration uses too, unknown keys refused.
+    #[serde(default, rename = "vcs-activity-metrics")]
+    pub vcs_activity_metrics:
+        Option<ah_config_types::vcs_activity_metrics::VcsActivityMetricsConfig>,
+
     /// `[named-starting-points]`: named starting-point maintenance.
     #[serde(default, rename = "named-starting-points")]
     pub named_starting_points: Option<TomlNamedStartingPointsConfig>,
@@ -2567,6 +2769,11 @@ pub struct TomlConfig {
     /// `[llm-proxy]`: the remote LLM proxy rules of this server.
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
+
+    /// `[session-directory]`: responsibility bindings declared in
+    /// configuration (`specs/Session-Handles.md` SH-AREQ9).
+    #[serde(default, rename = "session-directory")]
+    pub session_directory: TomlSessionDirectoryConfig,
 
     /// `[usage-summary]`: the usage-summary stream's keep-alive period.
     #[serde(default, rename = "usage-summary")]
@@ -2582,6 +2789,49 @@ pub struct TomlConfig {
     pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
 }
 
+/// `[session-directory]` section of the server's TOML config
+/// (`specs/Session-Handles.md` SH-AREQ9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlSessionDirectoryConfig {
+    /// `[session-directory.responsibilities]`: `<label> = "<qualifier>:<name>"`
+    /// ([`ServerConfig::responsibility_bindings`]).
+    #[serde(default)]
+    pub responsibilities: std::collections::BTreeMap<String, String>,
+}
+
+/// Validate `[session-directory.responsibilities]`: each key a
+/// responsibility label and each value a full handle, whose qualifier is
+/// folded as a typed one is. The first entry that is neither is the error,
+/// as `(key, message)`.
+pub fn responsibility_bindings_from_toml(
+    entries: &std::collections::BTreeMap<String, String>,
+) -> Result<std::collections::BTreeMap<String, String>, (String, String)> {
+    use ah_domain_types::session_handle::{
+        ResponsibilityLabel, SessionRef, qualifier_from_device_name,
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (label, handle) in entries {
+        ResponsibilityLabel::parse(label).map_err(|error| (label.clone(), error.to_string()))?;
+        let SessionRef::Full { qualifier, name } = SessionRef::parse(handle) else {
+            return Err((
+                label.clone(),
+                "a responsibility is bound to a full handle `<qualifier>:<name>`".to_string(),
+            ));
+        };
+        out.insert(
+            label.clone(),
+            format!("{}:{name}", qualifier_from_device_name(&qualifier)),
+        );
+    }
+    Ok(out)
+}
+
+/// `[llm-proxy] usage-retention-days` when unset: a stored usage record is
+/// kept 30 days (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
+pub const DEFAULT_LLM_PROXY_USAGE_RETENTION_DAYS: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(30).expect("30 is not zero");
+
 /// `[llm-proxy]` section of the server's TOML config
 /// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)").
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2590,6 +2840,13 @@ pub struct TomlLlmProxyConfig {
     /// `allow-plain-http` ([`ServerConfig::llm_proxy_allow_plain_http`]).
     #[serde(rename = "allow-plain-http")]
     pub allow_plain_http: Option<bool>,
+    /// `persist-usage` ([`ServerConfig::llm_proxy_persist_usage`]).
+    #[serde(rename = "persist-usage")]
+    pub persist_usage: Option<bool>,
+    /// `usage-retention-days` ([`ServerConfig::llm_proxy_usage_retention_days`]);
+    /// at least 1, so `0` fails the load.
+    #[serde(rename = "usage-retention-days")]
+    pub usage_retention_days: Option<std::num::NonZeroU32>,
 }
 
 impl TomlLlmProxyConfig {
@@ -2603,6 +2860,8 @@ impl TomlLlmProxyConfig {
     pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
         Self {
             allow_plain_http: section.map(|section| section.allow_plain_http),
+            persist_usage: section.map(|section| section.persist_usage),
+            usage_retention_days: section.and_then(|section| section.usage_retention_days),
         }
     }
 }
@@ -2769,6 +3028,17 @@ impl ApiKeySources {
 /// what is read; opened non-blocking, so a FIFO in its place cannot hang the
 /// server's start. A key anyone else can read is not a credential.
 fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
+    read_private_secret_file(path, "API key file")
+}
+
+/// [`read_private_key_file`] for any secret file, its errors naming the file
+/// as `what` (e.g. "API key file", "GitHub token file"): the plugin forge
+/// provider's token file is checked the same way
+/// ([`crate::plugin_forge_github::GithubTokenSource`]).
+pub(crate) fn read_private_secret_file(
+    path: &std::path::Path,
+    what: &str,
+) -> Result<String, String> {
     use std::io::Read;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -2779,15 +3049,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     let metadata = file
         .metadata()
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     if !metadata.is_file() {
-        return Err(format!(
-            "API key file {} is not a regular file",
-            path.display()
-        ));
+        return Err(format!("{what} {} is not a regular file", path.display()));
     }
     #[cfg(unix)]
     {
@@ -2811,12 +3078,12 @@ fn read_private_key_file(path: &std::path::Path) -> Result<String, String> {
             unsafe { libc::geteuid() },
             in_credentials_dir,
         ) {
-            return Err(format!("API key file {} {problem}", path.display()));
+            return Err(format!("{what} {} {problem}", path.display()));
         }
     }
     let mut raw = String::new();
     file.read_to_string(&mut raw)
-        .map_err(|error| format!("read API key file {}: {error}", path.display()))?;
+        .map_err(|error| format!("read {what} {}: {error}", path.display()))?;
     Ok(raw)
 }
 
@@ -3058,6 +3325,12 @@ impl ServerConfig {
         if let Some(allow) = section.allow_plain_http {
             self.llm_proxy_allow_plain_http = allow;
         }
+        if let Some(persist) = section.persist_usage {
+            self.llm_proxy_persist_usage = persist;
+        }
+        if let Some(days) = section.usage_retention_days {
+            self.llm_proxy_usage_retention_days = days;
+        }
     }
 
     /// Fill authentication secrets from environment-derived values only when
@@ -3220,6 +3493,15 @@ impl ServerConfig {
                     message: "watch.keep-alive-millis is too large".to_string(),
                 })?;
         }
+        // A binding that does not read would name no session, or another
+        // one: the server does not start on it.
+        config.responsibility_bindings =
+            responsibility_bindings_from_toml(&toml_config.session_directory.responsibilities)
+                .map_err(|(key, message)| ConfigError::InvalidValue {
+                    path: path.to_string(),
+                    key: format!("session-directory.responsibilities.{key}"),
+                    message,
+                })?;
         if let Some(named) = &toml_config.named_starting_points {
             config.named_starting_points =
                 Some(Box::new(named_starting_points_from_toml(named).map_err(
@@ -3267,8 +3549,34 @@ impl ServerConfig {
                     .with_badges_settings(&settings),
             );
         }
+        // `[vcs-activity-metrics]`: a malformed or out-of-range entry stops the
+        // server, as for `[badges]` (`specs/Configuration.md`
+        // § "`[vcs-activity-metrics]` Section").
+        if let Some(section) = &toml_config.vcs_activity_metrics {
+            let settings = section.validate().map_err(|error| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key: error.key,
+                message: error.message,
+            })?;
+            let settings =
+                config.vcs_activity_metrics.clone().unwrap_or_default().with_config(&settings);
+            settings.check_globs().map_err(|(key, message)| ConfigError::InvalidValue {
+                path: path.to_string(),
+                key,
+                message,
+            })?;
+            config.vcs_activity_metrics = Some(settings);
+        }
         crate::repository_fetcher::check_repository_fetcher_deployment(
             &config.repository_fetcher,
+            config.deployment_mode,
+        )
+        .map_err(|message| ConfigError::Invalid {
+            path: path.to_string(),
+            message,
+        })?;
+        crate::vcs_activity_consumer::check_vcs_activity_deployment(
+            config.vcs_activity_metrics.as_ref(),
             config.deployment_mode,
         )
         .map_err(|message| ConfigError::Invalid {
@@ -3938,6 +4246,51 @@ mod toml_tests {
             ServerConfig::default().load_toml_file(path.to_str().unwrap()).is_err(),
             "a misspelled key fails the load"
         );
+    }
+
+    /// LRC-AREQ7: `[llm-proxy] persist-usage` is off and
+    /// `usage-retention-days` is 30 by default; both are read from the
+    /// server's TOML file under exactly these names, and a retention of `0`
+    /// fails the load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_llm_proxy_usage_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let path_str = path.to_str().unwrap();
+        let defaults = ServerConfig::default();
+        assert!(!defaults.llm_proxy_persist_usage);
+        assert_eq!(defaults.llm_proxy_usage_retention_days.get(), 30);
+
+        std::fs::write(
+            &path,
+            "[llm-proxy]\npersist-usage = true\nusage-retention-days = 7\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(loaded.llm_proxy_usage_retention_days.get(), 7);
+
+        std::fs::write(&path, "[llm-proxy]\npersist-usage = true\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path_str).unwrap();
+        assert!(loaded.llm_proxy_persist_usage);
+        assert_eq!(
+            loaded.llm_proxy_usage_retention_days.get(),
+            30,
+            "unset retention keeps the default"
+        );
+
+        for refused in [
+            "[llm-proxy]\nusage-retention-days = 0\n",
+            "[llm-proxy]\npersist_usage = true\n",
+            "[llm-proxy]\npersist-usage = 1\n",
+        ] {
+            std::fs::write(&path, refused).unwrap();
+            assert!(
+                ServerConfig::default().load_toml_file(path_str).is_err(),
+                "refused: {refused}"
+            );
+        }
     }
 
     #[test]

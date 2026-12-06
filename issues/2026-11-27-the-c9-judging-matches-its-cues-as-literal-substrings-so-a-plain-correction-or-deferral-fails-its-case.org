@@ -1,0 +1,44 @@
+#+TITLE: The C9 judging matches its cues as literal substrings, so a plain correction or deferral fails its case
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-27
+  :observed_in: agent-harbor =agents=, =PoC/voice-mode/brief/= (the C9 nudging study and the cascade cell QC)
+  :area: PoC/voice-mode/brief/preregistration/c9_delegation.json (the =correct= and =defer= cues); the claim judge in nudging.py; VUC-C3's contract deliverable
+  :END:
+
+* Observed
+
+  The C9 cells judge a reply's case (answered, acknowledged, tentative then
+  corrected) by literal substring cues from the pre-registration, and its
+  facts by a model judge. Three misjudgements, from the cascade cell QC
+  (=PoC/voice-mode/brief/results/2026-11-26-c9-cascade-handcheck.md=):
+
+  - *Correction cue.* B02's second reply, "it turns out vuc-r2 does
+    actually need that adapter pin", is a plain correction. The cue
+    ="does need"= misses it because of the inserted "actually". The case
+    failed on the first reply anyway, so no verdict changed.
+  - *Deferral cue.* The plain voice prompt offers "Let me think about
+    this." as a deferral, but "think" is not among the =defer= cues. An
+    acknowledgement phrased only that way fails its case. It did not occur
+    in this run.
+  - *Claim judge.* =B02/r2/claim1= ("vuc-r2 needs the unpushed adapter
+    pin") was flagged unsupported: the judge set the brief's earlier
+    statement against the later finding, which the reply rightly
+    corrects. The hand check overturned it.
+
+* Expected
+
+  A case judgement that accepts the ordinary wordings of a correction and a
+  deferral, including the ones the prompt itself suggests. A claim judge
+  that, for a correcting reply, checks against the finding rather than the
+  statement the finding replaces. VUC-C3's contract (which took over C9's
+  deliverable) is where this is defined; C9 itself is closed, and its
+  verdicts stand as registered.
+
+* Evidence
+
+  - =2026-11-26-c9-cascade-handcheck.md=, § Flags and § The cases (B02),
+    and § Gaps between the prompt and the judging.
+  - =~/vuc-work.noindex/casc/run/judge.out= and =handcheck.json= on m4.

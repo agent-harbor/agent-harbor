@@ -23,17 +23,20 @@
 //! and the monitor exits — withdrawing its presence — when the session ends.
 //!
 //! [`test_real_claude_code_runs_the_bootstrapped_monitor`] replaces the fake
-//! harness with the **real** claude-code binary the dev shell pins, launched by
+//! harness with the **real** claude-code binary the dev shell pins (or the one
+//! `AH_TEST_CLAUDE` names, for a release not pinned yet), launched by
 //! the real Claude adapter exactly as `ah agent start` launches it (the pinned
-//! `--session-id`, the one exact `Bash(<command>)` allow rule), against the same
-//! MITM and a fake provider: Claude Code itself runs the synthesized `Monitor`
-//! call — deferred behind tool search, and declared — with no permission prompt,
-//! and a queued event reaches the model as a `<task-notification>`.
+//! `--session-id`, the one `Bash(<command>:*)` prefix allow rule), against the
+//! same MITM and a fake provider: Claude Code itself runs the synthesized
+//! `Monitor` call — deferred behind tool search, and declared — with no
+//! permission prompt, a queued event reaches the model as a
+//! `<task-notification>`, and when the session's end ends the watch, the
+//! proxy's re-arm with `--since` appended runs too.
 //!
 //! [`test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy`] runs
 //! the real `ah agent start --agent claude` binary, so it proves what the layers
 //! above take as given: that a launch resolves the bootstrap once and hands the
-//! **same** one to both ends — the agent (its `--session-id` and the one exact
+//! **same** one to both ends — the agent (its `--session-id` and the one prefix
 //! allow rule in its `--settings`) and the proxy in the session's path (the
 //! transparent-capture wrapper's `--monitor-bootstrap`, the managed proxy's
 //! `/prepare-session`) — and that an unverified agent or an unproxied session
@@ -723,6 +726,32 @@ fn pinned_claude_binary(version: &str) -> PathBuf {
     );
 }
 
+/// The claude-code binary under test and the version it reports.
+///
+/// `AH_TEST_CLAUDE`, when set, names a Claude Code release other than the dev
+/// shell's (the convention of the Manager feed stage's e2e tests): a release
+/// the capability record is being widened to before the pin moves to it. The
+/// binary must answer `--version`, and the version it reports is the one the
+/// record is asked about. Otherwise the binary is the dev shell's pinned one.
+fn claude_under_test() -> (PathBuf, String) {
+    let Some(path) = std::env::var_os("AH_TEST_CLAUDE") else {
+        let version = pinned_claude_version();
+        return (pinned_claude_binary(&version), version);
+    };
+    let claude = PathBuf::from(path);
+    let output = Command::new(&claude)
+        .arg("--version")
+        .reliable_output()
+        .unwrap_or_else(|error| panic!("AH_TEST_CLAUDE={}: {error}", claude.display()));
+    let reported = String::from_utf8_lossy(&output.stdout).into_owned();
+    let version = reported
+        .split_whitespace()
+        .next()
+        .unwrap_or_else(|| panic!("AH_TEST_CLAUDE={} reports no version", claude.display()))
+        .to_string();
+    (claude, version)
+}
+
 /// A daemon database under `ah_home`, migrated by the real schemas, with
 /// `session` recorded as running in [`ORG`].
 async fn daemon_database(ah_home: &std::path::Path, session: &str) -> (PathBuf, NotificationStore) {
@@ -1088,23 +1117,74 @@ async fn run_real_claude_code(
     } else {
         assert!(declared.contains(&"Monitor"), "{variant}: {declared:?}");
     }
-    let records = std::fs::read_to_string(&ledger).expect("the ledger");
+    // The ledger: the bootstrap and its fold, then exactly one re-arm and its
+    // fold. Ending the session ends the monitor, so the persistent watch's
+    // task completes; Claude Code reports that as a `<task-notification>`
+    // with status `completed`, and the turn it starts is answered with the
+    // re-arm (`specs/Agent-Notification-Channel.md` § "Keeping the monitor
+    // armed": a persistent watch whose task completed is re-armed). That turn
+    // always comes, because `--print` waits for its background tasks and
+    // delivers their notifications before it exits, and only one re-arm can
+    // be made, because `monitor-rearm-min-interval` (5 minutes) outlasts the
+    // run. The re-arm resumes with `--since <the last event the monitor
+    // delivered>` — the event queued above — which only the launch's prefix
+    // rule admits (FM2 Spec Changes record 16), and Claude Code runs it: no
+    // fold records a refused call.
+    let text = std::fs::read_to_string(&ledger).expect("the ledger");
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a ledger record is JSON"))
+        .collect();
+    let kinds: Vec<&str> = records.iter().filter_map(|record| record["kind"].as_str()).collect();
     assert_eq!(
-        records.lines().count(),
-        2,
-        "{variant}: the bootstrap and its fold are recorded: {records}"
+        kinds,
+        [
+            "monitor_bootstrap",
+            "monitor_bootstrap_folded",
+            "monitor_rearm",
+            "monitor_bootstrap_folded",
+        ],
+        "{variant}: the bootstrap and its fold, then exactly one re-arm and its fold: {text}"
     );
+    for record in &records {
+        if record["kind"] == "monitor_bootstrap_folded" {
+            assert_eq!(
+                record["harness_result_is_error"],
+                json!(false),
+                "{variant}: Claude Code ran the call {} with no denial: {text}",
+                record["tool_use_id"]
+            );
+        }
+        if record["kind"] == "monitor_rearm" {
+            assert_eq!(
+                record["trigger"], "end_of_watch_notice",
+                "{variant}: keyed on the completed watch's notice: {text}"
+            );
+            let since = record["since"].as_u64().expect("the re-arm names a position");
+            assert_eq!(
+                since, id,
+                "{variant}: resumed after the event the ended monitor delivered: {text}"
+            );
+            assert_eq!(
+                record["input"]["command"],
+                json!(format!("{} --since {since}", spec.command)),
+                "{variant}: the re-arm resumes the bound command after the delivered event"
+            );
+        }
+    }
 }
 
 /// Higher layer, with the **real** claude-code binary the dev shell pins,
 /// launched by the real Claude adapter exactly as `ah agent start` launches an
-/// armed session (`--session-id` pinned, one exact `Bash(<command>)` allow rule
-/// in the process's `--settings`, the default permission mode), against the real
-/// MITM and a fake provider. For tool search on — `Monitor` deferred, absent
-/// from `tools` — and off: Claude Code runs the synthesized `Monitor` call with
-/// no permission prompt; the real `ah agent monitor` it starts records the
-/// session's presence; a queued event reaches the model as a
-/// `<task-notification>`; the provider never sees the synthesized turn, and
+/// armed session (`--session-id` pinned, one `Bash(<command>:*)` prefix allow
+/// rule in the process's `--settings`, the default permission mode), against
+/// the real MITM and a fake provider. For tool search on — `Monitor` deferred,
+/// absent from `tools` — and off: Claude Code runs the synthesized `Monitor`
+/// call with no permission prompt, and the proxy's re-arm of the watch the
+/// session's end ended (the bound command with `--since` appended, which only
+/// the prefix rule admits) with none either; the real `ah agent monitor` it
+/// starts records the session's presence; a queued event reaches the model as
+/// a `<task-notification>`; the provider never sees the synthesized turn, and
 /// every request carries the pinned conversation id; ending the session ends
 /// the monitor and Claude Code.
 ///
@@ -1115,11 +1195,54 @@ async fn run_real_claude_code(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     let mut log = TestLog::new("real_claude_code_monitor_bootstrap");
-    let version = pinned_claude_version();
-    let claude = pinned_claude_binary(&version);
+    let (claude, version) = claude_under_test();
     log.record(format!("claude-code {version} at {}", claude.display()));
     for tool_search in [true, false] {
         run_real_claude_code(&claude, &version, tool_search, &mut log).await;
+    }
+}
+
+/// The launch's allow rule admits the bound command followed by further
+/// arguments (`specs/Agent-Notification-Channel.md` § "Launching the agent for
+/// it"), so the session and database the command binds must not be
+/// re-pointable by an argument appended after them: the real `ah agent
+/// monitor` refuses a second `--session` or `--database`, before it opens any
+/// database, rather than letting the later one win.
+#[test]
+fn an_appended_argument_cannot_re_point_the_bound_monitor() {
+    let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = dir.path().join("daemon.sqlite");
+    let bound = [
+        "agent".to_string(),
+        "monitor".to_string(),
+        format!("--session={SESSION}"),
+        format!("--database={}", database.display()),
+    ];
+    for appended in [
+        "--session=ses-someone-else".to_string(),
+        format!("--database={}", dir.path().join("other.sqlite").display()),
+    ] {
+        let output = Command::new(&ah)
+            .args(&bound)
+            .arg(&appended)
+            .env_remove("AH_HOME")
+            .env_remove("AH_DAEMON_DB_PATH")
+            .env_remove("AH_SESSION_ID")
+            .stdin(Stdio::null())
+            .reliable_output()
+            .expect("run ah agent monitor");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("cannot be used multiple times"),
+            "{appended}: refused as a repeated argument (status {}, stderr {stderr})",
+            output.status
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "{appended}: no event was streamed"
+        );
+        assert!(!database.exists(), "{appended}: no database was opened");
     }
 }
 
@@ -1131,7 +1254,7 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
 const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
 
 /// A claude-code version just below the record's verified range
-/// (2.1.140..=2.1.312), whose `Monitor` tool is not verified.
+/// (2.1.140..=2.1.332), whose `Monitor` tool is not verified.
 const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
 
 /// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes
@@ -1716,7 +1839,14 @@ async fn launch_with_ah_agent_start(
             .env("AH_SESSION_ID", LAUNCHED_SESSION);
     } else {
         command
-            .args(["agent", "start", "--agent", "claude", "--no-record"])
+            .args([
+                "agent",
+                "start",
+                "--no-sandbox",
+                "--agent",
+                "claude",
+                "--no-record",
+            ])
             .args((mode == LaunchMode::NonInteractive).then_some("--non-interactive"))
             .args(["--working-copy", "in-place", "--cwd"])
             .arg(&work)
@@ -1968,11 +2098,11 @@ fn assert_bootstrap_wired(run: &AgentStartRun) {
         ProxyPath::Unproxied => unreachable!("an unproxied launch has no bootstrap"),
     }
 
-    // ---- Claude is allowed exactly the command the proxy will have it run ----
+    // ---- Claude is allowed the command the proxy will have it run, by prefix ----
     assert_eq!(
         settings["permissions"],
         json!({"allow": [permission_allow_rule("Bash", &spec.command)]}),
-        "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+        "{variant}: Claude's process settings allow the bound command by prefix, and nothing else"
     );
     // The process settings carry one more entry, which is not the
     // bootstrap's: an interactive Claude Code in the verified range is
@@ -2192,9 +2322,10 @@ const ONE_SHOT_EXIT_BOUND: Duration = Duration::from_secs(60);
 /// and a managed proxy (`--llm-api-proxy-url`, the real server behind a
 /// recording front) — a verified claude-code version gets the bootstrap at both
 /// ends from one resolution: Claude is started under a fresh `--session-id`
-/// with a process `--settings` allowing exactly the bound `ah agent monitor`
-/// command, written into no settings file; the proxy is handed a spec pinning
-/// that same conversation, for the launched session, in the authenticated
+/// with a process `--settings` allowing the bound `ah agent monitor` command
+/// (with further arguments, by one prefix rule), written into no settings
+/// file; the proxy is handed a spec pinning that same conversation, for the
+/// launched session, in the authenticated
 /// organization; and the stand-in's first request through the proxy is answered
 /// with the synthesized `Monitor` call on that very command, never reaching the
 /// provider. An unverified version (2.1.139) gets none of it on either path —

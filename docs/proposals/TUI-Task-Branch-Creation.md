@@ -362,9 +362,9 @@ LocalTaskManager::launch_task(params)
     ↓
 ah agent workspace prepare --task-id <task_id>
     ↓
-WorkspacePrepareOutput (includes task_branch)
+ensure_task_branch() in the prepared workspace  ← NEW
     ↓
-AgentTasks::create_task_branch() in prepared workspace  ← NEW
+WorkspacePrepareOutput (includes task_branch)
     ↓
 Agent launched in exec_path on task_id branch
 ```
@@ -397,7 +397,8 @@ pub async fn ensure_task_branch(
 }
 ```
 
-3. **Call from workspace prepare or local_task_manager** after workspace is prepared
+3. **Call from workspace prepare** after the workspace is prepared. Workspace prepare is the
+   one place that creates the task branch; nothing after it creates the branch again
 
 4. **Update WorkspacePrepareOutput** to include task_branch field
 
@@ -405,7 +406,8 @@ pub async fn ensure_task_branch(
    - **Git Worktree**: Use task_id as worktree branch name
    - **CowOverlay (ZFS/Btrfs)**: Create git branch in the prepared clone/subvolume
    - **AgentHarborFS**: Create both AgentHarborFS branch (for isolation) and git branch (for task tracking)
-   - **InPlace**: Create git branch in original repo (with warning)
+   - **InPlace**: No task branch. Workspace prepare is not run, the agent works on the
+     checkout's current branch, and no `task_branch` is reported
 
 ### Files to Modify
 
@@ -419,11 +421,17 @@ pub async fn ensure_task_branch(
 
 ### Edge Cases
 
-1. **Branch already exists**: Check first, ask user or auto-resume
-2. **Dirty working directory**: Stash changes or fail with message
+1. **Branch already exists**: The launch resumes the task: it checks out the
+   existing branch without asking.
+2. **Dirty working directory**: The launch fails with a message naming the
+   uncommitted changes; nothing is stashed.
 3. **Remote branch exists**: Handle push conflicts gracefully
-4. **Worktree mode with task_id**: Coordinate with Git provider's existing worktree branch naming
-5. **InPlace mode**: Create branch but warn about lack of isolation
+4. **Branch checked out in another worktree**: The Git provider adds its
+   worktrees detached, so only an earlier task workspace can hold the branch.
+   The launch fails naming that worktree (git's own refusal, passed through)
+   and never attaches a second workspace to the branch; the earlier workspace
+   is removed, or the task resumed there, before relaunching.
+5. **InPlace mode**: No task branch is created, so the user's own checkout never changes branch
 
 ## Testing Strategy
 

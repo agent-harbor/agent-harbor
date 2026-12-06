@@ -79,9 +79,22 @@ on:
         type: boolean
         default: true
       republish_tag:
-        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories and the Homebrew tap staging of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
+        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories, the Homebrew tap staging and the signed Windows MSIs on channel 3 of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
         type: string
         default: ''
+      # The metacraft-github-actions revision the Windows jobs run
+      # setup-reprobuild and setup-dev-env from (the `.mga` checkout in each
+      # of them). Tag pushes have no inputs and use `dev`. To replay a failed
+      # run at the revision it used, dispatch with the SHA its log reports;
+      # see docs/contributors/how-to-run-all-test-suites-to-fix-issues.md,
+      # "Replaying a failed CI run at the same metacraft-github-actions
+      # revision". Pinned by tests/workflow_action_pins_contract.py.
+      mga-ref:
+        description: >-
+          metacraft-github-actions revision to run its actions from: dev, or
+          the 40-character commit a previous run reported, to replay it.
+        type: string
+        default: dev
 
 # Only one release pipeline should run at a time for a given tag.
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
@@ -1622,6 +1635,58 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: bash scripts/windows-signing-gate.sh
 
+      # The update feed ah-update-helper.exe is built with (BPP-M2u;
+      # specs/Packaging.md, "Windows Updates"): the published windows/ only
+      # for a release tag, by the signing gate's own condition, and this
+      # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
+      # to (job stage-windows-dry-run). Pinned by
+      # tests/windows_update_contract_test.py.
+      - name: Choose the Windows update feed
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+        run: bash scripts/windows-update-feed.sh --github-env
+
+      # metacraft-github-actions runs from a checkout at `mga-ref` (`dev`
+      # unless a dispatch names a commit), so a failed run can be replayed at
+      # the revision it used: operator decision (7), 2026-12-01, and the
+      # pattern of that repository's README, "Following `dev`, and replaying
+      # a run at the same revision" (its replay/example-workflow.yml is the
+      # canonical copy of these two steps). The checkout must come after this
+      # job's own checkout, which cleans the workspace, and before the first
+      # `./.mga/` action. The report step logs and summarises the commit
+      # `.mga` is at, which is the value to pass as `mga-ref` to replay this
+      # run. Both steps are anchored here and reused by `build-windows-arm64`
+      # (tests/workflow_action_pins_contract.py).
+      # BEGIN mga-ref
+      - &mga-checkout
+        name: Check out metacraft-github-actions at mga-ref
+        uses: actions/checkout@v5
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: ${{ inputs.mga-ref || 'dev' }}
+          path: .mga
+          persist-credentials: false
+
+      - &mga-report
+        name: Report the metacraft-github-actions revision
+        shell: bash
+        env:
+          MGA_REF: ${{ inputs.mga-ref || 'dev' }}
+        run: |
+          set -euo pipefail
+          sha="$(git -C .mga rev-parse HEAD)"
+          if [[ "$MGA_REF" =~ ^[0-9a-f]{40}$ && "$sha" != "$MGA_REF" ]]; then
+            echo "::error::.mga is at $sha, not the requested $MGA_REF"
+            exit 1
+          fi
+          echo "metacraft-github-actions: mga-ref '$MGA_REF' (SHA:$sha)"
+          echo "metacraft-github-actions \`$MGA_REF\` = \`$sha\`; replay with mga-ref=$sha" >>"$GITHUB_STEP_SUMMARY"
+          if exclude="$(git rev-parse --git-path info/exclude 2>/dev/null)"; then
+            mkdir -p "$(dirname "$exclude")"
+            grep -qxF /.mga/ "$exclude" 2>/dev/null || echo /.mga/ >>"$exclude"
+          fi
+      # END mga-ref
       # repro needs REPROBUILD_REPO_ROOT from its first step on, and the
       # reprobuild sibling is cloned beside this checkout, in the parent of
       # GITHUB_WORKSPACE. It cannot be spelled `${{ github.workspace }}/../reprobuild`
@@ -1630,9 +1695,9 @@ jobs:
       # v0.6.17 dry run (41732659870) in "Set up the Reprobuild dev
       # environment". The `runner` context that names the parent directory is
       # not available in a job `env:`, so export the absolute path here. The
-      # sibling does not exist yet (setup-dev-env clones it), so this joins
-      # the path instead of resolving it; the junction step below re-exports
-      # the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
+      # sibling does not exist yet (it is checked out below, at the pinned
+      # engine's commit), so this joins the path instead of resolving it; the
+      # junction step below re-exports the resolved path once it does. tests/workflow_reprobuild_paths_contract.py
       # keeps a `..` out of every REPROBUILD_* value.
       - name: Export the reprobuild sibling path
         shell: pwsh
@@ -1642,27 +1707,63 @@ jobs:
           Write-Host "REPROBUILD_REPO_ROOT=$reproRoot"
           "REPROBUILD_REPO_ROOT=$reproRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      # Pin the repro CLI release in BOTH places that install one. The pin
-      # below is for the standalone installer; `setup-dev-env` runs a nested
-      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
-      # "latest" and which the action documents as not deferring to a CLI
-      # already on PATH -- so a pin it is not given is installed and then
-      # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`, which also has the version window: every
-      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
-      # version the llm-agent catalog's fingerprints were computed at, and
-      # v0.2.10 is the newest of them.
+      # Both installers in this job install the organisation's Reprobuild pin,
+      # `pins/reprobuild.json` in metacraft-github-actions, read from the
+      # `.mga` checkout at `mga-ref`. Neither is given a version or a
+      # revision, and both run from that one checkout, so they read the same
+      # pin file and install the same engine: `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own that does not defer to a CLI already on
+      # PATH. For why the job must not mix two engines, see the note on the
+      # same pair in ci.yml's `test-rust-windows`. This step runs first only
+      # so that the reprobuild sibling can be checked out at the engine's
+      # commit before `setup-dev-env` compiles `repro.nim`.
       - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        id: pinned-repro
+        uses: ./.mga/setup-reprobuild
         with:
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # `repro.nim` and the build below compile against the libs of the
+      # reprobuild sibling (`../reprobuild`, REPROBUILD_REPO_ROOT and
+      # REPROBUILD_SOURCE_ROOT). Those libs must be the commit the installed
+      # engine was built from, because an interface fingerprint is hashed at
+      # the engine's EnvelopeVersion. So the sibling is not declared in
+      # `.github/sibling-repos` with a revision of its own; it is checked out
+      # here at the commit the installer reports for the pin.
+      - name: Check out the reprobuild sibling at the pinned commit
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
+          REPRO_ORIGIN: ${{ steps.pinned-repro.outputs.origin }}
+        run: |
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-reprobuild installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this workflow passes no version or revision."
+            exit 1
+          }
+          if ($env:REPRO_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::setup-reprobuild reported no full commit for the pinned engine ('$($env:REPRO_COMMIT)')."
+            exit 1
+          }
+          $dir = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'reprobuild'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+            git init --quiet $dir
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git -C $dir fetch --quiet --depth 1 https://github.com/metacraft-labs/reprobuild.git $env:REPRO_COMMIT
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Cannot fetch reprobuild $($env:REPRO_COMMIT) into $dir."; exit 1 }
+          git -C $dir -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $head = (git -C $dir rev-parse HEAD).Trim()
+          if ($head -ne $env:REPRO_COMMIT) {
+            Write-Host "::error::The reprobuild sibling is at $head, not the pinned $($env:REPRO_COMMIT)."
+            exit 1
+          }
+          Write-Host "reprobuild sibling: $dir at $head"
+
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -1780,6 +1881,19 @@ jobs:
             --app "electron-app/release/${VERSION}/win-unpacked" \
             --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
 
+      # The built helper reads the feed this job chose (BPP-M2u row (h)).
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this job's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
+
       # Prove the freshly built ah.exe (the binary the Windows Electron app spawns
       # as `ah webui`) actually serves the embedded WebUI rather than the "WebUI
       # not available" fallback. `build-electron-windows-x64` builds the CSR
@@ -1892,27 +2006,79 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
         run: bash scripts/windows-signing-gate.sh
 
-      # Pin the repro CLI release in BOTH places that install one. The pin
-      # below is for the standalone installer; `setup-dev-env` runs a nested
-      # `setup-reprobuild` of its own, whose `repro-version` input defaults to
-      # "latest" and which the action documents as not deferring to a CLI
-      # already on PATH -- so a pin it is not given is installed and then
-      # overwritten. For what that cost, see the long note on the same pair in
-      # ci.yml's `test-rust-windows`, which also has the version window: every
-      # release from v0.2.3 to v0.2.10 carries `EnvelopeVersion = 20`, the
-      # version the llm-agent catalog's fingerprints were computed at, and
-      # v0.2.10 is the newest of them.
+      # The update feed ah-update-helper.exe is built with (BPP-M2u;
+      # specs/Packaging.md, "Windows Updates"): the published windows/ only
+      # for a release tag, by the signing gate's own condition, and this
+      # run's _staging/<run id>/windows/ otherwise, which a dry run uploads
+      # to (job stage-windows-dry-run). Pinned by
+      # tests/windows_update_contract_test.py.
+      - name: Choose the Windows update feed
+        shell: bash
+        env:
+          AH_RELEASE_TAG_RUN: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run && inputs.republish_tag == '' }}
+        run: bash scripts/windows-update-feed.sh --github-env
+
+      # metacraft-github-actions at `mga-ref`; see `build-windows-x64`.
+      - *mga-checkout
+      - *mga-report
+
+      # Both installers in this job install the organisation's Reprobuild pin,
+      # `pins/reprobuild.json` in metacraft-github-actions, read from the
+      # `.mga` checkout at `mga-ref`. Neither is given a version or a
+      # revision, and both run from that one checkout, so they read the same
+      # pin file and install the same engine: `setup-dev-env` runs a nested
+      # `setup-reprobuild` of its own that does not defer to a CLI already on
+      # PATH. For why the job must not mix two engines, see the note on the
+      # same pair in ci.yml's `test-rust-windows`. This step runs first only
+      # so that the reprobuild sibling can be checked out at the engine's
+      # commit before `setup-dev-env` compiles `repro.nim`.
       - name: Install the pinned repro CLI
-        uses: metacraft-labs/metacraft-github-actions/setup-reprobuild@32f11f839677dc3052b7c47c19896fb74173c322
+        id: pinned-repro
+        uses: ./.mga/setup-reprobuild
         with:
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # `repro.nim` and the build below compile against the libs of the
+      # reprobuild sibling (`../reprobuild`, REPROBUILD_REPO_ROOT and
+      # REPROBUILD_SOURCE_ROOT). Those libs must be the commit the installed
+      # engine was built from, because an interface fingerprint is hashed at
+      # the engine's EnvelopeVersion. So the sibling is not declared in
+      # `.github/sibling-repos` with a revision of its own; it is checked out
+      # here at the commit the installer reports for the pin.
+      - name: Check out the reprobuild sibling at the pinned commit
+        shell: pwsh
+        env:
+          REPRO_COMMIT: ${{ steps.pinned-repro.outputs.commit }}
+          REPRO_ORIGIN: ${{ steps.pinned-repro.outputs.origin }}
+        run: |
+          if ($env:REPRO_ORIGIN -ne 'pin') {
+            Write-Host "::error::setup-reprobuild installed an override ('$($env:REPRO_ORIGIN)'), not the Reprobuild pin; this workflow passes no version or revision."
+            exit 1
+          }
+          if ($env:REPRO_COMMIT -notmatch '^[0-9a-f]{40}$') {
+            Write-Host "::error::setup-reprobuild reported no full commit for the pinned engine ('$($env:REPRO_COMMIT)')."
+            exit 1
+          }
+          $dir = Join-Path (Split-Path -Parent $env:GITHUB_WORKSPACE) 'reprobuild'
+          if (-not (Test-Path -LiteralPath (Join-Path $dir '.git'))) {
+            git init --quiet $dir
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          git -C $dir fetch --quiet --depth 1 https://github.com/metacraft-labs/reprobuild.git $env:REPRO_COMMIT
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Cannot fetch reprobuild $($env:REPRO_COMMIT) into $dir."; exit 1 }
+          git -C $dir -c advice.detachedHead=false checkout --quiet --force --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $head = (git -C $dir rev-parse HEAD).Trim()
+          if ($head -ne $env:REPRO_COMMIT) {
+            Write-Host "::error::The reprobuild sibling is at $head, not the pinned $($env:REPRO_COMMIT)."
+            exit 1
+          }
+          Write-Host "reprobuild sibling: $dir at $head"
+
       - name: Set up the Reprobuild dev environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@ee79cca5405fdbb689c5f03343b4425fe0fc0bef # dev, 2026-11-24 (metacraft-github-actions#137)
+        uses: ./.mga/setup-dev-env
         with:
           env-flavor: reprobuild
-          repro-version: v0.2.10
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Ensure sibling repos are junctioned to parent directory
@@ -2035,6 +2201,19 @@ jobs:
           dev-exec python3 -I scripts/check-electron-app-stamp.py \
             --app "electron-app/release/${VERSION}/win-arm64-unpacked" \
             --ref "${GITHUB_REF}" --revision "${GITHUB_SHA}" --dry-run-version "${VERSION}"
+
+      # The built helper reads the feed this job chose (BPP-M2u row (h)).
+      - name: Check the updater's helper reports the update feed
+        shell: bash
+        run: |
+          VERSION="$(dev-exec python3 -c "import json; print(json.load(open('electron-app/package.json'))['version'])")"
+          helper="electron-app/release/${VERSION}/win-arm64-unpacked/resources/cli/ah-update-helper.exe"
+          got="$("${helper}" check --print-feed | tr -d '\r')"
+          if [[ "${got}" != "${AH_WINDOWS_UPDATE_FEED}" ]]; then
+            echo "::error::${helper} check --print-feed printed '${got}', not this job's feed '${AH_WINDOWS_UPDATE_FEED}'"
+            exit 1
+          fi
+          echo "ah-update-helper.exe check --print-feed: ${got}"
 
       # Prove the freshly built ah.exe serves the embedded WebUI.
       - name: Verify Windows ah.exe serves the embedded WebUI
@@ -2584,13 +2763,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # Wrangler comes from the flake's pinned nixpkgs, as PowerShell does in
+      # the bundle step. Cloudflare's Wrangler action ran `yarn` (the repository
+      # has a yarn.lock), which this job, with no dev shell since IS-M2, does
+      # not have: release run 47553558733 (v0.6.18) failed here with
+      # "Unable to locate executable file: yarn".
       - name: Deploy install script to Cloudflare Pages (install.agent-harbor.com)
         if: ${{ !inputs.dry_run }}
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy dist --project-name=agent-harbor-install --branch=main --commit-hash=${{ github.sha }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: >-
+          nix shell --inputs-from . nixpkgs#wrangler -c wrangler pages deploy dist --project-name=agent-harbor-install --branch=main
+          --commit-hash=${{ github.sha }}
 
       - name: Purge Cloudflare cache for install.agent-harbor.com
         if: ${{ !inputs.dry_run && vars.CLOUDFLARE_ZONE_ID != '' }}
@@ -2886,11 +3071,26 @@ jobs:
 
       # Channel 3 for Windows (WQ1 (A), IS-M11): the signed x64 MSI, its
       # SHA256SUMS computed here from that file, and windows/latest/SHA256SUMS
-      # last, which is what the Windows install script reads. Only signed and
+      # last, which is what the Windows install script and the Windows updater
+      # read, never moved to an older version and never rewriting a versioned
+      # file (BPP-M2u; the script's publication rule). Only signed and
       # verified MSIs are published there (build-windows-x64 output `signed`).
       # arm64 is not uploaded (no --include-arm64) until the arm64 job, the
       # only one that builds the arm64 installers and their aarch64 binaries,
       # completes on the Windows-ARM pool (issue 2026-11-12).
+      # The publish job checks the signatures again before it hashes and
+      # uploads the files (specs/Packaging.md, "Code Signing"): the chain to
+      # Azure Artifact Signing's root, the publisher's O= and the timestamp,
+      # with osslsigncode, so what channel 3 serves is what the build job
+      # verified on Windows.
+      - name: Check the Windows MSIs' signatures again
+        if: needs.build-windows-x64.outputs.signed == 'true'
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/verify-windows-msi-authenticode.sh \
+            --ca-file scripts/windows-signing/microsoft-identity-verification-root-2020.pem \
+            dist-windows-x64/*.msi
+
       - name: Upload signed Windows MSIs to Cloudflare R2
         if: needs.build-windows-x64.outputs.signed == 'true'
         env:
@@ -2907,6 +3107,154 @@ jobs:
         if: needs.build-windows-x64.outputs.signed != 'true'
         run: |
           echo "::warning::The Windows installers of ${GITHUB_REF_NAME} are not signed, so they are not published on downloads.agent-harbor.com/windows/ and the Windows install script cannot install this release. See docs/contributors/how-to-add-windows-signing-secrets.md."
+
+  # --------------------------------------------------------------------------
+  # Windows MSIs on channel 3, republished (BPP-M2u row (h))
+  #
+  # `republish_tag` re-uploads the tag's MSIs from its GitHub release through
+  # scripts/upload-windows-cloudflare.sh, so the publication rule applies: the
+  # versioned files are restored only if absent or identical, and
+  # windows/latest/SHA256SUMS never moves back to an older release. The files
+  # are first checked with osslsigncode, as the publish job does. A release
+  # that was never signed (no certificate existed) has nothing to republish:
+  # nothing unsigned is published on channel 3, so the job says so and stops.
+  # --------------------------------------------------------------------------
+  republish-windows:
+    name: Republish the Windows MSIs on channel 3
+    if: ${{ !inputs.dry_run && inputs.republish_tag != '' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      # Inputs reach scripts through `env:` only (see build-and-upload-repos).
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::republish_tag must look like v1.2.3"
+            exit 1
+          fi
+          echo "version=${REPUBLISH_TAG#v}" >>"${GITHUB_OUTPUT}"
+
+      - uses: actions/checkout@v5
+
+      # GitHub stores "Agent Harbor <ver>.msi" as "Agent.Harbor.<ver>.msi";
+      # the upload script reads electron-builder's name.
+      - name: Download the release's Windows x64 MSI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-windows-x64
+          gh release download "${REPUBLISH_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist-windows-x64 \
+            --pattern "Agent?Harbor?${RELEASE_VERSION}.msi"
+          found=(dist-windows-x64/*.msi)
+          if [[ ${#found[@]} -ne 1 || ! -f "${found[0]}" ]]; then
+            echo "::error::${REPUBLISH_TAG} has no single Windows x64 MSI: ${found[*]}"
+            exit 1
+          fi
+          if [[ "${found[0]}" != "dist-windows-x64/Agent Harbor ${RELEASE_VERSION}.msi" ]]; then
+            mv -- "${found[0]}" "dist-windows-x64/Agent Harbor ${RELEASE_VERSION}.msi"
+          fi
+
+      - name: Check the Windows MSIs' signatures again
+        id: signature
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set +e
+          nix develop --accept-flake-config -c \
+            ./scripts/verify-windows-msi-authenticode.sh --if-signed \
+            --ca-file scripts/windows-signing/microsoft-identity-verification-root-2020.pem \
+            dist-windows-x64/*.msi
+          rc=$?
+          if [[ $rc -eq 3 ]]; then
+            echo "::warning::The Windows MSI of ${REPUBLISH_TAG} is not signed, so nothing is republished on downloads.agent-harbor.com/windows/."
+            echo "signed=false" >>"${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          echo "signed=true" >>"${GITHUB_OUTPUT}"
+          exit "$rc"
+
+      - name: Upload the signed Windows MSIs to Cloudflare R2
+        if: steps.signature.outputs.signed == 'true'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-windows-cloudflare.sh \
+            --version "${REPUBLISH_TAG#v}" \
+            --artifact-dir dist-windows-x64
+
+  # --------------------------------------------------------------------------
+  # The Windows publish half, against staging (BPP-M2u rows (h) and (i))
+  #
+  # A dry run uploads its (unsigned) x64 MSI and SHA256SUMS with the release's
+  # own script, under _staging/<run id>/windows/, the feed this run's
+  # ah-update-helper.exe was built with (scripts/windows-update-feed.sh),
+  # and then runs the channel probe's Windows checks against it. It never
+  # writes windows/: the script refuses a run id that could name another
+  # directory. Uploads under _staging/ expire after 14 days (UPD7, an R2
+  # lifecycle rule set in infra; pending, so they accumulate until it lands).
+  # --------------------------------------------------------------------------
+  stage-windows-dry-run:
+    name: Stage the Windows MSI for the dry run and probe it
+    needs: build-windows-x64
+    if: ${{ always() && inputs.dry_run && needs.build-windows-x64.result == 'success' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download Windows x64 installers
+        uses: actions/download-artifact@v4
+        with:
+          name: electron-windows-x64
+          path: dist-windows-x64/
+
+      - name: Read the version the job built
+        id: version
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          msis=(dist-windows-x64/Agent\ Harbor\ [0-9]*.msi)
+          if [[ ${#msis[@]} -ne 1 ]]; then
+            echo "::error::expected one x64 MSI in the artifact, found: ${msis[*]:-none}"
+            exit 1
+          fi
+          version="${msis[0]#dist-windows-x64/Agent Harbor }"
+          echo "version=${version%.msi}" >>"${GITHUB_OUTPUT}"
+
+      - name: Upload the MSI to _staging/<run id>/windows/
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/upload-windows-cloudflare.sh \
+            --version "${RELEASE_VERSION}" \
+            --artifact-dir dist-windows-x64 \
+            --staging-run-id "${GITHUB_RUN_ID}"
+
+      - name: Probe the staged Windows feed
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          nix develop --accept-flake-config -c \
+            ./scripts/check-public-channels.sh --prefix "_staging/${GITHUB_RUN_ID}" "${RELEASE_VERSION}"
 
   # --------------------------------------------------------------------------
   # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
@@ -2974,6 +3322,7 @@ jobs:
         stage-homebrew-tap-release-assets,
         generate-install-script,
         nixpkgs-package-bump,
+        republish-windows,
       ]
     if: >-
       ${{ !cancelled() && !inputs.dry_run

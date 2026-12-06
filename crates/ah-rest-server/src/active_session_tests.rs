@@ -78,6 +78,7 @@ pub(crate) fn session(id: &str, status: SessionStatus) -> Session {
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
             events: format!("/api/v1/sessions/{id}/events"),

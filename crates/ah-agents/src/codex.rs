@@ -1565,7 +1565,7 @@ impl CodexAgent {
         // Escape a value for use inside a TOML basic string (`"..."`).
         // Backslashes and double-quotes must be escaped or the parser interprets
         // `\a`, `\d`, `\t`, ... as escape sequences and rejects the config with
-        // `missing escaped value`. Mirrors the helper in `extras_translate.rs`.
+        // `missing escaped value`. Mirrors the helper in `extensions_translate.rs`.
         fn toml_escape_basic(value: &str) -> String {
             value.replace('\\', "\\\\").replace('"', "\\\"")
         }
@@ -1601,7 +1601,7 @@ impl CodexAgent {
                     // Values are written as TOML basic strings (`"..."`), so every
                     // backslash and double-quote must be escaped. On Windows this is
                     // load-bearing: an unescaped path like
-                    // `D:\ah\dev\agent-harbor\target\debug\extras_fixture_mcp.exe`
+                    // `D:\ah\dev\agent-harbor\target\debug\extensions_fixture_mcp.exe`
                     // trips TOML's escape parser at `\a` / `\d` / `\t`, and Codex
                     // refuses to load the config with
                     // `missing escaped value, expected 'b', 'e', 'f', 'n', 'r', '\\', '"', ...`.
@@ -2327,6 +2327,9 @@ impl AgentExecutor for CodexAgent {
 
         // The operator's arguments after `--`, verbatim. They must precede the
         // prompt (or the `-` that reads it from stdin) and its optional `--`.
+        // Shared Agent Configuration's launch arguments (`crate::agent_config`:
+        // session settings such as the reasoning effort), before the operator's own.
+        cmd.args(&config.agent_config_args);
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let mut prompt_file = None;
@@ -2395,6 +2398,11 @@ impl AgentExecutor for CodexAgent {
     }
 
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        // Department SaaS Connectors M7f, as in the trait's default `exec`.
+        crate::request_capture::refuse_unwrapped_exec_with_department_shield_patterns(
+            crate::request_capture::process_env,
+        )
+        .map_err(AgentError::ConfigurationError)?;
         let supervise_completion = should_supervise_codex_exec_completion(&config);
         let fallback_home = config.home_dir.clone();
         let mut cmd = self.prepare_launch(config).await?;
@@ -3589,6 +3597,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -3656,6 +3665,7 @@ mod tests {
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,
@@ -5493,6 +5503,7 @@ exit 17
             turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            agent_config_args: Vec::new(),
             resumed_session_file: None,
             credential_helpers_disabled: false,
             allowed_tools: None,

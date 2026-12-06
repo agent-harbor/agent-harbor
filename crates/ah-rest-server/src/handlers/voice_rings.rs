@@ -1,0 +1,593 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The ring routes (`specs/REST-Service/API.md` § Voice Input, TTS, and
+//! Calls; the store is [`crate::voice_rings`]):
+//!
+//! - `POST /api/v1/manager/call-requests`: publish a call request; it rings.
+//! - `POST /api/v1/manager/call-requests/{requestId}/accept` and `/decline`.
+//! - `POST /api/v1/manager/urgent-calls`: place an urgent call; it rings.
+//! - `POST /api/v1/manager/urgent-calls/{callId}/respond`.
+//! - `GET /api/v1/voice/rings` and `GET /api/v1/voice/rings/events`.
+//!
+//! Every response names the surface that gives it, and only the first
+//! response to a ringing ring wins; a later one gets `409` with the outcome
+//! and the surface that gave it, so a WebUI tab can say "Answered on
+//! <surface>" (WCALL-AREQ2).
+//!
+//! Not here yet: the urgent-call policy (the reason check against the budget,
+//! the cooldown and the proposal path, VUC-C6), delivery beyond the ring
+//! stream (VUC-C7), and the call engine that the answer opens (VCP-M1b). An
+//! urgent call's reason is checked against the closed list only.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use ah_local_db::TenantContext;
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+};
+use chrono::{DateTime, Utc};
+use futures::StreamExt as _;
+use futures::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::state::AppState;
+use crate::voice_engine::EngineBrief;
+use crate::voice_rings::{
+    CallOrigin, Ring, RingDraft, RingEvent, RingKind, RingOutcome, RingRefusal, RingResponse,
+    RingStartRefusal, Surface,
+};
+
+/// How often the ring stream says it is alive between frames.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
+/// The reasons an urgent call may name (`specs/Voice-Channel.md` § What
+/// counts as urgent).
+const URGENT_REASONS: [&str; 7] = [
+    "irreversible_soon",
+    "security_or_secret",
+    "production_impact",
+    "spend_running",
+    "fleet_blocked",
+    "deadline_at_risk",
+    "asked_to_be_called",
+];
+
+/// The longest title, situation, Why now or question a ring carries, in
+/// characters. A ring is read at a glance.
+const MAX_LINE: usize = 2_000;
+/// The longest brief, in bytes.
+const MAX_BRIEF: usize = 256 * 1024;
+
+fn tenant_key(tenant: &TenantContext) -> String {
+    tenant.org_id().to_string()
+}
+
+/// A request this module refuses: its status and why. Kept small (the
+/// helpers return it in their `Err`, where a whole `Response` would be large)
+/// and turned into the JSON response only at the handler's boundary.
+#[derive(Debug)]
+struct Refusal {
+    status: StatusCode,
+    message: String,
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+fn unprocessable(message: impl Into<String>) -> Refusal {
+    Refusal {
+        status: StatusCode::UNPROCESSABLE_ENTITY,
+        message: message.into(),
+    }
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "no such ring" })),
+    )
+        .into_response()
+}
+
+/// Non-empty after trimming and no longer than [`MAX_LINE`].
+fn required_line(field: &str, value: Option<String>) -> Result<String, Refusal> {
+    let value = value.map(|value| value.trim().to_string()).unwrap_or_default();
+    if value.is_empty() {
+        return Err(unprocessable(format!("`{field}` is required")));
+    }
+    if value.chars().count() > MAX_LINE {
+        return Err(unprocessable(format!(
+            "`{field}` is longer than {MAX_LINE} characters"
+        )));
+    }
+    Ok(value)
+}
+
+fn optional_line(field: &str, value: Option<String>) -> Result<Option<String>, Refusal> {
+    match value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty()) {
+        None => Ok(None),
+        Some(value) if value.chars().count() > MAX_LINE => Err(unprocessable(format!(
+            "`{field}` is longer than {MAX_LINE} characters"
+        ))),
+        Some(value) => Ok(Some(value)),
+    }
+}
+
+fn first_question(questions: &[String]) -> Result<Option<String>, Refusal> {
+    optional_line(
+        "questions",
+        questions.iter().find(|question| !question.trim().is_empty()).cloned(),
+    )
+}
+
+fn brief(value: Option<String>) -> Result<Option<String>, Refusal> {
+    match value {
+        Some(brief) if brief.len() > MAX_BRIEF => Err(unprocessable(format!(
+            "`brief` is longer than {MAX_BRIEF} bytes"
+        ))),
+        other => Ok(other),
+    }
+}
+
+/// `origin` as a create body names it (API.md): `{ "conversation": "<id>" }`
+/// or `{ "session": "<id>" }`. Both fields are optional here so that every
+/// malformed origin (neither, both, an unknown field) reaches
+/// [`origin_checked`] and is refused there with the same `422`, rather than
+/// as a JSON rejection whose status depends on how serde classifies it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OriginBody {
+    #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// The origin a call names (API.md `origin`), exactly one of its two fields,
+/// its id trimmed: an origin conversation must be one of the caller's, since
+/// its confirmed verdict is posted there. A session origin is taken as named.
+fn origin_checked(
+    state: &AppState,
+    tenant: &TenantContext,
+    origin: Option<OriginBody>,
+) -> Result<Option<CallOrigin>, Refusal> {
+    let Some(origin) = origin else {
+        return Ok(None);
+    };
+    let origin = match (origin.conversation, origin.session) {
+        (Some(id), None) => CallOrigin::Conversation(id),
+        (None, Some(id)) => CallOrigin::Session(id),
+        _ => {
+            return Err(unprocessable(
+                "`origin` names exactly one of `conversation` or `session`",
+            ));
+        }
+    };
+    match origin {
+        CallOrigin::Conversation(id) => {
+            let id = required_line("origin.conversation", Some(id))?;
+            if !state.config.manager_conversations.exists(Some(&tenant_key(tenant)), &id) {
+                return Err(unprocessable(format!("no conversation `{id}`")));
+            }
+            Ok(Some(CallOrigin::Conversation(id)))
+        }
+        CallOrigin::Session(id) => Ok(Some(CallOrigin::Session(required_line(
+            "origin.session",
+            Some(id),
+        )?))),
+    }
+}
+
+fn surface_checked(surface: Surface) -> Result<Surface, Refusal> {
+    let id = required_line("surface.id", Some(surface.id))?;
+    let label = required_line("surface.label", Some(surface.label))?;
+    Ok(Surface { id, label })
+}
+
+/// Starts the ring, and asks the call engine to prepare it (VCP-M1b).
+fn start(
+    state: &AppState,
+    tenant: &TenantContext,
+    draft: RingDraft,
+    questions: Vec<String>,
+    talker: TalkerBrief,
+) -> Result<Ring, Refusal> {
+    let brief = EngineBrief {
+        brief: draft.brief.clone(),
+        summary: talker.summary,
+        identifiers: talker.identifiers,
+        questions: questions
+            .into_iter()
+            .map(|question| question.trim().to_string())
+            .filter(|question| !question.is_empty())
+            .collect(),
+    };
+    let tenant = tenant_key(tenant);
+    let ring =
+        state
+            .voice_rings
+            .rings
+            .start(&tenant, draft)
+            .map_err(|RingStartRefusal::TooMany| Refusal {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                message: "too many calls are ringing".into(),
+            })?;
+    state.voice_rings.engine.prepare(&tenant, &ring, brief);
+    Ok(ring)
+}
+
+/// The talker's part of a brief: its summary and the identifiers that are
+/// the call's STT prompt.
+struct TalkerBrief {
+    summary: Option<String>,
+    identifiers: Vec<String>,
+}
+
+/// The longest identifiers list a ring carries.
+const MAX_IDENTIFIERS: usize = 200;
+
+fn talker_brief(summary: Option<String>, identifiers: Vec<String>) -> Result<TalkerBrief, Refusal> {
+    let summary = match summary
+        .map(|summary| summary.trim().to_string())
+        .filter(|summary| !summary.is_empty())
+    {
+        Some(summary) if summary.len() > MAX_BRIEF => {
+            return Err(unprocessable(format!(
+                "`summary` is longer than {MAX_BRIEF} bytes"
+            )));
+        }
+        other => other,
+    };
+    if identifiers.len() > MAX_IDENTIFIERS {
+        return Err(unprocessable(format!(
+            "at most {MAX_IDENTIFIERS} `identifiers`"
+        )));
+    }
+    let mut kept = Vec::with_capacity(identifiers.len());
+    for identifier in identifiers {
+        let identifier = identifier.trim().to_string();
+        if identifier.chars().count() > MAX_LINE {
+            return Err(unprocessable(format!(
+                "an identifier is longer than {MAX_LINE} characters"
+            )));
+        }
+        if !identifier.is_empty() {
+            kept.push(identifier);
+        }
+    }
+    Ok(TalkerBrief {
+        summary,
+        identifiers: kept,
+    })
+}
+
+/// The body of `POST /api/v1/manager/call-requests`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallRequestCreate {
+    /// The talker's summary of the brief (proposed in call-surfaces question 3).
+    pub summary: Option<String>,
+    /// The brief's identifiers: the call's STT prompt (proposed in call-surfaces question 3).
+    #[serde(default)]
+    pub identifiers: Vec<String>,
+    pub title: Option<String>,
+    pub situation: Option<String>,
+    pub who_asks: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
+}
+
+/// `POST /api/v1/manager/call-requests`: a call request, which rings.
+pub async fn create_call_request(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Json(body): Json<CallRequestCreate>,
+) -> Response {
+    let questions = body.questions.clone();
+    let talker = match talker_brief(body.summary.clone(), body.identifiers.clone()) {
+        Ok(talker) => talker,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let draft = (|| {
+        Ok::<_, Refusal>(RingDraft {
+            origin,
+            kind: RingKind::CallRequest,
+            title: required_line("title", body.title)?,
+            situation: required_line("situation", body.situation)?,
+            who_asks: optional_line("whoAsks", body.who_asks)?,
+            reason: None,
+            urgency: None,
+            why_now: None,
+            first_question: first_question(&body.questions)?,
+            brief: brief(body.brief)?,
+        })
+    })();
+    match draft.and_then(|draft| start(&state, &tenant, draft, questions, talker)) {
+        Ok(ring) => (
+            StatusCode::CREATED,
+            Json(json!({ "requestId": ring.ring_id })),
+        )
+            .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// The body of `POST /api/v1/manager/urgent-calls`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrgentCallCreate {
+    /// The talker's summary of the brief (proposed in call-surfaces question 3).
+    pub summary: Option<String>,
+    /// The brief's identifiers: the call's STT prompt (proposed in call-surfaces question 3).
+    #[serde(default)]
+    pub identifiers: Vec<String>,
+    pub title: Option<String>,
+    pub reason: Option<String>,
+    pub urgency: Option<String>,
+    pub why_now: Option<String>,
+    pub situation: Option<String>,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    pub brief: Option<String>,
+    /// The conversation or session that raises it (approved 2026-12-05 by ZK).
+    #[serde(default)]
+    pub origin: Option<OriginBody>,
+}
+
+/// `POST /api/v1/manager/urgent-calls`: an urgent call, which rings.
+pub async fn create_urgent_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Json(body): Json<UrgentCallCreate>,
+) -> Response {
+    let questions = body.questions.clone();
+    let talker = match talker_brief(body.summary.clone(), body.identifiers.clone()) {
+        Ok(talker) => talker,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let origin = match origin_checked(&state, &tenant, body.origin.clone()) {
+        Ok(origin) => origin,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let draft = (|| {
+        let reason = required_line("reason", body.reason)?;
+        if !URGENT_REASONS.contains(&reason.as_str()) {
+            return Err(unprocessable(format!(
+                "`reason` must be one of {}",
+                URGENT_REASONS.join(", ")
+            )));
+        }
+        let urgency = required_line("urgency", body.urgency)?.to_ascii_lowercase();
+        if urgency != "high" && urgency != "critical" {
+            return Err(unprocessable("`urgency` must be `high` or `critical`"));
+        }
+        Ok::<_, Refusal>(RingDraft {
+            origin,
+            kind: RingKind::UrgentCall,
+            title: required_line("title", body.title)?,
+            situation: required_line("situation", body.situation)?,
+            who_asks: None,
+            reason: Some(reason),
+            urgency: Some(urgency),
+            why_now: Some(required_line("whyNow", body.why_now)?),
+            first_question: first_question(&body.questions)?,
+            brief: brief(body.brief)?,
+        })
+    })();
+    match draft.and_then(|draft| start(&state, &tenant, draft, questions, talker)) {
+        Ok(ring) => (StatusCode::CREATED, Json(json!({ "callId": ring.ring_id }))).into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// What a winning response returns.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RespondWon {
+    outcome: RingOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_id: Option<String>,
+}
+
+async fn respond(
+    state: &AppState,
+    tenant: &TenantContext,
+    ring_id: &str,
+    kind: RingKind,
+    response: RingResponse,
+    surface: Surface,
+) -> Response {
+    let surface = match surface_checked(surface) {
+        Ok(surface) => surface,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let tenant = tenant_key(tenant);
+    match state.voice_rings.rings.respond(&tenant, ring_id, kind, response, surface) {
+        Ok(won) => {
+            if won.call_id.is_some() {
+                state.voice_rings.engine.bind_answered(&tenant, ring_id).await;
+            }
+            (
+                StatusCode::OK,
+                Json(RespondWon {
+                    outcome: won.outcome,
+                    call_id: won.call_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(RingRefusal::NotFound) => not_found(),
+        Err(RingRefusal::NotOffered) => {
+            unprocessable("a call request offers accept, decline and later, not text_me")
+                .into_response()
+        }
+        Err(RingRefusal::Ended { outcome, by }) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "outcome": outcome, "by": by })),
+        )
+            .into_response(),
+    }
+}
+
+/// The body of `accept`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallRequestAccept {
+    pub surface: Surface,
+}
+
+/// `POST /api/v1/manager/call-requests/{requestId}/accept`.
+pub async fn accept_call_request(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(body): Json<CallRequestAccept>,
+) -> Response {
+    respond(
+        &state,
+        &tenant,
+        &request_id,
+        RingKind::CallRequest,
+        RingResponse::Answer,
+        body.surface,
+    )
+    .await
+}
+
+/// "Later" on a call request: until when.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Later {
+    pub until: DateTime<Utc>,
+}
+
+/// The body of `decline`: with `later`, the request is deferred.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallRequestDecline {
+    pub surface: Surface,
+    #[serde(default)]
+    pub later: Option<Later>,
+}
+
+/// `POST /api/v1/manager/call-requests/{requestId}/decline`.
+pub async fn decline_call_request(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+    Json(body): Json<CallRequestDecline>,
+) -> Response {
+    let response = if body.later.is_some() {
+        RingResponse::Later
+    } else {
+        RingResponse::Decline
+    };
+    respond(
+        &state,
+        &tenant,
+        &request_id,
+        RingKind::CallRequest,
+        response,
+        body.surface,
+    )
+    .await
+}
+
+/// The body of an urgent call's `respond`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrgentCallRespond {
+    pub response: RingResponse,
+    pub surface: Surface,
+    /// For `later`: until when.
+    #[serde(default)]
+    pub later_until: Option<DateTime<Utc>>,
+}
+
+/// `POST /api/v1/manager/urgent-calls/{callId}/respond`.
+pub async fn respond_urgent_call(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(call_id): Path<String>,
+    Json(body): Json<UrgentCallRespond>,
+) -> Response {
+    respond(
+        &state,
+        &tenant,
+        &call_id,
+        RingKind::UrgentCall,
+        body.response,
+        body.surface,
+    )
+    .await
+}
+
+/// `GET /api/v1/voice/rings`: what rings now.
+pub async fn list_rings(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> Response {
+    Json(json!({ "rings": state.voice_rings.rings.ringing(&tenant_key(&tenant)) })).into_response()
+}
+
+fn frame(event: &RingEvent) -> Event {
+    let name = match event {
+        RingEvent::RingStarted { .. } => "ring_started",
+        RingEvent::RingUpdated { .. } => "ring_updated",
+        RingEvent::RingEnded { .. } => "ring_ended",
+    };
+    let mut data = serde_json::to_value(event).unwrap_or_else(|_| json!({}));
+    if let Some(object) = data.as_object_mut() {
+        object.remove("event");
+    }
+    Event::default().event(name).data(data.to_string())
+}
+
+/// `GET /api/v1/voice/rings/events`: first a `ring_started` for every ring
+/// still ringing, then every change of the caller's rings. A subscriber too
+/// slow to keep up is disconnected; it reconnects and gets the snapshot.
+pub async fn stream_ring_events(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let tenant = tenant_key(&tenant);
+    let (snapshot, receiver) = state.voice_rings.rings.subscribe(&tenant);
+    let snapshot = snapshot.into_iter().map(|ring| Ok(frame(&RingEvent::RingStarted { ring })));
+    let live = stream::unfold((receiver, tenant), |(mut receiver, tenant)| async move {
+        loop {
+            match receiver.recv().await {
+                Ok(change) if change.tenant == tenant => {
+                    return Some((Ok(frame(&change.event)), (receiver, tenant)));
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!(missed, "a ring stream subscriber fell behind; closing it");
+                    return None;
+                }
+                Err(RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream::iter(snapshot).chain(live)).keep_alive(KeepAlive::new().interval(KEEP_ALIVE))
+}

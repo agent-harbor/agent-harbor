@@ -56,6 +56,19 @@ export interface ResolvedTerminalLink {
   action: TerminalLinkAction;
 }
 
+/**
+ * A resolved link inside a plain string (not a terminal row): its UTF-16
+ * offsets in the string, the text it covers, and what following it does.
+ */
+export interface ResolvedTextLink {
+  /** Offset of the first character (inclusive). */
+  start: number;
+  /** Offset after the last character (exclusive). */
+  end: number;
+  text: string;
+  action: TerminalLinkAction;
+}
+
 /** The request the resolver makes of `POST /sessions/{id}/resolve-path`. */
 export interface PathResolutionRequest {
   token: string;
@@ -407,6 +420,49 @@ export class TerminalLinkResolver {
     return links;
   }
 
+  /**
+   * The URLs and workspace paths in a plain string, resolved as a terminal
+   * row's are (the same token recognizer, the same TLINK-AREQ2 order, the
+   * same caches and limits), for text that is no terminal: a feedback
+   * option's description (specs/Agent-Feedback.md § "Related options").
+   *
+   * Paths resolve in `sessionId`'s workspace (the session that wrote the
+   * text), the viewed session when omitted. At most
+   * {@link MAX_PATHS_PER_ROW} paths are resolved; a token that does not
+   * resolve, or whose request fails, is left out, so its text stays plain.
+   * Session names and handles are not linked here: a description cites
+   * files and pages, and a name-shaped word in prose is not a session.
+   */
+  async linksInText(text: string, sessionId?: string): Promise<ResolvedTextLink[]> {
+    if (text.trim().length === 0) return [];
+    const tokens = findTerminalTokens(text);
+    const chosen: TerminalToken[] = [];
+    const overlaps = (token: TerminalToken) =>
+      chosen.some(other => token.start < other.end && other.start < token.end);
+    // URLs first: a path inside a URL is part of it.
+    for (const token of tokens) if (token.kind === 'url' && !overlaps(token)) chosen.push(token);
+    let paths = 0;
+    for (const token of tokens) {
+      if (token.kind !== 'path' || overlaps(token)) continue;
+      if (paths >= MAX_PATHS_PER_ROW) break;
+      chosen.push(token);
+      paths += 1;
+    }
+    const resolved = await Promise.all(
+      chosen.map(async token => {
+        const action = await (
+          token.kind === 'path' ? this.resolvePathToken(token, sessionId) : this.resolveToken(token)
+        ).catch(() => null);
+        return action
+          ? { start: token.start, end: token.end, text: text.slice(token.start, token.end), action }
+          : null;
+      }),
+    );
+    return resolved
+      .filter((link): link is ResolvedTextLink => link !== null)
+      .sort((a, b) => a.start - b.start);
+  }
+
   /** Resolve one recognized token; null when it is not a link. */
   resolveToken(token: TerminalToken): Promise<TerminalLinkAction | null> {
     switch (token.kind) {
@@ -505,8 +561,11 @@ export class TerminalLinkResolver {
     });
   }
 
-  private resolvePathToken(token: TerminalToken): Promise<TerminalLinkAction | null> {
-    const sessionId = this.deps.viewedSessionId();
+  private resolvePathToken(
+    token: TerminalToken,
+    inSession?: string,
+  ): Promise<TerminalLinkAction | null> {
+    const sessionId = inSession ?? this.deps.viewedSessionId();
     if (!sessionId) return Promise.resolve(null);
     const snapshotId = this.deps.snapshotId();
     const key = [sessionId, snapshotId ?? '', token.value, token.line ?? '', token.col ?? ''].join(
@@ -529,7 +588,10 @@ export class TerminalLinkResolver {
     token: TerminalToken,
   ): Promise<TerminalLinkAction | null> {
     let failure: unknown;
-    if (this.deps.canResolvePaths()) {
+    // Whether the server can run `resolve-path` is known for the viewed
+    // session only; another session's is tried, and a failure falls back to
+    // the metadata check below as it does for the viewed one.
+    if (sessionId !== this.deps.viewedSessionId() || this.deps.canResolvePaths()) {
       try {
         const candidates = await this.request(() =>
           this.deps.resolvePath(sessionId, {
@@ -573,7 +635,7 @@ function locationOf(target: LinkTarget): string {
 }
 
 /** What following `link` does, in words: its tooltip and its line in the link list (TLINK-AREQ4). */
-export function describeTerminalLink(link: ResolvedTerminalLink): string {
+export function describeTerminalLink(link: ResolvedTerminalLink | ResolvedTextLink): string {
   const action = link.action;
   switch (action.kind) {
     case 'file':

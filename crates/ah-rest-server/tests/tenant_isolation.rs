@@ -448,7 +448,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),
@@ -744,6 +744,7 @@ async fn insert_poisoned_task_session_with_branch(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -757,7 +758,7 @@ async fn insert_poisoned_task_session_with_branch(
         .session_store
         .insert_session(
             InternalSession {
-                extras_request: None,
+                extensions_request: None,
                 manager_request: None,
                 provisioned_workspace_cleanup: None,
                 session,

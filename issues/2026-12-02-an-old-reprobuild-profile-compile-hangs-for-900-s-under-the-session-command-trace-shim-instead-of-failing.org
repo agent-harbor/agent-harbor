@@ -1,0 +1,124 @@
+#+TITLE: An old reprobuild profile compile hangs for 900 s under the session's command-trace shim, instead of failing in seconds
+
+* Issue
+  :PROPERTIES:
+  :status: provisional
+  :recorded: 2026-12-02
+  :observed_in: agent-harbor @ 7bc5fe83e6 (agents), read; the shim measured is the one the session's command relay preloads, =/nix/store/gk6iq1vzw2daknrp4lldn2xcsrrqln3g-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=; home-pc (NixOS x86_64, Linux 6.12.63)
+  :area: =crates/ah-command-trace-shim= (the LD_PRELOAD shim) and =stackable-hooks= propagation, in Claude Code sessions run through =ah-command-relay=
+  :kind: divergence
+  :severity: medium
+  :source: Profile-Packages-Drive-Nix campaign (reprobuild-pm), PN7 and PN1 drivers on home-pc, 2026-11-29 and 2026-12-02
+  :END:
+
+* Observed
+
+  Two occurrences, both on home-pc, both in zah/dotfiles'
+  =tests/e2e_windows_reprobuild_pin_needs_no_source_env.sh=
+  (=just test-windows-reprobuild-pin=), both started from a Claude Code tool
+  call that =ah-command-relay= runs with the shim in =LD_PRELOAD=.
+
+  The test's negative controls build reprobuild v0.2.12 and v0.2.18 for Linux
+  and compile a home profile (=home.nim=) with each, under =env -i=. Both
+  builds are expected to fail that compile within seconds: v0.2.12 with
+  "undeclared identifier: 'stow'" and v0.2.18 with "cannot classify package
+  'util-linux'". The test bounds each compile at 900 s.
+
+  - *2026-12-02, PN1 driver* (dotfiles =348682e= plus a relock onto reprobuild
+    =bfcb795f=). Both controls hit the bound. The test printed, among others:
+
+    #+begin_example
+    not ok - negative control (the v0.2.12 pin) hung instead of failing its compile: [compile-timeout] v0.2.12's Linux build did not finish compiling home.nim within 900 s (exit 124; killed 2 leftover process(es)); the env -i run still carried LD_PRELOAD=/nix/store/gk6iq1vzw2daknrp4lldn2xcsrrqln3g-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so, injected by this host: ...
+    not ok - negative control (the v0.2.18 pin) hung instead of failing its compile: [compile-timeout] v0.2.18's Linux build did not finish compiling home.nim within 900 s (exit 124; killed 2 leftover process(es)); the env -i run still carried LD_PRELOAD=...libah_command_trace_shim.so ...
+    FAIL: 6 check(s) failed
+    #+end_example
+
+    Every positive check passed in the same run (60 ok). Those include the
+    compile of the same =home.nim= with the current build (reprobuild
+    =bfcb795f=), which finished.
+  - *2026-11-29/30, PN7 driver*, during the pin bump to reprobuild =89a3b0f5=.
+    The driver recorded it in zah/dotfiles
+    =docs/exit-interviews/2026-11-17-profile-packages-drive-nix.md=,
+    § "home-pc (PN7, repro fetches the catalog pin)":
+
+    #+begin_quote
+    The agent's command relay injects an =LD_PRELOAD= shim that survives
+    =env -i=. Under it, two old-pin compile controls hung for 900 s. Running in
+    a fresh =systemd-run --user= environment fixed it.
+    #+end_quote
+
+  Outside the relay, the same test passes in full. On 2026-12-02 it was run on
+  arch over ssh, with =LD_PRELOAD= unset in the run's environment, at the same
+  dotfiles tree: 66 ok, exit 0, including both negative controls ("compile
+  finished within 900 s", "fails [compile]", "stops at home.nim's stow: block"
+  / "stops at util-linux").
+
+  That the shim is still present under =env -i= is *not* the defect.
+  [[file:../specs/Command-Execution-Tracing.md]] § 8 "Propagation Cannot Be
+  Escaped" requires it: "Nothing else is an exception: not =env -i=, not
+  =env -u LD_PRELOAD=, ...". The test's own diagnostic says the same thing as
+  a fact, not a complaint.
+
+* Expected
+
+  [[file:../specs/Command-Execution-Tracing.md]] § 1, "Between =fork= and
+  =exec= the shim takes no lock that another thread could hold, reads no
+  environment through the standard library, and opens no connection", with
+  its list of measures against a child that blocks forever after a fork from
+  a multithreaded parent. A compile driver (the Nim compiler with
+  =--parallelBuild=, forking gcc) that fails in seconds outside a session
+  must fail in seconds inside one. Shim behaviour that turns a fast failure
+  into a hang that only a timeout ends contradicts that section's purpose.
+
+* Evidence
+
+  What was run: the two failing runs above under the 0.6.17 shim on home-pc,
+  and the passing run without the shim on arch. What was *not* established:
+  - The causal link. The passing run was on another host (arch: Arch Linux,
+    Nix-installed reprobuild builds), not on home-pc with the shim removed, so
+    the host is a confounder. The PN7 driver's =systemd-run --user= rerun on
+    home-pc did avoid it, but its output was not kept.
+  - Which process hung. The test reports "killed 2 leftover process(es)", and
+    nothing named them. The logs of both runs have since been removed.
+  - Whether =agents= already fixes it. The shim measured is the
+    agent-harbor-cli 0.6.17 package the fleet runs, not =7bc5fe83e6=. Since the
+    0.6.16 shim, several fork-window fixes have landed on =agents= (see
+    § "Related").
+
+  So the record is =provisional=: the hang is observed and the attribution
+  to the shim is inferred.
+
+* Related
+
+  - [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]:
+    a different program, the same shape (a tool that finishes outside a
+    session never finishes inside one).
+  - [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]],
+    [[file:2026-11-04-bash-under-the-0-6-16-command-trace-shim-aborts-with-heap-corruption-in-its-environment-code.org]]:
+    earlier fork/signal-path defects of the same shim.
+  - metacraft-github-actions PR #160 and #163, and reprobuild-pm
+    =milestones/2026-11-17-Profile-Packages-Drive-Nix.milestones.org= PN1
+    Progress 6, are where the second occurrence was met.
+
+* Confirmation
+
+  Not yet confirmed. One host, two arms, nothing else varied:
+  - Build reprobuild v0.2.12 for Linux (=nix build
+    github:metacraft-labs/reprobuild/v0.2.12#reprobuild=). Take zah/dotfiles
+    =main= (=home.nim=, =modules/=) and run the test's compile command for that
+    pin under =env -i= with a 900 s =timeout=:
+    1. with =LD_PRELOAD= naming the session shim (the 0.6.17 package above,
+       and then a build of =agents=);
+    2. with =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1= set before the =env -i=,
+       so the shim leaves (CET § 1 "A child can leave the session by saying
+       so").
+  - The assertion: arm 2 exits non-zero within seconds with "undeclared
+    identifier: 'stow'", and arm 1 does the same. Today arm 1 is expected to
+    reach the timeout. While it hangs, record =ps -o pid,ppid,stat,wchan,cmd=
+    of the leftover processes and a =gdb -batch -ex 'thread apply all bt'= of
+    each, which names the lock.
+  - Where the test belongs: =crates/ah-command-trace-shim/tests/=, beside
+    =fork_exec_window.rs=, as a reduced case once the backtrace names the
+    pattern (probably a fork from a multithreaded Nim process followed by an
+    exec of gcc). Linux x86_64 is required; macOS is worth covering if the
+    reduced case is not Linux-specific.

@@ -324,7 +324,14 @@ pub const NATIVE_KEYSTORE_LINKED: bool = cfg!(native_keystore);
 /// [`ensure_keystore_installed`] instead.
 ///
 /// Tests instead install the in-process mock via [`install_mock_keystore`].
+///
+/// Under a test run the native store is refused ([`os_keyring_refusal`]): the
+/// call fails with the refusal, so a caller with a file store falls back to it
+/// and one without fails loudly, rather than reaching the developer's keyring.
 pub fn install_native_keystore() -> Result<()> {
+    if let Some(refusal) = os_keyring_refusal() {
+        return Err(VaultError::Keystore(refusal));
+    }
     #[cfg(target_os = "macos")]
     {
         // The same store `keyring::use_native_store` selects on macOS (the
@@ -360,6 +367,43 @@ pub fn install_native_keystore() -> Result<()> {
              `vault-os-keychain` feature)",
         ))
     }
+}
+
+/// Why this process must not touch the OS keyring, or `None` when it may.
+///
+/// This is `ah_domain_types::test_harness::os_keyring_refusal_with`, which this
+/// crate cannot depend on (`ah-vault` is in the `platform` workspace's lock,
+/// and that crate would bring its whole dependency set there); a test in
+/// `ah-local-db`, which depends on both, holds the two equal. Under a test run
+/// (`NEXTEST` or `AH_TEST_HARNESS` set and not `0`, or a non-empty
+/// `AH_TEST_SUITE_RUN_ID`) the keyring is refused unless `AH_TEST_OS_KEYRING`
+/// is `1`, `true`, `yes` or `on`, or the harness gave the process a private
+/// store (`AH_TEST_ISOLATED_OS_STORE=1`) (`specs/Credentials-Management.md`
+/// §"Under a test run").
+pub fn os_keyring_refusal_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    let marker = |name: &str| env(name).is_some_and(|value| !value.is_empty() && value != "0");
+    let under_test_run = marker("NEXTEST")
+        || marker("AH_TEST_HARNESS")
+        || env("AH_TEST_SUITE_RUN_ID").is_some_and(|value| !value.is_empty());
+    if !under_test_run {
+        return None;
+    }
+    let opted_in = env("AH_TEST_OS_KEYRING").is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    }) || env("AH_TEST_ISOLATED_OS_STORE").is_some_and(|value| value == "1");
+    (!opted_in).then(|| {
+        "refused under a test run: the OS keyring is the developer's own; use the file store \
+         under AH_HOME, or set AH_TEST_OS_KEYRING=1 in a test that exercises the keyring"
+            .to_string()
+    })
+}
+
+/// [`os_keyring_refusal_with`] read from the process environment.
+pub fn os_keyring_refusal() -> Option<String> {
+    os_keyring_refusal_with(|name| std::env::var_os(name))
 }
 
 /// Make sure *some* `keyring` default store is installed, installing the native

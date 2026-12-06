@@ -1109,7 +1109,8 @@ workflow orchestration exposes the same choices for the phase loop
    corresponds to the existing
    [**Sub-Agent Milestone Execution**](#sub-agent-milestone-execution) pattern
    (`ah-lib/workflows/subagent-milestone-execution.md`). A human-supervised Claude
-   Code / Codex session handed a campaign prompt is the working example.
+   Code / Codex session handed a campaign prompt is the working example. The
+   supervising session runs under the [relaunch watchdog](#relaunch-watchdog).
 
 4. **`program` — the Manager writes the loop** — instead of a dev-hardcoded loop
    (`rigid`) or deciding each step live (`agentic`), the Manager is given the
@@ -1225,6 +1226,45 @@ supervisor spawns these agentic inner loops — agentic loops nest. Each inner
 launch in `crates/ah-cli/src/implement.rs`), so nested agentic loops never share
 or clobber a prompt file, and an outer supervisor never mistakes an inner loop's
 prompt for a recursion of its own campaign.
+
+### Relaunch Watchdog
+
+☐ [Adaptive-Execution-Loops M7](../milestones/Adaptive-Execution-Loops.milestones.org)
+
+**Relaunch watchdog.** The process that starts an agentic supervisor watches it.
+When the supervisor exits, cleanly or not, the watchdog asks the
+campaign-complete probe; if the campaign is not complete it relaunches the
+supervisor, which resumes from the durable ledger, up to `max_relaunches` times
+(default 3; 0 disables). A relaunch is recorded in the ledger with the exit
+status that caused it.
+
+Every agentic supervisor runs under it: `ah implement --loop agentic` and the
+agentic refinement campaigns that reuse its runtime (`ah spec refine`,
+`ah research refine`, `ah plan refine`). A clean exit is not evidence that the
+campaign is done: a supervisor can end its turn at a milestone boundary with work
+left, which is how the
+[external-review campaign](Agentic-Loop-Case-Studies/2026-07-external-review-and-login-campaign.md)
+stopped. The probe, not the exit status, decides.
+
+| Campaign                               | Durable ledger                               | Complete when                                                                              |
+| -------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `ah implement --loop agentic`          | the milestones file it was given             | every milestone the campaign was given is `completed`                                      |
+| agentic `ah spec/research/plan refine` | the campaign's refinement or coverage ledger | the ledger's gate passed (`--until-converged`), or its round cap is reached (`--rounds N`) |
+
+- **Budget spent.** When the supervisor exits with the campaign incomplete and no
+  relaunch is left, the command exits non-zero, naming the last exit status and
+  the number of relaunches. The ledger still holds every finished round, so a
+  later run resumes from it.
+- **Operator stop.** An exit the operator caused (the campaign was cancelled, or
+  `ah` itself was interrupted) is not relaunched.
+- **Waiting on a person.** An exit while the campaign's task holds a pending
+  [feedback request](Agent-Feedback.md) the supervisor raised is a wait, not a
+  crash. The watchdog relaunches the supervisor when that request leaves
+  `pending` (answered, expired or withdrawn), and that relaunch does not count
+  against `max_relaunches`. The ledger records the wait with the request's id.
+- **Exits only.** The watchdog acts when the supervisor exits. While the
+  supervisor runs, it is governed by process liveness; there is no wall-clock
+  deadline on it (see `--timeout` in [CLI/ai-workflow.md](CLI/ai-workflow.md)).
 
 ### The Enforced Boundary Gate: `ah milestone complete`
 
@@ -1775,6 +1815,7 @@ Task spawners register context files by passing a `taskContextFiles` array on th
 #### Path-traversal safety
 
 - The handlers **never treat the URL `{name}` as a path**. They look up the absolute path through the registered/auto-discovered list, so a name segment can never escape the workspace.
+- A registered `path` is confined to the task's `<workspace>/.ah/` on every deployment, symbolic links resolved, at registration and again on every route ([REST-Service/API.md §Task Context Files](REST-Service/API.md#task-context-files)). The name check above protects the URL; this one protects the registered target.
 - `name` is constrained to `^[a-z0-9][a-z0-9-]{0,62}$`. Names with uppercase letters, dots, slashes, or `..` are rejected with HTTP 400 before any filesystem call.
 - `editable: false` entries refuse `PUT`. `appendOnly` entries refuse full `PUT` and only accept the dedicated `POST .../append` endpoint.
 
@@ -2873,8 +2914,10 @@ See [../milestones/Long-Horizon-Loop-Driver.plan.org](../milestones/Long-Horizon
 
 - **Research agent isolation**: External research queries are sanitized to avoid leaking sensitive code.
 - **Review agent sandboxing**: Concurrent review agents should work in separate
-  isolated writable workspaces when an isolation provider is available. Cleanup
-  tokens must be retained and consumed when a session reaches a terminal state.
+  isolated writable workspaces when an isolation provider is available. A
+  reviewer's cleanup token is retained until its report and patch are archived,
+  and consumed then; a terminal status alone does not release the workspace
+  (`finished` still holds it).
 - **Credential protection**: Research browser profiles use isolated credential stores.
 - **Audit logging**: All supervisor decisions and interventions are logged for compliance.
 

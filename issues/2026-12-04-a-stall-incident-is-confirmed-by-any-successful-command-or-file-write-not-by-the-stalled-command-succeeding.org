@@ -1,0 +1,54 @@
+#+TITLE: A stall incident is confirmed by any successful command or file write, not by the stalled command succeeding
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-04
+  :observed_in: agent-harbor agents 25865c771ba (read from the code)
+  :area: crates/ah-command-trace-server/src/anti_halting/events.rs (StallIncident::try_confirm, RecoveryAction::shows_progress); crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (OpenIncident, LiveCommands::confirm, the FileWritten offer)
+  :spec: specs/Agent-Anti-Halting.md § Live command execution: the monitor in the recorder, Recovery; specs/Prevented-Halts-Metric.md § Source events
+  :owner: live anti-halting (the recorder's monitor)
+  :END:
+
+* Observed
+
+  =LiveCommands::confirm= offers every recovery action to each open
+  incident it is attributable to: the stalled command's end, the end of
+  any command started after the conclusion, and every file the agent
+  writes (=RecoveryAction::FileWritten=). =try_confirm= accepts any exit
+  0 and any file write as progress (=try_confirm_requires_forward_progress=
+  pins that a =FileWritten= confirms). An agent that routes around a
+  command still blocked, or edits any file, therefore closes the incident
+  with =AntiHaltingResumeConfirmed=, and the prevented-halts metric counts
+  a halt the intervention did not prevent.
+
+* Expected
+
+  Agent-Anti-Halting.md, Recovery: the incident is confirmed only by the
+  stalled command exiting 0, or by a command the agent started after the
+  conclusion with the same executable and arguments exiting 0. A
+  different command exiting 0, or a file written, leaves the incident
+  open and emits nothing. Prevented-Halts-Metric.md: only
+  =AntiHaltingResumeConfirmed= counts.
+
+* Work
+
+  1. =OpenIncident= keeps the stalled command's executable and argv (from
+     its =CommandStart=), and the monitor keeps them for every command it
+     tracks after the conclusion.
+  2. =confirm= offers a command's end to an incident only when it is the
+     stalled command, or was started after the conclusion with the same
+     executable and argv; =FileWritten= is no longer offered for
+     confirmation (it stays an input of the loop detector).
+  3. =try_confirm='s contract and its test change: a file write and a
+     different command's exit 0 confirm nothing.
+
+* Test
+
+  None added: the change is in Rust crates whose test needs a cargo
+  build of =ah-agents=. The tests to write with the fix, in
+  =live_anti_halting.rs=: after a conclusion, (a) a different command
+  exiting 0 and (b) a file write each leave the incident open and emit no
+  =AntiHaltingResumeConfirmed=; (c) a re-run with the same executable and
+  arguments exiting 0 confirms it once. Control: the stalled command
+  itself exiting 0 confirms it, as today.

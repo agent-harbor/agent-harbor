@@ -80,6 +80,14 @@ wait-out, which today read the merged snapshot.
   [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md): the hub, which this spec
   also calls "the server" (see [The hub](#the-hub)).
 
+**No Prometheus requirement (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Agent Harbor must not require Prometheus. Everything this dashboard shows comes from
+the hub and the proxies (the observations batch, the hub's stored limits, the proxy host's own
+records); a metrics store such as Prometheus may be added to make a query faster or cheaper, never
+as the only source of a value shown here. The exporter series the proxy publishes are for
+operators who run one, and the analyses recorded below that read them are research, not a
+dependency of a deployment.
+
 ## Implementation Status
 
 | Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -145,6 +153,19 @@ Rationale: the operator decides which account to use, and when to wait,
 from this information. Observed: the dashboard lists each registry account
 with one meter per window and a reset time, or says explicitly that the
 provider exposes no limit source.
+
+**Problems only (operator, 2026-12-04, relayed by the selection-and-accounts
+manager).** Beyond those meters and reset times, the account listing shows
+something about an account only when there is a problem with it, and then
+says as specifically as it can what the problem is, for example which window refused or
+gated the account and until when, which credential has expired or fails and
+since when, which source has stopped reporting. An account with nothing wrong
+carries no status annotation: no "ok" badge, no admission or selection
+decision, no headroom figure. The full per-account decision detail is an
+optional rendering the user turns on (EWS15 of
+[2026-11-14-Expiry-Weighted-Selection.milestones.org](../milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org)),
+never the default. Every number a problem line shows is copied from the record
+that decided it (`MAS-CON1`), never recomputed by the display.
 
 ### AL-AREQ2: Every account's credential expiry in the same view
 
@@ -347,16 +368,28 @@ check that finds the access restored.
 
 ### AL-AREQ12: What each plan is worth, from the operator's own traffic
 
-(Operator, 2026-11-04.) For every subscription plan among the operator's
-accounts, the dashboard states what a month of the plan is worth in
-API-equivalent dollars, per model class, beside its price: the estimate, its
-basis (`prior`, `blended` or `measured`), its interval and the number of
-window observations behind it
-([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+(Operator, 2026-11-04; scope and surfaces decided by the operator on
+2026-11-23.) For every subscription plan among the operator's accounts, Agent
+Harbor states what a month of the plan is worth in API-equivalent dollars,
+beside its price, with one row per plan, model class and speed mode that has
+window observations or a prior: `opus` and `sonnet` on Claude plans, the fast
+mode where it meters differently from the standard one, and the Codex and
+Gemini plans where priors exist and the account's plan tier maps to them. A
+class or mode with neither is left out. Each row gives the estimate, its basis
+(`prior`, `blended` or `measured`), its interval, the number of window
+observations behind it, whether its plan-tier mapping is assumed, and, on a
+`prior` row whose prior could not be rescaled to the account's cache mix (no
+meter weights recorded for its provider's window under a hypothesis the
+fleet's data support, no cache share on its prior row, or no served request
+of the series), that it is `unrescaled`
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale").
 Rationale: with all the operator's usage through Agent Harbor, the proxy
-measures what each plan delivers. Observed: `ah account-limits plan-worth`
-and the WebUI list each plan with its estimate, and the estimate of a plan
-with fresh traffic moves from its prior toward the measurement.
+measures what each plan delivers. Observed: `GET
+/api/v1/account-limits/plan-worth` and `ah account-limits plan-worth` list
+each priced series with its estimate, and the estimate of a series with fresh
+traffic moves from its prior toward the measurement. Plan worth is published
+outside the self-hosted WebUI, which has no plans view.
 
 <a id="al-areq13"></a>
 
@@ -1359,14 +1392,24 @@ viewer shows.
 **Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
 in its account configuration; when unset it defaults to the price of the matching row of
 `crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
-A plan's worth per month for a model class is its weekly $K$ × 4.35 (or, for a plan with no
-weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
+A plan's worth per month for a model class and mode is its weekly $K$ × 4.35 (or, for a plan
+with no weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
 interval as [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)
-defines. The listing groups accounts by plan and shows, per plan and model class: price, monthly
-worth, worth per dollar, basis, interval and observation count. It is served as `GET
-/api/v1/account-limits/plan-worth`, printed by `ah account-limits plan-worth [--json]` and shown
-in the WebUI dashboard's plans view. Publishing it outside the operator's own Agent Harbor is a
-separate decision.
+defines. The listing has one row per account, model class and speed mode the oracle prices: each
+series with a prior (the plan's rows, the classes and modes `[weights]` derives from them) and
+each series of the account's served traffic with usable window observations, whether or not it has
+a prior. It shows, per row: plan, model class, mode, price, monthly worth, worth per dollar,
+basis, interval, observation count, `assumed_tier` and `unrescaled`. A prior is rescaled to the
+account's cache mix with the window meter's weights per token kind, fitted offline from the fleet's
+Prometheus series under every hypothesis of how the provider meters its accounts, and recorded in the
+priors file, by a reviewed change, only under the hypothesis the evidence supports; a `prior` row
+whose prior is not rescaled is
+`unrescaled`. It is served as `GET
+/api/v1/account-limits/plan-worth` and printed by `ah account-limits plan-worth [--json]`
+([CLI/account-limits.md](CLI/account-limits.md#ah-account-limits-plan-worth)). The server
+computes it from its own store and keeps each organization's listing for five minutes; the session
+viewer and the usage summary price subscription requests with it. Plan worth is published outside
+the self-hosted WebUI; the self-hosted WebUI shows no plans view.
 
 #### Accounts with no 5-hour limit (AL48, operator 2026-11-03)
 
@@ -1705,7 +1748,7 @@ as its weekly share allows. The account-limits dashboard only shows this (AL-ARE
 selection behavior. Two selection paths read the account-wide `rolling_5h` window and should
 treat an absent limit correctly:
 
-- the `ai --ah-lite` free-capacity pick (`ah <agent>`'s `auto` account resolution through the
+- the free-capacity pick of a host-home launch (`ah <agent>`'s `auto` account resolution through the
   Multi-Account Selection Policy);
 - the low-5h and round-robin pick of `ah accounts rotate` (`pick_claude_account`).
 
@@ -2058,6 +2101,60 @@ trait, with three implementations:
   order is kept, numbers later ones after them, and posts again in the same
   flush (the gap the AL16 review recorded). The base-URL `proxy` keeps sink
   (a).
+
+  **Delivery to the hub (LSM8-D14).** Posting on every response kept the
+  buffer full against a slow hub and dropped the oldest observations (the
+  issue of 2026-12-01 on the remote proxy's limit-observation buffer).
+  `serve-remote` therefore gives sink (c) its own outbox; sink (b), the
+  daemon's loopback, keeps the buffer described above.
+  - **Coalescing.** The outbox keeps, per account, window kind, scope and
+    reset instance (the readings the loss detector groups by reset time,
+    `ah_credentials::unspent_loss`): the instance's first reading, its newest
+    reading, and its first limited reading (and each later flip of
+    `limited`). Any other reading of the instance is replaced by the newer
+    one. A reset change starts a new instance, so the old instance's newest
+    reading and the new one's first both stay. Two details keep that exact:
+    the newest reading is kept apart for readings with and without a
+    utilization (the detector's `u_end` reads only readings with one), and
+    when the reset an instance reports drifts more than the detector's
+    5-minute tolerance from the last reading kept for good, the reading
+    before the drift stays too, so the delivered readings chain into one
+    instance as every reading does. The loss detector reads the same windows
+    from the delivered readings as from every reading.
+  - **Cadence.** One flush task posts what is pending every 15 seconds,
+    earlier once 200 observations or 1 MiB are pending, and within
+    2 seconds of a limited flip, a reset change or a recorded binding
+    (EWS10). Early flushes are rate-limited to one per 2 seconds, and the
+    bindings sent are the newest per account, so a burst (a restart that
+    re-binds hundreds of sessions) costs one post, not hundreds. A plain
+    reading therefore reaches the hub up to 15 seconds after the response.
+    The interval is `serve-remote --limit-observation-flush-secs <SECS>`
+    (environment `AH_LIMIT_OBSERVATION_FLUSH_SECS`), default 15; a value
+    below 1 is refused at start.
+  - **Posts.** At most 500 observations and 1 MiB per post, one post in
+    flight, each with its own 30-second timeout. A post that times out or is
+    answered `5xx`, `408` or `429` is retried after 1 second, doubling to
+    30 seconds; any answered post resets the wait. A
+    `409 local_seq_conflict` renumbers the pending set as above.
+  - **Bound and drops.** The pending set is bounded by observations and by
+    bytes. When it is full, the oldest plain reading is dropped first; a
+    first, newest-before-reset or limited reading only when no plain one is
+    left. Each drop is counted in
+    `ah_llm_proxy_ingest_dropped_total{reason="full_plain"|"full_transition"}`;
+    the sum over `reason` is every dropped observation, as the unlabelled
+    counter was before, so a dashboard's `rate()` keeps its meaning with a
+    `sum`. The first drop of an episode is logged at warn level, and so are
+    the drops whose count reaches a power of two.
+  - **Kept across a restart.** The pending set and the next `local_seq` are
+    kept in `limit-observations-backlog.json` in the state directory: written
+    atomically, mode `0600`, on the usage feed's schedule (when changed, at
+    most every 5 seconds), bounded like the pending set. The file holds
+    account names: it is never logged, and never copied into a test fixture.
+    At start the outbox posts the kept set first, in `local_seq` order,
+    before any new observation; a re-post of numbers the hub already
+    committed, with the same observation ids, is a replay the hub
+    acknowledges. On `SIGTERM` the outbox flushes once, for at most
+    5 seconds, and keeps the rest in the file.
 
 Every observation names the account the proxy actually injected for that
 response: `ProviderCredentialState.active_account_name` at the time the
@@ -3929,9 +4026,19 @@ below is today's, until AL40.
     (`AccountLimitSyncWindow`). The list route cannot serve it:
     `GET /account-limits` renders a window as shown at the response time (a
     rolled-over window reads 0 % and `unknown`), and merging rendered values
-    would store readings no device made. The next cursor is the answer's
-    `now_ms` less 60 s, because a writer stamps `updated_at_ms` before it
-    commits; a row served twice merges as a no-op. A pulled row of another
+    would store readings no device made. The cursor is commit-ordered, not
+    a timestamp (a writer stamps `updated_at_ms` before it commits, the
+    hazard "Change detection for SSE" describes): every write of a latest row
+    takes the next value of its organization's change counter
+    (`change_seq`), incremented by an update of that organization's counter
+    row in the same transaction, so writers of one organization commit in
+    counter order on PostgreSQL as they do under SQLite's single writer. The
+    pull serves rows whose `change_seq` is above the cursor, and the next
+    cursor is the highest `change_seq` served. Each answer names the hub's
+    `hub_generation`, an id the hub creates with its database and replaces
+    whenever the database is restored; a device whose cursor was issued under
+    another generation discards the cursor and pulls from zero. A row served
+    twice merges as a no-op. A pulled row of another
     device with a `local_seq` is recorded as that device's observation; one
     without (a duplicate that refreshed the server's row) takes the latest
     row only. The device's own rows are not pulled back. The deliverable's
@@ -4769,6 +4876,18 @@ made so:
   snapshot comes from a list read and can differ from the upstream's (the
   hub failed in between), so a snapshot of another view is preceded by a
   `view`, and a `view` it already holds is not repeated.
+- **The outage's probe is light.** The background re-probe (1 s doubling to
+  30 s) asks `GET /api/v1/account-limits/sync/windows?changed_since=<the
+largest i64>`, the AL16 pull of the windows changed after the end of time,
+  never the list. It passes the same data credential and `account-limits`
+  grant as the list, so an answer still proves the reader may read, and the
+  hub answers it with one store query that matches no row. An outage is
+  often a slow hub, and a full list read per probe from every daemon
+  (about 0.4 a second on 2026-12-01, each abandoned after `hub-timeout`)
+  added to the queue that made it slow (OBS-M16's hub volume review). A
+  `2xx` ends the outage without its body being read; a `404` (a hub that
+  predates AL16) is probed with one list read instead; anything else keeps
+  the outage and backs off. A read that succeeds also ends it.
 - **A stream follows every read.** A stream still reading the hub turns to
   the fallback when any read of the same reader starts an outage, not only
   when its own connection fails: a hub that went away can leave the

@@ -36,16 +36,6 @@ const MEMORY_WORKSPACE_LIMIT_BYTES: u64 = 50 * 1024 * 1024;
 static LOOP_STATE_LOCKS: OnceLock<StdMutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     OnceLock::new();
 
-/// Per-task admission locks — the serialization the spend ceiling OWNS (M27).
-///
-/// M17 measured this property and judged it acceptable, but it held by
-/// INHERITANCE: the graph path was serialized by `loop_state_lock`, an
-/// in-process per-file mutex belonging to loop state, and `spawn_sub_session`
-/// took no lock at all. Nothing would have noticed if `loop_state_lock` moved,
-/// and "the budget is safe because a different feature happens to hold a mutex"
-/// is not a property anyone can maintain. See [`admission_lock`].
-static ADMISSION_LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
-
 const SDK_CAPABILITIES: &[&str] = &[
     "spawnSession",
     "submitResult",
@@ -661,21 +651,11 @@ fn task_budget_ceiling(sessions: &[Session]) -> ServerResult<crate::budget::Budg
     Ok(crate::budget::BudgetCeiling::uncapped())
 }
 
-/// Fold the task's sessions and their event logs into the reported budget.
+/// Fold the task's sessions, already fetched, and their event logs into the
+/// reported budget.
 ///
 /// Derived on every read rather than booked incrementally — see
-/// [`crate::budget`] for why. The cost is ONE batched event-log read per
-/// snapshot, not one per session: see [`task_budget_snapshot_for`].
-pub(crate) async fn task_budget_snapshot(
-    state: &AppState,
-    tenant_ctx: &TenantContext,
-    task_id: &str,
-) -> ServerResult<crate::budget::BudgetSnapshot> {
-    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
-    task_budget_snapshot_for(state, &sessions).await
-}
-
-/// [`task_budget_snapshot`] over an already-fetched session list.
+/// [`crate::budget`] for why.
 ///
 /// **One batched read, not N.** Deriving spend costs an event-log load per
 /// session, and this runs on every `GET /budget`, every `ask` and every
@@ -1651,6 +1631,7 @@ async fn admit_sub_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -1689,7 +1670,7 @@ async fn admit_sub_session(
     };
 
     let mut internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session: session.clone(),
@@ -1828,7 +1809,7 @@ async fn admit_sub_session(
                         team: owning_team.clone(),
                         executor_id: executor_id.clone(),
                         request: execute,
-                        extras_request: None,
+                        extensions_request: None,
                         workspace_uid: None,
                     },
                 ))
@@ -3293,31 +3274,41 @@ pub async fn ask(
     // money whatever the response says.
     let tenant_ctx = tenant_ctx.map(|Extension(ctx)| ctx).unwrap_or_default();
     let required = crate::budget::ask_estimate_tokens(ask_provider_count(&request));
-    let budget = task_budget_snapshot(&state, &tenant_ctx, &sdk.task_id).await?;
-    // An ask runs on no model the price table can name and reports no token
-    // counts, so its dollar cost cannot be bounded: under a usd ceiling it is
-    // refused rather than charged at an invented rate (EP14).
-    if budget.unit == crate::budget::BudgetUnit::Usd {
-        return Err(ServerError::BadRequest(
-            "an ask cannot be admitted under a usd spend ceiling: asks run on no model the \
-             price table prices and report no token usage, so their cost could not be bounded"
-                .to_string(),
-        ));
-    }
-    if !budget.admits(required) {
-        return Err(ServerError::BudgetExhausted(Box::new(
-            budget.refuse(required, "an ask"),
-        )));
-    }
-    // The hierarchical caps of the organization, team, role and campaign
-    // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2"). An ask has no model
-    // the table can price, so a usd cap anywhere in the hierarchy refuses it.
-    // The organization's in-flight reservations count, this campaign's and
-    // every other's.
-    let existing = task_sessions(&state, &tenant_ctx, &sdk.task_id).await?;
+    // Both checks run under the task's and then the organization's admission
+    // locks, the order every admission takes them in (`crate::spend_admission`),
+    // so they read what every admission committed before them in any server
+    // process. An ask holds no reservation while it runs, so the locks are
+    // released once it is admitted.
     let target = crate::spend_dispatch::task_target(&state, &tenant_ctx, &sdk.task_id).await?;
     {
-        let _spend_lock = crate::spend_dispatch::spend_lock(&target.org_id).await?;
+        let _locks = crate::spend_admission::AdmissionLocks::take(
+            &state,
+            &target.org_id,
+            Some(&sdk.task_id),
+        )
+        .await?;
+        let existing = task_sessions(&state, &tenant_ctx, &sdk.task_id).await?;
+        let budget = task_budget_snapshot_for(&state, &existing).await?;
+        // An ask runs on no model the price table can name and reports no
+        // token counts, so its dollar cost cannot be bounded: under a usd
+        // ceiling it is refused rather than charged at an invented rate (EP14).
+        if budget.unit == crate::budget::BudgetUnit::Usd {
+            return Err(ServerError::BadRequest(
+                "an ask cannot be admitted under a usd spend ceiling: asks run on no model the \
+                 price table prices and report no token usage, so their cost could not be bounded"
+                    .to_string(),
+            ));
+        }
+        if !budget.admits(required) {
+            return Err(ServerError::BudgetExhausted(Box::new(
+                budget.refuse(required, "an ask"),
+            )));
+        }
+        // The hierarchical caps of the organization, team, role and campaign
+        // (`specs/Spend-Circuit-Breakers.md` §"Boundary 2"). An ask has no
+        // model the table can price, so a usd cap anywhere in the hierarchy
+        // refuses it. The organization's in-flight reservations count, this
+        // campaign's and every other's.
         let read =
             crate::spend_dispatch::read_scope(&state, &tenant_ctx, &target, &existing).await?;
         crate::spend_dispatch::admit_dispatch(
@@ -3782,6 +3773,7 @@ async fn record_ask_session(
         description: None,
         handle: None,
         withheld: Vec::new(),
+        manager: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),
@@ -3814,7 +3806,7 @@ async fn record_ask_session(
     };
 
     let internal = InternalSession {
-        extras_request: None,
+        extensions_request: None,
         manager_request: None,
         provisioned_workspace_cleanup: None,
         session,
@@ -4435,56 +4427,25 @@ async fn read_hosted_task_state(
     })
 }
 
-/// The lock that serializes admission against a task's spend ceiling.
-///
-/// **Why this exists as its own lock.** Admission reads a snapshot and then
-/// creates the session the snapshot admitted. Two concurrent `spawnSession`
-/// calls that interleave those two steps both see the same headroom and each
-/// admit against it. M17's graph path did not race, but only because
-/// `advance_graph` runs under `loop_state_lock` — a mutex that belongs to
-/// loop-state and is keyed on a loop-state FILE. The budget's safety was a side
-/// effect of someone else's implementation detail, and a future author who moved
-/// or removed that lock would break spend admission without any test naming it.
-/// This lock is keyed on the TASK, held across read-snapshot-then-create, and
-/// taken by `create_sub_session` — which both `spawnSession` and the graph
-/// scheduler go through, so there is one entrance rather than two.
-///
-/// **What it does NOT close, stated with its bound.** It is an in-process mutex,
-/// like `loop_state_lock`. Two daemons serving the same task — a horizontally
-/// scaled deployment — still race, and the over-admission is bounded at ONE
-/// reservation per racing process: each reads a snapshot that admits, each
-/// creates one session, and the next admission on either side sees both
-/// reservations because spend is DERIVED rather than booked (see
-/// [`crate::budget`]). Nothing in flight is ever killed to make room. Closing
-/// the cross-process case needs the lock in the database, which is a different
-/// change with a different cost; this is the honest bound and it is stated here
-/// rather than left to be rediscovered.
-fn admission_lock(task_id: &str) -> ServerResult<Arc<AsyncMutex<()>>> {
-    let registry = ADMISSION_LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
-    let mut guard = registry
-        .lock()
-        .map_err(|_| ServerError::Internal("admission lock registry poisoned".to_string()))?;
-    Ok(Arc::clone(
-        guard
-            .entry(task_id.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-    ))
-}
-
 /// One admission into a task's spend envelope, still held.
 ///
-/// The guard is the point. Admission reads a budget snapshot and then creates
-/// the session that snapshot admitted, and those two steps must not interleave
-/// with another caller's — so the lock is taken here and released when this
-/// value is dropped, which the caller arranges by keeping it alive until the
-/// session row exists.
+/// The locks are the point. Admission reads a budget snapshot and then
+/// creates the session that snapshot admitted, and those two steps must not
+/// interleave with another caller's, in this server process or in another one
+/// serving the same task or organization. So the task's and then the
+/// organization's admission locks are taken first
+/// ([`crate::spend_admission::AdmissionLocks`]: on PostgreSQL the database's
+/// advisory locks) and released when this value is dropped, which the caller
+/// arranges by keeping it alive until the session row is committed
+/// (`Task-Orchestration-SDK.md` §"Spend budget").
+///
+/// Spend is DERIVED rather than booked (see [`crate::budget`]): the admitted
+/// session's row is the reservation, so the next admission, reading after the
+/// locks are released, counts it.
 pub(crate) struct TaskAdmission {
-    /// Dropped when the caller drops the admission. Never read.
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-    /// The organization's spend-admission lock, held with the task's when the
-    /// hierarchical caps admitted the work
-    /// ([`crate::spend_dispatch::spend_lock`]). Never read.
-    _spend_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// The task's and the organization's admission locks. Dropped when the
+    /// caller drops the admission. Never read.
+    _locks: crate::spend_admission::AdmissionLocks,
     /// The task's sessions as admission read them, under the lock.
     ///
     /// Handed back rather than re-fetched because the caller needs the same
@@ -4496,7 +4457,7 @@ pub(crate) struct TaskAdmission {
     pub(crate) budget: crate::budget::BudgetSnapshot,
 }
 
-/// Admit work into a task's envelope: the per-task lock, then the ceiling.
+/// Admit work into a task's envelope: the admission locks, then the ceiling.
 ///
 /// **Every route that starts work inside a task goes through here.** M17 and
 /// M27 built this for `create_sub_session`, and `spawnSession` and the graph
@@ -4534,14 +4495,24 @@ pub(crate) async fn admit_into_task_envelope(
 }
 
 /// Admit a sub-session of `role` on `model` into `task_id`: first against the
-/// task's own ceiling ([`admit_with_estimate`]), then against every
+/// task's own ceiling ([`check_task_ceiling`]), then against every
 /// hierarchical cap of its organization, team, role and campaign, counting the
-/// reservations of the task's in-flight sub-sessions
+/// reservations of the organization's in-flight sub-sessions
 /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 2").
 ///
-/// The admission lock is held across both checks, so two racing spawns see one
-/// another's reservation. A refusal from either check drops the lock and admits
-/// nothing: no session is created and none is stopped to make room.
+/// ADMISSION IS SERIALIZED PER TASK, and by locks the budget owns (M27, M9).
+/// The task's and then the organization's admission locks are taken before
+/// either check reads anything and are held across both, so two racing spawns
+/// see one another's reservation whichever server process receives them
+/// (`Task-Orchestration-SDK.md` §"Spend budget"). M17 got this property for
+/// free on the graph path, because `advance_graph` runs under
+/// `loop_state_lock`, and not at all on `spawnSession`; inheriting it from
+/// loop-state meant nothing would have noticed if that lock moved. An
+/// in-process lock alone (M27) still let two server processes each admit
+/// against the same snapshot (M9).
+///
+/// A refusal from either check drops the locks and admits nothing: no session
+/// is created and none is stopped to make room.
 pub(crate) async fn admit_sub_session_in_task(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -4550,11 +4521,16 @@ pub(crate) async fn admit_sub_session_in_task(
     model: &str,
     what: &str,
 ) -> ServerResult<TaskAdmission> {
+    // Where the work lands. Read before the locks: it names the organization
+    // whose lock is taken, and nothing an admission records changes it.
+    let target = crate::spend_dispatch::task_target(state, tenant_ctx, task_id).await?;
+    let locks =
+        crate::spend_admission::AdmissionLocks::take(state, &target.org_id, Some(task_id)).await?;
     // The reservation in the ceiling's unit. Under a usd ceiling it is priced
     // at the session's model, and a model the price table does not price is
     // REFUSED (EP14): its spend could not be bounded, and a blended rate
     // invented to admit it would report a figure nobody could reconcile.
-    let admission = admit_with_estimate(
+    let (existing, budget) = check_task_ceiling(
         state,
         tenant_ctx,
         task_id,
@@ -4562,13 +4538,9 @@ pub(crate) async fn admit_sub_session_in_task(
         what,
     )
     .await?;
-    // The organization's lock, taken under the task's and held with it until
-    // the admitted session exists: a role's or the organization's caps are
-    // shared with every other campaign, whose in-flight work is counted.
-    let target = crate::spend_dispatch::task_target(state, tenant_ctx, task_id).await?;
-    let spend_guard = crate::spend_dispatch::spend_lock(&target.org_id).await?;
-    let read =
-        crate::spend_dispatch::read_scope(state, tenant_ctx, &target, &admission.existing).await?;
+    // A role's or the organization's caps are shared with every other
+    // campaign, whose in-flight work is counted.
+    let read = crate::spend_dispatch::read_scope(state, tenant_ctx, &target, &existing).await?;
     crate::spend_dispatch::admit_dispatch(
         state,
         &target,
@@ -4577,39 +4549,27 @@ pub(crate) async fn admit_sub_session_in_task(
     )
     .await?;
     Ok(TaskAdmission {
-        _spend_guard: Some(spend_guard),
-        ..admission
+        _locks: locks,
+        existing,
+        budget,
     })
 }
 
-/// [`admit_into_task_envelope`] for work whose reservation the caller decides —
-/// an operation's execution session, which spends no model tokens. The lock
-/// and the ceiling check are the same ones.
+/// The task's own ceiling check of an admission: the task's sessions and its
+/// budget snapshot as read now, or the refusal when the reservation does not
+/// fit. The caller holds the task's admission lock
+/// ([`admit_sub_session_in_task`]).
 ///
-/// `estimate` maps the ceiling's unit (known only once the snapshot is read
-/// under the lock) to the reservation in that unit, or to the refusal text for
-/// work whose spend cannot be bounded in it.
-pub(crate) async fn admit_with_estimate(
+/// `estimate` maps the ceiling's unit (known only once the snapshot is read)
+/// to the reservation in that unit, or to the refusal text for work whose
+/// spend cannot be bounded in it.
+async fn check_task_ceiling(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
     estimate: impl FnOnce(crate::budget::BudgetUnit) -> Result<f64, String>,
     what: &str,
-) -> ServerResult<TaskAdmission> {
-    // Admission is SERIALIZED PER TASK, and by a lock the budget owns (M27).
-    //
-    // The unsafe interleaving is read-snapshot / create-session: two concurrent
-    // admissions that both read before either writes each see the same headroom
-    // and each admit against it. Held from here until the caller drops the
-    // returned guard, so the second caller's snapshot contains the first
-    // caller's reservation.
-    //
-    // M17 got this property for free on the graph path — `advance_graph` runs
-    // under `loop_state_lock` — and not at all on `spawnSession`. Inheriting it
-    // from loop-state meant nothing would have noticed if that lock moved. See
-    // [`admission_lock`] for what this still does not close and its bound.
-    let guard = admission_lock(task_id)?.lock_owned().await;
-
+) -> ServerResult<(Vec<Session>, crate::budget::BudgetSnapshot)> {
     let existing = task_sessions(state, tenant_ctx, task_id).await?;
     let budget = task_budget_snapshot_for(state, &existing).await?;
     // The reservation in the ceiling's unit, decided by the caller (see
@@ -4620,13 +4580,7 @@ pub(crate) async fn admit_with_estimate(
             budget.refuse(required, what),
         )));
     }
-
-    Ok(TaskAdmission {
-        _guard: guard,
-        _spend_guard: None,
-        existing,
-        budget,
-    })
+    Ok((existing, budget))
 }
 
 /// The agent a session will run, and the tier that chose it (if any).

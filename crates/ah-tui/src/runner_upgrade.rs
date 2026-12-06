@@ -898,6 +898,14 @@ impl UpgradeRunner {
         self.driver.is_waiting() || self.inflight.is_some()
     }
 
+    /// Whether the runner has time-driven work: a request waiting for its
+    /// quiet period, a preparation under way, or a fence whose stop is yet to
+    /// be taken. The recorder looks at the record about once a second while
+    /// this holds, and only at its own deadlines otherwise.
+    pub fn needs_ticks(&self) -> bool {
+        self.is_active() || self.fenced.is_some() || self.driver.is_fenced()
+    }
+
     /// The fenced upgrade, once the fence stands: what the step after it
     /// (stopping the agent and handing the session over) takes.
     pub fn take_fenced(&mut self) -> Option<Box<FencedUpgrade>> {

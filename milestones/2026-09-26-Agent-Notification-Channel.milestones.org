@@ -3861,3 +3861,89 @@
       status: passing
       falsifying_mutation: Adopting only the root (the re-listing admit loop in `AdoptedCgroup::adopt_under` reduced to the root's own `admit`): "the child that existed before the adoption is inside: 1979729 [1979727]" — the cgroup holds the root and nothing else.
       file: crates/ah-proc-contain/src/linux/cgroup/adopt.rs
+
+** M14: A session queue on servers whose database is not SQLite
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :complexity: medium
+   :END:
+
+*** Goal
+    A REST server whose database is PostgreSQL (or in memory) keeps its
+    sessions' agent notification queues, so anti-halting conclusions reach
+    the agent there as they do on a SQLite server
+    (=specs/Agent-Anti-Halting.md= § "Live command execution: the monitor in
+    the recorder", Configuration;
+    =specs/Agent-Notification-Channel.md= § "Whose queue a producer
+    publishes to").
+
+    Today the queue is a SQLite store. The REST executor hands such a
+    server's recorders =AH_NOTIFICATION_QUEUE_UNAVAILABLE= and no database,
+    and the recorder persists and records each conclusion but publishes it
+    nowhere, saying so once. An in-band conclusion falls back to the same
+    queue, so neither path reaches the agent.
+
+*** Deliverables
+    - [ ] A queue store for the server's own database (or a SQLite queue
+      store per executor that the server hands each recorder), scoped by
+      session and organization, with the replacement and retraction
+      semantics of M7.
+    - [ ] The REST executor hands every recorder a queue;
+      =AH_NOTIFICATION_QUEUE_UNAVAILABLE= is removed.
+
+*** Verification
+    - test_name: a_postgres_backed_servers_session_receives_its_stall_conclusion
+      file: crates/ah-rest-server/tests/
+      description: A session launched by a PostgreSQL-backed server runs a command that stalls; its conclusion reaches =ah agent monitor= for that session and organization, and the command's end retracts it.
+      status: pending
+
+** M15: The session's AHR is the queue's durable log
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :complexity: medium
+   :END:
+
+*** Goal
+    Every queue event is recorded in the session's =events.ahr= and the
+    queue is an index rebuilt from it, so a database restore loses no
+    event and a cursor past the tail is refused
+    (=specs/Agent-Notification-Channel.md= § "The session's AHR is the
+    queue's durable log"; operator decision 2026-12-04).
+
+    Today the queue lives only in the daemon database
+    (=agent_session_events=, =AgentEventQueue=); the AHR holds a delivery
+    only in the tier's own form (proxy note in =LlmTraffic=, injected
+    input, monitor output), and holds no undelivered event, retraction,
+    parent-queue event or queue id. A =--since= beyond the tail returns an
+    empty stream.
+
+*** Deliverables
+    - [ ] A structured session event for a queue line (id, kind, severity,
+      source, summary, follow_up, trust, correlation_id, retracted,
+      supersedes, supersession), written for every append, refresh,
+      replacement and retraction.
+    - [ ] Publishing writes the record before the event is visible to a
+      reader: through the recorder's session-event path while the recording
+      is live, and through the hub's tail-reopening =events.ahr= writer
+      after it ended.
+    - [ ] The daemon rebuilds =agent_session_events= from the AHR, keeping
+      the recorded ids, when the tables are missing or behind it.
+    - [ ] =ah agent monitor --since=, the drain endpoints and the reader
+      cursors refuse a cursor beyond the last assigned id with
+      =cursor_ahead=.
+
+*** Verification
+    - test_name: a_restored_daemon_database_rebuilds_the_queue_from_the_ahr
+      file: crates/ah-notification-routing/tests/
+      description: Events appended, replaced and retracted in a recorded session survive deleting the daemon database; the rebuilt queue serves the same ids and supersession to =--since=.
+      status: pending
+    - test_name: a_cursor_past_the_tail_is_refused_with_cursor_ahead
+      file: crates/ah-notification-routing/tests/
+      description: =ah agent monitor --since N= with N beyond the last assigned id exits with =cursor_ahead= and writes no event; =--since= the last id streams nothing and waits.
+      status: pending
+    - test_name: a_late_session_finished_is_appended_after_the_parent_recording_ended
+      file: crates/ah-notification-routing/tests/
+      description: A sub-session's =session.finished= published after the parent's recording ended is appended to the parent's =events.ahr= and survives a rebuild.
+      status: pending

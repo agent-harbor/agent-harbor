@@ -16,6 +16,7 @@ mod platform {
     use tokio_util::sync::CancellationToken;
     use tracing::{debug, info, warn};
 
+    use crate::helper_bin::{INTERPOSE_DAEMON, is_terminal_spawn_error};
     use crate::supervisor_process::{
         OwnedSupervisor, ProcessGroupGuard, TRANSPORT_TERMINATION_POLICY, configure_owned_process,
         terminate_and_reap,
@@ -26,7 +27,6 @@ mod platform {
     };
 
     const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentharborfs-interpose";
-    const DEFAULT_DAEMON_BIN: &str = "agentharborfs-daemon";
     const DEFAULT_TIMEOUT_MS: u32 = 5_000;
     const BACKOFF_MIN: Duration = Duration::from_secs(1);
     const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -40,6 +40,10 @@ mod platform {
         Runtime(String),
         #[error("failed to spawn agentharborfs-daemon: {0}")]
         Spawn(String),
+        /// `agentharborfs-daemon` cannot be resolved, or its resolved path
+        /// cannot be executed. Terminal: retrying cannot succeed.
+        #[error("{0}")]
+        HelperUnavailable(String),
         #[error("daemon did not become ready within {0:?}")]
         ReadyTimeout(Duration),
         #[error("operation cancelled")]
@@ -72,6 +76,12 @@ mod platform {
         /// a transport to start or stop.
         lifecycle: Mutex<()>,
         state: Mutex<InterposeState>,
+        /// Where helper resolution looks for `agentharborfs-daemon` instead
+        /// of the daemon's own `current_exe()` directory. `None` (the only
+        /// value outside tests) means the real `current_exe()` directory; the
+        /// test constructor sets it so "absent everywhere" is deterministic
+        /// even when a built helper sits beside the test binary.
+        helper_exe_dir_override: Option<PathBuf>,
     }
 
     struct InterposeState {
@@ -107,6 +117,17 @@ mod platform {
                     sessions: Vec::new(),
                     pending: Vec::new(),
                 }),
+                helper_exe_dir_override: None,
+            }
+        }
+
+        /// A manager that resolves its helper as if the daemon ran from
+        /// `exe_dir` (see [`Self::helper_exe_dir_override`]).
+        #[cfg(test)]
+        fn with_helper_exe_dir(exe_dir: PathBuf) -> Self {
+            Self {
+                helper_exe_dir_override: Some(exe_dir),
+                ..Self::new()
             }
         }
 
@@ -188,6 +209,20 @@ mod platform {
                 }
             }
 
+            // Resolve the helper before provisioning any runtime state. A
+            // missing `agentharborfs-daemon` is terminal and
+            // operator-actionable: the caller gets the searched candidates
+            // now, not the readiness timeout after the supervisor has retried
+            // the spawn `ENOENT` for 5 s (FS-Snapshots-Overview.md § "How the
+            // daemon resolves its helper binaries"). The supervisor spawns
+            // this resolved path and never re-resolves by `PATH`.
+            let daemon_bin = match &self.helper_exe_dir_override {
+                Some(dir) => INTERPOSE_DAEMON.locate_from(Some(dir)),
+                None => INTERPOSE_DAEMON.locate(),
+            }
+            .map_err(InterposeError::HelperUnavailable)?;
+            debug!(operation = "interpose_mount_daemon_bin_resolved", daemon_bin = %daemon_bin.display(), "Resolved agentharborfs-daemon binary");
+
             // Hold the state lock through synchronous preparation, supervisor
             // creation, and registration. Once the task exists there is no
             // await before `pending` owns it.
@@ -201,6 +236,7 @@ mod platform {
                 )?);
                 let session = Arc::new(ManagedInterposeSession::start(
                     request.clone(),
+                    daemon_bin,
                     runtime,
                     hint_signature,
                     LogConfig::new(log_level, log_to_file, log_dir),
@@ -433,6 +469,7 @@ mod platform {
     impl ManagedInterposeSession {
         fn start(
             spec: AgentHarborFsInterposeMountRequest,
+            daemon_bin: PathBuf,
             runtime: Arc<InterposeRuntimePaths>,
             hint_signature: MountHintSignature,
             log_config: LogConfig,
@@ -442,6 +479,7 @@ mod platform {
             let shutdown = CancellationToken::new();
             let supervisor = tokio::spawn(supervisor_loop(
                 spec.clone(),
+                daemon_bin,
                 runtime.clone(),
                 status.clone(),
                 shutdown.clone(),
@@ -827,13 +865,13 @@ mod platform {
 
     async fn supervisor_loop(
         spec: AgentHarborFsInterposeMountRequest,
+        daemon_bin: PathBuf,
         runtime: Arc<InterposeRuntimePaths>,
         status: Arc<Mutex<InterposeSupervisorSnapshot>>,
         shutdown: CancellationToken,
         log_config: LogConfig,
         _session_id: String,
     ) {
-        let daemon_bin = daemon_bin_from_env();
         let repo_root = match path_from_bytes(&spec.repo_root) {
             Ok(path) => normalize_repo_root(&path),
             Err(err) => {
@@ -855,6 +893,9 @@ mod platform {
 
         let mut backoff = BACKOFF_MIN;
         let mut restart_count = 0;
+        // Set when the session failed for a reason retrying cannot fix; the
+        // session then ends `Failed` with it instead of `Unmounted`.
+        let mut terminal_error: Option<String> = None;
 
         loop {
             if shutdown.is_cancelled() {
@@ -976,6 +1017,23 @@ mod platform {
                     }
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
+                Err(InterposeError::HelperUnavailable(message)) => {
+                    // A missing or unexecutable helper: report it at once
+                    // rather than retrying it with backoff until the mount's
+                    // readiness wait gives up with a blind timeout.
+                    warn!(error = %message, "agentharborfs-daemon cannot be executed; failing the session");
+                    update_status(
+                        &status,
+                        &runtime,
+                        AgentHarborFsFuseState::Failed,
+                        0,
+                        restart_count,
+                        Some(message.clone()),
+                    )
+                    .await;
+                    terminal_error = Some(message);
+                    break;
+                }
                 Err(err) => {
                     warn!(error = %err, "failed to spawn agentharborfs-daemon");
                     restart_count += 1;
@@ -998,13 +1056,18 @@ mod platform {
 
         cleanup_transient_paths_until_done(&runtime, &status, restart_count).await;
         cleanup_backstore_until_done(&runtime, &status, restart_count).await;
+        let final_state = if terminal_error.is_some() {
+            AgentHarborFsFuseState::Failed
+        } else {
+            AgentHarborFsFuseState::Unmounted
+        };
         update_status(
             &status,
             &runtime,
-            AgentHarborFsFuseState::Unmounted,
+            final_state,
             0,
             restart_count,
-            None,
+            terminal_error,
         )
         .await;
         runtime.reclaim_root();
@@ -1220,9 +1283,18 @@ mod platform {
                     .arg("--branch-view")
                     .arg(&view);
             }
+            // macOS: the same store, with no branch view (there is no FUSE
+            // mount to bind; everything reaches the core through the shim).
+            // A scratch `HostFs` core served interposed content from one
+            // path-mirrored upper that every branch of the session shared,
+            // so a write in one branch showed in its siblings and in a
+            // branch made from an earlier snapshot
+            // (`AgentHarborFS-Persistence.md` § The interpose transport,
+            // item 6 and "Order of work" step 3;
+            // issues/2026-11-26-macos-interpose-branches-leak-between-siblings-and-a-nested-ah-crashes-under-the-shim.org).
             None => {
                 cmd.arg("--backstore-mode")
-                    .arg("HostFs")
+                    .arg("Persistent")
                     .arg("--backstore-root")
                     .arg(&runtime.backstore_root);
             }
@@ -1253,7 +1325,16 @@ mod platform {
             "spawning agentharborfs-daemon via supervisor",
         );
 
-        let child = cmd.spawn().map_err(|err| InterposeError::Spawn(err.to_string()))?;
+        let child = cmd.spawn().map_err(|err| {
+            let message = format!("{}: {err}", binary.display());
+            if is_terminal_spawn_error(&err) {
+                InterposeError::HelperUnavailable(format!(
+                    "cannot execute agentharborfs-daemon at {message}"
+                ))
+            } else {
+                InterposeError::Spawn(message)
+            }
+        })?;
         let process_group = ProcessGroupGuard::for_child(&child).map_err(|error| {
             InterposeError::runtime(format!(
                 "failed to retain spawned agentharborfs-daemon process group: {error}"
@@ -1304,12 +1385,6 @@ mod platform {
         std::env::var("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_RUNTIME_DIR))
-    }
-
-    fn daemon_bin_from_env() -> PathBuf {
-        std::env::var("AGENTHARBORFS_INTERPOSE_DAEMON_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(DEFAULT_DAEMON_BIN))
     }
 
     fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, InterposeError> {
@@ -1473,8 +1548,9 @@ if [[ "$(uname -s)" == Linux ]]; then
     echo "expected --backstore-mode Persistent with a --branch-view directory, got '$backstore_mode' '$branch_view'" >&2
     exit 42
   fi
-elif [[ "$backstore_mode" != "HostFs" ]]; then
-  echo "expected --backstore-mode HostFs, got '$backstore_mode'" >&2
+elif [[ "$backstore_mode" != "Persistent" || -n "$branch_view" ]]; then
+  # macOS: a store of its own and no branch view (no FUSE mount there).
+  echo "expected --backstore-mode Persistent without --branch-view, got '$backstore_mode' '$branch_view'" >&2
   exit 42
 fi
 if [[ -z "$backstore_root" || ! -d "$backstore_root" ]]; then
@@ -1555,6 +1631,213 @@ while true; do sleep 1; done
                     .parse()
                     .ok()
             })
+        }
+
+        /// Restores an environment variable when the test ends, so a test
+        /// run in one process (`cargo test`) does not leak its setting.
+        struct ScopedEnv {
+            key: &'static str,
+            old: Option<std::ffi::OsString>,
+        }
+
+        impl ScopedEnv {
+            fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+                let old = std::env::var_os(key);
+                std::env::set_var(key, value);
+                Self { key, old }
+            }
+
+            fn remove(key: &'static str) -> Self {
+                let old = std::env::var_os(key);
+                std::env::remove_var(key);
+                Self { key, old }
+            }
+        }
+
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                match self.old.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        /// The interpose daemon is searched exactly like the FUSE host
+        /// (`fuse_manager`'s `host_bin_candidates_*`): beside the snapshots
+        /// daemon first, then a sibling `libexec/`, and never by bare name
+        /// on the ambient `PATH` (FS-Snapshots-Overview.md § "How the daemon
+        /// resolves its helper binaries").
+        #[test]
+        fn daemon_bin_candidates_search_sibling_then_libexec() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            let exe_dir = PathBuf::from("/opt/agent-harbor/bin");
+            let candidates = INTERPOSE_DAEMON.candidates(Some(&exe_dir));
+            assert_eq!(
+                candidates.first(),
+                Some(&exe_dir.join("agentharborfs-daemon")),
+                "the daemon's own directory must come first: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&PathBuf::from(
+                    "/opt/agent-harbor/libexec/agentharborfs-daemon"
+                )),
+                "libexec sibling missing: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&PathBuf::from(
+                    "/opt/agent-harbor/libexec/agent-harbor/agentharborfs-daemon"
+                )),
+                "libexec/agent-harbor sibling missing: {candidates:?}"
+            );
+            assert!(
+                candidates.iter().all(|c| c.is_absolute()),
+                "resolution must not fall back to a bare PATH name: {candidates:?}"
+            );
+        }
+
+        #[test]
+        fn daemon_bin_candidates_adds_profile_dir_for_test_binary() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            let exe_dir = PathBuf::from("/work/target/debug/deps");
+            let candidates = INTERPOSE_DAEMON.candidates(Some(&exe_dir));
+            assert!(
+                candidates.contains(&PathBuf::from("/work/target/debug/agentharborfs-daemon")),
+                "profile-dir fallback missing for a deps/ test binary: {candidates:?}"
+            );
+        }
+
+        #[test]
+        fn daemon_bin_candidates_empty_without_exe_dir() {
+            let _env = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            assert!(
+                INTERPOSE_DAEMON.candidates(None).is_empty(),
+                "no exe dir must mean no candidates, never a bare PATH name"
+            );
+        }
+
+        /// With `agentharborfs-daemon` nowhere (no override, nothing beside
+        /// the daemon or in a sibling `libexec/`, and not on `PATH` either),
+        /// a mount request fails at once with the searched candidates, well
+        /// under the 5 s readiness wait, and provisions nothing (issue
+        /// 2026-12-01-the-fleet-snapshot-daemon-cannot-start-an-interpose-branch-...).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn mount_fails_at_once_when_the_daemon_binary_is_absent_everywhere() {
+            let _lock = GUARD.lock().await;
+            let runtime_dir = tempdir().unwrap();
+            let repo_dir = tempdir().unwrap();
+            let prefix = tempdir().unwrap();
+            let bin_dir = prefix.path().join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let _runtime =
+                ScopedEnv::set("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
+            let _bin = ScopedEnv::remove("AGENTHARBORFS_INTERPOSE_DAEMON_BIN");
+            // An empty PATH: a bare-name spawn cannot find a host-installed
+            // helper either, so the outcome does not depend on this machine.
+            let _path = ScopedEnv::set("PATH", prefix.path());
+
+            let manager = AgentHarborFsInterposeManager::with_helper_exe_dir(bin_dir.clone());
+            let mut request = sample_request(repo_dir.path());
+            request.mount_timeout_ms = 0; // the production default: 5 s
+            let started = Instant::now();
+            let result = manager
+                .mount(
+                    request,
+                    Some(hints_for(runtime_dir.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "test-session",
+                )
+                .await;
+            let elapsed = started.elapsed();
+            let error = match result {
+                Ok(status) => panic!("mount without a daemon binary succeeded: {status:?}"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "an unresolvable helper must fail at once, took {elapsed:?}: {message}"
+            );
+            assert!(
+                !matches!(error, InterposeError::ReadyTimeout(_)),
+                "the real cause must not surface as a readiness timeout: {message}"
+            );
+            for needle in [
+                "agentharborfs-daemon not found".to_string(),
+                "AGENTHARBORFS_INTERPOSE_DAEMON_BIN".to_string(),
+                bin_dir.join("agentharborfs-daemon").display().to_string(),
+                prefix.path().join("libexec/agentharborfs-daemon").display().to_string(),
+            ] {
+                assert!(
+                    message.contains(&needle),
+                    "error lacks {needle:?}: {message}"
+                );
+            }
+            assert!(
+                backstore_entries(runtime_dir.path()).is_empty(),
+                "a refused mount must provision no backstore"
+            );
+            assert_eq!(
+                AgentHarborFsFuseState::from_code(manager.status().await.state),
+                AgentHarborFsFuseState::Unmounted
+            );
+        }
+
+        /// A helper that resolves but cannot be executed (here its
+        /// interpreter is missing, so `execve` fails with `ENOENT`) is
+        /// terminal: the supervisor reports it instead of retrying the spawn
+        /// with backoff until the readiness wait expires.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_daemon_binary_that_cannot_execute_fails_the_mount_at_once() {
+            let _lock = GUARD.lock().await;
+            let runtime_dir = tempdir().unwrap();
+            let repo_dir = tempdir().unwrap();
+            let stub_dir = tempdir().unwrap();
+            let broken = stub_dir.path().join("agentharborfs-daemon");
+            std::fs::write(&broken, "#!/nonexistent/agentharborfs-test-interpreter\n").unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let _runtime =
+                ScopedEnv::set("AGENTHARBORFS_INTERPOSE_RUNTIME_DIR", runtime_dir.path());
+            let _bin = ScopedEnv::set("AGENTHARBORFS_INTERPOSE_DAEMON_BIN", &broken);
+
+            let manager = AgentHarborFsInterposeManager::new();
+            let mut request = sample_request(repo_dir.path());
+            request.mount_timeout_ms = 0;
+            let started = Instant::now();
+            let result = manager
+                .mount(
+                    request,
+                    Some(hints_for(runtime_dir.path())),
+                    "info",
+                    false,
+                    Path::new("/tmp"),
+                    "test-session",
+                )
+                .await;
+            let elapsed = started.elapsed();
+            let error = match result {
+                Ok(status) => panic!("mount with an unexecutable daemon succeeded: {status:?}"),
+                Err(error) => error,
+            };
+            let message = error.to_string();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "an unexecutable helper must fail at once, took {elapsed:?}: {message}"
+            );
+            assert!(
+                !matches!(error, InterposeError::ReadyTimeout(_)),
+                "the real cause must not surface as a readiness timeout: {message}"
+            );
+            assert!(
+                message.contains(&broken.display().to_string()),
+                "error must name the binary: {message}"
+            );
+            manager.unmount().await.expect("the failed session must still clean up");
         }
 
         /// Verifies that interpose manager can mount and unmount a stub daemon.

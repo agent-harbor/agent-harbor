@@ -260,6 +260,24 @@ curl -I https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-la
 # Should return: HTTP/2 200
 ```
 
+An HTTP 200 shows only that the bucket serves the file. Verify that it is the release's,
+with the release key imported (`curl -fsSL https://apt.agent-harbor.com/gpg-key.asc | gpg --import`):
+
+```bash
+base=https://downloads.agent-harbor.com/linux
+curl -fsSLO "$base/latest/SHA256SUMS" -O "$base/latest/SHA256SUMS.asc"
+gpg --verify SHA256SUMS.asc SHA256SUMS
+name="$(awk '/x86_64-linux/ {print $2}' SHA256SUMS)"   # names the versioned file
+ver="${name#agent-harbor-portable-}"; ver="${ver%-x86_64-linux.tar.gz}"
+curl -fsSLO "$base/v$ver/$name"
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+These requests show that each bucket serves its content. That the content is right is shown by
+installing from it: the release workflow's `verify-apt-repo.sh`, `verify-yum-repo.sh`,
+`verify-arch-repo.sh` and `verify-alpine-repo.sh` steps install from each built repository in a
+clean container.
+
 ### Test DNS Resolution
 
 ```bash
@@ -346,10 +364,29 @@ script, which supports all four repository types:
       --arch-repo dist/arch-repo
 ```
 
-The upload script configures rclone and syncs each repository to its corresponding
-R2 bucket (`apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`,
+The upload script configures rclone and publishes each repository to its
+corresponding R2 bucket (`apt-agent-harbor`, `yum-agent-harbor`, `apk-agent-harbor`,
 `arch-agent-harbor`). Each repository domain also serves an auto-generated
 `index.html` landing page with setup instructions for end users.
+
+A publication is consistent at every moment a client can observe it:
+
+1. **Packages first.** New package files and unsigned indexes are uploaded
+   under names that never change, and each is read back and its hash checked
+   before anything refers to it.
+2. **Signed metadata last.** The signed metadata (`InRelease`, `Release.gpg`,
+   `repomd.xml.asc` and `repomd.xml`, `APKINDEX.tar.gz`, the Arch database) is
+   uploaded after every file it names is in place. Uploading it is the commit
+   point of the release: before it, clients see the previous release; after
+   it, the new one. A run that stops earlier leaves the previous release
+   intact and is completed by running it again.
+3. **Old packages outlive the metadata that names them.** A package the new
+   metadata no longer lists is deleted only after a retention period (at least
+   the longest metadata cache lifetime plus a day), so a client holding the
+   previous metadata can still fetch what it lists.
+4. **One publication at a time.** Publications to these buckets share one
+   workflow concurrency group across all tags and dispatches, so two releases
+   never interleave their uploads.
 
 ## Cost Considerations
 
@@ -417,19 +454,13 @@ medium projects.
 
 **Problem:** Users see stale package metadata after release
 
-**Solution:** R2 caching can be configured via Cloudflare Cache Rules:
-
-1. Go to **Caching** > **Cache Rules**
-2. Create a rule for `apt.agent-harbor.com/*`:
-   - Set TTL based on your release frequency
-   - Consider shorter TTL for `InRelease` and `repomd.xml`
-
-Or add cache-control headers during upload:
-
-```bash
-rclone copy dist/apt-repo/dists/ r2:apt-agent-harbor/dists/ \
-  --header-upload "Cache-Control: max-age=300"
-```
+**Solution:** The upload script serves metadata with
+`Cache-Control: no-store, max-age=0, must-revalidate` and purges the metadata
+URLs from the Cloudflare cache after the commit point, so a client sees new
+metadata on its next `apt update` or `dnf makecache`. Stale metadata is
+harmless anyway: the packages it lists are retained (point 3 above). If a
+client still sees old metadata, check that no Cache Rule overrides the
+upload's `Cache-Control` for the metadata paths.
 
 ## Security Considerations
 
@@ -441,9 +472,24 @@ rclone copy dist/apt-repo/dists/ r2:apt-agent-harbor/dists/ \
 
 ### Content Security
 
-- All packages should be GPG-signed (see [Linux Package Signing](how-to-set-up-linux-package-signing.md))
-- Repository metadata (InRelease, repomd.xml) should be signed
-- Users verify signatures before installing packages
+Each repository's index is signed, and the client verifies it against a key it installed first:
+
+| Repository                                              | Signed object                                | Key users install                                       |
+| ------------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------- |
+| APT                                                     | `InRelease` / `Release.gpg`                  | `gpg-key.asc` (release GPG key)                         |
+| YUM/DNF                                                 | `repodata/repomd.xml` (`repo_gpgcheck=1`)    | `gpg-key.asc` (release GPG key)                         |
+| Alpine APK                                              | `APKINDEX.tar.gz`                            | `keys/agent-harbor.rsa.pub` (an RSA key, not a GPG key) |
+| Arch                                                    | the repository database (`agent-harbor.db`)  | `gpg-key.asc` (release GPG key), through `pacman-key`   |
+| Portable tarballs (`downloads.agent-harbor.com/linux/`) | `SHA256SUMS`, by `SHA256SUMS.asc` (detached) | `gpg-key.asc` (release GPG key)                         |
+
+The portable tarballs are not a repository: each release publishes `SHA256SUMS` and its
+detached signature `SHA256SUMS.asc` beside them, and `latest/` carries the same two files
+([Packaging.md § Linux portable tarball authentication](../../specs/Packaging.md#linux-portable-tarball-authentication)).
+
+The GPG key and the DEB/RPM side are set up in
+[Linux Package Signing](how-to-set-up-linux-package-signing.md); the Alpine RSA key and the Arch
+database signature are milestone IS-M4 of
+[Install Script and Nix Route](../../milestones/2026-11-19-Install-Script-and-Nix-Route.milestones.org).
 
 ### Audit Logging
 

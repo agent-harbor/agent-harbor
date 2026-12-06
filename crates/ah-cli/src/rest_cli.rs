@@ -306,6 +306,20 @@ impl RestTarget {
         Self::from_client(client)
     }
 
+    /// This machine's daemon, whatever server the flags or the configuration
+    /// name: for a command that answers from this machine before it asks a
+    /// server (`ah session run`, whose local session is in no server's
+    /// catalog). Observer-safe, as the attach's own daemon lookup is: a daemon
+    /// of another version is used, not replaced. The caller decides whether
+    /// asking is allowed at all; a direct `--api-base-url` never reaches here
+    /// (`specs/Remote-Mode.md` §4).
+    pub(crate) async fn this_machines_daemon() -> Result<Self> {
+        let auth = resolve_auth(&RestTargetArgs::default());
+        let base_url =
+            ensure_local_daemon_rest_base_url(&auth, LocalDaemonEnsureMode::Observer).await?;
+        Self::from_base_url(&base_url, auth)
+    }
+
     pub(crate) fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
         let client = RestClient::from_url(base_url, auth)
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
@@ -408,6 +422,24 @@ impl RestTarget {
         body: &B,
     ) -> Result<T> {
         self.request_json(Method::POST, path, Some(body)).await
+    }
+
+    /// [`Self::post_json`] with `extra` headers beside the credential's: an
+    /// approval front-end's decision proof (APR-AREQ12).
+    pub async fn post_json_with_headers<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+        extra: reqwest::header::HeaderMap,
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let body = serde_json::to_value(body).context("encode the request body")?;
+        let response = self
+            .send_authorized(|headers| {
+                self.http.post(url.clone()).headers(headers).headers(extra.clone()).json(&body)
+            })
+            .await?;
+        self.handle_json_response(response).await
     }
 
     pub async fn put_json<T: DeserializeOwned, B: Serialize>(

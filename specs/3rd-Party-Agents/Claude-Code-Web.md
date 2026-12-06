@@ -22,7 +22,20 @@ Verified against Claude Code 2.1.322 (binary inspection) and live, read-only, wi
 | Full `claudeAiOauth` login with scopes `user:profile` and `user:sessions:claude_code` | works                                    | works with the access token as a bearer |
 | `claude setup-token` value (`user:inference` only)                                    | fails: `Unable to get organization UUID` | not usable                              |
 
-`claude` also reads `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` and `CLAUDE_CODE_OAUTH_CLIENT_ID` from the environment. Whether a vault-held refresh token plus the full scope list yields a working `--cloud` login without an interactive `/login` is **unverified** and is milestone CLD-M1's first test.
+`claude` also reads `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` and `CLAUDE_CODE_OAUTH_CLIENT_ID` from the environment. Binary inspection of 2.1.322 (2026-11-23): only `claude auth login` reads the refresh-token variables. It requires `CLAUDE_CODE_OAUTH_SCOPES` with them, refreshes the token once without a browser, fetches the profile and stores a full login in its `CLAUDE_CONFIG_DIR`. A plain `claude` or `claude --cloud` ignores them. Whether a vault-held refresh token plus the full scope list yields a working `--cloud` login this way is **unverified live** and is milestone CLD-M1's first test. Agent Harbor's own route mints and materializes the login without giving the CLI the refresh token ([Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1)).
+
+#### Passkeys and trusted devices
+
+Agent Harbor uses no passkey and enrolls no trusted device (operator decision, 2026-11-26). Unattended re-login is the email magic link through the one Gmail account dedicated to Agent Harbor (CLD-AREQ6); no TOTP seed, passkey or other second factor is stored or enrolled.
+
+claude.ai has no passkey sign-in: its sign-in page offers Google, Apple and the email link or code. The passkey Claude offers to create is a **Trusted Devices** credential, listed under Trusted devices in claude.ai settings, which Claude Desktop requests after login as device proof for Remote Control and cloud sessions. The 2.1.322 binary holds `bridge_trusted_device_enroll`, `tengu_sessions_elevated_auth_enforcement` and `require_trusted_devices`, and the refusal codes `untrusted_device` and `no_device_proof`.
+
+If Anthropic enforces trusted devices on an account, its requests from a launch host are refused with one of those codes. That refusal is a named failure of its own, never an expired login, and no re-login is attempted, because a new login on the same untrusted host is refused the same way:
+
+- the OAuth code exchange, profile and held refresh report `trusted-device-required` (`FullLoginError::TrustedDeviceRequired`, and the held-login code `remote_proxy_held_credential_trusted_device_required`, shown as `held: trusted device required (<code>)`), and the refresh keeps the stored login;
+- the cloud-session client reports `trusted_device_required` (exit status 11), checked before the 401 rule, and `ah cloud watch` stops on it as it does on a lost login.
+
+A refusal is recognised by a JSON string value (at most four levels deep), or a whole plain-text body, equal to one of the two codes; the live wire shape is unverified. Enrolling a trusted device would need a new operator decision.
 
 ### Endpoints (base `https://api.anthropic.com`)
 
@@ -36,6 +49,8 @@ Headers: `Authorization: Bearer <access token>`, `anthropic-version: 2023-06-01`
 | `POST /v1/code/sessions/{id}/events` `{events:[…]}`              | queues a user message (what `claude -p … --cloud <id>` does); the CLI answers a `control_request` with a `control_response` event through the same call (**answering an approval this way is unverified**, CLD-M2)                                                                                                                                                                                                                                                                                                  |
 | `GET /v1/code/sessions/watch`                                    | a `text/event-stream` resumed with `Last-Event-ID` (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `POST /v1/code/sessions/{id}/archive` `{}`                       | archives the session (read from the binary on 2026-11-23); not called live                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `GET /api/oauth/organizations/{org}/sync/github/auth`            | `{is_authenticated, auth_source}`: the claude.ai account's GitHub connection; header `x-organization-uuid` (read from the binary on 2026-11-26, `checkGithubTokenSynced`); not called live                                                                                                                                                                                                                                                                                                                          |
+| `GET /api/oauth/organizations/{org}/code/repos/{owner}/{name}`   | `{repo: {default_branch, …}, status: {app_installed}}`, `status` null when undetermined; a 401 with `error.details {error_code: auth_required, type: github}` when GitHub is not connected, a 404 `github_resource_not_found` for an unseen repository (read from the binary on 2026-11-26, `checkGithubAppInstalled`, the call `claude --cloud` makes before it creates a session); not called live                                                                                                                |
 
 The `rate_limit_event` payload carries `rate_limit_info.unifiedWindows.{five_hour,seven_day,seven_day_overage_included}` with `utilization` (0 to 1), `resetsAt` (epoch seconds) and `status`: **per-account usage headroom, read from any live session of the account, with no hub involved**.
 
@@ -55,8 +70,8 @@ Operator decisions of 2026-11-19 are marked (operator).
 - **CLD-AREQ2 States.** Fixed states derived from the API, not from the screen: `running`, `waiting-approval` (`worker_status = requires_action`; the pending tool and command are recorded), `waiting-limit` (a `rate_limit_event` with `status` other than `allowed` and the last turn ended), `waiting-github` (the attach-repository approval), `idle` (idle with no pending request), `finished` (idle and a branch or the task's declared outcome delivered), `archived`, `failed`. The mapping is one tested function; unknown values map to `unknown` and raise a fleet-attention item.
 - **CLD-AREQ3 Commands.** `ah cloud launch | list | status | log | send | approve | archive | teleport | land`, all `--json`-capable. `list` and `status` read the API; `log` prints the event stream (assistant text, commands, results) with `--follow`; `send` posts a user message; `approve` answers a pending `can_use_tool` request only when the repository's policy allows it and records who approved what; `teleport` opens the session in a tmux pane for an operator and is never needed for reading.
 - **CLD-AREQ4 Events.** State transitions are events into the coordinator and fleet-attention (waiting-approval, waiting-limit, waiting-github, finished, failed, silent for longer than a configured time). A batch is complete when each of its sessions is `finished`, `archived` or `failed`.
-- **CLD-AREQ5 Preflight.** Before a batch, per account: login valid with the full scope; GitHub connected; the Claude app reaches every repository of the batch; a test session pushes and deletes `claude/canary-<account>` in the designated scratch repository; usage headroom (the account's `unifiedWindows` against the batch size). Any failure stops the batch for that account and names the failing check. The check is one command, `ah cloud preflight --account A --repos R…`, and `launch` refuses without a passing preflight no older than a configured age.
-- **CLD-AREQ6 Logins without the operator (operator).** The vault holds each account's full login (refresh token) and refreshes it unattended; the interactive login happens once per account, through an AH-managed browser profile ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md) CDP consent flow, extended to the full-login scopes). Re-login on expiry uses the email magic-link channel: the operator dedicates one Gmail account to Agent Harbor that receives Claude's login mail ([Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)); the sender-scoped forwarding rule applies, and TOTP seeds are not stored. Passkeys: the operator reports that Claude recently allowed associating a passkey and could not find where it signs in; CLD-M1 finds out whether a passkey login exists and whether an AH soft-passkey can use it, and the operator decides then. Launch hosts take the login from the vault into a per-account `CLAUDE_CONFIG_DIR` and never use the default `~/.claude`.
+- **CLD-AREQ5 Preflight.** Before a batch, per account: login valid with the full scope; GitHub connected; the Claude app reaches every repository of the batch; a test session pushes and deletes `claude/canary-<account>` in the operator's designated canary repository (`cloud.preflight.canary-repository`, a private repository with the Claude GitHub app installed); usage headroom (the account's `unifiedWindows` against the batch size). Any failure stops the batch for that account and names the failing check. The check is one command, `ah cloud preflight --account A --repos R…`, and `launch` refuses without a passing preflight no older than a configured age.
+- **CLD-AREQ6 Logins without the operator (operator).** The vault holds each account's full login (refresh token) and refreshes it unattended; the interactive login happens once per account, through an AH-managed browser profile ([Credential-Minting-and-Sync.md](../Credential-Minting-and-Sync.md) CDP consent flow, extended to the full-login scopes). Re-login on expiry uses the email magic-link channel: the operator dedicates one Gmail account to Agent Harbor that receives Claude's login mail ([Email-Login-Link-Forwarding.md](../Email-Login-Link-Forwarding.md)); the sender-scoped forwarding rule applies, and TOTP seeds are not stored. No passkey is used and no trusted device is enrolled; a trusted-device refusal is a distinct failure, not an expired login ([§ Passkeys and trusted devices](#passkeys-and-trusted-devices)). Launch hosts take the login from the vault into a per-account `CLAUDE_CONFIG_DIR` and never use the default `~/.claude`.
 - **CLD-AREQ7 Launching.** Any strong executor holding the account's vault login may launch (operator). Launches go through one launcher per host that owns the pty, the trusted working directory, a per-host concurrency and spacing limit (default: one launch per 20 seconds, at most one in flight, refuse above a load threshold) and the record in CLD-AREQ1. Clones are shared (one clone per repository per host, not per session): the session starts from the remote's revision and needs no local checkout beyond the git remote.
 - **CLD-AREQ8 Several repositories.** A session can push only to what its environment attached. `ah cloud launch --repo A --repo B` attaches several repositories when the API or `--cloud` allows it (CLD-M2 measures); otherwise the session writes a patch bundle beside its issue and `ah cloud land` applies it.
 - **CLD-AREQ9 Landing.** `ah cloud land <session>` fetches the session's `claude/*` branch (or applies its patch bundle) in a checkout on the executor, runs the repository's pre-push gates, and pushes to the landing branch under the repository's rules, never force and never bypassing hooks; it reports each step in the registry.
@@ -121,6 +136,8 @@ The client takes an access token from a `TokenSource`:
 The account label (`oauthAccount.emailAddress`) is read from `.claude.json`, which Claude Code keeps outside its default config dir: with an explicit config dir (`--claude-config-dir`, else `CLAUDE_CONFIG_DIR`) it is `<dir>/.claude.json`; with the default `~/.claude` it is `~/.claude.json`, and `~/.claude/.claude.json` is read only when `~/.claude.json` is absent.
 
 A token past its `expiresAt` is refused with `login_expired` before any request. A 401 maps to `login_expired` too. **The client never refreshes a login.** Refreshing rotates the refresh token, which belongs to the holder (CLD-AREQ6 and CLD-AREQ13; the vault route is CLD-M1). The token never appears in `Debug` output, logs, errors or the registry.
+
+On a launch host the directory comes from the vault: `ah credentials materialize <ACCOUNT> --claude-config-dir <dir>` writes the held full login's current access token (refreshed first under the held-login lock when it expires within 30 minutes) with a placeholder refresh token, and `ah cloud … --claude-config-dir <dir>` reads it ([Credential-Minting-and-Sync.md § Full-Login Consent Mint and Custody](../Credential-Minting-and-Sync.md#full-login-consent-mint-and-custody-cld-m1)). A materialized directory's `.claude.json` holds no `oauthAccount`, so `ah cloud` takes the label from `--account` or the registry record there.
 
 ### States (CLD-AREQ2)
 
@@ -200,15 +217,16 @@ Every command takes `--json`, `--account <label>` (recorded on the record; defau
 
 Exit codes:
 
-| Code | Meaning                                                               |
-| ---- | --------------------------------------------------------------------- |
-| 0    | success                                                               |
-| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)   |
-| 3    | `login_missing` or `login_expired`                                    |
-| 4    | `not_found`                                                           |
-| 5    | another API or transport error                                        |
-| 6    | `device_bound_session`                                                |
-| 7    | `session_archived` (`send` to an archived session; nothing is posted) |
+| Code | Meaning                                                                |
+| ---- | ---------------------------------------------------------------------- |
+| 0    | success                                                                |
+| 2    | usage error (including `invalid_session_id` and `invalid_base_url`)    |
+| 3    | `login_missing` or `login_expired`                                     |
+| 4    | `not_found`                                                            |
+| 5    | another API or transport error                                         |
+| 6    | `device_bound_session`                                                 |
+| 7    | `session_archived` (`send` to an archived session; nothing is posted)  |
+| 11   | `trusted_device_required` (the host is refused as an untrusted device) |
 
 The JSON error form is `{"error": {"code", "message"}}`.
 
@@ -465,6 +483,126 @@ The record of CLD-AREQ1 gains `lands`, a list with one entry per landing target 
 | `host`, `updated_at_ms`                  | where and when the step was recorded                                                                                             |
 
 **Merge.** Entries with the same key are merged by taking the one with the higher `updated_at_ms` (ties broken by a fixed order of the other fields); entries with different keys are kept side by side, sorted by key. That is a join per key, so the record's merge stays commutative, associative and idempotent. At most 20 entries; each text field is one line within the record's limits and is refused when it looks like a secret. `lands` is stored as a JSON column (migration `…_cloud_session_lands`, both backends), and the hub shares it through the existing `POST /api/v1/cloud-sessions`. A hub built before the column answers records without it; the device keeps its entries and leaves the record marked not yet shared until the hub is upgraded.
+
+## Design: preflight, launcher and depletion policy (CLD-M3)
+
+How CLD-AREQ5, CLD-AREQ7 and CLD-AREQ10 are built. The CLD-M3 driver wrote this section on 2026-11-26. A point it does not settle is marked **open**, and the answer goes to `cloud-mgr`.
+
+### Accounts and their logins
+
+An account is named by a **label**: lower-case letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 64 characters (`zk-metacraft-labs-com`). The label is what the launcher records as the session's `account`, and it is part of the canary branch's name, so it must be a valid piece of a git ref.
+
+Each account's login material lives in a per-account Claude config dir, never the default `~/.claude` (CLD-AREQ6). The launcher and the preflight read it through one trait, `ah_claude_cloud::login::AccountLogins`, which answers an `AccountLogin` for a label:
+
+- `config_dir`: the directory passed to `claude` as `CLAUDE_CONFIG_DIR` and read by the API client (`.credentials.json`, `.claude.json`);
+- `scopes` and `expires_at_ms`: read from `.credentials.json` → `claudeAiOauth` (the token itself is never read by the trait);
+- `organization_uuid`: `oauthAccount.organizationUuid` of the dir's `.claude.json`, which the GitHub calls below need.
+
+Until CLD-M1 lands the vault-held full login, the implementation is `ConfigDirLogins`: the dir is `cloud.accounts.<label>.claude-config-dir`, else `<state dir>/cloud-accounts/<label>`, where the state dir is Agent Harbor's (`AH_HOME`, else `~/.local/state/agent-harbor` on Linux). CLD-M1 replaces it with an implementation that first materialises the vault's login into that same dir under the held-login lock; nothing else changes. Tests use an in-memory implementation.
+
+`cloud.accounts.<label>.limits-account` (optional) names the account in `ah account-limits` (`claude:<name>`), the second source of usage readings (below).
+
+### Usage readings
+
+A **usage reading** is one account's `five_hour` and `seven_day` windows at one moment: `utilization` (0 to 1), `resetsAt` (epoch seconds on the wire, kept in milliseconds) and `status` (`allowed`, `allowed_warning`, `rejected`), from `rate_limit_info.unifiedWindows` (§ Verified programmatic surface). Two sources:
+
+1. **The sessions' `rate_limit_event`s.** `ah cloud status`, each `ah cloud watch` pass that reads an events page, and the preflight's canary and probe sessions record the newest `rate_limit_event` they read as a reading of the account of the session's record, in the registry (§ Records in the registry). The event's `created_at` is the reading's `observed_at_ms`. `external_metadata.rate_limit_info` of a list row is not a reading: it does not say when it was observed.
+2. **`ah account-limits`.** When `limits-account` is set, its latest account-wide `rolling_5h` and `weekly` windows (`used_percent` / 100, `reset_at_ms`, `observed_at_ms`) form a reading too.
+
+The newer of the two is the account's reading. A reading is **fresh** for 15 minutes after it was observed; an older one is **stale** and is never used to decide anything: the caller refreshes it with a probe (below) or refuses.
+
+A window **has headroom above the floor** when `1 − utilization > floor` and its `status` is not `rejected`. A window whose `resetsAt` has passed has rolled over since the reading: the reading is stale for that window, whatever its age.
+
+### `ah cloud preflight` (CLD-AREQ5)
+
+```
+ah cloud preflight --account A [--account B …] --repos R [R …] [--batch-size N]
+```
+
+For each account, the checks run in this order. Each has a stable name; the first failure ends the account's preflight, the checks after it are `skipped`, and the failure names the check:
+
+| Check         | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Fails when                                                                                                                                                                                                                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `login`       | reads the account's `AccountLogin`, then lists one page of sessions (`GET /v1/code/sessions?limit=1`) with its access token                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | no login material; a scope missing from `user:profile`, `user:sessions:claude_code`; expired; no `organizationUuid`; the list answers 401 (`login_expired`) or any other error                                                                                                                                                                                  |
+| `github`      | `GET /api/oauth/organizations/<org>/sync/github/auth` (header `x-organization-uuid: <org>`): the claude.ai account's GitHub connection                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `is_authenticated` is not `true`, or any answer other than 200                                                                                                                                                                                                                                                                                                  |
+| `repo-access` | for every repository of `--repos`, `GET /api/oauth/organizations/<org>/code/repos/<owner>/<name>`, the call `claude --cloud` itself makes before it creates a session. A 200 with `status.app_installed = true` passes; `false` passes only when the `github` check found the token synced (the CLI's `token-sync` fallback)                                                                                                                                                                                                                                                                                  | `app_installed` false without a synced token; `status` null (the install state is undetermined: fail closed); 401 with `error.details {error_code: auth_required, type: github}` (GitHub not connected); 404 `github_resource_not_found` (no such repository visible); any other answer                                                                         |
+| `canary`      | a session launched through the launcher (below) in the canary repository `cloud.preflight.canary-repository` (`owner/name`, cloned as `https://github.com/<owner>/<name>`), told to push `claude/canary-<account>` at the default branch's tip and then delete it. The preflight polls the session (every 10 seconds, for at most `cloud.launch.canary-timeout`, default `15m`) until it stops. It passes when the session stopped as `finished` or `idle`, its `current_branches` names the canary branch (so it pushed), and `git ls-remote --heads <canary repository>` no longer lists it (so it deleted) | no canary repository is configured, or it is not `owner/name` (fail closed, naming the key: the preflight never chooses or creates one); the launch is refused or fails; the session ends `waiting-github` (it cannot push), `waiting-approval`, `waiting-limit`, `failed` or `unknown`, or does not stop in time; the branch was not pushed, or is still there |
+| `headroom`    | the account's reading (§ Usage readings), which the canary has just refreshed. The `seven_day` window must keep the floor after the batch: `1 − utilization − batch_size × session-share > floor`; the `five_hour` window must have headroom above the floor                                                                                                                                                                                                                                                                                                                                                  | no fresh reading (never assumed); a window missing, rolled over or `rejected`; either inequality false                                                                                                                                                                                                                                                          |
+
+The GitHub calls and their answers were read from the 2.1.322 binary on 2026-11-26 (`checkGithubTokenSynced`, `checkGithubAppInstalled`); they are **binary-verified only** until the cleared account's live run.
+
+`--batch-size` defaults to the number of `--repos`.
+
+**The floor and the session share** (decision of `cloud-mgr`, 2026-11-26). `headroom-floor` (default `0.05`) and `session-share` (default `0.003`, the share of the `seven_day` window one session is expected to use) are set in `[cloud.launch]` and overridden per account in `[cloud.accounts.<label>]`. Both defaults are estimates from the manual run: about 280 sessions in 31 batches, in which `zk-metacraft-labs-com` reached 98 % of its week after 228 sessions plus the fleet's own work on that account.
+
+**Calibrating the session share.** Each launch records the `seven_day` reading it was decided by (§ Device tables). The launcher refines an account's `session-share` from what followed: the launches are grouped by the reading they used, and between two consecutive readings of the same `seven_day` window (equal `resetsAt` within a minute) the sample is the rise in utilization divided by the number of launches made on the earlier reading. The calibrated share is the median of the account's samples when it has at least 3 (falling or unchanged utilization gives no sample), clamped to `[0.0005, 0.05]`; with fewer, the configured value is used. The fleet's other use of the account counts into the rise, so the estimate errs high, which keeps the floor. The value used and its source (`configured`, or `calibrated from <n> samples`) are recorded on the preflight's `headroom` check and on the launch.
+
+**What is recorded.** Each account's result is a preflight record in the registry (§ Records in the registry): the account, the host, `checked_at_ms`, whether it passed, the failed check, the repositories (as `host/owner/name`, sorted), the batch size, the session share used and each check's `{name, status, detail}` (`passed`, `failed`, `skipped`). Details are fitted like registry text (one line, bounded, secret-shaped text left out). The canary session is recorded in the registry like any launch (batch `preflight-<account>-<ms>`, task key `canary`).
+
+**Answer.** Under `--json`: `{"accounts": [{"account", "passed", "failed_check"?, "checked_at_ms", "checks": [{"name", "status", "detail"}]}]}`. The exit code is 0 when every account passed and **12** (`preflight_failed`) otherwise; the answer is printed either way.
+
+### `ah cloud launch` (CLD-AREQ7)
+
+```
+ah cloud launch --account <label|auto> --repo R [--repo R …] (--prompt TEXT | --prompt -)
+                --batch ID --task-key KEY [--issue PATH] [--revision REF] [--no-wait]
+```
+
+The first `--repo` is the session's repository; the others get patch bundles through `ah_claude_cloud::multi_repo::plan_launch` (`PrimaryOnly`, § Patch bundles), which needs `--issue`. The steps:
+
+1. **The account.** `--account auto` asks the depletion policy (below). A named account is used as given.
+2. **The preflight gate.** The account's newest preflight record (from any host) must have passed, be no older than `cloud.launch.preflight-max-age` (default `6h`), and have checked every repository of the launch. Otherwise the launch is refused as `no_preflight`, `preflight_failed` (naming its check), `preflight_stale` or `repo_not_preflighted`. A named account whose reading shows it waiting on its limit (below) is refused as `account_waiting_limit`.
+3. **The host gate.** One launcher per host owns the pty: the launch holds `<state dir>/cloud-launcher/slot-<n>.lock` (`n` below `max-in-flight`) for its whole run, so at most `cloud.launch.max-in-flight` (default 1) launches run at once on the host; with every slot taken it waits, or with `--no-wait` is refused as `in_flight`. Holding a slot, it refuses as `host_overloaded` when the one-minute load average exceeds `cloud.launch.max-load` (default: the number of logical CPUs), and waits until `cloud.launch.min-spacing` (default `20s`) has passed since the newest launch this host started (`--no-wait`: refused as `spacing`). It then records the launch as started in `cloud_launches`, with the account's `seven_day` reading at that moment.
+4. **The shared clone.** One clone per repository per host, `cloud.launch.clones-dir` (default `<state dir>/cloud-clones`)`/<host>/<owner>/<name>`, made with `git clone --filter=blob:none` the first time and fetched every launch. The launcher checks out a local branch `ah-cloud/launch` at the revision (`--revision`, else the remote's default branch) and records its commit. The CLI starts the session from that commit, which the remote has, so nothing is pushed and no per-session checkout exists. The clone is the trusted working directory: the launcher sets `projects["<clone>"].hasTrustDialogAccepted = true` in the account's `<config dir>/.claude.json` (an atomic rewrite that keeps every other key) before each run. It never edits the default `~/.claude.json`.
+5. **The pty.** It runs `claude --cloud <prompt>` (the `claude` on `PATH`) in a pseudo-terminal of 200 × 50 in the clone, with `CLAUDE_CONFIG_DIR` set to the account's dir and `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` removed, for at most `cloud.launch.launch-timeout` (default `3m`). It reads the three lines `Created cloud session: <title>`, `View: <url>` and `Resume with: claude --teleport <id>` (ANSI sequences removed). An exit without them is `launch_failed` with the last line printed (fitted); the trust question is `untrusted_directory`; a timeout kills the child and is `launch_timeout`.
+6. **The record.** The session's registry record carries the launch facts of CLD-AREQ1: `batch_id`, `task_key`, `repo` (the primary repository's URL without user information), `revision`, `account`, `launch_host`, with `url`, `title` and the state `running`. The launch row is closed with its outcome and the session id.
+
+**Answer.** `{"session_id", "url", "title", "account", "repo", "revision", "batch_id", "task_key", "host", "bundles": [{"repo", "path"}], "registry"}`. A refusal exits **13** (`launch_refused`) and names its code (`refusal` in the JSON); a failed launch exits 5 (`launch_failed`, `launch_timeout`, `untrusted_directory`, `git_failed`).
+
+**Open:** whether `claude --cloud` accepts the local branch `ah-cloud/launch` that is not on the remote the way the manual run's branch was ("starts from its own commit, which origin/… has") is checked by the live launch on the cleared account.
+
+### Depletion policy (CLD-AREQ10)
+
+`ah_claude_cloud::depletion::choose_account(accounts, now_ms, policy)` is a pure function. Each input names an account and carries whether it has a passing preflight no older than the maximum age, whether it is **waiting on its limit**, and its reading. It answers one of:
+
+- `Chosen(account)`: the account to drain;
+- `Refresh(accounts)`: the usable accounts whose reading is missing, stale or rolled over; the caller probes each and asks again;
+- `NoneUsable(reasons)`: every account excluded, each with why.
+
+The rules, in order:
+
+1. **Usable**: a passing, fresh preflight and not waiting on its limit.
+2. **Fresh readings**: if any usable account's reading is missing, older than 15 minutes, lacks a window, or has a window whose `resetsAt` passed, the answer is `Refresh` for those accounts (sorted). A stale reading is never assumed.
+3. **Headroom**: of the usable accounts, those whose `five_hour` and `seven_day` windows both have headroom above `headroom-floor`.
+4. **Order**: the soonest `seven_day.resetsAt`; a tie is broken by the lower `seven_day` utilization, then the lower `five_hour` utilization, then the label.
+
+So the launcher keeps choosing the same account until one of its windows reaches the floor, and then moves to the next reset.
+
+An account is **waiting on its limit** when its reading has a window whose `status` is `rejected` and whose `resetsAt` has not passed, or when the registry holds a session of the account in `waiting-limit` observed at or after that reading.
+
+**The probe.** `launch --account auto` answers `Refresh` by launching, for each account named, a probe session in the canary repository through the same launcher (task key `probe`, batch `probe-<account>-<ms>`) with a one-line task, and polling its events (at most `canary-timeout`) until a `rate_limit_event` arrives; that reading is recorded and the policy is asked again, once. Without a canary repository, or when a probe yields no reading, the launch is refused as `probe_failed`.
+
+### Records in the registry
+
+Preflight results and usage readings go through the registry of CLD-M2 (decision of `cloud-mgr`, 2026-11-26): written to the device's table first, then sent to the hub of `cloud.registry-server` with the session records, kept unshared while the hub cannot be reached, and sent again at the next contact (§ Registry, "Reaching the hub").
+
+- **Transport.** `POST /api/v1/cloud-sessions` carries them beside `records`, as `preflights` and `usage` (at most 500 of each), and its answer holds the merged copy of each. `GET /api/v1/cloud-sessions` answers them too, filtered by `account`. A hub built before them answers without them; the device keeps its copies unshared until the hub is upgraded, as for `lands`.
+- **Keys and merge.** A preflight record is keyed by `(account, host)`, a usage reading by `account`. Of two copies with one key, the one with the higher time (`checked_at_ms`, `observed_at_ms`) wins, a tie broken by the copy's canonical JSON; so the merge is commutative, associative and idempotent. Every record carries its host, its account and its time, so a record read on another host says where and when it was made.
+- **Reading.** Before it decides, the launcher reads the account's records from the hub when one is reachable (merging them into the device's copy), else from the device's copy.
+- **Storage.** One table, `cloud_account_records` (`org_id`, `kind` `preflight` or `usage`, `account`, `host`, `at_ms`, `body` the record's JSON, `shared`, `updated_at_ms`), in the CLI's database and the hub's (migration `cloud_launcher`, both backends). Validation: a valid label, host and source at most 256 characters, one line, times not negative, utilization from 0 to 10, at most 64 repositories and 16 checks, details fitted as registry text, nothing secret-shaped.
+
+**Cross-host overshoot** (a known limit, accepted for CLD-M3). Two hosts can both see headroom on one account and both launch. The policy decides from the freshest reading, which the API reports for the whole account, so each host's next reading includes the other's sessions; the overshoot is bounded by the launches in flight between two readings. A reservation shared through the hub is a follow-up.
+
+### Device tables
+
+`cloud_launches` (migration `cloud_launcher`) is the host gate's own log and stays on the device: one row per launch with the launch id, host, account, `batch_id`, `task_key`, repository, revision, `started_at_ms`, `finished_at_ms`, outcome, session id, detail, and the `seven_day` reading the launch was decided by (`usage_observed_at_ms`, `usage_utilization`, `usage_resets_at_ms`) for calibration. The session's own registry record carries the launch facts every host sees.
+
+### Exit codes added
+
+| Code | Meaning                                                          |
+| ---- | ---------------------------------------------------------------- |
+| 12   | `preflight_failed`: at least one account failed a check          |
+| 13   | `launch_refused`: a gate refused the launch (`refusal` names it) |
 
 ## Related documents
 

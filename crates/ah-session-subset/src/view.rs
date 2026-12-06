@@ -7,9 +7,11 @@
 //!
 //! - `baselines/<id>.json`: a [`BaselineRecord`];
 //! - `instances/<id>.json`: an [`InstanceRecord`], written as `preparing`
-//!   (with the provider handle the clone will have) *before* the instance is
+//!   (with the `--name` of the branch it will be) *before* the instance is
 //!   created, rewritten as `published` only after parking and verification,
 //!   and as `ended` at teardown;
+//! - `plans/<id>.json`: the plan the finishing helper carries out inside the
+//!   instance's branch ([`crate::finish`]);
 //! - `instances/<id>.lock`: held (an exclusive `flock`) for as long as a
 //!   preparation runs, so cleanup can tell a running preparation from a
 //!   crashed one;
@@ -27,19 +29,20 @@ use std::sync::Arc;
 
 use ah_domain_types::sandbox::SandboxKind;
 use ah_domain_types::workspace_starting_point::WorkspaceStartingPointDescriptor;
-use ah_execution_profiles::session_policy::{park_repository_at, parked_repositories, parking_dir};
+use ah_execution_profiles::session_policy::parking_dir;
 use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::SessionSubsetError;
 use crate::abort_points::{STAGE_CLONED, STAGE_PARKED, STAGE_VERIFIED, abort_point};
-use crate::focus::{
-    ViewPathFocus, apply_focus, check_focus, focus_parking_dir, refuse_enforced, verify_focus,
+use crate::finish::{
+    CacheDelivery, FinishSubsetPlan, FinishSubsetReport, finish_subset, verify_heads,
 };
+use crate::focus::{ViewPathFocus, check_focus, focus_parking_dir, refuse_enforced};
 use crate::isolation::{ExecutorPlacement, SelectionIsolation, decide_selection_isolation};
 use crate::layout::{RepositoryLayout, TenantClonesCache, canonical, classify_repository};
-use crate::provider::CowProvider;
+use crate::ops::{Capture, CreatedBranch, FinishTarget, SubsetOperations};
 
 /// One repository of a baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,7 +72,22 @@ pub struct BaselineRecord {
     pub layouts: BTreeMap<String, RepositoryLayout>,
     /// The copy-on-write provider that captured it, if any.
     pub provider: Option<String>,
-    /// The provider's image handle, if captured.
+    /// The snapshot `ah snapshot create` captured it as, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// The provider's own name for that snapshot (a ZFS
+    /// `<dataset>@<snapshot>`), for operators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_native: Option<String>,
+    /// Why it has no snapshot (Q6: the probed providers' notes, or the
+    /// capture's failure); every instance falls back with this reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    /// The image handle of a baseline captured before session subsets
+    /// composed the shared operations (WA3's ZFS provider). Such a baseline
+    /// is not branched any more: its instances take the fallback, and the
+    /// key's next preparation replaces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<Value>,
 }
 
@@ -138,9 +156,32 @@ pub struct InstanceRecord {
     pub baseline_id: String,
     /// Its phase.
     pub phase: InstancePhase,
-    /// The session root.
+    /// The session root: on the clone path the branch's `exec_path`, where
+    /// the provider created the working copy (host-side bookkeeping); on
+    /// the fallback path the materialized directory.
     pub root: PathBuf,
-    /// The provider handle (clone path), or `None` (fallback path).
+    /// The `--name` of the instance's branch, recorded before the branch is
+    /// created so a crashed preparation's branch can still be deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The instance branch's id, once `ah branch create` reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// The daemon endpoint of a branch isolated by process interposition
+    /// (visible only to processes bound to it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpose_endpoint: Option<PathBuf>,
+    /// Where the instance was for the steps run inside it
+    /// (`AH_BRANCH_PATH`), as the finishing helper reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_path: Option<PathBuf>,
+    /// How long parking took, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parking_ms: Option<u64>,
+    /// The provider handle of an instance cloned before session subsets
+    /// composed the shared operations (WA3's ZFS provider). Its clone is an
+    /// `ephemeral-workspace` the snapshots daemon's lease reaper reclaims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<Value>,
     /// The selected repositories (the closure the session sees).
     pub selected: Vec<String>,
@@ -193,6 +234,9 @@ pub struct SessionSubsetRequest<'a> {
     /// sparse checkout of these directories (focus-only; refused for a
     /// session that needs `enforced` isolation).
     pub focus: Option<ViewPathFocus>,
+    /// A cache artifact to deliver into the instance before it is published
+    /// (a named starting point's), inside the branch like parking.
+    pub cache: Option<CacheDelivery>,
 }
 
 /// A published session subset: the only way to a session's first sandboxed
@@ -227,6 +271,12 @@ impl PublishedSessionSubset {
     /// How the instance was produced.
     pub fn preparation_path(&self) -> &PreparationPath {
         &self.record.preparation_path
+    }
+
+    /// The instance's branch id (the clone path), which `ah branch exec`
+    /// enters.
+    pub fn branch_id(&self) -> Option<&str> {
+        self.record.branch_id.as_deref()
     }
 
     /// The session sandbox configuration: the session root writable, the
@@ -278,7 +328,7 @@ pub struct CleanupReport {
 /// The session-subset state of one executor.
 pub struct SessionSubsetStore {
     state_dir: PathBuf,
-    provider: Option<Arc<dyn CowProvider>>,
+    ops: Option<Arc<dyn SubsetOperations>>,
     tenant_cache: Option<TenantClonesCache>,
     /// Executor directories that may hold excluded repositories or what
     /// derives from them (a preparer's state, a materializer's cache):
@@ -287,21 +337,22 @@ pub struct SessionSubsetStore {
 }
 
 impl SessionSubsetStore {
-    /// A store in `state_dir` (created if missing) over `provider`; `None`
-    /// is a provider without same-filesystem copy-on-write clones.
+    /// A store in `state_dir` (created if missing) composing `ops`; `None`
+    /// composes nothing: every baseline is recorded without a snapshot and
+    /// every instance takes the fallback, finished in this process.
     pub fn new(
         state_dir: impl Into<PathBuf>,
-        provider: Option<Arc<dyn CowProvider>>,
+        ops: Option<Arc<dyn SubsetOperations>>,
     ) -> Result<Self, SessionSubsetError> {
         let state_dir = state_dir.into();
-        for sub in ["baselines", "instances", "fallback"] {
+        for sub in ["baselines", "instances", "plans", "fallback"] {
             std::fs::create_dir_all(state_dir.join(sub))
                 .map_err(|error| SessionSubsetError::io(format!("create {sub} state"), error))?;
         }
         let state_dir = canonical(&state_dir)?;
         Ok(Self {
             state_dir,
-            provider,
+            ops,
             tenant_cache: None,
             private_paths: Vec::new(),
         })
@@ -400,7 +451,10 @@ impl SessionSubsetStore {
     }
 
     /// The second half of [`Self::publish_baseline`]: capture the built
-    /// workspace with the provider and record it as a baseline. The record is
+    /// workspace (`ah snapshot create`, through the operations) and record
+    /// it as a baseline. A root no copy-on-write provider serves, and a
+    /// failed capture, record the baseline without a snapshot and with the
+    /// reason (Q6), so its instances take the fallback. The record is
     /// written last, atomically, so a crash before it leaves no baseline.
     pub fn publish_built_baseline(
         &self,
@@ -414,12 +468,16 @@ impl SessionSubsetStore {
             repositories,
             layouts,
         } = built;
-        let (provider, image) = match &self.provider {
-            Some(provider) => (
-                Some(provider.name().to_string()),
-                Some(provider.capture_baseline(&id, &root)?),
-            ),
-            None => (None, None),
+        let (provider, snapshot, snapshot_native, fallback_reason) = match &self.ops {
+            Some(ops) => match ops.capture(&format!("baseline-{id}"), &root) {
+                Capture::Snapshot {
+                    snapshot_id,
+                    provider,
+                    native,
+                } => (Some(provider), Some(snapshot_id), native, None),
+                Capture::NoCopyOnWrite { reason } => (None, None, None, Some(reason)),
+            },
+            None => (None, None, None, Some(NO_OPERATIONS.to_string())),
         };
         let record = BaselineRecord {
             id: id.clone(),
@@ -429,7 +487,10 @@ impl SessionSubsetStore {
             repositories,
             layouts,
             provider,
-            image,
+            snapshot,
+            snapshot_native,
+            fallback_reason,
+            image: None,
         };
         write_atomically(&self.baseline_path(&id), &record)?;
         Ok(record)
@@ -511,6 +572,11 @@ impl SessionSubsetStore {
             baseline_id: baseline.id.clone(),
             phase: InstancePhase::Preparing,
             root: PathBuf::new(),
+            branch: None,
+            branch_id: None,
+            interpose_endpoint: None,
+            branch_path: None,
+            parking_ms: None,
             handle: None,
             selected: selected.iter().map(|r| r.id.clone()).collect(),
             parked: Vec::new(),
@@ -521,33 +587,68 @@ impl SessionSubsetStore {
             hidden_paths: Vec::new(),
             focus: None,
         };
+        let plan = FinishSubsetPlan {
+            selected: selected.iter().map(|r| (*r).clone()).collect(),
+            excluded: excluded.iter().map(|r| (*r).clone()).collect(),
+            park: false,
+            focus: focused.clone(),
+            cache: request.cache.clone(),
+        };
 
-        match (&self.provider, &baseline.image) {
-            (Some(provider), Some(image)) => {
-                record.handle = Some(provider.planned_instance_handle(image, &instance_id)?);
+        let report = match self.clone_source(&baseline)? {
+            CloneSource::Branch {
+                ops,
+                snapshot,
+                provider,
+            } => {
+                // The branch's handle is recorded before the branch exists, so
+                // a crash during `ah branch create` leaves a record cleanup
+                // can delete it by; `ah branch create` itself commits the
+                // branch's cleanup obligation before it allocates.
+                let name = instance_branch_name(&instance_id);
+                record.branch = Some(name.clone());
                 record.preparation_path = PreparationPath::Clone {
-                    provider: provider.name().to_string(),
+                    provider: provider.clone(),
                 };
                 write_atomically(&record_path, &record)?;
-                let cloned = provider.clone_instance(image, &instance_id)?;
-                record.root = canonical(&cloned.root)?;
-                record.handle = Some(cloned.handle);
+                let created = ops.create_branch(&name, &snapshot, &baseline.root)?;
+                record.branch_id = Some(created.branch_id.clone());
+                record.interpose_endpoint = created.interpose_endpoint.clone();
+                // An interpose branch's `exec_path` is the daemon's address
+                // for it, which a host process need not be able to resolve
+                // (the branch is visible only to processes bound to it):
+                // it is recorded as reported.
+                record.root = if created.interpose_endpoint.is_some() {
+                    created.exec_path.clone()
+                } else {
+                    canonical(&created.exec_path)?
+                };
                 write_atomically(&record_path, &record)?;
-                abort_point(STAGE_CLONED);
-                for repo in &excluded {
-                    park_repository_at(&record.root, &repo.id, Path::new(&repo.path)).map_err(
-                        |error| SessionSubsetError::io(format!("park {}", repo.id), error),
-                    )?;
+                // The instance branches with the provider that captured the
+                // baseline, and only that one (step 2).
+                if !same_provider(&created.provider, &provider) {
+                    let deleted = ops.delete_branch(&created.branch_id);
+                    return Err(SessionSubsetError::Provider(format!(
+                        "`ah branch create --from-snapshot {snapshot}` made branch {} with \
+                         provider {}, but baseline {} was captured with {provider}; the branch \
+                         is deleted{}",
+                        created.branch_id,
+                        created.provider,
+                        baseline.id,
+                        match deleted {
+                            Ok(()) => String::new(),
+                            Err(error) => format!(" (its deletion failed: {error})"),
+                        }
+                    )));
                 }
-                record.parked = excluded.iter().map(|r| r.id.clone()).collect();
-                abort_point(STAGE_PARKED);
+                abort_point(STAGE_CLONED);
+                let plan = FinishSubsetPlan { park: true, ..plan };
+                let plan_path = self.write_plan(&instance_id, &plan)?;
+                let report = ops.finish(FinishTarget::Branch(&created.branch_id), &plan_path)?;
+                check_report(&plan, &report)?;
+                report
             }
-            _ => {
-                let reason = match &self.provider {
-                    None => "the filesystem provider has no same-filesystem copy-on-write clones"
-                        .to_string(),
-                    Some(_) => format!("baseline {} has no copy-on-write image", baseline.id),
-                };
+            CloneSource::Fallback { reason } => {
                 let Some(materializer) = request.fallback else {
                     return Err(SessionSubsetError::InvalidRequest(format!(
                         "{reason}, and the request has no closure materializer for the fallback"
@@ -566,26 +667,86 @@ impl SessionSubsetStore {
                     .materialize(&owned, &record.root)
                     .map_err(SessionSubsetError::Provider)?;
                 abort_point(STAGE_CLONED);
-                abort_point(STAGE_PARKED);
+                let report = match &self.ops {
+                    // The same helper, in a plain directory: the fallback has
+                    // no branch to run it inside.
+                    Some(ops) => {
+                        let plan_path = self.write_plan(&instance_id, &plan)?;
+                        ops.finish(FinishTarget::Directory(&record.root), &plan_path)?
+                    }
+                    None => finish_subset(&record.root, &plan, |_, cache| {
+                        Err(format!(
+                            "no operations are composed to import cache artifact {} with",
+                            cache.identity
+                        ))
+                    })?,
+                };
+                check_report(&plan, &report)?;
+                report
             }
-        }
-
-        if let Some((focus, path)) = &focused {
-            // Before verification and publication, like parking: no command
-            // of the session can start in the unfocused tree.
-            apply_focus(&record.root, &record.root.join(path), focus)?;
-            record.focus = Some(focus.clone());
-        }
-        verify_instance(&record.root, &selected, &excluded, &record.preparation_path)?;
-        if let Some((focus, path)) = &focused {
-            verify_focus(&record.root.join(path), focus)?;
-        }
+        };
+        record.parked = report.parked.clone();
+        record.parking_ms = Some(report.parking_ms);
+        record.branch_path = Some(report.branch_path.clone());
+        record.focus = focused.map(|(focus, _)| focus);
+        abort_point(STAGE_PARKED);
         record.hidden_paths = self.hidden_paths(&baseline, &record, &selected, &excluded)?;
         abort_point(STAGE_VERIFIED);
         record.phase = InstancePhase::Published;
         write_atomically(&record_path, &record)?;
         drop(lock);
         Ok(PublishedSessionSubset { record })
+    }
+
+    /// Where an instance of `baseline` comes from: a branch of its snapshot,
+    /// or the fallback with the reason (Q6). A baseline without a snapshot,
+    /// one whose snapshot its provider no longer holds, and a store that
+    /// composes no operations all fall back.
+    fn clone_source(
+        &self,
+        baseline: &BaselineRecord,
+    ) -> Result<CloneSource<'_>, SessionSubsetError> {
+        let Some(ops) = &self.ops else {
+            return Ok(CloneSource::Fallback {
+                reason: NO_OPERATIONS.to_string(),
+            });
+        };
+        let (Some(snapshot), Some(provider)) = (&baseline.snapshot, &baseline.provider) else {
+            let reason = match (&baseline.fallback_reason, &baseline.image) {
+                (Some(reason), _) => reason.clone(),
+                (None, Some(_)) => format!(
+                    "baseline {} was captured by the retired session-subset ZFS provider; it \
+                     is replaced at its next preparation",
+                    baseline.id
+                ),
+                (None, None) => format!("baseline {} has no copy-on-write snapshot", baseline.id),
+            };
+            return Ok(CloneSource::Fallback { reason });
+        };
+        if !ops.snapshot_held(snapshot)? {
+            return Ok(CloneSource::Fallback {
+                reason: format!(
+                    "the {provider} snapshot {snapshot} of baseline {} is no longer held by its \
+                     provider",
+                    baseline.id
+                ),
+            });
+        }
+        Ok(CloneSource::Branch {
+            ops: ops.as_ref(),
+            snapshot: snapshot.clone(),
+            provider: provider.clone(),
+        })
+    }
+
+    fn write_plan(
+        &self,
+        instance_id: &str,
+        plan: &FinishSubsetPlan,
+    ) -> Result<PathBuf, SessionSubsetError> {
+        let path = self.state_dir.join("plans").join(format!("{instance_id}.json"));
+        write_atomically(&path, plan)?;
+        Ok(path)
     }
 
     /// Prepare and publish the view of `request`, then start the session's
@@ -668,8 +829,8 @@ impl SessionSubsetStore {
                 continue;
             }
             let baseline = self.baseline(id)?;
-            if let (Some(provider), Some(image)) = (&self.provider, &baseline.image) {
-                provider.release_baseline(image)?;
+            if let (Some(ops), Some(snapshot)) = (&self.ops, &baseline.snapshot) {
+                ops.delete_snapshot(snapshot)?;
             }
             remove_file_if_present(&self.baseline_path(id))?;
             report.removed_baselines.push(id.clone());
@@ -680,8 +841,22 @@ impl SessionSubsetStore {
     fn destroy_instance(&self, record: &InstanceRecord) -> Result<(), SessionSubsetError> {
         match &record.preparation_path {
             PreparationPath::Clone { .. } => {
-                if let (Some(provider), Some(handle)) = (&self.provider, &record.handle) {
-                    provider.destroy_instance(handle)?;
+                // `ah branch delete` of the instance's branch, by its id once
+                // known, else by the name recorded before it was created. A
+                // branch a session made inside the instance is an obligation
+                // of its own and stays (D1). A record from before the
+                // composition (a `handle`, no branch) names a clone the
+                // snapshots daemon's lease reaper reclaims.
+                let handle = record.branch_id.as_ref().or(record.branch.as_ref());
+                if let Some(handle) = handle {
+                    let ops = self.ops.as_ref().ok_or_else(|| {
+                        SessionSubsetError::InvalidRequest(format!(
+                            "instance {} is branch {handle}, and this store composes no \
+                             operations to delete it with",
+                            record.id
+                        ))
+                    })?;
+                    ops.delete_branch(handle)?;
                 }
             }
             PreparationPath::Fallback { .. } => {
@@ -701,6 +876,7 @@ impl SessionSubsetStore {
             }
         }
         remove_file_if_present(&self.instance_path(&record.id))?;
+        remove_file_if_present(&self.state_dir.join("plans").join(format!("{}.json", record.id)))?;
         remove_file_if_present(
             &self.state_dir.join("instances").join(format!("{}.lock", record.id)),
         )
@@ -708,10 +884,18 @@ impl SessionSubsetStore {
 
     /// The hidden paths of a session: the parking directory always; on a
     /// hosted executor (`enforced`) also the baseline, the provider's private
-    /// copies (the rest of the instance's own clone included), this store's
-    /// fallback instances, the executor's registered private paths
-    /// ([`Self::with_private_paths`]) and the shared Git stores of every
-    /// excluded repository that no selected repository also reads.
+    /// copies ([`SubsetOperations::hosted_private_paths`]: snapshot
+    /// directories, the rest of the instance's own clone, other branches and
+    /// control endpoints), this store's fallback instances, the executor's
+    /// registered private paths ([`Self::with_private_paths`]) and the shared
+    /// Git stores of every excluded repository that no selected repository
+    /// also reads.
+    ///
+    /// The paths are those of the session root the launcher starts the
+    /// session at (`record.root`: `launch_first_command` runs at the
+    /// branch's `exec_path` until WA3c composes the launch through
+    /// `ah branch exec`), plus the parking directories at `branch_path`,
+    /// where the finishing helper saw the instance, when it differs.
     fn hidden_paths(
         &self,
         baseline: &BaselineRecord,
@@ -720,19 +904,31 @@ impl SessionSubsetStore {
         excluded: &[&SubsetRepository],
     ) -> Result<Vec<PathBuf>, SessionSubsetError> {
         let mut hidden = BTreeSet::new();
-        if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
-            hidden.insert(parking_dir(&record.root));
-        }
-        if record.focus.is_some() {
-            hidden.insert(focus_parking_dir(&record.root));
+        let roots: BTreeSet<&Path> = std::iter::once(record.root.as_path())
+            .chain(record.branch_path.as_deref())
+            .collect();
+        for root in &roots {
+            if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
+                hidden.insert(parking_dir(root));
+            }
+            if record.focus.is_some() {
+                hidden.insert(focus_parking_dir(root));
+            }
         }
         if record.selection_isolation == SelectionIsolation::Enforced {
             hidden.insert(baseline.root.clone());
-            if let (Some(provider), Some(image)) = (&self.provider, &baseline.image) {
-                hidden.extend(provider.private_copy_paths(image));
-                if matches!(record.preparation_path, PreparationPath::Clone { .. }) {
-                    hidden.extend(provider.instance_private_paths(image, &record.root));
-                }
+            if let (Some(ops), PreparationPath::Clone { provider }, Some(branch_id)) =
+                (&self.ops, &record.preparation_path, &record.branch_id)
+            {
+                hidden.extend(ops.hosted_private_paths(
+                    &baseline.root,
+                    &CreatedBranch {
+                        branch_id: branch_id.clone(),
+                        exec_path: record.root.clone(),
+                        provider: provider.clone(),
+                        interpose_endpoint: record.interpose_endpoint.clone(),
+                    },
+                ));
             }
             hidden.insert(self.state_dir.join("fallback"));
             // Resolved now: a private directory may have been created (or
@@ -750,7 +946,9 @@ impl SessionSubsetStore {
         }
         // The session's own root is writable and stays reachable below a
         // hidden ancestor; hiding the root itself would hide the session.
-        hidden.remove(&record.root);
+        for root in &roots {
+            hidden.remove(*root);
+        }
         Ok(hidden.into_iter().collect())
     }
 
@@ -809,63 +1007,58 @@ fn split_selection<'b>(
     Ok(baseline.repositories.iter().partition(|repo| selection.contains(&repo.id)))
 }
 
-/// Check the instance has the promised layout: each selected repository at
-/// its path and commit, each excluded one absent from its path and, on the
-/// clone path, parked.
-fn verify_instance(
-    root: &Path,
-    selected: &[&SubsetRepository],
-    excluded: &[&SubsetRepository],
-    path: &PreparationPath,
-) -> Result<(), SessionSubsetError> {
-    verify_heads(root, selected.iter().copied())?;
-    let parked =
-        parked_repositories(root).map_err(|error| SessionSubsetError::io("list parked", error))?;
-    for repo in excluded {
-        if std::fs::symlink_metadata(root.join(&repo.path)).is_ok() {
-            return Err(SessionSubsetError::Verification(format!(
-                "excluded repository {} is still at {}",
-                repo.id, repo.path
-            )));
-        }
-        let should_be_parked = matches!(path, PreparationPath::Clone { .. });
-        if should_be_parked != parked.contains(&repo.id) {
-            return Err(SessionSubsetError::Verification(format!(
-                "excluded repository {} is {}parked",
-                repo.id,
-                if should_be_parked { "not " } else { "" }
-            )));
-        }
-    }
-    Ok(())
+/// Where an instance comes from ([`SessionSubsetStore::clone_source`]).
+enum CloneSource<'a> {
+    /// A branch of the baseline's snapshot.
+    Branch {
+        ops: &'a dyn SubsetOperations,
+        snapshot: String,
+        provider: String,
+    },
+    /// The closure-materialization fallback, and why.
+    Fallback { reason: String },
 }
 
-/// Each repository is at its path and its `HEAD` is its commit.
-fn verify_heads<'a>(
-    root: &Path,
-    repositories: impl Iterator<Item = &'a SubsetRepository>,
+/// The reason a store that composes no operations falls back.
+const NO_OPERATIONS: &str = "this store composes no copy-on-write snapshot and branch \
+     operations (no `ah` to run them with)";
+
+/// The `--name` of instance `instance_id`'s branch: unique among live
+/// branches (the instance id is unique on this host), one word, and not of a
+/// branch id's shape (`specs/CLI/snapshot.md`, "Name").
+fn instance_branch_name(instance_id: &str) -> String {
+    format!("subset-{instance_id}")
+}
+
+/// Whether two provider names are the same provider.
+fn same_provider(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// The finishing helper's report must account for exactly what the plan
+/// asked to park.
+fn check_report(
+    plan: &FinishSubsetPlan,
+    report: &FinishSubsetReport,
 ) -> Result<(), SessionSubsetError> {
-    for repo in repositories {
-        let dir = root.join(&repo.path);
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(["rev-parse", "HEAD"])
-            .reliable_output()
-            .map_err(|error| {
-                SessionSubsetError::io(format!("git rev-parse in {}", dir.display()), error)
-            })?;
-        let head = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !output.status.success() || head != repo.commit {
-            return Err(SessionSubsetError::Verification(format!(
-                "repository {} at {} is at {:?}, not {}: {}",
-                repo.id,
-                repo.path,
-                head,
-                repo.commit,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
+    let mut expected: Vec<String> = if plan.park {
+        plan.excluded.iter().map(|repo| repo.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    expected.sort();
+    let mut parked = report.parked.clone();
+    parked.sort();
+    if parked != expected {
+        return Err(SessionSubsetError::Verification(format!(
+            "the finishing helper reports {parked:?} parked, but the plan parks {expected:?}"
+        )));
+    }
+    if !report.branch_path.is_absolute() {
+        return Err(SessionSubsetError::Verification(format!(
+            "the finishing helper reports a relative branch path {}",
+            report.branch_path.display()
+        )));
     }
     Ok(())
 }
@@ -987,42 +1180,44 @@ fn remove_file_if_present(path: &Path) -> Result<(), SessionSubsetError> {
 mod tests {
     use super::*;
 
-    /// A provider whose instances live inside a larger clone, as a ZFS
+    /// Operations whose instances live inside a larger clone, as a ZFS
     /// clone of a whole dataset does. `allowed_mocks`: it answers only the
-    /// path queries `hidden_paths` makes; no clone is created. The real ZFS
+    /// path query `hidden_paths` makes; nothing is created. The real ZFS
     /// provider cannot place its clones outside the session sandbox's
     /// private `/tmp` (the daemon mounts them below `/tmp/ah-zfs-clones`),
     /// so the end-to-end tests cannot observe this hiding (NSP4 mutation
     /// m4); this test pins it independently of where clones are mounted.
-    struct NestedCloneProvider(PathBuf);
+    struct NestedCloneOperations(PathBuf);
 
-    impl CowProvider for NestedCloneProvider {
-        fn name(&self) -> &str {
-            "nested"
-        }
-        fn capture_baseline(&self, _: &str, _: &Path) -> Result<Value, SessionSubsetError> {
+    impl SubsetOperations for NestedCloneOperations {
+        fn capture(&self, _: &str, _: &Path) -> Capture {
             unreachable!()
         }
-        fn planned_instance_handle(&self, _: &Value, _: &str) -> Result<Value, SessionSubsetError> {
+        fn snapshot_held(&self, _: &str) -> Result<bool, SessionSubsetError> {
             unreachable!()
         }
-        fn clone_instance(
+        fn create_branch(
             &self,
-            _: &Value,
             _: &str,
-        ) -> Result<crate::ClonedInstance, SessionSubsetError> {
+            _: &str,
+            _: &Path,
+        ) -> Result<CreatedBranch, SessionSubsetError> {
             unreachable!()
         }
-        fn destroy_instance(&self, _: &Value) -> Result<(), SessionSubsetError> {
+        fn finish(
+            &self,
+            _: FinishTarget<'_>,
+            _: &Path,
+        ) -> Result<FinishSubsetReport, SessionSubsetError> {
             unreachable!()
         }
-        fn release_baseline(&self, _: &Value) -> Result<(), SessionSubsetError> {
+        fn delete_branch(&self, _: &str) -> Result<(), SessionSubsetError> {
             unreachable!()
         }
-        fn private_copy_paths(&self, _: &Value) -> Vec<PathBuf> {
-            Vec::new()
+        fn delete_snapshot(&self, _: &str) -> Result<(), SessionSubsetError> {
+            unreachable!()
         }
-        fn instance_private_paths(&self, _: &Value, _: &Path) -> Vec<PathBuf> {
+        fn hosted_private_paths(&self, _: &Path, _: &CreatedBranch) -> Vec<PathBuf> {
             vec![self.0.clone()]
         }
     }
@@ -1038,8 +1233,8 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let private = base.path().join("preparer-state");
         std::fs::create_dir_all(&private).unwrap();
-        let provider = Arc::new(NestedCloneProvider(clone_root.clone()));
-        let store = SessionSubsetStore::new(base.path().join("views"), Some(provider))
+        let ops = Arc::new(NestedCloneOperations(clone_root.clone()));
+        let store = SessionSubsetStore::new(base.path().join("views"), Some(ops))
             .unwrap()
             .with_private_paths([private.clone()]);
         let baseline = BaselineRecord {
@@ -1050,7 +1245,10 @@ mod tests {
             repositories: Vec::new(),
             layouts: BTreeMap::new(),
             provider: Some("nested".into()),
-            image: Some(Value::Null),
+            snapshot: Some("sp-1".into()),
+            snapshot_native: None,
+            fallback_reason: None,
+            image: None,
         };
         let record = |isolation| InstanceRecord {
             id: "i".into(),
@@ -1058,6 +1256,11 @@ mod tests {
             baseline_id: "b1".into(),
             phase: InstancePhase::Preparing,
             root: root.clone(),
+            branch: Some("subset-i".into()),
+            branch_id: Some("branch-i".into()),
+            interpose_endpoint: None,
+            branch_path: Some(root.clone()),
+            parking_ms: None,
             handle: None,
             selected: Vec::new(),
             parked: Vec::new(),

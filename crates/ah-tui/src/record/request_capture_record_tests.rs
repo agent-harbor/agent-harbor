@@ -944,6 +944,10 @@ fn a_captured_call_yields_its_usage_record_for_the_live_view_too() {
     let mut sinks = RecorderEventSinks {
         daemon: None,
         live_view: Some(live_tx),
+        // The fan-out also folds the session's prevented-halts count
+        // (PHM-AREQ1); none of the events below is a prevented halt, so it
+        // publishes nothing and the two events are all the view receives.
+        prevented_halts: ah_analytics::SessionPreventedHalts::new("rec-1"),
     };
     let request = session_event_from_llm_api_call(data, Some("rec-1"));
     sinks.deliver(request.clone());
@@ -1120,12 +1124,16 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
     let (feed_tx, mut feed_rx) = mpsc::channel(16);
     let (sink_tx, mut sink_rx) = mpsc::channel(16);
     let stop = Arc::new(AtomicBool::new(false));
+    // The hub feed's request signal (LRC-AREQ1, "Reconnecting to the hub's
+    // stream"): told of each record the recorder ingests, and of the ending.
+    let requests = crate::live_usage_feed::LocalRequests::new();
     let task = tokio::spawn(run_passthrough_usage_feed(
         input_rx,
         Some(remote_rx),
         PassthroughFeed::new(feed_tx, None),
         Some(sink_tx),
         Arc::clone(&stop),
+        Some(requests.clone()),
     ));
     let local = record("r1", UsageSource::LocalProxy);
     input_tx.send(PassthroughUsageInput::Proxy(local.clone())).expect("send");
@@ -1161,6 +1169,12 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
     let mut live = sent.clone();
     live.sort();
     assert_eq!(live, vec!["r1 local-proxy", "r2 remote-proxy"]);
+    // The capture's record (passed on above) told the hub's feed of a
+    // request; the session has not ended.
+    tokio::time::timeout(PATIENCE, requests.next())
+        .await
+        .expect("an ingested record signals a request");
+    assert!(!requests.is_ending(), "no ending while the agent runs");
     // The agent exits: the producers close, and the transcript record no
     // proxy reported is passed on.
     stop.store(true, Ordering::SeqCst);
@@ -1170,6 +1184,10 @@ async fn the_passthrough_usage_feed_writes_each_request_once() {
         .await
         .expect("the feed ends after its drain")
         .expect("no panic");
+    assert!(
+        requests.is_ending(),
+        "the drain told the hub's feed of the ending, so that it asks now"
+    );
     while let Some(event) = sink_rx.recv().await {
         sent.push(described(&event));
     }

@@ -204,9 +204,11 @@ OPTIONS
                            diff, governing specs, and key source files once, then
                            fork each selected specialist reviewer (`goal-adherence`,
                            `security`, `architecture`, `test-integrity`, …) from
-                           that warm session via `--seed-from` so every reviewer
-                           gets a 100% prompt-cache hit on the shared context
-                           (Variant Sweep, `FM-AREQ9`).
+                           that warm session by a fork mechanism that reproduces
+                           its prefix (Persistent-Agents.md § How a fork is made;
+                           not `--seed-from`, whose first request is a cache
+                           write) so every reviewer gets a 100% prompt-cache hit
+                           on the shared context (Variant Sweep, `FM-AREQ9`).
 
 THE LOOP IS AN AH-LIB WORKFLOW
   `ah review changes` and `ah review codebase` parse and validate their flags,
@@ -400,7 +402,11 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   1. Every conflicting file is checked for leftover conflict markers. A file that
      still holds them refuses the resolution; nothing is staged.
   2. Exactly the conflicting paths are staged, and git is asked again whether any
-     unmerged path remains.
+     unmerged path remains. The resolution may change only the conflicting
+     paths: a modified, deleted or untracked file anywhere else in the
+     coordinator worktree, or a difference outside those paths between a merge
+     the resolver committed itself and the conflicted merge, refuses it. The
+     tree step 3 verifies is therefore the tree step 4 commits.
   3. The verification command runs in the coordinator worktree (see
      `--resolution-check`). A non-zero exit refuses the resolution.
   4. Only then is the merge committed, with Agent Harbor's own author and
@@ -413,8 +419,8 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   A refusal at any step rewinds the coordinator branch to the conflicted merge
   and produces `rigid`'s outcome: preserved reviewer branches, the manual
   resolution instruction, and a non-zero exit. An agent that commits the merge
-  itself despite the prompt is not refused; its commit is amended to carry
-  Agent Harbor's identity and message.
+  itself despite the prompt is not refused for that; its commit passes the same
+  steps and is amended to carry Agent Harbor's identity and message.
 
   The resolver's rendered prompt is written to
   `<run-dir>/conflict-resolution.prompt.md` so a reader can audit what the agent
@@ -579,6 +585,19 @@ EXAMPLES
   ah review codebase --security --focus "process execution boundaries" --dry-run --print-prompts
 ```
 
+`--shared-context-fork` under COMMON REVIEW OPTIONS above names the fork
+mechanisms of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made)
+for its cache claim, not `--seed-from`: "Seeding carries knowledge, not the
+parent's cache"
+([Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session)),
+so a seeded session's first request is a cache write. The same applies to the
+option under `ah review milestone` below. Approved 2026-11-29 by the operator
+(relayed by fm-mgr; FM2 Spec Changes record 12). Record 12 offered two remedies: name the fork mechanisms for the cache claim,
+or drop the claim and keep `--seed-from`. The operator approved the record without
+choosing one; this text applies the first, a choice confirmed 2026-11-29 by the
+operator (relayed by fm-mgr).
+
 ### ah review milestone
 
 ```text
@@ -644,6 +663,13 @@ EXAMPLES
   ah review milestone M2
   ah review milestone M4 milestones/Adaptive-Execution-Loops.milestones.org
 ```
+
+The planned `--shared-context-fork` above forks each reviewer by a mechanism of
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made),
+not `--seed-from`, as the same flag of COMMON REVIEW OPTIONS does (approved
+2026-11-29 by the operator, relayed by fm-mgr; FM2 Spec Changes record 12; the
+first of the record's two remedies applies, confirmed 2026-11-29 by the operator,
+relayed by fm-mgr, as the note after COMMON REVIEW OPTIONS says).
 
 On pass it also announces the boundary on the agent notification channel: one
 `workflow.milestone_landed` into the queue of the session that launched the workflow, with

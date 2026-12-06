@@ -192,10 +192,12 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// session that ended long ago.
 ///
 /// A direct session (another machine registered it here and uploads its
-/// recording; [`ah_local_db::DirectSessions`]) is never spared: it has no
-/// recorder on this machine, the aggregator never decides it, and a spared
-/// row would stay `running` however long its origin is gone. It is
-/// interrupted as it was stopped before adoption existed; a live origin registers it again.
+/// recording; [`ah_local_db::DirectSessions`]) is never interrupted, with or
+/// without `recordings_dir`: its recorder runs on its origin, which decides
+/// how it stands and registers it again on its new connection, with the
+/// status it has there. A restart of this server stops none of them
+/// (operator decision of 2026-11-26, `specs/Auto-Daemonization.md`
+/// § Foreground reconnection, "Adoption", step 1).
 pub async fn interrupt_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
@@ -205,16 +207,67 @@ pub async fn interrupt_persisted_running_sessions(
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
     let mut spared = live_runner_sessions.clone();
-    if let Some(recordings_dir) = recordings_dir {
-        let direct: HashSet<String> =
-            ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
-        for row in sessions.list_by_status("running").await? {
-            if !direct.contains(&row.id) && recording_awaits_its_recorder(recordings_dir, &row.id) {
-                spared.insert(row.id);
-            }
+    spared.extend(ah_local_db::DirectSessions::all_session_ids(pool).await?);
+    for row in sessions.list_by_status("running").await? {
+        if spared.contains(&row.id) {
+            continue;
+        }
+        // A session whose agent process lives is running, whatever else the
+        // start finds or misses about it (G7: a session the start judged
+        // before its runner reference or recording existed).
+        if agent_process_lives(row.pid_agent, &row.started_at)
+            || recordings_dir.is_some_and(|dir| recording_awaits_its_recorder(dir, &row.id))
+        {
+            spared.insert(row.id);
         }
     }
     sessions.mark_running_sessions_interrupted_except(ended_at, &spared).await
+}
+
+/// Whether `pid_agent` names the session's agent process, alive now: the pid
+/// is alive and, where the process's start time can be read (Linux), the
+/// process started no earlier than [`AGENT_START_SLACK`] before the session
+/// row did, so a pid the system reused for an older process is not taken for
+/// the agent. Elsewhere a live pid is taken as the agent.
+pub fn agent_process_lives(pid_agent: Option<i64>, session_started_at: &str) -> bool {
+    let Some(pid) = pid_agent.and_then(|pid| u32::try_from(pid).ok()).filter(|pid| *pid > 0) else {
+        return false;
+    };
+    if !crate::pidfile::is_pid_alive(pid) {
+        return false;
+    }
+    let (Some(process_started), Ok(session_started)) = (
+        process_start_unix_secs(pid),
+        chrono::DateTime::parse_from_rfc3339(session_started_at),
+    ) else {
+        return true;
+    };
+    process_started + AGENT_START_SLACK.as_secs() as i64 >= session_started.timestamp()
+}
+
+/// How long before its session row an agent process may have started (the
+/// launch spawns the agent and writes the row in either order).
+pub const AGENT_START_SLACK: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// When the process `pid` started, in seconds since the Unix epoch: the boot
+/// time (`/proc/stat` `btime`) plus its start ticks over the clock rate.
+#[cfg(target_os = "linux")]
+fn process_start_unix_secs(pid: u32) -> Option<i64> {
+    let ticks = process_start_ticks(pid)?;
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let boot: i64 =
+        stat.lines().find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()?;
+    // SAFETY: sysconf reads a constant of the running system.
+    let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hertz <= 0 {
+        return None;
+    }
+    Some(boot + (ticks / hertz as u64) as i64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_unix_secs(_pid: u32) -> Option<i64> {
+    None
 }
 
 /// The file in a session's recording directory naming the process of its
@@ -416,5 +469,31 @@ mod tests {
         let lifecycle = RecordedLifecycle::from_events(&exited);
         assert!(lifecycle.exited);
         assert!(!lifecycle.awaits_its_recorder());
+    }
+
+    /// G7: the start spares a session whose agent process lives. A live pid
+    /// whose process started with (or after) the session counts; no pid, a
+    /// dead pid, and (where start times can be read) a process that started
+    /// long before the session, which is a reused pid, do not. Against real
+    /// processes: this test's own and a child that has exited.
+    #[test]
+    fn an_agent_process_lives_only_when_its_pid_is_the_sessions_live_process() {
+        let me = i64::from(std::process::id());
+        let now = chrono::Utc::now();
+        assert!(agent_process_lives(Some(me), &now.to_rfc3339()));
+        assert!(!agent_process_lives(None, &now.to_rfc3339()));
+        assert!(!agent_process_lives(Some(0), &now.to_rfc3339()));
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let dead = i64::from(child.id());
+        child.wait().expect("reap true");
+        assert!(!agent_process_lives(Some(dead), &now.to_rfc3339()));
+        // A session started a day after this process did: on Linux, where
+        // the process's start time is read, this pid is not its agent.
+        let later = (now + chrono::Duration::days(1)).to_rfc3339();
+        assert_eq!(
+            agent_process_lives(Some(me), &later),
+            !cfg!(target_os = "linux"),
+            "a process that started before the session (beyond the slack) is a reused pid"
+        );
     }
 }

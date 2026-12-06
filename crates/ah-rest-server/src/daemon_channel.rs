@@ -38,9 +38,10 @@ use std::time::Duration;
 use ah_connectivity::control_messages::{
     AttachErr, AttachOk, AttachSessionTerminal, ControlMessage,
 };
+use ah_core::dashboard_wire::ViewerIntent;
 use ah_rest_api_contract::{
     DaemonDiffAnswer, ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery,
-    SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
+    ManagerDecisionDelivery, SessionFileDiffQuery, SessionFileQuery, SessionPromptRequest,
 };
 use axum::body::Bytes;
 use futures::{Stream, StreamExt};
@@ -60,6 +61,14 @@ pub const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// milliseconds; a slow first capture is the case this bounds.
 pub const DAEMON_PANEL_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long the server waits for a daemon to answer a relayed claim or
+/// release (`claimItem`, `releaseClaim`). The origin answers one from memory
+/// in milliseconds; this is shorter than the 5 s a scheduler gives a claim
+/// on another server (`crate::inbox::FLEET_INBOX_TIMEOUT`), so a scheduler
+/// whose claim the hub relays is answered `503 origin_no_answer` rather
+/// than running out of its own time first.
+pub const DAEMON_CLAIM_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
+
 /// The answer timeout for one request. Panel reads get the short
 /// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
 /// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
@@ -71,7 +80,72 @@ fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
         | DaemonChannelRequest::Files { .. }
         | DaemonChannelRequest::FileMetadata { .. }
         | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
+        DaemonChannelRequest::ClaimItem { .. }
+        | DaemonChannelRequest::ReleaseClaim { .. }
+        | DaemonChannelRequest::StopManager { .. }
+        | DaemonChannelRequest::GateDecision { .. } => DAEMON_CLAIM_ANSWER_TIMEOUT,
         _ => DAEMON_ANSWER_TIMEOUT,
+    }
+}
+
+/// A relayed gate decision ([`DaemonChannelRequest::GateDecision`]): the
+/// fields of [`ah_core::task_manager_wire::GateDecisionPayload`], which the
+/// origin sends down. Its `Debug` never shows the credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateDecisionRelay {
+    /// `sudo` or `egress`.
+    pub gate: String,
+    /// The broker's request id.
+    pub request_id: u64,
+    /// 0 allow, 1 deny, 2 allow and persist, 3 deny and persist.
+    pub verdict: u8,
+    /// For a persisting verdict: 0 session, 1 user, 2 project, 3 organization.
+    pub scope: u8,
+    /// The fallback backend's transient credential, with an approval only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for GateDecisionRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateDecisionRelay")
+            .field("gate", &self.gate)
+            .field("request_id", &self.request_id)
+            .field("verdict", &self.verdict)
+            .field("scope", &self.scope)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl From<&ah_core::task_manager_wire::GateDecisionPayload> for GateDecisionRelay {
+    fn from(payload: &ah_core::task_manager_wire::GateDecisionPayload) -> Self {
+        Self {
+            gate: String::from_utf8_lossy(&payload.gate).into_owned(),
+            request_id: payload.request_id,
+            verdict: payload.verdict,
+            scope: payload.scope,
+            credential: payload
+                .has_credential
+                .then(|| String::from_utf8_lossy(&payload.credential).into_owned()),
+        }
+    }
+}
+
+impl From<GateDecisionRelay> for ah_core::task_manager_wire::GateDecisionPayload {
+    fn from(relay: GateDecisionRelay) -> Self {
+        Self {
+            gate: relay.gate.into_bytes(),
+            request_id: relay.request_id,
+            verdict: relay.verdict,
+            scope: relay.scope,
+            has_credential: relay.credential.is_some(),
+            credential: relay.credential.unwrap_or_default().into_bytes(),
+        }
     }
 }
 
@@ -166,6 +240,80 @@ pub enum DaemonChannelRequest {
         id: String,
         session_id: String,
         request: SessionPromptRequest,
+        /// When this server sent the request, in its wall-clock milliseconds
+        /// (G1 f4): the origin logs it beside its own receive time, so the
+        /// reverse stream's carry time shows (including the two hosts' clock
+        /// skew). Absent from a server that predates it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sent_at_ms: Option<u64>,
+    },
+    /// A Manager decision for the session, answered by its origin as its own
+    /// `POST /api/v1/sessions/{id}/manager-decision` answers `request` for a
+    /// local caller without a credential (specs/REST-Service/API.md
+    /// § Deliver a Manager decision, "A direct session"): the origin makes
+    /// the claim, wait and consent checks itself and never relays it
+    /// further. The server always sets `request.operation_id`, so a retry
+    /// after no answer is delivered at most once. It gets the full
+    /// [`DAEMON_ANSWER_TIMEOUT`], as a prompt does.
+    ManagerDecision {
+        id: String,
+        session_id: String,
+        request: ManagerDecisionDelivery,
+    },
+    /// A person's decision on a sudo or egress request the session's
+    /// launcher parked (`specs/Sandboxing/Sudo-Broker.md` § Approval
+    /// transport), for the origin to send down to the session's recorder as
+    /// its own decision route does. The origin answers that route's status:
+    /// `200 {"id", "resolved"}`, `404` when the request is not parked there,
+    /// `503` when its recorder cannot be reached. Never relayed further.
+    GateDecision {
+        id: String,
+        session_id: String,
+        decision: GateDecisionRelay,
+    },
+    /// A decided intent for the session, which the origin's daemon delivers to
+    /// the live viewers of the session through its viewer registry (the `any`
+    /// path, `specs/Intents.md` § Where the layer runs). The origin answers
+    /// `{"outcome": "delivered"}` or `{"outcome": "no-viewer"}`.
+    ViewerIntent {
+        id: String,
+        session_id: String,
+        intent: ViewerIntent,
+    },
+    /// Claim, or renew, the item `item_id` of the session for `claimant`,
+    /// answered by its origin as its own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` answers it for a local caller
+    /// without a credential (specs/REST-Service/API.md § Claim an inbox
+    /// item, the relay to a direct session's origin): the claim is the
+    /// origin's ordinary lease, and the origin never relays it further. It
+    /// gets the short [`DAEMON_CLAIM_ANSWER_TIMEOUT`].
+    ClaimItem {
+        id: String,
+        session_id: String,
+        item_id: String,
+        claimant: String,
+    },
+    /// Release `claimant`'s claim on the item `item_id` of the session,
+    /// answered by its origin as its own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim?claimant=` answers it (`204`,
+    /// another claimant's claim left alone).
+    ReleaseClaim {
+        id: String,
+        session_id: String,
+        item_id: String,
+        claimant: String,
+    },
+    /// The user stops the Manager's activity on the item `item_id` of the
+    /// session, answered by its origin as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` answers a local caller
+    /// (specs/REST-Service/API.md § Stop the Manager's activity on an
+    /// item): the origin, which holds the item's claims, ends the Manager's
+    /// claim and keeps the item for the operator, and never relays it
+    /// further. It gets the short [`DAEMON_CLAIM_ANSWER_TIMEOUT`].
+    StopManager {
+        id: String,
+        session_id: String,
+        item_id: String,
     },
 }
 
@@ -184,7 +332,13 @@ impl DaemonChannelRequest {
             | Self::FileContent { session_id, .. }
             | Self::FileDiff { session_id, .. }
             | Self::SessionDeleted { session_id, .. }
-            | Self::Prompt { session_id, .. } => Some(session_id),
+            | Self::Prompt { session_id, .. }
+            | Self::ManagerDecision { session_id, .. }
+            | Self::GateDecision { session_id, .. }
+            | Self::ViewerIntent { session_id, .. }
+            | Self::ClaimItem { session_id, .. }
+            | Self::ReleaseClaim { session_id, .. }
+            | Self::StopManager { session_id, .. } => Some(session_id),
             Self::AttachInput { .. } | Self::AttachClose { .. } => None,
         }
     }
@@ -538,6 +692,119 @@ impl DaemonChannels {
             id,
             session_id: session_id.to_string(),
             request,
+            sent_at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).ok(),
+        })
+        .await
+    }
+
+    /// Relay a person's gate decision to the session's daemon
+    /// ([`DaemonChannelRequest::GateDecision`]) and wait for its answer.
+    pub async fn request_gate_decision(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        decision: GateDecisionRelay,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::GateDecision {
+            id,
+            session_id: session_id.to_string(),
+            decision,
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver the Manager decision `request` to
+    /// `session_id`, as its own `POST /api/v1/sessions/{id}/manager-decision`
+    /// would. The caller sets `request.operation_id`.
+    pub async fn request_manager_decision(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        request: ManagerDecisionDelivery,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| {
+            DaemonChannelRequest::ManagerDecision {
+                id,
+                session_id: session_id.to_string(),
+                request,
+            }
+        })
+        .await
+    }
+
+    /// Ask `device_id` to deliver the decided `intent` to the live viewers of
+    /// `session_id`, through the viewer registry of that machine's daemon.
+    pub async fn request_viewer_intent(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        intent: ViewerIntent,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ViewerIntent {
+            id,
+            session_id: session_id.to_string(),
+            intent,
+        })
+        .await
+    }
+
+    /// Ask `device_id` to claim, or renew, the item `item_id` of its session
+    /// `session_id` for `claimant`, as its own `POST
+    /// /api/v1/inbox/items/{itemId}/claim` would.
+    pub async fn request_claim_item(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ClaimItem {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
+            claimant: claimant.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to release `claimant`'s claim on the item `item_id`
+    /// of its session `session_id`, as its own `DELETE
+    /// /api/v1/inbox/items/{itemId}/claim` would.
+    pub async fn request_release_claim(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+        claimant: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::ReleaseClaim {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
+            claimant: claimant.to_string(),
+        })
+        .await
+    }
+
+    /// Ask `device_id` to stop the Manager's activity on the item `item_id`
+    /// of its session `session_id`, as its own `POST
+    /// /api/v1/inbox/items/{itemId}/stop-manager` would.
+    pub async fn request_stop_manager(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        item_id: &str,
+    ) -> Result<DaemonDiffAnswer, ChannelError> {
+        self.request_json(org_id, device_id, |id| DaemonChannelRequest::StopManager {
+            id,
+            session_id: session_id.to_string(),
+            item_id: item_id.to_string(),
         })
         .await
     }
@@ -1022,6 +1289,168 @@ mod tests {
         assert_eq!(back, request);
     }
 
+    /// FM25 S3: the `managerDecision` request kind carries the delivery body
+    /// of `POST /api/v1/sessions/{id}/manager-decision` unchanged, under the
+    /// spec's field names (specs/REST-Service/API.md, daemon-channel kind
+    /// `managerDecision`).
+    #[test]
+    fn a_gate_decision_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::GateDecision {
+            id: "r-1".to_string(),
+            session_id: "s-1".to_string(),
+            decision: GateDecisionRelay {
+                gate: "sudo".to_string(),
+                request_id: 7,
+                verdict: 2,
+                scope: 2,
+                credential: Some("hunter2".to_string()),
+            },
+        };
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "kind": "gateDecision",
+                "id": "r-1",
+                "sessionId": "s-1",
+                "decision": {
+                    "gate": "sudo",
+                    "requestId": 7,
+                    "verdict": 2,
+                    "scope": 2,
+                    "credential": "hunter2"
+                }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).expect("parse"),
+            request
+        );
+        assert!(
+            !format!("{request:?}").contains("hunter2"),
+            "Debug never shows it"
+        );
+        let refusal = GateDecisionRelay {
+            credential: None,
+            verdict: 1,
+            scope: 0,
+            ..match request {
+                DaemonChannelRequest::GateDecision { decision, .. } => decision,
+                _ => unreachable!(),
+            }
+        };
+        let json = serde_json::to_value(&refusal).expect("serialize");
+        assert!(
+            json.get("credential").is_none(),
+            "omitted when there is none: {json}"
+        );
+        let payload = ah_core::task_manager_wire::GateDecisionPayload::from(refusal.clone());
+        assert!(!payload.has_credential && payload.credential.is_empty());
+        assert_eq!(GateDecisionRelay::from(&payload), refusal);
+    }
+
+    #[test]
+    fn a_manager_decision_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::ManagerDecision {
+            id: "r".into(),
+            session_id: "s".into(),
+            request: ah_rest_api_contract::ManagerDecisionDelivery {
+                item_id: "s@1793826000000".into(),
+                request_id: Some("toolu_1".into()),
+                kind: ah_rest_api_contract::InboxItemKind::BlockedQuestion,
+                action: ah_rest_api_contract::ManagerDecisionAction {
+                    action: ah_rest_api_contract::ManagerDecisionActionKind::AnswerBlockingQuestion,
+                    message: None,
+                    feedback_question: None,
+                    answer: Some("JWT (Recommended)".into()),
+                    decision: None,
+                    rationale: None,
+                },
+                claimant: "evaluation-scheduler:abc".into(),
+                operation_id: Some("sdo-1".into()),
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "managerDecision", "id": "r", "sessionId": "s",
+                "request": {"itemId": "s@1793826000000", "requestId": "toolu_1",
+                    "kind": "blocked_question",
+                    "action": {"action": "answer_blocking_question", "answer": "JWT (Recommended)"},
+                    "claimant": "evaluation-scheduler:abc", "operationId": "sdo-1"}})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
+    }
+
+    /// FM25 S3b: the `claimItem` and `releaseClaim` request kinds carry the
+    /// session, the item and the relayed claimant under the spec's field
+    /// names (specs/REST-Service/API.md, daemon-channel kinds `claimItem`
+    /// and `releaseClaim`), and get the short claim answer timeout.
+    #[test]
+    fn the_claim_requests_round_trip_with_the_spec_field_names() {
+        for (request, kind) in [
+            (
+                DaemonChannelRequest::ClaimItem {
+                    id: "r".into(),
+                    session_id: "s".into(),
+                    item_id: "s@1793826000000".into(),
+                    claimant: "evaluation-scheduler:abc".into(),
+                },
+                "claimItem",
+            ),
+            (
+                DaemonChannelRequest::ReleaseClaim {
+                    id: "r".into(),
+                    session_id: "s".into(),
+                    item_id: "s@1793826000000".into(),
+                    claimant: "evaluation-scheduler:abc".into(),
+                },
+                "releaseClaim",
+            ),
+        ] {
+            let json = serde_json::to_value(&request).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"kind": kind, "id": "r", "sessionId": "s",
+                    "itemId": "s@1793826000000", "claimant": "evaluation-scheduler:abc"})
+            );
+            assert_eq!(request.session_id(), Some("s"));
+            assert_eq!(answer_timeout(&request), DAEMON_CLAIM_ANSWER_TIMEOUT);
+            assert_eq!(
+                serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+                request
+            );
+        }
+    }
+
+    /// FM25 S7: the `stopManager` request kind carries the session and the
+    /// item under the spec's field names, round-trips and gets the short
+    /// claim answer timeout.
+    #[test]
+    fn the_stop_manager_request_round_trips_with_the_spec_field_names() {
+        let request = DaemonChannelRequest::StopManager {
+            id: "r".into(),
+            session_id: "s".into(),
+            item_id: "s@1793826000000".into(),
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "stopManager", "id": "r", "sessionId": "s",
+                "itemId": "s@1793826000000"})
+        );
+        assert_eq!(request.session_id(), Some("s"));
+        assert_eq!(answer_timeout(&request), DAEMON_CLAIM_ANSWER_TIMEOUT);
+        assert_eq!(
+            serde_json::from_value::<DaemonChannelRequest>(json).unwrap(),
+            request
+        );
+    }
+
     #[tokio::test]
     async fn file_requests_carry_their_path_and_query_and_get_their_answer() {
         let channels = Arc::new(DaemonChannels::default());
@@ -1422,5 +1851,30 @@ mod tests {
         ] {
             assert!(failed[0].contains(field), "{field} missing: {}", failed[0]);
         }
+    }
+}
+
+#[cfg(test)]
+mod viewer_intent_wire_tests {
+    use super::*;
+    use ah_core::dashboard_wire::ViewerPopup;
+
+    /// The `any` path's request is the daemon-channel kind `viewerIntent`
+    /// (specs/REST-Service/API.md), carrying its session and its intent.
+    #[test]
+    fn a_viewer_intent_request_is_the_viewer_intent_kind_for_its_session() {
+        let request = DaemonChannelRequest::ViewerIntent {
+            id: "r1".to_string(),
+            session_id: "s1".to_string(),
+            intent: ViewerIntent::Popup {
+                popup: ViewerPopup::Cost,
+            },
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["kind"], "viewerIntent");
+        assert_eq!(json["sessionId"], "s1");
+        let back: DaemonChannelRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.session_id(), Some("s1"));
     }
 }

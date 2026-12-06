@@ -1,12 +1,12 @@
 ---
 title: Voice Transcription and Correction
 status: Draft
-last_updated: 2026-11-23
+last_updated: 2026-11-27
 ---
 
 # Voice Transcription and Correction
 
-<!-- cspell:words ASR -->
+<!-- cspell:words ASR realvoice Говорим български имената кода пишем латиница -->
 
 > **Status:** ☐ Planned; the prompt contract (Stage 1) carries the measured findings of the
 > voice prototypes.
@@ -56,6 +56,22 @@ the prompt, 0.262 s with it); identifiers from another screen changed
 nothing. Recall of the identifiers was still 0.27, so Stage 2 remains needed.
 
 _From the voice prototypes' findings (SP5 in `PoC/voice-mode/findings-spec-proposals.md`); approved 2026-11-17 by Zahary Karadjov._
+
+**A Bulgarian call.** The user speaks Bulgarian and says the project's terms in English, so the
+prompt also carries those terms, in Latin script.
+
+- **Its form:** a hint ("Говорим на български, а имената от кода пишем на латиница."), then the
+  glossary terms the call's brief uses, then the glossary's other term names, whole names in
+  glossary order. It stays within the 223 tokens the recogniser keeps of a prompt.
+- **A brief with no terms** gives the hint and glossary names only.
+- **The brief's identifiers** end the prompt, before the hint.
+
+On the operator's own 30 takes, the glossary prompt raised recall of his terms from 0.31 to 0.49.
+Leading with the brief's terms raised it to 0.74 when he spoke about the brief, at a cost of 2
+points when he went beyond it. Bulgarian-only character error stayed at 0.070.
+
+_From the Bulgarian real-voice comparisons (`PoC/voice-mode/bulgarian/realvoice/`); adopted
+2026-11-28 by Zahary Karadjov; this text approved 2026-11-28 by Zahary Karadjov._
 
 ## Stage 2: Domain Error Correction
 
@@ -132,11 +148,14 @@ Domain terms are often multi-word. The corrector maintains n-gram patterns from 
 
 **4. Contextual Correction Pass**
 
-After strategies 1-3, a contextual pass may rewrite the transcript with a language model that is
+After strategies 1-3, a contextual pass may correct the transcript with a language model that is
 given the transcript, the correction candidates, and the surface's context (a call's brief, a
 review's visible changes and gaze context, the workspace identifiers). It returns `Correction`
 records like the other strategies, with `source: 'context'`, and never adds content the user did
-not say. A correction's corrected text must be a spelling of its original span: its letters and
+not say. Its output is the original transcript with each accepted record's span replaced by its
+corrected text, never free text from the model: a record whose span is not in the original or
+overlaps another record is rejected, and nothing outside the records' spans changes, so a word the
+model drops, repeats or moves is not a change the pass can make. A correction's corrected text must be a spelling of its original span: its letters and
 digits, separators removed, are within edit distance ⌈len/2⌉ of the original's, or it is a
 candidate term whose spoken form matches the span. It is off by default (`contextual_pass = false`) until its identifier recall and latency
 against strategies 1-3 are measured.
@@ -225,6 +244,7 @@ of 0.27.
 
 _The definitions of "never adds content" (strategy 4), of what the index ranks (strategy 2) and
 of "a correct word changed": approved 2026-11-25 by Zahary Karadjov, from VUC-T2 to VUC-T5._
+_Strategy 4's output as the original with the records applied: Proposed._
 
 ## Real-Use Data Collection
 
@@ -251,7 +271,12 @@ collecting.
 `$XDG_DATA_HOME/agent-harbor/voice-collection/` elsewhere: the directory is mode 0700 and its
 files 0600. The mode uploads and sends nothing anywhere, except what a shadow strategy is allowed
 to send (below); copying the records to another host is the user's own action. Deleting the
-directory deletes everything collected.
+directory deletes everything collected. Rough notes
+([Communication-Channels.md](Communication-Channels.md#rough-notes)) are kept by the hub that
+transcribed them under the same directory modes and redaction, in a sibling `voice-notes/`
+directory, whether or not collection is enabled. _Approved 2026-11-27 by ZK (relayed by voice-mgr; the phone proposal, rough notes)._
+The hub keeps one subdirectory per organisation, so one tenant's notes are never listed to
+another. _Approved 2026-12-01 by ZK (mobile-pwa approvals, relayed by voice-mgr)._
 
 **Retention.** Records older than `retention_days` (default 30) are deleted at the next start.
 

@@ -133,6 +133,18 @@ pub fn start_pipeline(
     component: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<ExportPipeline>>, InstallError> {
+    start_pipeline_with_instance_id(config, component, env, None)
+}
+
+/// [`start_pipeline`], with `service_instance_id` on the exporter's
+/// resource ([`ExportPipeline::start_with_instance_id`]): the daemon's
+/// stable id, so two machines' daemons export as two instances.
+pub fn start_pipeline_with_instance_id(
+    config: &OtelConfig,
+    component: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    service_instance_id: Option<String>,
+) -> Result<Option<Arc<ExportPipeline>>, InstallError> {
     config.validate().map_err(SettingsError::from)?;
     if !config.enabled {
         return Ok(None);
@@ -141,7 +153,10 @@ pub fn start_pipeline(
         default_status_dir(|name| env(name).map(PathBuf::from))
             .map(|dir| StatusTarget::new(dir, component)),
     );
-    Ok(Some(ExportPipeline::start(settings)?))
+    Ok(Some(ExportPipeline::start_with_instance_id(
+        settings,
+        service_instance_id,
+    )?))
 }
 
 /// The session dimensions a launcher knows and the recorder cannot observe

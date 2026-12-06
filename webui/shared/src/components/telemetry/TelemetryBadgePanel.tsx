@@ -76,7 +76,7 @@ const card = 'rounded-xl border border-bdr bg-surface-overlay p-4';
 const heading = 'mb-3 text-sm font-semibold text-heading';
 const note = 'text-xs text-secondary';
 const field =
-  'rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none';
+  'rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus-ring focus:outline-none';
 const smallButton =
   'shrink-0 cursor-pointer rounded-lg border border-bdr px-3 py-1 text-xs text-primary transition-colors hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50';
 
@@ -380,12 +380,19 @@ export const TelemetryBadgePanel = (props: TelemetryBadgePanelProps) => {
                           data-testid="telemetry-badge-org"
                           data-org-id={row.orgId}
                           data-status={row.status}
+                          data-former-member={row.formerMember ? 'true' : 'false'}
                         >
                           <div class="min-w-0">
                             <p class="font-mono text-sm break-all text-primary">{row.orgId}</p>
                             <p class={note} data-testid="telemetry-badge-org-status">
                               {orgStatusLabel(row.status)}
                             </p>
+                            <Show when={row.formerMember}>
+                              <p class={note} data-testid="telemetry-badge-org-former-note">
+                                You are no longer a member of this organization. Your sessions there
+                                still count unless you hide it or it opts out.
+                              </p>
+                            </Show>
                             <Show when={!row.actionEnabled}>
                               <p class={note} data-testid="telemetry-badge-org-opted-out-note">
                                 This organization opted out of badges, so its sessions never count

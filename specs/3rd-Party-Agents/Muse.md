@@ -486,6 +486,32 @@ login <server>` authorizes a streamable-HTTP entry with OAuth (`--headless`
   dotted path). `mode` stays at its default, `required`, so a configured
   server that fails to start fails the run visibly.
 
+**Agent Harbor's Extensions facets** for Muse: MCP servers **supported**
+through the per-server `-c mcpServers.<name>=…` overrides above (a launch
+argument, so nothing persists in the operator's configuration); skills
+**unverified** (Muse reads skills, but Agent Harbor has no Muse skill writer
+yet); plugins unverified.
+
+### Skills, instructions and custom agents
+
+Muse has no official public documentation; these facts come from the local
+`muse` 1.4.15 (`--help` and strings in the binary), checked 2026-12-04, and
+from the survey
+[Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md](../../docs/research/Agent-Configuration-Survey-2026-12/Antigravity-Grok-Muse-ZCode-MiniMax-Kimi.md).
+
+- **Skills:** `$XDG_CONFIG_HOME/muse/skills/`, project `.agents/skills/`,
+  `.claude/skills`, `.codex/skills`, plugin and built-in skills. `muse skills
+list|enable|disable|user-only|install|import --from claude|codex|validate`
+  manages them. Workspace skills load only in a trusted workspace
+  (`--trust-workspace`).
+- **Commands:** skills are the user-invocable commands; plugins may ship
+  `commands/*.md`. The argument syntax is not documented.
+- **Instructions:** `AGENTS.md` (`muse init` writes one) plus rules; Claude
+  and Codex rules and skills are imported as "foreign personal context"
+  unless `--no-foreign-personal-context`.
+- **Custom agents:** only the ephemeral `--agents <JSON>` overlay and presets
+  (`--preset`); there are no agent definition files.
+
 ### Credentials
 
 Facts (no credential file was opened during M0):
@@ -523,8 +549,11 @@ Facts (no credential file was opened during M0):
 How Agent Harbor supplies credentials without touching the operator's
 logged-in session:
 
-1. **API key**: pass `META_API_KEY` in the child environment only. Nothing is
-   written to disk and the operator's stored login is masked for that process.
+1. **API key**: `muse exec` gets the key on stdin (`--api-key-stdin`), never
+   in the environment its tool subprocesses and hooks inherit. The TUI and
+   `muse serve` have no such input and get it as `META_API_KEY` in the child
+   environment. Nothing is written to disk and the operator's stored login is
+   masked for that process.
 2. **Account login, managed home**: run every AH launch with
    `TBH_CREDENTIAL_BACKEND=file` and `XDG_CONFIG_HOME` inside the synthetic
    HOME, so Muse reads and refreshes only the **projected** `auth.json` and
@@ -1079,7 +1108,7 @@ can be settled by an implementing agent offline or with the LLM mock.
 | Q9  | MCP via `-c` (`mcpServers.<name>`, verified M0; `transport` M3); hooks in `settings.json`: **closed (M5)**: Claude-style `hooks` in `settings.json` and `-c 'hooks.<Event>=…'` both run ([§Hooks](#support-for-custom-hooks)) | **closed (M3, M5)**       | M3, M5                                                  | `muse exec … -c 'hooks.PostToolUse=[{"matcher":".*","hooks":[{"type":"command","command":"…"}]}]'` against the mock; `muse plugins validate <invented bundle>`                                                                | Accepted shapes documented                                                                                                                                                                                                            |
 | Q10 | Windows paths and credential backend                                                                                                                                                                                          | NEEDS-LIVE (Windows host) | M14                                                     | `muse.exe exec --provider echo x` in a synthetic `%USERPROFILE%`                                                                                                                                                              | Paths recorded                                                                                                                                                                                                                        |
 | Q11 | Role of `ANTHROPIC_*`/`OPENAI_*`/`OPENROUTER_*` variables                                                                                                                                                                     | **closed (M3, offline)**  | M3                                                      | Set each to an unreachable URL with `--provider echo`/`meta` against the mock                                                                                                                                                 | Met: no effect in 1.4.8 (see the environment table); AH strips them                                                                                                                                                                   |
-| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                                                                                            | mock                      | M10                                                     | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                                        | Documented; if the key leaks into tool environments, AH supplies static keys with `--api-key-stdin` (exec) and records the TUI/serve behaviour                                                                                        |
+| Q12 | Does Muse pass `META_API_KEY` (or a projected credential) through to the environment of its shell tools and hooks?                                                                                                            | mock                      | M10                                                     | Scripted scenario whose tool call runs `env` under `muse exec` with an invented `META_API_KEY`, once with the variable and once with `--api-key-stdin`                                                                        | Documented for the TUI and `serve`, the modes that take the key from the environment (`exec` takes it on stdin, §Credentials)                                                                                                         |
 
 ## Local run instructions
 
@@ -1087,10 +1116,16 @@ can be settled by an implementing agent offline or with the LLM mock.
 # Version
 muse --version            # Muse Code 1.4.8 (1.4.8-R6256.1)
 
-# Offline smoke in a synthetic HOME (no account, no network)
+# Offline smoke in a synthetic HOME (no account, no network). On macOS a
+# synthetic HOME does not hide the account's Library/Application Support/Muse
+# (see "Where are chat sessions stored?"), so the smoke runs under the same
+# Seatbelt denial as the real-binary tests; elsewhere MUSE_CONFINE is empty.
 H=$(mktemp -d); mkdir -p "$H/ws" && cd "$H/ws" && git init -q
+MUSE_CONFINE=()
+[ "$(uname)" = Darwin ] && MUSE_CONFINE=(/usr/bin/sandbox-exec -p \
+  "(version 1)(allow default)(deny file-read* file-write* (subpath \"$(cd ~ && pwd -P)/Library/Application Support/Muse\"))")
 env -i PATH=/usr/bin:/bin HOME="$H" TBH_CREDENTIAL_BACKEND=file TBH_DISABLE_TELEMETRY=1 \
-  muse exec --provider echo --json --approval-mode never "say hello"
+  "${MUSE_CONFINE[@]}" muse exec --provider echo --json --approval-mode never "say hello"
 
 # Offline MSP handshake
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"ah_probe","version":"0"}}}' \

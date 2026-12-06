@@ -49,7 +49,7 @@ use crate::chat_history::session_index::{
     SessionIndexHit, SessionIndexQuery, SessionIndexSearch, append_payload, appended_agent,
     capped_candidates, entry_payload, entry_summary, entry_times, excerpt_for_features,
     has_details, index_hit, map_in_parallel, payload_turn_kinds, rank_index_candidates,
-    rank_of_hit, rank_session_hits, ranked_hit,
+    rank_of_hit, rank_session_hits, ranked_hit, summed_word_scores,
 };
 use crate::chat_history::{
     ChatHistoryError, ChatHistoryResult, ChatSessionSummary, DecryptedChatSession, ImmediateTx,
@@ -400,8 +400,6 @@ impl Fts5HistoryStore {
             session_id: doc.session_id.clone(),
             payload: entry_payload(doc),
             sealed: None,
-            tokens: Vec::new(),
-            plain_tokens: Vec::new(),
             source_seq: doc.source_seq,
         }
     }
@@ -575,7 +573,7 @@ impl Fts5HistoryStore {
             let Some(stored) = stored else {
                 return Ok(SessionIndexAppendOutcome::Missing);
             };
-            let (payload, _texts, added, source_seq) =
+            let (payload, added, source_seq) =
                 append_payload(append, &stored.session, stored.source_seq);
             let provider = appended_agent(&payload, &stored.session);
             let mut tx = ImmediateTx::begin(&self.pool).await?;
@@ -851,7 +849,13 @@ impl Fts5HistoryStore {
             });
         }
         let probes = segments::word_probes(raw, &plan.words, features);
-        let mut conn = self.pool.acquire().await?;
+        let mut pooled = self.pool.acquire().await?;
+        // Every read of the index in one snapshot: while the store is
+        // upgraded from the previous segment format, a batch of the rebuild
+        // that commits between two reads could otherwise hide a record from
+        // both formats' rows (`super::fts_segment_upgrade`).
+        let mut conn = sqlx::Connection::begin(&mut *pooled).await?;
+        let previous = super::fts_segment_upgrade::upgrade_open(&mut conn).await?;
         if probes.is_empty() {
             let rows =
                 recent_entries(&mut conn, org_id, SESSION_SEARCH_SCAN_WITHOUT_TOKENS).await?;
@@ -874,7 +878,9 @@ impl Fts5HistoryStore {
         for probe in &probes {
             let expansion =
                 fts_segments::probe_expansion(&mut conn, features, org_id, probe).await?;
-            rows.push(fts_lookup::probe_rows(&mut conn, features, probe, &expansion).await?);
+            rows.push(
+                fts_lookup::probe_rows(&mut conn, features, probe, &expansion, previous).await?,
+            );
             expansions.push(expansion);
         }
         let scope = fts_lookup::LookupScope {
@@ -888,9 +894,9 @@ impl Fts5HistoryStore {
             Vec::new()
         };
         let phrase_rows = if rows.iter().all(|r| !r.segments().is_empty()) {
-            fts_lookup::phrase_rows(&mut conn, &plan.phrase).await?
+            fts_lookup::phrase_rows(&mut conn, &plan.phrase, previous).await?
         } else {
-            Vec::new()
+            fts_lookup::PhraseRows::default()
         };
         let found = fts_lookup::bounded_candidates(
             &mut conn,
@@ -903,9 +909,24 @@ impl Fts5HistoryStore {
         // At most the cap, the most recently updated first; `considered` is
         // at most the cap and one, which says there were more.
         let (candidates, considered, truncated) = capped_candidates(found, query);
-        let hits = rank_index_candidates(candidates, query)
+        // The score (SDS-AREQ17): for each query word, each entry's best
+        // class-weighted `bm25()`, read in the same snapshot.
+        let mut per_word = Vec::with_capacity(plan.words.len());
+        if !candidates.is_empty() {
+            let scope = fts_segments::ScoreScope {
+                sources: &[fts_segments::CODING_SOURCE],
+                org_id: Some(org_id),
+            };
+            for word in &plan.words {
+                per_word.push(
+                    fts_segments::word_scores(&mut conn, features, previous, scope, word).await?,
+                );
+            }
+        }
+        let scores = summed_word_scores(per_word);
+        let hits = rank_index_candidates(candidates, &scores, query)
             .into_iter()
-            .map(|(candidate, rank)| ranked_hit(&candidate.session_id, rank))
+            .map(|(candidate, rank, score)| ranked_hit(&candidate.session_id, rank, score))
             .collect();
         Ok(SessionIndexSearch {
             hits,
@@ -939,14 +960,16 @@ impl Fts5HistoryStore {
             let mut conn = self.pool.acquire().await?;
             entry_rows(&mut conn, org_id, &wanted).await?
         };
-        let ranks: BTreeMap<&str, _> =
-            hits.iter().map(|hit| (hit.session_id.as_str(), rank_of_hit(hit))).collect();
+        let ranks: BTreeMap<&str, _> = hits
+            .iter()
+            .map(|hit| (hit.session_id.as_str(), (rank_of_hit(hit), hit.score)))
+            .collect();
         let mut detailed: BTreeMap<String, SessionIndexHit> = BTreeMap::new();
         for hit in map_in_parallel(&rows, |row| -> ChatHistoryResult<Option<SessionIndexHit>> {
             let session = decode_entry(row)?;
             Ok(ranks
                 .get(session.session_id.as_str())
-                .map(|rank| index_hit(&session, &plan, *rank)))
+                .map(|(rank, score)| index_hit(&session, &plan, *rank, *score)))
         }) {
             if let Some(hit) = hit? {
                 detailed.insert(hit.session_id.clone(), hit);
@@ -999,7 +1022,7 @@ async fn suggestions_for_unfound(
     };
     let mut suggestions: Vec<String> = Vec::new();
     for (at, (probe, probe_rows)) in probes.iter().zip(rows).enumerate() {
-        if !fts_lookup::scope_holds_any(conn, &unscoped, &probe_rows.segments()).await? {
+        if !fts_lookup::scope_holds_any(conn, &unscoped, probe_rows).await? {
             if probe.has_trigrams() {
                 for term in fts_segments::suggestions(conn, scope.org_id, &probe.word).await? {
                     if !suggestions.contains(&term) {
@@ -1010,9 +1033,15 @@ async fn suggestions_for_unfound(
             break;
         }
         if at + 1 < probes.len()
-            && fts_lookup::bounded_candidates(conn, &unscoped, &rows[..=at], &[], 0)
-                .await?
-                .is_empty()
+            && fts_lookup::bounded_candidates(
+                conn,
+                &unscoped,
+                &rows[..=at],
+                &fts_lookup::PhraseRows::default(),
+                0,
+            )
+            .await?
+            .is_empty()
         {
             break;
         }

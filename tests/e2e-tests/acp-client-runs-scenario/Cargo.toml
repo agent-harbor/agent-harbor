@@ -84,23 +84,23 @@ name = "live_tools"
 path = "tests/live_tools.rs"
 
 [[test]]
-name = "extras_proxy_surface"
-path = "tests/extras_proxy_surface.rs"
+name = "extensions_proxy_surface"
+path = "tests/extensions_proxy_surface.rs"
 harness = true
 
 [[test]]
-name = "extras_live_launch"
-path = "tests/extras_live_launch.rs"
+name = "extensions_live_launch"
+path = "tests/extensions_live_launch.rs"
 harness = true
 
 [[test]]
-name = "extras_cli_add_from_file"
-path = "tests/extras_cli_add_from_file.rs"
+name = "extensions_cli_add_from_file"
+path = "tests/extensions_cli_add_from_file.rs"
 harness = true
 
 [[test]]
-name = "extras_marketplace_roundtrip"
-path = "tests/extras_marketplace_roundtrip.rs"
+name = "extensions_marketplace_roundtrip"
+path = "tests/extensions_marketplace_roundtrip.rs"
 harness = true
 
 [[test]]
@@ -372,6 +372,14 @@ harness = true
 ah-domain-types = { workspace = true }
 ah-recovery-capability = { workspace = true }
 
+# Real-terminal (`tmux`) screen-parity matrix: drives third-party coding
+# agents directly in a regular terminal and under `ah agent record`, asserting
+# live viewport parity and exact `.ahr` replay parity against real `tmux`.
+[[test]]
+name = "screen_parity_matrix"
+path = "tests/screen_parity_matrix.rs"
+harness = true
+
 [dependencies]
 # ACP protocol support
 agent-client-protocol = { workspace = true }
@@ -411,7 +419,7 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # Extras model (EX0) — consumed by the EX2b proxy-surface e2e to build the
 # hermetic fixture Extra it materializes for each agent.
-ah-extras = { workspace = true }
+ah-extensions = { workspace = true }
 ah-ipc = { workspace = true }
 # Manager-Decision-Making M1: the decision framework (driven by a production
 # HTTP LLM against the proxy) and the delivery layer under test.
@@ -579,6 +587,7 @@ stuck-binaries = { workspace = true }
 manager-feed-poc = ["llm-api-proxy/manager-feed-poc"]
 
 [dev-dependencies]
+ah-account-limits = { workspace = true }
 # NI-M5 (`ni_m5_real_claude_lab`): the task ledger the recorder runs, replayed
 # over real Claude Code's transcript lines.
 ah-agent-activity = { workspace = true }
@@ -592,6 +601,8 @@ ah-notification-routing = { workspace = true }
 # the sandbox with the host's root and home read-only (layer 2), the recording
 # removal stubs (layer 4) and the refuse-root check (layer 5).
 ah-safety-harness = { workspace = true }
+ah-test-paths = { workspace = true }
+ah-test-private-daemon = { workspace = true }
 mock-agent = { workspace = true }
 # TPWI M29 unit C2
 # (`tests/scenario_session_through_the_real_relay_m29.rs`) drives the two
@@ -620,6 +631,7 @@ sqlx = { version = "0.8", default-features = false, features = [
   "postgres",
   "any",
 ] }
+tui-testing = { workspace = true }
 # WA5 conversation dispatch (`wa5_admission_e2e`): the Telegram Bot API the
 # test channel talks to.
 wiremock = "0.6"

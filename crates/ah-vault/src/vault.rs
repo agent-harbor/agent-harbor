@@ -91,26 +91,45 @@ pub struct Vault {
 
 impl Vault {
     /// Open the vault rooted at `credentials_dir` (the same directory
-    /// `ah-credentials`' `CredentialsConfig::storage_dir()` resolves to). This
-    /// does **not** touch the filesystem; call [`is_initialized`](Vault::is_initialized)
-    /// to learn whether a vault exists here.
+    /// `ah-credentials`' `CredentialsConfig::storage_dir()` resolves to). It
+    /// neither creates nor reads the vault; call
+    /// [`is_initialized`](Vault::is_initialized) to learn whether a vault
+    /// exists here.
+    ///
+    /// It does first finish or roll back a passphrase change that a process
+    /// interrupted ([`crate::passphrase_change::recover_interrupted_change`],
+    /// one `lstat` when there is none). That cannot fail here: when it does,
+    /// [`read_wrapped`](Self::read_wrapped) and
+    /// [`read_this_device`](Self::read_this_device), which every unlock goes
+    /// through, try again and report the error.
     pub fn open(credentials_dir: impl Into<std::path::PathBuf>) -> Self {
-        Self {
-            paths: VaultPaths::new(credentials_dir),
-            session: SessionCache::new(),
-            session_passphrase: None,
-            post_unlock_root: None,
-        }
+        Self::open_with_session(credentials_dir.into(), SessionCache::new())
     }
 
     /// Open the vault with a custom session TTL (tests / short shells).
     pub fn open_with_ttl(credentials_dir: impl Into<std::path::PathBuf>, ttl: Duration) -> Self {
-        Self {
+        Self::open_with_session(credentials_dir.into(), SessionCache::with_ttl(ttl))
+    }
+
+    fn open_with_session(credentials_dir: std::path::PathBuf, session: SessionCache) -> Self {
+        let vault = Self {
             paths: VaultPaths::new(credentials_dir),
-            session: SessionCache::with_ttl(ttl),
+            session,
             session_passphrase: None,
             post_unlock_root: None,
-        }
+        };
+        // An error is reported by the readers (see `open`).
+        let _ = vault.recover_interrupted_passphrase_change();
+        vault
+    }
+
+    /// Finish or roll back a passphrase change a process interrupted on this
+    /// store (CRED-AREQ12, `specs/Credential-Automation.md` § Changing the
+    /// passphrase).
+    pub fn recover_interrupted_passphrase_change(
+        &self,
+    ) -> Result<crate::passphrase_change::Recovery> {
+        crate::passphrase_change::recover_interrupted_change(self.paths.credentials_dir())
     }
 
     /// Declare the client root the post-unlock code runs in (TPWI M9,
@@ -178,6 +197,7 @@ impl Vault {
         self.ensure_vault_dir()?;
         self.write_wrapped(&wrapped)?;
         // Initialize an empty sync-state ledger alongside the UMK.
+        let _ledger = self.lock_ledger()?;
         self.write_sync_state(&SyncState::default())?;
         self.store_unlocked(unlocked)?;
         self.session_passphrase = Some(passphrase.to_string());
@@ -212,6 +232,7 @@ impl Vault {
 
     /// Read the wrapped-UMK blob, or [`VaultError::NoVault`] if absent.
     pub fn read_wrapped(&self) -> Result<WrappedVault> {
+        self.recover_interrupted_passphrase_change()?;
         let path = self.paths.umk_file();
         if !path.is_file() {
             return Err(VaultError::NoVault);
@@ -526,6 +547,7 @@ impl Vault {
         // Persist everything.
         self.ensure_vault_dir()?;
         self.write_wrapped(&wrapped)?;
+        let _ledger = self.lock_ledger()?;
         self.write_sync_state(&SyncState::default())?;
         self.write_devices(&roster)?;
         self.write_this_device(&this_device)?;
@@ -763,6 +785,7 @@ impl Vault {
             // A copied vault keeps its ledger: its sealed objects stay, and a
             // fresh ledger would take every one of them for a new object.
             if !self.paths.sync_state_file().is_file() {
+                let _ledger = self.lock_ledger()?;
                 self.write_sync_state(&SyncState::default())?;
             }
             self.write_devices(&grant.roster)?;
@@ -812,6 +835,60 @@ impl Vault {
             record.x25519_public == this_device.x25519_public
                 && record.ed25519_public == this_device.ed25519_public
         }))
+    }
+
+    /// Whether `passphrase` opens this store's passphrase wrappings: the UMK
+    /// in `umk.json`, and this device's keypair in `this-device.json` when the
+    /// host is a device. `Ok(false)` when either does not open; an `Err` is a
+    /// file that cannot be read or parsed. Costs one Argon2id derivation.
+    pub fn passphrase_opens_store(&self, passphrase: &str) -> Result<bool> {
+        let wrapped = self.read_wrapped()?;
+        let ruk = PassphraseBackend::from_wrapped(&wrapped, passphrase).root_unlock_key()?;
+        match unwrap_umk_with_ruk(&ruk, &wrapped.wrapped_umk) {
+            Ok(_) => {}
+            Err(VaultError::Crypto(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if !self.is_device() {
+            return Ok(true);
+        }
+        match self.read_this_device()?.unlock(&ruk) {
+            Ok(_) => Ok(true),
+            Err(VaultError::Crypto(_) | VaultError::Malformed(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The new contents of the files the passphrase wraps on this store,
+    /// re-wrapped from `current` to `new`, for
+    /// [`crate::passphrase_change::ChangeLock::commit`]: `vault/umk.json`
+    /// (fresh Argon2id salt; Secret Key, cost and UMK kept) and, on a device,
+    /// `vault/this-device.json` (CRED-AREQ12, `specs/Credential-Automation.md`
+    /// § Changing the passphrase). Nothing is written. A `current` that does
+    /// not open them is an error ([`VaultError::Crypto`] for `umk.json`).
+    pub fn passphrase_change_items(
+        &self,
+        current: &str,
+        new: &str,
+    ) -> Result<Vec<crate::passphrase_change::StagedItem>> {
+        use crate::passphrase_change::StagedItem;
+        use zeroize::Zeroizing;
+
+        let wrapped = self.read_wrapped()?;
+        let (rewrapped, current_ruk, new_ruk) = wrapped.with_new_passphrase(current, new)?;
+        let mut items = vec![StagedItem {
+            path: self.paths.umk_file(),
+            contents: Zeroizing::new(serde_json::to_vec_pretty(&rewrapped)?),
+        }];
+        if self.is_device() {
+            let this_device =
+                self.read_this_device()?.with_new_root_unlock_key(&current_ruk, &new_ruk)?;
+            items.push(StagedItem {
+                path: self.paths.this_device_file(),
+                contents: Zeroizing::new(serde_json::to_vec_pretty(&this_device)?),
+            });
+        }
+        Ok(items)
     }
 
     /// Whether any file of this host's vault membership
@@ -1139,6 +1216,7 @@ impl Vault {
 
     /// Read this host's own device record (`vault/this-device.json`).
     pub fn read_this_device(&self) -> Result<ThisDevice> {
+        self.recover_interrupted_passphrase_change()?;
         let path = self.paths.this_device_file();
         if !path.is_file() {
             return Err(VaultError::NotADevice);
@@ -1164,6 +1242,7 @@ impl Vault {
         if !objects_dir.is_dir() {
             return Ok(());
         }
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         let entries = fs::read_dir(&objects_dir).map_err(|e| VaultError::io(&objects_dir, e))?;
         for entry in entries {
@@ -1292,6 +1371,7 @@ impl Vault {
         };
         self.ensure_objects_dir()?;
         self.write_object(&outer)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         state.record_write(&id);
         self.write_sync_state(&state)?;
@@ -1375,6 +1455,7 @@ impl Vault {
         if existed {
             fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
         }
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         if state.objects.remove(&object_id).is_some() {
             self.write_sync_state(&state)?;
@@ -1425,6 +1506,7 @@ impl Vault {
         if existed {
             fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
         }
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         if state.objects.remove(&object_id).is_some() {
             self.write_sync_state(&state)?;
@@ -1563,6 +1645,16 @@ impl Vault {
             if value.get("name").and_then(|v| v.as_str()) != Some(name) {
                 continue;
             }
+            // An AWS provisioner's secret is for the minting process alone:
+            // this reader serves injectors and brokers, which never see it.
+            let injectable = value
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .and_then(crate::ServiceCredentialKind::parse)
+                .is_none_or(|k| k.is_injectable());
+            if !injectable {
+                continue;
+            }
             let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
                 VaultError::Malformed("a service credential has no `secret` field"),
             )?;
@@ -1589,6 +1681,7 @@ impl Vault {
         self.ensure_objects_dir()?;
         self.write_object(&object)?;
 
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         state.record_write(&id);
         self.write_sync_state(&state)?;
@@ -1610,6 +1703,54 @@ impl Vault {
             unlocked.umk.clone()
         };
         object.open(&umk)
+    }
+
+    /// Hold the vault's ledger lock until the returned guard is dropped.
+    ///
+    /// Every read-change-write of the sync-state ledger in this file takes it,
+    /// so two processes that both update the ledger (`ah credentials pull` and
+    /// the daemon's background sync pass, say) take turns, and neither writes
+    /// back a ledger read before the other's change. It is an advisory lock on
+    /// `vault/.ledger.lock` (`File::lock`, an exclusive `flock` on Unix and
+    /// `LockFileEx` on Windows), released when the guard closes the file, also
+    /// if the process dies.
+    ///
+    /// Re-entrant per thread and vault: a method that holds it may call another
+    /// that takes it. A second `flock` on a separate open of the file by the
+    /// same thread would wait for itself. Vault methods are synchronous, so
+    /// the holder never moves to another thread.
+    pub(crate) fn lock_ledger(&self) -> Result<LedgerLock> {
+        let dir = self.paths.vault_dir();
+        let key = dir.clone();
+        let nested = LEDGER_LOCKS_HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            match held.get_mut(&key) {
+                Some(depth) => {
+                    *depth += 1;
+                    true
+                }
+                None => false,
+            }
+        });
+        if nested {
+            return Ok(LedgerLock { key, file: None });
+        }
+        create_dir_private(&dir)?;
+        let path = dir.join(".ledger.lock");
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|e| VaultError::io(&path, e))?;
+        file.lock().map_err(|e| VaultError::io(&path, e))?;
+        LEDGER_LOCKS_HELD.with(|held| held.borrow_mut().insert(key.clone(), 1));
+        Ok(LedgerLock {
+            key,
+            file: Some(file),
+        })
     }
 
     /// Read the sync-state ledger (defaulting to empty if missing).
@@ -1655,18 +1796,22 @@ impl Vault {
         validate_object_id(&object.id)?;
         self.ensure_objects_dir()?;
         self.write_object(object)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         self.write_sync_state(&state)?;
         Ok(())
     }
 
     /// Set the recorded version for an object id without rewriting ciphertext.
-    /// Used by `push` to stamp the server-acknowledged version locally.
+    /// Used by `push` to stamp the server-acknowledged version locally, which
+    /// also records the copy as in step with the platform
+    /// ([`SyncState::mark_synced`]).
     pub fn set_object_version(&mut self, object_id: &str, version: u64) -> Result<()> {
         validate_object_id(object_id)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
-        state.set_version(object_id, version);
+        state.mark_synced(object_id, version);
         self.write_sync_state(&state)
     }
 
@@ -1686,8 +1831,9 @@ impl Vault {
         validate_object_id(&object.id)?;
         self.ensure_objects_dir()?;
         self.write_shared_object(object)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
-        state.set_version(&object.id, version);
+        state.mark_synced(&object.id, version);
         if let Some(os) = state.objects.get_mut(&object.id) {
             os.epoch = object.team_key_epoch;
         }
@@ -2004,6 +2150,7 @@ impl Vault {
         let object = SharedObject::seal(id.clone(), team_id, team_key, plaintext)?;
         self.ensure_objects_dir()?;
         self.write_shared_object(&object)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         state.record_write(&id);
         self.write_sync_state(&state)?;
@@ -2174,6 +2321,7 @@ impl Vault {
 
         self.ensure_objects_dir()?;
         self.write_shared_object(&object)?;
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         state.set_version(&id, next_version);
         self.write_sync_state(&state)?;
@@ -2212,6 +2360,7 @@ impl Vault {
             fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
         }
         // Drop the sync-state entry so it is not re-pushed as a live object.
+        let _ledger = self.lock_ledger()?;
         let mut state = self.read_sync_state()?;
         if state.objects.remove(object_id).is_some() {
             self.write_sync_state(&state)?;
@@ -2311,6 +2460,7 @@ impl Vault {
                     object.mark_must_rotate();
                 }
                 self.write_shared_object(&object)?;
+                let _ledger = self.lock_ledger()?;
                 let mut sync = self.read_sync_state()?;
                 if let Some(os) = sync.objects.get_mut(&object.id) {
                     os.epoch = rotated.new.epoch;
@@ -2597,52 +2747,138 @@ fn displaced_stamp(at: std::time::SystemTime) -> String {
     )
 }
 
-/// Atomically write `data` to `path` with owner-only (0600) permissions on Unix
-/// (write to a temp sibling then rename), mirroring `ah-credentials` storage.
-fn write_private(path: &Path, data: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_private(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    // Create the temp inode with `0600` already applied, and with
-    // `create_new` (`O_CREAT | O_EXCL`) so the sibling path can neither be a
-    // symlink we follow nor an existing file whose looser mode we inherit.
-    // Writing first and tightening afterwards would publish vault material at
-    // the process umask for the duration of the write. The temp name is
-    // deterministic, so a leftover *regular* file from a crashed run is
-    // reclaimed; anything else at that path is refused rather than removed.
-    match fs::symlink_metadata(&tmp) {
-        Ok(meta) if meta.file_type().is_file() => {
-            fs::remove_file(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
-        }
-        Ok(_) => {
-            return Err(VaultError::io(
-                &tmp,
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "temporary path exists and is not a regular file",
-                ),
-            ));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(VaultError::io(&tmp, e)),
-    }
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    {
-        use std::io::Write as _;
+/// How old a `<name>.tmp` left by an older `ah` must be before
+/// [`write_private`] removes it. Older builds wrote through that one
+/// deterministic name; a younger one may belong to such a build that is
+/// writing now.
+const LEGACY_TEMP_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-        let mut file = options.open(&tmp).map_err(|e| VaultError::io(&tmp, e))?;
-        file.write_all(data).map_err(|e| VaultError::io(&tmp, e))?;
-        file.sync_all().map_err(|e| VaultError::io(&tmp, e))?;
+/// Atomically write `data` to `path` with owner-only (0600) permissions on Unix:
+/// write a temporary sibling, then rename it over `path`, mirroring
+/// `ah-credentials` storage.
+///
+/// Each write has a temporary file of its own ([`create_private_temp`]), so two
+/// processes writing one file at once each rename a complete file of their
+/// own, and the last rename wins.
+/// With one deterministic `<name>.tmp`, a second writer removed the first's
+/// live temporary as a "crashed leftover"; the first then renamed the second's
+/// (possibly half-written) file into place and the second's rename failed with
+/// "No such file or directory", reported against `path`. That is how `ah
+/// credentials pull` failed on xps-nixos on 2026-12-02 while the daemon's
+/// vault sync wrote the ledger. Writers that read, change and write the
+/// ledger also hold [`Vault::lock_ledger`], so neither loses the other's
+/// change.
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    create_dir_private(parent)?;
+    remove_stale_legacy_temp(path);
+    let (temp_path, mut file) = create_private_temp(parent, path)?;
+    let written = file
+        .write_all(data)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| VaultError::io(&temp_path, e));
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
     }
-    fs::rename(&tmp, path).map_err(|e| VaultError::io(path, e))?;
-    Ok(())
+    fs::rename(&temp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&temp_path);
+        VaultError::io(
+            path,
+            std::io::Error::new(
+                e.kind(),
+                format!("renaming {} into place: {e}", temp_path.display()),
+            ),
+        )
+    })
+}
+
+/// Create a temporary sibling of `path` that only this write uses:
+/// `.<name>.<pid>.<nanoseconds>.<n>.tmp`, created exclusively (`O_CREAT |
+/// O_EXCL`, so it is never a symlink followed or a file another writer made)
+/// with mode 0600 on Unix, so vault material is never readable at the process
+/// umask. A name that exists already (left by a crash, or a clock that went
+/// back) is skipped for the next.
+fn create_private_temp(parent: &Path, path: &Path) -> Result<(std::path::PathBuf, fs::File)> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("vault");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let mut last_error = None;
+    for _ in 0..16 {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = parent.join(format!(".{name}.{}.{nanos}.{n}.tmp", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_error = Some(e),
+            Err(e) => return Err(VaultError::io(&temp, e)),
+        }
+    }
+    Err(VaultError::io(
+        parent,
+        last_error.unwrap_or_else(|| std::io::Error::other("no free temporary name")),
+    ))
+}
+
+/// Remove the `<name>.tmp` an older build left beside `path`, once it is older
+/// than [`LEGACY_TEMP_STALE_AFTER`] and is a regular file. Best effort: it only
+/// tidies up.
+fn remove_stale_legacy_temp(path: &Path) {
+    let legacy = path.with_extension("tmp");
+    let Ok(meta) = fs::symlink_metadata(&legacy) else {
+        return;
+    };
+    let stale = meta
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age >= LEGACY_TEMP_STALE_AFTER);
+    if meta.file_type().is_file() && stale {
+        let _ = fs::remove_file(&legacy);
+    }
+}
+
+thread_local! {
+    /// The vault directories whose ledger lock this thread holds, and how many
+    /// nested [`Vault::lock_ledger`] guards are open for each.
+    static LEDGER_LOCKS_HELD: std::cell::RefCell<std::collections::HashMap<std::path::PathBuf, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A held [`Vault::lock_ledger`]. The outermost guard owns the locked file;
+/// closing it releases the lock.
+pub(crate) struct LedgerLock {
+    key: std::path::PathBuf,
+    file: Option<fs::File>,
+}
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        LEDGER_LOCKS_HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(depth) = held.get_mut(&self.key) {
+                *depth -= 1;
+                if *depth == 0 {
+                    held.remove(&self.key);
+                }
+            }
+        });
+        // The outermost guard's file closes here, after the bookkeeping, which
+        // releases the lock.
+        drop(self.file.take());
+    }
 }
 
 #[cfg(test)]

@@ -1069,9 +1069,10 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// The served windows of `account` as the pacing rule's inputs.
 /// The plan-worth listing (AL-AREQ12) over REST: the seeded Claude account on
 /// the bare tier `max` is priced as Claude Max, marked as an assumed tier,
-/// with no served usage and no measurement, so its state is the prior and its
-/// `K` the row's weekly median (775 USD). An account whose tier is unpriced
-/// (`plus`, a Codex account) has no row.
+/// with no served usage and no measurement, so its series with a prior (Opus,
+/// and Sonnet from the Opus row) are in the prior state, `unrescaled`, and
+/// Opus's `K` is the row's weekly median (775 USD). An account with no
+/// recorded plan tier (`codex:work-b`) has no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let server = start_server(None).await;
@@ -1085,12 +1086,30 @@ async fn e2e_plan_worth_lists_the_priced_claude_plan_over_rest() {
     let rows = listing["rows"].as_array().expect("rows");
     assert!(
         rows.iter().all(|row| row["account_id"] != "codex:work-b"),
-        "a plus tier is unpriced and has no row: {listing:#}"
+        "an account with no plan tier has no row: {listing:#}"
+    );
+    let series: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|row| row["account_id"] == "claude:work-a")
+        .map(|row| {
+            (
+                row["model_class"].as_str().unwrap_or_default(),
+                row["mode"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        series,
+        [("opus", "standard"), ("sonnet", "standard")],
+        "{listing:#}"
     );
     let row = rows
         .iter()
-        .find(|row| row["account_id"] == "claude:work-a")
-        .unwrap_or_else(|| panic!("claude:work-a has a row: {listing:#}"));
+        .find(|row| row["account_id"] == "claude:work-a" && row["model_class"] == "opus")
+        .unwrap_or_else(|| panic!("claude:work-a has an opus row: {listing:#}"));
+    assert_eq!(row["provider"], "anthropic");
+    assert_eq!(row["unrescaled"], true, "a prior-state row is unrescaled");
+    assert_eq!(row["prior_derived"], false);
     assert_eq!(row["plan"], "claude-max");
     assert_eq!(row["assumed_tier"], true, "a bare max is an assumed tier");
     assert_eq!(row["model_class"], "opus");
@@ -1563,6 +1582,76 @@ async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     log.record(format_args!("without a registry: {ids:?}"));
     assert!(ids.contains(&REMOVED_ACCOUNT), "{ids:?}");
     assert!(ids.contains(&"codex:work-b"), "{ids:?}");
+}
+
+/// Every stream of an organization shares one read of the store per change
+/// (`SharedStoreReads`): before, each open stream re-read the whole store on
+/// every change notice, so a write cost as many reads as there were streams
+/// (a daemon holds one per foreground wrapper). Here several streams see one
+/// write, and the store is read at most once per notice that write sent,
+/// never once per stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_streams_share_one_store_read_per_change() {
+    use ah_rest_server::handlers::account_limits::SharedStoreReads;
+    const STREAMS: usize = 6;
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "sse_shared_read");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let mut streams = Vec::new();
+    for _ in 0..STREAMS {
+        let mut events = SseReader::open(&http, &server.url("/events"), &auth).await;
+        let snapshot = events.next_event(Duration::from_secs(5)).await.expect("the snapshot");
+        assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+        streams.push(events);
+    }
+    let reads = SharedStoreReads::of(&server.server_db);
+    let changes = server.server_db.account_limit_changes();
+    let (reads_before, notices_before) = (reads.store_reads(), changes.generation());
+
+    let observed = now_ms();
+    record(
+        &server.server_db,
+        WindowSpec {
+            account_id: "codex:work-b",
+            agent: "codex",
+            provider: LimitProvider::OpenAiChatgpt,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Warning,
+            used_percent: Some(61.0),
+            reset_at_ms: Some(observed + 4 * HOUR_MS),
+            observed_at_ms: observed,
+        },
+    )
+    .await;
+    for (index, events) in streams.iter_mut().enumerate() {
+        let update = events
+            .next_event(Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("stream {index}: window_updated"));
+        assert_eq!(
+            update.event.as_deref(),
+            Some("window_updated"),
+            "{}",
+            update.raw
+        );
+        assert_eq!(frame_json(&update)["window"]["used_percent"], 61.0);
+    }
+
+    let store_reads = reads.store_reads() - reads_before;
+    let notices = changes.generation() - notices_before;
+    log.record(format_args!(
+        "streams={STREAMS} notices={notices} store_reads={store_reads}"
+    ));
+    assert!(store_reads >= 1, "the change was read");
+    assert!(
+        store_reads <= notices,
+        "at most one read per notice: {store_reads} reads for {notices} notices"
+    );
+    assert!(
+        (store_reads as usize) < STREAMS,
+        "the streams share their reads: {store_reads} reads for {STREAMS} streams"
+    );
 }
 
 /// The first SSE frame is the snapshot. A window the daemon records (what the
@@ -2257,7 +2346,7 @@ fn sample_task_request() -> CreateTaskRequest {
         delivery: None,
         output: OutputConfig::default(),
         task_executor: None,
-        extras: None,
+        extensions: None,
         manager: None,
         labels: HashMap::new(),
         webhooks: Vec::new(),

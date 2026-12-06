@@ -4,6 +4,8 @@ status: Draft
 last_updated: 2026-10-09
 ---
 
+<!-- cspell:ignore prenents implemneted configurators -->
+
 # Agent Feedback Subsystem
 
 This is the single source of truth for how Agent Harbor agents request human
@@ -81,6 +83,115 @@ Every structured type can OPTIONALLY include a content directory with
 images, videos, and rich HTML attachments — those supplement the standard
 controls. `custom_form` REQUIRES a content directory with at minimum an
 `index.html`.
+
+### Related options
+
+☐ Approved 2026-11-27 by ZK (ah-manager-questions q2); built for the server, the WebUI and the
+CLI, not yet for the TUI, chat or voice. The 2026-12-02 amendments (the headline, the option
+limit, partial answers, the matrix rule, `show`): _Approved 2026-12-02 by ZK (ah-manager-questions q4)._
+[milestones/2026-11-27-AH-Manager-Questions.milestones.org](../milestones/2026-11-27-AH-Manager-Questions.milestones.org)
+MQ5. The operator: "how the manager prenents a tree or matrix of interconnected options. Our
+own UI may be more sophisticated to what is currently being implemneted in the terminal agent
+harnesses since we have the full power of HTML", and "we should not overly complicate the
+system. We cannot afford to give very detailed instructions to the manager or the
+implementation agents. The system may be complex behind the scenes, but the surface needs to
+be simple."
+
+An `options` request may ask up to four questions together, written the way an agent's own
+question tool writes them: each question has a `header`, the `question` text, `multiSelect`
+and its options, each option a `label` and a `description`. One optional field relates them:
+
+- **`requires`** on an option: the choices it needs, as `"<header>: <label>"`, or a list of
+  them when any one will do. The option can be chosen only when such a choice is made.
+
+A request with `questions` needs no top-level `question`: its headline is the first
+question's text. A question offers at most 26 options, so the CLI can letter them. A request
+carries `options` or `questions`, not both.
+
+```json
+{
+  "type": "options",
+  "questions": [
+    {
+      "header": "Scope",
+      "question": "Where does the retry budget apply?",
+      "options": [
+        { "label": "Per run", "description": "No spec change; …" },
+        { "label": "Fleet-wide", "description": "Adds an FM-AREQ; …" }
+      ]
+    },
+    {
+      "header": "Store",
+      "question": "Where is the budget kept?",
+      "options": [
+        { "label": "In the RunSpec", "description": "…", "requires": "Scope: Per run" },
+        { "label": "On the hub", "description": "…", "requires": "Scope: Fleet-wide" }
+      ]
+    }
+  ]
+}
+```
+
+Everything else happens behind that surface:
+
+- **The server** reads the `requires` as constraints and refuses (`400`) a request in which
+  some option can never be chosen, naming it. It checks each response against them and
+  refuses one that breaks them, naming the requirement. A response answers at least one
+  question and may leave the others unanswered. The response gives the chosen
+  labels per header: `{ "answers": { "<header>": ["<label>", ...] } }`.
+- **The WebUI** draws the questions as one decision:
+  - An option whose requirement is not met looks unavailable (`aria-disabled`, still
+    focusable) and shows its reason ("needs _Scope: Fleet-wide_") with a **Choose Scope:
+    Fleet-wide** link that makes that choice; choosing the option itself does nothing until
+    then.
+  - A choice whose requirement stops holding, because an earlier choice changed, is cleared,
+    and its question shows "Cleared: needs _Scope: Per run_" with **Undo** until the next
+    change. Submit stays available: the server checks the response anyway.
+  - A question none of whose options is available yet is shown once an earlier choice opens
+    it, one level deep.
+  - Two questions in which every option of the second requires options of the first are
+    drawn as a matrix, rows by columns, with the cells that cannot be chosen greyed out. Each
+    cell is one choice of both answers, named "<row label> × <column label>". Arrow keys move
+    between cells and skip the ones that cannot be chosen. The matrix is drawn only when it
+    fits the form's width; otherwise, and always below 600 px, the two questions are asked in
+    order. The matrix is used only for two single-select questions, and a question is part
+    of at most one matrix.
+  - Revealed questions follow `ui.motion` and `ui.motionSpeed`, and the form's height
+    changes use the shared size-change helper
+    ([Design-System.md → Motion](Design-System/Design-System.md#motion)).
+  - Each option's description (its implications) and its links show beside it. A
+    workspace path opens in the files sidebar
+    ([WebUI-Terminal-Links.md → TLINK-AREQ3](WebUI-Terminal-Links.md)). A description is not
+    session activity, so the server sends no link spans for it: the WebUI resolves its paths
+    with the terminal's resolver and draws them with the activity feed's link renderer. This is
+    the one place the WebUI finds paths in text itself
+    ([Clickable-Identifiers.md → CLK-AREQ9](Clickable-Identifiers.md)).
+- **The CLI, the TUI, chat channels and voice** ask the questions in order as numbered
+  questions with lettered options. An option's requirement is read as part of its
+  description, and a question with no option available is skipped. `ah feedback show`,
+  which asks nothing, lists every question with its requirements.
+- **Why this shape.** Prior art informed it without settling it.
+  - The terminal agents' question tools ask flat, independent questions: Claude Code's
+    `AskUserQuestion` asks 1–4 questions of 2–4 options
+    (<https://code.claude.com/docs/en/agent-sdk/user-input>), and Gemini CLI's `ask_user`
+    (<https://geminicli.com/docs/tools/ask-user/>) and Codex's `request_user_input`
+    (<https://raw.githubusercontent.com/openai/codex/main/codex-rs/protocol/src/request_user_input.rs>)
+    are alike. So `requires` is the one addition an agent learns.
+  - "Requires" is the cross-tree constraint of feature models
+    (<https://en.wikipedia.org/wiki/Feature_model>). A disabled option is explained by the
+    user's own choices, as product configurators explain it
+    (<https://research.ucc.ie/en/publications/explanation-in-product-configuration/>).
+  - The matrix is a two-dimension morphological box with its inconsistent cells removed
+    (<https://www.swemorph.com/ma.html>).
+  - Mark unavailable with a reason rather than hide
+    (<https://smart-interface-design-patterns.com/articles/hidden-vs-disabled/>), and reveal
+    follow-up questions one level deep (<https://www.nngroup.com/articles/progressive-disclosure/>,
+    <https://design-system.service.gov.uk/components/radios/>).
+- _Observed by:_ server tests of the impossible-option refusal and the response check;
+  component tests and Pages/TaskDetails stories, over stand-ins with no network, of a
+  two-question tree, a matrix with cells that cannot be chosen, an invalidated choice with
+  Undo, the phone-width fallback and a reframed question with links and citations; a CLI test
+  of the numbered form.
 
 ## Rich media attachments (for structured types)
 
@@ -583,6 +694,16 @@ The agent's HTML therefore cannot, in practice, exfiltrate user
 credentials or impersonate the user — even if the agent itself is
 compromised. The parent (WebUI) brokers every interaction with the API.
 
+The iframe runs the agent's scripts, so a message from it shows which frame
+sent it, never that a person acted. A response is therefore committed only
+in the parent: an `ah.feedback.submit` is a proposal, which the parent renders
+in a commit control outside the iframe, where the agent's page cannot draw
+or script (the request's title, the proposed answer in the form of the
+request's `type`, and a Commit button). Only the user's action on that control
+posts the response, and it posts exactly the proposal the control showed; a
+later proposal from the iframe replaces the one on display and needs its own
+commit. A proposal the user does not commit is never sent.
+
 ### CSP applied to served content
 
 Every response from `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/*`
@@ -623,13 +744,13 @@ interface AhFeedbackEnvelope {
 
 ### Iframe → parent messages
 
-| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                        |
-| -------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                  |
-| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                  |
-| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The user has submitted a response. The parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` with `response` as the body. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
-| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                    |
-| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                |
+| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                                                                                                                                      |
+| -------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                                                                                                                                |
+| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The iframe proposes a response. It is not an answer: the parent shows the proposal in its own commit control (below) and posts it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`, with `response` as the body, only when the user commits it there. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
+| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                                                                                                                                  |
+| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                                                                                                                              |
 
 An `ah.feedback.submit` whose `annotations` is present but malformed — not an
 array, an unknown mark kind, a coordinate outside `[0, 1]` — is dropped like any
@@ -743,6 +864,80 @@ form the short path, without hiding plain HTML:
   its fields and submits the typed values; the Storybook examples are built
   from the templates.
 
+### The portable subset: forms that render without a browser
+
+☐ Proposed (operator, 2026-12-02: "We can potentially limit the complexity of
+the agent harbor HTML forms to a subset of HTML for which we can implement a
+fast renderer.").
+
+A custom form targets a **portable subset** of HTML and CSS, so that a client
+with no browser engine can render it natively: a native desktop or mobile
+application, a terminal client, or any client that wants a form on screen
+without starting a web view. Such a client translates a portable form into its
+own controls, so the form appears as fast as the rest of its screen and
+looks like the client.
+
+The subset is the feedback kit plus static content, with no script of the
+form's own:
+
+- **Elements.**
+  - Text and structure: `div`, `section`, `header`, `footer`, `p`, `h1`–`h6`,
+    `span`, `strong`, `em`, `code`, `pre`, `blockquote`, `ul`, `ol`, `li`,
+    `dl`, `dt`, `dd`, `hr`, `br`, `details`, `summary`, `figure`,
+    `figcaption`.
+  - Tables: `table`, `thead`, `tbody`, `tr`, `th`, `td`.
+  - Media: `img`, whose source is a file of the content directory or a
+    `data:` URL; `a`, which opens outside the form.
+  - Controls: `form`, `label`, `fieldset`, `legend`, `input` of type `text`,
+    `number`, `range`, `checkbox`, `radio`, `email`, `url` and `date`,
+    `select`, `option`, `textarea`, and `button` with `data-ah-submit`.
+- **Attributes.** `name`, `value`, `type`, `min`, `max`, `step`, `checked`,
+  `selected`, `multiple`, `placeholder`, `required`, `data-ah-required`,
+  `data-ah-submit`, `id`, `for`, `class`, `alt`, `src`, `href`, `colspan`,
+  `rowspan`, `open`, `style`.
+- **CSS.** The kit stylesheet, its layout classes and its `--ah-*` tokens.
+  Author CSS, in a `<style>` element or a `style` attribute, is limited to:
+  - display (`block`, `inline`, `flex`, `grid`, `none`), flex and grid
+    layout, `gap`;
+  - the box model (`margin`, `padding`, `border`, `width`, `height` and their
+    minimum and maximum);
+  - `color`, `background-color`, `border-radius`;
+  - font size, weight and style, `text-align`, `line-height`;
+  - `var()` references to the kit's tokens.
+
+  Selectors are element, class and id selectors and their descendant and
+  child combinations. There are no `@import` rules, animations, transitions,
+  fixed or absolute positioning, or pseudo-elements.
+
+- **Charts.** A chart is written declaratively, as
+  `<figure data-ah-chart='{"type": ..., "x": ..., "series": [...]}'>`
+  with the spec of `AhFeedback.chart`, so a portable form needs no script to
+  plot data.
+
+**The definition lives here, and a validator applies it.** The server serves
+the subset as a machine-readable allowlist (`GET
+/api/v1/feedback-portable-subset.json`) and validates a request's content
+directory against it on creation. It records `portable: true`, or `false`
+with the first violations (element, attribute, property or selector, with
+the file and line). The fork that authors a form targets the subset by
+default and runs the validator before creating the request
+([Who authors a custom form](#who-authors-a-custom-form-a-forked-sub-agent)).
+
+**A form outside the subset still works in the WebUI.** Content that needs
+more, such as a live preview in a nested iframe or a form with behaviour the
+declarative fields cannot express, is allowed. It is marked `portable: false`,
+and a client without a browser engine shows its title and prompt with an
+action that opens it in the WebUI. The request's create call returns the
+violations, so an author who meant to stay portable sees why it did not.
+
+The WebUI keeps rendering every form in its sandboxed iframe, portable or
+not; nothing in this subsection changes how the WebUI renders a form.
+
+_Observed by:_ every kit template validates as portable; a test form using
+each element, attribute and CSS property of the allowlist validates as
+portable, and adding a script element, a disallowed property or a disallowed
+selector makes it non-portable, with that violation reported.
+
 ### Who authors a custom form: a forked sub-agent
 
 ☐ Proposed (operator, 2026-11-19: "the guidance should be that custom form
@@ -757,7 +952,9 @@ request), it does not author the content itself:
 2. The fork receives the kit's reference (`feedback-kit.md`) and the
    templates.
 3. The fork writes the content directory, checks it, and creates the request.
-   To check it, the fork renders the content in a headless browser and reviews
+   It targets the portable subset
+   ([The portable subset](#the-portable-subset-forms-that-render-without-a-browser))
+   and runs its validator unless the form needs more. To check the rendering, the fork renders the content in a headless browser and reviews
    the screenshots, the loop of
    [ah-lib/guides/Visual-Design-Iteration.md](../ah-lib/guides/Visual-Design-Iteration.md).
 4. The fork returns the request id to the parent. The parent waits for the
@@ -788,7 +985,8 @@ text) needs no fork.
         │                           │  For structured types: native controls.      │
         │                           │  For custom_form (or any with contentDir):   │
         │                           │  iframe = /content/index.html                │
-        │                           │  postMessage(submit) → POST /respond         │
+        │                           │  postMessage(submit) → proposal → Commit     │
+        │                           │  (parent control) → POST /respond            │
         │                           └─────────────────────┬────────────────────────┘
         │                                                 │
         │  (SSE feedback_responded event fires; agent's    │
@@ -803,7 +1001,8 @@ text) needs no fork.
 **Delivery on the originating channel.** Creation records the request's
 origin: the channel its task arrived on, copied from the task (or given
 explicitly as `origin`). A request with neither is refused, never defaulted.
-The server then delivers the request on that channel — in full when the
+When the request is published (at creation, or after its staged content is
+uploaded; §2 below) the server delivers it on that channel — in full when the
 channel has every capability the request needs, otherwise as an announcement
 that names what is missing and links to a surface that serves the request
 (the WebUI / Agent Harbor app task page) — and records the delivery on the
@@ -881,9 +1080,11 @@ FeedbackExploration
 → 200 FeedbackResponse   (the request, carrying the stored exploration)
 ```
 
-Only an `options` request can be explored: its options are the candidate
-answers, which is what makes "the answer excludes this direction" decidable.
-Every write is checked before it is stored:
+Only an `options` request with top-level `options` can be explored: its
+options are the candidate answers, which is what makes "the answer excludes
+this direction" decidable. A request that asks `questions` cannot be explored,
+because it has no top-level options to explore; every write of an exploration
+for it is refused (`400`). Every write is checked before it is stored:
 
 - **Against the request** (`400`). Every explored answer is one of the request's
   options, answer and session ids are distinct, an `exploring` or `kept` answer
@@ -918,6 +1119,14 @@ expired    — Timeout reached without a response.
 withdrawn  — Agent or supervisor cancelled the request.
 ```
 
+☐ A withdrawn request records why (`withdrawReason`). `superseded` is the reason the
+server gives a Manager's reframed question (`reframes`, below) whose original question was
+answered another way, or disappeared, before the reframed one was answered: the operator
+answered it in the agent's session or through **Ask the agent's question instead**, or the
+agent moved on or its session ended
+([Manager-Agent.md → A sub-agent's question](Manager-Agent.md#a-sub-agents-question-answer-reframe-or-pass-on-fm-areq55);
+approved 2026-11-27 by ZK (ah-manager-questions q2); not built).
+
 (`responded` and `answered` are synonyms; the implementation uses
 `answered`. The spec uses `answered` consistently. WebUI components
 treat them as one and the same.)
@@ -941,7 +1150,7 @@ Content-Type: application/json
   "attachments"?: MediaAttachment[],
   "contentDir"?: "string (workspace-relative path)",
   "timeout"?: "24h" | "30m" | ISO-8601 duration,
-  "sessionId"?: "01HVZ6...",
+  "sessionId": "01HVZ6...",
   "context"?: { /* arbitrary JSON the WebUI can use for grouping */ },
   "origin"?: { "channel": "launcher" }   // normally omitted: copied from the task
 }
@@ -960,13 +1169,24 @@ Content-Type: application/json
   "createdAt": "2026-05-12T10:00:00Z",
   "expiresAt": "2026-05-13T10:00:00Z",
   "origin": { "channel": "launcher" },        // the channel recorded on the request
-  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... }
+  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... },
+  "portable"?: { "conforms": false, "violations": [{ "file": "index.html", "line": 12, "kind": "element", "name": "script" }] }
 }
 ```
+
+☐ `portable` (proposed, not built) is present when the request has a content
+directory. It reports whether the content conforms to the portable subset
+([The portable subset](#the-portable-subset-forms-that-render-without-a-browser)),
+and the first violations when it does not.
 
 `origin` and `delivery` are described in
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
 a task with no recorded origin and a request without `origin` is `400`.
+
+☐ `sessionId` is required (operator, 2026-11-27; proposed, not built): every feedback request
+names the session that asks it, so an async request is an inbox item of that session, and
+a request without it is refused with `400`. The TypeScript and Python wrappers take the
+session id, and their callers pass the session they run in.
 
 ### 2. Upload content files (optional, remote agents)
 
@@ -983,6 +1203,18 @@ Content-Type: <mime>
 `{path}` is path-traversal-safe (no `..`, no absolute prefixes). The
 server creates parent directories as needed. `PUT` is idempotent and
 fully replaces the file.
+
+**Content is sealed when the request is published.** A request created with
+`"staged": true` is neither delivered nor answerable until
+`POST /api/v1/tasks/{tid}/feedback/{fid}/publish`; its content can be uploaded
+and deleted only while it is staged. A request created without it is published
+at creation. Publishing records a manifest of the content (each path with its
+SHA-256, and a digest over the manifest), then delivers the request. From then
+on `PUT` and `DELETE` of its content are refused with `409`
+`feedback_content_sealed`, and the server serves only files that match the
+manifest, so content changed on disk in filesystem-direct mode is refused, not
+shown. A response records the manifest digest it answered. To change what the
+person sees, the agent withdraws the request and creates a new one.
 
 ```
 GET    /api/v1/tasks/{tid}/feedback/{fid}/content/             # 200, lists files (JSON) when Accept: application/json; otherwise serves index.html
@@ -1015,8 +1247,12 @@ so a live session with no registered structured-prompt consumer still receives
 the answer over the PTY that wraps its TUI, and the row reaches `answered` in
 the same transaction. The answer therefore arrives twice by design when the
 agent is both blocked on the row _and_ reachable on a transport: once as the
-row it is polling, and once as input in its session. Nothing requires the agent
-to consume the transport copy.
+row it is polling, and once as input in its session. The row is the answer
+the agent acts on. The session copy is a notice of that same answer, not a
+new instruction: it is framed as the answer to the request, naming the
+request's `feedbackId` and its question, so an agent that has already acted
+on the row recognises it and does nothing more. Nothing requires the agent to
+consume the session copy.
 
 ### 4. Read the response
 
@@ -1128,11 +1364,13 @@ if 'sidebar' in result['selectedOptions']:
 
 ### Both SDKs share these behaviors
 
-1. They create the request via `POST .../feedback`, capturing the id.
+1. They create the request via `POST .../feedback`, capturing the id. If
+   `contentDir` is set, they create it staged (`"staged": true`).
 2. If `contentDir` is set, they walk the directory and upload each file
    via `PUT .../content/{rel_path}` in parallel (4-way concurrency by
-   default). Filesystem-direct mode is detected via a server capability
-   probe and skips the upload.
+   default), then publish the request (`POST .../feedback/{fid}/publish`).
+   Filesystem-direct mode is detected via a server capability probe and
+   skips the upload, not the publish.
 3. They wait for the response — SSE if the SDK has an event bus
    subscription, otherwise polling at 2 s intervals.
 4. They convert the JSON response to the language-native shape (e.g.
@@ -1181,11 +1419,16 @@ durable audit trail; the database row is the index.
 ** 2026-05-12T10:00:00Z  Request fb-01HVZ6...
    Type: options
    Question: Which dashboard layout should we implement?
-   Content: .ah/feedback/{tid}/fb-01HVZ6.../
+   Content: .ah/feedback/{tid}/fb-01HVZ6.../ (manifest sha256:4c1e…)
 ** 2026-05-12T10:05:00Z  Response by user@acme.dev
    selectedOptions: [sidebar]
    Comment: Looks good, ship it.
 ```
+
+**A reframed question** is a request a Manager creates for an inbox item. It carries
+`reframes` (`inboxItemId`, `sessionId`, `requestId`), which the Manager sends and the server
+checks names an item waiting in the organization's inbox; it is raised as the Manager's own
+session ([REST-Service/API.md → Feedback](REST-Service/API.md#feedback)).
 
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render

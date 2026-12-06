@@ -358,6 +358,16 @@
       status: passing
       file: crates/ah-scheduled-tasks-parser/src/next_fire.rs
 
+    - test_name: cron_time_outside_a_dst_transition_keeps_its_wall_clock
+      description: cron "0 9 * * *" with timezone "Europe/Berlin" fires at 07:00 UTC on the spring-forward day (2026-03-29) and at 08:00 UTC on the fall-back day (2026-10-25): an hour no transition touches keeps its wall-clock time.  (Spec verification point 10.)
+      status: pending
+      file: crates/ah-scheduled-tasks-parser/src/next_fire.rs
+
+    - test_name: rrule_count_counts_occurrences_from_the_anchor
+      description: "FREQ=DAILY;COUNT=3" on a task created at 2026-06-11T12:00:30Z, held by =pause= across its second occurrence, fires on 2026-06-11T12:01Z and 2026-06-13T12:01Z and then never again: the held occurrence uses up the count, and an edit of =schedule= keeps the anchor.  (Spec "RRULE syntax (subset)", Anchor.)
+      status: pending
+      file: crates/ah-scheduled-tasks-runtime/tests/runner_integration.rs
+
     - test_name: jitter_is_deterministic_per_seed
       description: =apply_jitter(scheduled_task_id, base, 600)= returns the same offset on two calls; different =scheduled_task_id= with same base returns a different offset; =jitter_secs=0= returns base unchanged.  (Spec verification point 11.)  Realised as =jitter::tests::same_inputs_same_offset= + =jitter::tests::different_ids_different_offsets= + =jitter::tests::zero_jitter_returns_base= + =jitter::tests::offset_within_bounds=.
       status: passing
@@ -1387,6 +1397,29 @@
       convention is open-ended: future system tasks register the
       same way (sentinel payload kind + handler match), avoiding
       schema churn on the =ScheduledTaskSpec= enum.
+
+** S.9: A task fire succeeds only on an outcome
+   :PROPERTIES:
+   :status: planned
+   :depends_on: S.5
+   :related_spec: [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md §"Run history"]], [[file:../specs/Glossary.md][Glossary §"Terminal Outcome"]]
+   :END:
+
+   A =task= fire's run is =Succeeded= only when at least one of its task's
+   sessions carries the outcome succeeded; =finished= and =reclaimed= carry
+   none, and a run whose sessions carry no outcome is =Failed=. Today
+   =task_outcome_from_sessions= in
+   =crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs= answers
+   =Succeeded= for any all-terminal set without a failed, interrupted,
+   stopped or cancelled session.
+
+*** Deliverables
+    - [ ] =task_outcome_from_sessions= reads each status through =TerminalOutcome::from_status= and answers =Failed= (=no session carries an outcome=) when none does.
+
+*** Verification
+    - test_name: test_task_fire_with_only_reclaimed_sessions_fails
+      description: A scheduled task's task ends with one =reclaimed= and one =finished= session and no other; the run is =Failed= with the no-outcome error and =ScheduledTaskFailed= is published under =notify_on_failure=. Control: the same task with one =completed= session beside them is =Succeeded=.
+      status: pending
 
 * References
 - [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]]

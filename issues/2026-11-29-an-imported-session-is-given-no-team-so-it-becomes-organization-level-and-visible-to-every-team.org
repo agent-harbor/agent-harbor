@@ -1,0 +1,139 @@
+#+TITLE: An imported session is given no team, so the general scoping rule makes it organization-level and visible to every team of the organization
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ 8b3c12e15
+  :area: specs/Fleet-Session-Archive.md §3 (Import flow, Authentication) and §4 (Index); specs/Organizations-and-Teams.md (Resource scoping); crates/ah-rest-server/src/handlers/session_import.rs (create)
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the session-import-search-archive cluster, batch y4ah8), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =specs/Fleet-Session-Archive.md= § "3. Import flow" gives an imported
+  session an owner and no team. § Authentication: "The imported session
+  belongs to the token's `owner_user_id`." Section 3 (lines 116 to 949 at
+  =8b3c12e15=) contains the word "team" nowhere.
+
+  The general rule then decides. =specs/Glossary.md= § Team: "`team_id` is
+  a **nullable sub-scope** on team-owned resources (NULL ⇒ org-level),
+  never an isolation boundary". =specs/Organizations-and-Teams.md= §
+  "Resource scoping and dashboards": "Add `team_id` to the filter/params and
+  an `AND (team_id = ? OR team_id IS NULL)` predicate (NULL = org-level,
+  visible to org operators), stamping the active `team_id` on create." An
+  import is authenticated by an executor token, which has no active team,
+  so the session is created with =team_id= NULL.
+
+  Search then returns it to every team. § "4. Index": "A hit is returned
+  only for a session the caller may address: its tenant, and its team where
+  teams scope sessions (`existing_session_ids_for_team`, as
+  `GET /api/v1/sessions` lists)". Under the predicate above an
+  organization-level session is in every team's list. A developer's
+  personal native transcript, once imported, is listed, searched and
+  excerpted for every member of the organization, although nobody decided
+  to share it.
+
+  Read in code, not run: =create= in
+  =crates/ah-rest-server/src/handlers/session_import.rs= inserts the
+  session through =SessionStore::new(state.db.pool(), tenant_ctx)= with no
+  =with_team=, so the row is written with no team.
+
+  Already specified, and not part of this record: a continuation takes its
+  source's team (§ "5. Resume": "the continuation takes `{id}`'s team (none
+  for an organization-level session)").
+
+* Expected
+
+  Decided 2026-12-01 by the operator's ownership model (campaign question
+  Q-1065: "I think we want a model that's similar to Github. You always
+  pick where resources go, but you can place them in your personal
+  profile"). =specs/Organizations-and-Teams.md= § "Resource Ownership"
+  owns the rule: every resource is owned by a team or by one member's
+  personal profile, and there is no team-less organization resource.
+  =specs/Fleet-Session-Archive.md= § Authentication applies it: an
+  imported session is placed in its owner's personal profile unless the
+  import names a team the owner is an active member of. A personal-profile
+  session is reached by its owner and by organization operators; other
+  members reach it only through a share. The test under * Confirmation is
+  the fix's test.
+
+* Evidence
+
+  Inferred from reading; the absence and the rule it falls back on are
+  demonstrated by the comparison below over the documents at agent-harbor
+  =8b3c12e15= (=agents=, identical to the review snapshot =8b3c12e1541e=).
+  The code was read, not run.
+
+  #+begin_src sh
+  set -o pipefail
+  awk '/^## 3\./{p=1} /^## 4\./{p=0} p' specs/Fleet-Session-Archive.md | grep -n -i 'team'; echo "exit $?"
+  grep -n -E 'belongs to the token.s .owner_user_id.|its team where teams scope sessions' specs/Fleet-Session-Archive.md
+  grep -n 'nullable sub-scope' specs/Glossary.md
+  grep -n 'stamping the active' specs/Organizations-and-Teams.md
+  git grep -n 'SessionStore::new\|with_team\|team' -- crates/ah-rest-server/src/handlers/session_import.rs
+  #+end_src
+
+  #+begin_example
+  exit 1
+  709:    - The imported session belongs to the token's `owner_user_id`. When the
+  1230:  tenant, and its team where teams scope sessions
+  839:- **Notes**: `team_id` is a **nullable sub-scope** on team-owned resources (NULL ⇒
+  290:predicate (NULL = org-level, visible to org operators), stamping the active
+  crates/ah-rest-server/src/handlers/session_import.rs:450:    SessionStore::new(state.db.pool(), tenant_ctx)
+  #+end_example
+
+  =exit 1= is grep finding no "team" in section 3.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim in part. It removed "preserve the policy on
+  continuations" (§5 already specifies it), lowered the severity from the
+  reviewer's critical to medium (teams are partly built, and the
+  organization boundary holds), and added the code reading above. It did
+  not read the excerpt, recording-download and resume routes beyond the
+  team-scope sentence, or Sensitive-Data-Sources.md's rules for imported
+  transcripts.
+
+  Searched every version of every record under =issues/= of agent-harbor
+  (=agents=, full history) and the live records of agent-harbor-pm
+  (=latest= =2121109=) for =imported_sessions=, =owner_user_id=, =team_id=
+  and =import token=: no record of this gap.
+
+* Related
+
+  - [[file:2026-11-29-federated-search-fans-a-query-out-to-every-connected-executor-with-no-requester-or-scope-while-executors-can-serve-several-teams.org][2026-11-29-federated-search-fans-a-query-out-to-every-connected-executor-with-no-requester-or-scope-while-executors-can-serve-several-teams]]
+    (the same boundary on the executor tier)
+  - [[file:2026-11-02-a-sub-agent-imported-before-its-recorded-parent-reaches-the-server-stays-unlinked.org][2026-11-02-a-sub-agent-imported-before-its-recorded-parent-reaches-the-server-stays-unlinked]]
+    (another import registration record; different defect)
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence: section 3 assigns no
+  team, and the rule it falls back on makes the session organization-level.
+  What remains for the fix, once the decision below is recorded, is a test
+  in =crates/ah-rest-server= on PostgreSQL with two teams: an import by a
+  member of team A, then a search, a list, an excerpt and a recording
+  download by a member of team B, each refused or empty; the same calls by
+  the importing user (the control) succeed.
+
+* Decision needed
+
+  Decided (see * Expected); kept for the record of the options.
+
+  Which visibility does an imported session get?
+
+  1. Private to its owner (=owner_user_id=) until the owner shares it. This
+     matches what a native transcript was before import (Executor-Enrollment
+     § 2.4 makes a self-enrolled executor owner-scoped).
+  2. The team the owner's executor is shared with (=ah login share --team=),
+     and private to the owner when it is shared with none.
+  3. Organization-level, as today, stated as deliberate in §3.
+
+  The project's order of authority does not settle it: no areq names the
+  visibility of imported sessions, and the general rule (stamp the active
+  team) has no active team to stamp for an executor token. Answers 1 and 2
+  change §3 and §4 of Fleet-Session-Archive.md, the import handler and the
+  team filter of search, list, excerpt and recording routes; answer 3
+  changes only the text.

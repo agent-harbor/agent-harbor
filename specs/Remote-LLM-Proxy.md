@@ -28,7 +28,8 @@
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> their verification on a Mac; ⚠ RLP-AREQ6 is implemented except for provider
+> restrictions on Goose and Qwen Code accounts; 🚧 RLP-AREQ5 is
 > implemented for host-network devcontainers and local QEMU VMs through a
 > per-session guest relay on the host (decisions Q63-Q66), verified in a real
 > container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
@@ -233,7 +234,10 @@ real provider credential enters the guest.
 
 ### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
 
-✓ Implemented (G12 closed). Design:
+⚠ Partial: a policy that restricts providers refuses every Goose and Qwen
+Code account, whose provider is per account
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Not served](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#not-served));
+every other agent is served (G12 closed). Design:
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
 and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
 (decisions Q35-Q36).
@@ -428,12 +432,12 @@ surface, and an admin credential never launches or carries a session:
 `--admin-auth <MODE>` (on `proxy` also the `admin` section of the proxy
 configuration, `admin: { mode: token-hashes, path: ... }`) selects the mode:
 
-| Mode                  | Meaning                                                                                                                                                                                  |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                     |
-| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`. |
-| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                  |
-| `none`                | No authentication. Only when asked for by name; meant for a loopback `--admin-listen` scraped by a local collector. A warning is logged on a non-loopback listener.                      |
+| Mode                  | Meaning                                                                                                                                                                                                  |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `disabled` (default)  | The status and metrics routes answer `404` `admin_surface_disabled` everywhere (fail closed). Liveness stays public.                                                                                     |
+| `token-file:<PATH>`   | One bearer token in a file owned by this user with no group or other permission bit, as the server service token (a `0644` file is a start failure). Alias: `--admin-token-file <PATH>`.                 |
+| `token-hashes:<PATH>` | `<sha256-hex> <label>` per line — the device token file's format, read into a separate table — so the host holds no usable admin token.                                                                  |
+| `none`                | No authentication, on the `--admin-listen` socket only. Only when asked for by name, and only with `--admin-listen` (without it, a start failure). A warning is logged on a non-loopback admin listener. |
 
 The token is presented as `Authorization: Bearer <token>`, or as
 `Proxy-Authorization: Bearer <token>` on the proxy port. Two credential
@@ -450,9 +454,11 @@ status documents and the metrics still carry neither.
 `--admin-listen <ADDR:PORT>` (`server.admin_listen` in the proxy
 configuration) adds a plain-HTTP socket serving the admin routes, in both
 spellings, and nothing else (`404` for every other path). It needs an enabled
-mode: `--admin-listen` with the surface disabled is a start failure. The
-routes are served on the main listener too whenever the mode is not
-`disabled`.
+mode: `--admin-listen` with the surface disabled is a start failure. Under a
+token mode the routes are served on the main listener too; under `none` they
+are served on the `--admin-listen` socket only, and the main listener answers
+them `404` `admin_surface_disabled`, so an unauthenticated scrape target never
+opens the device-facing listener.
 
 `--admin-listen` with `--admin-auth none` is the unauthenticated scrape
 target that a Prometheus server scraping plain HTTP without credentials
@@ -591,24 +597,107 @@ digest, credential, device id or capture session id is exported.
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                                     | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                                    | counter        | serve-remote |
 | `account_bindings_total{agent,account,reason,days_to_reset,reset_ordering_decided}` (MAS-AREQ7)                                                                                                                                                               | counter        | serve-remote |
-| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17)                                                                                          | counter        | serve-remote |
+| `account_reset_order_bindings_total{agent,outcome}`, `admission_decisions_total{agent,decision,cause,window}`, `account_over_cap_bindings_total{agent,reason}` (OBS-AREQ17; `window`: MAS-AREQ9)                                                              | counter        | serve-remote |
 | `account_max_concurrent_sessions{agent,account}` (OBS-AREQ17)                                                                                                                                                                                                 | gauge          | serve-remote |
 | `account_weekly_limit_interrupted_sessions_total{agent,account,five_hour_state}`, `account_limit_events_total{agent,window,cause}` (OBS-AREQ17)                                                                                                               | counter        | serve-remote |
 | `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                         | counter        | serve-remote |
 | `account_unspent_limit_loss_ratio_total{agent,account,window,cause}`, `account_windows_ended_total{agent,account,window,outcome}` (LOSS-AREQ1)                                                                                                                | counter        | serve-remote |
+| `loss_last_refresh_timestamp_seconds` (LOSS-AREQ6; absent until a refresh read a history)                                                                                                                                                                     | gauge          | serve-remote |
+| `loss_history_reads_total{result}` (LOSS-AREQ6; `ok`, `timeout`, `failed`)                                                                                                                                                                                    | counter        | serve-remote |
 | `account_unspent_ratio{agent,account,window}`, `account_hours_to_reset{agent,account,window}` (LOSS-AREQ2)                                                                                                                                                    | gauge          | serve-remote |
-| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; absent until the first cold turn)                                      | counter        | serve-remote |
+| `cold_cache_turns_total{agent,account,cause}`, `cold_cache_write_tokens_total{agent,account,cause}`, `cold_cache_loss_input_token_equivalents_total{agent,account,cause}` (LOSS-AREQ3; the served accounts at 0 for every cause from the first scrape)        | counter        | serve-remote |
 | `cold_cache_classified_turns_total{class}` (LOSS-AREQ4; the seven classes from the first scrape)                                                                                                                                                              | counter        | serve-remote |
-| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                                      | gauge; counter | serve-remote |
+| `account_tokens_total{agent,account,plan,direction}` (M6c; every served account's four series from the first scrape)                                                                                                                                          | counter        | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total{reason}` (`full_plain`, `full_transition`; the sum is every dropped observation, LSM8-D14), `ingest_rejected_total`                                                                                            | gauge; counter | serve-remote |
+| `usage_feed_dropped_total{reason}` (LRC-AREQ1 "Record numbers"; `queue_full`, `backlog_full`, `refused`, `backlog_file`, each at 0 once the usage feed exists)                                                                                                | counter        | serve-remote |
 | `token_verifier_last_good_tokens`; `token_verifier_stale_acceptances_total` (decision Q117)                                                                                                                                                                   | gauge; counter | serve-remote |
+| `http_requests_total{method,route,status_class,credential_kind}`, `http_requests_in_flight{route,credential_kind}` (OBS-AREQ19)                                                                                                                               | counter; gauge | serve-remote |
+| `http_request_duration_seconds{method,route,credential_kind}` (`_bucket`, `_sum`, `_count`; OBS-AREQ19)                                                                                                                                                       | histogram      | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                              | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                         | gauge; counter | proxy        |
 | `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                               | gauge          | proxy        |
+
+#### Request accounting
+
+<a id="request-accounting"></a>
+
+Every HTTP request `serve-remote` answers, on its listener and on its
+`--admin-listen` socket, is counted, timed and attributed (OBS-AREQ19, the
+fleet-observability requirement "Every request to the hub and the LLM proxy is
+counted, timed and attributed"), in the shape of the hub's own request
+families (`ah_hub_http_*`), so one dashboard covers both services:
+
+- `http_requests_total{method,route,status_class,credential_kind}` counts a
+  request when it ends: a `CONNECT` tunnel or a credential-shim link when it
+  closes. As on the hub, it counts answered requests: one that ends with no
+  response head (the client went away) leaves the in-flight gauge only.
+- `http_request_duration_seconds{method,route,credential_kind}` is a
+  histogram of the time from the request's head to its response head, not to
+  the end of a tunnel or a stream, in the hub's buckets (1 ms to 60 s).
+- `http_requests_in_flight{route,credential_kind}` is the number of requests
+  whose response has not finished, open tunnels and shim links included.
+
+Every label value comes from a closed set, so the number of series is bounded
+whatever the traffic:
+
+- `route` is the template of what answers the request, never the target:
+  `{authority}` for every `CONNECT`, `/p/{host}/{path}` for every base-URL
+  request, `/.well-known/agent-harbor/capture-sessions/{id}/requests`, the
+  fixed well-known paths, the admin socket's `/health`, `/status` and
+  `/metrics`, and `unmatched` for anything else (a head that could not be
+  read included).
+- `method` is a standard method name, or `other`.
+- `status_class` is `1xx`, `2xx`, `3xx`, `404`, `409`, `4xx` (the other
+  client errors) or `5xx`.
+- `credential_kind` is the hub's set (`webui`, `sdk`, `recording`, `api_key`,
+  `service`, `share`, `bearer`, `none`, `other`), read from the form of the
+  credential as presented, never verified: a device token in either
+  `Proxy-Authorization` form and an admin token on the admin surface are
+  `bearer`, no credential is `none`, and a credential of another scheme, or
+  more than one, is `other`. The route tells the device relay's requests (a
+  tunnel, a base-URL request, the shim link) from the device side's (a
+  capture session). A device route reads `Proxy-Authorization` only, since
+  `Authorization` is the provider's header the proxy forwards.
+
+No label carries a device, a token or its digest, a capture session, an
+account or a provider host. The accounting is atomic counters and histograms
+on the request path, and the response status is read from the first bytes the
+listener writes, so it adds no per-request log line, no verification and no
+change to how a request is answered.
 
 The usage families (`usage_tokens_total`, `usage_reasoning_tokens_total`, `usage_exchanges_total`,
 `usage_list_price_cost_usd_total`, `usage_unpriced_exchanges_total`, `account_ratelimit_*`) are specified in
 [Remote-LLM-Proxy-Usage-Metrics.md](Remote-LLM-Proxy-Usage-Metrics.md) and exported since EWS12
 ([Usage metrics](#usage-metrics) below).
+
+`account_tokens_total{agent,account,plan,direction}` (operator decisions of 2026-11-23 and 2026-11-29,
+milestone M6c) counts the tokens of each request the proxy served, once per request, from the
+request's usage record ([LLM-Request-Capture.md § LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)): the
+same figures the plan-cost oracle prices, under the account the record names (the one the request's
+last attempt was sent on). `direction` is the window meter's token kind: `input` (neither read from
+nor written to a cache), `output`, `cache_read`, and `cache_creation` (every cache lifetime
+together). `plan` is the priced plan the account's recorded plan tier maps to, by the mapping the
+plan-worth listing uses ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Claude plan rows ..., and plan tiers mapped by evidence": `claude-pro`, `claude-max`, `claude-ultra`, `chatgpt-plus`, …), or
+`unmapped` for a tier that maps to no priced plan (an API-key account's among them) and for an account
+with no recorded tier; no raw tier string is a label. The proxy reads each account's tier from its
+own registry when it starts and again at every scrape (the registry telemetry's tier, else the one
+the stored credential names), and a request counts under the plan its account had then. An account
+whose credential file cannot be read keeps the plan it had, so a passing read error does not start
+new series; one the proxy has not resolved yet (added to the registry since the last scrape) counts
+as `unmapped`. It is counted where the record is made, not where it is
+posted, so a record the hub is sent again counts once, and a fault the proxy replayed on another
+account adds nothing (the request counts once, under the account that served it); a proxy-made answer
+serves no tokens. Its labels are bounded by the accounts the proxy serves: the plan is a function of
+the account, so each account has four series (exported at 0 from the first scrape for every
+configured account, so `increase()` sees the first request), and four more only for a plan it
+changed to while the proxy ran, which start at 0 while the old plan's keep their last value. No
+model, session or request is a label. Unlike `usage_tokens_total`, which counts every upstream
+exchange by the provider's wire figures, it counts the served requests the session's cost and the
+plan-cost estimate are built from. Its consumer is the fit of the window meter's weight per token
+kind under each hypothesis ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost),
+"Mix rescale"), which reads it against `account_window_utilization_ratio`: the per-account series
+fit the hypotheses with a scale or weights per account, and `plan` those that share them by plan.
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -708,7 +797,7 @@ session id, prompt, model or path.
   outside that group is `blocked` only when every one of them was refused. A
   share read from a percentage holds exactly 10% at 90% used (the comparison
   allows for the floating-point rounding of `1 - 0.90`).
-- `admission_decisions_total{agent,decision,cause}` counts one decision per
+- `admission_decisions_total{agent,decision,cause,window}` counts one decision per
   capture-session opening that reaches the admission stage; runtime switches are
   not openings, and named, affinity and associated bindings are bound without
   admission (`MAS-INV5`) and not counted. `deferred` is the
@@ -729,6 +818,16 @@ session id, prompt, model or path.
   `entitlement_unknown` (no entitlement check refuses an account today), and
   `denied` with `max_concurrent` (an opening whose candidates are all at their cap
   is bound as `cap_override` or waits, so the cap never refuses one).
+  `window` (`MAS-AREQ9`'s Observation: admissions and refusals by gating window)
+  is the window that gated the account the decision is about, `five_hour` or
+  `weekly` (`gating_window` of the admission library, `MAS-INV31`): for a
+  binding the admission stage ranked, the bound account's, whatever the
+  decision (`admitted`, `unavailable`, an override, `cap_override` included);
+  for `deferred` with `five_hour` or `weekly`, that cause's window (the gate
+  that refused the account the wait's eta belongs to). A decision about no one
+  account's gate is `none`: `denied`, the `max_concurrent` wait, and a
+  `load_fallback` binding (the stage did not rank it). Every window is exported
+  at `0` with every `decision` and `cause` pair, 90 series per agent.
 - `account_max_concurrent_sessions{agent,account}` is the per-account cap in
   force: the bound the admission stage applied at the account's latest selection,
   else the configured `max-concurrent-per-account`, for every account the proxy
@@ -768,8 +867,11 @@ session id, prompt, model or path.
   adds, when an account's account-wide weekly window enters a limit, the number of
   sessions live on the account at that instant. `five_hour_state` (`present`,
   `absent`, `unknown`; AL48-SEL) is read at the same instant from the limit
-  snapshot the selection reads, so `MAS-AREQ9`'s population is the selector
-  `five_hour_state="absent"`.
+  snapshot the selection reads. `five_hour_state="absent"` selects the accounts
+  with no 5-hour limit; the weekly gate also decides an `unknown` account that
+  reports no window of 24 hours or less (`MAS-INV31`), which this label does not
+  tell apart from the other `unknown` accounts (per decision, the `window` label
+  of `admission_decisions_total` does).
 
 #### Usage metrics
 
@@ -962,7 +1064,7 @@ separate network namespaces, decision Q16):
   admin token reads a status and an exposition that report the capture
   session, its live load, the exchange, the account's health and the
   provider's limit window; `--admin-auth none --admin-listen` serves only the
-  admin routes on its socket; `--admin-listen` without a mode and a
+  admin routes on its socket, and the main listener answers them `404`; `--admin-listen` without a mode and a
   group-readable admin token file refuse to start. A session switched off a
   limited account, through the real device relay's shim link and without a
   shim, is counted in `switching.switches` and `switching.shim_outcomes` and
@@ -1006,9 +1108,11 @@ separate network namespaces, decision Q16):
   (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
   phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack
+  rejected by every TLS verifier an agent checks the proxy CA with
   (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
-  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`): rustls, curl, Node.js, Bun, and
+  Go's verifier on Linux and, on macOS, through the system trust settings the
+  launch installs the CA into (`agy`).
 - An unreachable proxy fails the launch with no direct provider request
   (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
   recorded launch records the proxy and its capture session in the AHR

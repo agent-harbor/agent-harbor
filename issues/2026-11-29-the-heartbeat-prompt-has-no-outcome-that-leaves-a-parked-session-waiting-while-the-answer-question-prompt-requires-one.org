@@ -1,0 +1,144 @@
+#+TITLE: The heartbeat prompt has no outcome that leaves a parked session waiting, while the answer-question prompt requires one, and the Manager's action type has no such kind
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-29
+  :observed_in: agent-harbor @ bf9436fee2
+  :area: ah-lib/agents/manager/Heartbeat-Decision.md, ah-lib/agents/manager/Answer-Implementer-Question.md, crates/ah-manager-agent/src/decision/action.rs, crates/ah-manager-agent/src/decision/context.rs
+  :kind: gap
+  :severity: medium
+  :source: spec-review campaign 2026-11 (deep-think review of the ah-lib-agents cluster, batch r3ap-batch-001), checked 2026-11-29
+  :END:
+
+* Observed
+
+  =ah-lib/agents/manager/Heartbeat-Decision.md= (body, before the
+  numbered list) requires one of five actions: "Choose exactly one action
+  and carry it out using the provided CLI tools". The five are
+  *Continue*, *Continue while asking the user for async feedback*,
+  *Answer a blocked question*, *Make a product decision*, and *Halt or
+  redirect an invalidated branch (=FM-AREQ31=)*, the last only "if an
+  upstream =AREQ=/spec change or sibling campaign has invalidated the
+  premise the implementer is building on". Its § "Injected Context" gives
+  the Manager only "Implementer state (parked-on-question | ended-turn)",
+  with no campaign lifecycle state (paused, cancelled, finished).
+
+  =ah-lib/agents/manager/Answer-Implementer-Question.md= (body, the
+  paragraph on the prompt-cache deadline) decides the same situation the
+  other way: "If it does not, take only the `continue` action: steer the
+  agent toward work that does not depend on the open question, which keeps
+  the cache warm without deciding anything for the user. If there is no
+  such work, do nothing and let the cache expire."
+
+  So when an implementer is parked on a question the consent boundary
+  does not let the Manager answer, and no work is independent of that
+  question, one prompt says to do nothing and the other has no legal way
+  to do nothing: answering crosses the consent boundary, continuing has
+  nothing to steer toward, and the halt action is for an invalidated
+  premise, which this is not.
+
+  The code has no such outcome either. =ManagerActionKind= in
+  =crates/ah-manager-agent/src/decision/action.rs= has four kinds
+  (=Continue=, =ContinueWhileAskingAsync=, =AnswerBlockingQuestion=,
+  =MakeProductDecision=), and =ManagerAction::parse= rejects a reply with
+  no JSON action object (=ParseActionError::NoJsonFound=).
+  =ImplementerState::tag= in =context.rs= has only "parked-on-question"
+  and "ended-turn". Elsewhere the design does name a no-op:
+  =specs/Manager-Agent.md= § "Abstract `HeartbeatPolicy` Trait" lists
+  ='noop'= among its action types.
+
+* Expected
+
+  Not specified which way. Proposed: both Manager prompts and
+  =ManagerActionKind= offer the same outcome for "the question must stay
+  with the user and nothing else can proceed": leave the session waiting,
+  with no message to the implementer and the request left open. The
+  heartbeat prompt also receives the campaign's lifecycle state and does
+  not continue a paused, cancelled or finished campaign.
+
+* Evidence
+
+  Demonstrated by comparing the documents and the code at agent-harbor
+  =bf9436fee2= (=agents=). The review snapshot =f75b7d7ab640= has the
+  same text (=git diff --stat f75b7d7ab640 bf9436fee2= over the two
+  prompts prints nothing).
+
+  #+begin_src sh
+  grep -n -E 'Choose exactly one action|^[0-9]\. \*\*|Implementer state \(' ah-lib/agents/manager/Heartbeat-Decision.md
+  grep -n -E 'do nothing and let the cache expire' ah-lib/agents/manager/Answer-Implementer-Question.md
+  grep -n -E '^    [A-Z][A-Za-z]+,$' crates/ah-manager-agent/src/decision/action.rs
+  grep -n -E '"(parked-on-question|ended-turn)"' crates/ah-manager-agent/src/decision/context.rs
+  #+end_src
+
+  #+begin_example
+  13:Choose exactly one action and carry it out using the provided CLI tools (after reading all
+  17:1. **Continue** — if everything is going to plan and nothing must change, tell the implementer
+  20:2. **Continue while asking the user for async feedback** — if a question would benefit from the
+  23:3. **Answer a blocked question** — if the implementer is parked on a question and the specs/logs
+  27:4. **Make a product decision** — at sufficient autonomy, when the decision is clearly aligned
+  29:5. **Halt or redirect an invalidated branch (`FM-AREQ31`)** — if an upstream `AREQ`/spec change or
+  64:- Implementer state (parked-on-question | ended-turn): {{IMPLEMENTER_STATE}}
+  55:is no such work, do nothing and let the cache expire.
+  32:    Continue,
+  36:    ContinueWhileAskingAsync,
+  39:    AnswerBlockingQuestion,
+  42:    MakeProductDecision,
+  107:    NoJsonFound,
+  65:            ImplementerState::ParkedOnQuestion { .. } => "parked-on-question",
+  66:            ImplementerState::EndedTurn { .. } => "ended-turn",
+  #+end_example
+
+  (=NoJsonFound= at line 107 is a variant of =ParseActionError=, not of
+  =ManagerActionKind=.)
+
+  Not run: what the daemon does at runtime with a heartbeat reply that
+  carries no action, and whether a forced continue or answer reaches the
+  user's approval boundary in practice. That is why the severity is
+  medium.
+
+  An independent reader (a fresh sub-agent that saw only the claim and its
+  citations) upheld the claim as written, kind =gap=, severity =medium=
+  (the reviewer said high). It added the code facts above and the
+  =noop= in =Manager-Agent.md=.
+
+  Searched every version of every record under =issues/= on =agents=
+  (blobs backfilled into a sparse clone) and under agent-harbor-pm
+  =issues/= on =latest= with =git log -i -S= for =Heartbeat-Decision=,
+  =Answer-Implementer-Question= and =ManagerActionKind=. The one hit,
+  =2026-11-24-session-rewind-session-transcript-and-manager-assign-are-specced-but-unbuilt.org=,
+  is about commands the prompts name, not about this outcome.
+
+  2026-12-05 (batch u002, cluster cov-agent-harbor-ah-lib-agents, re-checked
+  at =0190b401c8=): unchanged in the prompt and in =ManagerActionKind=. The
+  proposal is now the specified design: =specs/Manager-Agent.md= § "The
+  decision the Manager is asked to make", case 5 "Leave it waiting" (an
+  evaluation that defers; the Manager's typed action has a kind for it)
+  and the campaign's lifecycle state beside the turn state, with only a
+  running campaign receiving cases 1–4; =specs/Manager-Agent-Invocations.md=
+  § "Heartbeat decision" injects that state. An independent checker also
+  noted that the prompt lists five actions where the spec and the parser
+  list four: the halt of an invalidated branch is the prompt's fifth.
+
+* Suggested direction
+
+  Add a sixth outcome to the heartbeat prompt, a =Wait= (or =Defer=)
+  kind to =ManagerActionKind= with its parse and its effect (nothing is
+  sent, the request stays open), and a lifecycle field to the injected
+  context. The alternative, dropping "do nothing" from the
+  answer-question prompt, would make the Manager either cross the consent
+  boundary or send an empty steer, which is worse.
+
+* Related
+
+  =specs/Manager-Agent.md= § "Abstract `HeartbeatPolicy` Trait" (='noop'=);
+  =specs/Manager-Agent-Invocations.md=;
+  =issues/2026-11-24-session-rewind-session-transcript-and-manager-assign-are-specced-but-unbuilt.org=.
+
+* Confirmation
+
+  Demonstrated by the comparison under * Evidence; no program has to run
+  for the disagreement to show. The fix owes a test in
+  =crates/ah-manager-agent= that parses a wait reply into the new kind
+  and checks that its effect sends nothing to the implementer, and a
+  check that every outcome the two prompts name is a =ManagerActionKind=.

@@ -931,10 +931,11 @@ struct OrgSamples {
 }
 
 enum Command {
-    /// A live event the store published.
+    /// A live event the store published. Boxed: a `SessionEvent` is far
+    /// larger than the other commands, and every command is that size.
     Event {
         session_id: String,
-        event: SessionEvent,
+        event: Box<SessionEvent>,
     },
     /// A session's record and history, loaded at `generation` live events.
     Install {
@@ -1306,7 +1307,7 @@ impl SessionEventObserver for CacheWarmthTracker {
         if is_relevant(event) {
             self.send(Command::Event {
                 session_id: session_id.to_string(),
-                event: event.clone(),
+                event: Box::new(event.clone()),
             });
         }
     }
@@ -1639,7 +1640,7 @@ impl Worker {
 
     async fn handle(&self, command: Command) {
         match command {
-            Command::Event { session_id, event } => self.live_event(session_id, event).await,
+            Command::Event { session_id, event } => self.live_event(session_id, *event).await,
             Command::Install {
                 session_id,
                 session,

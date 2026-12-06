@@ -202,7 +202,7 @@ impl Host {
         )
         .await
         .unwrap();
-        ah_server::session_adoption::interrupt_persisted_running_sessions(
+        let interrupted = ah_server::session_adoption::interrupt_persisted_running_sessions(
             self.db.pool(),
             &tenant,
             Some(&self.recordings),
@@ -219,6 +219,10 @@ impl Host {
         )
         .with_reconnect_window(window)
         .with_live_runner_probe(Some(probe));
+        // The start marks its row pass's interruptions in the recordings
+        // before it accepts a recorder, as the daemon does at its commit
+        // point (`crates/ah-cli/src/daemon/runtime.rs`).
+        aggregator.mark_sessions_interrupted_by_startup(&interrupted).await;
         aggregator.spawn_startup_stale_recording_reconciliation();
         self.serve(aggregator)
     }
@@ -414,6 +418,47 @@ async fn a_session_stopped_at_startup_runs_again_once_its_recorder_reconnects() 
     }
 }
 
+/// G7 (high-mem-server, 2026-12-04): a session launched just before the
+/// daemon started has its row but no recording yet, so the start's pass over
+/// the rows interrupts it (no recording awaits a recorder). Its recorder then
+/// registers: the session reads `running` again, in its row (no end) and in
+/// its recording, because the start marked that interruption as its own.
+/// Before G7 nothing marked it, and the session stayed interrupted while its
+/// agent ran on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_the_start_interrupted_before_its_recording_existed_runs_again_when_its_recorder_registers()
+ {
+    let mut log = TestLog::new("interrupted-before-recording");
+    let host = Host::new().await;
+    let session_id = "sess-launched-as-the-daemon-started";
+    let record = SessionRecord::new(session_id, "running", "2026-11-03T06:00:00Z");
+    host.sessions().insert(&record).await.unwrap();
+    assert!(!events_ahr_path(&host.recordings, session_id).exists());
+
+    let daemon = host.restart_daemon(Duration::from_millis(300)).await;
+    assert_eq!(host.row(session_id).await.0, "interrupted");
+    assert_eq!(
+        host.statuses(session_id),
+        vec![SessionStatus::Interrupted],
+        "the start recorded its interruption, marked as its own"
+    );
+
+    let _producer = event_producer_reconnects(&daemon.socket, session_id).await;
+    let revived = wait_until(Duration::from_secs(10), || async {
+        host.row(session_id).await == ("running".to_string(), None)
+    })
+    .await;
+    let statuses = host.statuses(session_id);
+    let row = host.row(session_id).await;
+    log.write(format!("statuses={statuses:?} row={row:?}"));
+    assert!(revived, "the row is running with no end again: {row:?}");
+    assert_eq!(
+        statuses.last(),
+        Some(&SessionStatus::Running),
+        "{statuses:?}"
+    );
+}
+
 /// A live recorder's control link is back within its reconnect backoff,
 /// inside the start's grace: the session is never stopped at all, not even
 /// in its row before the REST endpoint is published.
@@ -554,46 +599,88 @@ async fn the_event_a_producer_reconnects_with_is_recorded() {
 }
 
 /// A direct session — one another machine registered here and uploads — has
-/// no recorder on this machine to return: its origin decides how it stands,
-/// and the aggregator never writes into its recording. So the start's pass
-/// over the rows stops it as it did before adoption existed (its origin
-/// registers it `running` again when it reconnects), rather than leaving it
-/// to an aggregator that will not decide it.
+/// no recorder on this machine: its origin decides how it stands, and the
+/// aggregator never writes into its recording. A restart of this server
+/// therefore stops none of them: the start's pass over the rows leaves every
+/// direct session's row `running`, with no end, and its origin registers it
+/// again on its new connection (operator decision of 2026-11-26,
+/// `specs/Auto-Daemonization.md` § Foreground reconnection, "Adoption", step
+/// 1). A session of this machine's own whose recorder is gone is still
+/// interrupted by the same pass (control).
+///
+/// Fails if the pass interrupts direct sessions, as it did until then: every
+/// hub restart interrupted every live direct session until its origin got
+/// through again (issue
+/// `2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_direct_session_row_is_stopped_by_the_start_as_before() {
+async fn a_restart_stops_no_direct_session() {
     let mut log = TestLog::new("direct-session");
     let host = Host::new().await;
-    let session_id = "sess-direct-from-another-machine";
-    host.previous_daemon_left(session_id, &[]).await;
-    let mut conn = host.db.pool().acquire().await.unwrap();
-    assert!(
-        ah_local_db::DirectSessions::insert(
-            &mut conn,
-            TenantContext::default().org_id().as_str(),
-            session_id,
-            "device-origin",
-            Some("claude"),
+    let direct = ["sess-direct-a", "sess-direct-b", "sess-direct-c"];
+    let own = "sess-own-recorder-gone";
+    for session_id in direct {
+        host.previous_daemon_left(session_id, &[]).await;
+        let mut conn = host.db.pool().acquire().await.unwrap();
+        assert!(
+            ah_local_db::DirectSessions::insert(
+                &mut conn,
+                TenantContext::default().org_id().as_str(),
+                session_id,
+                "device-origin",
+                Some("claude"),
+                None,
+            )
+            .await
+            .unwrap()
+        );
+    }
+    // Ended by its agent's exit, so its recording does not await a recorder
+    // and the row pass decides it.
+    host.previous_daemon_left(
+        own,
+        &[SessionEvent::log(
+            SessionLogLevel::Info,
+            "[exit] status=0".into(),
             None,
-        )
-        .await
-        .unwrap()
-    );
-    drop(conn);
+            now_ms() - 30_000,
+        )],
+    )
+    .await;
     let _daemon = host.restart_daemon(Duration::from_millis(200)).await;
-    let row = host.row(session_id).await;
-    log.write(format!("row right after the start's pass: {row:?}"));
+    for session_id in direct {
+        let row = host.row(session_id).await;
+        log.write(format!(
+            "{session_id} right after the start's pass: {row:?}"
+        ));
+        assert_eq!(
+            row,
+            ("running".to_string(), None),
+            "the start leaves the direct session {session_id} running"
+        );
+    }
+    let own_row = host.row(own).await;
+    log.write(format!("{own} right after the start's pass: {own_row:?}"));
     assert_eq!(
-        row.0, "interrupted",
-        "the row pass interrupts a direct session's row"
+        own_row.0, "interrupted",
+        "a session of this machine whose recorder is gone is still interrupted"
     );
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let statuses = host.statuses(session_id);
-    log.write(format!("statuses={statuses:?}"));
-    assert_eq!(
-        statuses,
-        vec![SessionStatus::Running],
-        "nothing is written into a direct session's recording"
-    );
+    for session_id in direct {
+        let row = host.row(session_id).await;
+        let statuses = host.statuses(session_id);
+        log.write(format!(
+            "{session_id} after the grace: {row:?} statuses={statuses:?}"
+        ));
+        assert_eq!(
+            row.0, "running",
+            "{session_id} is still running after the grace"
+        );
+        assert_eq!(
+            statuses,
+            vec![SessionStatus::Running],
+            "nothing is written into a direct session's recording"
+        );
+    }
 }
 
 /// A daemon restart while a session's recorder runs but has not reconnected

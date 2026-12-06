@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-26
   :observed_in: agent-harbor =origin/agents= @ =404a80ea99a= plus the WA3b slice-8 diff, m3 (macOS 26.5.1, arm64, SIP on, FSKit extension enabled), this checkout's =ah=, =ah-fs-snapshots-daemon= (test-owned, the interpose supervisor), =agentharborfs-daemon= and =libagentharborfs_interpose_shim.dylib=, the dev shell's =sandbox-tools= (=AH_SANDBOX_TOOLS_DIR=/nix/store/2phail0rn6gfw1fn9pxq2hjdw8r7qyxz-sandbox-tools=), =just test-rust-package-focused ah-cli --test branch_exec_interpose=: 5 of 9 pass
   :area: the macOS interpose transport: =crates/agentharborfs-interpose-shim= (the dyld-inserted shim, =stackable-hooks= on macOS), =crates/agentharborfs-core= (the HostFs backstore the macOS supervisor gives each session), =crates/ah-fs-snapshots/src/agentharborfs.rs= (interpose branch and snapshot creation on macOS)
@@ -61,3 +61,52 @@
     (Tokio, its own =fstat=/=open= at start-up).
   - m3 use is under the operator's grant of 2026-11-26
     (=~/.local/state/voice-mgr/bpp-note-2026-11-26-m3-granted.md=).
+
+* Root causes (2026-11-27, WA3b slice 9, m3)
+
+  - 1 and 2: the macOS interpose supervisor started each session's
+    =agentharborfs-daemon= on a scratch =HostFs= backstore
+    (=crates/ah-fs-snapshots-daemon/src/interpose_manager.rs=, the
+    non-Linux arm of =spawn_agentharborfs_daemon=). Such a core serves
+    interposed content from one path-mirrored upper that every branch of
+    the session shares (=FsCore::serves_interpose_from_a_path_mirrored_upper=),
+    the defect =AgentHarborFS-Persistence.md= § The interpose transport
+    describes. Linux had moved to a persistent store; macOS had not ("Order
+    of work", step 3). Fix: macOS starts the daemon on the same persistent
+    store, with no branch view. On m3 (m3 session 1, this checkout's
+    binaries) =f1_branch_exec_binds_cmd_and_its_descendants= and
+    =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process= then pass,
+    7 of the 9 cells in all (the two left are 3).
+  - 3: Rust's =std::fs::ReadDir= iterates with =readdir_r= on macOS. The
+    shim's =opendir= hook returns its own =AgentHarborFsDirHandle= for a
+    directory the daemon serves, and hooked =readdir= but not =readdir_r=,
+    so libc's =readdir_r= read the wrapper as a =DIR= and faulted. A core of
+    the nested =ah branch list= (written for a copy of =ah= signed with
+    =get-task-allow=; no host setting changed) shows thread 2 stopped in
+    =libsystem_c.dylib`_readdir_unlocked= (fault address 0x4), called from
+    =readdir_r= < =std::fs::ReadDir::next= <
+    =ah_core::workspace::count_vcs_root_children= < =detect_workspace= <
+    =ah_cli::config::load_config=. =ah --version= under the same binding
+    did not crash (it reads no directory). Fix: the shim hooks =readdir_r=
+    (POSIX semantics, the same entries as =readdir=).
+
+* Resolution (2026-11-27)
+
+  Both fixes in WA3b slice 9. On m3 (the third m3 session, this checkout's
+  binaries, =just test-rust-package-focused ah-cli --test branch_exec_interpose=):
+  8 of 9 pass, including =f1_branch_exec_binds_cmd_and_its_descendants=,
+  =f1_from_snapshot_of_an_interpose_snapshot_in_a_fresh_process=,
+  =a2_refusals_over_the_interpose_path_exit_1= and
+  =tree_nested_exec_moves_the_binding_down=. The ninth,
+  =f1_interpose_branches_of_two_repositories_keep_their_sessions=, passed in
+  the first session and timed out in the third; it is tracked in the
+  milestone, not here.
+
+* Follow-up (2026-11-27, slice 10)
+
+  A nested =ah= no longer crashed, but read directory names wrong: the
+  shim filled macOS =dirent=s without =d_namlen=, and Rust takes a name's
+  length from it on Apple platforms. =ah agent workspace finish-subset= in a
+  bound branch then found the parked repository "not parked". Fixed
+  (=fill_dirent_from_daemon_entry=, test =a_filled_dirent_carries_the_name_length=);
+  on m3 all 9 =branch_exec_interpose= cells pass in two whole-binary runs.

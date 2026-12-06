@@ -287,6 +287,9 @@ pub enum SessionViewerMouseAction {
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
     ContributedWidget(usize),
+    /// Click on a `tools` chip (SVSB-AREQ13): open the workspace tool, or
+    /// focus the one already open, as its key does (TWT-AREQ2).
+    OpenWorkspaceTool(crate::workspace_tools::WorkspaceTool),
 }
 
 /// What the live recorder's leader shows in place of the native status row
@@ -529,8 +532,18 @@ pub struct SessionViewerViewModel {
     /// Current snapshot index for task entry navigation (in live mode)
     pub current_snapshot_index: Option<usize>,
 
-    /// Prevented-halts count for this session, fed from the analytics store
-    /// (Session-Analytics M1). Surfaced by the "N halts prevented" indicator.
+    /// Prevented-halts count for this session, as the session's host published
+    /// it (`specs/Prevented-Halts-Metric.md` PHM-AREQ1): the daemon on the
+    /// session event stream, or the live recorder to the viewer it hosts.
+    /// Surfaced by the "N halts prevented" indicator.
+    ///
+    /// Set only from that publication — `SwitchableSession::feed_session_event`
+    /// forwards `ah_core::SessionEvent::PreventedHalts` here. This view model
+    /// never counts events, so there is exactly one implementation of the
+    /// counting rule (`ah_analytics::PreventedHaltsDerivation`). Zero until a
+    /// publication arrives; the host publishes the fold over a session's
+    /// stored history as soon as the stream opens, so a session with episodes
+    /// is not shown as zero for longer than that first frame takes.
     pub halts_prevented: usize,
 
     /// Aggregated snapshot disk footprint for the session (Session-Analytics
@@ -583,11 +596,16 @@ pub struct SessionViewerViewModel {
     /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
     status_row_inset: u16,
 
+    /// The status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2), whose built-in widgets
+    /// this native view leaves out of its row (SVSB-AREQ16). Empty: none.
+    agent_screen_facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+
     /// `tui.status-bar.gutter`: measure the status row's gutter or use the
     /// configured one ([`Self::status_row_gutter`]).
     status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
-    /// The status row's configured template and drop order
+    /// The status row's configured templates, with their priorities
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
     status_template: crate::view::status_bar::StatusTemplateState,
 
@@ -688,7 +706,8 @@ pub struct SessionViewerViewModel {
 
     /// Whether the status row leaves the switch affordance out: in the live
     /// recorder's native view (SVSB-AREQ4; operator, 2026-11-21), where the
-    /// switch is reached through the leader (`t`) and the command palette.
+    /// switch is reached through the leader (`Tab`, or `F4`) and the command
+    /// palette.
     /// The Agent Activity view and the post-record viewer keep it.
     pub switch_hidden_in_row: bool,
 
@@ -827,6 +846,7 @@ impl SessionViewerViewModel {
             switch_affordance_short: String::new(),
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            agent_screen_facts: &[],
             status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
             status_template: Default::default(),
             contributed_widgets: Default::default(),
@@ -1890,6 +1910,11 @@ impl SessionViewerViewModel {
     }
 
     /// Set the prevented-halts count surfaced by the status-bar indicator.
+    ///
+    /// The only production caller is
+    /// `SwitchableSession::feed_session_event`, forwarding the count the
+    /// session's host published (`specs/Prevented-Halts-Metric.md`
+    /// PHM-AREQ1). Nothing in this crate derives the number.
     pub fn set_halts_prevented(&mut self, count: usize) {
         self.halts_prevented = count;
     }
@@ -2001,8 +2026,26 @@ impl SessionViewerViewModel {
         self.status_row_inset = inset;
     }
 
+    /// Set the status-row facts the session's agent shows on its own screen
+    /// (`specs/Agent-Capability-Model.md` ACM-AREQ2,
+    /// [`crate::view::status_bar::agent_screen_facts`]): this native view's
+    /// row leaves out their built-in widgets, whatever the template names
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ16).
+    pub fn set_agent_screen_facts(
+        &mut self,
+        facts: &'static [ah_scenario_format::agent_question::ScreenFact],
+    ) {
+        self.agent_screen_facts = facts;
+    }
+
+    /// Whether the session's agent shows the fact of the built-in widget
+    /// `name` on its own screen (SVSB-AREQ16).
+    pub fn agent_shows(&self, name: &str) -> bool {
+        self.agent_screen_facts.iter().any(|fact| fact.widget_name() == name)
+    }
+
     /// Apply the status row's configured layout (`tui.status-bar.template`,
-    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// the native views' templates; SVSB-AREQ8, SVSB-AREQ15).
     /// The announcement of a rejected template survives setting the same
     /// layout again.
     pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {

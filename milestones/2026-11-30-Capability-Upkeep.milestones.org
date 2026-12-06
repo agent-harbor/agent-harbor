@@ -1,0 +1,467 @@
+#+TITLE: Agent Capability-Model Upkeep Milestones
+
+* Document
+  :PROPERTIES:
+  :manager: @harness-mgr
+  :next_steps: Plan written by HMSG8 of harness-messages.milestones.org; it awaits the manager's review. Then UPK0 (the spec amendment, for a named human's approval) and, in parallel, UPK1 and UPK3, which need no amendment.
+  :last_updated: 2026-11-30
+  :current_milestone: UPK0
+  :executive_summary: Planned: ACM-AREQ1's upkeep pipeline made real: a working release watcher, one inventory of every version-scoped record with a pin coverage gate, a real-agent test run per release, an agent-drafted proposal or a reported refusal, a gated landing, and a report for an in-use release outside its ranges.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Each new release of a supported agent is detected, run through Agent Harbor's real-agent tests and either adapted (records, fixtures, recognizers) by a proposal that lands under review, or reported as not fully supported, with no person starting any of it; a release in use outside a record's verified range is reported, never degraded silently.
+  :related_specs: [[file:../specs/Agent-Capability-Model.md][Agent-Capability-Model.md]] (ACM-AREQ1; § Automated Capability-Model Upkeep CI Workflow), [[file:../specs/Agent-Request-Fixtures.md][Agent-Request-Fixtures.md]] (§ Change-point corpus model), [[file:../specs/Agent-Notification-Channel.md][Agent-Notification-Channel.md]], [[file:../specs/Agent-Anti-Halting.md][Agent-Anti-Halting.md]], [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] (§ Versions no declaration covers), [[file:../specs/3rd-Party-Agents/Credential-Switching-Measurement.md][Credential-Switching-Measurement.md]], [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]], [[file:Agent-Capability-Model.milestones.org][Agent-Capability-Model.milestones.org]] (CM3), [[file:Multi-Version-Agent-Compatibility.milestones.org][Multi-Version-Agent-Compatibility.milestones.org]] (M8), [[file:harness-messages.milestones.org][harness-messages.milestones.org]] (HMSG6, HMSG8)
+  :END:
+
+  ACM-AREQ1 makes § "Automated Capability-Model Upkeep CI Workflow" of
+  =specs/Agent-Capability-Model.md= mandatory: (a) detect a new version,
+  (b) run it through the real-agent tests, (c) launch a coding-agent session
+  that proposes the model update, (d) gate and land it under human review.
+  The specs define the behaviour; this file only plans the work. Every
+  milestone names the step of that section, or the clause of ACM-AREQ1, it
+  serves.
+
+** What exists today (surveyed 2026-11-30 on =harness-messages= =ea5b06e8ad=)
+
+   - Release watching, in two unconnected places:
+     - =.github/workflows/update-agent-versions.yml= (Multi-Version M8), daily:
+       =scripts/update-agent-versions.py= over =scripts/agent_versions_common.py=
+       reads GitHub releases and npm for claude-code, codex, goose, opencode,
+       gemini, qwen and copilot, and vendor channels for cursor, grok, amp
+       and agy, rewrites the 60-day window in =nix/agent-versions.nix=, and
+       opens a pull request whose checklist asks a person to record archives
+       and credential-switch measurements. It never moves the =<agent>-default=
+       pin of a release-feed agent, but it does move =cursor-default=,
+       =grok-default= and =amp-default= to the channel's newest or stable
+       release, with no capability check. It does not watch minimax-code,
+       which has a window and a =minimax-code-default= pin. Its scheduled runs
+       execute the copy on =stable= (=78bd7df79b=, 2026-09-29), which predates
+       the =GITHUB_TOKEN= fix =2fc974aa94= (on =agents= and =dev= only): each
+       of the ten scheduled runs 2026-11-20..29 failed in
+       =update-agent-versions.py= with "HTTP Error 403: rate limit exceeded"
+       (=gh run list --workflow update-agent-versions.yml=, =gh run view <id>
+       --log-failed=), and none of the 40 scheduled runs since 2026-10-21
+       succeeded. Its =gh pr create= targets =--base main=; the repository has
+       no =main= branch (its mainlines are =agents=, =dev= and =stable=).
+       The newest Claude Code in the window is 2.1.322; 2.1.332 was published
+       2026-11-24 (HMSG6).
+     - =.github/workflows/capability-model-upkeep.yml= (CM3, marked completed),
+       weekly: the detect step writes =new_versions=[]= unconditionally and the
+       =ah capability-upkeep= command it would call does not exist, so the test
+       and propose jobs never run and every run reports success.
+       =crates/ah-scenario-format/src/agent_question/upkeep.rs= holds the pure
+       =detect_new_versions=, =propose_model_update= and =landing_gate=, tested
+       only with injected inputs; its known-versions oracle reads only the
+       question-mode scopes.
+   - Real-agent matrices: =.github/workflows/agent-version-matrix.yml= runs
+     =session_file_agreement_<agent>::v<ver>= over the window nightly (also on
+     =stable='s copy, which fails its archive-coverage step), with the offline
+     merge gates =just check-agent-archive-coverage= and
+     =just check-agent-credential-switch-coverage= (both exit 0 on this tree).
+     Other real-agent suites under =tests/e2e-tests/acp-client-runs-scenario/tests/=:
+     =agent_question_matrix_confirm.rs=, =matrix_native_tui.rs=,
+     =native_tui_parity.rs=; =tests/e2e-tests/acp-client-runs-scenario/notification_inject_matrix.rs=
+     drives a fake TUI agent, not a real one. The live-upgrade version probe
+     (=crates/ah-agent-activity/src/probe_screen.rs=, Live-Upgrades.md § Versions
+     no declaration covers) exercises a declaration against a new executable at
+     upgrade time, not in CI.
+   - Capability verification records, each with its own range and its own
+     verification procedure, in at least six places:
+     =VERIFIED_VERSIONS=, =VERIFIED_STREAM_WATCH_TOOLS= and
+     =VERIFIED_TUI_INJECTION= (=crates/ah-agents/src/notification_capability/capability.rs=);
+     =CLAUDE_CODE_BACKGROUND_REPORTS= (=crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=);
+     the =LiveUpgradeDeclaration= =tested_versions= (=crates/ah-agent-activity/src/declaration.rs=);
+     the recovery inventory (=crates/ah-session-supervision/src/inventory.rs=)
+     and registry (=crates/ah-recovery-capability/src/registry.rs=); the
+     question registry and modes (=crates/ah-scenario-format/src/agent_question/capabilities.rs=,
+     =modes.rs=); the side-call catalogue (=crates/ah-llm-cost/src/side_call_catalogue.json=).
+     Nothing relates them to the pins: the Claude Code pin is 2.1.322 while
+     TUI injection, the background-launch wording, the live-upgrade
+     declaration and the recovery inventory stop at 2.1.312; the recovery
+     inventory names copilot 1.0.40, gemini 0.40.1, opencode 1.14.31 and grok
+     0.2.82 against pins 1.0.83, 0.59.0, 1.18.31 and 1.0.46.
+   - HMSG6's procedure (=cde478849b=, as =b43406299d= before it): read the new
+     release's bundle against the record's contract, check the contract
+     strings in every build of the widened range, run the real binary through
+     =test_real_claude_code_runs_the_bootstrapped_monitor= (=AH_TEST_CLAUDE=
+     names an unpinned release, built by the =claude-code= override in
+     =nix/package-sets/tools.nix=), then widen =last=, append the evidence,
+     move the tests' above-range literals by hand and update every spec that
+     names the range. All by hand, in three kinds of file.
+   - Credential-switch measurements: =scripts/probe_agent_credential_switch.py=
+     and its =just probe-agent-credential-switch*= recipes write
+     =agent-credential-switching/<agent>.jsonl= and =strategy.toml=
+     (Credential-Switching-Measurement.md § Re-running on a pinned-version
+     change); Claude Code is measured through 2.1.322 (2026-11-16). Measuring
+     an added version is a reviewer's manual step.
+   - Reporting an in-use release outside a range: the launch logs the
+     degradation at =info= (=crates/ah-cli/src/agent/start.rs=, the
+     =proxy_note= event's =hook= and =stream= fields); nothing else reports it.
+
+** Open issues this plan absorbs
+
+   - =issues/2026-11-29-claude-code-capability-records-beside-the-monitor-stop-at-2-1-312-while-the-pin-is-2-1-322.org= (UPK4).
+   - =issues/2026-11-17-a-switch-coordinator-test-expects-claude-2-1-317-to-be-unmeasured.org=,
+     =issues/2026-11-17-the-m1-prime-credential-shim-test-expects-claude-2-1-317-to-be-unmeasured.org=,
+     =issues/2026-11-17-the-proxy-switch-coordinator-test-still-calls-claude-code-2-1-317-unmeasured.org=
+     (UPK3: tests that hard-code an out-of-range version break when the range moves).
+   - =issues/2026-11-27-the-question-capability-registry-records-minimax-code-ask-user-for-0-7-6-only-though-0-7-7-and-0-7-8-captures-declare-it.org=,
+     =issues/2026-11-28-the-question-capability-registry-claims-no-tool-for-minimax-code-0-7-7-whose-capture-declares-ask-user.org=,
+     =issues/2026-11-16-the-registry-dangling-tool-call-declarations-predate-the-tested-agent-versions.org=,
+     =issues/2026-11-13-the-capability-probe-reads-no-version-from-copilots-version-output.org=,
+     =issues/2026-11-15-copilot-1-0-40-version-banner-reads-as-no-version-outside-the-recovery-registry.org=,
+     =issues/2026-11-26-the-version-probe-fails-codex-0-154-0-at-resume-restores-history.org= (UPK5).
+   - =issues/2026-10-01-gemini-question-capability-lacks-in-window-evidence.md= (UPK8: a blind spot of the fixture-validation gate).
+   - =issues/2026-11-14-side-call-catalogue-covers-only-the-captured-versions.org=
+     awaits a human decision on the catalogue's scope; UPK2 lists the catalogue
+     as a record family either way.
+
+   Not absorbed: =issues/2026-11-29-the-command-trace-shim-never-loads-into-claude-code-on-macos.org=.
+   It is not a version-range record: the hardened-runtime signing it describes
+   holds for 2.1.312 and 2.1.322 alike, and § (b) names no shim-insertion
+   check. Its fix belongs to Command-Execution-Tracing.md § 7 and
+  =exec_image_compat::insertion_verdict=.
+
+* Milestones
+
+** UPK0: The upkeep section covers every version-scoped record, approved by a named human
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] An amendment to =specs/Agent-Capability-Model.md= § "Automated
+      Capability-Model Upkeep CI Workflow", proposed and approved by a named
+      human before any milestone that depends on it starts. ACM-AREQ1's wording
+      is not changed. The section is silent or narrower than the areq on each of:
+      - [ ] Scope (§ (b), (c)): the section names only the mode-aware model and
+        the question registry; ACM-AREQ1 says "capability records, fixtures and
+        recognizers". The amendment names the record families of "What exists
+        today" and says each one's verification is part of step (b).
+      - [ ] The tracking record (§ (a)): "opens a tracking record" says neither
+        where it lives nor when it closes. =TrackingRecord= is an in-memory
+        struct.
+      - [ ] Reporting (ACM-AREQ1 second clause): the section has no design for
+        reporting an in-use release outside a verified range, or for the
+        "reported refusal" outcome.
+      - [ ] Latency (§ (a)): "as soon as it is published" against a weekly
+        cron; the section states the bound.
+      - [ ] One pipeline (§ (a)): the rolling-window watcher of Multi-Version M8
+        and the CM3 workflow both detect releases; the section names the one
+        that does, and its relation to =nix/agent-versions.nix=.
+      - [ ] Channels and agents (§ (a), ACM-AREQ1 "each new release of a
+        supported agent"): the section lists GitHub releases, npm and
+        "nixpkgs/the workspace manifest pins"; the watcher reads no nixpkgs
+        feed and does not watch minimax-code, which is pinned. The amendment
+        says which agents are supported for this purpose and which channel
+        each is watched on.
+      - [ ] Pins: who proposes moving a =<agent>-default= pin, which the update
+        script refuses to do for the release-feed agents yet does unchecked
+        for cursor, grok and amp, and what the move must satisfy.
+      - [ ] Where the scheduled pipeline runs: GitHub runs a scheduled workflow
+        from the default branch (=stable=), so a fix on =dev= reaches it only
+        at a promotion; the section says which definition runs.
+      - [ ] Spec prose that names ranges: Agent-Notification-Channel.md,
+        Agent-Anti-Halting.md and Active-Proxy.md repeat ranges a record
+        holds (HMSG6 edited all three); the amendment says whether the specs
+        cite the record instead.
+*** Verification
+    - test_name: just lint-specs
+      description: the amended spec passes the spec linters; its Status line, or the section's provenance, names the approving human and the date
+      status: pending
+    - The approval is a named human's (Spec-Writing.md; an agent cannot approve it), recorded in the spec and in this milestone with the landing sha.
+
+** UPK1: The release watcher runs on schedule and opens its pull request against the mainline
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] § (a) detection works today: the scheduled =update-agent-versions=
+      run gets past discovery. The fix is the =GITHUB_TOKEN= change
+      (=2fc974aa94=) reaching the definition GitHub runs, and that path is
+      written down. Until UPK0 says otherwise, that means a promotion to
+      =stable= through the branching policy, not a bypass.
+    - [ ] =gh pr create --base main= becomes the repository's mainline
+      (=dev=), with a test that fails on a base that is not a branch the
+      policy names.
+    - [ ] The window catches up: the first green run's pull request adds every
+      in-window release the window lacks (for Claude Code, every release after
+      2.1.322, 2.1.332 included), and its checklist runs (archives, credential switch).
+    - [ ] The CM3 milestone (=Agent-Capability-Model.milestones.org=) stops
+      claiming what its workflow does not do: its status becomes
+      =partially_completed=, and the deliverable rows that say the workflow
+      detects, tests and proposes are unticked with a pointer to UPK6 and
+      UPK7. This needs no amendment and waits for no other milestone, so the
+      false "completed" does not stand until UPK6.
+*** Verification
+    - test_name: test_pull_request_base_is_the_repository_mainline
+      description: the workflow's pull request targets =dev=; fails on today's =--base main=
+      status: pending
+    - test_name: python3 -m unittest scripts/test_update_agent_versions.py
+      description: the update script's own tests stay green
+      status: pending
+    - Seven consecutive scheduled runs succeed (run ids recorded here), and the pull request they open targets =dev=.
+    - =ah lint milestones/Agent-Capability-Model.milestones.org= passes with CM3 =partially_completed=.
+
+** UPK2: One inventory names every version-scoped record, and a gate fails when a pin is outside one
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] § (b), as amended by UPK0: one machine-readable inventory of the
+      record families, each with its agent key, where its range is read from,
+      the verification that sets the range, the spec sections that name it, and
+      the slug in =nix/agent-versions.nix= it is checked against (the Gemini
+      =gemini=/=gemini-cli= split shows why the slug is explicit).
+    - [ ] An offline coverage check, a sibling of
+      =check-agent-credential-switch-coverage=, wired into prek and the
+      =agent-version-matrix.yml= merge gate. It fails when an agent's
+      =<agent>-default= pin is outside a family's verified range, unless a
+      recorded refusal for that family and version exists (UPK0 decides its
+      form). Its failure names the family, the range, the pin and the
+      verification to run.
+    - [ ] A test fails when a record family exists in code but not in the
+      inventory, so a new family cannot dodge the check.
+*** Verification
+    - test_name: test_a_pin_outside_a_records_range_fails_the_coverage_check
+      description: the check fails on this tree, naming at least Claude Code's TUI injection, background-launch wording, live-upgrade declaration and recovery inventory (2.1.312 against the pin 2.1.322), and passes once a refusal or a widened range covers each
+      status: pending
+      falsifying_mutation: removing a family from the inventory makes test_every_version_scoped_record_is_in_the_inventory fail
+    - test_name: test_every_version_scoped_record_is_in_the_inventory
+      description: each record constant named under "What exists today" has an inventory row
+      status: pending
+    - test_name: just check-agent-capability-coverage
+      description: the gate itself, as prek and the merge gate run it
+      status: pending
+
+** UPK3: A range moves without editing the tests that probe outside it
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] § (c) needs a proposal to be a record edit: a test that needs a version
+      outside a range derives it from the record (the version after =last=)
+      instead of a literal. HMSG6 moved literals 2.1.313 to 2.1.333 in
+      =crates/ah-cli/src/agent/start_tests.rs= and
+      =crates/llm-api-proxy/tests/monitor_bootstrap.rs= by hand. The three
+      2.1.317 issues are the same defect in the credential-switch tests.
+    - [ ] The three 2.1.317 tests pass, and their issues are closed per
+      =ah-lib/guides/Recording-Issues.md=.
+*** Verification
+    - test_name: unmeasured_claude_code_and_grok_versions_get_no_401
+      file: crates/llm-api-proxy/src/remote/switch_coordinator.rs
+      description: failed on =agents= =ad46d9264b6= (the issue: 2.1.317 is measured); passes with the version derived from the measured range
+      status: pending
+    - Widening a record's =last= by one release in a scratch tree leaves every above-range test passing with no test edited (the mutation, recorded here).
+
+** UPK4: Every Claude Code record covers the pin and the newest release, or reports why not
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK2 UPK3
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] The per-release upkeep for Claude Code, by each record's own
+      verification, as HMSG6 did for the =Monitor=. Each record reaches 2.1.322
+      and the newest release, or gets a recorded refusal naming the check that
+      failed (absorbs the 2026-11-29 issue):
+      - [ ] =VERIFIED_TUI_INJECTION= =claude_code= (now ..=2.1.312);
+      - [ ] =CLAUDE_CODE_BACKGROUND_REPORTS= (now 2.1.140..=2.1.312);
+      - [ ] the live-upgrade declaration's =tested_versions= (now 2.1.312);
+      - [ ] the recovery inventory =claude/native_cli= (now 2.1.312..=2.1.312);
+      - [ ] the recovery registry's =claude_native_2_1_322= live-upgrade fields
+        and wake evidence ("not measured on this version").
+    - [ ] Each record's verification procedure is written into its UPK2
+      inventory row, in steps an agent can follow (UPK7 runs them).
+    - [ ] Whether =claude-code-default= moves to the newest release follows
+      UPK0's pin rule.
+*** Verification
+    - test_name: tui_injection_is_the_tier_only_where_nothing_else_reaches_the_agent
+      file: crates/ah-agents/src/notification_capability/capability.rs
+      description: today it asserts Claude Code 2.1.313 unproxied has no delivery tier; with the record widened, the pin's version gets =inject-next-turn=
+      status: pending
+    - test_name: just check-agent-capability-coverage
+      description: passes for claude-code; fails before this milestone (UPK2's RED)
+      status: pending
+    - The issue file is closed per Recording-Issues.md with the regression tests named.
+
+** UPK5: The other agents' records and version readers catch up with their pins
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK2 UPK3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Every row UPK2's check reports for an agent other than Claude Code
+      is widened by its verification or gets a recorded refusal. On this tree
+      that includes the recovery inventory for copilot, gemini, opencode and
+      grok, copilot's TUI injection (1.0.40 against 1.0.83), and codex's hook
+      contract and live-upgrade declaration, which name versions other than
+      its pin 0.154.0.
+    - [ ] Records that disagree with their own captures: MiniMax Code's
+      =ask_user= for 0.7.7 and 0.7.8 (two issues; both registry fixture tests
+      failed on =agents= =353143be85=); the dangling-tool-call declarations that predate
+      the tested versions.
+    - [ ] Version readers a record needs: Copilot's sentence-ending version
+      output read as no version (two issues), so =parse_agent_version= and
+      =installed_version::parse_version= agree; codex 0.154.0 failing the
+      live-upgrade probe at =ResumeRestoresHistory= gets a diagnosis and a fix
+      or a refusal.
+*** Verification
+    - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+      description: failed on =agents= =353143be85= (the issue: MiniMax Code 0.7.7); passes
+      status: pending
+    - test_name: test_a_version_that_ends_a_sentence_is_read_by_parse_agent_version
+      description: new; Copilot's "1.0.40." banner reads as 1.0.40 through =parse_agent_version= as through =installed_version::parse_version=; fails today (no version)
+      status: pending
+    - test_name: test_codex_0_154_0_passes_the_live_upgrade_probe_or_is_refused
+      description: new; the probe's verdict for codex 0.154.0 at =ResumeRestoresHistory= is a pass or a recorded refusal, not today's failure
+      status: pending
+    - test_name: just check-agent-capability-coverage
+      description: passes for every agent
+      status: pending
+    - Each absorbed issue is closed with its regression test named.
+
+** UPK6: A new release runs through the real-agent tests with no person starting it
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK0 UPK1 UPK2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] § (a): the detect step is real, not =new_versions=[]=. It diffs the
+      watcher's observed releases against the UPK2 inventory's ranges (not only
+      the question-mode scopes =model_known_versions= reads) and opens the
+      tracking record UPK0 specifies for each release newer than every record.
+    - [ ] § (b): per tracked release, without a pin change, the workflow builds
+      the release (an =AH_TEST_<AGENT>= override per agent, generalising
+      =AH_TEST_CLAUDE=) and runs it through: fixture capture
+      (=just record-agent-archive=) and the fixture-validation test; the
+      credential-switch probe (=just probe-agent-credential-switch-versions=);
+      the live-upgrade version probe; each inventory family's real-binary
+      verification (for the =Monitor=,
+      =test_real_claude_code_runs_the_bootstrapped_monitor=); the per-version
+      agreement sub-test; the question matrices; the native-TUI recognizers;
+      and the mode-entry smoke checks.
+    - [ ] The output is the § (b) diff signal, per family: unchanged, changed
+      (with the evidence), or unverifiable (with the reason). It is attached to
+      the tracking record.
+    - [ ] Detection covers every agent and channel UPK0's amendment lists,
+      minimax-code included.
+*** Verification
+    - test_name: e2e_capability_upkeep_new_version_triggers_test_and_proposal
+      file: crates/ah-scenario-format/src/agent_question/upkeep.rs
+      description: extended from injected inputs to the real feed snapshot and the inventory oracle
+      status: pending
+    - test_name: test_a_release_outside_every_record_gets_a_tracking_record_and_a_report
+      description: a dispatched run on a held-back release (Claude Code 2.1.332 before UPK4 widens to it) yields one tracking record and a per-family report; a release every record covers yields none
+      status: pending
+      falsifying_mutation: a fixture bundle with a =Monitor= contract string removed reports that family as changed
+    - One unattended scheduled run's id and its report, recorded here.
+
+** UPK7: A coding-agent session proposes the update, or reports the refusal
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK6 UPK4
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] § (c): on a report with a changed or unverifiable family, the
+      workflow launches an Agent Harbor task. Its input is the tracking
+      record, the report, the captured fixtures and the inventory rows with
+      their procedures (UPK4). It opens a pull request to =dev= that widens or
+      amends each record with the evidence cited, adds or updates the
+      fixtures and recognizers the report shows changed (ACM-AREQ1's
+      "capability records, fixtures and recognizers"), updates the section's
+      capability table and the specs that name the range (per UPK0) and, for
+      a pin, follows UPK0's rule. Where full
+      support is not possible it writes the reported refusal UPK0 specifies.
+    - [ ] A green report on an unchanged release is still a proposal (the
+      range widens deliberately), as =propose_model_update= already says.
+*** Verification
+    - test_name: test_the_proposal_task_input_names_every_changed_family
+      description: the task's prompt and attachments carry the tracking record, the report and each changed family's procedure
+      status: pending
+    - A real run on a release that needs a widening opens a pull request to =dev= whose diff passes UPK8's gate, and one on a release with a failing family produces a refusal; both recorded here.
+
+** UPK8: A proposal lands only through the gate and a human's review
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK7
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] § (d): =landing_gate= becomes a required check on proposal pull
+      requests. Fixture drift is a hard block, an affected matrix or recognizer
+      regression blocks unless acknowledged, and a human approves (the
+      reviewer also updates the cspell dictionary for new tool or mode names,
+      as § (d) says).
+    - [ ] The fixture-validation test reads the slug the window and the
+      archives use, so the Gemini blind spot (2026-10-01 issue) cannot pass the
+      gate. The issue is closed with its regression test.
+*** Verification
+    - test_name: test_capability_upkeep_gate_blocks_on_fixture_drift
+      file: crates/ah-scenario-format/src/agent_question/upkeep.rs
+      description: unchanged contract, now run as the pull request's required check
+      status: pending
+    - test_name: test_gemini_question_capability_is_checked_against_the_window_slug
+      description: fails today (=gemini-cli/0.40.1= vouches for the window's =gemini= versions); passes
+      status: pending
+
+** UPK9: An in-use release outside a verified range is reported
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK0 UPK2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] ACM-AREQ1 second clause: a session whose agent's version is outside
+      a family's range reports that degradation where UPK0's amendment says.
+      Today the only trace is an =info= line in =start.rs=. The report names
+      the family, the version, the range and the lesser behaviour.
+    - [ ] The same report for a version that cannot be read (the Copilot case
+      of UPK5), which today degrades silently too.
+*** Verification
+    - test_name: test_an_out_of_range_launch_reports_its_degradation
+      description: new; a launch of an agent version above a record's =last= produces the report (fails today: only the =info= line), and one inside the range produces none
+      status: pending
+    - A real session with an out-of-range release shows the report (evidence recorded here).
+
+** UPK10: An upstream release goes through the whole pipeline unattended
+   :PROPERTIES:
+   :status: planned
+   :depends_on: UPK1 UPK5 UPK8 UPK9
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [ ] ACM-AREQ1's observation: the first supported-agent release published
+      after UPK8 lands gets a tracking record, a real-agent test run and a
+      proposal or a reported refusal, with no person starting them.
+*** Verification
+    - The tracking record, the workflow run ids, the proposal pull request or refusal, and the landing sha if it landed, recorded here.
+
+* References
+  - [[file:../specs/Agent-Capability-Model.md][Agent-Capability-Model.md]] — ACM-AREQ1 and the section this plan implements.
+  - [[file:harness-messages.milestones.org][harness-messages.milestones.org]] — HMSG6 (the manual procedure this plan automates) and HMSG8 (this plan).
+  - [[file:../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] — this file's format.

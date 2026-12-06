@@ -9,8 +9,12 @@ This skill is the Xero step of the `accounting-operations` loop
 (acquire → reconcile → report → approve → file → learn). The connector's MCP
 server is `xero`; every call goes through the Connector Tool Gateway.
 
-Start with `xero.connections.list`: it lists the organisations the token was
-granted, and every other tool takes one of their ids as `tenant_id`.
+Every tool but `xero.connections.list` takes `tenant_id`, the Xero
+organisation id. Use the organisation the entity's books configuration names
+(accounting-operations, "Authority and boundaries"). `xero.connections.list`
+lists the organisations the token was granted: check that the configured one is
+among them, and ask the operator when it is not or the configuration names
+none. Never use another granted organisation, even to read.
 
 ## Acquire
 
@@ -25,7 +29,10 @@ granted, and every other tool takes one of their ids as `tenant_id`.
 
 Lists page with `page`; continue with `page.next_page` while `page.has_more`
 is true. Reports come back flattened (`columns`; `rows` with `section`,
-`type` and `cells`).
+`type` (`data` or `summary`) and `cells`).
+Take figures from `data` rows; a `summary` row is the subtotal of its section, used to check
+the sum of that section's `data` rows and never added to them. Cite a report figure by its pull
+file, `section` path, row (its first cell, the account, or `summary`) and column title.
 
 Save what you ingest as JSON under `${options.artifact_inbox_dir}/` exactly as
 returned, and post reconciled figures to `departments/finance/ledgers/`,

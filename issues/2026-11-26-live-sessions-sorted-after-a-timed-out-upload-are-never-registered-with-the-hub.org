@@ -105,9 +105,8 @@
 
 * Not yet done
 
-  - The =unregistered= mark in =ah session list= and in the status bar.
-  - Keeping a live direct session =running= across the hub's restart until its
-    origin is heard from again. The hub's start deliberately interrupts every
-    direct session today (=session_adoption.rs=), so changing it is an operator's
-    decision. With the fix, the next pass of each origin's daemon registers its
-    live sessions again first.
+  - The =unregistered= mark in the status bar. =ah session list= and
+    =ah session show= carry it since the fix.
+  - Keeping a live direct session =running= across the hub's restart: the
+    operator decided on 2026-11-26 to keep them running. It is tracked in issue
+    =2026-11-27-a-hub-restart-interrupts-every-live-direct-session-until-its-origin-registers-it-again=.
