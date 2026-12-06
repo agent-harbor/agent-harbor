@@ -64,6 +64,30 @@ pub const FLAG_EXECUTION_EPOCH: &str = "--execution-epoch";
 /// published (§4 step 3; milestone M4, deliverable 4). Not a configuration
 /// key either.
 pub const FLAG_EXECUTION_ID: &str = "--execution-id";
+/// The runner flag naming where the runner writes its manifest. For a
+/// supervised launch the daemon passes the stable per-session default path
+/// and records it as the obligation's `runner_manifest_id` (§4, operator
+/// decision 2026-12-06, requirement 1).
+pub const FLAG_RUNNER_MANIFEST: &str = "--runner-manifest";
+/// The runner flag naming the daemon's stable task-manager socket, whose path
+/// does not depend on the daemon's process id; a supervised runner reconnects
+/// to it (§4, operator decision 2026-12-06, requirement 2). Not a
+/// configuration key: the address is the launching daemon's.
+pub const FLAG_DAEMON_SOCKET: &str = "--daemon-socket";
+
+/// What a supervised launch hands its runner beyond the `[supervision]`
+/// settings ([`RunnerSupervisionSettings::runner_args_for_execution`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisedRunner<'a> {
+    /// The epoch of the consumed launch fence.
+    pub execution_epoch: u64,
+    /// The execution id of the launch's allocation.
+    pub execution_id: &'a str,
+    /// Where the runner writes its manifest, which the obligation records.
+    pub runner_manifest: &'a Path,
+    /// The daemon's stable task-manager socket, when the daemon serves one.
+    pub daemon_socket: Option<&'a Path>,
+}
 /// The runner flag of [`KEY_REPORT_SPOOL`].
 pub const FLAG_REPORT_SPOOL: &str = "--report-spool";
 /// The runner flag of [`KEY_REPORT_SPOOL_MAX_BYTES`].
@@ -275,17 +299,20 @@ impl RunnerSupervisionSettings {
     /// execution: the epoch, then the execution id ([`FLAG_EXECUTION_ID`]),
     /// then the settings.
     #[must_use]
-    pub fn runner_args_for_execution(
-        &self,
-        execution_epoch: u64,
-        execution_id: &str,
-    ) -> Vec<String> {
-        let mut args = self.runner_args(Some(execution_epoch));
+    pub fn runner_args_for_execution(&self, runner: &SupervisedRunner<'_>) -> Vec<String> {
+        let mut args = self.runner_args(Some(runner.execution_epoch));
         // After the epoch's flag and value, which `runner_args` puts first.
-        args.splice(
-            2..2,
-            [FLAG_EXECUTION_ID.to_string(), execution_id.to_string()],
-        );
+        let mut execution = vec![
+            FLAG_EXECUTION_ID.to_string(),
+            runner.execution_id.to_string(),
+            FLAG_RUNNER_MANIFEST.to_string(),
+            runner.runner_manifest.to_string_lossy().into_owned(),
+        ];
+        if let Some(socket) = runner.daemon_socket {
+            execution.push(FLAG_DAEMON_SOCKET.to_string());
+            execution.push(socket.to_string_lossy().into_owned());
+        }
+        args.splice(2..2, execution);
         args
     }
 
@@ -569,11 +596,34 @@ mod tests {
                 ..settings.clone()
             }
         );
-        // The execution id travels after the epoch, as its own flag.
+        // The execution id, the manifest path and the daemon's socket travel
+        // after the epoch, each as its own flag; without a socket none is
+        // passed.
+        let runner = SupervisedRunner {
+            execution_epoch: 7,
+            execution_id: "exec-1",
+            runner_manifest: Path::new("/run/user/1/ah/runners/s.json"),
+            daemon_socket: Some(Path::new("/home/u/.ah/run/task-manager/task-manager.sock")),
+        };
         assert_eq!(
-            settings.runner_args_for_execution(7, "exec-1")[..4],
-            ["--execution-epoch", "7", "--execution-id", "exec-1"]
+            settings.runner_args_for_execution(&runner)[..8],
+            [
+                "--execution-epoch",
+                "7",
+                "--execution-id",
+                "exec-1",
+                "--runner-manifest",
+                "/run/user/1/ah/runners/s.json",
+                "--daemon-socket",
+                "/home/u/.ah/run/task-manager/task-manager.sock",
+            ]
         );
+        let no_socket = settings.runner_args_for_execution(&SupervisedRunner {
+            daemon_socket: None,
+            ..runner
+        });
+        assert!(!no_socket.iter().any(|arg| arg == FLAG_DAEMON_SOCKET));
+        assert_eq!(no_socket[6], "--heartbeat-interval");
         // The spool off, nothing about it is passed.
         let off = RunnerSupervisionSettings::default().runner_args(None);
         assert_eq!(off, vec!["--heartbeat-interval", "5s"]);

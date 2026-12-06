@@ -2175,22 +2175,8 @@ impl RecordingAggregator {
             );
             return;
         }
-        let report =
-            match ah_domain_types::session_supervision::RunnerReport::from_json(report_json) {
-                Ok(report) => report,
-                Err(error) => {
-                    warn!(session_id = %session_id, %error, "dropping a malformed runner report");
-                    return;
-                }
-            };
-        if report.session_id != session_id {
-            warn!(
-                session_id = %session_id,
-                reported = %report.session_id,
-                "dropping a runner report that names another session"
-            );
-            return;
-        }
+        // A runner this daemon refused to adopt keeps nothing looking alive
+        // (Agent Session Supervision §3.3, "Only the runner reports").
         if lock_unpoisoned(&self.inner.unadopted_runners).contains_key(session_id) {
             debug!(
                 session_id = %session_id,
@@ -2201,19 +2187,22 @@ impl RecordingAggregator {
         let Some(index) = &self.inner.recordings_index else {
             return;
         };
-        let Some(tenant) = session_tenant(index.db().pool(), session_id).await else {
-            debug!(session_id = %session_id, "no session row; the runner report is not stored");
-            return;
-        };
-        let store = ah_local_db::SessionObligationStore::new(index.db().pool(), &tenant);
-        match store.record_runner_report(&report).await {
-            Ok(outcome) => debug!(
+        use ah_session_supervision::runner_reports::{CarriedReport, store_carried_report};
+        match store_carried_report(index.db().pool(), session_id, report_json).await {
+            Ok(CarriedReport::Recorded(outcome)) => {
+                debug!(session_id = %session_id, ?outcome, "runner report");
+            }
+            Ok(CarriedReport::Malformed(error)) => {
+                warn!(session_id = %session_id, %error, "dropping a malformed runner report");
+            }
+            Ok(CarriedReport::OtherSession(reported)) => warn!(
                 session_id = %session_id,
-                kind = ?report.kind,
-                epoch = ?report.execution_epoch,
-                ?outcome,
-                "runner report"
+                %reported,
+                "dropping a runner report that names another session"
             ),
+            Ok(CarriedReport::NoSessionRow) => {
+                debug!(session_id = %session_id, "no session row; the runner report is not stored");
+            }
             Err(error) => {
                 warn!(session_id = %session_id, %error, "could not store the runner report");
             }
@@ -2232,12 +2221,17 @@ impl RecordingAggregator {
     /// this daemon's boot id, or no identity is published yet for a session
     /// this daemon did not find at its start: a launch of its own still in
     /// flight). Every other runner is validated against the obligation and
-    /// its manifest at the default path (`ah_session_supervision::runner_adoption`),
-    /// with `peer_pid` the process the kernel attests on the connection.
+    /// its manifest at the path the obligation records as its
+    /// `runner_manifest_id` (`ah_session_supervision::runner_adoption`;
+    /// operator decision 2026-12-06, requirement 1), with `peer_pid` the
+    /// process the kernel attests on the connection.
     ///
-    /// Adopting writes nothing: the obligation keeps its epoch and identity,
-    /// and no recovery instruction is made (§5, "Same current-epoch execution
-    /// reconnects during salvage"). A refusal is logged
+    /// Adopting keeps the obligation's epoch and identity and makes no
+    /// recovery instruction (§5, "Same current-epoch execution reconnects
+    /// during salvage"); it records this daemon's boot id as the obligation's
+    /// `daemon_boot_id` and appends the `execution_adopted` record (§10.1) in
+    /// one transaction (requirement 3), and an adoption whose record cannot be
+    /// written is not made. A refusal is logged
     /// (`execution_not_adopted`) and leaves the obligation to reconciliation
     /// (milestone M5); the runner's connection is still served, since
     /// fencing its outputs is that reconciliation's decision.
@@ -2281,19 +2275,40 @@ impl RecordingAggregator {
                 None if !found_at_start => return true,
                 _ => {}
             }
-            let manifest_path = ah_core::task_manager_wire::runner_manifests_dir().join(
-                ah_core::task_manager_wire::runner_manifest_file_name(session_id),
-            );
+            // The manifest is where the ledger says it is: the launch
+            // recorded its path as the identity's `runner_manifest_id`.
+            let manifest_path = obligation
+                .execution_identity
+                .as_ref()
+                .map(|identity| PathBuf::from(&identity.runner_manifest_id))
+                .filter(|path| path.is_absolute());
             let recorded = RecordedRunnerExecution::from_obligation(&obligation);
             let verdict = tokio::task::spawn_blocking(move || {
                 let recorded = recorded?;
+                let manifest_path = manifest_path.ok_or_else(|| {
+                    AdoptionRefusal::ManifestUnreadable(
+                        "the obligation records no runner manifest path".to_string(),
+                    )
+                })?;
                 let manifest = read_runner_manifest(&manifest_path)?;
                 validate_runner_adoption(&manifest, &recorded, peer_pid)
             })
             .await
             .unwrap_or_else(|error| Err(AdoptionRefusal::Unverifiable(error.to_string())));
+            let verdict = match verdict {
+                Ok(adopted) => self
+                    .record_adoption(&store, &obligation, &adopted, own_boot)
+                    .await
+                    .map(|seq| (adopted, seq))
+                    .map_err(|error| {
+                        AdoptionRefusal::Unverifiable(format!(
+                            "the adoption record could not be written: {error}"
+                        ))
+                    }),
+                Err(refusal) => Err(refusal),
+            };
             match verdict {
-                Ok(adopted) => {
+                Ok((adopted, event_seq)) => {
                     info!(
                         event = "execution_adopted",
                         session_id = %session_id,
@@ -2301,6 +2316,7 @@ impl RecordingAggregator {
                         execution_id = %adopted.execution_id,
                         runner_pid = adopted.pid,
                         containment = ?adopted.containment,
+                        event_seq,
                         "adopted the surviving runner of the current epoch"
                     );
                     true
@@ -2324,6 +2340,75 @@ impl RecordingAggregator {
             let _ = (session_id, peer_pid, found_at_start);
             true
         }
+    }
+
+    /// Write the adoption record of `adopted` (Agent Session Supervision §4,
+    /// operator decision 2026-12-06, requirement 3): this daemon's boot id
+    /// `own_boot` as the obligation's `daemon_boot_id`, and the
+    /// `execution_adopted` supervision event (§10.1), in one transaction of
+    /// the obligation store. Returns the event's sequence number.
+    #[cfg(target_os = "linux")]
+    async fn record_adoption(
+        &self,
+        store: &ah_local_db::SessionObligationStore,
+        obligation: &ah_local_db::SessionObligation,
+        adopted: &ah_session_supervision::runner_adoption::AdoptableRunner,
+        own_boot: &str,
+    ) -> anyhow::Result<i64> {
+        let identity = obligation
+            .execution_identity
+            .as_ref()
+            .context("the obligation publishes no execution identity")?;
+        let birth = identity
+            .process_birth_identity
+            .as_deref()
+            .context("the obligation publishes no process birth identity")?;
+        let process_id = identity.process_id.context("the obligation publishes no process id")?;
+        // A state's wire name (`progressing`, `live`, ...).
+        fn wire<T: serde::Serialize>(value: &T) -> String {
+            serde_json::to_value(value)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_string))
+                .unwrap_or_default()
+        }
+        let event =
+            SessionEvent::SessionSupervision(ah_rest_api_contract::SessionSupervisionEvent {
+                // One incident per adopting daemon and epoch: a restart that
+                // adopts the same execution again is another incident.
+                incident_id: format!(
+                    "adoption:{}:{}:{}",
+                    obligation.session_id, adopted.execution_epoch, own_boot
+                )
+                .into_bytes(),
+                recovery_generation: obligation.recovery_attempt,
+                phase: b"execution_adopted".to_vec(),
+                subject: b"agent_execution".to_vec(),
+                // A daemon cannot emit while it is dead; its successor records
+                // the supervisor's restart it observed (§10.1).
+                cause: b"supervisor_restart".to_vec(),
+                evidence_kind: b"runner_manifest".to_vec(),
+                previous_epoch: adopted.execution_epoch,
+                current_epoch: adopted.execution_epoch,
+                desired_progress: wire(&obligation.desired_progress()).into_bytes(),
+                observed_execution: wire(&obligation.observed_execution()).into_bytes(),
+                presentation_key: b"session_supervision.execution_adopted".to_vec(),
+                severity: b"info".to_vec(),
+                timestamp: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            });
+        // The durable form every `session_events` row holds, which the
+        // history and the wait-state fold decode.
+        let (kind, payload) = ah_rest_api_contract::durable_session_event(&event)?;
+        Ok(store
+            .record_execution_adopted(&ah_local_db::ExecutionAdoption {
+                session_id: &obligation.session_id,
+                execution_epoch: adopted.execution_epoch,
+                process_id,
+                process_birth_identity: birth,
+                adopting_daemon_boot_id: own_boot,
+                event_kind: &kind,
+                event_payload: &payload,
+            })
+            .await?)
     }
 
     /// Hand a recorder's terminal frame to the controller's follower hub.

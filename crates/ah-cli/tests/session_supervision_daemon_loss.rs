@@ -15,16 +15,23 @@
 //! unit's main process; the user manager then stops the rest of the
 //! daemon's unit), and started again in the same namespace. The runner's
 //! control link reconnects by itself; the new daemon reads the obligation
-//! and the runner's manifest and validates the runner
-//! (`RecordingAggregator::admit_runner`). The runner's control link was
-//! handed the first daemon's task-executor socket, which goes with that
-//! daemon's process; it reaches the successor on the daemon's stable
-//! task-manager socket (`RecorderControlLink::spawn_supervised`).
-//! Adoption is observed three ways:
-//! a heartbeat of the runner is stored after the restart (the daemon stores
-//! no report of a runner it refused), the daemon logs `execution_adopted`
-//! for the session, and the obligation keeps its epoch and identity with no
-//! recovery attempt recorded and no second agent started.
+//! and the runner's manifest at the path the obligation records and
+//! validates the runner (`RecordingAggregator::admit_runner`). Agent Session
+//! Supervision §4, operator decision 2026-12-06, each requirement observed:
+//!
+//! 1. the obligation's `runner_manifest_id` is the manifest's path, keyed by
+//!    the session and not under a directory named after a daemon's process;
+//!    the restarted daemon adopts through it; and the manifest is still there
+//!    after its runner exits;
+//! 2. the first daemon stores the runner's heartbeat
+//!    (`latest_heartbeat_json`), and after the `SIGKILL` the runner reaches
+//!    the restarted daemon on the daemon's stable task-manager socket, which
+//!    stores its next heartbeat (it stores none of a runner it refused);
+//! 3. the obligation's `daemon_boot_id` changes and one `session_supervision`
+//!    event of phase `execution_adopted` is in the session's durable events.
+//!
+//! The obligation keeps its epoch and identity, no recovery attempt is
+//! recorded and no second agent is started.
 //!
 //! The world (`common/supervised_daemon_world.rs`) is the real daemon,
 //! launcher, runner and user manager. Stand-in, and why it is allowed: the
@@ -72,24 +79,6 @@ fn latest_heartbeat_at(world: &World, session: &str) -> String {
         .into_iter()
         .next()
         .unwrap_or_else(|| "NULL".into())
-}
-
-/// The runner manifest directory of the runner `pid`, as it resolves it
-/// (`ah_core::task_manager_wire::runner_manifests_dir`): `runners` in
-/// `AH_SOCKET_DIR`, else in `$XDG_RUNTIME_DIR/ah`, of its environment.
-fn runner_manifests_dir_of(pid: u32) -> std::path::PathBuf {
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).expect("the runner's environment");
-    let value = |name: &str| {
-        let prefix = format!("{name}=");
-        environ
-            .split(|byte| *byte == 0)
-            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-            .map(|value| std::path::PathBuf::from(String::from_utf8_lossy(value).into_owned()))
-    };
-    value("AH_SOCKET_DIR")
-        .or_else(|| value("XDG_RUNTIME_DIR").map(|dir| dir.join("ah")))
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp/ah"))
-        .join("runners")
 }
 
 /// What the runner and the daemon's namespace hold, for a failed
@@ -189,8 +178,27 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
         log.path().display()
     );
 
-    // The runner's manifest names the execution it serves (write-ahead).
-    let manifest_path = runner_manifests_dir_of(runner_pid).join(format!("{session}.json"));
+    // The runner's manifest names the execution it serves (write-ahead), at
+    // the path the obligation records (requirement 1).
+    let recorded_manifest = world
+        .ledger_texts(
+            "SELECT runner_manifest_id FROM session_obligations WHERE session_id = ?",
+            &session,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_default();
+    log.note(&format!("runner_manifest_id: {recorded_manifest}"));
+    let manifest_path = std::path::PathBuf::from(&recorded_manifest);
+    assert!(
+        manifest_path.is_absolute()
+            && manifest_path.file_name() == Some(std::ffi::OsStr::new(&format!("{session}.json")))
+            && !recorded_manifest.contains(&format!("-{}-", world_daemon_pid(&world)))
+            && !recorded_manifest.contains("/ah-rest-"),
+        "the obligation's runner_manifest_id {recorded_manifest:?} is not the session's stable \
+         manifest path; log: {}",
+        log.path().display()
+    );
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap_or_else(|error| {
             panic!(
@@ -215,17 +223,29 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
         "the manifest does not name the runner's execution; log: {}",
         log.path().display()
     );
+    // The address the runner reconnects to (requirement 2) is the daemon's
+    // stable socket, which no path of the daemon's process names.
+    let daemon_socket = manifest["daemon_socket"].as_str().unwrap_or_default();
+    assert!(
+        std::path::Path::new(daemon_socket).is_absolute()
+            && !daemon_socket.contains(&format!("-{}-", world_daemon_pid(&world)))
+            && !daemon_socket.contains("/ah-rest-"),
+        "the manifest's daemon_socket {daemon_socket:?} is not the daemon's stable socket; log: {}",
+        log.path().display()
+    );
 
-    // The obligation's liveness time as the first daemon left it (set when
-    // the launch went live; the first daemon's task executor socket, which
-    // the runner is handed, stores no report: issue
-    // `2026-12-05-a-daemon-launched-runners-reports-reach-a-socket-that-stores-none.org`).
-    world.wait("a liveness time to be stored", PATIENCE, &mut log, || {
-        latest_heartbeat_at(&world, &session) != "NULL"
-    });
+    // The first daemon stores the runner's heartbeat (requirement 2, §3.3).
+    world.wait(
+        "the first daemon to store a runner report",
+        PATIENCE,
+        &mut log,
+        || column(&world, "latest_heartbeat_json", &session) != "NULL",
+    );
+    let first_report = column(&world, "latest_heartbeat_json", &session);
     let first_beat = latest_heartbeat_at(&world, &session);
+    let first_boot = column(&world, "daemon_boot_id", &session);
     log.note(&format!(
-        "liveness time before the daemon's loss: {first_beat}"
+        "before the daemon's loss: report {first_report} at {first_beat}, daemon {first_boot}"
     ));
 
     // 2. SIGKILL the daemon: its unit's main process.
@@ -277,12 +297,19 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
     );
 
     // 3. The daemon starts again; the runner reconnects and is adopted.
+    // What the first daemon stored last, read once it is dead: only the
+    // restarted daemon can move it.
+    let beat_at_loss = latest_heartbeat_at(&world, &session);
+    log.note(&format!(
+        "liveness time at the daemon's loss: {beat_at_loss}"
+    ));
     world.start_daemon(&mut log);
-    let runners_dir = runner_manifests_dir_of(runner_pid);
     let deadline = std::time::Instant::now() + ADOPTION_PATIENCE;
-    while latest_heartbeat_at(&world, &session) == first_beat {
+    while latest_heartbeat_at(&world, &session) == beat_at_loss {
         if std::time::Instant::now() >= deadline {
-            note_reconnect_diagnostics(&world, &runners_dir, &session, &mut log);
+            if let Some(dir) = manifest_path.parent() {
+                note_reconnect_diagnostics(&world, dir, &session, &mut log);
+            }
             world.note_diagnostics(&mut log);
             panic!(
                 "timed out waiting for a heartbeat stored by the restarted daemon; log: {}",
@@ -291,21 +318,31 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    let daemon_log =
-        std::fs::read_to_string(world.world.ah_home().join("daemon.log")).unwrap_or_default();
-    let adoption_lines: Vec<&str> = daemon_log
-        .lines()
-        .filter(|line| line.contains(&session) && line.contains("adopted"))
-        .collect();
-    log.note(&format!("adoption log lines: {adoption_lines:#?}"));
+    // The adoption record (requirement 3): the new daemon's boot id and one
+    // `execution_adopted` event, in the ledger.
+    let new_boot = column(&world, "daemon_boot_id", &session);
+    let events = world.ledger_texts(
+        "SELECT payload FROM session_events WHERE session_id = ? AND kind = 'session_supervision'",
+        &session,
+    );
+    log.note(&format!(
+        "daemon_boot_id {first_boot} -> {new_boot}; events {events:#?}"
+    ));
     assert!(
-        adoption_lines.iter().any(|line| line.contains("execution_adopted")),
-        "the restarted daemon did not log the adoption of {session}; log: {}",
+        new_boot != first_boot && new_boot.starts_with("daemon-boot:"),
+        "the obligation's daemon_boot_id did not move to the adopting daemon; log: {}",
         log.path().display()
     );
+    let adopted: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|payload| serde_json::from_str(payload).ok())
+        .filter(|event: &serde_json::Value| event["phase"] == "execution_adopted")
+        .collect();
     assert!(
-        !adoption_lines.iter().any(|line| line.contains("execution_not_adopted")),
-        "the restarted daemon refused the runner; log: {}",
+        adopted.len() == 1
+            && adopted[0]["type"] == "session_supervision"
+            && adopted[0]["currentEpoch"].as_i64() == Some(before.execution_epoch),
+        "not one execution_adopted event of the epoch: {events:?}; log: {}",
         log.path().display()
     );
 
@@ -353,9 +390,33 @@ fn test_session_supervision_daemon_loss_runner_reconnects() {
         log.path().display()
     );
 
-    // The agent ends; its runner and the runner's unit go with it.
+    // The agent ends; its runner and the runner's unit go with it, and the
+    // manifest stays for rehydration to consume (requirement 1).
     std::fs::write(&world.stop, b"").expect("write the stop file");
     world.wait("the runner unit to end", PATIENCE, &mut log, || {
         !unit_active(&unit)
     });
+    assert!(
+        manifest_path.exists(),
+        "the manifest {} went with its runner; log: {}",
+        manifest_path.display(),
+        log.path().display()
+    );
+}
+
+/// The first column `column` of the session's obligation, as text.
+fn column(world: &World, column: &str, session: &str) -> String {
+    world
+        .ledger_texts(
+            &format!("SELECT {column} FROM session_obligations WHERE session_id = ?"),
+            session,
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "NULL".into())
+}
+
+/// The PID of the world's daemon now, or 0.
+fn world_daemon_pid(world: &World) -> u32 {
+    unit_main_pid(&world.daemon_unit).unwrap_or_default()
 }

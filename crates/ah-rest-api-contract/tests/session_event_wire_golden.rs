@@ -794,6 +794,24 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 ts: 1028,
             }),
         ),
+        (
+            "SessionSupervision",
+            SessionEvent::SessionSupervision(SessionSupervisionEvent {
+                incident_id: b"incident_id".to_vec(),
+                recovery_generation: 1029,
+                phase: b"phase".to_vec(),
+                subject: b"subject".to_vec(),
+                cause: b"cause".to_vec(),
+                evidence_kind: b"evidence_kind".to_vec(),
+                previous_epoch: 1030,
+                current_epoch: 1031,
+                desired_progress: b"desired_progress".to_vec(),
+                observed_execution: b"observed_execution".to_vec(),
+                presentation_key: b"presentation_key".to_vec(),
+                severity: b"severity".to_vec(),
+                timestamp: 1032,
+            }),
+        ),
     ]
 }
 

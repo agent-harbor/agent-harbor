@@ -5899,6 +5899,11 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         "command": args.command,
         "args": ah_local_db::redact_launch_arguments(&args.args),
         "task_manager_socket": args.task_manager_socket,
+        // The daemon's stable task-manager socket, the address the control
+        // link reconnects to once `task_manager_socket` no longer answers
+        // (Agent Session Supervision §4, operator decision 2026-12-06,
+        // requirement 2); absent when the launch passed none.
+        "daemon_socket": args.supervision.daemon_socket,
         "session_socket": args.session_socket,
         // The runner's generation, and whether it is still writing: a
         // replacement starts only once this one's manifest says `final`

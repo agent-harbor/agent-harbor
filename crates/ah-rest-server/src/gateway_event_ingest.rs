@@ -449,6 +449,7 @@ pub fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "session_account_handoff",
         SessionEvent::CommandHandedToPerson(_) => "command_handed_to_person",
         SessionEvent::CommandReturned(_) => "command_returned",
+        SessionEvent::SessionSupervision(_) => "session_supervision",
     }
 }
 

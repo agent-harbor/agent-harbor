@@ -645,6 +645,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionAccountHandoff(_) => "SessionAccountHandoff",
         SessionEvent::CommandHandedToPerson(_) => "CommandHandedToPerson",
         SessionEvent::CommandReturned(_) => "CommandReturned",
+        SessionEvent::SessionSupervision(_) => "SessionSupervision",
     }
 }
 

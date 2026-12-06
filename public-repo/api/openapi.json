@@ -28227,6 +28227,29 @@
               }
             ],
             "description": "A command handed to a person is no longer with the person: handed\nback, exited, or killed. It closes the item the preceding\n`CommandHandedToPerson` of the same command opened. Appended after\n`CommandHandedToPerson` so every earlier SSZ union index is unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionSupervisionEvent",
+                "description": "A durable supervision record: an observed interruption or a\nreconciliation transition of the session's execution, committed by\nthe session store before it is published. Appended last so every\nearlier SSZ union index is unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_supervision"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "A durable supervision record: an observed interruption or a\nreconciliation transition of the session's execution, committed by\nthe session store before it is published. Appended last so every\nearlier SSZ union index is unchanged."
           }
         ]
       },
@@ -31768,6 +31791,87 @@
           },
           "summary": {
             "type": "string"
+          }
+        }
+      },
+      "SessionSupervisionEvent": {
+        "type": "object",
+        "description": "See [`SessionEvent::SessionSupervision`]. Wire form\n`{\"type\":\"session_supervision\",\"incidentId\":…,\"recoveryGeneration\":…,\n\"phase\":…,\"subject\":…,\"cause\":…,\"evidenceKind\":…,\"previousEpoch\":…,\n\"currentEpoch\":…,\"desiredProgress\":…,\"observedExecution\":…,\n\"presentationKey\":…,\"severity\":…,\"timestamp\":…}`. It carries no process\nid, command, prompt, kernel log, credential or evidence path.",
+        "required": [
+          "incidentId",
+          "recoveryGeneration",
+          "phase",
+          "subject",
+          "cause",
+          "evidenceKind",
+          "previousEpoch",
+          "currentEpoch",
+          "desiredProgress",
+          "observedExecution",
+          "presentationKey",
+          "severity",
+          "timestamp"
+        ],
+        "properties": {
+          "cause": {
+            "type": "string",
+            "description": "The classified cause; a conservative one when the evidence does not\nestablish it."
+          },
+          "currentEpoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The execution epoch after it.",
+            "minimum": 0
+          },
+          "desiredProgress": {
+            "type": "string",
+            "description": "The obligation's desired progress after the record."
+          },
+          "evidenceKind": {
+            "type": "string",
+            "description": "The redacted kind of the evidence the cause rests on."
+          },
+          "incidentId": {
+            "type": "string",
+            "description": "The stable id of the incident the record belongs to."
+          },
+          "observedExecution": {
+            "type": "string",
+            "description": "The obligation's observed execution after the record."
+          },
+          "phase": {
+            "type": "string",
+            "description": "The phase: `interruption_observed`,\n`recovery_scheduled`, `recovery_started`, `recovery_retry_scheduled`,\n`recovery_blocked`, `execution_adopted`, `execution_resumed` or\n`incident_closed`."
+          },
+          "presentationKey": {
+            "type": "string",
+            "description": "The stable key a client renders the record by."
+          },
+          "previousEpoch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The execution epoch before the record.",
+            "minimum": 0
+          },
+          "recoveryGeneration": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The obligation's recovery generation when the record was made.",
+            "minimum": 0
+          },
+          "severity": {
+            "type": "string",
+            "description": "`info`, `warning` or `error`."
+          },
+          "subject": {
+            "type": "string",
+            "description": "What the record is about: `agent_execution`, `runner`, `supervisor`,\n`host`, `executor`, `provider` or `network_link`."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the record was made, Unix milliseconds.",
+            "minimum": 0
           }
         }
       },

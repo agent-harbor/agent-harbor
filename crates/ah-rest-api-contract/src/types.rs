@@ -8551,6 +8551,13 @@ pub enum SessionEvent {
     /// `CommandHandedToPerson` of the same command opened. Appended after
     /// `CommandHandedToPerson` so every earlier SSZ union index is unchanged.
     CommandReturned(SessionCommandReturnedEvent),
+    // Agent Session Supervision §10.1. The doc comment below is published
+    // in `public-repo/api/openapi.json`, so it names no private spec.
+    /// A durable supervision record: an observed interruption or a
+    /// reconciliation transition of the session's execution, committed by
+    /// the session store before it is published. Appended last so every
+    /// earlier SSZ union index is unchanged.
+    SessionSupervision(SessionSupervisionEvent),
 }
 
 /// The command a [`SessionEvent::CommandHandedToPerson`] hands over: the
@@ -8669,6 +8676,106 @@ pub enum CommandReturnOutcome {
     HandedBack,
     /// Agent Harbor terminated it (`kill`, removal, session end).
     Killed,
+}
+
+/// See [`SessionEvent::SessionSupervision`]. Wire form
+/// `{"type":"session_supervision","incidentId":…,"recoveryGeneration":…,
+/// "phase":…,"subject":…,"cause":…,"evidenceKind":…,"previousEpoch":…,
+/// "currentEpoch":…,"desiredProgress":…,"observedExecution":…,
+/// "presentationKey":…,"severity":…,"timestamp":…}`. It carries no process
+/// id, command, prompt, kernel log, credential or evidence path.
+// The fields are Agent Session Supervision §10.1's; the doc comments are
+// published in `public-repo/api/openapi.json`, so they name no private spec.
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSupervisionEvent {
+    /// The stable id of the incident the record belongs to.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub incident_id: Vec<u8>,
+    /// The obligation's recovery generation when the record was made.
+    pub recovery_generation: u64,
+    /// The phase: `interruption_observed`,
+    /// `recovery_scheduled`, `recovery_started`, `recovery_retry_scheduled`,
+    /// `recovery_blocked`, `execution_adopted`, `execution_resumed` or
+    /// `incident_closed`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub phase: Vec<u8>,
+    /// What the record is about: `agent_execution`, `runner`, `supervisor`,
+    /// `host`, `executor`, `provider` or `network_link`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub subject: Vec<u8>,
+    /// The classified cause; a conservative one when the evidence does not
+    /// establish it.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub cause: Vec<u8>,
+    /// The redacted kind of the evidence the cause rests on.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub evidence_kind: Vec<u8>,
+    /// The execution epoch before the record.
+    pub previous_epoch: u64,
+    /// The execution epoch after it.
+    pub current_epoch: u64,
+    /// The obligation's desired progress after the record.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub desired_progress: Vec<u8>,
+    /// The obligation's observed execution after the record.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub observed_execution: Vec<u8>,
+    /// The stable key a client renders the record by.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub presentation_key: Vec<u8>,
+    /// `info`, `warning` or `error`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub severity: Vec<u8>,
+    /// When the record was made, Unix milliseconds.
+    pub timestamp: u64,
 }
 
 /// See [`SessionEvent::CommandReturned`]. Wire form
@@ -9078,6 +9185,8 @@ impl SessionEvent {
             // Unix milliseconds, like the other session-lifecycle events.
             SessionEvent::CommandHandedToPerson(event) => event.ts,
             SessionEvent::CommandReturned(event) => event.ts,
+            // Unix milliseconds, like the other session-lifecycle events.
+            SessionEvent::SessionSupervision(event) => event.timestamp,
         }
     }
 

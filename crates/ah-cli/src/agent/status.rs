@@ -771,6 +771,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.command.reason)
                 );
             }
+            // A supervision record (Agent Session Supervision §10.1); its
+            // timestamp is in milliseconds, as `format_timestamp` reads it.
+            SessionEvent::SessionSupervision(e) => {
+                println!(
+                    "[{}] SUPERVISION {} {}",
+                    format_timestamp(e.timestamp),
+                    String::from_utf8_lossy(&e.phase),
+                    String::from_utf8_lossy(&e.subject)
+                );
+            }
             SessionEvent::CommandReturned(e) => {
                 let outcome = match e.outcome {
                     ah_rest_api_contract::CommandReturnOutcome::Exited => "exited",
