@@ -114,6 +114,9 @@ impl Resolved {
                 ),
                 origin: match (&layer.origin, &layer.fragment) {
                     (Some(path), _) => Some(path.display().to_string()),
+                    // The built-in defaults layer is labelled, never a
+                    // database fragment.
+                    (None, Some(label)) if layer.scope == Scope::BuiltIn => Some(label.clone()),
                     (None, Some(fragment)) => Some(format!("database fragment {fragment}")),
                     (None, None) => None,
                 },
