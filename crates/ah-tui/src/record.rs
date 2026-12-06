@@ -65,6 +65,7 @@ use ah_recorder::{
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
 use ah_scenario_format::agent_question::question_agent_from_software;
+use ah_server::producer_account_handoff::{PendingHandoff, ProducerAccountHandoff};
 use anyhow::{Context, Result};
 
 /// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
@@ -5731,15 +5732,21 @@ impl PassthroughSessionEventForwarder {
             }
             let session_id = session_id.to_owned();
             let emitted = Arc::clone(&emitted);
+            let mut account_handoff = ProducerAccountHandoff::from_environment(&session_id);
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
-                    send_daemon_session_event_best_effort(
-                        &mut client,
-                        event,
-                        &emitted,
-                        "queued passthrough event",
-                    )
-                    .await;
+                    let pending = account_handoff.refresh(&event).await;
+                    for (event, handoff) in PendingHandoff::in_order(pending, event) {
+                        let what = match handoff {
+                            Some(_) => "account handoff",
+                            None => "queued passthrough event",
+                        };
+                        send_daemon_session_event_best_effort(&mut client, event, &emitted, what)
+                            .await;
+                        if let Some(handoff) = handoff {
+                            account_handoff.numbered(handoff);
+                        }
+                    }
                 }
                 if let Err(error) = client.close().await {
                     warn!(
@@ -6257,6 +6264,10 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
 /// number the stream has spent, including those of events still queued behind
 /// one that is stalled on a slow daemon (`specs/Live-Upgrades.md` § Stop and
 /// resume, step 5).
+///
+/// [`Self::send`] never waits for the daemon; at an account-handoff refresh
+/// point (never a terminal byte) it waits at most `ROW_READ_TIMEOUT` for one
+/// read of the session's row ([`ah_server::producer_account_handoff`]).
 struct DaemonEventForwarder {
     tx: tokio::sync::mpsc::Sender<(u64, SessionEvent)>,
     worker: tokio::task::JoinHandle<()>,
@@ -6270,6 +6281,9 @@ struct DaemonEventForwarder {
     /// first.
     accepted: Arc<std::sync::atomic::AtomicU64>,
     settled: Arc<std::sync::atomic::AtomicU64>,
+    /// The session's account handoff, numbered into this stream (boxed: the
+    /// forwarder travels by value).
+    account_handoff: Box<ProducerAccountHandoff>,
 }
 
 impl DaemonEventForwarder {
@@ -6281,6 +6295,9 @@ impl DaemonEventForwarder {
         if let Some(last_emitted) = continue_from {
             client.continue_from(last_emitted);
         }
+        let account_handoff = Box::new(ProducerAccountHandoff::from_environment(
+            client.session_id(),
+        ));
         let emitted = Arc::new(std::sync::atomic::AtomicU64::new(
             client.last_assigned_seq(),
         ));
@@ -6314,6 +6331,7 @@ impl DaemonEventForwarder {
             emitted,
             accepted,
             settled,
+            account_handoff,
         }
     }
 
@@ -6336,7 +6354,22 @@ impl DaemonEventForwarder {
         Arc::clone(&self.emitted)
     }
 
+    /// Number `event` and queue it, with the account handoff when it changed.
     fn send(&mut self, event: SessionEvent) {
+        let pending = self.account_handoff.refresh_blocking(&event);
+        for (event, handoff) in PendingHandoff::in_order(pending, event) {
+            // A handoff dropped for backpressure is not counted as written.
+            if self.queue(event) {
+                if let Some(handoff) = handoff {
+                    self.account_handoff.numbered(handoff);
+                }
+            }
+        }
+    }
+
+    /// Number `event` and queue it for the worker; `false` when the queue was
+    /// full and it was dropped (its number stays spent).
+    fn queue(&mut self, event: SessionEvent) -> bool {
         let seq = self.emitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         if self.tx.try_send((seq, event)).is_err() {
             self.dropped += 1;
@@ -6346,8 +6379,10 @@ impl DaemonEventForwarder {
                     "Daemon live projection backpressure; events remain in AHR"
                 );
             }
+            false
         } else {
             self.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 
@@ -20655,6 +20690,7 @@ mod daemon_session_client_migration_tests {
             emitted: Default::default(),
             accepted: Default::default(),
             settled: Default::default(),
+            account_handoff: Box::new(super::ProducerAccountHandoff::disabled("backpressure")),
         };
         for _ in 0..100 {
             client.send(SessionEvent::status(SessionStatus::Running, 1));
@@ -20663,6 +20699,11 @@ mod daemon_session_client_migration_tests {
         assert_eq!(client.dropped, 99, "{}", log.display());
         client.close().await.unwrap();
     }
+
+    // The full recorder's projection numbers the session's account handoff
+    // (FM2 Spec Changes records 20 and 22); its test lives in a file of its
+    // own to keep this one under the repository's large-file limit.
+    mod account_handoff;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
