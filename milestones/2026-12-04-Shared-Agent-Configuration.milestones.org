@@ -711,7 +711,8 @@ capture or the agent's recorded session, never only on the written file).
   follow-up: § Context exclusion: Amp rules match absolute paths, so anchored patterns become =<workspace>/<pattern>=; § Delivery of session settings: Amp's settings are a session file named by =--settings-file= over the agent home's own file; Copilot, Grok, Qwen and Cursor CLI settings are not delivered even under an isolated managed home, with the reason; ACP stdio launches take only the facet's recorded ACP flags (Grok: =--reasoning-effort=); Grok headless launches drop =--no-memory= when the launch sets =GROK_MEMORY=.
   commits: ccc7b04566db, 3de78a76c179
   superseded: its Grok headless memory part (the =GROK_MEMORY= exception paragraph of § Delivery of session settings) is superseded by the launch-mode entry below, which removes it; that part is not approved.
-  approval: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
 - spec: specs/3rd-Party-Agents/Grok-Build.md
   sections: the launch options table
   summary: adds the adapter's headless =--no-memory= default and its exception when the launch sets =GROK_MEMORY=.
@@ -725,13 +726,15 @@ capture or the agent's recorded session, never only on the written file).
   summary: the session-settings records and their =SessionForm= native form, the per-agent key template =agents.<agent>.model=, and =MODEL_EFFORT_LEVELS=.
   why: SAC-AREQ5 puts support and the native form in the facet; the records exist now.
   commits: ccc7b04566db, 3de78a76c179
-  approval: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation; Key Integration Tests
   summary: lists the SAC-M7 modules and tests. SAC-AREQ1..5 untouched.
   why: implementation status.
   commits: ccc7b04566db, 3de78a76c179
-  approval: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
+  approval-scope: _Approved 2026-12-06 by ZK (SAC-M7 spec changes, except Grok headless memory)._
 - spec: specs/Shared-Agent-Configuration/Session-Settings.md; specs/3rd-Party-Agents/Grok-Build.md
   sections: Session-Settings.md § Delivery of session settings; Grok-Build.md, the launch options table
   summary: Session-Settings.md states the rule once, at the top of § Delivery of session settings: the launch mode never changes a setting's value; each key alone decides its value in every launch mode (=auto-memory= the memory, =subagent-delegation= the subagents, =telemetry= the telemetry), an unset key leaves the agent's own default, and a launch mode can only limit which form a value takes (ACP). The Grok headless memory exception paragraph is removed. Grok-Build.md: =--no-subagents= is passed only for =subagent-delegation = false= (SAC-M11); memory is =GROK_MEMORY=0= / =1= from =auto-memory = false= / =true= and nothing when unset, and =--no-memory= is never passed; neither flag is a headless default. (Review, 2026-12-06: the first wording said =--no-memory= is passed for =auto-memory = false= in both specs, which the code never does; corrected to the delivered =GROK_MEMORY=.)
