@@ -19,7 +19,10 @@ against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (abo
 **649 ms across eight filesystem operations.** A `git worktree` of the same
 repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So on a copy-on-write provider, do not ration concurrency for the disk's sake.
+So on a copy-on-write provider, do not ration concurrency for the sake of the
+branches. What each session then writes is its own and adds up: thirty branches that
+each build a 4 GiB target need 120 GiB, so budget disk for the work's output, not
+for the snapshots.
 `ah branch create` reports the provider it chose and the working copy it gave you
 (`provider` and `working_copy` under `--json`); a provider without copy-on-write,
 such as Git, gives a `worktree` even when you asked for `cow-overlay`, and then
