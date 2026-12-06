@@ -49,8 +49,7 @@ Scenario: Concurrent Read-Write
 Scenario: Concurrent In-Place Writes
   Given: Processes A and B writing distinct patterns to overlapping ranges of file F
   Given: Process C reading F in a loop
-  Then: Every byte C reads was written by a write that had begun before the read completed
-        (or is the initial content)
+  Then: Every byte C reads passes the byte rule of § Operation History
   And: After A and B complete, F equals the result of applying their writes in an
        order the history admits
 
@@ -255,8 +254,12 @@ sequential contract. Operations whose intervals overlap may take effect in eithe
 
 The atomic units are single calls: `rename`, `link`, `symlink`, `unlink`, `mkdir`,
 `rmdir`, `truncate`, `chmod`, and `open` with `O_CREAT | O_EXCL`. A `write` is not
-assumed atomic with respect to a concurrent `read` of the same range; the in-place write
-scenario checks only where each byte read came from. Whole-file atomicity is checked
+assumed atomic with respect to a concurrent `read` of the same range. A `read` whose
+interval overlaps a `write` to a byte it reads takes no place in the order; each of its
+bytes is checked alone. The byte must come from a write `w` that began before the read
+completed (the initial content counts as a write completed before the run), and no other
+write to that byte may have begun after `w` completed and completed before the read
+began. Every other operation is placed in the order. Whole-file atomicity is checked
 only for files published by rename. Two probes are two observations: the checker never
 combines separate calls (a `stat` of the source and a `stat` of the destination) into one
 assertion about a single instant.
