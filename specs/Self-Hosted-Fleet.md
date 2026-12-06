@@ -1383,7 +1383,7 @@ As implemented (M14): launching on the fleet.
   (the Manager's `ah claude --label ah.conversation=<id>`,
   `specs/Manager-Agent.md` FM-AREQ52). _Approved 2026-12-05 by ZK (FM25 S5:
   pin only the executor's recorded launch)._ The rule identifying that launch
-  (`--no-record` with the two variables) is approval pending.
+  (`--no-record` with the two variables) is approved too (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 - **The executor summary** of any server with BYO executors enabled counts its
   live enrolled executors (gateway leases), by the OS their `os.*` feature
   advertises, as the inventory lists them.

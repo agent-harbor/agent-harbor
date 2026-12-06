@@ -67,7 +67,9 @@ impl AgentStartArgs {
         self.sandbox_settings.rw_paths.iter().map(PathBuf::from).collect()
     }
 
-    /// The spec's copy-on-write overlay paths.
+    /// The spec's copy-on-write overlay paths (only the Linux sandbox mounts
+    /// overlays).
+    #[cfg(target_os = "linux")]
     pub(crate) fn sandbox_overlay_paths(&self) -> Vec<PathBuf> {
         self.sandbox_settings.overlay_paths.iter().map(PathBuf::from).collect()
     }

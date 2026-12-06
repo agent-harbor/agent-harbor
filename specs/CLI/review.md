@@ -402,7 +402,11 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   1. Every conflicting file is checked for leftover conflict markers. A file that
      still holds them refuses the resolution; nothing is staged.
   2. Exactly the conflicting paths are staged, and git is asked again whether any
-     unmerged path remains.
+     unmerged path remains. The resolution may change only the conflicting
+     paths: a modified, deleted or untracked file anywhere else in the
+     coordinator worktree, or a difference outside those paths between a merge
+     the resolver committed itself and the conflicted merge, refuses it. The
+     tree step 3 verifies is therefore the tree step 4 commits.
   3. The verification command runs in the coordinator worktree (see
      `--resolution-check`). A non-zero exit refuses the resolution.
   4. Only then is the merge committed, with Agent Harbor's own author and
@@ -415,8 +419,8 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
   A refusal at any step rewinds the coordinator branch to the conflicted merge
   and produces `rigid`'s outcome: preserved reviewer branches, the manual
   resolution instruction, and a non-zero exit. An agent that commits the merge
-  itself despite the prompt is not refused; its commit is amended to carry
-  Agent Harbor's identity and message.
+  itself despite the prompt is not refused for that; its commit passes the same
+  steps and is amended to carry Agent Harbor's identity and message.
 
   The resolver's rendered prompt is written to
   `<run-dir>/conflict-resolution.prompt.md` so a reader can audit what the agent

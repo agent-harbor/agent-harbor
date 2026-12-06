@@ -19,7 +19,17 @@ against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (abo
 **649 ms across eight filesystem operations.** A `git worktree` of the same
 repository is a full checkout: hundreds of megabytes and seconds, every time.
 
-So do not ration concurrency. Where you would run one subagent and serialize:
+So on a copy-on-write provider, do not ration concurrency for the sake of the
+branches. What each session then writes is its own and adds up: thirty branches that
+each build a 4 GiB target need 120 GiB, so budget disk for the work's output, not
+for the snapshots.
+`ah branch create` reports the provider it chose and the working copy it gave you
+(`provider` and `working_copy` under `--json`); a provider without copy-on-write,
+such as Git, gives a `worktree` even when you asked for `cow-overlay`, and then
+every branch costs a full checkout. Inference does not get cheaper either way:
+sessions on accounts that share one subscription share its rate limit
+([Liveness and Failure Modes](Liveness-And-Failure-Modes.md#distinguish-the-failure-modes)).
+Within those limits, where you would run one subagent and serialize:
 
 - **Try competing approaches at once** — two implementations of one change in two
   branches, compared when both finish.
@@ -28,7 +38,9 @@ So do not ration concurrency. Where you would run one subagent and serialize:
 - **Keep an experiment away from work you care about** — do anything that might
   ruin a workspace in a branch that is cheap to discard.
 
-The agent inside a branch cannot damage the live checkout. `--working-copy` picks
+What the agent writes through its branch never reaches the live checkout, and the
+default sandbox keeps it from reaching that checkout any other way; `--no-sandbox`
+gives up the second half. `--working-copy` picks
 the isolation: `cow-overlay` for the costs above where the provider supports it,
 `worktree` as the portable fallback. `--json` returns the id as `branch_id`.
 
@@ -93,18 +105,12 @@ defect.
 Prefer `ah session new`: it leaves the agent choice with configuration instead of
 hard-coding your preference into a script.
 
-Direct launchers used to carry three defects, now fixed:
+A direct launcher's session is a daemon session like any other:
 
-- `ah <agent> --detach` without `--non-interactive` or `--no-viewer` used to die
-  setting up a terminal. A launch with no terminal now records headless
-  (issue `2026-10-12-a-detached-launch-without-no-viewer-dies-setting-up-a-terminal-it-cannot-have`,
-  fixed in `e13746a5d0`).
-- An interactive CLI-launched session could not be prompted, attached or viewed.
-  These now reach it through the per-user daemon
-  (issue `2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`,
-  fixed in `1b11fd05ba`).
-- Its logs and terminal stream (`ah session logs`, `view`, the terminal SSE) were
-  empty. The recorder now streams them to the daemon
+- `ah <agent> --detach` with no terminal for a viewer records headless.
+- Prompt, attach and view reach an interactive direct-launched session through the
+  per-user daemon.
+- Its logs and terminal stream come from the daemon
   ([Observing Runs § Logs](Observing-Runs.md#logs)).
 
 ## Driving a session
@@ -112,17 +118,17 @@ Direct launchers used to carry three defects, now fixed:
 `ah session prompt` is a conversation: small steps, and look at the result before
 the next one.
 
-| Want                  | Command                                                                                                                       |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Say something         | `ah session prompt <id> "…"`                                                                                                  |
-| Current state         | `ah session show <id>`                                                                                                        |
-| What it did, in prose | `ah session report <id>`                                                                                                      |
-| Ordered events        | `ah session timeline <id>`                                                                                                    |
-| Raw output            | `ah session logs <id> --tail 50` (empty for CLI-launched sessions today; see [Observing Runs § Logs](Observing-Runs.md#logs)) |
-| What it changed       | `ah session diff <id>`                                                                                                        |
-| What it spawned       | `ah session children <id>`                                                                                                    |
-| Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                                                                 |
-| Interrupt it          | `ah session stop <id>`                                                                                                        |
+| Want                  | Command                                                                            |
+| --------------------- | ---------------------------------------------------------------------------------- |
+| Say something         | `ah session prompt <id> "…"`                                                       |
+| Current state         | `ah session show <id>`                                                             |
+| What it did, in prose | `ah session report <id>`                                                           |
+| Ordered events        | `ah session timeline <id>`                                                         |
+| Raw output            | `ah session logs <id> --tail 50` ([Observing Runs § Logs](Observing-Runs.md#logs)) |
+| What it changed       | `ah session diff <id>`                                                             |
+| What it spawned       | `ah session children <id>`                                                         |
+| Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                      |
+| Stop it (resumable)   | `ah session stop <id>`; `ah session resume <id>` continues it                      |
 
 `<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
 `<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the

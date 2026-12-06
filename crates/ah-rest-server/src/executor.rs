@@ -5260,6 +5260,24 @@ impl TaskExecutor {
         .await
     }
 
+    /// Hand a person's decision on a request `session_id`'s launcher parked
+    /// to the session's recorder, over its attested control connection only:
+    /// never the follower session socket, which followers reach and a
+    /// passthrough recorder ignores the frame on.
+    pub async fn deliver_gate_decision(
+        &self,
+        session_id: &str,
+        decision: ah_core::task_manager_wire::GateDecisionPayload,
+    ) -> anyhow::Result<()> {
+        let sender = self.recorder_senders.lock().await.get(session_id).cloned();
+        let Some(sender) = sender else {
+            anyhow::bail!("no recorder control connection for session {session_id}");
+        };
+        sender.send(TaskManagerMessage::GateDecision(decision)).map_err(|_| {
+            anyhow::anyhow!("the recorder control connection for session {session_id} closed")
+        })
+    }
+
     /// Hand one terminal control frame (`InjectInput`, `PtyResize` or an
     /// answer for a parked question) to the recorder that owns `session_id`'s
     /// PTY.
@@ -11142,6 +11160,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::EventsAcknowledged(_) => "EventsAcknowledged",
         TaskManagerMessage::InterruptTurn(_) => "InterruptTurn",
         TaskManagerMessage::RegisterTurnControl(_) => "RegisterTurnControl",
+        TaskManagerMessage::GateDecision(_) => "GateDecision",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -12198,7 +12217,8 @@ async fn handle_recorder_connection(
                 | TaskManagerMessage::NativeFilesChanged(_)
                 | TaskManagerMessage::EventsAcknowledged(_)
                 | TaskManagerMessage::InterruptTurn(_)
-                | TaskManagerMessage::RegisterTurnControl(_),
+                | TaskManagerMessage::RegisterTurnControl(_)
+                | TaskManagerMessage::GateDecision(_),
             ) => {
                 // Acknowledgements of session-socket commands travel between a
                 // recorder and its followers only.

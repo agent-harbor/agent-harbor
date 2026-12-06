@@ -546,14 +546,17 @@ credential is transmitted — approval alone authorizes the daemon run.
   - `POST /api/v1/sessions/{id}/sudo-approvals/{rid}/decision` — resolves a
     pending approval; the body carries a `SudoDecision`
     (`{"action":"allow"}` / `{"action":"deny"}` /
-    `{"action":"allow-persist","scope":"session|user"}` / `deny-persist`) plus an
+    `{"action":"allow-persist","scope":"session|user|project|organization"}` / `deny-persist`) plus an
     OPTIONAL transient `credential` for the fallback backend. The credential is
     moved out-of-band straight into the broker outcome and is never persisted,
     logged, or audited. With a privileged root daemon, no credential is sent —
     approval alone authorizes the daemon run.
     Both endpoints are tenant-scoped (the caller must own the session). When no
-    broker is armed for the session, the list endpoint returns an empty list and
-    the decision endpoint returns `404`.
+    broker is armed for the session, the list endpoint returns an empty list.
+    The decision endpoint returns `404` for a request that is not parked
+    (unknown, already decided, or its session's execution ended), `503` when
+    the session's recorder cannot be reached, and `200` once the decision is
+    handed on toward the broker.
 - All new fields are optional and default to "sudo disabled", preserving
   current behavior (no `[sudo]` config ⇒ no env/PATH/prompt change and no
   approval endpoints active for the session).
@@ -582,12 +585,53 @@ requests take the same path
   runs an approved command inside the session's file-system branch.
 - **A parked request is a session event.** When the policy engine escalates a
   request (dynamic enabled), the broker parks it on its `PendingRegistry` and
-  reports it to the session's recorder over a channel only the launcher and
-  the recorder hold. That channel is never `AH_SUDO_SOCKET`, which the agent
+  then reports it to the session's recorder over a channel only the launcher
+  and the recorder hold. That channel is never `AH_SUDO_SOCKET`, which the agent
   reaches: the agent is the party asking for privilege and cannot answer its
-  own request. The recorder appends an `approval_required` event to the
-  session's timeline: `category` `sudo`, `request` the broker's request id
-  (`sudo:<id>`), `summary` the command in one line. It travels as every
+  own request.
+- **The launcher's channel.** The gate link: a private socket (abstract on
+  Linux, in an owner-only directory elsewhere) that the recorder serves
+  once, and whose address it hands only its PTY child, and only when that
+  child is a launcher of the same build (this `ah`, named by its absolute
+  path, run as `agent start` or as a direct launcher such as `ah claude`,
+  or a direct launcher recording its own re-run unwrapped), in
+  `AH_GATE_LINK_SOCKET`. The launcher's `main` connects first thing, while
+  it is the only thread and has started nothing, and removes the variable,
+  so nothing it starts (the agent, its tools, a nested launch) inherits the
+  address or the connection, whose descriptor is close-on-exec. The address
+  is not secret from this user's other processes (Linux lists abstract
+  socket names), so the recorder admits only the launcher: a peer the kernel
+  names at the launcher's place under the PTY child (the child itself for
+  the passthrough recorder, the command supervisor's child for the full
+  one). It looks at no connection before the child is spawned (they wait in
+  order), refuses every other one, keeps waiting, and admits the launcher
+  with one byte, then closes the socket, so a later connection finds nothing
+  to connect to. A launch handed a link it is not admitted to does not start
+  its agent. The launcher writes each report as a frame and never waits for
+  an answer; a write that fails or times out closes the link, and later
+  requests reach only that host's surfaces. The recorder's IPC socket
+  (`AH_RECORDER_IPC_SOCKET`), which the agent reaches, refuses every gate
+  report. After a runner handover the successor serves the fresh launcher
+  it starts a link of its own; a limit rollover's re-made launch is handed
+  On Windows no recorder serves a link. A person's decision travels the
+  other way on the same connection: the recorder writes it to the launcher
+  (the request id, the decision and its scope, and the fallback backend's
+  transient credential when there is one), and the launcher resolves the
+  parked request on its broker. The recorder takes a decision only from its
+  attested control link to the daemon (never its session socket, which
+  followers reach), refuses (denies) one it cannot read for certain, and
+  waits at most 5 s to write it; a decision that cannot reach the launcher
+  is dropped and logged, and the request waits on, or expires.
+- **What the recorder appends.** For a park, an `approval_required` event:
+  `category` `sudo` (or `egress`), `request` the broker's request id
+  (`sudo:<id>`, `egress:<id>`), `summary` the command and the user it runs
+  as (or the domain) on one line, its control and invisible characters
+  (newlines, tabs, escape sequences, bidirectional overrides, zero-width and
+  tag characters) and backslashes shown escaped, cut at 4 KiB with the bytes
+  not shown counted. The recorder applies this to every summary it records,
+  whoever sent it. The broker reports
+  a request once it is pending, so a decision that answers the event finds
+  it. It travels as every
   session event does: over the recorder's task-manager socket to the session's
   daemon, and in the daemon's fleet feed to the hub. It carries no credential
   and no environment.
