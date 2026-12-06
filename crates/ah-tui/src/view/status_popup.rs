@@ -5,9 +5,9 @@
 //! SVSB-AREQ11, § The shared status-row popup).
 //!
 //! Every popup the status row and its leader-mode row open (the context
-//! breakdown, the cost popup, the version popup, a contributed widget's panel
-//! popup, and the account popup when it lands) is drawn and driven by
-//! [`StatusPopup`]. A popup supplies only its **content**
+//! breakdown, the cost popup, the version popup, the account popup, the
+//! halts popup, a contributed widget's panel popup and the inbox list) is
+//! drawn and driven by [`StatusPopup`]. A popup supplies only its **content**
 //! ([`PopupContent`]): its title, its width, its rows (each optionally with a
 //! one-row widget drawn over it and a click target), and, when it opens, the
 //! keys it acts on besides the shared ones ([`ContentKey`]). Everything else
@@ -85,6 +85,10 @@ pub enum StatusPopupKind {
     /// bell: one row per item waiting on the operator, a highlight the arrows
     /// move, `Enter` going to the highlighted item.
     Inbox,
+    /// The halts popup (§ Halts popup, SVSB-AREQ19), anchored to the halts
+    /// indicator: the session's non-zero prevented-halt leaves by name with
+    /// their counts, then `Open analytics`.
+    Halts,
 }
 
 /// What a content key or a content click target does. The hosting viewer
@@ -102,6 +106,9 @@ pub enum PopupAction {
     /// Go to the inbox list's `n`-th item (its `Enter` and its rows' click
     /// targets).
     OpenInboxItem(usize),
+    /// Emit the Session Analytics deep-link (the halts popup's
+    /// `Open analytics` row and its `Enter`, SVSB-AREQ19).
+    OpenAnalytics,
 }
 
 /// A key a popup's content acts on besides the shared ones.
@@ -555,6 +562,7 @@ impl OpensStatusPopup for SessionViewerMouseAction {
             (Self::OpenVersionPopup, StatusPopupKind::Version) => true,
             (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
             (Self::OpenInbox, StatusPopupKind::Inbox) => true,
+            (Self::OpenHaltsPopup, StatusPopupKind::Halts) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -572,6 +580,7 @@ impl OpensStatusPopup for AgentSessionMouseAction {
             (Self::OpenCostPopup, StatusPopupKind::Cost) => true,
             (Self::OpenAccountPopup, StatusPopupKind::Account) => true,
             (Self::OpenInbox, StatusPopupKind::Inbox) => true,
+            (Self::OpenHaltsPopup, StatusPopupKind::Halts) => true,
             (Self::ContributedWidget(index), StatusPopupKind::Panel { widget, .. }) => {
                 index == widget
             }
@@ -605,21 +614,35 @@ pub fn anchor_index_of<A: OpensStatusPopup>(
         .unwrap_or(0)
 }
 
+/// What the status row's popups read from the hosting view besides its usage
+/// source and its contributed widgets: the version popup's model, and the
+/// published prevented-halt leaves the halts popup lists.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PopupModels<'a> {
+    /// The view's version model; a view without one gets the version popup
+    /// of a model with no sources.
+    pub versions: Option<&'a crate::view_model::version_popup::VersionPopupModel>,
+    /// The non-zero leaves of the session's published prevented-halts level,
+    /// as the view model holds them
+    /// ([`crate::view_model::session_indicators::SessionIndicatorsViewModel::halts_leaves`]).
+    pub halts_leaves: &'a [ah_domain_types::PreventedHaltLeafCount],
+}
+
 /// The content of the status row's popup `kind` this frame, on a screen
 /// `screen_width` columns wide: the context breakdown and the cost popup from
 /// the view's usage source `usage`, a panel popup from the contributed
 /// widgets' host `widgets`, the version popup from the view's version model
-/// `versions` (and `usage`, for the model). Every viewer that hosts the
+/// (`models.versions`, and `usage` for the model), the halts popup from the
+/// published leaves (`models.halts_leaves`). Every viewer that hosts the
 /// popups builds their content here, so each popup has the same content in
 /// every view; the attach viewer, which draws no ratatui frame, builds the
 /// version popup's the same way and writes its cells
-/// (`crates/ah-cli/src/attach_chrome.rs`). A view without a version model
-/// gets the rows of a model with no sources.
+/// (`crates/ah-cli/src/attach_chrome.rs`).
 pub fn status_popup_content(
     kind: &StatusPopupKind,
     usage: &crate::view_model::context_breakdown::SessionUsage,
     widgets: &crate::status_widgets::StatusWidgetHost,
-    versions: Option<&crate::view_model::version_popup::VersionPopupModel>,
+    models: PopupModels<'_>,
     screen_width: u16,
     theme: &Theme,
 ) -> PopupContent {
@@ -632,7 +655,7 @@ pub fn status_popup_content(
             screen_width,
             theme,
         ),
-        StatusPopupKind::Version => match versions {
+        StatusPopupKind::Version => match models.versions {
             Some(versions) => crate::view::version_popup::version_popup_content(
                 versions,
                 usage,
@@ -658,6 +681,9 @@ pub fn status_popup_content(
         StatusPopupKind::Inbox => {
             crate::view::inbox_popup::inbox_popup_content(&[], screen_width, theme)
         }
+        StatusPopupKind::Halts => {
+            crate::view::halts_popup::halts_popup_content(models.halts_leaves, screen_width, theme)
+        }
     }
 }
 
@@ -670,11 +696,11 @@ pub fn render_status_popup(
     anchor: Option<Rect>,
     usage: &crate::view_model::context_breakdown::SessionUsage,
     widgets: &mut crate::status_widgets::StatusWidgetHost,
-    versions: Option<&crate::view_model::version_popup::VersionPopupModel>,
+    models: PopupModels<'_>,
     theme: &Theme,
 ) -> PopupLayout {
     let area = frame.area();
-    let content = status_popup_content(popup.kind(), usage, widgets, versions, area.width, theme);
+    let content = status_popup_content(popup.kind(), usage, widgets, models, area.width, theme);
     let layout = popup.render(frame, area, anchor, &content, theme);
     if let (
         StatusPopupKind::Panel {

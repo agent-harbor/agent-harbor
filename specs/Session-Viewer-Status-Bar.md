@@ -1525,10 +1525,12 @@ Opened by a click on the halts indicator. Titled `Halts prevented`. Its rows
 come from the published level only (PHM-AREQ1): one row per non-zero leaf,
 `<count> × <name>`, in the order of the leaf table in
 [Prevented-Halts-Metric.md § Leaf counters and their names](Prevented-Halts-Metric.md#leaf-counters-and-their-names),
-with that section's group headings and its note under "Stuck commands". A
-session with no prevented halts shows one row, `Nothing has been needed yet`.
-The last row, `Open analytics`, opens the Session Analytics session view (also
-on `Enter`). The popup holds no counting rule and no names of its own: the
+with that section's group headings and its note under "Stuck commands". The
+note shows whenever a stall leaf is non-zero: under the "Stuck commands"
+heading when two or more are, and otherwise right under the one stall row,
+which has no heading to carry it. A session with no prevented halts shows one
+row, `Nothing has been needed yet`. The last row, `Open analytics`, opens the
+Session Analytics session view (also on `Enter`). The popup holds no counting rule and no names of its own: the
 names arrive with the counts or from the one table in code. The WebUI shows the
 same rows in its shared popup, anchored to the halts chip.
 
@@ -1816,6 +1818,23 @@ opens nothing, and its plugins send it only unaddressed content.
   cost ledger, both figures and the spending rate; the cost and spending-rate
   segments come from `SessionUsage::cost_segment`
   (`view_model/context_breakdown.rs`).
+- `crates/ah-tui/src/view/halts_popup.rs`: the halts popup's lines and
+  content (SVSB-AREQ19), laid out from the published leaves the view models
+  hold (`SessionIndicatorsViewModel::halts_leaves`) and the leaf table
+  `ah_analytics::prevented_halts::leaf`, which holds every name, group and
+  note. Its `Open analytics` emits the Session Analytics deep-link
+  (`SessionViewerViewModel::activate_analytics_deeplink`, which nothing
+  called before the popup;
+  `SessionViewerNavIntent::OpenAnalyticsForSession`), which no recorder or
+  viewer host hands on yet: in the live recorder's views, the post-record
+  viewer and the `.ahr` replay viewer `Open analytics` closes the popup and
+  opens nothing. The intent's one consumer is the dashboard's
+  `ViewModel::activate_analytics_deeplink`
+  (`view_model/agents_selector_model.rs`), which no production
+  path calls either. Before the popup these hosts gave the halts indicator no
+  click target at all, so a click there opened nothing, not the analytics
+  view: SVSB-AREQ19's _Observed_ line does not hold for these hosts. Tracked in
+  `issues/2026-12-06-open-analytics-in-the-halts-popup-reaches-no-analytics-view-in-the-recorder-and-viewers.org`.
 - `crates/ah-tui/src/view_model/version_popup.rs` and
   `view/version_popup.rs`: the version popup's rows, its request for the
   daemon's hub connections and its `GET /api/v1/version` requests;

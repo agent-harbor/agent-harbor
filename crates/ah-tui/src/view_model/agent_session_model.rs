@@ -329,6 +329,9 @@ pub enum AgentSessionMouseAction {
     /// Click on the runway segment: open the account popup (SVSB-AREQ7),
     /// which the switchable session draws over either view.
     OpenAccountPopup,
+    /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
+    /// which the switchable session draws over either view.
+    OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
@@ -1751,12 +1754,12 @@ impl AgentSessionViewModel {
                 self.show_shortcut_help = true;
                 Some(AgentSessionMsg::RedrawRequested)
             }
-            // The cost and account popups, the contributed widgets' actions, the inbox,
-            // New conversation, the leader and the workspace tools belong to
-            // the switchable session, which takes the click before the model
-            // sees it.
-            OpenCostPopup | OpenAccountPopup | ContributedWidget(_) | InboxNext | OpenInbox
-            | NewConversation | EnterLeader | OpenWorkspaceTool(_) => None,
+            // The cost, account and halts popups, the contributed widgets'
+            // actions, the inbox, New conversation, the leader and the
+            // workspace tools belong to the switchable session, which takes
+            // the click before the model sees it.
+            OpenCostPopup | OpenAccountPopup | OpenHaltsPopup | ContributedWidget(_)
+            | InboxNext | OpenInbox | NewConversation | EnterLeader | OpenWorkspaceTool(_) => None,
         }
     }
 

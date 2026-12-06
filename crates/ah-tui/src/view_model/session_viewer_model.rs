@@ -283,6 +283,9 @@ pub enum SessionViewerMouseAction {
     OpenVersionPopup,
     /// Click on the runway segment: open the account popup (SVSB-AREQ7).
     OpenAccountPopup,
+    /// Click on the halts indicator: open the halts popup (SVSB-AREQ19),
+    /// whose `Open analytics` row emits the Session Analytics deep-link.
+    OpenHaltsPopup,
     /// Click on a contributed status row widget with an action (SVSB-AREQ9):
     /// the index of its name among the template's contributed widgets
     /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
@@ -2095,8 +2098,8 @@ impl SessionViewerViewModel {
         .with_halts_leaves(self.halts_leaves.clone())
     }
 
-    /// Activate the halts-prevented indicator: emit a deep-link into the
-    /// Analytics session view (destination screen lands in SA M5).
+    /// Emit a deep-link into the Analytics session view: the halts popup's
+    /// `Open analytics` (SVSB-AREQ19).
     pub fn activate_analytics_deeplink(&mut self) {
         self.pending_nav = Some(SessionViewerNavIntent::OpenAnalyticsForSession {
             session_id: self.session_id.clone(),
