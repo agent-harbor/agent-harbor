@@ -3340,9 +3340,12 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     so an increment it shares with a described class is `mixed`, not drain.
     `[weights]` derives a prior for a class without a row; it does not weight the measurement.
   - _Background drain._ The drain rate is the median $\Delta u / \Delta t$ over
-    increments with no served traffic (at least 3 are needed). An increment whose drain
-    is at least half its movement, or with no movement, is excluded and counted; the
-    rest have the drain subtracted before the fit.
+    increments with no served traffic (at least 3 are needed). An increment of the fit
+    with no movement is not dropped: it is joined to the increments after it until the
+    reading moves, so each increment the fit reads spans a movement of the reading and
+    the dollars served since the last one (a span a reset ends with no movement is left
+    out and counted). An increment whose drain is at least half its movement is excluded
+    and counted; the rest have the drain subtracted before the fit.
   - _Spread._ The spread is the standard error of the median: $1.2533\,\sigma_\beta /
     \sqrt{n}$ with $\sigma_\beta$ the IQR divided by 1.349, in USD. The log-scale
     $\sigma_m$ is the spread divided by $\hat K$, floored at 0.01 so that identical
@@ -3436,8 +3439,8 @@ end]`. The regression is Theil-Sen through the origin: $\beta$ is the median of
     fit's own tests cover only windows that never restart. A
     reviewed change that records a 5-hour pool's weights states the pool's movement per window.
     The report states whether a pool's readings were whole percent. _Background drain_ above,
-    which drops increments with no movement or dominated by drain, is the rule of the measurement
-    of $K$, not of this fit.
+    which joins increments with no movement and drops those a drain dominates, is the rule of the
+    measurement of $K$, not of this fit.
   - _Mix rescale, minimum data._ A pool is fitted only with at least 2 accounts that each have at
     least 5 served increments (an account with fewer is left out and counted), at least 30 served
     increments in all, and uncached input served; otherwise it is refused as a whole, and none of
@@ -3611,9 +3614,11 @@ forecast of zero protects nothing: a model the operator needs but that has no hi
 only by an explicit `min-hold` or `pin-hold` ([Operator controls](#mas-controls)).
 
 **Retention.** Hourly buckets for 90 days, then dropped; no per-request rows are kept for the
-planner. The stored row is `(org_id, model_id, hour_ms, units, requests, origin)`: a count, never
-content, keyed by model and not by account, so a viewer of a model's forecast learns nothing about
-one account. Calibration of $\hat L$ reads the per-account served units from the session history
+planner. The stored row is `(org_id, model_id, class_id, hour_ms, units, requests, origin)`: a count,
+never content, keyed by model and policy class and not by account, so a viewer of a model's forecast
+learns nothing about one account. `class_id` is the opaque id of the requesting session's policy
+class ([Policy classes](#mas-placement)): each class's floor is forecast from its own rows, and a
+model's forecast is the sum over its classes. Calibration of $\hat L$ reads the per-account served units from the session history
 and the limit store, not from these buckets.
 
 <a id="mas-reserve"></a>
@@ -4008,13 +4013,16 @@ $$E_i = \min\big(b_i\, T,\ \max(0,\ S_i - s_i)\big)$$
 (for the candidate $s = 0$ and $b, S$ its upper quantiles, 0.9 by default). The first term assumes
 the session runs to the reset, the second caps it by its total.
 
-_On summing upper quantiles._ The gate adds the per-session 0.9 projections. For independent
-sessions with finite means this overstates the 0.9 quantile of their sum, and the overstatement
-grows with the number of sessions (the campaign example of [the estimator](#mas-burn) is 24% high
-at 20 sessions); for sessions that move together it is exact, not conservative; and for very heavy
-tails (shape near 1) it can understate. The margin $\mu$ absorbs part of this, and experiment X4
-measures the sum against an aggregate quantile of the live set before the sum becomes the shipped
-rule.
+_On summing upper quantiles._ The gate adds the per-session 0.9 projections. The sum is not a bound
+on the 0.9 quantile of the total in either direction. For many independent sessions with light
+tails it overstates it, and the overstatement grows with the number of sessions (the campaign
+example of [the estimator](#mas-burn) is 24% high at 20 sessions); for sessions that move together
+it is exact, not conservative; and a session whose spend has a rare large outcome above its own 0.9
+quantile can make it understate, bounded tails included (two independent sessions that spend 1 unit
+with probability 0.91 and 100 otherwise each have a 0.9 projection of 1, and their total exceeds 2
+in 17% of windows). The breach rate of `MAS-AREQ2` therefore comes from no per-session quantile: the
+margin $\mu$ and the quantile are calibrated against $\beta$ by experiment X4, which also measures
+the sum against an aggregate quantile of the live set, before the sum becomes the shipped rule.
 
 **The test.** With $\mu$ the safety margin (default 0.15), the **gate load** of the account is
 
@@ -4552,12 +4560,20 @@ fall back to their last plan and then to the current `Auto` as under Staleness.
   sums both, so the two sites never plan the same account separately.
 
 **Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2). A
-_policy class_ is a distinct `allowed-accounts` set seen in the last 7 days, kept as an opaque class
-id, not repository names; a session with no restriction is in the full-pool class. The classes
+_policy class_ is a distinct set of accounts a session may bind (its `allowed-accounts` set, restricted
+to the accounts of its agent), seen in the last 7 days and kept as an opaque class id, not repository
+names; a session with no restriction is in its agent's full-pool class. The classes
 share accounts, so they are planned **jointly**: one computation places every class's floor, each
 class's holds only on accounts that class permits, and an account that several classes share
-carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what
-the account can hold, as in § Shared windows). The `reserve_plan` rows are keyed by class
+carries the sum of their holds on it. The placement funds every floor whenever some placement can:
+at each checkpoint it is a flow from each class's floor to the accounts the class permits, bounded
+by what each account can hold (in shares of a shared window, as in § Shared windows), solved for
+the largest total placed; among the placements that reach it, the one that holds on the latest
+resets is taken (the order of § Where the floor is held as the cost, its ties, then class id), so
+the result does not depend on the order in which classes are listed. A flexible class's hold
+therefore moves to another account it permits before a restricted class's floor is cut. Only what
+no placement can fund is a shortfall: those holds are scaled down in proportion to value, and
+`reserve_infeasible` names the classes cut and the saturated accounts they permit. The `reserve_plan` rows are keyed by class
 (`class_id`), so the plan says which class each hold protects. **Every selector honours every
 class's holds:** in rule 2 of [Integration](#mas-integration), $h_a$ is the sum of all classes'
 holds on the account, and a hold on model $M$ is drawn only by an $M$-pinned slot of the class it
@@ -5013,11 +5029,13 @@ days))`, and `O` the time from the target to the reset. While the account still 
   boost alone gives the reset order. `τ` is a time constant. Its default is half a day (`N` 2 days,
   `B` 2500), chosen by the operator on 2026-11-17 because in the `X14` grid it meets measures (b),
   (c) and (d) of `MAS-AREQ7` and misses (a); it is revisited when a better solution lands.
-- **Dominant, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined spread of every
-  other score term over the admitted candidates (`weekly_pressure`, `new_window_bonus`,
-  `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`), so an overdue
-  account with unspent quota outranks every account that is not overdue, and exceeds any
-  other overdue account's boost only by being later in the same ordering. It is finite: `exp` is
+- **Dominant once grown, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined
+  spread `S` of every other score term over the admitted candidates (`weekly_pressure`,
+  `new_window_bonus`, `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`),
+  so the boost can outweigh all of them, and does once it exceeds `S`: from
+  `o* = τ * ln(1 + (S / B) * (exp(O / τ) - 1))` past the target on. Before `o*` the boost is a soft
+  term the others can outweigh (with the defaults and `O` = 5 days, an account 0.01 days overdue has
+  a boost of about 0.002). `B` sets the ceiling; `τ` sets how soon the boost dominates. It is finite: `exp` is
   evaluated on `o <= O`, so the boost never exceeds `B` (`MAS-INV10`). This replaces the draft of
   `OD-26` (an overdue boost of 20 that saturates in 24 hours) by the operator's amendment of
   2026-11-14: exponential growth and a scale that dominates the other terms. The `OD-26` row
@@ -5095,8 +5113,11 @@ limit when it has no usable `rolling_5h` reading (the replay fits no 5-hour rate
 it no `rolling_5h` row): its derived 5-hour state is then `unknown` with no window of 24 hours or
 less, which the weekly gate decides exactly as an `absent` one (`MAS-INV31`). The fail-safe cap is
 the agent's one configured `max-concurrent-per-account` (`OD-40`), so the 5-hour-limited accounts
-of the replay take it too. Measure (b) counts every new session bound to such an account, and a
-session still live when the series ends counts as ended before the limit; measure (c) is checked
+of the replay take it too. Measure (b) counts every new session bound to such an account that ended, or was
+interrupted at a weekly limit, within the series. A session still live when the series ends is
+censored: it is left out of (b) and counted, and the report gives (b) twice, with the censored
+sessions counted as ending before the limit and as interrupted, as its upper and lower bounds; the
+measure passes on the lower bound. Measure (c) is checked
 against the rule computed independently of the library from each candidate's reading. The live evidence comes first: which accounts report no
 5-hour window, since when, and how their live session count exceeds the configured cap of 25 (the
 proxy's Prometheus keeps 15 days).
