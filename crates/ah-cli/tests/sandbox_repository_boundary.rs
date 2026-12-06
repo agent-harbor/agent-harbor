@@ -59,7 +59,6 @@ fn sandbox_command_child() {
     };
     if std::env::var_os("AH_TEST_ZFS").is_some() {
         use ah_cli::{sandbox::SandboxRunArgs, tui::FsSnapshotsType};
-        use ah_config_types::sandbox::{SandboxConfig, SandboxLimits, SandboxMode};
         use ah_fs_snapshots::FsSnapshotProvider;
         use clap::{Args, FromArgMatches};
         #[allow(clippy::disallowed_methods)]
@@ -75,20 +74,21 @@ fn sandbox_command_child() {
             .try_get_matches_from(["sandbox", "--", "sh", "-ec", &script])
             .unwrap();
         let args = SandboxRunArgs::from_arg_matches(&matches).unwrap();
-        let config = SandboxConfig {
-            mode: Some(SandboxMode::Static),
-            limits: Some(SandboxLimits {
-                pids_max: None,
-                memory_max: None,
-                memory_high: None,
-                cpu_max: None,
-                io_max: None,
-            }),
-            ..Default::default()
-        };
+        // The user layer's `[sandbox] mode = "static"`, which the command
+        // reduces with its flags to its spec.
+        let config = ah_config_types::sandbox_profiles::EffectiveConfig::new(vec![
+            ah_config_types::sandbox_profiles::ConfigLayerView {
+                scope: ah_config_types::policy_floor::ScopeRef::new(
+                    "user",
+                    ah_config_types::policy_floor::ConfigScopeTier::InvokingUser,
+                ),
+                origin: None,
+                document: serde_json::json!({"sandbox": {"mode": "static"}}),
+            },
+        ]);
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(args.run(Some(FsSnapshotsType::Zfs), Some(&config)))
+            .block_on(args.run(Some(FsSnapshotsType::Zfs), &config))
             .unwrap();
         return;
     }

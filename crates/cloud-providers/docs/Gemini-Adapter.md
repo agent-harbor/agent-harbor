@@ -288,7 +288,12 @@ async fn test_gemini_quality_mode() {
     let page = launch_authenticated("gemini-main").await?;
 
     let gemini = adapter.as_gemini_service();
-    gemini.set_quality_mode(&page, GeminiMode::Quality).await?;
+    gemini.set_quality_mode(&page, GeminiMode::DeeperAnalysis).await?;
+
+    // The picker shows the chosen row checked
+    page.locator(MODE_PICKER).click().await?;
+    let row = page.locator(MODE_ROW).filter_has_text("Deeper analysis");
+    assert_eq!(row.get_attribute("aria-checked").await?.as_deref(), Some("true"));
 }
 ```
 
@@ -342,8 +347,19 @@ async fn test_gemini_gems() {
     let page = launch_authenticated("gemini-main").await?;
 
     let gemini = adapter.as_gemini_service();
+
+    // The test account holds a Gem named `ah-test-gem`
     let gems = gemini.list_gems(&page).await?;
-    println!("Available gems: {:?}", gems);
+    let gem = gems
+        .iter()
+        .find(|g| g.name == "ah-test-gem")
+        .expect("the test account's Gem is listed");
+
+    gemini.select_gem(&page, &gem.id).await?;
+    assert!(page.get_by_text(&gem.name).is_visible().await?);
+
+    let missing = gemini.select_gem(&page, "no-such-gem").await;
+    assert!(matches!(missing, Err(ChatError::ElementNotFound { .. })), "got {missing:?}");
 }
 ```
 
@@ -367,42 +383,23 @@ async fn test_gemini_workspace_integration() {
 
 ## Gemini-Specific Interface
 
-```rust
-#[async_trait]
-impl GeminiService for GeminiAdapter {
-    async fn start_deep_research_extended(
-        &self,
-        page: &Page,
-        query: &str,
-        options: &GeminiResearchOptions,
-    ) -> Result<Pin<Box<dyn Stream<Item = ChatStreamEvent> + Send>>, ChatError> {
-        // Enable Deep Research mode
-        // Submit query
-        // Observe research plan and progress
-        todo!()
-    }
+`GeminiAdapter` overrides `ChatInterface::start_deep_research`, the entry point
+callers reach through `dyn ChatInterface` (M-Gemini-7). It runs the same
+research as `start_deep_research_extended`, which only adds Gemini's own
+options.
 
-    async fn list_gems(&self, page: &Page) -> Result<Vec<GemInfo>, ChatError> {
-        todo!()
-    }
+`GeminiAdapter` implements `GeminiService`
+([ChatInterface-Design.md § 5](./ChatInterface-Design.md#5-service-specific-interfaces)).
+Each operation follows the rule of
+[ChatInterface-Design.md § Error Handling](./ChatInterface-Design.md#error-handling):
 
-    async fn select_gem(&self, page: &Page, gem_id: &str) -> Result<(), ChatError> {
-        todo!()
-    }
-
-    async fn connect_workspace(
-        &self,
-        page: &Page,
-        services: &[GoogleService],
-    ) -> Result<(), ChatError> {
-        todo!()
-    }
-
-    async fn set_quality_mode(&self, page: &Page, mode: GeminiMode) -> Result<(), ChatError> {
-        todo!()
-    }
-}
-```
+| Operation                      | Does                                                                                                                                              | Fails with                                                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `start_deep_research_extended` | Runs Deep research as § Modes and thinking level describes, with `options` applied, and streams the plan Gemini shows, its sources and the report | `FeatureNotSupported(DeepResearch)` when "More tools" offers no "Deep research"                                                                     |
+| `list_gems`                    | Returns every Gem the Gems panel lists, each with its id and name                                                                                 | `Ok(vec![])` only when the panel lists none                                                                                                         |
+| `select_gem`                   | Opens a chat with the Gem, and returns once the page shows it                                                                                     | `ElementNotFound` when the account has no Gem with that id                                                                                          |
+| `connect_workspace`            | Turns on each requested service in the account's Workspace settings, and returns once the settings show each one connected                        | `FeatureNotSupported(ExternalIntegrations)` for an account without them; `ElementNotFound` when the settings show no toggle for a requested service |
+| `set_quality_mode`             | Chooses the mode picker's row for `mode`, and returns once the picker shows that row checked                                                      | `ElementNotFound` when the picker has no row for `mode`                                                                                             |
 
 ## Milestone Dependency Graph
 

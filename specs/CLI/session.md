@@ -46,6 +46,18 @@ The rest of this page describes the commands as they are today.
   (✓ `Daemon:` today, as `ah session show`). `--json` carries `upstream`,
   `route`, `origin` and the live recorder's `relay` state.
 
+- ✓ **`ah session show <id>`** prints the session's consent to the Manager
+  (its `manager` block, `GET /api/v1/sessions/{id}` `manager`,
+  [Manager-Agent.md](../Manager-Agent.md) FM-AREQ8) as a `Manager:` line: `may
+answer <categories>`, then `(timing: <mode>; question automation: <mode>)`
+  for what is not the default (`elapsed`, `manager`). An empty set reads "the
+  engine's default set", a set of only `none` reads "drafts only". A session
+  without a block shows no line, since an older server sends none either.
+  `--json` carries the block as stored. `ah inbox list` prints the same words
+  under an item that carries the block (`InboxItem.manager`)
+  ([inbox.md](inbox.md#ah-inbox-list)), so an operator can tell which
+  sessions consented.
+
 The decision names the group, the removal of the singular, the default
 listing of local and upstream sessions and filtering by such criteria as
 servers, executors and repositories. The option names above, and the
@@ -1495,21 +1507,30 @@ OPTIONS
 ```
 
 The report counts sessions per action (`created`, `appended`, `reimported`,
-`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
-`failed`), exclusions per reason and files left out per reason, and the
-sessions whose finalize waits for their file to be quiet
-(`finalize_deferred`, also set on each such session's result). The exit
-status is non-zero when a session failed to upload; a session the converter
-refuses does not fail the run. Bandwidth, concurrency and IO priority are
-the `[import]` section's (Configuration.md).
+`resumed`, `unchanged`, `would-upload`, `growing`, `excluded`,
+`unconvertible`, `failed`), exclusions per reason and files left out per
+reason, and the sessions whose finalize waits for their file to be quiet
+(`finalize_deferred`, also set on each such session's result). With
+`--dry-run`, a session whose finalize the per-file state records as deferred
+is reported `growing`, never `would-upload`: the server holds every frame
+the import uploaded and its recording is not finalized. Its `detail` says
+what a run would do: none when it would do nothing, `changed` when the
+session grew since (the run uploads its new frames), `finalize` when its
+file is now quiet (the run finalizes it). It is the dry-run counterpart of
+`--count`'s `growing`, so a census of the dry run never takes such a session
+for one the server lacks (requested by fsa-mgr via session-search-mgr,
+2026-12-05, for FSA8's census). A run that uploads reports the same sessions
+`appended` or `unchanged`. The exit status is non-zero when a session failed
+to upload; a session the converter refuses does not fail the run. Bandwidth,
+concurrency and IO priority are the `[import]` section's (Configuration.md).
 
 With `--count`, counts this host's sessions that the import would upload
 against what the server holds of each (Fleet-Session-Archive.md §3, "Which of
 a host's sessions the server holds"). It enumerates the sessions with the
 import's own dry run over every session (`--upload --all --dry-run`). It asks
-the server about the sessions the import would upload or holds as unchanged,
-through `POST /api/v1/sessions/import/held`, in batches under this host's own
-origin node. Each session falls into one category:
+the server about the sessions the import would upload, holds as unchanged
+or reports `growing`, through `POST /api/v1/sessions/import/held`, in batches
+under this host's own origin node. Each session falls into one category:
 
 - `held_current`: held, with its recording finalized, from the session as it
   is now (converter version, length and SHA-256 of the covered native bytes);
@@ -1529,9 +1550,10 @@ origin node. Each session falls into one category:
 
 Neither `growing` nor `upload_unfinished` counts as held.
 
-A session that the dry run reports `unchanged` is compared using the values
-the import state recorded. A session that it would upload and the server
-holds is converted once more to compute its values. The report also gives the
+A session that the dry run reports `unchanged`, or `growing` with no detail,
+is compared using the values the import state recorded. A session that it
+would upload and the server holds is converted once more to compute its
+values. The report also gives the
 import's local markers: sessions whose upload failed in an earlier run (the
 retry marker), sessions the converter refused, and sessions the import
 excludes. The last two are not counted as local sessions. It lists a bounded

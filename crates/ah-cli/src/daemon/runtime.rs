@@ -3712,7 +3712,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // user is logged in, an auto-spawned daemon enables session persistence and
     // workspace proxying automatically even when `--remote-server` was not
     // passed on the CLI).
-    let loaded_config = match crate::config::load_config(None, None, None) {
+    let loaded_config = match daemon_configuration() {
         Ok(cfg) => {
             heal_stale_autostart_registration(&cfg);
             Some(cfg)
@@ -3871,7 +3871,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     // The declarations (`[servers.<name>] enroll = true`,
                     // Self-Hosted-Fleet.md §3.2.1) are re-read with it, so a
                     // poke after a configuration change applies the change.
-                    match crate::config::load_config(None, None, None) {
+                    match daemon_configuration() {
                         Ok(cfg) => ctx.refresh_from_config(&cfg),
                         Err(err) => warn!(
                             error = %format!("{err:#}"),
@@ -4305,13 +4305,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // registers for one later revives it (`specs/Auto-Daemonization.md`
     // § Adoption, steps 1 and 3; G7). Before the accept loops start, so no
     // recorder registers between the pass and its mark.
-    if let (Some(sessions), Some(aggregator)) =
-        (startup_sessions.as_ref(), shutdown_aggregator.as_ref())
-    {
-        if !sessions.interrupted.is_empty() {
+    if let Some(sessions) = startup_sessions.as_ref() {
+        if shutdown_aggregator.is_some() && !sessions.interrupted.is_empty() {
             startup.step("marking the start's interruptions in the sessions' recordings");
-            aggregator.0.mark_sessions_interrupted_by_startup(&sessions.interrupted).await;
         }
+        apply_startup_reconciliation(
+            sessions,
+            shutdown_aggregator.as_ref().map(|aggregator| &aggregator.0),
+            shutdown_direct_upstream.as_ref(),
+        )
+        .await;
     }
 
     startup.step("spawning the accept loop and publishing the PID file");
@@ -5108,6 +5111,18 @@ fn resolve_operations_worker_orchestrators_blocking()
     orchestrators
 }
 
+/// The configuration the daemon reads its own settings from: the autostart
+/// self-heal (`daemon.autostart`), fleet reconciliation
+/// (`daemon.accept-remote-tasks`, the `[servers.<name>]` declarations) and the
+/// remote-server resolution. The host's configuration
+/// ([`crate::config::load_host_config`]), never the configuration of the
+/// directory the daemon was started in (`specs/Configuration.md` § "Key
+/// scopes": the daemon applies the same host values whatever workspace it
+/// serves).
+pub(crate) fn daemon_configuration() -> anyhow::Result<crate::config::ConfigResult> {
+    crate::config::load_host_config()
+}
+
 /// Rewrite a stale login registration in place, once, at daemon start.
 ///
 /// Only when the user actually asked for autostart (`daemon.autostart`), **and**
@@ -5454,6 +5469,29 @@ pub(crate) struct StartupSessionReconciliation {
     pub(crate) interrupted: Vec<String>,
 }
 
+/// What the start's reconciliation leaves to the recording aggregator and the
+/// upstream once both run, before the accept loops start:
+/// - the sessions it interrupted are marked in their recordings as the start's
+///   own interruption, so a recorder that registers for one later revives it
+///   (G7, `RecordingAggregator::mark_sessions_interrupted_by_startup`);
+/// - the sessions it left running are owed to the servers now (G1 f1,
+///   `DirectUpstream::sessions_owed_at_start`), not only when each recorder
+///   registers again, which an idle session does with its next event.
+async fn apply_startup_reconciliation(
+    sessions: &StartupSessionReconciliation,
+    aggregator: Option<&ah_server::recorder::RecordingAggregator>,
+    upstream: Option<&ah_server::direct_upstream::DirectUpstream>,
+) {
+    if let Some(aggregator) = aggregator {
+        if !sessions.interrupted.is_empty() {
+            aggregator.mark_sessions_interrupted_by_startup(&sessions.interrupted).await;
+        }
+    }
+    if let Some(upstream) = upstream {
+        upstream.sessions_owed_at_start(&sessions.left_running);
+    }
+}
+
 async fn mark_stale_persisted_running_sessions_interrupted(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
@@ -5484,6 +5522,9 @@ async fn mark_stale_persisted_running_sessions_interrupted(
 
 #[cfg(test)]
 mod reconciliation_logging_tests;
+
+#[cfg(test)]
+mod startup_reconciliation_upstream_tests;
 
 #[cfg(test)]
 mod tests {

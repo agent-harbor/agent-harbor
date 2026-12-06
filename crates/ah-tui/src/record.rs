@@ -1767,6 +1767,7 @@ mod session_metadata_tests {
     /// Tests override only the fields they care about.
     pub(super) fn minimal_record_args() -> RecordArgs {
         RecordArgs {
+            launcher_child: false,
             before_teardown: None,
             otel: None,
             anti_halting: None,
@@ -1810,6 +1811,7 @@ mod session_metadata_tests {
             task_manager_socket: None,
             daemon_unreachable_after: None,
             terminal_status: None,
+            stop_signal_handover: Default::default(),
             ah_version: None,
             passthrough: false,
             cmd: None,
@@ -4561,6 +4563,11 @@ fn recorded_session_non_interactive(explicit: bool) -> bool {
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
+    /// Whether the recorded command is a launcher whose broker reports gates
+    /// (a direct launcher, such as `ah claude`, recording its own re-run): it
+    /// may take the recording's gate link ([`records_launcher`]).
+    #[arg(skip)]
+    pub launcher_child: bool,
     /// Launcher-owned observation before recording teardown destroys process evidence.
     #[arg(skip)]
     pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
@@ -4827,6 +4834,14 @@ pub struct RecordArgs {
     /// agent ([`RecorderTerminalStatus`]); set in process, never a flag.
     #[arg(skip)]
     pub terminal_status: Option<RecorderTerminalStatus>,
+
+    /// The launch's stop-signal handling, to take over once this recorder's
+    /// own is installed ([`StopSignalHandover`]); set in process, never a
+    /// flag. A recorded foreground launch handles stop signals from before it
+    /// registers its row, so a signal before the recorder handles them
+    /// settles the row instead of leaving it `running` (G5).
+    #[arg(skip)]
+    pub stop_signal_handover: StopSignalHandover,
 
     /// The version line of the `ah` binary that runs this recorder, as
     /// `ah --version` prints it after `ah ` (`ah_cli::version`'s
@@ -5919,12 +5934,15 @@ pub fn direct_events_requested(args: &RecordArgs) -> bool {
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
+mod gate;
 pub mod runner_supervision;
 mod session_containment;
 mod upgrade_stop;
 use self::upgrade_stop::*;
 mod terminal_status;
 pub use self::terminal_status::RecorderTerminalStatus;
+mod stop_signal_handover;
+pub use self::stop_signal_handover::StopSignalHandover;
 mod memory_warning;
 use self::memory_warning::record_memory_warnings;
 mod passthrough_questions;
@@ -8920,6 +8938,11 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // This backend runs only on Windows (`recording_backend` in ah-cli),
+    // where a launch has no stop-signal handling to hand over; release it
+    // anyway, so a launch's handling never outlives the start of its
+    // recorder on any backend.
+    args.stop_signal_handover.release().await;
     let terminal_status_sink = args.terminal_status.clone();
     crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
@@ -9306,6 +9329,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         "AH_RECORDER_IPC_SOCKET".into(),
         hook_socket.to_string_lossy().into_owned(),
     ));
+    // The gate link, for a launcher child only (`gate::link_env`); none for
+    // a remote command-exec recording, whose command cannot reach it.
+    #[cfg(unix)]
+    let gate_link_child = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(unix)]
+    if remote_command_socket.is_none() {
+        let depth = ah_recorder::gate_link::LauncherDepth::PtyChild;
+        env_vars.extend(gate::link_env(&hook_server, &args, depth, &gate_link_child));
+    }
 
     // The `#!/usr/bin/env NAME` agent the shim was injected for starts as
     // `env` would start it (see `env_script_spawn` above).
@@ -9428,6 +9460,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+    #[cfg(unix)]
+    if let Some(pid) = recorder.child_pid() {
+        gate_link_child.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     if local_agent {
         session_containment.adopt(recorder.child_pid());
     }
@@ -9787,6 +9823,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns())
                             }
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
+                        // A report from the gate link (`gate`).
+                        let event = ah_recorder::ipc::gate_event(&report, gate::now_ms());
+                        let response = match event {
+                            Ok(event) => match forward_passthrough_session_event(&hook_feed, hook_events.as_ref(), event, EVENT_TAG_SESSION_INFO).await {
+                                Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                            },
+                            Err(reason) => {
+                                warn!(%reason, "gate report refused");
+                                ah_recorder::ipc::Response::error(reason)
+                            }
                         };
                         let _ = response_tx.send(response);
                     }
@@ -11647,6 +11698,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(session_id) = args.session_id.as_ref() {
         pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
     }
+    // The gate link, for a launcher child only (`gate::link_env`), whom the
+    // command supervisor (the PTY child) starts.
+    #[cfg(unix)]
+    let gate_link_child = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    #[cfg(unix)]
+    {
+        let depth = ah_recorder::gate_link::LauncherDepth::UnderPtyChild;
+        let link = gate::link_env(&ipc_server, &args, depth, &gate_link_child);
+        pty_config.env_vars.extend(link);
+    }
     // OpenTelemetry export (M1): see the passthrough path above.
     if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
         pty_config.env_vars.extend(trace.child_env());
@@ -12370,6 +12431,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         } else {
             "Failed to spawn command in PTY"
         })?;
+    #[cfg(unix)]
+    if let Some(pid) = recorder.child_pid() {
+        gate_link_child.store(pid, std::sync::atomic::Ordering::SeqCst);
+    }
     session_containment.adopt(recorder.child_pid());
 
     info!("Command spawned, starting capture");
@@ -13362,6 +13427,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // This recorder handles the stop signals from here on: take them over
+    // from the launch, which handled them from before it registered the
+    // session row (G5). Released only now, so no stop signal in between has
+    // its default action and leaves the row `running`.
+    args.stop_signal_handover.release().await;
     // The old runner's request to stand down (`SIGUSR1`): only a runner that
     // adopted a session reads it, so a plain runner keeps the default
     // disposition.
@@ -15917,6 +15987,28 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             };
                             let _ = response_tx.send(response);
                         }
+                            Some(ah_recorder::ipc::IpcCommand::Gate { report, response_tx }) => {
+                                // A report from the gate link (`gate`), sent
+                                // on to the daemon like every session event.
+                                let response = match ah_recorder::ipc::gate_event(&report, gate::now_ms()) {
+                                    Ok(event) => {
+                                        let written = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_SESSION_INFO);
+                                        agent_event_idx = agent_event_idx.saturating_add(1);
+                                        match written {
+                                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                            },
+                                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                                        }
+                                    }
+                                    Err(reason) => {
+                                        warn!(%reason, "gate report refused");
+                                        ah_recorder::ipc::Response::error(reason)
+                                    }
+                                };
+                                let _ = response_tx.send(response);
+                            }
                             Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
                                 info!("Received IPC shutdown command");
                                 break;

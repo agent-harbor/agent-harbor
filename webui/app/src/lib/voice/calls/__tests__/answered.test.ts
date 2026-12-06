@@ -126,4 +126,39 @@ describe('the answered call services', () => {
     });
     expect(opened).toEqual(['wss://hub.test/api/v1/voice/calls/call-1/media?surface=web-1']);
   });
+
+  it('capture the call from the microphone the answer opened', async () => {
+    const microphone = { getTracks: () => [] } as unknown as MediaStream;
+    let socket: CallMediaSocket | undefined;
+    const startCapture = vi.fn(async () => ({ stop: () => {} }));
+    const media: CallMediaDeps = {
+      openSocket: () =>
+        (socket = {
+          binaryType: 'blob',
+          readyState: 0,
+          send: () => {},
+          close: () => {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        } satisfies CallMediaSocket),
+      startCapture,
+      createPlayer: () => ({ enqueue: () => {}, stop: () => {}, close: () => {} }),
+    };
+    const services = createApiAnsweredCallServices(api(), surface, {
+      media,
+      location: { href: 'https://hub.test/tasks/7' },
+    });
+    await createRoot(async dispose => {
+      services.startMedia?.('call-1', () => {}, microphone);
+      if (socket) {
+        (socket as { readyState: number }).readyState = 1;
+        socket.onopen?.(new Event('open'));
+      }
+      await new Promise(resolve => setTimeout(resolve, 0));
+      dispose();
+    });
+    expect(startCapture).toHaveBeenCalledWith(expect.any(Function), microphone);
+  });
 });

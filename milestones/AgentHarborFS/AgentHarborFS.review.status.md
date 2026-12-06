@@ -1,3 +1,5 @@
+<!-- cspell:words pidversion -->
+
 ### Overview
 
 This document addresses the comprehensive FSKit API review feedback provided by a senior developer experienced with macOS filesystem extensions. The review identified six critical correctness and security issues in the current FSKit adapter implementation that violate FSKit contracts and could cause data corruption or security vulnerabilities.
@@ -30,6 +32,7 @@ This document addresses the comprehensive FSKit API review feedback provided by 
   - [ ] `cp` and `mv` operations preserve byte-identical names
   - [ ] Finder/XCode don't crash when listing directories with non-UTF-8 names
   - [ ] Round-trip create/list/delete works for files with names containing null bytes or invalid UTF-8 sequences
+  - [ ] A symlink whose target is not valid UTF-8 is refused with `EINVAL` and creates nothing (today `createSymbolicLink` substitutes an empty target), and `readlink` of a stored target returns its bytes unchanged, with no U+FFFD substitution
 
 **Implementation Details:**
 
@@ -169,17 +172,17 @@ This document addresses the comprehensive FSKit API review feedback provided by 
 
 **M-Review.7. Implement Proper Caller Identity (Audit Token)** (4–5d)
 
-- **Deliverables:**
-  - Extract caller's audit token from FSKit operation context instead of using extension process identity
-  - Implement audit token to registered PID mapping for permission evaluation
-  - Update all FFI calls to use caller's identity instead of extension identity
-  - Maintain handle-to-PID caching for consistency across operations
+- **Deliverables:** the adapter meets `specs/AgentHarborFS/AgentHarborFS-FsKit-Adapter.md` § Caller Identity and the process-identity rule of `AgentHarborFS-Permissions.md` § Terminology. The audit-token read (`resolveAuditTokenIdentity`, keyed by `(pid, pidversion)`) is done; remaining:
+  - `getCallingProcessIdentity()` substitutes the extension's own `getpid()/getuid()/getgid()` when no token is read, and `getRegisteredPid(for:)` passes the raw host PID when registration fails. Both become an `EPERM` failure for operations that depend on the caller's identity; handle operations keep the identity recorded at open (`handleToPid`).
+  - Registration is identity-only (no parent or branch inheritance, unlike today's `af_register_process`) and carries the caller's supplementary groups; the C API's `af_register_process_identity` takes no groups yet.
+  - Record which FSKit operations arrive without an `FSAuditToken` (kernel-initiated I/O may), and whether each runs on an open handle, so that none of them fails that should not.
 
 - **Verification:** Security and permission integration tests:
   - [ ] File access respects actual caller permissions, not extension permissions
   - [ ] Permission denied errors occur for operations caller cannot perform
   - [ ] Cross-process operations use correct security context
   - [ ] Audit logs show operations attributed to correct processes
+  - [ ] With the audit-token read made to fail, a path operation fails with `EPERM` and nothing runs under the extension's identity or an unregistered PID
 
 **Implementation Details:**
 

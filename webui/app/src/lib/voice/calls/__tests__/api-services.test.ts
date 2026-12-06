@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createApiCallsServices, type CallsApi } from '../api-services';
 import type { RingEvent } from '../rings';
+import { CALL_AUDIO } from '../media';
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -154,17 +155,21 @@ describe('the production calls services', () => {
     expect(label('')).toBe('This browser');
   });
 
-  it('asks for the microphone, and releases every track it got', async () => {
+  it('asks for the microphone as the call uses it, keeps its stream, and releases every track it got', async () => {
     const stop = vi.fn();
-    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop }, { stop }] }));
+    const stream = { getTracks: () => [{ stop }, { stop }] };
+    const getUserMedia = vi.fn(async () => stream);
     const services = createApiCallsServices(fakeApi(), {
       storage: storage(),
       userAgent: '',
       mediaDevices: { getUserMedia } as unknown as MediaDevices,
     });
     const result = await services.requestMicrophone();
-    expect(getUserMedia).toHaveBeenCalledWith({ audio: true });
+    // The call's own constraints, so this stream is the call's capture and the
+    // microphone is opened once (WCALL-AREQ2).
+    expect(getUserMedia).toHaveBeenCalledWith({ audio: CALL_AUDIO });
     expect(result.granted).toBe(true);
+    if (result.granted) expect(result.stream).toBe(stream);
     if (result.granted) result.release();
     expect(stop).toHaveBeenCalledTimes(2);
   });

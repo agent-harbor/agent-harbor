@@ -631,7 +631,7 @@ impl NativeSessionWatchPlan {
 
     /// Let a followed file's watcher wait `fallback` for a nudge before it
     /// looks again anyway ([`TAIL_NUDGE_FALLBACK`]). Only tests use it.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     #[must_use]
     pub(crate) fn with_tail_fallback(mut self, fallback: Duration) -> Self {
         self.tail_fallback = fallback;

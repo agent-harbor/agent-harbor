@@ -1,0 +1,86 @@
+#+TITLE: The thinking matrix test passes when no thinking-capable agent ran
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-05
+  :observed_in: agent-harbor @ cdc8b8eea925
+  :area: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs
+  :kind: divergence
+  :severity: medium
+  :source: spec-review campaign batch r25d001 (2026-12-05), cluster cov-agent-harbor-misc-part-3
+  :END:
+
+* Observed
+
+  =matrix_thinking= records every agent without the thinking capability as a
+  =ScenarioIncompatible= skip (=run_capability_filtered_test=); of its six
+  listed agents only =ClaudeCode= is thinking-capable. Its final assertion
+  accepts a matrix in which every cell was skipped:
+
+  #+begin_src rust
+  // Test passes if we either have passes or all were skipped
+  assert!(
+      results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
+  #+end_src
+
+  So on a host without the Claude Code ACP binary the test is green while it
+  exercised no thinking agent. It is the only matrix test of the crate that
+  still ends this way: of the 13 test files that call =run_matrix_test=, the
+  other 12 end with =ensure_matrix_results_all_passed= or a local
+  =ensure_non_vacuous= that requires at least one passing cell.
+
+* Expected
+
+  =tests/e2e-tests/acp-client-runs-scenario/ACP-Scenario-Test-Design.md=
+  § "Agent Matrix (=matrix_runner.rs=)": "No matrix passes with every cell
+  skipped." A capability-filtered matrix is the case that section describes
+  as tolerating absent agents, and it still "requires at least one passing
+  cell and accepts only =AgentNotAvailable= skips" (here, also the
+  capability skips it records itself).
+
+* Evidence
+
+  Demonstrated by a search of the tests at =cdc8b8eea925=
+  (=spec-review/r25d001=, on =origin/agents= 41a48179e23e); nothing was
+  built or run.
+
+  #+begin_example
+  $ git grep -n "results.skipped.len() == agents.len()" cdc8b8eea925 -- tests/e2e-tests/acp-client-runs-scenario/tests tests/e2e-tests/acp-client-runs-scenario/src
+  cdc8b8eea925:tests/e2e-tests/acp-client-runs-scenario/tests/matrix_thinking.rs:349:        results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
+  $ git grep -l "run_matrix_test" cdc8b8eea925 -- tests/e2e-tests/acp-client-runs-scenario/tests | wc -l
+  13
+  $ git grep -l -e "ensure_matrix_results_all_passed" -e "fn ensure_non_vacuous" cdc8b8eea925 -- tests/e2e-tests/acp-client-runs-scenario/tests | wc -l
+  12
+  #+end_example
+
+  The finding came from a reading of the design document (snapshot
+  =c519b35abc23=), which then still showed the lax assertion as the usage
+  example; an independent checker found that the runner had moved to the
+  strict helper and that this test is the remaining instance. The design text
+  was corrected in =cdc8b8eea925=.
+
+  Searched =issues/= (live, =grep -il= for =matrix=, =skipped=, =thinking=)
+  and the history of =issues/= (=git log -i -S'all skipped'=,
+  =-S'matrix_thinking'=): no record.
+
+* Suggested direction
+
+  Replace the final assertion with a check that =ClaudeCode= (the one
+  thinking-capable listed agent) passed, as
+  =ensure_matrix_results_all_passed_requiring_agents= does for M11's Grok
+  cells, keeping the capability skips of the other agents and a tracked skip
+  when =ClaudeCode= cannot run on the host.
+
+* Related
+
+  None.
+
+* Confirmation
+
+  Demonstrated by the search under * Observed. The regression check the fix
+  owes is a unit test in =matrix_thinking.rs='s =mod tests= (or in
+  =matrix_runner.rs=) that feeds the final check a =MatrixTestResults= in
+  which every agent is skipped (five =ScenarioIncompatible=, =ClaudeCode=
+  =AgentNotAvailable=) and asserts it fails; control: the same results with
+  =ClaudeCode= passed succeed.

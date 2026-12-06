@@ -32,6 +32,9 @@ const chromiumArgs = [
   '--use-fake-ui-for-media-stream',
   '--use-fake-device-for-media-stream',
   '--mute-audio',
+  // The ring tone starts with no click (WCALL-AREQ2's tone, muted above), so a
+  // test can see which tab plays it.
+  '--autoplay-policy=no-user-gesture-required',
   ...(process.env.WAYLAND_DISPLAY ? ['--ozone-platform=wayland'] : []),
 ];
 

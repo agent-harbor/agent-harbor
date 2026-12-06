@@ -1,0 +1,73 @@
+#+TITLE: The AgentHarborFS stress harness passes Independent Progress for a daemon that runs every branch one call at a time
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-06
+  :observed_in: agent-harbor @ 401229d95981
+  :area: crates/agentharborfs-concurrency-stress-tests/src/verification.rs
+  :kind: divergence
+  :severity: low
+  :source: spec-review campaign 2026-11 (deep-think review of cluster cov-agent-harbor-misc-part-1, batch r31d002), checked by an independent reader 2026-12-06
+  :END:
+
+* Observed
+
+  =verify_cross_branch_independence= in
+  =crates/agentharborfs-concurrency-stress-tests/src/verification.rs= fails
+  only when =result.deadlock_detected= is set or when a branch's workers
+  completed no operation at all (=if *ops == 0=). It reads no timing and
+  holds no branch's call open, so a daemon that runs every branch's calls
+  one at a time behind one lock passes: every branch still finishes inside
+  the run's timeout.
+
+* Expected
+
+  =crates/agentharborfs-concurrency-stress-tests/AgentHarborFS-Concurrency-Stress-Test.md=,
+  § "2. Inter-Branch Isolation", "Properties to Verify": "Independent
+  Progress | Operations on branch A don't block operations on branch B".
+  The property-to-assertion table under § "Operation Mix" holds a branch-A
+  call open in the daemon (a =Lock= blocked by a conflicting lock of another
+  branch-A worker) and requires branch-B
+  operations to complete while it waits; a branch-B operation still pending
+  when that lock is released fails the property.
+
+* Evidence
+
+  Demonstrated by a search of the verifier at =401229d95981= (=agents=):
+
+  #+begin_example
+  $ git grep -n -E 'deadlock_detected|ops == 0|fn verify_cross_branch_independence' -- crates/agentharborfs-concurrency-stress-tests/src/verification.rs
+  crates/agentharborfs-concurrency-stress-tests/src/verification.rs:416:pub fn verify_cross_branch_independence(
+  crates/agentharborfs-concurrency-stress-tests/src/verification.rs:423:    if result.deadlock_detected {
+  crates/agentharborfs-concurrency-stress-tests/src/verification.rs:444:        if *ops == 0 {
+  $ git grep -n -i -E 'barrier|Instant::now|elapsed' -- crates/agentharborfs-concurrency-stress-tests/src/verification.rs; echo "exit=$?"
+  exit=1
+  #+end_example
+
+  Those two conditions are the function's only failures. An independent
+  reader checked the finding against the specification and the code before
+  it was filed. Nothing was run. Nothing in use depends on the property
+  today, hence =low=.
+
+* Suggested direction
+
+  Add the probe as its own scenario: one branch-A worker takes a lock, a
+  second branch-A worker issues a conflicting waiting =Lock=, branch-B
+  workers run a fixed batch, and only then does the first worker unlock.
+  The verifier records whether every branch-B operation completed before
+  the unlock. This needs the lock operations that
+  =issues/2026-12-05-the-agentharborfs-stress-harness-generates-no-advisory-lock-operations-so-lock-correctness-is-never-checked.org=
+  asks the generator for.
+
+* Related
+
+  - =issues/2026-12-05-the-agentharborfs-stress-harness-generates-no-advisory-lock-operations-so-lock-correctness-is-never-checked.org=
+  - =issues/2026-12-06-the-agentharborfs-stress-harness-records-no-operation-history-so-its-results-are-checked-against-no-admissible-order.org=
+
+* Confirmation
+
+  Demonstrated by the search under * Evidence. The regression test is the
+  probe scenario above, run against the real daemon, with a control: the
+  same scenario against a test daemon built to take one global lock for
+  every call, which the probe must fail.

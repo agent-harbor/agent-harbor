@@ -1470,6 +1470,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         Ok(())
     }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
+    /// Whether this server deleted `session_id` and keeps a durable record
+    /// of it (`session_deletions`, a single-user server only): leftover
+    /// material of the session (events, a snapshot record, a re-registration)
+    /// never brings it back. `false` for a store that keeps no such record.
+    fn recorded_deleted(&self, _session_id: &str) -> bool {
+        false
+    }
 
     /// The configured LLM credential kept at rest for `session_id`
     /// ([`crate::session_credentials`]): `Ok(None)` when this store keeps
@@ -2838,6 +2845,13 @@ pub struct DatabaseSessionStore {
     /// [`Self::sessions`] write lock, so a delete and a late update cannot
     /// interleave. Cleared when a session with the same id is inserted again.
     deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    /// The sessions this server deleted and recorded durably
+    /// (`session_deletions`): loaded when a single-user server starts and
+    /// grown by each deletion, so a deleted session stays deleted across
+    /// restarts (no late event is stored for it, and no lookup finds it by
+    /// leftover material). `None` on a server that keeps no such record (a
+    /// multi-tenant one: no hosted login holds authority on the table).
+    recorded_deletions: Option<Arc<std::sync::RwLock<HashSet<String>>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
@@ -3199,6 +3213,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3266,6 +3281,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(SessionCache::default())),
             deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
+            recorded_deletions: None,
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -3310,6 +3326,7 @@ impl DatabaseSessionStore {
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
             deleted_sessions: Arc::clone(&self.deleted_sessions),
+            recorded_deletions: self.recorded_deletions.clone(),
             session_task_ids: Arc::clone(&self.session_task_ids),
             session_team_ids: Arc::clone(&self.session_team_ids),
             remotely_placed_session_ids: Arc::clone(&self.remotely_placed_session_ids),
@@ -3498,6 +3515,26 @@ impl DatabaseSessionStore {
         self.wait_state_hook.as_ref()?;
         self.sql_wait_state_hook()
             .or_else(|| Some(crate::wait_state::UntrustedStreamHook::shared()))
+    }
+
+    /// Keep a durable record of deleted sessions (`session_deletions`),
+    /// starting from `recorded` (what the table holds,
+    /// [`ah_local_db::recorded_session_deletions`]): a single-user server
+    /// only, as for the wait state ([`Self::with_wait_state`]). The record
+    /// is never pruned: about 100 bytes a deletion, read whole at start.
+    pub fn with_recorded_deletions(mut self, recorded: HashSet<String>) -> Self {
+        self.recorded_deletions = Some(Arc::new(std::sync::RwLock::new(recorded)));
+        self
+    }
+
+    /// Whether this server deleted `session_id` and recorded it durably.
+    pub fn recorded_deleted(&self, session_id: &str) -> bool {
+        self.recorded_deletions.as_ref().is_some_and(|recorded| {
+            recorded
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .contains(session_id)
+        })
     }
 
     /// Whether this store keeps each session's persisted wait state
@@ -4663,7 +4700,9 @@ impl DatabaseSessionStore {
         // after `DELETE` would otherwise store a new history under the id,
         // and a server with no recordings directory would find the session
         // again by it.
-        if self.deleted_sessions.read().await.contains(session_id) {
+        if self.deleted_sessions.read().await.contains(session_id)
+            || self.recorded_deleted(session_id)
+        {
             tracing::debug!(
                 session_id = %session_id,
                 "DatabaseSessionStore: dropping an event for a deleted session"
@@ -5702,6 +5741,10 @@ impl DatabaseSessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn recorded_deleted(&self, session_id: &str) -> bool {
+        DatabaseSessionStore::recorded_deleted(self, session_id)
+    }
+
     async fn cached_session_facts(&self, session_id: &str) -> Option<CachedSessionFacts> {
         Some(CachedSessionFacts {
             held: self.sessions.read().await.contains_key(session_id),
@@ -6519,8 +6562,13 @@ impl SessionStore for DatabaseSessionStore {
             let tenant = self
                 .tenant_context_for_session_record(session_id, removed_session.as_ref())
                 .await?;
-            // Deletes its row and its stored events in one transaction.
-            self.db_session_store(&tenant).delete(session_id).await?;
+            // Deletes its row and its stored events in one transaction, and
+            // on a server that keeps it, records the deletion durably.
+            if self.recorded_deletions.is_some() {
+                self.db_session_store(&tenant).delete_and_record(session_id).await?;
+            } else {
+                self.db_session_store(&tenant).delete(session_id).await?;
+            }
             anyhow::Ok(tenant)
         }
         .await;
@@ -6533,6 +6581,12 @@ impl SessionStore for DatabaseSessionStore {
                 return Err(error);
             }
         };
+        if let Some(recorded) = &self.recorded_deletions {
+            recorded
+                .write()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .insert(session_id.to_string());
+        }
         if self.wait_state_hook.is_some() {
             if let Err(error) = crate::wait_state::delete(self.db.pool(), session_id).await {
                 warn!(session_id = %session_id, "deleting the wait-state row failed: {error:#}");

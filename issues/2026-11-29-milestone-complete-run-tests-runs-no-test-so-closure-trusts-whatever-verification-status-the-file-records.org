@@ -173,6 +173,27 @@
   that is accepted. It does not say the flag does nothing. No milestone
   plans the test run (=grep -rn run-tests milestones/= finds nothing).
 
+  2026-12-05 (spec-review campaign, batch s9001, a second review of
+  =ah-lib/skills/agentic-development/Phase-Workflows.md= reached the same
+  defect; an independent checker upheld it). The =ah implement= loop does not
+  ask for the tests either: =ah-lib/loops/milestone-execution.ts= closes a
+  milestone with =runAh(['review', 'milestone', String(milestone.id),
+  ctx.file])=, without =--run-tests=. So implementing the flag alone leaves
+  the loop's gate on recorded statuses. =specs/CLI/ai-workflow.md= §
+  "ah implement" and =Phase-Workflows.md= § "=ah implement=" now name
+  =ah review milestone <ID> <FILE> --run-tests= as the boundary command; the
+  fix makes the loop pass it. =ah-lib/tests/implement-loop.test.ts=, "asks
+  the boundary gate to run the verification tests", holds the loop to that as
+  a strict expected failure (=it.fails=); the fix flips it to a plain =it=.
+  Run on Linux x86_64 with node 24.14.1 (=just test-ah-lib='s runner, one
+  file): as =it= it fails with "expected [ 'review', 'milestone', 'M0', …(1) ]
+  to include '--run-tests'"; as =it.fails= the file passes (27 tests).
+
+  #+begin_example
+  $ git grep -n "'review', 'milestone'" 41a48179e23e -- ah-lib/loops/
+  41a48179e23e:ah-lib/loops/milestone-execution.ts:777:        const gateReport = await runAh(['review', 'milestone', String(milestone.id), ctx.file]);
+  #+end_example
+
 * Suggested direction
 
   Either run the referenced tests (each criterion's =file= and

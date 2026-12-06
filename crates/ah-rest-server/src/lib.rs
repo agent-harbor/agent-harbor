@@ -101,6 +101,7 @@ pub mod fleet_balance;
 pub mod fleet_feed;
 pub mod fleet_lifecycle_relay;
 pub mod fleet_upstream;
+pub mod gate_decisions;
 pub mod gateway_event_ingest;
 pub mod git_invocation;
 pub mod github_inbound;
@@ -157,6 +158,7 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod session_otel;
 /// WA3b — the operations a session subset is composed of, through `ah`.
 pub mod subset_operations;
 pub(crate) mod unknown_sessions;
