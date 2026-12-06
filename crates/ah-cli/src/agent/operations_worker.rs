@@ -1196,6 +1196,9 @@ fn create_aws_session(
     use ah_named_starting_points::aws_delivery::{
         AwsSessionRequest, AwsSessionStart, PlainSessionOptions, start_aws_session,
     };
+    // The doctor's launch gate (AWC-AREQ6), before the image lookup below
+    // makes the launch's first EC2 call.
+    aws.check_launch_gate()?;
     let launch = ah_cloud_vm::aws::AwsLaunchOptions::default();
     // The launch's keys and pin live here while the instance is provisioned,
     // and are removed when it is handed over or fails.

@@ -842,11 +842,14 @@ pub fn load_all_with_workspace_file(
     // leaves it sets. After the merge, any key both set to a *different* value is
     // recorded as a shadowing conflict. Captured from the raw (pre-mask) layers
     // so a pinned key is still reported (with its pin outcome).
+    // A key whose scope these layers may not set is refused from both, so
+    // neither value merges and there is no conflict to report.
     let repo_leaves: std::collections::BTreeMap<String, J> = repo_layer
         .as_ref()
         .map(|l| {
-            let mut out = Default::default();
+            let mut out = std::collections::BTreeMap::new();
             collect_leaves(&l.json, "", &mut out);
+            out.retain(|key, _| ah_config_types::key_scopes::admits(key, Repo.layer_class()));
             out
         })
         .unwrap_or_default();
@@ -855,8 +858,9 @@ pub fn load_all_with_workspace_file(
         Default::default();
     for inj in injected {
         if inj.scope == DbRepo {
-            let mut leaves = Default::default();
+            let mut leaves = std::collections::BTreeMap::new();
             collect_leaves(&inj.json, "", &mut leaves);
+            leaves.retain(|key, _| ah_config_types::key_scopes::admits(key, DbRepo.layer_class()));
             for (k, v) in leaves {
                 db_repo_leaves.entry(k).or_insert((v, inj.fragment.clone()));
             }
@@ -878,18 +882,32 @@ pub fn load_all_with_workspace_file(
             .and_modify(|recorded| *recorded = (*recorded).min(tier))
             .or_insert(tier);
 
+        // 0. Scope admission (`specs/Configuration.md` § "Enforcement at
+        //    load", step 1): a daemon-wide key this layer may not set is
+        //    removed from its document and recorded, before pins and the
+        //    floor see it.
+        let admitted = admit_layer(layer, scope, tier, origin.as_deref(), &mut prov);
+        let layer = &admitted;
+
         // 1. Mask keys already pinned by more-foundational layers. Before
         //    removing each pinned key, capture every *differing* value this
         //    higher layer set at or beneath it: that override is being dropped
         //    by the foundational pin, and `--explain`/`--explain-security`
         //    surface it (requested vs effective). A value that merely agrees
         //    with the pinned value is not recorded (it is not a would-be
-        //    override).
+        //    override). A pin on a table does not mask the daemon-wide keys in
+        //    it that its own layer may not set (step 2 of the same section).
         let mut masked_layer = layer.clone();
         let mut dropped = std::collections::BTreeMap::new();
-        for key in pinned.keys() {
-            dropped_leaves(layer, key, &json, &mut dropped);
-            enforcement::remove_dotted(&mut masked_layer, key);
+        for (key, pin_scope) in &pinned {
+            mask_pin(
+                layer,
+                key,
+                *pin_scope,
+                &json,
+                &mut masked_layer,
+                &mut dropped,
+            );
         }
         for (key, value) in dropped {
             prov.dropped.entry(key).or_default().push((scope, value));
@@ -955,6 +973,7 @@ pub fn load_all_with_workspace_file(
     // named this file for this invocation, nothing else is lost by refusing, and
     // dropping the flag restores the CLI immediately.
     warn_about_unloaded_layers(&layer_errors);
+    warn_about_scope_refusals(&prov.scope_refusals);
 
     // The `[telemetry.otel]` export settings are honoured only from trusted
     // layers, whoever reads the merged document (`otel_floor`).
@@ -969,6 +988,151 @@ pub fn load_all_with_workspace_file(
         layers: resolved_layers,
         otel_floor,
     })
+}
+
+/// `layer` (occupying `scope`, loaded at `tier`) with every value removed
+/// whose key's scope does not admit the layer, each recorded in
+/// [`provenance::Provenance::scope_refusals`]
+/// (`ah_config_types::key_scopes`; `specs/Configuration.md` § "Enforcement
+/// at load", step 1). A table left empty by a removal is removed too.
+fn admit_layer(
+    layer: &J,
+    scope: Scope,
+    tier: ConfigScopeTier,
+    origin: Option<&std::path::Path>,
+    prov: &mut provenance::Provenance,
+) -> J {
+    use ah_config_types::key_scopes::{LayerClass, entry_for};
+    let class = scope.layer_class();
+    if class == LayerClass::Host {
+        return layer.clone();
+    }
+    let mut leaves = std::collections::BTreeMap::new();
+    collect_leaves(layer, "", &mut leaves);
+    let mut admitted = layer.clone();
+    for (key, value) in leaves {
+        let entry = entry_for(&key);
+        if entry.admits(class) {
+            continue;
+        }
+        remove_and_prune(&mut admitted, &key);
+        prov.scope_refusals.push(provenance::ScopeRefusal {
+            key,
+            scope,
+            tier,
+            key_scope: entry.scope,
+            value,
+            origin: origin.map(std::path::Path::to_path_buf),
+        });
+    }
+    admitted
+}
+
+/// Remove the value at `dotted`, then every table on its path the removal
+/// left empty.
+fn remove_and_prune(v: &mut J, dotted: &str) {
+    fn rec(v: &mut J, parts: &[&str]) {
+        let J::Object(map) = v else {
+            return;
+        };
+        match parts {
+            [] => {}
+            [last] => {
+                map.remove(*last);
+            }
+            [first, rest @ ..] => {
+                if let Some(next) = map.get_mut(*first) {
+                    rec(next, rest);
+                    if next.as_object().is_some_and(serde_json::Map::is_empty) {
+                        map.remove(*first);
+                    }
+                }
+            }
+        }
+    }
+    let parts: Vec<&str> = dotted.split('.').collect();
+    rec(v, &parts);
+}
+
+/// Mask the pin on `pin`, bound by the layer at `pin_scope`, out of
+/// `masked_layer` (a copy of `layer`), recording in `dropped` every value
+/// `layer` set beneath it that differs from the merged `json`.
+///
+/// A daemon-wide key the pinning layer may not set is not masked: a
+/// database layer's pin on `[credentials]` binds the task keys in it and
+/// leaves the user's `[credentials.account-limits]` alone
+/// (`specs/Configuration.md` § "Enforcement at load", step 2). A pin on such
+/// a key itself is never registered ([`layer_pins`]).
+fn mask_pin(
+    layer: &J,
+    pin: &str,
+    pin_scope: Scope,
+    json: &J,
+    masked_layer: &mut J,
+    dropped: &mut std::collections::BTreeMap<String, J>,
+) {
+    let class = pin_scope.layer_class();
+    if ah_config_types::key_scopes::refused_entries_within(pin, class).next().is_none() {
+        dropped_leaves(layer, pin, json, dropped);
+        enforcement::remove_dotted(masked_layer, pin);
+        return;
+    }
+    let Some(masked) = value_at(layer, pin) else {
+        return;
+    };
+    let mut leaves = std::collections::BTreeMap::new();
+    collect_leaves(masked, pin, &mut leaves);
+    for (key, value) in leaves {
+        if !ah_config_types::key_scopes::admits(&key, class) {
+            continue;
+        }
+        if leaf_at(json, &key).as_ref() != Some(&value) {
+            dropped.insert(key.clone(), value);
+        }
+        remove_and_prune(masked_layer, &key);
+    }
+}
+
+/// Report each scope refusal once per process per (layer, key), naming the
+/// key and the layer and never the value (`specs/Configuration.md` §
+/// "Enforcement at load": a refused value does not stop the load).
+///
+/// Standard error for the reason [`warn_about_unloaded_layers`] gives:
+/// configuration is resolved before logging exists.
+pub fn warn_about_scope_refusals(refusals: &[provenance::ScopeRefusal]) {
+    use std::io::Write as _;
+    static REPORTED: std::sync::Mutex<Option<std::collections::BTreeSet<(String, String)>>> =
+        std::sync::Mutex::new(None);
+    for refusal in refusals {
+        let fresh = {
+            let mut guard = match REPORTED.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard
+                .get_or_insert_with(Default::default)
+                .insert((refusal.scope.policy_tag().to_string(), refusal.key.clone()))
+        };
+        if !fresh {
+            continue;
+        }
+        let at = refusal
+            .origin
+            .as_ref()
+            .map(|origin| format!(" at {}", origin.display()))
+            .unwrap_or_default();
+        // A closed stderr must not fail configuration loading.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: ignoring {} from the {} layer{at}: {} is {} scope, and {}; set it in the \
+             user file (`ah config set --scope user`) or the system file",
+            refusal.key,
+            refusal.layer_label(),
+            refusal.key,
+            refusal.key_scope,
+            refusal.reason()
+        );
+    }
 }
 
 /// Fetch the **leaf** value at a dotted path, if it is set and is not an object
@@ -1107,8 +1271,14 @@ fn value_at<'a>(v: &'a J, dotted: &str) -> Option<&'a J> {
 /// any of its own. A narrowed leaf that is, or
 /// lies within, a security-critical key is not pinned either: the monotonic
 /// floor decides those from every scope's request, and a pin would hide a
-/// stricter request from a higher layer before the floor saw it. Everything not
-/// applied is recorded in `refused`.
+/// stricter request from a higher layer before the floor saw it.
+///
+/// **Any** layer, whatever its tier, may not pin a daemon-wide key its scope
+/// does not admit (`ah_config_types::key_scopes`): a workspace or database
+/// layer's pin on `repository-fetcher.exclude` is refused
+/// ([`provenance::PinRefusal::OutOfScope`]), so it cannot mask the user's own
+/// value (`specs/Configuration.md` § "Enforcement at load", step 2).
+/// Everything not applied is recorded in `refused`.
 fn layer_pins(
     layer: &J,
     scope: Scope,
@@ -1117,17 +1287,6 @@ fn layer_pins(
 ) -> std::collections::BTreeSet<String> {
     use provenance::{PinRefusal, RefusedPin, path_covers};
 
-    let declared = enforcement_from_layer(layer).keys;
-    match tier {
-        ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => return declared,
-        ConfigScopeTier::Untrusted => {}
-    }
-    let mut set = std::collections::BTreeMap::new();
-    collect_leaves(layer, "", &mut set);
-    // The top-level `enforced` array is the pin list itself, not a value.
-    set.remove("enforced");
-
-    let mut pins = std::collections::BTreeSet::new();
     let mut refuse = |key: &str, reason| {
         let refusal = RefusedPin {
             key: key.to_owned(),
@@ -1138,6 +1297,32 @@ fn layer_pins(
             refused.push(refusal);
         }
     };
+    // Any layer, at any tier: a pin on a daemon-wide key the layer may not
+    // set is refused whole, and a pin on a table containing such keys binds
+    // the rest of the table (`mask_pin` leaves them alone) and is recorded as
+    // refused for them.
+    let class = scope.layer_class();
+    let mut declared = enforcement_from_layer(layer).keys;
+    declared.retain(|pin| {
+        if !ah_config_types::key_scopes::admits(pin, class) {
+            refuse(pin, PinRefusal::OutOfScope);
+            return false;
+        }
+        for entry in ah_config_types::key_scopes::refused_entries_within(pin, class) {
+            refuse(entry.prefix, PinRefusal::OutOfScope);
+        }
+        true
+    });
+    match tier {
+        ConfigScopeTier::Configured | ConfigScopeTier::InvokingUser => return declared,
+        ConfigScopeTier::Untrusted => {}
+    }
+    let mut set = std::collections::BTreeMap::new();
+    collect_leaves(layer, "", &mut set);
+    // The top-level `enforced` array is the pin list itself, not a value.
+    set.remove("enforced");
+
+    let mut pins = std::collections::BTreeSet::new();
     for pin in declared {
         let mut covers_any = false;
         for leaf in set.keys().filter(|leaf| path_covers(&pin, leaf)) {

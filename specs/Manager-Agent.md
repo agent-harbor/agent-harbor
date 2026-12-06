@@ -72,7 +72,7 @@ every session's events, and acts on them, through the hub and the daemons, whate
 host the Manager runs on and whatever hosts the sessions run on. Nothing in its
 behaviour depends on where a session runs or how its notifications travel.
 
-☐ Proposed, approval pending (FM25, 2026-11-24): what this means for the
+_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ What this means for the
 evaluation scheduler. A Manager on the hub and a Manager on a user's daemon
 both see every fleet session's waits and answer them. Either one acts on a
 session only within what its `manager` block consents to (FM-AREQ8). The Manager decides on its
@@ -1212,8 +1212,8 @@ real-hosted platform routes refuse a token that carries the claim.
 The launcher the executor records for the session (`ah <agent> --no-record` under `ah agent record`) runs the
 agent where the executor started it and does not take that `AH_API_BASE_URL` as its own target; the agent's own
 launches do. _Approved 2026-12-05 by ZK (FM25 S5: pin only the executor's recorded launch)._ The rule that
-identifies that launch is in `specs/Self-Hosted-Fleet.md`, "Per-agent launchers and `ah session new`" (approval
-pending).
+identifies that launch is in `specs/Self-Hosted-Fleet.md`, "Per-agent launchers and `ah session new`"
+(_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._).
 
 **A Manager session placed on a remote executor** (FM23 step 4b; approved 2026-11-28 by operator, relayed
 by fm-mgr). A remote executor holds no signing key and builds its agent's environment itself, so the hub
@@ -1875,7 +1875,11 @@ without executor selection: a resume or a fork finds the baseline's transcript o
 on the host and in the directory that wrote it) and `sandbox` (`"local"`, the
 default, or `"none"`; § The seed script, "The sandbox"). Each part is optional. A malformed
 one fails the launch, naming the part
-(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`).
+(`ah_domain_types::manager_feed_launch::ManagerLaunchConfig`). Every launch that
+carries a launch configuration runs in the launching user's own home
+(`--home-isolation host`, `manager_feed_cli_args`), where the command-line launch
+keeps the conversation, so each fork the host starts resumes it there; the host's
+own baseline and its forks run in the AH-managed agent home they share.
 
 Every launch of one baseline uses the same fixed directory, `in_place`, the
 same account and the same MCP servers (`FM-AREQ38`): the executor adds
@@ -2016,13 +2020,15 @@ request gets which step, failure, what the launcher reads): _Approved 2026-12-04
 
 **Which request gets which step.** The step is read from the request, not from a
 counter, so a retried request gets the same answer. The first step answers the
-first main-loop request (it offers tools, and its last user turn carries no seed
-tool result).
+first main-loop request (it offers tools or holds the start prompt as a text block of
+its own, and its last user turn carries no seed tool result); one that offers no
+tools fails the seed at step 1 (_Approved 2026-12-05 by ZK (FM20 follow-up 4: a
+tool-less first seed turn fails visibly)._).
 Step _k + 1_ answers the request whose last user turn carries the results of step
 _k_'s calls (by their ids). The hand-off turn answers the request carrying the last
 step's results; a script with no steps answers the first main-loop request with
 the hand-off. A retry of a request gets the same turn. Side requests of S (a title, a quota probe: no tools offered) get the
-feed stage's fixed reply, as today. Before it plays a step, the proxy checks that
+feed stage's fixed reply. Before it plays a step, the proxy checks that
 every call's tool is in the request's `tools`.
 
 **Failure.** A step fails when any of its calls' results is `is_error: true` (Claude
@@ -3840,7 +3846,7 @@ was given, and so it does not schedule evaluations.
     from typing their own: the inbox views show "Manager composing" on the
     item, with a button that stops the Manager's activity
     ([Inbox-Prioritization.md → Manager composing](Inbox-Prioritization.md#manager-composing)).
-    The evaluation-time claim stays, as a cost guard between Managers, but
+    The evaluation-time claim is a cost guard between Managers and
     never blocks the user. The user's send claims the item at send time and
     wins: it ends the Manager's claim and cancels the Manager's evaluation of
     the item, so nothing the Manager decides afterwards is delivered. The
@@ -3869,8 +3875,8 @@ was given, and so it does not schedule evaluations.
       evaluation of the item, and a hub relaying them to a direct session's
       origin does too.
 
-- **Sessions on other servers** (☐ Proposed, approval pending, FM25,
-  2026-11-24; the operator, 2026-11-24, verbatim: "the hub and the daemons form
+- **Sessions on other servers** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  The operator, 2026-11-24, verbatim: "the hub and the daemons form
   a communication substrate that should abstract details like where sessions
   are running, how notifications are delivered, etc."). A scheduler evaluates
   the sessions of other servers as it evaluates its own:
@@ -3883,13 +3889,13 @@ was given, and so it does not schedule evaluations.
     its own sessions, and the direct sessions are among them. Each item has an
     **owning server**: the server named by the item's `server`, or the
     scheduler's own server for an item without one. The table above applies
-    unchanged, and so does "One Manager per workspace" (below).
+    to these items too, and so does "One Manager per workspace" (below).
   - **The Manager on the hub and the Manager on a daemon both work.** Which
     host runs the Manager changes nothing in what it sees or decides.
   - **Consent.** The Manager acts on a session only within what its
     `manager` block consents to (FM-AREQ8). For another server's item the scheduler reads the
     block from the item (`manager`), and the timing mode from the same block.
-    ☐ Proposed, approval pending (FM25, 2026-11-26): the item's `manager` may
+    _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The item's `manager` may
     be absent (a polled inbox read does not read the sessions for it); the
     scheduler then reads the block from the owner's session
     ([`GET /api/v1/sessions/{id}`](REST-Service/API.md) there), once when it
@@ -3906,12 +3912,12 @@ was given, and so it does not schedule evaluations.
     owner holds claimed is passed over, as a local one is. The claim of a
     direct session's item is taken at the session's origin, which the hub
     relays it to. So the hub's scheduler and the origin's scheduler never
-    both decide the item. ☐ Proposed, approval pending (FM25, 2026-11-26):
-    the hub's own scheduler, too, claims, renews and releases a direct
+    both decide the item. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+    The hub's own scheduler, too, claims, renews and releases a direct
     session's item at the origin, down the origin's reverse stream, and
     sends its decision there; the hub holds no claim of its own for such an
     item.
-  - **The claim is a lease** (☐ Proposed, approval pending (FM25, 2026-11-24)). A claim on another server is the
+  - **The claim is a lease** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A claim on another server is the
     ordinary claim of that server, with its `expiresAt` and its lifetime
     (the owner's `manager.claim-lifetime`). The scheduler renews it while the
     Manager decides: it asks for the claim again halfway between each taking
@@ -3921,8 +3927,7 @@ was given, and so it does not schedule evaluations.
     decide, and nothing is delivered. When the scheduler dies or is cut off
     from the owner, nothing renews the claim and it lapses at the owner on
     its own, so a lost scheduler never holds a fleet item for good.
-  - **The claimant names its server instance** (☐ Proposed, approval pending (FM25, 2026-11-24); amends the device id
-    the first proposal named). Each scheduler claims under its own key, which
+  - **The claimant names its server instance** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Each scheduler claims under its own key, which
     names the scheduler's server instance: an id the server draws afresh
     each time it starts. It is not the machine's device id, because a hub and
     a daemon on one host, run by one OS user, share a device id and would
@@ -3935,11 +3940,11 @@ was given, and so it does not schedule evaluations.
     and a field added to the key is added to that string as a further
     segment (`evaluation-scheduler:<instance id>:<tenant>`, for example). It
     is not one name shared by every server, because two servers' schedulers
-    would then both hold one claim. A Manager session's hold, which uses the
-    session's id as the claimant (`InboxClaims::hold_session`, "Evaluating in
-    a spawned session" below), keeps working unchanged.
-  - **Who may claim and deliver on another server** (☐ Proposed, approval pending (FM25, 2026-11-24); the review of
-    agent-upgrades). Only a server acting as a Manager's scheduler, a daemon
+    would then both hold one claim. A Manager session's hold uses the
+    session's id as its claimant (`InboxClaims::hold_session`, "Evaluating in
+    a spawned session" below), not this key.
+  - **Who may claim and deliver on another server** (the review of
+    agent-upgrades; _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). Only a server acting as a Manager's scheduler, a daemon
     or the hub, may claim, renew or release an item on another server and
     send it a decision. It calls with the credential of its fleet connection
     to that server, the one its `[servers.<name>]` catalog entry resolves
@@ -3952,7 +3957,7 @@ was given, and so it does not schedule evaluations.
     session's origin is the origin's caller: the origin trusts the hub's
     reverse stream and the claimant the hub relays, as it does for a relayed
     prompt, and never sees the original caller's credential.
-  - **One item, one id on every server** (☐ Proposed, approval pending (FM25, 2026-11-24)). An item's id is its session
+  - **One item, one id on every server** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). An item's id is its session
     and the start of its wait (`<session id>@<ms>`), and the start is the
     one the session's origin recorded: the timestamp of the event that began
     the wait. A server that receives the session's events by upload (the hub,
@@ -3960,14 +3965,14 @@ was given, and so it does not schedule evaluations.
     time the event reached it. So the hub's copy of an item and its origin's
     carry the same id, and a claim, a release or a decision names one item
     wherever it is sent.
-  - **Two schedulers on one item** (☐ Proposed, approval pending (FM25, 2026-11-24)). When two schedulers (a daemon's
+  - **Two schedulers on one item** (_Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). When two schedulers (a daemon's
     and the hub's, for example) come to evaluate one item, only one of them
     holds its claim. The other is refused the claim (`409` with the current
     claim) and passes over the item. A scheduler whose claim lapsed while its
     Manager decided, and was taken by the other, loses it at its renewal or
     its check before delivery and delivers nothing; a decision it sends all
     the same is refused by the owner with `409` `{"code": "claim_not_held"}`.
-    ☐ Proposed, approval pending (FM25, 2026-11-25): once the owner
+    _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ Once the owner
     delivered a decision for the item (the same item id and `requestId`),
     it refuses every further decision for it, whatever its operation id or
     claimant, with `409` `{"code": "no_longer_waiting"}`, until the item
@@ -3986,7 +3991,7 @@ was given, and so it does not schedule evaluations.
     `requestId`) from the owner, never from its own database. An item of a
     server that could not be read (`degraded`) has not left the inbox: it
     keeps its claim and its evaluation record, and nothing is delivered to it
-    until the owner is read again. ☐ Proposed, approval pending (FM25, 2026-11-24): keeping the claim means that the
+    until the owner is read again. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ Keeping the claim means that the
     scheduler keeps its own timer and record of the item, does not release its
     claim there, and evaluates and delivers nothing for it. It does not mean
     that the owner's claim outlives its `expiresAt`: an unreachable owner's
@@ -4299,8 +4304,7 @@ These points the decisions above leave to the implementation:
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. Consent is the session's
-  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ It replaces the approved rule that a session with no stored
-  set was evaluated under a boundary allowing only `continue`). A session
+  `--auto-answer` configuration (_Approved 2026-11-26 by ZK (B34)._ _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._). A session
   that is not configured with auto-answering gets no automated Manager
   action, not even `continue`: a session with no stored set, or a set that
   names no category of the Manager's boundary (`none`, or `safety-prompts`
@@ -4325,13 +4329,13 @@ These points the decisions above leave to the implementation:
   - **The owner checks again.** The owning server's check of the session's
     consent when a decision arrives
     ([REST-Service/API.md → Deliver a Manager decision](REST-Service/API.md#deliver-a-manager-decision))
-    stays, as a race guard: it applies the same rule, so a `continue` for a
+    is a race guard: it applies the same rule, so a `continue` for a
     session with no stored set is answered `200` with `outcome: deferred`
     (`not_consented`) and nothing is delivered.
 
   The engine-derived default of `all` is not applied: the server does not
   know the engine a session ran under. A session with no stored timing mode
-  is evaluated as `elapsed`. ☐ Proposed, approval pending (FM25): for another
+  is evaluated as `elapsed`. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ For another
   server's item, the stored settings are the item's `manager`, as the owner
   serves them, or the owner's session's when the item carries none
   ("Sessions on other servers" above).
@@ -4349,8 +4353,8 @@ These points the decisions above leave to the implementation:
   cannot be read, nothing fires until a read succeeds. An item that leaves
   the inbox and comes back under the same id while it is evaluated is not
   evaluated twice at once, and only a decision the Manager made counts toward
-  the decision-time percentile of the fire margin. ☐ Proposed, approval
-  pending (FM25): for another server's item, the scheduler reads the owner's
+  the decision-time percentile of the fire margin. _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._
+  For another server's item, the scheduler reads the owner's
   inbox for this check, and the owner checks again when the decision arrives
   (`409 no_longer_waiting`).
 - **An evaluation that does not decide.** When the Manager or the store fails,
@@ -4387,13 +4391,13 @@ These points the decisions above leave to the implementation:
   another Manager holds is passed over as an evaluation
   that did not decide: it is retried a minute later. When the scheduler sees
   an item leave the inbox it ends the item's claim, whoever holds it.
-  ☐ Proposed, approval pending (FM25): the claimant is the scheduler's
+  _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The claimant is the scheduler's
   per-server key, not `evaluation-scheduler`. For another server's item, the
   claim is taken and released on the owning server. When such an item leaves
   the inbox, the scheduler releases only its own claim there; the owner ends
   the item's other claims, as it does for its own items. An item of a
   `degraded` server has not left the inbox, so its claim is kept ("Sessions on
-  other servers" above). ☐ Proposed, approval pending (FM25, 2026-11-24): the claimant is
+  other servers" above). _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ The claimant is
   `evaluation-scheduler:<instance id>`, the scheduler's server instance. The
   claim on the owning server is renewed halfway to each lapse while the
   Manager decides, and asked for again just before delivery ("The claim is a

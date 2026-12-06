@@ -1,7 +1,7 @@
 ---
 title: Cloud VM AWS Account Contract
 status: Draft (operator decisions of 2026-11-25 are authoritative; the rest is for the driver to refine)
-last_updated: 2026-11-26
+last_updated: 2026-12-05
 related:
   - Cloud-VM-Adapters.md
   - Cloud-VM-Base-Images.md
@@ -11,7 +11,7 @@ related:
   - Credential-Threat-Model.md
 ---
 
-<!-- cspell:words principalmapper ROLESANYWHERE bootcmd boothook -->
+<!-- cspell:words principalmapper ROLESANYWHERE bootcmd boothook EVENTBRIDGE -->
 
 # Cloud VM AWS Account Contract
 
@@ -209,7 +209,7 @@ Each has a default; a team sets what it needs.
 | `reaper.period`, `reaper.grace`                              | 10 min, 5 min                                                             | See the bound                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `budget.cap`, `budget.currency`                              | per team                                                                  | Monthly cap                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `boundary.arn` or `scp`                                      | module-created boundary                                                   | Permission cap                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `doctor.max_age`                                             | 7 days                                                                    | See AWC-AREQ6                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| `doctor.max_age`                                             | 7 days                                                                    | See AWC-AREQ6; `[cloud.aws.doctor] max-age-days` ("The doctor")                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ## Credential details
 
@@ -584,6 +584,103 @@ change none of the others.
   terminating, which would keep the delete retrying. The verification that follows it deletes the group and
   closes it ("Teardown verification").
 
+## The doctor
+
+AWP3 recorded these details while it built `ah cloud aws doctor` and its launch gate (AWC-AREQ6;
+`crates/ah-cloud-vm/src/aws_doctor.rs`, `aws_doctor_gate.rs`; the command is
+[CLI/cloud-aws.md](CLI/cloud-aws.md)). They refine AWC-AREQ6 and change no other requirement.
+
+- **Two identities.** The provisioner may do nothing in IAM (AWC-AREQ3), so it cannot call the policy simulator
+  or read the reaper, the budget or the role. The doctor therefore uses two identities. The **adapter** the host
+  launches through (its configured credential source) mints its session for the credential check and makes the
+  EC2 reads (the limits' count, the network, the managed images and snapshots) and the canary, as a launch would.
+  The **auditor**, the operator's own identity from the default chain (environment, shared profile or SSO: source 3
+  of AWC-AREQ2, "for a person at a terminal ... and for the one-time setup"), makes the rest: STS
+  `GetCallerIdentity`, IAM `GetRole` and `SimulatePrincipalPolicy`, Lambda `GetFunction`, EventBridge
+  `ListRuleNamesByTarget` and `DescribeRule`, Budgets `DescribeBudget` and `DescribeBudgetActionsForBudget`, and
+  Service Quotas `GetServiceQuota`. All are reads (the manager's condition of 2026-12-05; a test fails on any
+  other action the operator identity calls). Each check names the identity it ran as (`identity`: `operator`,
+  `provisioner`, `operator+provisioner` or `local`), and the report names both (`operator_identity`, the caller's
+  ARN; `provisioner_identity`, the session's principal or the credential source's label). Both honour the AWS SDKs' endpoint variables
+  (`AWS_ENDPOINT_URL_IAM`, `_STS`, `_LAMBDA`, `_EVENTBRIDGE`, `_BUDGETS`, `_SERVICE_QUOTAS`; EC2's
+  `AWS_EC2_ENDPOINT`).
+- **The checks**, in this order, each `pass`, `fail` or `not-applicable` with a summary, details and, for a
+  failure, a remedy:
+
+  | Id                    | Requirement    | Passes when                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+  | --------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `credential-source`   | AWC-AREQ2      | The adapter resolves a source that mints a session narrowed to the run, and minting it succeeds. It fails for `legacy-ambient (not contract-conformant)` (no `[cloud.aws.credential]` table and no `aws-provisioner` credential in the vault), for the explicit legacy sources, for fixed credentials, and for `profile` or `ambient` without `credential.role-arn`; the remedy names the vault credential and the `[cloud.aws.credential]` table |
+  | `role-capabilities`   | AWC-AREQ3      | The policy simulator allows a launch with every contract tag and the terminate of a managed instance, and denies IAM actions (create a role or user, widen, attach to or remove the boundary of the own role, pass another role) and Organizations                                                                                                                                                                                                |
+  | `permission-boundary` | AWC-AREQ3      | The provisioner role carries a permission boundary, the one `[cloud.aws.boundary] arn` names when it is set; `not-applicable` with `boundary.scp = true`                                                                                                                                                                                                                                                                                          |
+  | `tag-enforcement`     | AWC-AREQ4      | The simulator denies a launch without the deadline, the managed or the run tag, and the terminate of an unmanaged instance                                                                                                                                                                                                                                                                                                                        |
+  | `reaper`              | AWC-AREQ5 L3   | `[cloud.aws.reaper] function-name` names an `Active` Lambda function in the first allowed region, and an `ENABLED` EventBridge rule targets it with a `rate(...)` schedule of at most `reaper.period` (a `cron(...)` schedule is not evaluated and fails)                                                                                                                                                                                         |
+  | `budget`              | AWC-AREQ5 L4   | `[cloud.aws.budget] name` is a monthly budget in `budget.currency` whose limit is at most `budget.cap`, with an automatic `APPLY_IAM_POLICY` action at or below 100 percent (or the limit) on the provisioner role                                                                                                                                                                                                                                |
+  | `limits`              | AWC-AREQ5 L5   | The account's `ah:managed` instances and their vCPUs, counted as a launch counts them (`AwsEc2Orchestrator::limit_usage`), are within `limits.instances` and `limits.vcpus`; the details report both counts and EC2's running on-demand standard vCPU quota (`L-1216C47A`)                                                                                                                                                                        |
+  | `allowlists`          | AWC-AREQ5 L5   | The simulator denies a tagged launch in each of a fixed list of regions outside `[cloud.aws.limits] regions`, and of each of a fixed list of large instance types outside `instance-types`                                                                                                                                                                                                                                                        |
+  | `network`             | `network.mode` | The configured subnet (`DescribeSubnets`), else the region's default VPC (`DescribeVpcs isDefault=true`), exists; the details name the ingress and any given security groups                                                                                                                                                                                                                                                                      |
+  | `managed-images`      | AWC-AREQ5 L1   | It lists the account's `ah:managed` images and snapshots (`Owner=self`) in every region of `[cloud.aws.limits] regions` with the audit's listing (`AwsEc2Orchestrator::collect_managed`, "Audit and reap"), and fails when one is past its effective deadline (the tag, capped at its creation plus `limits.max_deadline`) plus `reaper.period` plus `reaper.grace`, or has neither a deadline nor a creation time                                |
+  | `canary`              | AWC-AREQ6      | With `--canary` only (below)                                                                                                                                                                                                                                                                                                                                                                                                                      |
+
+  With no provisioner role to simulate (`legacy-ambient`, or `profile`/`ambient` without a role), the three
+  simulator checks and the boundary are `not-applicable` and say why; the credential check fails. A role that
+  cannot be read fails them.
+
+- **The simulator's requests** are a data file, `crates/ah-cloud-vm/src/aws_doctor_probes.json`: for each, the
+  action, the resource, the context keys (`aws:RequestTag/<prefix>…`, `aws:TagKeys`, `aws:ResourceTag/…`,
+  `aws:RequestedRegion`, `ec2:InstanceType`, `iam:PassedToService`) and the required decision (`allowed`, or
+  `denied`: `explicitDeny` or `implicitDeny`). Each is one `SimulatePrincipalPolicy` with the provisioner role as
+  `PolicySourceArn`, which evaluates the role's policies and its permission boundary
+  ([API reference](https://docs.aws.amazon.com/IAM/latest/APIReference/API_SimulatePrincipalPolicy.html)).
+  The same file is evaluated, independently of the doctor, against the reference module's rendered policies by
+  principalmapper's local evaluator (`crates/ah-cloud-vm/tests/aws_doctor_reference_policies.py`), so the list
+  and the reference policies cannot drift apart.
+- **The bound** (AWC-AREQ5): `reaper.period` plus `reaper.grace` past each deadline, so no managed resource
+  exists longer than `limits.max_deadline` plus those two; at most `limits.instances` instances and
+  `limits.vcpus` vCPUs; spend bounded by `budget.cap` a month. Printed with every report.
+- **Live or recorded.** Every check lists the endpoints it reached and whether each was an override; its
+  `evidence.mode` is `local` (configuration only), `live` (only AWS's own endpoints) or `recorded` (at least one
+  override: a recording, a stand-in or a mock). The report's `live` is `true` only when no check is `recorded`,
+  and the text report says plainly when it is not. A doctor run against recordings, as every test is, proves the
+  doctor's logic and nothing about an account, and it never admits a real launch (below).
+- **The report** (`--json`, and the stored result): `{"version": 1, "checked_at", "passed", "live", "account",
+"provisioner_role", "credential_source", "config_fingerprint", "bound": {"beyond_deadline_minutes",
+"max_deadline_minutes", "max_lifetime_minutes", "max_instances", "max_vcpus", "budget_cap"}, "checks": [{"id",
+"requirement", "verdict": "pass" | "fail" | "not-applicable", "summary", "details", "remedy", "evidence":
+{"mode", "endpoints"}}]}`. `passed` is no check failed. Exit status 0 when passed, 1 when a check failed, 5
+  when the doctor could not run, and 14 when it could not store its result ([CLI/cloud-aws.md](CLI/cloud-aws.md)).
+- **The canary** (`--canary`), run only when every other check passed: a launch through the adapter in a run of
+  its own (`doctor-canary-<id>`) of the first type of `[cloud.aws.limits] instance-types` (the smallest by the
+  contract's defaults) on the plain base image, with a deadline 15 minutes after the launch and every layer of a
+  contract launch (the tags, terminate-on-shutdown, the guest's dead-man), so no single layer ever stands between
+  a real resource and a leak (the manager's decision of 2026-12-05). Once EC2 reports the instance with its
+  deadline tag, the doctor tears the run down itself (the ledger's `teardown_run`) and verifies by the run tag
+  that nothing remains (`verify_run_teardown`); it passes when both hold and fails, naming what remains,
+  otherwise. Were the doctor to stop mid-way, the dead-man and the reaper remove the instance at its deadline. The
+  canary does not prove the reaper: its presence and schedule are the `reaper` check's, and the deliberate proof
+  that it removes an abandoned run on a real account is the proof run's (AWP6). The canary's launch is the
+  doctor's own and is not gated.
+- **The launch gate.** The doctor stores its report as `<state>/cloud/aws/doctor/last-result.json` (directory
+  `0700`, file `0600`, replaced atomically). Every real launch, one to AWS's own EC2 endpoint (no
+  `AWS_EC2_ENDPOINT`), whatever its credential source, the legacy chain included, reads it first, before any AWS
+  call (the adapter's `RunInstances` path and the plain base launch check it first, and the operations worker
+  checks it before the session image lookup), and is refused, with a diagnostic naming each reason and its name
+  and telling the operator to run `ah cloud aws doctor` and fix what it reports (a daemon launch takes no override),
+  when: there is no result (`missing`) or it cannot be read (`unreadable`); it is older than `doctor.max_age`
+  (`[cloud.aws.doctor] max-age-days`, default 7) or dated in the future (`stale`); a check failed (the check's
+  id, e.g. `credential-source`, so a `legacy-ambient` host is refused); it was taken for another `[cloud.aws]`
+  configuration (`config-changed`, by the SHA-256 of the table's JSON); or it is not `live` (`recorded`). Only the
+  last result counts: a failed run after a passing one refuses.
+- **The override.** `ah agent start --aws-doctor-override <name>[,<name>…]` admits one launch when its names
+  cover every reason the gate gives. It is used up by that launch (a second launch of the same command is refused
+  again), appended to `<state>/cloud/aws/doctor/overrides.jsonl` (`{"v": 1, "at", "run", "overridden",
+"blocks": [{"name", "reason"}]}`) before the launch goes on, and logged as a warning; an override that cannot be
+  recorded admits nothing. The daemon's launches (REST, operations worker) take no override today: on such a host
+  the operator runs the doctor.
+- **Not yet proven against an account.** The doctor's tests answer the simulator from recordings copied from the
+  API reference's documented response shape and check the reference policies with a local evaluator; the canary
+  is tested against the recording EC2 only, and the reaper's removal of an expired orphan only with a stand-in. The real simulator and a canary on a real account are AWP6's entry
+  criteria.
+
 ## Audit and reap
 
 AWP3 recorded these details while it implemented `ah cloud aws audit` and `ah cloud aws reap` (AWC-AREQ5
@@ -631,7 +728,8 @@ and the account's reaper agree on what is expired and in what order it goes.
 - **Images and snapshots.** The images and snapshots `CreateImage` makes carry the contract's tags from their
   creation, so `audit` lists and `reap` deletes them by tag like every other kind, whether or not a ledger
   records them (images are recorded, snapshots are not). This closes the "Known gap: images and snapshots are
-  outside the ledger" below for these two commands; the doctor's part (AWC-AREQ6) is the doctor's.
+  outside the ledger" below for these two commands; the doctor's `managed-images` check uses the same listing
+  and expiry rule ("The doctor").
 - **Who removed it.** The reap logs each removal with the layer `reap`, and its JSON report names it
   (`"layer": "reap"`), so `ah` reports which layer removed a resource (AWC-AREQ7).
 
@@ -774,10 +872,11 @@ AWC-AREQ3 and AWC-AREQ5 L5 above.
   reports them as remaining. Until the reaper and the doctor list and handle
   `ah:managed` AMIs and snapshots (AWP3), an image a run made outlives the
   run's teardown and rests on the reaper's deadline alone. Closing it is an
-  entry criterion of the proof run (AWP6). _The audit and reap commands
-  handle them since AWP3_ ("Audit and reap"): `ah cloud aws audit` lists
-  them and `ah cloud aws reap` deletes them by tag, images before their
-  snapshots; the doctor's part is still open.
+  entry criterion of the proof run (AWP6). _Handled since AWP3_: `ah cloud aws
+audit` lists them and `ah cloud aws reap` deletes them by tag, images before
+  their snapshots ("Audit and reap"), and the doctor's `managed-images` check,
+  which uses the audit's listing and expiry rule, fails on one past the bound
+  ("The doctor").
 - **`iam:PassRole` of the guest role (AWC-AREQ3, amended).** The one
   exception to the provisioner's "nothing in IAM": `iam:PassRole` of the
   guest instance profile's role ARN only, with the condition

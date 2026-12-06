@@ -878,6 +878,8 @@
     "ebssurrogate",
     "EBUSY",
     "ecdh",
+    "echd",
+    "ECHD",
     "ECHILD",
     "eclecticlight",
     "ECONNREFUSED",

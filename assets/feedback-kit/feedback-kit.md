@@ -131,7 +131,10 @@ Draws inline SVG in the kit's palette, both themes, into `el` (an empty
 `<div>`):
 
 ```js
-const chart = AhFeedback.chart(document.getElementById('plot'), {
+// <div id="plot"></div>
+// <input id="memory" name="memory" type="range" min="256" max="2048" step="256" value="1024" />
+const slider = document.getElementById('memory');
+const spec = {
   type: 'line', // 'line' | 'bar' | 'scatter'
   x: [256, 512, 1024, 2048], // numbers: drawn to scale; strings: categories
   series: [
@@ -142,7 +145,8 @@ const chart = AhFeedback.chart(document.getElementById('plot'), {
   yLabel: 'docs/s',
   markers: [{ x: 1024, label: 'now' }], // optional vertical lines
   // optional: height, yMin, yMax, legend: false
-});
+};
+const chart = AhFeedback.chart(document.getElementById('plot'), spec);
 slider.addEventListener('input', () => chart.update({ ...spec, markers: [{ x: +slider.value }] }));
 ```
 
