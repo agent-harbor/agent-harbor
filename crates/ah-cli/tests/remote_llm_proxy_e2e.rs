@@ -925,6 +925,20 @@ impl Device {
         std::fs::write(self.ah_home.join("config.toml"), text).expect("config");
     }
 
+    /// Name the status row's widgets in the user file
+    /// (`[tui.status-bar] template`, read from `AH_HOME/config.toml` alone):
+    /// written ahead of what [`Device::write_config`] wrote, so `[llm-proxy]`
+    /// still ends the file for [`Device::append_llm_proxy`].
+    fn write_status_template(&self, template: &str) {
+        let path = self.ah_home.join("config.toml");
+        let rest = std::fs::read_to_string(&path).expect("config");
+        std::fs::write(
+            &path,
+            format!("[tui.status-bar]\ntemplate = \"{template}\"\n\n{rest}"),
+        )
+        .expect("status-row template");
+    }
+
     /// Append `lines` to the `[llm-proxy]` section [`Device::write_config`]
     /// wrote last (the section ends the file).
     fn append_llm_proxy(&self, lines: &str) {
@@ -5556,6 +5570,10 @@ struct LiveExtras {
     fleet_burn: Vec<FleetBurn>,
     /// The script typed into the live view ([`LiveView::script`]).
     script: Vec<LiveStep>,
+    /// The device user's status-row template (`[tui.status-bar] template`,
+    /// `specs/Session-Viewer-Status-Bar.md` § Configuration), when the
+    /// script reads a widget the default templates leave out.
+    status_template: Option<&'static str>,
 }
 
 /// [`usage_session_for`] with `extras`: the fleet's observations seeded into
@@ -5585,6 +5603,9 @@ async fn usage_session_with(
     let proxy = Proxy::start(&server, &provider, work.path(), &mut log).await;
     let mut device = Device::new(&server);
     device.write_config(&server, Some(&proxy.url()), None);
+    if let Some(template) = extras.status_template {
+        device.write_status_template(template);
+    }
     let script = device.dir.path().join("usage-script.json");
     usage_script_for(turns, &script);
     let recording = device.dir.path().join("session.ahr");
@@ -7667,6 +7688,16 @@ async fn e2e_remote_proxy_runway_and_account_popup_reach_the_live_view() {
                     wait_for: HOST_TEAM_ACCOUNT.to_string(),
                 },
             ],
+            // The runway is not in the default templates (SVSB-AREQ17,
+            // operator 2026-12-02); a template may name it, as here. This
+            // is the live view's default (`StatusView::NativeLive`) with
+            // `{runway}` added, at the highest priority so a narrow terminal
+            // keeps it.
+            status_template: Some(
+                "{leader:5} {new:20} {help:40} {inbox:95} {next:90} {tools:10} {switch:35} \
+                 {spacer} {model:75} {cost:80} {cost-rate:50} {context:85} {runway:99} \
+                 {halts:70} {changes:65} {shared:60}",
+            ),
         },
     )
     .await;

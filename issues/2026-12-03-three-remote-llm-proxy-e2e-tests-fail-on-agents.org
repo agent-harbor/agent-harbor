@@ -114,3 +114,10 @@
   - =e2e_remote_proxy_runway_and_account_popup_reach_the_live_view=: a
     product defect, recorded and fixed in
     [[file:2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-up-to-five-minutes.org][2026-12-03-a-launch-without-a-daemon-relay-shows-no-runway-for-up-to-five-minutes.org]].
+    On =agents= after =9648d0039fc4= (2026-12-03, the new default
+    status-row layout) the test failed again for a second reason: the
+    runway is no longer in the default templates (SVSB-AREQ17, operator
+    2026-12-02), so the script's first step waited out its 90 s for the
+    =⟳= segment. The test now names the runway in the device user's
+    =[tui.status-bar] template=, as the spec allows; its assertions are
+    unchanged.
