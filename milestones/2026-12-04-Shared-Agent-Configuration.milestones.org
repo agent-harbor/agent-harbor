@@ -387,7 +387,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M3: Instructions and scoped rules
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SAC-M2
 :END:
 
