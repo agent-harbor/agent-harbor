@@ -513,6 +513,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackType,
             FeedbackStatus,
             CreateFeedbackRequest,
+            FeedbackReframes,
             FeedbackOption,
             FeedbackQuestion,
             FeedbackQuestionOption,

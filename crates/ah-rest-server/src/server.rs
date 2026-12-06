@@ -1899,7 +1899,7 @@ impl Server {
             // POST /tasks/{id}/feedback - create feedback request
             .route(
                 "/tasks/:id/feedback",
-                post(handlers::feedback::create_feedback_for_task),
+                post(crate::manager_consent::guarded::create_feedback_for_task),
             )
             // GET /tasks/{id}/feedback - list feedback requests
             .route(
