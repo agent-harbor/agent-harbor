@@ -3611,9 +3611,11 @@ forecast of zero protects nothing: a model the operator needs but that has no hi
 only by an explicit `min-hold` or `pin-hold` ([Operator controls](#mas-controls)).
 
 **Retention.** Hourly buckets for 90 days, then dropped; no per-request rows are kept for the
-planner. The stored row is `(org_id, model_id, hour_ms, units, requests, origin)`: a count, never
-content, keyed by model and not by account, so a viewer of a model's forecast learns nothing about
-one account. Calibration of $\hat L$ reads the per-account served units from the session history
+planner. The stored row is `(org_id, model_id, class_id, hour_ms, units, requests, origin)`: a count,
+never content, keyed by model and policy class and not by account, so a viewer of a model's forecast
+learns nothing about one account. `class_id` is the opaque id of the requesting session's policy
+class ([Policy classes](#mas-placement)): each class's floor is forecast from its own rows, and a
+model's forecast is the sum over its classes. Calibration of $\hat L$ reads the per-account served units from the session history
 and the limit store, not from these buckets.
 
 <a id="mas-reserve"></a>
@@ -4555,8 +4557,9 @@ fall back to their last plan and then to the current `Auto` as under Staleness.
   sums both, so the two sites never plan the same account separately.
 
 **Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2). A
-_policy class_ is a distinct `allowed-accounts` set seen in the last 7 days, kept as an opaque class
-id, not repository names; a session with no restriction is in the full-pool class. The classes
+_policy class_ is a distinct set of accounts a session may bind (its `allowed-accounts` set, restricted
+to the accounts of its agent), seen in the last 7 days and kept as an opaque class id, not repository
+names; a session with no restriction is in its agent's full-pool class. The classes
 share accounts, so they are planned **jointly**: one computation places every class's floor, each
 class's holds only on accounts that class permits, and an account that several classes share
 carries the sum of their holds on it (scaled down in proportion to value when the sum exceeds what

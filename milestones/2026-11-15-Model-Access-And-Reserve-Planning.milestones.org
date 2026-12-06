@@ -514,7 +514,9 @@
     - [ ] Metadata-only recording of per-request model id, token counts and times
       for proxied sessions, off when planner =mode= is =off=, never full capture
       (OD-3); the 90-day demand table owned by the planner owner (the hub),
-      rows keyed by model and =org_id=, deleted daily after 90 days.
+      rows keyed by model, policy class (=class_id=, the requesting session's, Credentials-Management.md
+      § Placement, Policy classes) and =org_id=, deleted daily after 90 days; a class's floor is
+      forecast from its own rows and a model's forecast is the sum over its classes.
     - [ ] The forecast: hourly buckets, weekly shape, lognormal cumulative demand,
       the empirical block-resample fallback (E2), censored demand from denied
       attempts, seasonal and cold-start behavior, exogenous scheduled demand
@@ -532,7 +534,7 @@
       falsifying_mutation: MUT-29 (a one-sided sign error in z_q) turns it red.
     - test_name: test_demand_retention_and_privacy
       file: crates/ah-capacity-planner/tests/demand_table.rs
-      description: SEL-T-314 and SEL-T-909: 90-day retention, rows keyed by model and org, no content field in any row, a canary never reaches the table.
+      description: SEL-T-314 and SEL-T-909: 90-day retention, rows keyed by model, policy class and org, a class's forecast read from its own rows only, no content field in any row, a canary never reaches the table.
       status: pending
       allowed_mocks: none
       falsifying_mutation: MUT-38 (tenant scope dropped from a query key) turns it red.
