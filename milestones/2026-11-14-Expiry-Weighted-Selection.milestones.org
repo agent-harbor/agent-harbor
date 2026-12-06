@@ -3638,7 +3638,7 @@
 
 ** EWS14: Live load counts inference within 3 hours
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: EWS11
    :complexity: medium
    :requires: os.linux
@@ -3657,43 +3657,70 @@
    paused between 30 minutes and 3 hours, and fewer that only reconnect.
 
 *** Deliverables
-    - [ ] D1. A capture session keeps =last_inference_at= (Unix ms), moved only when an inference
-      request is answered (the hook where usage is published, =publish_usage= in =mitm.rs=, and
-      the WebSocket billed frame); =session.json= persists it, so a restart keeps it.
-    - [ ] D2. Live load (=live_account_at=, =live_counts=, the cap and =concurrent_sessions=)
+    - [X] D1. A capture session keeps =last_inference_at=, moved only when an inference request is
+      answered (the hook where usage is published, =publish_usage= in =mitm.rs=, and the WebSocket
+      billed frame, both through the remote hooks' =record_usage=, not for a proxy-made answer); a
+      file of its own beside =session.json= (=last-inference.json=, written atomically, 0600)
+      persists it, so a restart keeps it. Amended 2026-12-06 from "=session.json= persists it" (the
+      manager's decision (B) of 2026-12-05): a member of =session.json= would make a proxy rolled
+      back to a version without it refuse every such record (=CaptureSessionRecord= denies unknown
+      fields) and drop its live sessions; a missing or unreadable file is "no inference yet" and
+      never drops the session. The file is rewritten at once for the first inference, then at most
+      once a minute (the 3-hour window needs no finer time across a restart).
+    - [X] D2. Live load (=live_account_at=, =live_counts=, the cap and =concurrent_sessions=)
       counts a session whose =last_inference_at= is less than 3 hours old, or, with none yet,
       whose issue is less than 30 minutes old (the proposed grace of MAS-AREQ10).
       =LIVE_SESSION_WINDOW= becomes the 3-hour inference window and a 30-minute grace constant.
-    - [ ] D3. The continuing affinity of Remote-LLM-Proxy-Account-Selection.md step 3 keeps its
+      (Built: =LIVE_INFERENCE_WINDOW=, =LIVE_GRACE_WITHOUT_INFERENCE= and =is_live_load= in
+      =remote/selection.rs=; the status document's =live_window_secs= now reports the 3 hours.)
+    - [X] D3. The continuing affinity of Remote-LLM-Proxy-Account-Selection.md step 3 keeps its
       own rule (open and used within 30 minutes), unchanged.
     - [ ] D4. Proposed gauge =ah_llm_proxy_account_live_sessions_by_idle{agent,account,idle}=
       with =idle= in =lt_5m=, =lt_30m=, =lt_3h= (time since the last inference, cumulative
       buckets): 3 series per served (agent, account), 99 for the fleet's 33 accounts, inside
       OBS's bound for the account families. The existing =account_live_sessions= keeps its
-      name and counts by the new rule.
+      name and counts by the new rule (that part is built with D2). The new gauge waits for
+      observability-mgr's approval of its series (asked 2026-12-05).
 
 *** Verification
     - test_name: test_last_inference_at_moves_only_on_inference
       file: crates/llm-api-proxy/src/remote/capture.rs (unit) and tests/remote_account_selection_metrics.rs
       description: an auth answer, a local refusal, a re-bind and a non-inference request leave =last_inference_at= unchanged; an answered inference request moves it.
-      status: pending
+      status: passing 2026-12-06 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
       allowed_mocks: none
     - test_name: test_live_load_ends_three_hours_after_the_last_inference
       file: crates/llm-api-proxy/src/remote/capture.rs (unit, fake clock)
       description: a session is live at 2 h 59 min after its last inference and not at 3 h; a session with no inference is live for 30 minutes after issue.
-      status: pending
+      status: passing 2026-12-06 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
       allowed_mocks: none
     - test_name: test_last_inference_at_survives_a_restart
       file: crates/llm-api-proxy/tests/ (serve-remote over a state directory)
       description: a restarted proxy that reloads a session counts it by the persisted =last_inference_at=, not by the reload.
-      status: pending
+      status: passing 2026-12-06 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
       allowed_mocks: the simulated provider
     - test_name: test_the_continuing_affinity_rule_is_unchanged
-      file: crates/llm-api-proxy/src/remote/selection.rs (unit)
+      file: crates/llm-api-proxy/src/remote/capture.rs (unit; the rule is =CaptureSessions::is_live_on=, so the test is beside it, not in selection.rs)
       description: a relay reopening within 30 minutes of use continues its session whatever its inference age.
-      status: pending
+      status: passing 2026-12-06 (red before the code: built against compile-only stubs, 5 of 5 failed on their assertions)
       allowed_mocks: none
 
 *** Notes
     - Falsifying mutations to name when built: a re-bind that moves =last_inference_at=; the 3 h
       boundary off by one comparison; the grace applied to a session that has had inference.
+      Built 2026-12-06, each red: a re-bind that moves it (=test_last_inference_at_moves_only_on_inference=);
+      less-or-equal for less-than at the window's end (=test_live_load_ends_three_hours_after_the_last_inference=, the
+      file test and the =selection.rs= settings test); the grace for a session with inference (the
+      =selection.rs= settings test, the case of an inference 181 minutes old in a session issued a
+      minute ago).
+    - Rollout (2026-12-06, for observability-mgr and agent-upgrades): a session issued before the
+      upgrade has no last-inference file, so after the deploy it counts as live load only by the
+      30-minute grace from its issue time, which has passed for nearly all of them, until its next
+      answered inference writes the file. =account_live_sessions= and the cap's count therefore
+      drop right after the deploy and climb back as working sessions make requests; the drop is
+      expected, not a loss of sessions (=capture_sessions_active= is unchanged). Accepted by the
+      selection-and-accounts manager on 2026-12-05.
+    - Extra test (manager, 2026-12-05):
+      =last_inference_at_is_a_file_beside_the_record_that_a_rollback_ignores= (=remote/capture.rs=):
+      a =session.json= loads as today's =CaptureSessionRecord= (=deny_unknown_fields=, what an
+      older proxy reads after a rollback); a corrupt or missing last-inference file leaves the
+      session reloaded and live by the 30-minute grace only.

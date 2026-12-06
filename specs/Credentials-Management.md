@@ -2255,7 +2255,9 @@ made no inference request yet is the manager's proposal, not the operator's word
     (one that reaches the provider's inference endpoint and is answered) moves that time; an auth
     answer, a local refusal, a tunnel bind or re-bind and any other non-inference request does not.
     A session that has made no inference request counts for 30 minutes after it was issued
-    (proposed). The time survives a proxy restart with the session. The continuing affinity of an
+    (proposed). The time survives a proxy restart with the session: the proxy keeps it in a file of
+    its own beside the session's record, so a proxy rolled back to a version that does not know it
+    still loads the record (a missing or unreadable file counts as no inference yet). The continuing affinity of an
     AH session (Remote-LLM-Proxy-Account-Selection.md step 3) is unchanged. The cap of 25 is
     unchanged.
   - _Rationale_: a session waiting for its user is not load on the account, and a session that

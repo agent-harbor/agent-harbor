@@ -294,11 +294,12 @@ pub struct CaStatus {
 pub struct SessionsStatus {
     /// Open, unexpired capture sessions in memory.
     pub capture_sessions_active: usize,
-    /// Sessions used within the live window
-    /// ([`super::selection::LIVE_SESSION_WINDOW`]) per (session agent,
-    /// bound account).
+    /// Sessions that are live load (MAS-AREQ10: an inference within
+    /// [`super::selection::LIVE_INFERENCE_WINDOW`], or, with none yet,
+    /// issued within [`super::selection::LIVE_GRACE_WITHOUT_INFERENCE`]) per
+    /// (session agent, bound account).
     pub live_load: Vec<LiveLoad>,
-    /// The live-load window, seconds.
+    /// The live-load window after a session's last inference, seconds.
     pub live_window_secs: u64,
     /// Distinct device tokens of the authenticated connections open now.
     pub live_tokens: usize,
@@ -711,7 +712,7 @@ impl RemoteStatus {
             sessions: SessionsStatus {
                 capture_sessions_active: accounts.sessions.active_count(now),
                 live_load,
-                live_window_secs: super::selection::LIVE_SESSION_WINDOW.as_secs(),
+                live_window_secs: super::selection::LIVE_INFERENCE_WINDOW.as_secs(),
                 live_tokens: sources.live_tokens.0,
                 open_connections: sources.live_tokens.1,
                 attached_shims,
