@@ -388,7 +388,7 @@ capture or the agent's recorded session, never only on the written file).
 
 ** SAC-M3: Instructions and scoped rules
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: SAC-M2
 :END:
 
@@ -451,13 +451,13 @@ capture or the agent's recorded session, never only on the written file).
   summary: Delivery states the three steps (native file in the session-private location, the =lite= system prompt where the launcher carries one — Claude Code today — and the first user turn when the launch has an initial prompt), what each is reported as, and the headed concatenation of the text. =agents-md=: Gemini CLI writes =context.fileName= (the user's names or =GEMINI.md=, plus =AGENTS.md=) to the workspace's =.gemini/settings.json= under rule 3, =partial= because Gemini reads workspace settings only in a trusted folder, reported =unsupported= when the system settings or an existing workspace settings file override it; its system settings and defaults are unusable (root-owned only); Qwen Code is =unsupported= until a session-owned settings document is verified; Claude Code's import names =AGENTS.md= by absolute path and needs the instruction file; Goose reads =AGENTS.md= by default since v1.14.0 (was: =CONTEXT_FILE_NAMES=); =false= and the default's report lines are defined. Qwen Code's facet record is =unsupported= with that reason, the default =true= included. Step 2: Codex's launcher has a =developer_instructions= channel that agent-config instructions do not use yet, so its record lists =system-prompt= unsupported with that reason. The new Rules section gives each form's spelling per =apply= value, Cursor's single-field rule, agy's =trigger:=, the glob rules (comma-separated lists, agy's absolute anchoring, Amp's =**/= prefix), folding of an =always= rule without a location, Amp's mention dependency and the rule locations. Native forms: Claude Code's =--append-system-prompt= is step 2; Cursor CLI has no system-prompt channel, so first user turn (=partial=; was =lite= append); Amp folds =always= and mentions =paths= files; agy globs anchored; Muse and MiniMax get the first user turn.
   why: implementation showed the spec silent on how each =apply= value is spelled and on widening globs, and wrong in three places: no launcher carries a =lite= prompt for the Cursor CLI, Gemini CLI 0.68.0 refuses a user-owned system settings file (measured), and Goose already reads =AGENTS.md=.
   commits: fd3c9d5d993d
-  approval: pending
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
 - spec: specs/Agent-Capability-Model.md
   sections: Configuration Facet (Shape)
   summary: =native_form= for scoped rules is the rule file kind (=RuleFile=), which fixes the frontmatter of each =apply= value; =features= include a rule's =apply= values and the instructions' fallbacks =system-prompt= and =first-turn=; a =partial= =instructions= entry with no form delivers only through its fallbacks.
   why: the =rules= and =instructions= records were prose forms the translator could not act on without hard-coded tables (SAC-AREQ5).
   commits: fd3c9d5d993d
-  approval: pending
+  approval: approved 2026-12-06 by ZK (relayed by sac-mgr)
 - spec: specs/Shared-Agent-Configuration/README.md
   sections: Implementation; Key Integration Tests
   summary: SAC-M3 is implemented, awaiting approval, with its modules; the SAC-M3 tests are listed. SAC-AREQ1..5 are unchanged.
