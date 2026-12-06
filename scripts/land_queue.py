@@ -839,11 +839,15 @@ def _certainly_undelivered(said: str) -> bool:
 
     True for no transport (the server's ``structured_prompt_unavailable``
     stop reason with the delivery ``rejected``), an unknown session
-    (``HTTP 404``) and a refused connection. Anything else (a conflict, an
-    uncertain delivery, a timeout) may hide a delivery.
+    (``HTTP 404``), a refused connection, and the session's machine refusing
+    the prompt as busy (``origin_busy``, G1 f4: nothing was started there).
+    Anything else (a conflict, an uncertain delivery, a timeout) may hide a
+    delivery.
     """
 
     if ": structured_prompt_unavailable" in said and "delivery state rejected" in said:
+        return True
+    if "origin busy" in said or '"origin_busy"' in said:
         return True
     return "(HTTP 404)" in said or "Connection refused" in said
 

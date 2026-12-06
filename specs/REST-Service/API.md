@@ -4184,6 +4184,23 @@ Responses:
   server knows of: why no transport could reach the session, or the error the durable
   operation recorded. `stopReason` is the stable code to branch on; `stopDetail` is
   for the reader deciding what to do next, and its wording is not a contract.
+- `originQueued: true` (a direct session only) says the session's origin is still
+  delivering the prompt: it answers a relayed prompt within its answer budget (10 s,
+  under this server's 30 s wait), and past it answers `accepted: false`,
+  `stopReason: delivery_uncertain`, `deliveryState: pending` and the `operationId`
+  while the delivery goes on. A retry with that `operationId` gets the settled outcome
+  (delivered, or the refusal); a retry while it is still being delivered gets the same
+  answer and starts no second delivery. A daemon stopped after answering that a relayed
+  prompt is still being delivered, and before that delivery settled, leaves what its
+  delivery journal holds: a prompt the journal did not hold yet is delivered by the
+  sender's next retry with the same operationId; one it held as pending or claimed is
+  delivered when the session's structured consumer next registers, or by that retry once
+  its claim expired (a PTY-only session only by the retry); one in flight stays uncertain
+  until an operator reconciles it. No test covers a stop between the journal's enqueue and
+  its transport: the journal has no hook there.
+- `429` `{"code": "origin_busy", "retryAfterSeconds"}` with `Retry-After` (a direct
+  session only): the session's origin is delivering as many relayed prompts as it takes
+  (64 at once); nothing was sent, and a retry after that time is safe.
 
 - `4xx` Problem+JSON on validation/auth errors as per convention.
 
@@ -4841,7 +4858,7 @@ them identically:
   - `fileMetadata`: `{"id", "kind": "fileMetadata", "sessionId", "path", "query": {"snapshotId"?}}` — one file's metadata, as `GET /api/v1/sessions/{id}/files/{path}` would answer it there.
   - `fileContent`: `{"id", "kind": "fileContent", "sessionId", "path", "query": {"snapshotId"?}}` — one file's raw content, as `GET /api/v1/sessions/{id}/files/content/{path}` (with no `Range`) would serve it there.
   - `fileDiff`: `{"id", "kind": "fileDiff", "sessionId", "path", "query": {"snapshotId"?, "context"?}}` — one file's diff, as `GET /api/v1/sessions/{id}/diff/{path}` would answer it there.
-  - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
+  - `prompt`: `{"id", "kind": "prompt", "sessionId", "request": <SessionPromptRequest>, "sentAtMs"?}` — a message for the session, answered as `POST /api/v1/sessions/{id}/prompt` with that body would answer it on that machine, for a local caller that presents no credential (§ Send Prompt to Existing Session, "A direct session" below). `request.operationId` is always set: the caller's, or one this server generates. The origin delivers only to a session it uploads to this server (it holds an upload record for it under the catalog entry that holds the stream), as for `sessionDeleted`: a server may write only to what it was given. A request naming any other session is answered `404` `{"code": "session_not_found"}` and nothing is delivered (review, 2026-11-17).
   - _Approved 2026-12-06 by ZK (FM25 fleet scheduler, claims and relayed decisions)._ `managerDecision`: `{"id", "kind": "managerDecision", "sessionId", "request": <ManagerDecisionDelivery>}`. It carries a Manager decision for the session, answered as `POST /api/v1/sessions/{id}/manager-decision` with that body would answer it on that machine, for a local caller that presents no credential, as for `prompt` (§ Deliver a Manager decision): the origin trusts this stream and the relayed `claimant`, and makes the claim, wait and consent checks itself. `request.operationId` is always set. The origin delivers only to a session it uploads to this server, as for `prompt`. A request naming any other session is answered `404` `{"code": "session_not_found"}`, and nothing is delivered.
   - ☐ Proposed, M9h (2026-12-01): `viewerIntent`: `{"id", "kind": "viewerIntent", "sessionId", "intent": <ViewerIntent>}`. It carries a decided intent for the session to its live viewers, as the daemon's own viewer registry delivers it ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md#intent-delivery-to-session-viewers-proposed)). It answers `{"status": 200, "body": {"outcome": "delivered"}}` when a viewer took it and `{"outcome": "no-viewer"}` when none did. The origin delivers only to a session it uploads to this server, as for `prompt`; a request naming any other session is answered `404` `{"code": "session_not_found"}`.
   - _Approved 2026-12-05 by ZK (sudo and egress approval transport)._ `gateDecision`: `{"id", "kind": "gateDecision", "sessionId", "decision": {"gate", "requestId", "verdict", "scope", "credential"?}}`. It carries a person's decision on a sudo or egress request the session's launcher parked, answered as `POST /api/v1/sessions/{id}/sudo-approvals/{requestId}/decision` (or `…/domain-approvals/…`) would answer it on that machine: `200` `{"id", "resolved": true}` once it is sent down to the session's recorder, `404` when the request is not parked there, `503` when the recorder cannot be reached ([Sandboxing/Sudo-Broker.md § Approval transport](../Sandboxing/Sudo-Broker.md#approval-transport)). `verdict` is 0 allow, 1 deny, 2 allow and persist, 3 deny and persist; `scope`, for a persisting verdict, 0 session, 1 user, 2 project, 3 organization; `credential`, the fallback backend's transient credential, comes with an approval only and is never logged. The origin delivers only to a session it uploads to this server, as for `prompt`, and never relays it further; the server waits 4 s for its answer, as for a claim.
@@ -7467,16 +7484,22 @@ the Manager session is configured with (B39: the Manager follows the configured 
 profile like any session).
 
 A Manager session receives the token in its environment (FM23 step 2): `AH_JWT` holds it and
-`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime is that of the
-session's capability token, and each launch or relaunch of the session mints a new one (no live
-refresh: the running process's environment is fixed). The token is never part of a session's
+`AH_API_BASE_URL` the server's origin (the CLI appends `/api/v1`). Its lifetime (FM23 step 5,
+approved 2026-11-29 by operator, relayed by fm-mgr) depends on where the session runs: for a session
+placed on an executor it expires at the placement's hard deadline (the placement time plus the
+deployment's maximum session lifetime); for a session the server launches on its own executor it lives
+as long as the session's capability token (30 days by default) from the launch. Each launch, relaunch, dispatch or resume of the session mints a new one (no live
+refresh: the running process's environment is fixed). Its `sub`, the installer, is stored with the
+session (`manager_session_installers`), so a restarted server still mints it. A resumed Manager
+session receives the pair in its `ResumeAgent` the way a dispatch does (sealed behind the command's
+credential reference), only from an executor whose `sessions.resume` is 1.1.0 or later. The token is never part of a session's
 stored launch record, an event, an API answer or a log line. A Manager session placed on an
 organization's executor (FM23 step 4b, approved 2026-11-28 by operator, relayed by fm-mgr) gets
 the same two variables from the hub, minted at each dispatch and carried in the `ExecuteAgent`
 request's `credential_env`: the placement's stored request never holds them, and the durable command
 carries only its single-use credential reference (the token sealed in the command's credential grant
 until the executor redeems it). There `AH_API_BASE_URL` is the deployment's canonical origin
-(`platform.canonical_origin`), the origin executors reach the hub by (approval: pending). On a real-hosted server the platform
+(`platform.canonical_origin`), the origin executors reach the hub by (approved 2026-11-29 by operator, relayed by fm-mgr). On a real-hosted server the platform
 router (`/api/v1/user/me`, orgs, billing, vault, ...), which is merged outside the tenant
 middleware, answers `403` `a Manager token may not call the platform routes` to a token that
 carries the claim.
