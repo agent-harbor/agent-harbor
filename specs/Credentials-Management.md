@@ -5013,11 +5013,13 @@ days))`, and `O` the time from the target to the reset. While the account still 
   boost alone gives the reset order. `τ` is a time constant. Its default is half a day (`N` 2 days,
   `B` 2500), chosen by the operator on 2026-11-17 because in the `X14` grid it meets measures (b),
   (c) and (d) of `MAS-AREQ7` and misses (a); it is revisited when a better solution lands.
-- **Dominant, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined spread of every
-  other score term over the admitted candidates (`weekly_pressure`, `new_window_bonus`,
-  `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`), so an overdue
-  account with unspent quota outranks every account that is not overdue, and exceeds any
-  other overdue account's boost only by being later in the same ordering. It is finite: `exp` is
+- **Dominant once grown, finite and bounded.** `B` is set, in `PolicyWeights`, above the combined
+  spread `S` of every other score term over the admitted candidates (`weekly_pressure`,
+  `new_window_bonus`, `five_hour_risk` at the lowest headroom admission accepts, `rotation_jitter`),
+  so the boost can outweigh all of them, and does once it exceeds `S`: from
+  `o* = τ * ln(1 + (S / B) * (exp(O / τ) - 1))` past the target on. Before `o*` the boost is a soft
+  term the others can outweigh (with the defaults and `O` = 5 days, an account 0.01 days overdue has
+  a boost of about 0.002). `B` sets the ceiling; `τ` sets how soon the boost dominates. It is finite: `exp` is
   evaluated on `o <= O`, so the boost never exceeds `B` (`MAS-INV10`). This replaces the draft of
   `OD-26` (an overdue boost of 20 that saturates in 24 hours) by the operator's amendment of
   2026-11-14: exponential growth and a scale that dominates the other terms. The `OD-26` row
